@@ -20,6 +20,15 @@ struct FixedProduct {
 // that axis; an empty shape retains the port's ordinary indexing rule.
 struct InputMap {
     std::vector<std::int64_t> shape, strides;
+
+    // A broadcast with separated runs of live axes needs the varying
+    // strides, not a single flattened (span, period) pair.
+    struct Axis {
+        std::size_t extent; // zero denotes a live output dimension
+        bool repeated;
+    };
+
+    std::vector<Axis> broadcast{};
 };
 
 struct Addressing {
@@ -29,12 +38,14 @@ struct Addressing {
     std::string strides;
     std::size_t elements{};
     std::size_t width{};
+    std::vector<std::pair<std::string, std::string>> broadcast_parameters;
 
     explicit Addressing(std::span<const InputMap> inputs, const InputMap& result = {});
 
     [[nodiscard]] bool
     mapped(std::size_t port) const {
-        return port < ports.size() && !ports[port].shape.empty();
+        return port < ports.size()
+               && (!ports[port].shape.empty() || !ports[port].broadcast.empty());
     }
 
     // A row can span several trailing axes. The map's innermost axis
@@ -57,6 +68,53 @@ struct Addressing {
 
 [[nodiscard]] std::string scalar(double value);
 [[nodiscard]] bool comparison(Op op);
+
+// Team geometry can vary at one dynamic site. The same warp count used
+// for the actual launch must select its compiler-visible register grant.
+[[nodiscard]] inline std::string
+register_option(const KernelProgram& kernel, Backend backend) {
+    const auto value = [backend](int cap) -> std::string {
+        if (backend == Backend::Triton)
+            return cap ? std::to_string(cap) : "None";
+        return cap ? "'__maxnreg__(" + std::to_string(cap) + ") '" : "''";
+    };
+    if (kernel.register_limits_by_warps.empty())
+        return value(kernel.register_limit);
+    std::string table = "{";
+    for (const auto& [warps, cap] : kernel.register_limits_by_warps) {
+        if (table.size() > 1)
+            table += ", ";
+        table += std::to_string(warps) + ": " + value(cap);
+    }
+    return table + "}.get(warps, " + value(kernel.register_limit) + ")";
+}
+
+[[nodiscard]] inline std::string
+triton_team(const KernelProgram& kernel) {
+    std::string option = "num_warps=warps";
+    if (kernel.register_limit || !kernel.register_limits_by_warps.empty())
+        option += ", maxnreg=" + register_option(kernel, Backend::Triton);
+    return option;
+}
+
+[[nodiscard]] inline std::string
+cuda_entry(const KernelProgram& kernel) {
+    std::string signature = "\nextern \"C\" __global__ void ";
+    if (!kernel.register_limits_by_warps.empty())
+        signature += "REGISTER_LIMIT";
+    else if (kernel.register_limit)
+        signature += "__maxnreg__(" + std::to_string(kernel.register_limit) + ") ";
+    return signature + "region(";
+}
+
+[[nodiscard]] inline std::string
+bind_cuda_registers(const KernelProgram& kernel) {
+    if (kernel.register_limits_by_warps.empty())
+        return {};
+    return "    source = source.replace('REGISTER_LIMIT', "
+           + register_option(kernel, Backend::Cuda)
+           + ")\n";
+}
 
 // A row launch can carry one live scalar after its tensor slots. Keep
 // the cold launcher and the cached callable on the same portable ABI.
@@ -82,7 +140,8 @@ launch_arguments(std::size_t tensors, bool scalar) {
     const std::string& key,
     bool dynamic_epsilon = false,
     LaunchMode mode = LaunchMode::Legacy,
-    std::optional<std::size_t> fixed_width = {}
+    std::optional<std::size_t> fixed_width = {},
+    std::span<const LaunchBucket> tiles = {}
 );
 [[nodiscard]] std::string cuda(const KernelProgram& kernel, const std::string& key);
 [[nodiscard]] std::string cuda_prelude(bool reductions = true);
@@ -98,7 +157,7 @@ enum class TritonCast { Load, Round, Store };
 [[nodiscard]] std::string
 triton_cast(const std::string& value, TritonCast cast, std::string_view output = "out");
 [[nodiscard]] std::string
-product_tile(std::span<const LaunchBucket> tiles, const std::string& rows);
+launch_tile(std::span<const LaunchBucket> tiles, const std::string& extent);
 [[nodiscard]] std::string
 triton_definition(std::string code, LaunchMode mode, const std::string& key);
 [[nodiscard]] std::string triton_graph_runtime();
@@ -132,6 +191,7 @@ triton_direct_lookup(const std::string& key, std::size_t inputs, const std::stri
     std::span<const InputMap> addressing = {},
     const InputMap& output = {},
     FixedProduct product = {},
-    bool dynamic_epsilon = false
+    bool dynamic_epsilon = false,
+    std::span<const LaunchBucket> tiles = {}
 );
 } // namespace proofline::kernels::emission

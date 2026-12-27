@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from proofline.config import use_config
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.source import compile_files
 
 Record = dict[str, Any]
@@ -22,6 +23,7 @@ def _publish(
     *,
     rows: int | str = 256,
     width: int | str = 1024,
+    columns: int = 64,
     gpu: str = "h100",
     dtype: str = "fp32",
     expression: str = "torch.relu(x @ y)",
@@ -42,7 +44,7 @@ def _publish(
         entry="Gate",
         inputs={
             "x": {"shape": [rows, width], "dtype": dtype},
-            "y": {"shape": [width, 64], "dtype": dtype},
+            "y": {"shape": [width, columns], "dtype": dtype},
         },
         gpu=gpu,
         semantics="numerical",
@@ -58,10 +60,18 @@ def _fusion(report: Record) -> Record:
     return next(row for row in choice["alternatives"] if row["name"] == "fuse")
 
 
-@pytest.mark.parametrize("kib", [25, 24, 17, 9])
+def _scratch(schedule: Record, rows: int, element: int) -> int:
+    block: int = next(b["block"] for b in schedule["buckets"] if b["limit"] >= rows)
+    # A layout conversion can exchange the output in the same storage
+    # after the final dot. The panels must fit at the emitted ABI width.
+    n: int = schedule["columns"]
+    return element * max(
+        block * n, (block + n) * schedule["depth"] * schedule["stages"]
+    )
+
+
+@pytest.mark.parametrize("kib", [25, 24, 17, 9, 3])
 def test_shared_carveout_reaches_the_emitted_pipeline(tmp_path: Path, kib: int) -> None:
-    # Each 32x32x32 FP32 stage holds two 4 KiB panels. Hopper reserves
-    # another 1 KiB per CTA. Inspect the emitted helper as well as pricing.
     report: Record = _publish(
         tmp_path, backend="triton", dispatch="static", profile={"smem_per_sm_kb": kib}
     )
@@ -70,27 +80,171 @@ def test_shared_carveout_reaches_the_emitted_pipeline(tmp_path: Path, kib: int) 
     schedule: Record = launch["schedule"]
     (region,) = report["deployment"]["device_regions"]
     assert region["providers"] == ["triton"]
-    block: int = next(b["block"] for b in schedule["buckets"] if b["limit"] >= 256)
-    stages: int = schedule["stages"]
-    scratch: int = 4 * (block + schedule["columns"]) * schedule["depth"] * stages
-    assert candidate["cost"]["scratch"] == scratch
-    assert scratch + 1024 <= kib * 1024
-    if kib == 25:
-        assert "adjustment" not in schedule
-        # Preserve the preferred tile when all three panels fit exactly.
-        assert (block, schedule["columns"], schedule["depth"], stages) == (
-            32,
-            32,
-            32,
-            3,
-        )
-    else:
-        assert schedule["adjustment"] == ("smem" if kib == 24 else "smem_cta_limit")
+    domain: Record = schedule["domain"]
+    assert domain["scope"] == "shape" and domain["candidates"] > 0
+    assert domain["max_shared_bytes"] == (kib - 1) * 1024
+    scratch: int = _scratch(schedule, 256, 4)
+    assert candidate["cost"]["scratch"] == scratch <= domain["max_shared_bytes"]
     (companion,) = (tmp_path / "export").glob("_proofline_gpu*.py")
     helper: str = companion.read_text(encoding="utf-8")
-    assert f"num_stages={stages}," in helper
+    assert f"num_stages={schedule['stages']}," in helper
     assert f"tl.cdiv(k, {schedule['depth']})" in helper
     assert f"tl.cdiv(n, {schedule['columns']})" in helper
+
+
+@pytest.mark.parametrize(("backend", "columns"), [("cuda", 65), ("triton", 16)])
+def test_symbolic_teams_receive_their_own_register_grant(
+    tmp_path: Path, backend: str, columns: int
+) -> None:
+    torch: Any = pytest.importorskip("torch")
+    if backend == "triton":
+        pytest.importorskip("triton", minversion="3.3")
+    # 8192 words allow 128 per thread for two warps, 64 for four.
+    # A single per-thread directive either overcommits or spills early.
+    with use_config(
+        {"catalogs": {"architectures": {"sm90": {"max_regs_per_cta_hw": 8192}}}}
+    ):
+        target: ConstraintIR = compile_constraints("h100")
+        report: Record = _publish(
+            tmp_path,
+            rows="M",
+            width=257,
+            columns=columns,
+            backend=backend,
+            dispatch="static",
+        )
+    schedule: Record = _fusion(report)["launches"][0]["schedule"]
+    buckets: list[Record] = schedule["buckets"]
+    assert {b["warps"] for b in buckets} == {2, 4}
+    limits: Record = schedule["domain"]["register_limits_by_warps"]
+    scope: Record = runpy.run_path(str(tmp_path / "export/net.py"))
+    runtime: Any = scope["_proofline_gpu"]
+    model: Any = scope["Gate"]().eval()
+    calls: list[tuple[int, int]] = []
+
+    def cuda_launch(
+        source: str,
+        args: tuple[Any, ...],
+        shape: tuple[int, ...],
+        params: tuple[int, ...],
+        grid: int,
+        threads: int,
+        *,
+        tile: int,
+    ) -> None:
+        grant: int = int(source.split("__maxnreg__(")[1].split(")")[0])
+        calls.append((threads // 32, grant))
+
+    class TritonLaunch:
+        def __getitem__(self, grid: tuple[int, ...]) -> Any:
+            def invoke(*args: Any, num_warps: int, maxnreg: int, **kwargs: Any) -> None:
+                calls.append((num_warps, maxnreg))
+
+            return invoke
+
+    if backend == "cuda":
+        runtime._cuda_run = cuda_launch
+    else:
+        (key,) = report["deployment"]["device_regions"][0]["kernels"]
+        setattr(runtime, "_kernel_" + key, TritonLaunch())
+    for rows in (1, 8, 9, 16, 17, 257, 1):
+        team: int = next(b["warps"] for b in buckets if b["limit"] >= rows)
+        granted: int | None = target.register_capacity(team)
+        assert limits[str(team)] == granted == 8192 // (32 * team)
+        model(torch.empty(rows, 257), torch.empty(257, columns))
+        assert calls.pop() == (team, granted)
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_below_ptxas_register_floor_keeps_the_reference(
+    tmp_path: Path, backend: str
+) -> None:
+    config: Record = {
+        "catalogs": {"architectures": {"sm90": {"max_regs_per_thread_hw": 16}}}
+    }
+    with use_config(config):
+        report: Record = _publish(
+            tmp_path,
+            expression="torch.softmax(x + x, dim=-1)",
+            backend=backend,
+            dispatch="static",
+        )
+    issue: str = _fusion(report)["resource_issue"]
+    assert "ABI minimum of 24 registers per thread" in issue
+    assert not report["deployment"]["device_regions"]
+    assert not report["deployment"]["companions"]
+
+
+@pytest.mark.parametrize(("kib", "rows"), [(3, [16]), (4, [16, 32])])
+def test_one_more_kib_changes_the_open_shape_optimum(
+    tmp_path: Path, kib: int, rows: list[int]
+) -> None:
+    # N=K=16 fixes the column panel and reduction step. A 16x16 RHS
+    # consumes 1 KiB, and the reservation takes another KiB. Each free
+    # KiB buys 16 more LHS rows. No timing is available for symbolic M,
+    # so the least panel traffic per dot wins for the open tail.
+    with use_config(
+        {"catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 32}}}}
+    ):
+        report: Record = _publish(
+            tmp_path,
+            rows="M",
+            width=16,
+            columns=16,
+            backend="triton",
+            profile={"smem_per_sm_kb": kib},
+        )
+    (launch,) = _fusion(report)["launches"]
+    schedule: Record = launch["schedule"]
+    assert schedule["domain"]["scope"] == "open"
+    assert schedule["domain"]["candidates"] == len(rows)
+    assert (schedule["columns"], schedule["depth"], schedule["stages"]) == (16, 16, 1)
+    assert [b["block"] for b in schedule["buckets"]] == rows
+    assert report["deployment"]["device_regions"]
+
+
+def test_precomputed_and_inlined_inputs_bound_different_stage_counts(
+    tmp_path: Path,
+) -> None:
+    model: Path = tmp_path / "module.py"
+    model.write_text(
+        "import torch\nclass Gate(torch.nn.Module):\n"
+        "    def forward(self, x, a, b, y):\n"
+        "        h = torch.relu(x + a + b)\n"
+        "        return torch.relu(h @ y)\n",
+        encoding="utf-8",
+    )
+    config: Record = {
+        "catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 32}}}
+    }
+    with use_config(config):
+        report: Record = compile_files(
+            model,
+            stage="optimize",
+            entry="Gate",
+            backend="triton",
+            inputs={"x": [16, 1024], "a": [16, 1024], "b": [16, 1024], "y": [1024, 16]},
+            semantics="numerical",
+            objective="memory",
+            gpu="h100",
+            profile={"smem_per_sm_kb": 5},
+        )
+    plans: dict[str, Record] = {
+        row["name"]: row["launches"][-1]
+        for choice in report["optimization"]["functions"][0]["gpu_choices"]
+        for row in choice["alternatives"]
+        if row["name"] in {"materialize", "tile_recompute"}
+    }
+    # The output is a single 16x16 tile. With 4 KiB usable and one
+    # warp, either depth 16 or 32 fits one stage. A second stage at
+    # depth 16 fits for materialized h, but staging three LHS inputs
+    # before computing h requires more than the remaining storage.
+    plain: Record = plans["materialize"]["schedule"]
+    fused: Record = plans["tile_recompute"]["schedule"]
+    assert plain["domain"]["candidates"] == 3
+    assert fused["domain"]["candidates"] == 2
+    assert plans["tile_recompute"]["tile_prelude"]
+    assert fused["stages"] == 1
 
 
 @pytest.mark.parametrize("backend", ["cuda", "triton"])
@@ -116,7 +270,7 @@ def test_storage_quote_does_not_pack_generated_panels(
     # A one-byte price for off-chip traffic still launches a real dense
     # floating-point kernel. Exactly one stage fits beside the SM reservation.
     config: Record | Path = {}
-    kib: int = 9 if dtype == "fp32" else 3
+    kib: int = 3 if dtype == "fp32" else 2
     profile: Record = {"smem_per_sm_kb": kib}
     if frontend == "catalog":
         config = {
@@ -145,9 +299,8 @@ def test_storage_quote_does_not_pack_generated_panels(
     assert candidate["cost"]["bytes"] == 256 * 1024 + 1024 * 64 + 256 * 64
     (launch,) = candidate["launches"]
     schedule: Record = launch["schedule"]
-    block: int = next(b["block"] for b in schedule["buckets"] if b["limit"] >= 256)
     assert schedule["stages"] == 1
-    scratch: int = (block + schedule["columns"]) * schedule["depth"] * element
+    scratch: int = _scratch(schedule, 256, element)
     assert candidate["cost"]["scratch"] == scratch == (kib - 1) * 1024
     (companion,) = (tmp_path / "export").glob("_proofline_gpu*.py")
     helper: str = companion.read_text(encoding="utf-8")
@@ -171,8 +324,55 @@ def test_architecture_can_supply_an_omitted_device_vendor(tmp_path: Path) -> Non
     with use_config(config):
         report: Record = _publish(tmp_path, gpu="lab", backend="triton")
     assert report["deployment"]["target"]["vendor"] == "nvidia"
-    assert _fusion(report)["launches"][0]["schedule"]["stages"] == 3
+    assert _fusion(report)["launches"][0]["schedule"]["domain"]["candidates"] > 0
     assert report["deployment"]["device_regions"]
+
+
+def _cuda_grid(tmp_path: Path) -> Any:
+    # Drive the actual emitted grid right up to the driver boundary.
+    scope: Record = runpy.run_path(str(tmp_path / "export/net.py"))
+    runtime: Any = scope["_proofline_gpu"]
+
+    def capture(
+        source: str,
+        args: tuple[Any, ...],
+        shape: tuple[int, ...],
+        params: tuple[int, ...],
+        grid: int,
+        threads: int,
+        *,
+        tile: int = 0,
+    ) -> tuple[int, int, int]:
+        return grid, threads, tile
+
+    runtime._cuda_run = capture
+    model: Any = scope["Gate"]().eval()
+    return model
+
+
+def test_cuda_static_shared_arrays_bound_the_nonbinary_edge(tmp_path: Path) -> None:
+    torch: Any = pytest.importorskip("torch")
+    # Two TILE² FP32 static arrays have a 48 KiB ABI ceiling even when
+    # the physical device offers more opt-in dynamic storage. Among
+    # multiples of eight, 72 fits and 80 exceeds that ceiling.
+    report: Record = _publish(
+        tmp_path, rows="M", width=72, columns=72, backend="cuda", dispatch="static"
+    )
+    (launch,) = _fusion(report)["launches"]
+    schedule: Record = launch["schedule"]
+    assert schedule["domain"]["candidates"] == 9
+    model: Any = _cuda_grid(tmp_path)
+    edges: set[int] = {1, 24, 72, 144}
+    for bucket in schedule["buckets"][:-1]:
+        edges.update((bucket["limit"], bucket["limit"] + 1))
+    for rows in sorted(edges):
+        grid, threads, tile = model(torch.empty(rows, 72), torch.empty(72, 72))
+        assert tile == next(
+            b["block"] for b in schedule["buckets"] if b["limit"] >= rows
+        )
+        assert threads == 8 * tile
+        assert grid == ((rows + tile - 1) // tile) * ((72 + tile - 1) // tile)
+        assert tile in range(8, 73, 8)
 
 
 @pytest.mark.parametrize(
@@ -196,29 +396,12 @@ def test_cuda_launch_threads_follow_the_configured_architecture(
         report: Record = _publish(
             tmp_path, expression=expression, backend="cuda", dispatch="static"
         )
-    # Drive the actual emitted grid right up to the driver boundary.
-    scope: Record = runpy.run_path(str(tmp_path / "export/net.py"))
-    runtime: Any = scope["_proofline_gpu"]
-
-    def capture(
-        source: str,
-        args: tuple[Any, ...],
-        shape: tuple[int, ...],
-        params: tuple[int, ...],
-        grid: int,
-        threads: int,
-        *,
-        tile: int = 0,
-    ) -> tuple[int, int, int]:
-        return grid, threads, tile
-
-    runtime._cuda_run = capture
-    model: Any = scope["Gate"]().eval()
+    model: Any = _cuda_grid(tmp_path)
     grid, threads, tile = model(torch.empty(256, 1024), torch.empty(1024, 64))
     assert 0 < threads <= cap
     (launch,) = _fusion(report)["launches"]
-    assert launch["schedule"]["adjustment"] == "thread_hw_limit"
     if "@" in expression:
+        assert launch["schedule"]["domain"]["max_warps"] == cap // 32
         assert threads == 8 * tile
         assert grid == (256 // tile) * (64 // tile)
         assert _fusion(report)["cost"]["scratch"] == 2 * tile * tile * 4
@@ -272,36 +455,46 @@ def test_cuda_one_accumulator_tile_under_a_64_thread_limit(
     assert any(line.endswith(".tile=8x2") for line in region["folded"])
 
 
-@pytest.mark.parametrize("kib", [9, 10])
+@pytest.mark.parametrize("kib", [1.5, 1.625])
 def test_late_cuda_transpose_keeps_tile_inside_resource_budget(
-    tmp_path: Path, kib: int
+    tmp_path: Path, kib: float
 ) -> None:
     source: Path = tmp_path / "transposed.py"
     source.write_text(
         "import torch\nclass View(torch.nn.Module):\n"
         "    def forward(self, x, y):\n        return torch.relu(x.T @ y)\n"
     )
-    report: Record = compile_files(
-        source,
-        stage="optimize",
-        entry="View",
-        gpu="h100",
-        backend="cuda",
-        dispatch="static",
-        objective="memory",
-        semantics="numerical",
-        inputs={"x": [1024, 256], "y": [1024, 64]},
-        profile={"smem_per_sm_kb": kib},
-        emit_source=tmp_path / "export",
-    )
+    with use_config(
+        {"catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 64}}}}
+    ):
+        report: Record = compile_files(
+            source,
+            stage="optimize",
+            entry="View",
+            gpu="h100",
+            backend="cuda",
+            dispatch="static",
+            objective="memory",
+            semantics="numerical",
+            inputs={"x": [1024, 256], "y": [1024, 64]},
+            profile={"smem_per_sm_kb": kib},
+            emit_source=tmp_path / "export",
+        )
     (region,) = report["deployment"]["device_regions"]
     assert "x0.strides=(1, 256)" in region["folded"]
-    assert any(line.endswith(".tile=32x8") for line in region["folded"])
+    (launch,) = _fusion(report)["launches"]
+    block: int = next(
+        b["block"] for b in launch["schedule"]["buckets"] if b["limit"] >= 256
+    )
+    assert any(
+        line.endswith(f".tile={block}x{block // 4}") for line in region["folded"]
+    )
     (companion,) = (tmp_path / "export").glob("_proofline_gpu*.py")
     helper: str = companion.read_text(encoding="utf-8")
-    # 8 KiB for the two panels + 1 KiB reserved. Folding the LHS
-    # transpose can only introduce 128 B of padding at the larger cap.
-    assert ("a[TILE][TILE + 32/TILE]" in helper) == (kib == 10)
+    # The LHS view is discovered after selection. Reserve first, then
+    # charge the padded pitch only when it fits the selected CTA.
+    assert block == 8
+    assert ("a[TILE][TILE + 32/TILE]" in helper) == (kib == 1.625)
     assert "a[tx][y]" in helper
 
 
@@ -332,14 +525,12 @@ def test_dynamic_buckets_run_within_the_same_physical_budget(tmp_path: Path) -> 
     )
     (launch,) = _fusion(report)["launches"]
     schedule: Record = launch["schedule"]
+    assert schedule["domain"]["scope"] == "open"
     expected: list[str] = []
     for rows in (11, 43):
         bucket: Record = next(b for b in schedule["buckets"] if b["limit"] >= rows)
         block: int = bucket["block"]
-        scratch: int = (
-            4 * (block + schedule["columns"]) * schedule["depth"] * schedule["stages"]
-        )
-        assert scratch <= 16 * 1024
+        assert _scratch(schedule, rows, 4) <= 16 * 1024
         expected.append(f"{block}x{bucket['warps']}")
     subprocess.run(
         [
@@ -361,6 +552,144 @@ with torch.no_grad():
 """,
             str(tmp_path / "export/net.py"),
             *expected,
+        ],
+        env={**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""},
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_direct_symbolic_pointwise_uses_physical_buckets(
+    tmp_path: Path, backend: str
+) -> None:
+    torch: Any = pytest.importorskip("torch")
+    if backend == "triton":
+        pytest.importorskip("triton", minversion="3.3")
+    with use_config(
+        {"catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 96}}}}
+    ):
+        report: Record = _publish(
+            tmp_path,
+            rows="M",
+            width=8,
+            expression="torch.relu(x+x)",
+            backend=backend,
+            dispatch="static",
+        )
+    schedule: Record = _fusion(report)["launches"][0]["schedule"]
+    assert schedule["domain"]["scope"] == "open"
+    assert schedule["domain"]["max_warps"] == 3
+    buckets: list[Record] = schedule["buckets"]
+    assert len(buckets) > 1
+    scope: Record = runpy.run_path(str(tmp_path / "export/net.py"))
+    runtime: Any = scope["_proofline_gpu"]
+    model: Any = scope["Gate"]().eval()
+    calls: list[tuple[int, int, int]] = []
+
+    def cuda_launch(
+        source: str,
+        args: tuple[Any, ...],
+        shape: tuple[int, ...],
+        params: tuple[int, ...],
+        grid: int,
+        threads: int,
+    ) -> None:
+        calls.append((grid, threads, threads // 32))
+
+    class TritonLaunch:
+        def __getitem__(self, grid: tuple[int, ...]) -> Any:
+            def invoke(*args: Any, BLOCK: int, num_warps: int, **kwargs: Any) -> None:
+                calls.append((grid[0], BLOCK, num_warps))
+
+            return invoke
+
+    if backend == "cuda":
+        runtime._cuda_run = cuda_launch
+    else:
+        (key,) = report["deployment"]["device_regions"][0]["kernels"]
+        setattr(runtime, "_kernel_" + key, TritonLaunch())
+    # Cross every transition with a nontrivial trailing axis. A grid
+    # indexed by row count instead of flattened elements would disagree.
+    cases: set[int] = {1, 257}
+    for bucket in buckets[:-1]:
+        cases.update((bucket["limit"] // 8, bucket["limit"] // 8 + 1))
+    for rows in sorted(cases):
+        elements: int = rows * 8
+        selected: Record = next(b for b in buckets if b["limit"] >= elements)
+        block, warps = selected["block"], selected["warps"]
+        model(torch.empty(rows, 8), torch.empty(8, 64))
+        assert calls.pop() == ((elements + block - 1) // block, block, warps)
+        (stats,) = runtime.proofline_dispatch_stats().values()
+        assert stats["last"].endswith(f":{block}x{warps}")
+
+
+def test_direct_symbolic_pointwise_values_and_gradients(tmp_path: Path) -> None:
+    pytest.importorskip("triton", minversion="3.3")
+    # Keep one symbolic launch domain, but vary whether the second input
+    # spans a middle broadcast or takes part in the backward pass.
+    inputs: dict[str, list[int | str]] = {"x": [1, "M", 3, 8], "t": [1, "M", 1, 8]}
+    source: Path = tmp_path / "source" / "net.py"
+    source.parent.mkdir()
+    source.write_text(
+        "import torch\n"
+        "class Gate(torch.nn.Module):\n"
+        "    def forward(self, x, t):\n"
+        "        return torch.relu(x * t)\n",
+        encoding="utf-8",
+    )
+    exports: list[str] = []
+    for training in (False, True):
+        output: Path = tmp_path / ("train" if training else "broadcast")
+        if training:
+            inputs["t"] = inputs["x"]
+        report: Record = compile_files(
+            source,
+            stage="optimize",
+            entry="Gate",
+            inputs=inputs,
+            gpu="h100",
+            backend="triton",
+            semantics="numerical",
+            objective="memory",
+            instrument_dispatch=True,
+            dispatch="static",
+            emit_source=output,
+            training=training,
+        )
+        schedule: Record = _fusion(report)["launches"][0]["schedule"]
+        expected: list[str] = []
+        for m in (1, 5, 37):
+            bucket: Record = next(
+                b for b in schedule["buckets"] if b["limit"] >= 24 * m
+            )
+            expected.append(f"{bucket['block']}x{bucket['warps']}")
+        exports.extend((str(output / "net.py"), *expected))
+    subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            """import runpy, sys, torch
+sys.modules["proofline"] = None
+torch.manual_seed(3070)
+for train, start in ((False, 1), (True, 5)):
+    scope = runpy.run_path(sys.argv[start])
+    gate = scope["Gate"]().train(train)
+    for m, tile in zip((1, 5, 37), sys.argv[start+1:start+4], strict=True):
+        x = torch.randn(1, m, 3, 8, requires_grad=train)
+        t = torch.randn(1, m, 3 if train else 1, 8, requires_grad=train)
+        result = gate(x, t)
+        expected = torch.relu(x * t)
+        torch.testing.assert_close(result, expected)
+        if train:
+            torch.testing.assert_close(torch.autograd.grad(result.sum(), (x, t)),
+                                       torch.autograd.grad(expected.sum(), (x, t)))
+        site, = scope["_proofline_gpu"].proofline_dispatch_stats().values()
+        label = "autograd" if train else "graph"
+        assert site["last"] == f"triton_interpreter:{label}:{tile}", site
+""",
+            *exports,
         ],
         env={**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""},
         check=True,

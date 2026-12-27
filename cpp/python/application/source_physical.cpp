@@ -1,5 +1,6 @@
 #include "application/source_physical.hpp"
 #include "application/source_exchange.hpp"
+#include "transformation/launch_schedule.hpp"
 
 #include <pybind11/stl.h>
 
@@ -294,22 +295,11 @@ standard_patterns(const std::vector<transformation::tensor_ir::StandardPattern>&
 void
 launch_geometry(py::dict& row, const fusion::Launch& launch) {
     const auto buckets = launch_buckets(launch);
-    if (buckets.empty())
+    if (buckets.empty() && launch.domain.scope.empty())
         return;
-    const auto& matrix = launch.kernel.program.matrix;
-    py::list tiles;
-    for (const auto& [limit, block, warps] : buckets)
-        tiles.append(record("limit"_a = limit, "block"_a = block, "warps"_a = warps));
-    py::dict schedule = record("buckets"_a = tiles);
+    py::dict schedule = launch_schedule(launch.domain, launch.kernel.program.matrix, buckets);
     if (!launch.adjustment.empty())
         schedule["adjustment"] = launch.adjustment;
-    if (matrix.stages) {
-        schedule["stages"] = matrix.stages;
-        if (matrix.columns)
-            schedule["columns"] = matrix.columns;
-        if (matrix.depth)
-            schedule["depth"] = matrix.depth;
-    }
     row["schedule"] = std::move(schedule);
 }
 

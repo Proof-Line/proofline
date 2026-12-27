@@ -200,10 +200,18 @@ def test_complete_calibration_supplies_limits_and_preserves_query_terms(
     assert target["host_launch_us"] == 8
     assert target["peak_flops"] == 8e12 and target["objective"] == "memory"
     assert mixed["optimization"]["functions"] == explicit["optimization"]["functions"]
-    launch: Record = mixed["optimization"]["functions"][0]["gpu_choices"][0][
+    fused: Record = mixed["optimization"]["functions"][0]["gpu_choices"][0][
         "alternatives"
-    ][0]["launches"][0]
-    assert launch["schedule"]["stages"] == 1
+    ][0]
+    schedule: Record = fused["launches"][0]["schedule"]
+    # The 9 KiB calibration includes a 1 KiB CTA reservation. Smaller
+    # panels can afford more stages than the original 32³ schedule.
+    limit: int = schedule["domain"]["max_shared_bytes"]
+    assert limit == 8 * 1024
+    rows: int = next(b["block"] for b in schedule["buckets"] if b["limit"] >= 256)
+    columns: int = schedule["columns"]
+    panels: int = (rows + columns) * schedule["depth"] * schedule["stages"]
+    assert fused["cost"]["scratch"] == 4 * max(panels, rows * columns) <= limit
     inherited: Record = compile_files(
         model, **request, profile={"extends": "t4", "memory_budget": "2KiB"}
     )

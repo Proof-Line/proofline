@@ -221,8 +221,11 @@ select_tile(const DeviceSite& site, const Evidence& first, const Runtime& runtim
     // one-shape contract still emits literal launch arguments.
     const bool row = site.guard.max_width != 0;
     const bool product = family == KernelFamily::Gemm;
+    const bool direct_table =
+        product ? runtime.triton || !site.kernel.program.matrix.buckets.empty()
+                : family == KernelFamily::Pointwise && !site.kernel.program.vector_buckets.empty();
     const bool variable = runtime.direct
-                              ? runtime.triton && product && (runtime.phased || !preferred)
+                              ? direct_table && (runtime.phased || !preferred)
                               : runtime.adaptive || !preferred || row || product || site.rotary;
     const bool dynamic = !fixed && variable && site.guard.buckets.size() > 1;
     const auto limit = fixed ? fixed : preferred;
@@ -284,6 +287,32 @@ project(const Dims& output, const Dims& input, const Dims& strides) {
     return result;
 }
 
+// A direct kernel has no runtime admission fallback. A repeated middle
+// axis between two varying runs (e.g. [1,M,1,D] → [B,M,H,D]) cannot be
+// represented by a contiguous span. Keep those live stride coordinates.
+std::optional<InputMap>
+live_broadcast(const RefinedType& output, const RefinedType& input) {
+    if (!input.type.shape || input.type.shape->size() < 3)
+        return {};
+    const auto rank = input.type.shape->size();
+    bool varying = false, gap = false, separated = false;
+    InputMap map;
+    for (std::size_t axis = 1; axis <= rank; ++axis) {
+        const auto peer = trailing_axis(input, axis);
+        const auto full = trailing_axis(output, axis);
+        const bool repeat = peer == 1 || full == 1;
+        if (!repeat && gap)
+            separated = true;
+        if (varying && full != 1 && (!peer || peer == 1))
+            gap = true;
+        varying |= !repeat;
+        map.broadcast.push_back({std::size_t(full.value_or(0)), repeat});
+    }
+    if (!separated)
+        return {};
+    return map;
+}
+
 void
 layout(KernelCall& call) {
     const auto& site = call.site();
@@ -315,8 +344,10 @@ layout(KernelCall& call) {
                 index = InputMap{*dims, *strides};
             } else if (full && dims && (affine || !view)) {
                 index = project(*full, *dims, affine ? *strides : row_major(*dims));
+            } else if (broadcast && !product) {
+                index = live_broadcast(call.facts.front().workload, facts);
             }
-            if (index && !index->shape.empty()) {
+            if (index && (!index->shape.empty() || !index->broadcast.empty())) {
                 if (call.maps.empty())
                     call.maps.resize(call.count());
                 call.maps[n] = std::move(*index);
@@ -440,8 +471,11 @@ KernelCall::launcher(
         const std::optional<std::size_t> rank = shape ? std::optional{shape->size()} : std::nullopt;
         return kernels::emission::library_epilogue(program, key, mode, rank, product);
     }
+    const auto tiles = direct && tile.dynamic
+                           ? std::span<const kernels::LaunchBucket>(source.guard.buckets)
+                           : std::span<const kernels::LaunchBucket>{};
     if (source.rotary)
-        return kernels::emission::rotary_launcher(program, key, backend, direct, rotary);
+        return kernels::emission::rotary_launcher(program, key, backend, direct, rotary, tiles);
     if (backend == kernels::Backend::Cuda)
         return kernels::emission::cuda_graph_launcher(
             program,
@@ -451,7 +485,8 @@ KernelCall::launcher(
             maps,
             output,
             product,
-            source.kernel.dynamic_epsilon()
+            source.kernel.dynamic_epsilon(),
+            tiles
         );
     if (runtime.autograd) {
         return kernels::emission::triton_autograd(
@@ -460,7 +495,8 @@ KernelCall::launcher(
             source.kernel.dynamic_epsilon(),
             direct ? kernels::emission::LaunchMode::Direct
                    : kernels::emission::LaunchMode::Prepared,
-            fixed_width
+            fixed_width,
+            tiles
         );
     }
     const auto form = source.packed                                   ? TritonForm::PackedGemm
@@ -479,15 +515,14 @@ KernelCall::launcher(
         output,
         strided && !direct,
         product,
-        direct && tile.dynamic ? std::span<const kernels::LaunchBucket>(source.guard.buckets)
-                               : std::span<const kernels::LaunchBucket>{}
+        tiles
     );
 }
 
 bool
 KernelCall::broadcast() const {
     return !site().rotary && std::ranges::any_of(program.broadcast_inputs, [&](std::size_t n) {
-        return maps.empty() || maps.at(n).shape.empty();
+        return maps.empty() || (maps.at(n).shape.empty() && maps.at(n).broadcast.empty());
     });
 }
 

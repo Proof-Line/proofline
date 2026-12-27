@@ -282,7 +282,10 @@ Pricing::product(const Term& term, std::optional<Tile> tile) const {
         matrix.tile_n(guard.block),
         matrix.tile_k(guard.block),
         cuda ? machine::PanelStorage::cuda(guard.block, tile->launch.kernel.program.transpose_b)
-             : machine::PanelStorage::triton(dtype)
+             : machine::PanelStorage::triton(
+                   dtype,
+                   has_prelude ? tile->launch.prelude->input_count : 1
+               )
     );
 }
 

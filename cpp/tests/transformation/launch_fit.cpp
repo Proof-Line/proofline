@@ -1,6 +1,10 @@
 #include "proofline/transformation/launch_fit.hpp"
+#include "../../src/transformation/machine_tiles.hpp"
+#include "vector_domain.hpp"
 
+#include <algorithm>
 #include <cassert>
+#include <limits>
 
 namespace {
 using namespace proofline;
@@ -8,6 +12,11 @@ using kernels::Backend;
 using kernels::KernelFamily;
 using kernels::KernelProgram;
 using transformation::fit_launch;
+using transformation::LaunchSample;
+using transformation::LaunchSpace;
+using transformation::machine::emitted_tile;
+using transformation::machine::FixedProduct;
+using transformation::machine::PanelStorage;
 using transformation::machine::Target;
 
 void
@@ -16,30 +25,138 @@ pipeline() {
         transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
     KernelProgram product{KernelFamily::Gemm, 2, {}};
     product.matrix = kernels::MatrixSchedule::triton(256, 64, "fp32", false, false);
-    for (const int stages : {3, 2, 1}) {
-        target.limits.smem_per_sm = target.shared_bytes = stages * 8192 + 1024;
-        auto fitted = product;
-        assert(fit_launch(fitted, Backend::Triton, "fp32", "numerical", target).empty());
-        assert(fitted.matrix.stages == stages);
-        assert(fitted.matrix.depth == 32 && fitted.matrix.columns == 32);
-    }
-    // At 64 threads the original four-warp tile cannot execute. Check
-    // every output bucket including the open-shape tail.
-    target.limits.max_threads = 64;
+    target.limits.smem_per_sm = target.shared_bytes = 3 * 1024;
+    target.limits.max_threads = 32;
     auto fitted = product;
-    assert(fit_launch(fitted, Backend::Triton, "fp32", "numerical", target).empty());
-    for (const auto& [bound, block, warps] : fitted.matrix.buckets) {
-        const auto scratch = (block + fitted.matrix.columns)
-                             * fitted.matrix.depth
-                             * fitted.matrix.stages
-                             * sizeof(float);
-        assert(scratch + 1024 <= target.shared_bytes);
-        assert(32 * warps <= target.limits.max_threads);
-    }
+    LaunchSpace space;
+    constexpr LaunchSample workload[] = {{256, 64, 1024}};
+    assert(fit_launch(
+               fitted,
+               Backend::Triton,
+               "fp32",
+               "numerical",
+               target,
+               false,
+               nullptr,
+               workload,
+               &space
+    )
+               .empty());
+    // After the hardware reservation only a 16^3 FP32 dot remains.
+    assert(space.max_shared_bytes == 2048 && space.max_warps == 1 && space.candidates == 1);
+    assert(space.scope == "shape" && fitted.matrix.stages == 1);
+    assert(fitted.matrix.columns == 16 && fitted.matrix.depth == 16);
+    assert(fitted.matrix.buckets.size() == 1);
+    assert(
+        fitted.matrix.buckets.front() == kernels::LaunchBucket(kernels::Guard::max_elements, 16, 1)
+    );
     target.limits.max_registers_per_thread = 1;
     auto declined = product;
     assert(!fit_launch(declined, Backend::Triton, "fp32", "numerical", target).empty());
-    assert(declined.matrix.buckets == product.matrix.buckets);
+    assert(declined.matrix == product.matrix);
+}
+
+void
+scalar_tiles() {
+    Target target =
+        transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
+    target.limits.smem_per_sm = target.shared_bytes = 6 * 1024;
+    KernelProgram product{KernelFamily::Gemm, 2, {}};
+    constexpr LaunchSample workload[] = {{256, 64, 1024}};
+    LaunchSpace space;
+    assert(fit_launch(
+               product,
+               Backend::Cuda,
+               "fp32",
+               "numerical",
+               target,
+               false,
+               nullptr,
+               workload,
+               &space
+    )
+               .empty());
+    assert(space.candidates == 3 && space.max_shared_bytes == 5120);
+    constexpr std::int64_t shape[] = {256, 1024};
+    const auto selected = kernels::plan_kernel(product, Backend::Cuda, "fp32", "numerical", shape);
+    assert(selected.warps * 32 == selected.block * 8);
+    const FixedProduct price(target, 256, 1024, 64, true);
+    const auto cost = [&](int edge) {
+        const auto tile =
+            emitted_tile(target, edge, edge, edge, 1, edge / 4, PanelStorage::cuda(edge, false));
+        assert(tile);
+        return price.score(*tile);
+    };
+    assert(cost(selected.block) == std::min({cost(8), cost(16), cost(24)}));
+}
+
+void
+dispatch_optimum() {
+    Target target =
+        transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
+    target.limits.smem_per_sm = target.shared_bytes = 12 * 1024;
+    target.limits.max_threads = 128;
+    // The first two calls cannot be distinguished by M. Their optimum
+    // must share rows and team, and all calls share columns, K and stages.
+    constexpr LaunchSample workload[] = {{16, 64, 128}, {16, 32, 113, 3.}, {64, 33, 32, 4.}};
+    const auto first = FixedProduct(target, 16, 128, 64, true);
+    const auto second = FixedProduct(target, 16, 113, 32, true);
+    const auto third = FixedProduct(target, 64, 32, 33, true);
+    const auto storage = PanelStorage::triton("fp32", 3);
+    KernelProgram product{KernelFamily::Gemm, 2, {}};
+    LaunchSpace space;
+    assert(fit_launch(
+               product,
+               Backend::Triton,
+               "fp32",
+               "numerical",
+               target,
+               true,
+               nullptr,
+               workload,
+               &space,
+               3
+    )
+               .empty());
+    assert(space.scope == "workload");
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    double best = infinity;
+    std::size_t count = 0;
+    for (int n = 16; n <= 64; n *= 2)
+        for (int k = 16; k <= 128; k *= 2)
+            for (int stages = 1; stages * k <= 128; ++stages) {
+                double small = infinity, large = infinity;
+                for (int m = 16; m <= 64; m *= 2)
+                    for (int warps = 1; warps <= std::min(4, m * n / 128); warps *= 2) {
+                        auto tile = emitted_tile(target, m, n, k, stages, warps, storage);
+                        if (!tile)
+                            continue;
+                        ++count;
+                        small = std::min(small, first.score(*tile) + 3. * second.score(*tile));
+                        large = std::min(large, 4. * third.score(*tile));
+                    }
+                best = std::min(best, small + large);
+            }
+    assert(space.candidates == count);
+    const auto dispatched = [&](int m) {
+        const std::int64_t shape[] = {m, 128};
+        const auto guard =
+            kernels::plan_kernel(product, Backend::Triton, "fp32", "numerical", shape);
+        const auto& matrix = product.matrix;
+        const auto tile = emitted_tile(
+            target,
+            guard.block,
+            matrix.columns,
+            matrix.depth,
+            matrix.stages,
+            guard.warps,
+            storage
+        );
+        assert(tile);
+        return *tile;
+    };
+    const auto small = dispatched(16), large = dispatched(64);
+    assert(best == first.score(small) + 3. * second.score(small) + 4. * third.score(large));
 }
 
 void
@@ -64,6 +181,57 @@ row_storage() {
 }
 
 void
+register_grants() {
+    Target target =
+        transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
+    auto& limits = target.limits;
+    // On an ordinary machine ptxas already knows its own allocation.
+    for (int warps = 1; warps <= 32; ++warps)
+        assert(kernels::emitted_register_limit(limits, warps) == 0);
+    // A caller cap is measured after quantization. The distinct hardware
+    // clamp can admit e.g. 33 registers even though a warp allocates 40.
+    assert(kernels::emitted_register_limit(limits, 2, 33) == 32);
+    limits.max_registers_per_thread = 33;
+    assert(kernels::emitted_register_limit(limits, 2) == 33);
+    limits.max_registers_per_thread = 255;
+    limits.max_registers_per_cta = 8192;
+    assert(kernels::emitted_register_limit(limits, 1) == 0);
+    assert(kernels::emitted_register_limit(limits, 2) == 128);
+    assert(kernels::emitted_register_limit(limits, 4) == 64);
+    assert(kernels::emitted_register_limit(limits, 10) == 24);
+    assert(kernels::emitted_register_limit(limits, 11) < 0);
+
+    KernelProgram pointwise{KernelFamily::Pointwise, 1, {{kernels::Op::Relu, {0}}}};
+    LaunchSpace space;
+    assert(fit_launch(
+               pointwise,
+               Backend::Cuda,
+               "fp32",
+               "numerical",
+               target,
+               false,
+               nullptr,
+               {},
+               &space
+    )
+               .empty());
+    assert(space.max_warps == 10 && space.candidates == 10);
+    assert(space.register_limits_by_warps == pointwise.register_limits_by_warps);
+    for (const auto& [warps, cap] : pointwise.register_limits_by_warps) {
+        assert(!occupancy::evaluate(limits, {cap, warps * 32, 0.}).infeasible);
+        assert(occupancy::evaluate(limits, {cap + 1, warps * 32, 0.}).infeasible);
+    }
+
+    limits.max_registers_per_cta = 65536;
+    limits.register_words = 8192;
+    // The four register partitions serve whole warp slots. A fifth warp
+    // forces one partition to serve two of them, halving its per-warp cap.
+    assert(kernels::emitted_register_limit(limits, 1) == 64);
+    assert(kernels::emitted_register_limit(limits, 4) == 64);
+    assert(kernels::emitted_register_limit(limits, 5) == 32);
+}
+
+void
 unquoted_cast() {
     Target target =
         transformation::machine::from_constraints(resources::builtin_constraints("v100"), "fp32");
@@ -82,6 +250,10 @@ unquoted_cast() {
 int
 main() {
     pipeline();
+    scalar_tiles();
+    dispatch_optimum();
+    test_vector_domain();
     row_storage();
+    register_grants();
     unquoted_cast();
 }

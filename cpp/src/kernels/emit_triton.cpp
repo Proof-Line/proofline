@@ -273,7 +273,8 @@ elementwise(
     bool layout,
     std::optional<std::size_t> fixed_width,
     const Addressing& addressing,
-    bool preserve_output
+    bool preserve_output,
+    std::span<const LaunchBucket> tiles
 ) {
     const std::size_t inputs = kernel.input_count - kernel.affine_inputs();
     Launch launch;
@@ -291,6 +292,8 @@ elementwise(
             "        mask = offsets < "
             + size
             + "\n";
+        if (!tiles.empty())
+            launch.setup += "    block, warps = " + launch_tile(tiles, size) + "\n";
         launch.setup += "    grid: tuple[int] = (triton.cdiv(" + size + ", block),)\n";
     } else {
         // BLOCK covers the padded row. Addressing, masking and normalization
@@ -419,7 +422,15 @@ elementwise(
             result += " + shift";
         }
     }
+    for (const auto& [name, value] : addressing.broadcast_parameters) {
+        launch.parameters += ", " + name;
+        launch.setup += "    " + name + ": int = " + value + "\n";
+    }
     for (const std::size_t i : kernel.broadcast_inputs) {
+        if (i < addressing.ports.size() && !addressing.ports[i].broadcast.empty()) {
+            const auto tensor = "args[" + std::to_string(i) + "]";
+            launch.geometry += ", " + tensor + ".shape, " + tensor + ".stride()";
+        }
         if (addressing.mapped(i))
             continue;
         const std::string index = std::to_string(i);
@@ -639,7 +650,7 @@ gemm(
                         + "]\n";
     }
     if (!tiles.empty())
-        launch.setup += "    block, warps = " + product_tile(tiles, "m") + "\n";
+        launch.setup += "    block, warps = " + launch_tile(tiles, "m") + "\n";
     launch.setup += "    grid: tuple[int] = (triton.cdiv(m, block) * triton.cdiv("
                     + n
                     + ", "
@@ -676,10 +687,17 @@ generate(
     const bool layout =
         strided && addressing.shape.empty() && kernel.family == KernelFamily::Pointwise;
     preserve_output &= layout;
-    const Launch launch =
-        kernel.family == KernelFamily::Gemm
-            ? gemm(kernel, prefix, packed, addressing, product, tiles)
-            : elementwise(kernel, live_epsilon, layout, fixed_width, addressing, preserve_output);
+    const Launch launch = kernel.family == KernelFamily::Gemm
+                              ? gemm(kernel, prefix, packed, addressing, product, tiles)
+                              : elementwise(
+                                    kernel,
+                                    live_epsilon,
+                                    layout,
+                                    fixed_width,
+                                    addressing,
+                                    preserve_output,
+                                    tiles
+                                );
     const std::size_t inputs =
         kernel.input_count + (prefix && !packed ? prefix->input_count - 1 : 0);
     std::string source;
@@ -720,7 +738,8 @@ generate(
                         + (dynamic_epsilon ? "[grid](*args[:-1], out" : "[grid](*args, out")
                         + launch.parameters
                         + (layout ? ", layout" : "")
-                        + ", BLOCK=block, num_warps=warps"
+                        + ", BLOCK=block, "
+                        + triton_team(kernel)
                         + stages
                         + ", enable_fp_fusion=False)\n";
     if (direct)

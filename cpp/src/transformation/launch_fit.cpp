@@ -1,9 +1,16 @@
 #include "proofline/transformation/launch_fit.hpp"
+#include "launch_cache.hpp"
 
 #include "machine_tiles.hpp"
+#include "proofline/kernels/kernel_catalog.hpp"
+#include "proofline/kernels/product_space.hpp"
+#include "vector_domain.hpp"
 
 #include <algorithm>
-#include <array>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <tuple>
 
 namespace proofline::transformation {
 namespace {
@@ -11,139 +18,327 @@ using kernels::Backend;
 using kernels::Guard;
 using kernels::KernelFamily;
 using kernels::KernelProgram;
-using kernels::LaunchBucket;
 using kernels::MatrixSchedule;
+using kernels::ProductSpace;
+using machine::Tile;
 using occupancy::Count;
 
-// Each generated function has one N tile, K panel and pipeline depth. M
-// and the warp team may change at dispatch. Preserve the preferred geometry
-// if possible, shrinking the pipeline before splitting a tile. A pressure
-// increase in registers can require *more* warps, unlike a thread limit.
-std::string
-product(
-    KernelProgram& program,
-    Backend backend,
-    const machine::Target& target,
-    const Guard& guard,
-    std::string_view dtype,
-    bool prelude,
-    std::string_view& adjustment
-) {
-    const bool cuda = backend == Backend::Cuda;
-    const auto& base = program.matrix;
-    const std::size_t preferred_depth =
-        base.depth ? base.depth
-                   : MatrixSchedule::triton_panel(0, "fp32", program.transpose_b, prelude);
-    const int largest =
-        std::get<1>(*std::ranges::max_element(guard.buckets, {}, [](const LaunchBucket& bucket) {
-            return std::get<1>(bucket);
-        }));
-    std::vector<LaunchBucket> tiles;
-    tiles.reserve(guard.buckets.size());
-    const auto try_table =
-        [&](std::size_t columns, std::size_t depth, int edge, std::size_t stages) {
-            tiles.clear();
-            for (const auto& [limit, requested, preferred] : guard.buckets) {
-                const int rows = std::min(requested, edge);
-                const Count n = columns ? columns : rows;
-                const Count k = cuda ? rows : depth;
-                const int cap = cuda ? rows / 4 : kernels::dot_warp_limit(rows, n);
-                const auto storage = cuda ? machine::PanelStorage::cuda(rows, program.transpose_b)
-                                          : machine::PanelStorage::triton(dtype);
-                const auto admitted = [&](int warps) {
-                    if (warps > cap || (cuda && warps != cap))
-                        return false;
-                    const auto reason =
-                        machine::tile_issue(target, rows, n, k, stages, warps, storage);
-                    if (adjustment.empty())
-                        adjustment = reason;
-                    return reason.empty();
-                };
-                const std::array teams{preferred, 4, 2, 1, 8};
-                const auto selected = std::ranges::find_if(teams, admitted);
-                if (selected == teams.end())
-                    return false;
-                tiles.emplace_back(limit, rows, *selected);
-            }
-            return true;
-        };
-    // The CUDA scalar emitter uses one square tile, eight thread rows and
-    // explicit FP32 arrays. An 8x8 tile leaves one accumulator per lane.
-    // Triton permits a rectangular dot down to 16x16.
-    for (std::size_t n = cuda ? 0 : base.columns;; n /= 2) {
-        for (std::size_t k = cuda ? 0 : preferred_depth;; k /= 2) {
-            for (int m = largest; m >= (cuda ? 8 : 16); m /= 2) {
-                for (std::size_t s = cuda ? 1 : base.pipeline_stages(prelude); s; --s) {
-                    if (try_table(n, k, m, s)) {
-                        program.matrix = {n, k, s, std::move(tiles)};
-                        return {};
-                    }
-                }
-            }
-            if (k <= 16)
-                break;
-        }
-        if (n <= 16)
-            break;
-    }
-    return "No generated GEMM tile fits the target: " + std::string(adjustment);
+// The launch API specializes M at dispatch. Columns, panel depth, and
+// pipeline stages are constants of the compiled function. Calls with the
+// same M therefore share one choice even if N or K differ.
+struct Observation {
+    LaunchSample sample;
+    machine::FixedProduct price;
+};
+
+struct Row {
+    Count m;
+    std::vector<Observation> observations;
+};
+
+// Unknown dimensions stay open: compare panel requests per useful product
+// instead of inventing a time sample. Known tails still pay for padded work.
+double
+structural(const Tile& tile, const LaunchSample& shape, double partitions) {
+    const auto fill = [](double extent, double block) {
+        return extent > 0. ? extent / (std::ceil(extent / block) * block) : 1.;
+    };
+    const double utilization =
+        fill(shape.m, tile.m) * fill(shape.n, tile.n) * fill(shape.k, tile.k);
+    // More independent resident groups can overlap latency. A CTA can
+    // issue at most one warp per partition in a cycle. Charge requests per
+    // useful product across independent issue groups.
+    const double groups = tile.resident * std::min(tile.warps, partitions);
+    return (1. / tile.m + 1. / tile.n + 1. / tile.k) / (utilization * tile.efficiency * groups);
 }
 
-std::string
-vector_launch(
-    KernelProgram& program,
-    Backend backend,
-    const machine::Target& target,
-    Guard guard,
-    std::string_view& adjustment
-) {
-    const bool cuda = backend == Backend::Cuda;
-    const auto& limits = target.limits;
-    const int cap = !cuda && guard.max_width
-                        ? kernels::fit_triton_row_warps(limits, 8)
-                        : kernels::fit_warps(limits, cuda && !guard.max_width ? 32 : 8);
-    if (!cap)
-        return "A single warp exceeds target workgroup limits";
-    for (auto& [bound, block, warps] : guard.buckets) {
-        if (warps > cap && adjustment.empty()) {
-            const auto used = occupancy::evaluate(
-                limits,
-                {1,
-                 warps * limits.warp_size,
-                 guard.max_width && !cuda ? double(kernels::triton_row_shared_bytes(warps)) : 0.}
+struct Score {
+    double time{}, work{}, scratch{}, warps{};
+    auto operator<=>(const Score&) const = default;
+};
+
+Score
+score(const Tile& launch, const Row& row, double partitions) {
+    Score result;
+    result.scratch = launch.scratch;
+    result.warps = launch.warps;
+    for (const auto& observation : row.observations) {
+        const auto& shape = observation.sample;
+        if (shape.m && shape.n && shape.k)
+            result.time += observation.price.score(launch) * shape.weight;
+        result.work += structural(launch, shape, partitions) * shape.weight;
+    }
+    return result;
+}
+
+class ProductChoices {
+    double partitions_;
+    std::vector<Row> requests_;
+    std::vector<Tile> best_;
+    MatrixSchedule schedule_;
+    Score optimum_{std::numeric_limits<double>::infinity()};
+
+public:
+    // Axis extent zero leaves it bounded by the hardware and emitter alone.
+    Count m{}, n{}, k{};
+    std::size_t candidates{};
+    bool priced{};
+
+    ProductChoices(
+        const machine::Target& target,
+        bool scalar,
+        std::span<const LaunchSample> workload
+    )
+        : partitions_(std::max<Count>(1, target.limits.partitions)) {
+        std::map<Count, std::size_t> index;
+        bool open_m = false, open_n = false, open_k = false;
+        const bool rates = (target.peak_flops > 0. || (scalar && target.scalar_flops > 0.))
+                           && target.bandwidth > 0.
+                           && target.element_bytes;
+        const auto observe = [&](LaunchSample shape) {
+            priced |= rates && shape.m && shape.n && shape.k;
+            open_m |= !shape.m;
+            open_n |= !shape.n;
+            open_k |= !shape.k;
+            m = std::max<Count>(m, shape.m);
+            n = std::max<Count>(n, shape.n);
+            k = std::max<Count>(k, shape.k);
+            const auto [it, fresh] = index.try_emplace(shape.m, requests_.size());
+            if (fresh)
+                requests_.push_back({Count(shape.m), {}});
+            requests_[it->second].observations.push_back(
+                {shape, machine::FixedProduct(target, shape.m, shape.k, shape.n, scalar)}
             );
-            adjustment = occupancy::primary_limiter(limits, used);
-        }
-        warps = std::min(warps, cap);
-        if (cuda && !guard.max_width)
-            block = 32 * warps;
+        };
+        for (const LaunchSample& sample : workload)
+            if (sample.weight > 0.)
+                observe(sample);
+        if (requests_.empty())
+            observe({});
+        if (open_m)
+            m = 0;
+        if (open_n)
+            n = 0;
+        if (open_k)
+            k = 0;
     }
-    if (cuda && guard.max_width) {
-        // The CTA holds the exact live width plus separate partial arrays
-        // for independent reductions. Width need not be a power of two.
-        Count lo = 0, hi = guard.max_width;
-        while (lo < hi) {
-            const Count middle = (lo + hi + 1) / 2;
-            const double scratch = kernels::cuda_row_shared_bytes(program.family, middle);
-            if ((target.shared_bytes <= 0 || scratch <= target.shared_bytes)
-                && (!limits.warp_size || !occupancy::evaluate(limits, {1, 32, scratch}).infeasible))
-                lo = middle;
+
+    void
+    consider(Count columns, Count depth, Count stages, const std::vector<Tile>& options) {
+        candidates += options.size();
+        if (options.empty())
+            return;
+        Score total;
+        for (const auto& row : requests_) {
+            Score lowest{std::numeric_limits<double>::infinity()};
+            for (const Tile& launch : options)
+                lowest = std::min(lowest, score(launch, row, partitions_));
+            total.time += lowest.time;
+            total.work += lowest.work;
+            total.scratch += lowest.scratch;
+            total.warps += lowest.warps;
+        }
+        if (total < optimum_) {
+            optimum_ = total;
+            best_ = options;
+            schedule_.columns = columns;
+            schedule_.depth = depth;
+            schedule_.stages = stages;
+        }
+    }
+
+    bool
+    install(KernelProgram& program) {
+        if (best_.empty())
+            return false;
+        // Exact observations have priority. Between them and in the tail,
+        // use the actual row tile boundaries of the winning frame, including
+        // launches for row counts that were never observed.
+        std::map<Count, const Tile*> selections;
+        for (const auto& row : requests_) {
+            const auto choice = std::ranges::min_element(best_, {}, [&](const Tile& launch) {
+                return score(launch, row, partitions_);
+            });
+            selections[row.m ? row.m : Guard::max_elements] = &*choice;
+        }
+        for (const auto& option : best_) {
+            const auto edge = static_cast<Count>(option.m);
+            if (selections.contains(edge))
+                continue;
+            const auto choice = std::ranges::min_element(best_, {}, [&](const Tile& launch) {
+                return Score{
+                    0.,
+                    structural(
+                        launch,
+                        {std::size_t(edge), std::size_t(n), std::size_t(k)},
+                        partitions_
+                    ),
+                    launch.scratch,
+                    double(launch.warps)
+                };
+            });
+            selections[edge] = &*choice;
+        }
+        auto& table = schedule_.buckets;
+        for (const auto& [bound, launch] : selections) {
+            const int block = static_cast<int>(launch->m);
+            const int warps = static_cast<int>(launch->warps);
+            if (!table.empty()
+                && std::get<1>(table.back()) == block
+                && std::get<2>(table.back()) == warps)
+                std::get<0>(table.back()) = bound;
             else
-                hi = middle - 1;
+                table.emplace_back(bound, block, warps);
         }
-        if (lo == 0 || program.width().value_or(0) > static_cast<std::size_t>(lo))
-            return "CUDA reduction row exceeds target shared memory";
-        if (lo < guard.max_width && adjustment.empty())
-            adjustment = "smem";
-        const auto last = std::ranges::find_if(guard.buckets, [lo](const LaunchBucket& bucket) {
-            return std::get<0>(bucket) >= lo;
-        });
-        std::get<0>(*last) = lo;
-        guard.buckets.erase(last + 1, guard.buckets.end());
+        std::get<0>(table.back()) = Guard::max_elements;
+        program.matrix = std::move(schedule_);
+        return true;
     }
-    if (!adjustment.empty())
-        program.vector_buckets = std::move(guard.buckets);
-    return {};
+};
+
+void
+cuda_products(
+    const machine::Target& target,
+    bool transpose,
+    const LaunchSpace& space,
+    ProductChoices& plans
+) {
+    // CUDA statically allocates two FP32 tiles. NVRTC requires dynamic
+    // opt-in to cross 48 KiB. Eight thread rows each cover one full width.
+    constexpr Count static_limit = 48 * 1024;
+    const Count storage = std::min(space.max_shared_bytes, static_limit);
+    const Count cells = storage / (2 * sizeof(float));
+    const Count maximum = std::min<Count>(std::sqrt(double(cells)), space.max_warps * 4);
+    std::vector<Tile> options;
+    for (Count edge = 8; edge <= maximum; edge += 8) {
+        const auto panel = machine::PanelStorage::cuda(edge, transpose);
+        if (panel.fixed_bytes > std::size_t(storage))
+            break;
+        const Count warps = edge / 4;
+        if (const auto tile = machine::emitted_tile(target, edge, edge, edge, 1, warps, panel))
+            options.push_back(*tile);
+    }
+    plans.consider(0, 0, 1, options);
+}
+
+void
+triton_products(
+    const occupancy::Limits& limits,
+    std::string_view dtype,
+    std::size_t lhs_panels,
+    ProductChoices& plans
+) {
+    // A direct tl.dot operates on power-of-two extents starting at 16.
+    // A target's representative WGMMA atom is not the scalar launch ABI.
+    constexpr Count grain = 16;
+    constexpr Count tail = Guard::tail_margin;
+    auto registers = kernels::builtin_gemm_policy().registers;
+    registers.fragment_k = occupancy::unbounded_registers;
+    const double element = kernels::emitted_element_bytes(dtype);
+    const auto layout = [&](std::size_t inputs) {
+        return kernels::ProductLayout{element * inputs, element, registers, 0, false, 0., element};
+    };
+    const ProductSpace single(limits, layout(1));
+    const ProductSpace pipeline(limits, layout(lhs_panels));
+
+    // A team's registers are invariant throughout its pipeline interval.
+    // Recompute residence only when shared allocation crosses a CTA cliff.
+    struct Range {
+        Count m, warps, stages, last{};
+        kernels::ProductWindow window;
+        double resident{1.}, occupancy{1.}, rate{};
+
+        Tile
+        at(const occupancy::Limits& limits, Count n, Count k, Count s) {
+            const double scratch = window.shared_bytes(s);
+            if (s > last) {
+                last = stages;
+                if (limits.supported) {
+                    const auto allocation = occupancy::evaluate(
+                        limits,
+                        {window.registers, warps * limits.warp_size, scratch}
+                    );
+                    resident = allocation.resident_ctas;
+                    occupancy = resident * warps / limits.max_warps;
+                    last = std::min<Count>(
+                        last,
+                        occupancy::shared_capacity(limits, allocation.resident_ctas)
+                            / window.stage_bytes
+                    );
+                }
+            }
+            return {
+                double(m),
+                double(n),
+                double(k),
+                rate,
+                scratch,
+                resident,
+                occupancy,
+                double(s),
+                double(warps)
+            };
+        }
+    };
+
+    std::vector<Range> ranges;
+    std::vector<Tile> options;
+    const auto axis = [tail](Count demand, Count cap) {
+        return kernels::bounded_doublings(grain, demand, std::min(tail, cap));
+    };
+    for (Count n : axis(plans.n, single.max_columns(grain, grain))) {
+        for (Count k : axis(plans.k, single.max_depth(grain, n))) {
+            const Count steps = plans.k ? 1 + (plans.k - 1) / k : 1 + (Guard::max_elements - 1) / k;
+            Count depth = 0;
+            ranges.clear();
+            options.clear();
+            for (Count m : axis(plans.m, single.max_rows(n, k))) {
+                const Count teams =
+                    std::min<Count>(single.capacity().warps, kernels::dot_warp_limit(m, n));
+                const double one_rate = machine::tile_efficiency(double(m) * n, k * element, false);
+                const double pipeline_rate =
+                    machine::tile_efficiency(double(m) * n, k * element, true);
+                for (Count warps = 1; warps <= teams; warps *= 2) {
+                    const auto window = single.window({m, n, k}, warps);
+                    if (!window.max_stages)
+                        continue;
+                    Range range{m, warps, std::min(window.max_stages, steps), 0, window};
+                    range.rate = one_rate;
+                    options.push_back(range.at(limits, n, k, 1));
+                    if (range.stages < 2)
+                        continue;
+                    if (lhs_panels > 1) {
+                        range.window = pipeline.window({m, n, k}, warps);
+                        range.stages = std::min(range.window.max_stages, steps);
+                        range.last = 0;
+                        if (range.stages < 2)
+                            continue;
+                    }
+                    // For a structural workload every pipelined point has
+                    // the same issue rate at fixed geometry. A longer pipe
+                    // can only raise scratch and reduce residency. Thus
+                    // the entire s>=2 frame is dominated by its first point.
+                    if (!plans.priced) {
+                        plans.candidates += range.stages - 2;
+                        range.stages = 2;
+                    }
+                    range.rate = pipeline_rate;
+                    ranges.push_back(range);
+                    depth = std::max(depth, range.stages);
+                }
+            }
+            plans.consider(n, k, 1, options);
+            // One frame fixes the three launch constants shared by all row
+            // buckets. Each team contributes exactly its feasible interval.
+            for (Count s = 2; s <= depth; ++s) {
+                options.clear();
+                for (Range& range : ranges)
+                    if (s <= range.stages)
+                        options.push_back(range.at(limits, n, k, s));
+                plans.consider(n, k, s, options);
+            }
+        }
+    }
 }
 } // namespace
 
@@ -155,11 +350,15 @@ fit_launch(
     std::string_view semantics,
     const machine::Target& target,
     bool prelude,
-    std::string_view* adjustment
+    std::string_view* adjustment,
+    std::span<const LaunchSample> workload,
+    LaunchSpace* domain,
+    std::size_t lhs_panels,
+    LaunchCache* cache
 ) {
     if (!target.constraints && !target.limits.warp_size && !(target.shared_bytes > 0))
         return {};
-    Guard guard = kernels::plan_kernel(program, backend, dtype, semantics, {});
+    Guard guard = kernels::kernel_requirements(program, backend, dtype, semantics);
     if (!guard.supported)
         return guard.reason;
     if (target.constraints) {
@@ -176,13 +375,97 @@ fit_launch(
         } else if (!vendor.empty() && vendor != "unknown" && vendor != "generic")
             return "target uses portable implementation";
     }
-    std::string_view first_limit;
-    std::string issue =
-        program.family == KernelFamily::Gemm
-            ? product(program, backend, target, guard, dtype, prelude, first_limit)
-            : vector_launch(program, backend, target, std::move(guard), first_limit);
-    if (adjustment && issue.empty())
-        *adjustment = first_limit;
+    const auto limits = launch_limits(target);
+    const auto capacity = occupancy::capacity(limits);
+    LaunchSpace derived{};
+    auto& space = domain ? *domain : derived;
+    space = {};
+    space.max_shared_bytes = capacity.shared_bytes;
+    space.max_warps = capacity.warps;
+    const bool product = program.family == KernelFamily::Gemm;
+    const bool open =
+        workload.empty() || std::ranges::any_of(workload, [product](const LaunchSample& s) {
+            return !s.m || !s.k || (product && !s.n);
+        });
+    space.scope = open ? "open" : workload.size() == 1 ? "shape" : "workload";
+    // Check the machine-wide per-thread ceiling separately from each
+    // geometry's modeled occupancy. PTXAS must receive the directive too:
+    // live register allocation can exceed a fragment-pressure estimate.
+    const auto ceiling = capacity.warps ? kernels::emitted_register_limit(limits, 1) : 0;
+    if (ceiling < 0) {
+        space.max_registers_per_thread = static_cast<int>(occupancy::register_capacity(limits, 1));
+        space.max_warps = 0;
+        return "CUDA compiler cannot enforce a register ceiling below the ABI minimum of "
+               + std::to_string(kernels::cuda_register_floor)
+               + " registers per thread";
+    }
+    space.max_registers_per_thread = static_cast<int>(ceiling);
+    const auto finish = [&](std::string issue) {
+        if (!issue.empty())
+            return issue;
+        auto& table = space.register_limits_by_warps;
+        const auto& buckets = product ? program.matrix.buckets : program.vector_buckets;
+        if (table.empty()) {
+            for (const auto& [bound, block, warps] : buckets) {
+                const int cap = static_cast<int>(kernels::emitted_register_limit(limits, warps));
+                if (cap != ceiling
+                    && std::ranges::find(table, std::pair{warps, cap}) == table.end())
+                    table.emplace_back(warps, cap);
+            }
+        }
+        program.register_limit = space.max_registers_per_thread;
+        program.register_limits_by_warps = table;
+        return issue;
+    };
+    if (!product) {
+        auto* slot =
+            cache && program.family == KernelFamily::Pointwise ? &cache->pointwise : nullptr;
+        if (slot && !slot->buckets.empty() && slot->backend == backend && slot->limits == limits) {
+            space.candidates = slot->candidates;
+            program.vector_buckets = slot->buckets;
+            if (adjustment)
+                *adjustment = slot->adjustment;
+            return finish({});
+        }
+        std::string_view reason;
+        auto issue = derive_vectors(program, backend, target, reason, space.candidates, workload);
+        if (slot && issue.empty())
+            *slot = {limits, backend, program.vector_buckets, space.candidates, reason};
+        if (adjustment)
+            *adjustment = reason;
+        return finish(std::move(issue));
+    }
+    LaunchCache::Selection* pending{};
+    if (cache) {
+        LaunchCache::Key key{
+            &target,
+            backend,
+            std::string(dtype),
+            program.transpose_b,
+            prelude ? lhs_panels : 1,
+            std::vector<LaunchSample>(workload.begin(), workload.end())
+        };
+        const auto [it, fresh] = cache->products.try_emplace(std::move(key));
+        if (!fresh) {
+            space = it->second.domain;
+            if (it->second.issue.empty())
+                program.matrix = it->second.matrix;
+            return finish(it->second.issue);
+        }
+        pending = &it->second;
+    }
+    ProductChoices plans(target, backend == Backend::Cuda || dtype == "fp32", workload);
+    if (backend == Backend::Cuda)
+        cuda_products(target, program.transpose_b, space, plans);
+    else
+        triton_products(limits, dtype, prelude ? lhs_panels : 1, plans);
+    space.candidates = plans.candidates;
+    std::string issue;
+    if (!plans.install(program))
+        issue = "No generated GEMM tile fits the target shared memory, registers and thread limits";
+    issue = finish(std::move(issue));
+    if (pending)
+        *pending = {program.matrix, space, issue};
     return issue;
 }
 } // namespace proofline::transformation

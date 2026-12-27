@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -42,18 +43,79 @@ emitted_element_bytes(std::string_view dtype) noexcept {
 // aliasing during redistribution of matrix accumulators.
 [[nodiscard]] int dot_warp_limit(std::int64_t rows, std::int64_t columns);
 
+// NVIDIA's ordinary 255-register ceiling is already enforced by the
+// backend. Emit an option only for a tighter machine or explicit request.
+// The allocator rounds a query to the feasible word grant. PTXAS raises
+// directives below its ABI floor; report that case rather than silently
+// weakening the request. Zero leaves codegen unmodified; -1 is unsupported.
+inline constexpr occupancy::Count cuda_register_floor = 24;
+inline constexpr occupancy::Count cuda_register_ceiling = 255;
+
+[[nodiscard]] inline occupancy::Limits
+compiler_limits(occupancy::Limits limits) {
+    if (limits.supported && limits.max_registers_per_thread >= cuda_register_floor) {
+        // The compiler can only promise the ABI floor, even for an
+        // arithmetic model with fewer live words. Invert that allocation
+        // before generating teams, including non-power-of-two CUDA CTAs.
+        const auto words = occupancy::allocated_registers(
+            cuda_register_floor,
+            limits.warp_size,
+            limits.register_quantum
+        );
+        const auto slots = limits.register_words / limits.partitions / words * limits.partitions;
+        const auto teams = std::min(limits.max_registers_per_cta / words, slots);
+        if (teams && teams < limits.max_threads / limits.warp_size)
+            limits.max_threads = teams * limits.warp_size;
+    }
+    return limits;
+}
+
+// SM70 through SM120 expose 64K 32-bit words over four partitions.
+// Compare the target's *effective* team grant against that of an ordinary
+// CUDA compiler, so a custom register file constrains only affected teams.
+[[nodiscard]] inline occupancy::Count
+emitted_register_limit(
+    const occupancy::Limits& limits,
+    occupancy::Count warps,
+    occupancy::Count max_registers = occupancy::unbounded_registers
+) {
+    if (!limits.supported)
+        return 0;
+    constexpr occupancy::Count words = 65536, partitions = 4, quantum = 256;
+    const bool explicit_limit =
+        std::min(max_registers, limits.max_registers_per_thread) < cuda_register_ceiling;
+    if (!explicit_limit
+        && limits.max_registers_per_cta >= words
+        && limits.register_words >= words
+        && limits.partitions == partitions
+        && limits.register_quantum == quantum)
+        return 0;
+    const auto ceiling = occupancy::register_capacity(limits, warps, 1, max_registers);
+    if (!explicit_limit) {
+        occupancy::Limits device = limits;
+        device.register_words = device.max_registers_per_cta = words;
+        device.partitions = partitions;
+        device.register_quantum = quantum;
+        device.max_registers_per_thread = cuda_register_ceiling;
+        if (ceiling >= occupancy::register_capacity(device, warps))
+            return 0;
+    }
+    return ceiling < cuda_register_floor ? -1 : ceiling;
+}
+
 // Keep a power-of-two warp team for a CUDA/Triton template. Backend register
 // pressure is unknown here; require at least one word per active thread.
 [[nodiscard]] int fit_warps(const occupancy::Limits& limits, int preferred);
 [[nodiscard]] int fit_triton_row_warps(const occupancy::Limits& limits, int preferred);
 
-// Each transposed FP32 tile adds one full bank cycle spread across its
-// rows. Pricing uses the dense orientation before physical maps are bound.
+// Match the emitter's integer pitch (TILE + 32/TILE) even for non-dyadic
+// tiles. Pricing uses the dense orientation before physical maps are bound.
 inline constexpr std::size_t cuda_gemm_bank_words = 32;
 
 [[nodiscard]] constexpr std::size_t
 cuda_gemm_shared_bytes(std::size_t block, bool transpose_b, bool transpose_a = false) {
-    return sizeof(float) * (2 * block * block + cuda_gemm_bank_words * (transpose_a + transpose_b));
+    const std::size_t extra = block ? cuda_gemm_bank_words / block : 0;
+    return sizeof(float) * block * (2 * block + extra * (transpose_a + transpose_b));
 }
 
 // For generated matrix schedules the reduction panel and register tile
@@ -105,6 +167,7 @@ struct KernelSpec {
     std::vector<std::size_t> normalized_shape{};
     MatrixSchedule matrix{};
     std::vector<LaunchBucket> vector_buckets{};
+    bool transpose_b{};
 };
 
 // Empty means the last dimension of the live input. A specified suffix
@@ -120,7 +183,8 @@ struct Guard {
     int min_sm{};
     // Reserve room for masked tails up to the widest tile before the
     // signed 32-bit pointer offset limit.
-    static constexpr std::int64_t max_elements = (std::int64_t{1} << 31) - 8192;
+    static constexpr int tail_margin = 8192;
+    static constexpr std::int64_t max_elements = (std::int64_t{1} << 31) - tail_margin;
     std::vector<LaunchBucket> buckets;
 };
 

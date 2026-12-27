@@ -87,11 +87,68 @@ assert "torch" not in sys.modules and "triton" not in sys.modules
     assert replay["target"]["constraint_revision"] == target["revision"]
     assert replay["target"]["limits"]["shared_bytes_per_cta"] == 16 * 1024
     assert baseline["target"]["peak_flops"] == replay["target"]["peak_flops"]
-    assert b"num_stages=3," in full and b"num_stages=2," in reduced
-    (cut,) = replay["functions"][0]["gpu_choices"]
-    selected: Record = next(row for row in cut["alternatives"] if row["name"] == "fuse")
-    assert selected["cost"]["scratch"] == 16 * 1024
-    assert selected["launches"][0]["schedule"]["adjustment"] == "smem_cta_limit"
+
+    def product(plan: Record, helper: bytes) -> Record:
+        (cut,) = plan["functions"][0]["gpu_choices"]
+        fused: Record = next(
+            row for row in cut["alternatives"] if row["name"] == "fuse"
+        )
+        (launch,) = fused["launches"]
+        schedule: Record = launch["schedule"]
+        rows: int = next(b["block"] for b in schedule["buckets"] if b["limit"] >= 256)
+        depth: int = schedule["depth"]
+        columns: int = schedule["columns"]
+        stages: int = schedule["stages"]
+        shared: int = 4 * max((rows + columns) * depth * stages, rows * columns)
+        assert schedule["domain"]["scope"] == "shape"
+        assert (
+            fused["cost"]["scratch"] == shared <= schedule["domain"]["max_shared_bytes"]
+        )
+        assert f"tl.cdiv(k, {depth})".encode() in helper
+        assert f"tl.cdiv(n, {columns})".encode() in helper
+        assert f"num_stages={stages},".encode() in helper
+        return schedule
+
+    wide: Record = product(baseline, full)
+    tight: Record = product(replay, reduced)
+    assert wide["domain"]["candidates"] > tight["domain"]["candidates"] > 0
+    assert tight["domain"]["max_shared_bytes"] == 16 * 1024
+    assert wide != tight and full != reduced
+
+    # Inspect the same pipeline in a second query. The physical change
+    # happens before ranking, and the saved environment needs no TOML.
+    gemm: tuple[str, ...] = (
+        "schedule",
+        "gemm",
+        "--m",
+        "256",
+        "--n",
+        "64",
+        "--k",
+        "1024",
+        "--dtype",
+        "fp32",
+        "--inspect",
+        "32",
+        "32",
+        "32",
+        "4",
+        "--top-k",
+        "1",
+    )
+    a: Record = run(*gemm, "--gpu", "h100")
+    b: Record = run(*gemm, "--constraints", "gpu.json")
+    assert a["n_candidates_evaluated"] > b["n_candidates_evaluated"] > 0
+    assert a["domain"]["panels"] > b["domain"]["panels"]
+    assert (
+        a["domain"]["slice"]["stage_bytes"]
+        == b["domain"]["slice"]["stage_bytes"]
+        == 8256
+    )
+    assert a["domain"]["slice"]["stages"] == list(range(1, 29))
+    assert b["domain"]["slice"]["stages"] == [1]
+    assert b["constraint_revision"] == replay["target"]["constraint_revision"]
+    assert b["domain"]["priced"] < b["n_feasible"]
 
 
 def test_profile_probes_and_named_configuration_describe_the_same_device(

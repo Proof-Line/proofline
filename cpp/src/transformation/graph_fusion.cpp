@@ -325,7 +325,7 @@ class Partition {
     valid(const KernelProgram& program, Id first, std::string_view dtype) const {
         const auto dims = kernel_shape(operand_type(terms_, first), program);
         return dims
-               && kernels::plan_kernel(
+               && kernels::kernel_requirements(
                       program,
                       options_.backend,
                       dtype,

@@ -251,7 +251,8 @@ eval_step(const CalibratedProfile& model, const StepDemand& st) {
 
     const std::array<double, 3> body_terms{tc, tm, ts};
     const double tb = lp_norm(body_terms, model.p_cm);
-    const double launch_scaled = a_launch * std::max(0.0, st.launches) * std::max(0.0, st.launch_base_us);
+    const double launch_scaled =
+        a_launch * std::max(0.0, st.launches) * std::max(0.0, st.launch_base_us);
     const double wrap = std::max(0.0, st.triton_wrapper_us);
     const double red = std::max(0.0, st.t_reduction_us);
 

@@ -91,9 +91,10 @@ private:
 [[nodiscard]] resources::MemoryHierarchy resolved_hierarchy(const Target& target);
 [[nodiscard]] calibration::CalibratedProfile resolved_calibration(const Target& target);
 
-// An emission-only client needs the local allocation domain, but no price
-// book, memory hierarchy or quotes for additional arithmetic formats.
-[[nodiscard]] Target launch_target(const resources::ConstraintIR&, std::string_view dtype);
+// A launch search needs physical rates and the local allocation domain,
+// while a source study also prices intermediate formats and cache tiers.
+[[nodiscard]] Target
+launch_target(const resources::ConstraintIR&, std::string_view dtype, bool eager = false);
 [[nodiscard]] Target
 from_constraints(const resources::ConstraintIR&, std::string_view dtype, bool eager = false);
 [[nodiscard]] Target

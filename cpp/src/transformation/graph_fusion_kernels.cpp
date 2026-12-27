@@ -14,6 +14,42 @@
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
+namespace {
+LaunchSample
+sample(const Kernel& kernel, const Terms& terms, const BoundTypes* bound = nullptr) {
+    const auto type = [&](Id id) -> const semantics::ValueType& {
+        return bound ? bound->type(id) : operand_type(terms, id);
+    };
+    const auto& program = kernel.program;
+    LaunchSample result{};
+    const auto& input = type(kernel.inputs.front()).shape;
+    if (input && !input->empty()) {
+        result.m = 1;
+        const auto axes = std::max<std::size_t>(1, program.normalized_shape.size());
+        for (std::size_t i = 0; i + axes < input->size(); ++i) {
+            const auto dim = machine::extent((*input)[i]);
+            if (!dim || result.m > kernels::Guard::max_elements / dim) {
+                result.m = 0;
+                break;
+            }
+            result.m *= dim;
+        }
+        result.k = program.width().value_or(machine::extent(input->back()));
+    }
+    if (program.family == kernels::KernelFamily::Gemm) {
+        const Id right = kernel.inputs[kernel.inputs.size() - 1 - program.bias];
+        const auto& weight = type(right).shape;
+        if (weight && weight->size() == 2) {
+            const bool transposed = program.transpose_b || kernel.prepared_weight.has_value();
+            result.n = machine::extent((*weight)[transposed ? 0 : 1]);
+            if (!result.k)
+                result.k = machine::extent((*weight)[transposed ? 1 : 0]);
+        }
+    }
+    return result;
+}
+} // namespace
+
 bool
 fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) {
     if (!options.target)
@@ -24,6 +60,23 @@ fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) 
             continue;
         const auto dtype = kernel.effective_dtype(options.dtype);
         const auto numerics = contract(options.numerics);
+        const LaunchSample local = sample(kernel, terms);
+        std::vector<LaunchSample> visits;
+        if (!options.visits.empty()
+            && (!local.m
+                || !local.k
+                || (kernel.program.family == kernels::KernelFamily::Gemm && !local.n))) {
+            BoundTypes bound(terms, kernel.members);
+            for (const auto& visit : options.visits) {
+                if (!visit.count)
+                    continue;
+                bound.specialize(visit);
+                LaunchSample& shape = visits.emplace_back(sample(kernel, terms, &bound));
+                shape.weight = static_cast<double>(visit.count);
+            }
+        }
+        const std::span<const LaunchSample> workload =
+            visits.empty() ? std::span<const LaunchSample>(&local, 1) : visits;
         std::string issue = fit_launch(
             kernel.program,
             options.backend,
@@ -31,7 +84,11 @@ fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) 
             numerics,
             *options.target,
             launch.prelude.has_value(),
-            &launch.adjustment
+            &launch.adjustment,
+            workload,
+            &launch.domain,
+            launch.prelude ? launch.prelude->input_count : 1,
+            options.launches
         );
         if (issue.empty()
             && options.backend == kernels::Backend::Cuda
@@ -62,18 +119,18 @@ schedule_product(Kernel& kernel, const Terms& terms, const Options& options, boo
     if (options.backend != kernels::Backend::Triton
         || program.family != kernels::KernelFamily::Gemm)
         return;
-    const Id right = kernel.inputs[kernel.inputs.size() - 1 - program.bias];
-    const auto& shape = operand_type(terms, right).shape;
-    // The logical operand of a prepared projection is still [N,K]. Its
-    // physical snapshot is [K,N] and follows the ordinary row-major path.
-    const bool source_transposed = program.transpose_b || kernel.prepared_weight.has_value();
-    const std::size_t n =
-        shape && shape->size() == 2 ? machine::extent((*shape)[source_transposed ? 0 : 1]) : 0;
+    // Portable structural queries retain their historical shape heuristic.
+    // Physical queries construct the legal domain once per launch below.
+    if (options.target
+        && (options.target->constraints
+            || options.target->limits.warp_size
+            || options.target->shared_bytes > 0))
+        return;
+    const LaunchSample shape = sample(kernel, terms);
     const auto left = machine::projection_matrix(operand_type(terms, kernel.inputs.front()));
-    const std::size_t m = left ? left->rows : 0;
     program.matrix = kernels::MatrixSchedule::triton(
-        m,
-        n,
+        left ? left->rows : 0,
+        shape.n,
         kernel.effective_dtype(options.dtype),
         program.transpose_b,
         prelude

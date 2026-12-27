@@ -2,6 +2,7 @@
 
 #include "proofline/kernels/emission.hpp"
 #include "proofline/semantics/linkage.hpp"
+#include "proofline/transformation/launch_fit.hpp"
 #include "proofline/transformation/machine_plan.hpp"
 #include "proofline/transformation/tensor_ir.hpp"
 
@@ -51,6 +52,7 @@ struct Launch {
     std::optional<kernels::KernelProgram> prelude{};
     // Static name of the first resource that displaced the preferred launch.
     std::string_view adjustment{};
+    LaunchSpace domain{};
 };
 
 enum class Strategy {
@@ -163,6 +165,7 @@ struct Options {
     bool explicit_dtype{};
     const machine::FormatTargets* formats{};
     bool training{};
+    LaunchCache* launches{};
 
     // Rebind price channels as well as storage width on a dtype transition.
     [[nodiscard]] Options for_dtype(std::string_view) const;

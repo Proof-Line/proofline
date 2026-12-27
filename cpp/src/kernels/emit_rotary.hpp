@@ -21,6 +21,7 @@ struct RotaryAxes {
     const std::string& shared_key,
     Backend backend,
     bool direct,
-    const std::optional<RotaryAxes>& axes = {}
+    const std::optional<RotaryAxes>& axes = {},
+    std::span<const LaunchBucket> tiles = {}
 );
 } // namespace proofline::kernels::emission

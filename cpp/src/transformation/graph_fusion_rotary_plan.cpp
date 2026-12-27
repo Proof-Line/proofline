@@ -53,7 +53,7 @@ append_rotary(
         const auto dtype =
             arithmetic_dtype(terms, options, pattern.outputs.front(), pattern.inputs);
         const Options local = options.for_dtype(dtype);
-        const auto guard = kernels::plan_kernel(
+        const auto guard = kernels::kernel_requirements(
             program,
             local.backend,
             local.dtype,

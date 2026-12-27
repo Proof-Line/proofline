@@ -1,5 +1,6 @@
 #include "proofline/transformation/deployment_analysis.hpp"
 #include "deployment_calls.hpp"
+#include "launch_cache.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -232,9 +233,11 @@ Analysis::Analysis(
     plans.clear();
     graph_plans = &plans;
     const machine::Target unpriced;
+    LaunchCache launches;
     for (const tensor_ir::Function& fn : optimized.functions) {
         facts_->procedures[fn.symbol].tensor = &fn;
-        const graph_fusion::Options query = this->options(fn.symbol);
+        graph_fusion::Options query = this->options(fn.symbol);
+        query.launches = &launches;
         auto& choices = plans.emplace(fn.symbol, graph_fusion::plan(fn, query)).first->second;
         for (graph_fusion::Choice& choice : choices) {
             if (!choice.alternatives.empty())

@@ -191,25 +191,25 @@ select_order() {
     assert((more.blocks[0].instructions[3].term.inputs == std::vector<semantics::Id>{2, 4}));
 
     // Same definition, same matrix, different contraction widths.
-    assert(layer(target, 2708, 2708, 1433, 16).edits.size() == 1);
-    const auto narrow = layer(target, 2708, 2708, 16, 7);
+    assert(layer(target, 2708, 32, 1433, 16).edits.size() == 1);
+    const auto narrow = layer(target, 2708, 32, 16, 7);
     assert(narrow.edits.empty());
     assert(narrow.decisions[0].variants[1].cost.work < narrow.decisions[0].variants[0].cost.work);
 
     const std::string site = "Layer.forward:5";
     target.measurements[site] = {{"original", 10.}, {"work", 14.}};
-    assert(layer(target, 2708, 2708, 1433, 16).edits.empty());
-    const std::string narrow_key = site + "@2708,2708,16,7";
+    assert(layer(target, 2708, 32, 1433, 16).edits.empty());
+    const std::string narrow_key = site + "@2708,32,16,7";
     target.measurements[narrow_key] = {{"original", 10.}, {"work", 7.}};
-    auto changed = layer(target, 2708, 2708, 16, 7);
+    auto changed = layer(target, 2708, 32, 16, 7);
     assert(changed.edits.size() == 1 && changed.decisions.at(0).site == narrow_key);
     target.measurements[site] = {{"original", 10.}, {"tiled", 11.}};
     assert(layer(target, 32, 4096, 1024, 32).edits.empty());
 
     Target observed;
     observed.measurements[narrow_key] = {{"original", 10.}, {"work", 14.}};
-    assert(layer(observed, 2708, 2708, 16, 7).edits.empty());
-    assert(layer(observed, 2708, 2708, 1433, 16).edits.size() == 1);
+    assert(layer(observed, 2708, 32, 16, 7).edits.empty());
+    assert(layer(observed, 2708, 32, 1433, 16).edits.size() == 1);
     observed.measurements[site] = {{"original", 10.}, {"alternate", 6.}};
     assert(layer(observed, 32, 4096, 1024, 32).edits.size() == 1);
 }

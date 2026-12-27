@@ -35,7 +35,7 @@ constexpr std::array<LaunchBucket, 10> reductions{{
     {1024, 1024, 4},
     {2048, 2048, 8},
     {4096, 4096, 8},
-    {8192, 8192, 8},
+    {Guard::tail_margin, Guard::tail_margin, 8},
 }};
 
 // Each warp needs a distinct 16x8 output fragment. On a 16x16 product,
@@ -110,27 +110,20 @@ int
 fit_warps(const occupancy::Limits& limits, int preferred) {
     if (preferred <= 0)
         return 0;
-    int warps = static_cast<int>(std::bit_floor(static_cast<unsigned>(preferred)));
-    if (limits.warp_size)
-        while (warps
-               && (warps > limits.max_threads / limits.warp_size
-                   || occupancy::evaluate(limits, {1, limits.warp_size * warps, 0.}).infeasible))
-            warps /= 2;
-    return warps;
+    const auto ceiling =
+        limits.warp_size ? std::min<occupancy::Count>(preferred, occupancy::capacity(limits).warps)
+                         : preferred;
+    return static_cast<int>(std::bit_floor(static_cast<unsigned>(ceiling)));
 }
 
 int
 fit_triton_row_warps(const occupancy::Limits& limits, int preferred) {
-    int warps = fit_warps(limits, preferred);
-    if (limits.warp_size)
-        while (warps > 1
-               && occupancy::evaluate(
-                      limits,
-                      {1, limits.warp_size * warps, double(triton_row_shared_bytes(warps))}
-               )
-                      .infeasible)
-            warps /= 2;
-    return warps;
+    if (!limits.warp_size || preferred <= 0)
+        return fit_warps(limits, preferred);
+    const auto capacity = occupancy::capacity(limits);
+    const auto partials = std::max<occupancy::Count>(1, capacity.shared_bytes / sizeof(float));
+    const auto ceiling = std::min<occupancy::Count>({preferred, partials, capacity.warps});
+    return static_cast<int>(std::bit_floor(static_cast<unsigned>(ceiling)));
 }
 
 MatrixSchedule
@@ -319,7 +312,15 @@ struct LaunchRequest {
 
 template <typename Program>
 Guard
-plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Program& program) {
+plan(
+    const LaunchRequest& spec,
+    std::span<const std::int64_t> shape,
+    const Program& program,
+    bool requirements_only = false
+) {
+    if constexpr (requires { program.approx_sfu; })
+        if (program.approx_sfu && spec.semantics != "numerical")
+            return unsupported("SFU polynomial approximation requires numerical semantics");
     if (spec.dtype != "fp32" && spec.dtype != "fp16" && spec.dtype != "bf16")
         return unsupported("Unsupported kernel precision: " + std::string(spec.dtype));
 
@@ -343,23 +344,22 @@ plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Progr
     }
 
     std::int64_t extent;
-    std::span<const LaunchBucket> table;
-    const std::span<const LaunchBucket> fitted =
-        spec.family == KernelFamily::Gemm ? program.matrix.buckets : program.vector_buckets;
+    const std::span<const LaunchBucket> fitted = requirements_only ? std::span<const LaunchBucket>{}
+                                                 : spec.family == KernelFamily::Gemm
+                                                     ? program.matrix.buckets
+                                                     : program.vector_buckets;
     Guard guard;
     if (spec.family == KernelFamily::Pointwise) {
         if (spec.empty)
             return unsupported("Pointwise expressions require at least one operation");
-        table = pointwise;
         extent = elements;
     } else if (
         spec.family == KernelFamily::Softmax
         || spec.family == KernelFamily::RmsNorm
         || spec.family == KernelFamily::LayerNorm
     ) {
-        table = reductions;
         guard.max_width =
-            static_cast<int>(std::get<0>(fitted.empty() ? reductions.back() : fitted.back()));
+            fitted.empty() ? Guard::tail_margin : static_cast<int>(std::get<0>(fitted.back()));
         extent = shape.empty() ? guard.max_width : shape.back();
         const auto& suffix = program.normalized_shape;
         if (!suffix.empty()) {
@@ -380,10 +380,6 @@ plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Progr
         if (extent > guard.max_width)
             return unsupported("Row exceeds the single-block reduction width");
     } else if (spec.family == KernelFamily::Gemm) {
-        if (spec.backend == Backend::Cuda)
-            table = products;
-        else
-            table = triton_products;
         // A shared right operand makes every leading left axis part of M;
         // a vector contributes one row. The mm overload adds its own rank.
         extent = shape.empty() ? largest : elements / shape.back();
@@ -401,8 +397,19 @@ plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Progr
 
     guard.supported = true;
     guard.min_sm = spec.dtype == "bf16" ? 80 : 70;
-    if (!fitted.empty())
-        table = fitted;
+    if (requirements_only)
+        return guard;
+    std::span<const LaunchBucket> table = fitted;
+    if (table.empty()) {
+        if (spec.family == KernelFamily::Pointwise)
+            table = pointwise;
+        else if (spec.family != KernelFamily::Gemm)
+            table = reductions;
+        else if (spec.backend == Backend::Cuda)
+            table = products;
+        else
+            table = triton_products;
+    }
     guard.buckets.assign(table.begin(), table.end());
     // A single warp reduces short Triton rows with shuffles alone. CUDA
     // uses a separate shared-memory reduction tree and launch geometry.
@@ -448,6 +455,22 @@ plan_kernel(const KernelSpec& spec, std::span<const std::int64_t> shape) {
 }
 
 Guard
+kernel_requirements(
+    const KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    std::span<const std::int64_t> shape
+) {
+    return plan(
+        {program.family, backend, dtype, semantics, program.program.empty()},
+        shape,
+        program,
+        true
+    );
+}
+
+Guard
 plan_kernel(
     const KernelProgram& program,
     Backend backend,
@@ -455,8 +478,6 @@ plan_kernel(
     std::string_view semantics,
     std::span<const std::int64_t> shape
 ) {
-    if (program.approx_sfu && semantics != "numerical")
-        return unsupported("SFU polynomial approximation requires numerical semantics");
     return plan(
         {program.family, backend, dtype, semantics, program.program.empty()},
         shape,

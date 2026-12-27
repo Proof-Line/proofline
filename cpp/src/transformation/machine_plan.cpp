@@ -117,28 +117,23 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
     return from_constraints(resources::ConstraintIR(profile), dtype, eager);
 }
 
+namespace {
 Target
-launch_target(const resources::ConstraintIR& constraints, std::string_view dtype) {
+physical_target(
+    const resources::ConstraintIR& constraints,
+    std::string_view spelling,
+    std::string_view format,
+    bool eager
+) {
     const auto& profile = constraints.profile();
-    const auto format = semantics::element_name(dtype.empty() ? "fp32" : dtype);
+    const auto& device = profile.device();
+    const auto& arch = constraints.architecture();
     Target target;
     target.constraints = constraints;
     target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
     target.limits = constraints.limits();
     target.shared_bytes =
         target.limits.smem_per_sm > 0 ? target.limits.smem_per_sm : profile.device().shared_bytes;
-    return target;
-}
-
-Target
-from_constraints(const resources::ConstraintIR& constraints, std::string_view dtype, bool eager) {
-    const auto& profile = constraints.profile();
-    const auto& device = profile.device();
-    const auto& arch = constraints.architecture();
-    const std::string_view spelling = dtype.empty() ? "fp32" : dtype;
-    const std::string canonical = constraints.canonical_format(spelling);
-    const std::string format(semantics::element_name(canonical));
-    Target target = launch_target(constraints, format);
     target.peak_flops = profile.peak_flops(format);
     target.bandwidth = profile.bandwidth();
     target.launch_us = (eager ? profile.eager_seconds() : profile.graph_seconds()) * 1e6;
@@ -151,6 +146,26 @@ from_constraints(const resources::ConstraintIR& constraints, std::string_view dt
     // The ISA may distinguish two spellings with the same quote and width.
     target.atom = constraints.instruction(spelling).atom;
     target.dram_seconds = arch.est_dram_latency_ns * 1e-9;
+    target.eager = eager;
+    return target;
+}
+} // namespace
+
+Target
+launch_target(const resources::ConstraintIR& constraints, std::string_view dtype, bool eager) {
+    const std::string_view spelling = dtype.empty() ? "fp32" : dtype;
+    const auto canonical = constraints.canonical_format(spelling);
+    return physical_target(constraints, spelling, semantics::element_name(canonical), eager);
+}
+
+Target
+from_constraints(const resources::ConstraintIR& constraints, std::string_view dtype, bool eager) {
+    const auto& profile = constraints.profile();
+    const auto& device = profile.device();
+    const std::string_view spelling = dtype.empty() ? "fp32" : dtype;
+    const std::string canonical = constraints.canonical_format(spelling);
+    const std::string format(semantics::element_name(canonical));
+    Target target = physical_target(constraints, spelling, format, eager);
     target.memory_hierarchy = profile.memory_hierarchy(false);
     target.explicit_hierarchy = !device.memory_tiers.empty();
     target.formats.emplace(format, Rate{target.peak_flops, target.element_bytes, target.atom});
@@ -169,7 +184,6 @@ from_constraints(const resources::ConstraintIR& constraints, std::string_view dt
     }
     target.q_half_bytes = std::max(0., device.q_half_bytes);
     target.ktier_model = target.q_half_bytes > 0.;
-    target.eager = eager;
     return target;
 }
 

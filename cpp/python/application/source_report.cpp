@@ -811,6 +811,12 @@ launches(std::ostream& out, const fusion::Candidate& candidate) {
         }
         if (!launch.adjustment.empty())
             out << "; adjusted for " << launch.adjustment;
+        if (!launch.domain.scope.empty())
+            out << "; domain=" << launch.domain.scope << ":" << launch.domain.candidates;
+        if (launch.domain.max_registers_per_thread)
+            out << "; max_registers_per_thread=" << launch.domain.max_registers_per_thread;
+        for (const auto& [warps, cap] : launch.domain.register_limits_by_warps)
+            out << "; " << warps << " warps: max_registers_per_thread=" << cap;
         out << '\n';
     }
 }

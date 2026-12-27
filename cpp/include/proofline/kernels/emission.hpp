@@ -98,6 +98,10 @@ struct KernelProgram {
     // Physical pointwise/reduction launches. Products carry their geometry
     // in matrix. Empty tables select the target-independent defaults.
     std::vector<LaunchBucket> vector_buckets{};
+    // Explicit NVIDIA register ceilings are backend directives; ordinary
+    // targets leave allocation decisions with the compiler.
+    int register_limit{};
+    std::vector<std::pair<int, int>> register_limits_by_warps{};
 
     bool operator==(const KernelProgram&) const = default;
 
@@ -158,6 +162,15 @@ has_sfu_approx_ops(const KernelProgram& program) noexcept {
 void check_program(const KernelProgram& program);
 // Target policy on a typed program. Planning does not need to serialize the
 // instructions as KernelSpec strings and reparse them for each shape.
+// Check the emitter and arithmetic contract before deriving a physical
+// launch. Geometry belongs to the target, not to this eligibility check.
+[[nodiscard]] Guard kernel_requirements(
+    const KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    std::span<const std::int64_t> shape = {}
+);
 [[nodiscard]] Guard plan_kernel(
     const KernelProgram& program,
     Backend backend,

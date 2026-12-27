@@ -461,7 +461,8 @@ triton_autograd(
     const std::string& key,
     bool dynamic_epsilon,
     LaunchMode mode,
-    std::optional<std::size_t> fixed_width
+    std::optional<std::size_t> fixed_width,
+    std::span<const LaunchBucket> tiles
 ) {
     if (!supports_autograd(kernel))
         throw std::invalid_argument("Kernel program does not support fused Triton autograd");
@@ -793,8 +794,10 @@ triton_autograd(
         source += ", width";
     if (is_norm)
         source += ", eps, SAVE_STATS=False";
-    source += ", BLOCK=block, num_warps=warps, enable_fp_fusion=False)\n"
-              "    return out\n";
+    source += ", BLOCK=block, "
+              + triton_team(kernel)
+              + ", enable_fp_fusion=False)\n"
+                "    return out\n";
 
     // torch.autograd.Function subclass
     source += "\n\nclass _Autograd_" + key + "(torch.autograd.Function):\n"
@@ -830,7 +833,7 @@ triton_autograd(
         source += ", width";
     if (is_norm)
         source += ", eps, SAVE_STATS=True";
-    source += ", BLOCK=block, num_warps=warps, enable_fp_fusion=False)\n";
+    source += ", BLOCK=block, " + triton_team(kernel) + ", enable_fp_fusion=False)\n";
 
     // Minimal saved tensors
     std::string saved_list;
@@ -1007,7 +1010,7 @@ triton_autograd(
         if (has_bias)
             add_arg("NEED_BIAS=need_bias");
         add_arg("BLOCK=block");
-        add_arg("num_warps=warps");
+        add_arg(triton_team(kernel));
         add_arg("enable_fp_fusion=False");
         bwd_call += ")";
 
@@ -1049,9 +1052,15 @@ triton_autograd(
                     "    out: torch.Tensor = _run_" + key + "(args, block, warps)\n"
                     "    return out, lambda values: _run_" + key + "(values, block, warps)\n";
     } else {
-        source += "\n\ndef _launch_" + key + "(args: " + args_type
-                  + ", block: int, warps: int) -> torch.Tensor:\n"
-                    "    return _run_" + key + "(args, block, warps)\n";
+        source += "\n\ndef _launch_" + key + "(args: " + args_type;
+        if (tiles.empty())
+            source += ", block: int, warps: int";
+        source += ") -> torch.Tensor:\n";
+        if (!tiles.empty())
+            source += "    size: int = args[0].numel()\n    block, warps = "
+                      + launch_tile(tiles, "size")
+                      + "\n";
+        source += "    return _run_" + key + "(args, block, warps)\n";
     }
     return source;
 }

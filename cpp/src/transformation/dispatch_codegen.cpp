@@ -1,8 +1,8 @@
 #include "dispatch_codegen.hpp"
 #include "dispatch_specialization.hpp"
-#include "machine_tiles.hpp"
 #include "proofline/semantics/source_map.hpp"
 #include "source_text.hpp"
+#include "vector_domain.hpp"
 #include "weights.hpp"
 
 #include <algorithm>
@@ -172,24 +172,25 @@ class Emitter {
         if (backend == kernels::Backend::Cuda
             && call.program.family == KernelFamily::Gemm
             && !call.maps.empty()
-            && ctx.target) {
+            && ctx.target
+            && (ctx.target->limits.warp_size || ctx.target->shared_bytes > 0.)) {
             // After stride folding either load can transpose in shared
             // memory. The original tile fits with its logical RHS padding.
             // Extra bank padding is optional; the workgroup bound is not.
-            unsigned& pads = call.product.padded_panels;
-            const int edge = call.tile.block;
-            while (pads > static_cast<unsigned>(call.program.transpose_b)
-                   && !machine::tile_issue(
-                           *ctx.target,
-                           edge,
-                           edge,
-                           edge,
-                           1,
-                           call.tile.warps,
-                           machine::PanelStorage::cuda(edge, true, pads == 2)
-                   )
-                           .empty())
-                --pads;
+            auto& pads = call.product.padded_panels;
+            const auto capacity = occupancy::capacity(launch_limits(*ctx.target));
+            const auto room = static_cast<std::size_t>(capacity.shared_bytes);
+            const auto reserve = [&](std::size_t edge) {
+                const auto dense = kernels::cuda_gemm_shared_bytes(edge, false);
+                const auto extra = kernels::cuda_gemm_shared_bytes(edge, true) - dense;
+                if (extra)
+                    pads = std::min<std::size_t>(pads, room > dense ? (room - dense) / extra : 0);
+            };
+            if (call.tile.dynamic) {
+                for (const auto& [limit, edge, warps] : site.guard.buckets)
+                    reserve(edge);
+            } else
+                reserve(call.tile.block);
             if (pads < 2)
                 folded(site.key + ".padding_limit=" + to_string(pads));
         }
@@ -807,9 +808,10 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
                 if (call.tile.dynamic)
                     py.line(
                         "block0, warps0 = "
-                        + kernels::emission::product_tile(
+                        + kernels::emission::launch_tile(
                             call.site().guard.buckets,
-                            "x0.numel() // x0.shape[-1]"
+                            call.program.family == KernelFamily::Gemm ? "x0.numel() // x0.shape[-1]"
+                                                                      : "x0.numel()"
                         )
                     );
                 observe(0, false);

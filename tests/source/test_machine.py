@@ -279,6 +279,37 @@ class Project(nn.Module):
         assert "step(a,b) @ c" in unpressured.read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("model", ["legacy", "ktier"])
+def test_adaptive_chain_prices_the_same_physical_domain_as_static(
+    tmp_path: Path, model: str
+) -> None:
+    torch: Any = pytest.importorskip("torch")
+    # These tails put the two orders on opposite sides of a whole cache
+    # transfer segment. A continuous traffic approximation reverses both.
+    options: dict[str, Any] = {
+        "gpu": "h100",
+        "cost_model": model,
+        "profile": {
+            "sms": 5,
+            "cache_bytes": 4096,
+            "shared_bytes": 9301,
+            "bandwidth": 1e11,
+        },
+    }
+    _, dynamic = _compile(tmp_path / "adaptive", None, dispatch="adaptive", **options)
+    deployed: Any = runpy.run_path(str(dynamic))["Project"]()
+    rng: Any = torch.Generator().manual_seed(593)
+    for m, k, n, p in ((130, 42, 27, 39), (46, 186, 152, 46)):
+        shapes: dict[str, list[int]] = {"x": [m, k], "a": [k, n], "b": [n, p]}
+        static, _ = _compile(tmp_path / str(m), shapes, **options)
+        left: bool = static["decisions"][0]["selected"] == "original"
+        if model == "legacy":
+            assert left == (m == 130)
+        x, a, b = [torch.randn(*dims, generator=rng) for dims in shapes.values()]
+        expected: Any = (x @ a) @ b if left else x @ (a @ b)
+        torch.testing.assert_close(deployed(x, a, b), expected, atol=0, rtol=0)
+
+
 def test_shape_only_dispatch_uses_paired_peaks_in_the_published_model(
     tmp_path: Path,
 ) -> None:

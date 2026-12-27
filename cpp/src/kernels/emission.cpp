@@ -163,6 +163,31 @@ linear_offset(const InputMap& map, std::size_t rank, Backend backend, std::strin
 Addressing::Addressing(std::span<const InputMap> inputs, const InputMap& result)
     : ports(inputs),
       output(result) {
+    // Axes are aligned from the right. Repeated axes have zero stride;
+    // a live singleton may occur at any position in a symbolic operand.
+    for (std::size_t port = 0; port < ports.size(); ++port) {
+        const auto tensor = "args[" + std::to_string(port) + "]";
+        const auto& axes = ports[port].broadcast;
+        for (std::size_t i = 0; i < axes.size(); ++i) {
+            const auto axis = std::to_string(i + 1);
+            const auto key = std::to_string(port) + "_" + axis;
+            if (!axes[i].extent)
+                broadcast_parameters.emplace_back("size_" + key, "args[0].shape[-" + axis + "]");
+            if (!axes[i].repeated)
+                broadcast_parameters.emplace_back(
+                    "stride_" + key,
+                    "0 if "
+                        + tensor
+                        + ".shape[-"
+                        + axis
+                        + "] == 1 else "
+                        + tensor
+                        + ".stride(-"
+                        + axis
+                        + ")"
+                );
+        }
+    }
     // Pointwise operations and row reductions share one output domain.
     // Matrix launch geometry is determined by the two factors instead.
     const InputMap* domain = &output;
@@ -185,6 +210,22 @@ Addressing::Addressing(std::span<const InputMap> inputs, const InputMap& result)
 std::string
 Addressing::offset(std::size_t port, Backend backend, std::string_view linear) const {
     const InputMap& map = ports[port];
+    if (!map.broadcast.empty()) {
+        std::string sum;
+        std::string index(linear);
+        for (std::size_t i = 0; i < map.broadcast.size(); ++i) {
+            const auto& axis = map.broadcast[i];
+            const auto key = std::to_string(port) + "_" + std::to_string(i + 1);
+            const auto width = axis.extent ? std::to_string(axis.extent) : "size_" + key;
+            if (!axis.repeated) {
+                if (!sum.empty())
+                    sum += " + ";
+                sum += "(" + index + " % " + width + ") * stride_" + key;
+            }
+            index = "(" + index + (backend == Backend::Cuda ? " / " : " // ") + width + ")";
+        }
+        return sum;
+    }
     return linear_offset(map, map.shape.size(), backend, linear);
 }
 
@@ -210,15 +251,15 @@ Addressing::matrix(
 }
 
 std::string
-product_tile(std::span<const LaunchBucket> tiles, const std::string& rows) {
-    // Keep the final bucket unconditional: a masked product can cover any
-    // remaining row count without looking up an upper sentinel at runtime.
+launch_tile(std::span<const LaunchBucket> tiles, const std::string& extent) {
+    // Keep the final bucket unconditional: a masked tile can cover any
+    // remaining extent without looking up an upper sentinel at runtime.
     std::string expression;
     for (std::size_t i = 0; i < tiles.size(); ++i) {
         const auto& [limit, block, warps] = tiles[i];
         expression += "(" + std::to_string(block) + ", " + std::to_string(warps) + ")";
         if (i + 1 < tiles.size())
-            expression += " if " + rows + " <= " + std::to_string(limit) + " else ";
+            expression += " if " + extent + " <= " + std::to_string(limit) + " else ";
     }
     return expression;
 }
@@ -291,7 +332,8 @@ kernel_spec(
         {},
         kernel.normalized_shape,
         kernel.matrix,
-        kernel.vector_buckets
+        kernel.vector_buckets,
+        kernel.transpose_b
     };
     for (const Instruction& step : kernel.program) {
         spec.ops.emplace_back(operations::signature(step.op).name);

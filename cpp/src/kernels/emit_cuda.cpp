@@ -129,7 +129,7 @@ values(const KernelProgram& kernel, const std::string& indent, const Addressing&
 
 std::string
 signature(const KernelProgram& kernel, const std::string& dims) {
-    std::string code = "\nextern \"C\" __global__ void region(";
+    std::string code = cuda_entry(kernel);
     for (std::size_t i = 0; i < kernel.input_count; ++i)
         code += "const scalar* x" + std::to_string(i) + ", ";
     return code + "scalar* out" + dims + ") {";
@@ -148,6 +148,10 @@ struct Broadcast {
     std::string arguments;
 
     Broadcast(const KernelProgram& kernel, const Addressing& addressing) {
+        for (const auto& [name, value] : addressing.broadcast_parameters) {
+            parameters += ", int " + name;
+            arguments += " " + value + ",";
+        }
         for (const std::size_t index : kernel.broadcast_inputs) {
             if (addressing.mapped(index))
                 continue;
@@ -331,7 +335,12 @@ column_major(const Addressing& addressing, std::size_t port, bool transpose) {
 }
 
 Region
-gemm(const KernelProgram& kernel, const Addressing& addressing, FixedProduct product) {
+gemm(
+    const KernelProgram& kernel,
+    const Addressing& addressing,
+    FixedProduct product,
+    std::span<const LaunchBucket> tiles
+) {
     // Flatten tile coordinates to avoid grid-y overflow for tall matrices.
     const bool transpose_a_tile = column_major(addressing, 0, false);
     const bool transpose_b_tile = column_major(addressing, 1, kernel.transpose_b);
@@ -388,6 +397,8 @@ gemm(const KernelProgram& kernel, const Addressing& addressing, FixedProduct pro
     if (!product.k)
         setup += "    k: int = x.shape[-1]\n";
     setup += "    m: int = x.numel() // " + k + "\n";
+    if (!tiles.empty())
+        setup += "    block, warps = " + launch_tile(tiles, "m") + "\n";
     if (!product.n)
         setup += "    n: int = args[1].shape[" + dim + "]\n";
     return {
@@ -455,15 +466,20 @@ launcher(
     std::optional<std::size_t> fixed_width,
     const Addressing& addressing,
     FixedProduct product,
-    bool dynamic_epsilon
+    bool dynamic_epsilon,
+    std::span<const LaunchBucket> tiles = {}
 ) {
     const bool prepared = mode == LaunchMode::Prepared;
     const bool row = kernel.family == KernelFamily::Softmax
                      || kernel.family == KernelFamily::RmsNorm
                      || kernel.family == KernelFamily::LayerNorm;
-    const Region region = row ? reduction(kernel, fixed_width, addressing, dynamic_epsilon)
-                          : kernel.family == KernelFamily::Gemm ? gemm(kernel, addressing, product)
-                                                                : pointwise(kernel, addressing);
+    Region region = row ? reduction(kernel, fixed_width, addressing, dynamic_epsilon)
+                    : kernel.family == KernelFamily::Gemm ? gemm(kernel, addressing, product, tiles)
+                                                          : pointwise(kernel, addressing);
+    if (!tiles.empty() && kernel.family == KernelFamily::Pointwise) {
+        const auto size = addressing.shape.empty() ? "n" : std::to_string(addressing.elements);
+        region.setup += "    block, warps = " + launch_tile(tiles, size) + "\n";
+    }
     const std::string name = "_cuda_" + key;
     const std::string prelude = row ? "_cuda_storage + _cuda_reduction" : "_cuda_storage";
     // The CUDA driver sees a flat allocation. The kernel writes the final
@@ -494,7 +510,7 @@ launcher(
            + key
            + "(args: "
            + launch_arguments(kernel.input_count, dynamic_epsilon)
-           + ", block: int, warps: int) -> "
+           + (tiles.empty() ? ", block: int, warps: int) -> " : ") -> ")
            + (prepared ? "_CudaPrepared" : "torch.Tensor")
            + ":\n    source: str = "
            + name
@@ -502,6 +518,7 @@ launcher(
                   ? "\n    x: torch.Tensor = args[0]\n"
                   : "\n")
            + region.setup
+           + bind_cuda_registers(kernel)
            + call;
 }
 
@@ -521,7 +538,8 @@ cuda_graph_launcher(
     std::span<const InputMap> addressing,
     const InputMap& output,
     FixedProduct product,
-    bool dynamic_epsilon
+    bool dynamic_epsilon,
+    std::span<const LaunchBucket> tiles
 ) {
     return launcher(
         kernel,
@@ -530,7 +548,8 @@ cuda_graph_launcher(
         fixed_width,
         Addressing(addressing, output),
         product,
-        dynamic_epsilon
+        dynamic_epsilon,
+        tiles
     );
 }
 
