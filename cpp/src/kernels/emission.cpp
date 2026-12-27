@@ -290,7 +290,8 @@ kernel_spec(
         {},
         {},
         kernel.normalized_shape,
-        kernel.matrix
+        kernel.matrix,
+        kernel.vector_buckets
     };
     for (const Instruction& step : kernel.program) {
         spec.ops.emplace_back(operations::signature(step.op).name);

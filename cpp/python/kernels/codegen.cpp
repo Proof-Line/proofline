@@ -1,6 +1,7 @@
 #include "proofline/kernels/codegen.hpp"
 
-#include "proofline/kernels/gemm_search.hpp"
+#include "proofline/kernels/kernel_catalog.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -63,6 +64,13 @@ bind_codegen(py::module_& module) {
         .def_readonly("stages", &FxGemmLaunch::stages);
     module.def(
         "fx_gemm_launch",
+        py::overload_cast<const FxGemmPlanner&, GemmSize, GemmSize, GemmSize, GemmSize, bool>(
+            &fx_gemm_launch
+        ),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    module.def(
+        "fx_gemm_launch",
         [](py::handle host,
            GemmSize m,
            GemmSize n,
@@ -75,6 +83,9 @@ bind_codegen(py::module_& module) {
             return fx_gemm_launch(planner, m, n, k, max_registers, defaults, fp8_epilogue);
         }
     );
+    module.def("fit_warps", &fit_warps);
+    module.def("fit_triton_row_warps", &fit_triton_row_warps);
+    module.def("fx_target_restriction", &fx_target_restriction);
     module.def("fx_pointwise_launch", &fx_pointwise_launch, py::arg("elements"));
     module.def("fx_reduction_launch", &fx_reduction_launch, py::arg("width"));
 }

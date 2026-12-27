@@ -6,11 +6,13 @@ import argparse
 import json
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import _parse_cli_nonempty_str
+from proofline.config import effective_settings
+from proofline.host.analysis import _parse_single_gpu_spec
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -24,7 +26,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub: argparse._SubParsersAction[CommandParser] = p.add_subparsers(dest="family", required=True)
 
     def _add_common(sp: CommandParser, family: str) -> None:
-        sp.add_argument("--gpu", setting="gpu")
+        add_physical_target(sp, default=effective_settings("schedule")["gpu"])
         sp.add_argument(
             "--policy",
             setting=f"{family}_policy",
@@ -99,7 +101,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 def solve_schedule(
     family: str,
     *,
-    device: GPU,
+    device: GPU | ConstraintIR,
     kwargs: dict[str, Any],
     use_z3: bool = False,
 ) -> dict[str, Any]:
@@ -138,7 +140,9 @@ def solve_schedule(
 def _cmd_schedule(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
 
-    gpu: GPU = _parse_single_gpu_spec(a.gpu, command="proofline schedule")
+    gpu: GPU | ConstraintIR = a.constraints or _parse_single_gpu_spec(
+        a.gpu, command="proofline schedule"
+    )
     params: dict[str, Any] = {
         "dtype": a.dtype,
         "max_regs_per_thread": a.max_regs,

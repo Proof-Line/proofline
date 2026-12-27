@@ -9,15 +9,11 @@ from proofline._utils import ceil_div as _ceil_div
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline.hardware.arch_specs import (
     ArchCapability,
-    _occupancy_limits,
     get_arch_capability,
     recommend_async_pipeline_note,
 )
-from proofline.hardware.devices import (
-    GPU,
-    _dtype_key,
-    dtype_bytes,
-)
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 from proofline.scheduling.attention_cost import (
     AttentionBatch,
     AttentionWork,
@@ -36,6 +32,7 @@ from proofline.scheduling.non_gemm_common import (
     _cached_plan,
     _require_bool,
     _require_str,
+    _resolve_gpu,
     _safe_float,
     _safe_fsum,
     _strip_private,
@@ -106,7 +103,7 @@ def solve_attention_schedule(
     policy: str | Default = INHERIT,
     dtype: Any = None,
     kv_dtype: Any | None | Default = INHERIT,
-    device: GPU | str | None = None,
+    device: GPU | ConstraintIR | str | None = None,
     mla_kv_lora_rank: int | None | Default = INHERIT,
     mla_rope_dim: int | Default = INHERIT,
     paged_kv_block_size: int | None | Default = INHERIT,
@@ -135,8 +132,9 @@ def solve_attention_schedule(
     max_regs_i: int = defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread")
     tgt_str: str = _require_str(target_name, "target_name")
 
+    mla_rank_i: int | None
     if mla_kv_lora_rank is not None:
-        mla_rank_i: int | None = _require_pos_int(mla_kv_lora_rank, "mla_kv_lora_rank")
+        mla_rank_i = _require_pos_int(mla_kv_lora_rank, "mla_kv_lora_rank")
         mla_rope_i: int = defaults.count("mla_rope_dim", mla_rope_dim)
         # Absorbed latent MLA contract: all Q heads share 1 compressed KV latent head of dim (r + d_rope), V dim = r
         hkv_i: int = 1
@@ -159,16 +157,8 @@ def solve_attention_schedule(
         else None
     )
 
-    dev: GPU = defaults.device(device)
-    dk: str = _dtype_key(defaults.dtype(dtype))
-    kv_dk: str = _dtype_key(kv_dtype) if kv_dtype is not None else dk
-    b_q: float = _safe_float(dtype_bytes(dk), "b_q")
-    b_kv: float = _safe_float(dtype_bytes(kv_dk), "b_kv")
-    if b_q < 1.0 or b_kv < 1.0:
-        raise ValueError(
-            f"Sub-byte packed attention dtype ({dk}/{kv_dk}) requires explicit dequant kernel modeling."
-        )
-    _validate_device_numbers(dev, dk)
+    spelling: str = str(defaults.dtype(dtype))
+    dev: GPU = _resolve_gpu(device, defaults, spelling)
     return _solve_attention_schedule_impl(
         resolve_policy(defaults.policy("attention", policy), Attention),
         b_i,
@@ -183,8 +173,8 @@ def solve_attention_schedule(
         mla_contract,
         page_blk_i,
         causal_b,
-        dk,
-        kv_dk,
+        spelling,
+        str(kv_dtype) if kv_dtype is not None else None,
         dev,
         top_k_i,
         max_regs_i,
@@ -207,17 +197,24 @@ def _solve_attention_schedule_impl(
     mla_contract: str | None,
     page_blk_i: int | None,
     causal_b: bool,
-    dk: str,
-    kv_dk: str,
+    spelling: str,
+    kv_dtype: str | None,
     dev: GPU,
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
-    limits: occupancy.Limits = _occupancy_limits(dev)
-    b_q: float = _safe_float(dtype_bytes(dk), "b_q")
-    b_kv: float = _safe_float(dtype_bytes(kv_dk), "b_kv")
+    ir: ConstraintIR = dev.constraint_ir()
+    limits: occupancy.Limits = ir.limits
+    dk: str = ir.canonical_format(spelling)
+    kv_dk: str = ir.canonical_format(kv_dtype) if kv_dtype is not None else dk
+    b_q: float = _safe_float(ir.profile.storage_bytes(dk), "b_q")
+    b_kv: float = _safe_float(ir.profile.storage_bytes(kv_dk), "b_kv")
+    if b_q < 1.0 or b_kv < 1.0:
+        raise ValueError(
+            f"Sub-byte packed attention dtype ({dk}/{kv_dk}) requires explicit dequant kernel modeling."
+        )
     n_sm, f_tc, f_fp32, f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 
     gqa_group: int = hq_i // hkv_i
@@ -439,6 +436,7 @@ def _solve_attention_schedule_impl(
         "variant": variant,
         "phase": "decode" if is_decode else "prefill",
         "device": dev.name,
+        "constraint_revision": ir.revision(),
         "arch": cap.arch,
         "problem": {
             "batch": b_i,
@@ -472,7 +470,7 @@ def _solve_attention_schedule_impl(
         },
         "pipeline_isa_note": recommend_async_pipeline_note(
             dev, best["num_stages"] if best else 2, op_family="attention"
-        ),
+        ) or ir.instruction(spelling)["instruction_family"],
         "n_candidates_evaluated": attempted,
         "n_feasible": n_feasible,
         "rejection_histogram": rej_hist,

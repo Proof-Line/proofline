@@ -9,24 +9,26 @@ from proofline.compiler.lowering.partition import _node_fx_inputs
 from proofline.compiler.lowering.patterns import _node_tensor_meta
 from proofline.compiler.lowering.precision import _elem_bytes_for_role
 from proofline.compiler.lowering.types import _prod
-from proofline.hardware.devices import dtype_bytes
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _estimate_group_hbm_and_launches(
     group: Mapping[str, Any],
     prec: Mapping[str, Any],
+    constraints: ConstraintIR,
 ) -> tuple[float, float, int, int]:
     """Return `(unfused_bytes, fused_bytes, unfused_kernels, fused_kernels)` for one lowered group."""
     pat = group["pattern"]
-    act_b = _elem_bytes_for_role(prec, "act")
-    w_b = _elem_bytes_for_role(prec, "weight")
-    out_b = _elem_bytes_for_role(prec, "out")
-    fp8_out_b = float(dtype_bytes("fp8_block"))  # 1.03125 B/elem (1B FP8 + 4B/128 scale)
+    act_b = _elem_bytes_for_role(prec, "act", constraints)
+    w_b = _elem_bytes_for_role(prec, "weight", constraints)
+    out_b = _elem_bytes_for_role(prec, "out", constraints)
+    fp8_out_b = float(constraints.profile.storage_bytes("fp8_block"))  # 1.03125 B/elem (1B FP8 + 4B/128 scale)
 
     def _node_numel(n: Any) -> int:
         sh, _ = _node_tensor_meta(n)
         return _prod(sh) if sh is not None else 0
 
+    seen_ext: set[Any]
     if pat == "fused_gemm_epilogue":
         g = group["gemm"]
         m, n, k = int(g["m"]), int(g["n"]), int(g["k"])
@@ -40,7 +42,7 @@ def _estimate_group_hbm_and_launches(
         # Unfused: base GEMM + each epilogue op + (separate FP8 quant pass if enabled)
         unfused_b = a_bytes + w_bytes + bias_bytes + y_bytes
         unfused_k = 1
-        seen_ext: set[Any] = set()
+        seen_ext = set()
         ext_unique_b = 0.0
         for st in ep_steps:
             ext_b = float(_node_numel(st["ext_node"])) * out_b if st["ext_node"] is not None else 0.0
@@ -87,7 +89,7 @@ def _estimate_group_hbm_and_launches(
             unfused_b += x_bytes + w_bytes + b_bytes + x_bytes
             unfused_k += 1
 
-        seen_ext: set[Any] = set()
+        seen_ext = set()
         ext_unique_b = 0.0
         for st in ep_steps:
             eb = float(_node_numel(st["ext_node"])) * out_b if st["ext_node"] is not None else 0.0

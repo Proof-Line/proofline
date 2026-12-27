@@ -30,7 +30,17 @@ def test_fx_gemm_respects_native_ranking_and_fp8_scale_boundary(
     )
     fp8: FxGemmLaunch = _choose_gemm_tile(m, n, k, "bf16", device, True)
     assert fp8.n == min(128, max(16, 1 << (n - 1).bit_length()))
-    assert (fp8.m, fp8.k) == (launch.m, launch.k)
+    # FP8's one-writer rule changes the output tile. The same M/K values
+    # need not win after matching the scale width and re-pricing the grid.
+    from proofline.config import use_config
+
+    requested: dict[str, Any] = {
+        "tiles": [[fp8.m, fp8.n]], "block_k": [fp8.k], "modes": ["data_parallel"],
+        "warps": [fp8.warps], "async_stages": [fp8.stages],
+    }
+    with use_config({"catalogs": {"schedules": {"gemm": requested}}}):
+        replay: dict[str, Any] = solve_gemm_schedule(m, n, k, dtype="bf16", device=device)
+    assert replay["n_candidates_evaluated"] == replay["n_feasible"] == 1
 
 
 def test_exact_fp16_portfolio_respects_literal_rounding() -> None:

@@ -1,5 +1,5 @@
 #include "gemm_adapter.hpp"
-#include <proofline/kernels/gemm_search.hpp>
+#include <proofline/kernels/kernel_catalog.hpp>
 
 namespace proofline::bindings {
 namespace py = pybind11;
@@ -54,6 +54,34 @@ gemm_policy(py::handle p) {
     };
 }
 
+BankPolicy
+bank_policy(py::handle shared) {
+    BankPolicy banks{
+        field<layout::Bytes>(shared, "alignment_bytes"),
+        field<layout::Bytes>(shared, "max_vector_bytes"),
+        field<layout::Bytes>(shared, "phase_lane_bytes"),
+        {}
+    };
+    using NamedPermutation = std::pair<std::string, std::array<unsigned, 3>>;
+    for (const auto& [name, bits] : field<std::vector<NamedPermutation>>(shared, "swizzles"))
+        banks.permutations.emplace_back(name, layout::Swizzle{bits[0], bits[1], bits[2]});
+    return banks;
+}
+
+GemmPlanner
+from_constraints(
+    const resources::ConstraintIR& constraints,
+    const std::string& dtype,
+    py::handle policy,
+    py::handle shared
+) {
+    const double ratio = field<double>(policy, "fallback_l2_bw_ratio");
+    GemmPolicy options = gemm_policy(policy);
+    BankPolicy banks = bank_policy(shared);
+    py::gil_scoped_release release;
+    return GemmPlanner(gemm_target(constraints, dtype, ratio), std::move(options), banks);
+}
+
 GemmPlanner
 prepare(
     py::handle machine,
@@ -83,15 +111,7 @@ prepare(
         field<layout::Bytes>(cap, "smem_banks"),
         field<layout::Bytes>(cap, "smem_bank_width_bytes")
     };
-    BankPolicy banks{
-        field<layout::Bytes>(shared, "alignment_bytes"),
-        field<layout::Bytes>(shared, "max_vector_bytes"),
-        field<layout::Bytes>(shared, "phase_lane_bytes"),
-        {}
-    };
-    using NamedPermutation = std::pair<std::string, std::array<unsigned, 3>>;
-    for (const auto& [name, bits] : field<std::vector<NamedPermutation>>(shared, "swizzles"))
-        banks.permutations.emplace_back(name, layout::Swizzle{bits[0], bits[1], bits[2]});
+    BankPolicy banks = bank_policy(shared);
     GemmPolicy options = gemm_policy(policy);
     py::gil_scoped_release release;
     return GemmPlanner(target, std::move(options), banks);
@@ -179,7 +199,21 @@ bind_gemm_search(py::module_& m) {
             description["schedule_kind"] = kinds[static_cast<std::size_t>(row.tile.strategy.kind)];
             return py::make_tuple(description, row.latency_us);
         });
+    py::class_<kernels::FxGemmPlanner>(m, "FxGemmPlanner")
+        .def(
+            py::init([](const resources::ConstraintIR& target,
+                        const std::string& dtype,
+                        py::handle policy,
+                        py::handle shared) {
+                const double ratio = field<double>(policy, "fallback_l2_bw_ratio");
+                GemmPolicy options = gemm_policy(policy);
+                BankPolicy banks = bank_policy(shared);
+                py::gil_scoped_release release;
+                return fx_gemm(target, dtype, ratio, std::move(options), banks);
+            })
+        );
     py::class_<kernels::GemmPlanner>(m, "GemmPlanner")
+        .def(py::init(&from_constraints))
         .def(py::init(&prepare))
         .def("search", &evaluate_plan)
         .def(

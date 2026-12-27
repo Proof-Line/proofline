@@ -2,6 +2,7 @@
 
 #include <proofline/kernels/codegen.hpp>
 
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <span>
@@ -11,6 +12,18 @@
 
 namespace proofline::kernels {
 enum class KernelFamily { Pointwise, Softmax, RmsNorm, Gemm, LayerNorm };
+
+[[nodiscard]] constexpr std::size_t
+cuda_row_shared_bytes(KernelFamily family, std::size_t width) {
+    // emit_cuda uses a distinct partial[32] array per reduction pass.
+    return sizeof(float) * (width + (family == KernelFamily::RmsNorm ? 32 : 64));
+}
+
+[[nodiscard]] constexpr std::size_t
+triton_row_shared_bytes(int warps) {
+    return warps > 1 ? sizeof(float) * warps : 0;
+}
+
 enum class Backend { Triton, Cuda };
 enum class Op {
     Constant,
@@ -53,6 +66,15 @@ struct Instruction {
     Op op;
     std::vector<std::size_t> inputs;
     std::optional<double> literal{};
+
+    [[nodiscard]] bool
+    operator==(const Instruction& other) const {
+        // Rendering a literal must preserve the sign of IEEE zero.
+        return op == other.op
+               && inputs == other.inputs
+               && literal == other.literal
+               && (!literal || std::signbit(*literal) == std::signbit(*other.literal));
+    }
 };
 
 // Slots 0..input_count-1 are external tensors. Instruction i defines slot
@@ -73,6 +95,11 @@ struct KernelProgram {
     // Explicit opt-in (Semantics::Numerical only) to lower supported SFU
     // activations to zero-SFU Estrin FP32 FMA polynomials (<= 1e-3 abs err).
     bool approx_sfu{};
+    // Physical pointwise/reduction launches. Products carry their geometry
+    // in matrix. Empty tables select the target-independent defaults.
+    std::vector<LaunchBucket> vector_buckets{};
+
+    bool operator==(const KernelProgram&) const = default;
 
     [[nodiscard]] bool
     weighted() const {

@@ -16,6 +16,16 @@ main() {
     const auto& winner = first.ranking.candidates.at(0);
     assert(winner.tile.strategy.kind == schedule::Kind::stream);
     assert(decimal::round_scaled(winner.latency_us, 1000.) == 9.270);
+    // A supplied physical snapshot carries its own instruction table.
+    const auto constraints = resources::builtin_constraints("h100");
+    assert(
+        kernels::builtin_gemm(constraints).search(work).ranking.feasible == first.ranking.feasible
+    );
+    auto arch = constraints.architecture();
+    arch.isa.atoms["bf16"] = {"wide-k", 64, 64, 256};
+    const resources::ConstraintIR wide_k{h100, arch, constraints.aliases()};
+    assert(kernels::builtin_gemm(wide_k, "torch.bfloat16").search(work).ranking.attempted == 0);
+
     const auto second = kernels::builtin_gemm(v100, "torch.bfloat16").search(work);
     assert(second.ranking.attempted == 752 && second.ranking.feasible == 652);
     assert(second.ranking.candidates.at(0).tile.strategy.kind == schedule::Kind::split);

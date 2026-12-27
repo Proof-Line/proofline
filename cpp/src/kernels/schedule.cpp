@@ -307,6 +307,7 @@ std::optional<Candidate>
 score(
     Search& out,
     const Gemm& p,
+    const Gemm& allocation,
     const Machine& m,
     const Domain& d,
     const Block& b,
@@ -323,11 +324,13 @@ score(
         reject(out, d, tile, 0, 0, "tmem_limit");
         return std::nullopt;
     }
-    const Count regs = register_demand(tile, m, d, p);
+    const Count regs = register_demand(tile, m, d, allocation);
     const Count threads = multiply(s.warps, m.limits.warp_size);
-    const double smem =
-        (double(b.m) + b.n) * (double(inner.k) + inner.padding) * s.stages * p.element_bytes
-        + double(s.stages) * d.barrier_bytes;
+    const double smem = (double(b.m) + b.n)
+                            * (double(inner.k) + inner.padding)
+                            * s.stages
+                            * allocation.element_bytes
+                        + double(s.stages) * d.barrier_bytes;
     const auto occ = occupancy::evaluate(m.limits, {regs, threads, smem});
     auto limiter = occupancy::primary_limiter(m.limits, occ);
     if (occ.infeasible || occ.quantized_regs > d.max_registers) {
@@ -492,13 +495,28 @@ reference(const Gemm& p, const Machine& m, Count bm, Count bn) {
 
 Search
 search(const Gemm& p, const Machine& machine, const Domain& d, std::size_t top_k) {
+    return search_with_warp_limit(p, machine, d, top_k, nullptr, p.element_bytes);
+}
+
+Search
+search_with_warp_limit(
+    const Gemm& p,
+    const Machine& machine,
+    const Domain& d,
+    std::size_t top_k,
+    WarpLimit limit,
+    double operand_bytes
+) {
     validate(machine);
+    Gemm allocation = p;
+    allocation.element_bytes = operand_bytes;
     require(
         p.m > 0
             && p.n > 0
             && p.k > 0
             && p.batch > 0
             && p.element_bytes > 0
+            && operand_bytes > 0
             && p.mma_rate > 0
             && p.l2_rate > 0,
         "GEMM requires positive dimensions, byte width and rates"
@@ -532,9 +550,20 @@ search(const Gemm& p, const Machine& machine, const Domain& d, std::size_t top_k
     } else {
         result.candidates.reserve(d.blocks.size() * d.inner.size() * d.strategies.size());
     }
+    std::vector<Strategy> launch_strategies;
     for (const Block& b : d.blocks) {
         require(b.m > 0 && b.n > 0 && b.issue_efficiency > 0, "invalid tile or issue efficiency");
         const Grid g = grid(p, machine, d, b);
+        if (limit) {
+            // Fragment ownership depends only on the output tile. Resolve it
+            // once, outside the K-panel and occupancy loops.
+            const Count max_warps = limit(b.m, b.n);
+            require(max_warps > 0, "warp limit must be positive");
+            launch_strategies = d.strategies;
+            for (auto& strategy : launch_strategies)
+                strategy.warps = std::min(strategy.warps, max_warps);
+        }
+        const auto& strategies = limit ? launch_strategies : d.strategies;
         for (const InnerTile& inner : d.inner) {
             require(
                 inner.k > 0 && inner.padding >= 0 && inner.loop_efficiency > 0,
@@ -542,8 +571,8 @@ search(const Gemm& p, const Machine& machine, const Domain& d, std::size_t top_k
             );
             const Count iterations = ceil_div(p.k, inner.k);
             Partitions parts{};
-            for (std::size_t i = 0; i < d.strategies.size(); ++i) {
-                const Strategy& s = d.strategies[i];
+            for (std::size_t i = 0; i < strategies.size(); ++i) {
+                const Strategy& s = strategies[i];
                 if (s.kind == Kind::specialized && !b.specialize) {
                     continue;
                 }
@@ -560,7 +589,8 @@ search(const Gemm& p, const Machine& machine, const Domain& d, std::size_t top_k
                         parts = partition(g.ctas, iterations, machine.sms);
                     }
                 }
-                const auto row = score(result, p, machine, d, b, inner, s, g, iterations, parts);
+                const auto row =
+                    score(result, p, allocation, machine, d, b, inner, s, g, iterations, parts);
                 if (!row)
                     continue;
                 ++result.feasible;

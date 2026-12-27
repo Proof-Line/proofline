@@ -93,6 +93,10 @@ class GemmPlanner {
 public:
     GemmPlanner(GemmTarget target, GemmPolicy policy, const BankPolicy& layout);
     [[nodiscard]] GemmPlan search(const GemmRequest& request) const;
+    // The FX emitter owns a single data-parallel grid. Its FP8 epilogue
+    // fixes the width of each scale column before checking launch limits.
+    [[nodiscard]] std::optional<schedule::Tile>
+    triton_tile(GemmRequest request, bool fp8_epilogue, double traffic_bytes = 0.) const;
     [[nodiscard]] GemmDomain
     feasibility(GemmRequest request, const GemmConstraints& constraints) const;
 
@@ -102,6 +106,9 @@ public:
     }
 
 private:
+    [[nodiscard]] schedule::Domain domain(const GemmRequest&) const;
+    [[nodiscard]] schedule::Gemm problem(const GemmRequest&) const;
+
     GemmTarget target_;
     GemmPolicy policy_;
     std::vector<schedule::Block> blocks_;

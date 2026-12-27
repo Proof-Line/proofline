@@ -189,6 +189,19 @@ struct Search {
 [[nodiscard]] Search
 search(const Gemm& problem, const Machine& machine, const Domain& domain, std::size_t top_k);
 
+// A backend can cap warps per output tile before pricing and allocation.
+// Concrete operands also determine CTA allocation; the traffic model
+// retains its own byte width. Ordinary search uses one width for both.
+using WarpLimit = int (*)(Count rows, Count columns);
+[[nodiscard]] Search search_with_warp_limit(
+    const Gemm&,
+    const Machine&,
+    const Domain&,
+    std::size_t top_k,
+    WarpLimit,
+    double operand_bytes
+);
+
 struct Extent {
     Count h;
     Count w;

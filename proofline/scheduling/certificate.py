@@ -5,8 +5,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
-from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
-from proofline.hardware.devices import GPU, _dtype_key, dtype_bytes
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.gemm_domain import prepare_gemm_planner, triton_config
 from proofline.scheduling.policies import GemmPolicy, resolve_policy
@@ -19,7 +19,7 @@ def prove_schedule_z3(
     m: int | Default = INHERIT,
     n: int | Default = INHERIT,
     k: int | Default = INHERIT,
-    device: GPU | str | None = None,
+    device: GPU | str | ConstraintIR | None = None,
     *,
     batch: int | Default = INHERIT,
     dtype: Any = None,
@@ -62,22 +62,23 @@ def prove_schedule_z3(
     ):
         raise ValueError(f"min_occupancy_pct must be finite and >= 0, got {min_occupancy_pct!r}")
 
-    dev: GPU = defaults.device(device)
+    cap: ConstraintIR = (
+        device if isinstance(device, ConstraintIR) else compile_constraints(defaults.device(device))
+    )
     dtype = defaults.dtype(dtype)
-    cap: ArchCapability = get_arch_capability(dev)
-    dk: str = _dtype_key(dtype)
-    b_elem: float = float(dtype_bytes(dk))
+    dk: str = cap.canonical_format(str(dtype))
+    b_elem: float = cap.profile.storage_bytes(dk)
     w_flops: float = 2.0 * float(b_i * m_i * n_i * k_i)
     q_comp: float = float(b_i) * float(m_i * k_i + k_i * n_i + m_i * n_i) * b_elem
-    f_tc: float = max(float(dev.peak_flops(dk)), 1.0)
-    bw: float = max(float(dev.BW), 1.0)
-    tau_g_us: float = float(dev.tau_graph) * 1e6
+    f_tc: float = max(cap.profile.peak_flops(dk), 1.0)
+    bw: float = max(cap.profile.bandwidth(), 1.0)
+    tau_g_us: float = cap.profile.graph_seconds() * 1e6
     roof_comp_us: float = (w_flops / f_tc) * 1e6
     roof_mem_us: float = (q_comp / bw) * 1e6
     abs_floor_us: float = max(roof_comp_us, roof_mem_us, tau_g_us)
 
     # Never collapse presentation-equivalent rows before testing a latency threshold.
-    planner: GemmPlanner = prepare_gemm_planner(dev, dtype, options)
+    planner: GemmPlanner = prepare_gemm_planner(cap, dtype, options)
     domain: GemmDomain = planner.feasibility(
         m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), abs_floor_us, target_us
     )
@@ -172,8 +173,8 @@ def prove_schedule_z3(
         "tensor_core_throughput_wall": t_lat >= _q(roof_comp_us),
         "hbm_bandwidth_wall": t_lat >= _q(roof_mem_us),
         "kernel_launch_wall": t_lat >= _q(tau_g_us),
-        f"smem_per_cta_limit_{cap.arch}": smem_v <= _q(cap.max_smem_per_cta_kb),
-        "register_file_limit": regs_v <= z3.IntVal(min(cap.max_regs_per_thread_hw, max_regs_i)),
+        f"smem_per_cta_limit_{cap.arch}": smem_v <= _q(cap.limits.smem_per_cta / 1024.0),
+        "register_file_limit": regs_v <= z3.IntVal(min(cap.limits.max_registers_per_thread, max_regs_i)),
         "min_occupancy_requirement": occ_v >= _q(float(min_occupancy_pct)),
     }
     if target_us is not None:

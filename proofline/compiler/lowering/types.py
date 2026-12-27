@@ -8,7 +8,7 @@ import re
 from collections.abc import Sequence
 from typing import Any
 
-from proofline.hardware.devices import _dtype_key
+from proofline.hardware.constraints import ConstraintIR
 
 LOWERING_PATTERNS: tuple[str, ...] = (
     "fused_gemm_epilogue",
@@ -85,10 +85,10 @@ def _safe_ident(name: str, prefix: str = "v_") -> str:
     return cand
 
 
-def _resolve_dtype(dtype: Any) -> str:
+def _resolve_dtype(dtype: Any, constraints: ConstraintIR) -> str:
     if isinstance(dtype, bool) or not isinstance(dtype, str) or not dtype.strip():
         raise ValueError(f"dtype must be a non-empty string, got {dtype!r}")
-    key = _dtype_key(dtype)
+    key = constraints.canonical_format(dtype)
     if key not in _VALID_DTYPE_KEYS:
         raise ValueError(f"unsupported dtype {dtype!r} (normalized={key!r})")
     return key

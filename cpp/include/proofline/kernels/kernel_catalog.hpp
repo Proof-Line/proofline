@@ -5,8 +5,24 @@
 #include <proofline/nongemm.hpp>
 #include <proofline/resources/architecture.hpp>
 #include <proofline/resources/catalog.hpp>
+#include <proofline/resources/constraints.hpp>
 
 namespace proofline::kernels {
+
+// FX staging follows the actual tensor ABI. The workload keeps the
+// caller's traffic convention for costing transfers.
+struct FxGemmPlanner {
+    GemmPlanner physical;
+    double traffic_bytes;
+};
+
+[[nodiscard]] FxGemmPlanner fx_gemm(
+    const resources::ConstraintIR&,
+    std::string_view format,
+    double fallback_l2_bw_ratio,
+    GemmPolicy policy,
+    const BankPolicy& layout
+);
 
 // Project the bundled hardware and ISA catalogs once. Explicitly prepared
 // planners remain available for user-provided machine and policy snapshots.
@@ -22,6 +38,12 @@ struct KernelTarget {
 builtin_kernel_target(const resources::ResourceProfile&, std::string_view format = {});
 [[nodiscard]] const BankPolicy& builtin_bank_policy();
 [[nodiscard]] const GemmPolicy& builtin_gemm_policy();
+// The schedule policy owns the cache-rate fallback. Resolve instruction
+// aliases from the requested spelling before consulting the format catalog.
+[[nodiscard]] GemmTarget
+gemm_target(const resources::ConstraintIR&, std::string_view format, double fallback_l2_bw_ratio);
+[[nodiscard]] GemmPlanner
+builtin_gemm(const resources::ConstraintIR&, std::string_view format = {});
 [[nodiscard]] GemmPlanner
 builtin_gemm(const resources::ResourceProfile&, std::string_view format = {});
 [[nodiscard]] LaunchPlan builtin_launch(const resources::ResourceProfile&, const LaunchRequest&);

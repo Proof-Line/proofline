@@ -59,6 +59,20 @@ def _epilogue(
     }
 
 
+def reference_group(node: Node) -> Descriptor:
+    """One framework operation, whether selected originally or after resource binding."""
+    return {
+        "nodes": [node],
+        "node_set": {node},
+        "out_nodes": [node],
+        "pattern": "unfused_fallback",
+        "node": node,
+        "is_view": _is_view_or_meta_node(node),
+        "out_node": node,
+        "module_names": [str(node.target)] if node.op == "call_module" else [],
+    }
+
+
 def _materialize(
     group: Group,
     nodes: list[Node],
@@ -68,6 +82,8 @@ def _materialize(
     from proofline._native.fx_partition import Role
 
     anchor: Node = nodes[group.anchor]
+    if group.role == Role.REFERENCE:
+        return reference_group(anchor)
     members: list[Node] = [nodes[i] for i in group.members]
     member_set: set[Node] = set(members)
     outputs: list[Node] = [nodes[i] for i in group.outputs]
@@ -76,15 +92,6 @@ def _materialize(
         "node_set": member_set,
         "out_nodes": outputs,
     }
-    if group.role == Role.REFERENCE:
-        return dict(
-            result,
-            pattern="unfused_fallback",
-            node=anchor,
-            is_view=_is_view_or_meta_node(anchor),
-            out_node=anchor,
-            module_names=[str(anchor.target)] if anchor.op == "call_module" else [],
-        )
     if group.role == Role.POINTWISE:
         # The same broadcast relation holds across the whole equal-shape cluster.
         inputs: dict[Node, str] = {

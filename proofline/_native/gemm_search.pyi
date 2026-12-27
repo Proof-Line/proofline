@@ -1,5 +1,6 @@
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, overload
 
+from proofline._native.constraints import ConstraintIR
 from proofline._native.schedule import Failure
 from proofline.hardware.arch_specs import ArchCapability
 from proofline.scheduling.gemm_domain import Machine
@@ -24,7 +25,17 @@ class GemmDomain:
     def points(self) -> list[tuple[float, float, int, float]]: ...
     def candidate(self, index: int, /) -> tuple[dict[str, Any], float]: ...
 
+class FxGemmPlanner:
+    def __init__(
+        self, constraints: ConstraintIR, dtype: str, policy: GemmPolicy, shared: LayoutPolicy, /
+    ) -> None: ...
+
 class GemmPlanner:
+    @overload
+    def __init__(
+        self, constraints: ConstraintIR, dtype: str, policy: GemmPolicy, shared: LayoutPolicy, /
+    ) -> None: ...
+    @overload
     def __init__(
         self,
         machine: Machine,

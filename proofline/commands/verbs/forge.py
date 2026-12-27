@@ -9,8 +9,7 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
     _parse_cli_float_bounds,
@@ -23,6 +22,8 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_pos_int,
     _parse_cli_regs_int,
 )
+from proofline.config import effective_settings, use_config
+from proofline.host.analysis import _parse_single_gpu_spec
 
 if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
@@ -45,7 +46,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_l.add_argument(
         "--exec-us", type=_parse_cli_nonneg_float, required=True, help="Per-kernel execution floor in microseconds"
     )
-    p_l.add_argument("--gpu", setting="gpu")
+    add_physical_target(p_l, default=effective_settings("forge")["gpu"])
     p_l.add_argument("--kernels", type=_parse_cli_pos_int, setting="kernels", help="Number of kernels in chain/batch")
     p_l.add_argument("--dynamic-shapes", action="store_true")
     p_l.add_argument("--host-sync", action="store_true")
@@ -63,7 +64,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     p_s.add_argument("family", choices=("gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"))
-    p_s.add_argument("--gpu", setting="gpu")
+    add_physical_target(p_s, default=effective_settings("forge")["gpu"])
     p_s.add_argument("--dtype", setting="dtype")
     p_s.add_argument("--backend", choices=("triton", "cuda"), setting="backend")
     p_s.add_argument("--no-launch-wrapper", action="store_true")
@@ -101,7 +102,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     p_i.add_argument("--floor-us", type=_parse_cli_pos_float, required=True)
-    p_i.add_argument("--gpu", setting="gpu")
+    add_physical_target(p_i, default=effective_settings("forge")["gpu"])
     p_i.add_argument("--measured-us", type=_parse_cli_pos_float, default=None)
     p_i.add_argument(
         "--launch-mode",
@@ -142,7 +143,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         type=_parse_cli_nonempty_str,
         help="Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'",
     )
-    p_fx.add_argument("--gpu", setting="fx_gpu")
+    add_physical_target(p_fx, default=effective_settings("forge")["fx_gpu"])
     p_fx.add_argument("--dtype", setting="dtype")
     p_fx.add_argument(
         "--max-rel-error",
@@ -163,7 +164,20 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _cmd_forge(argv: list[str]) -> None:
+    from proofline.hardware.constraints import host_configuration
+    from proofline.hardware.devices import DeviceSelection
+
     a: argparse.Namespace = _parse_args(argv)
+    with use_config(host_configuration(a.constraints)):
+        gpu: GPU = (
+            DeviceSelection.resolve(a.constraints).gpu
+            if a.constraints is not None
+            else _parse_single_gpu_spec(a.gpu, command=f"forge {a.forge_action}")
+        )
+        _forge(a, gpu)
+
+
+def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
     from proofline.compiler.kernel_forge import (
         forge_iterate,
         format_forge_report,
@@ -171,7 +185,6 @@ def _cmd_forge(argv: list[str]) -> None:
         synthesize_kernel_scaffold,
     )
 
-    gpu_o: GPU = _parse_single_gpu_spec(a.gpu, command=f"forge {a.forge_action}")
     rep: dict[str, Any]
     if a.forge_action == "launch":
         rep = plan_launch_strategy(
@@ -224,11 +237,11 @@ def _cmd_forge(argv: list[str]) -> None:
             with open(out_p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(str(rep["code"]))
     elif a.forge_action == "fx-codegen":
-        from proofline.host.models import _instantiate_model
         from proofline.compiler.fx_triton_codegen import (
             format_fx_codegen_report,
             lower_fx_module_to_triton,
         )
+        from proofline.host.models import _instantiate_model
 
         out_p_fx: str | None = None
         if a.out:
@@ -241,7 +254,7 @@ def _cmd_forge(argv: list[str]) -> None:
             rep = lower_fx_module_to_triton(
                 mod,
                 ex_in,
-                gpu_o,
+                a.constraints or gpu_o,
                 dtype=a.dtype,
                 max_rel_error=a.max_rel_error,
                 fuse_fp8_epilogue=bool(a.fuse_fp8_epilogue),

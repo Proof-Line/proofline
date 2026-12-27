@@ -8,12 +8,9 @@ from functools import lru_cache
 from typing import Any, Callable, Sequence
 
 from proofline.config import current_config
-from proofline.hardware.arch_specs import (
-    ArchCapability,
-    get_arch_capability,
-    recommend_async_pipeline_note,
-)
-from proofline.hardware.devices import GPU, _dtype_key
+from proofline.hardware.arch_specs import recommend_async_pipeline_note
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.hardware.devices import GPU
 from proofline.scheduling.certificate import prove_schedule_z3 as prove_schedule_z3
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.gemm_domain import Reference, Report, Search, enumerate_gemm
@@ -34,7 +31,7 @@ class _Query:
     k: int
     batch: int
     dtype: str
-    device: GPU
+    constraints: ConstraintIR
     policy: GemmPolicy
     top_k: int
     split: bool
@@ -49,14 +46,13 @@ def _search(q: _Query) -> Search:
         q.n,
         q.k,
         q.batch,
-        _dtype_key(q.dtype),
-        q.device,
+        q.dtype,
+        q.constraints,
         allow_split_k=q.split,
         allow_stream_k=q.stream,
         allow_warp_spec=q.specialized,
         max_regs_per_thread=q.max_registers,
         exhaustive_for_proof=False,
-        raw_dtype=q.dtype,
         policy=q.policy,
         top_k=q.top_k,
     )
@@ -68,11 +64,11 @@ def _search_cache() -> Callable[[_Query], Search]:
     return lru_cache(maxsize=256)(_search)
 
 
-def _contract_cache() -> Callable[[ArchCapability, GemmPolicy, str, int], Report]:
+def _contract_cache() -> Callable[[ConstraintIR, GemmPolicy, str, int], Report]:
     return lru_cache(maxsize=256)(_contract)
 
 
-def _contract(cap: ArchCapability, policy: GemmPolicy, dk: str, k_i: int) -> Report:
+def _contract(cap: ConstraintIR, policy: GemmPolicy, dk: str, k_i: int) -> Report:
     from proofline.evidence._fp_bounds import infer_fp_error_bound
 
     fp_dt = dk if dk in ("fp32", "bf16", "fp16", "fp8") else "bf16"
@@ -105,12 +101,16 @@ def _contract(cap: ArchCapability, policy: GemmPolicy, dk: str, k_i: int) -> Rep
         dom_valid = fp16_bound.get("domain_valid")
         may_ov = fp16_bound.get("may_overflow")
         fp16_atol_raw = fp16_bound.get("atol")
-        fp16_atol_ok = fp16_atol_raw is not None and math.isfinite(float(fp16_atol_raw))
+        fp16_atol: float | None = (
+            float(fp16_atol_raw)
+            if fp16_atol_raw is not None and math.isfinite(float(fp16_atol_raw))
+            else None
+        )
         fp16_safe_under_default_bound = bool(
             dom_valid is True
             and may_ov is False
-            and fp16_atol_ok
-            and float(fp16_atol_raw) < policy.fp16_max_atol
+            and fp16_atol is not None
+            and fp16_atol < policy.fp16_max_atol
             and k_i <= policy.fp16_max_k
         )
         fp16_accum_contract = {
@@ -120,8 +120,8 @@ def _contract(cap: ArchCapability, policy: GemmPolicy, dk: str, k_i: int) -> Rep
             else "fp32",
             "fp16_accum_domain_valid": dom_valid,
             "fp16_accum_may_overflow": may_ov,
-            "fp16_accum_atol_under_default_bound": round(float(fp16_atol_raw), 6)
-            if fp16_atol_ok
+            "fp16_accum_atol_under_default_bound": round(fp16_atol, 6)
+            if fp16_atol is not None
             else None,
             "fp32_accum_atol_under_default_bound": fp16_accum_contract["fp32_accum_atol"],
             "reason": (
@@ -186,7 +186,7 @@ def solve_gemm_schedule(
     batch: int | Default = INHERIT,
     dtype: Any = None,
     policy: str | Default = INHERIT,
-    device: GPU | str | None = None,
+    device: GPU | str | ConstraintIR | None = None,
     epilogue_ops: Sequence[str] = (),
     top_k: int | Default = INHERIT,
     allow_split_k: bool = True,
@@ -197,14 +197,15 @@ def solve_gemm_schedule(
 ) -> dict[str, Any]:
     """Competitively search low-level GEMM kernel schedules and return Top-K plans + rejected explanations."""
     defaults: ScheduleDefaults = ScheduleDefaults()
-    dev: GPU = defaults.device(device)
+    dev: GPU | None = None if isinstance(device, ConstraintIR) else defaults.device(device)
+    constraints: ConstraintIR = device if isinstance(device, ConstraintIR) else compile_constraints(dev)
     q: _Query = _Query(
         defaults.count("m", m),
         defaults.count("n", n),
         defaults.count("k", k),
         defaults.count("batch", batch),
         str(defaults.dtype(dtype)),
-        dev,
+        constraints,
         resolve_policy(defaults.policy("gemm", policy), GemmPolicy),
         defaults.count("top_k", top_k),
         bool(allow_split_k),
@@ -213,20 +214,17 @@ def solve_gemm_schedule(
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
     )
     ep_list: tuple[str, ...] = tuple(str(op) for op in epilogue_ops if str(op).strip())
-    try:
-        hash(dev)
-    except TypeError:
-        domain: Search = _search(q)
-    else:
-        domain = current_config().memoize(_search_cache)(q)
-    return _report(q, domain, ep_list, str(target_name))
+    domain: Search = current_config().memoize(_search_cache)(q)
+    return _report(q, domain, ep_list, str(target_name), dev)
 
 
-def _report(q: _Query, domain: Search, ep_list: tuple[str, ...], target_name: str) -> Report:
+def _report(
+    q: _Query, domain: Search, ep_list: tuple[str, ...], target_name: str, dev: GPU | None
+) -> Report:
     ref: Reference = domain.reference
-    cap: ArchCapability = get_arch_capability(q.device)
+    cap: ConstraintIR = q.constraints
     policy: GemmPolicy = q.policy
-    dk: str = _dtype_key(q.dtype)
+    dk: str = cap.canonical_format(q.dtype)
     numerics: Report = current_config().memoize(_contract_cache)(cap, policy, dk, q.k)
     best: Report | None = domain.rows[0] if domain.rows else None
     signed_delta_us: float = ref.duration_us - best["_raw_est_us"] if best is not None else 0.0
@@ -239,7 +237,7 @@ def _report(q: _Query, domain: Search, ep_list: tuple[str, ...], target_name: st
     autotune_configs: list[Report] = [row["triton_config"] for row in rows[: policy.autotune_limit]]
     falsification_conditions: list[str] = [
         "Reject custom Triton schedule if idle-GPU wall-clock latency regresses vs cuBLASLt (`F.linear` / `torch._scaled_mm`).",
-        f"Reject if matched `ptxas --verbose` shows register spilling (`spill stores > 0`) or exceeds {cap.max_smem_per_cta_kb:.0f} KiB/CTA SMEM.",
+        f"Reject if matched `ptxas --verbose` shows register spilling (`spill stores > 0`) or exceeds {cap.limits.smem_per_cta / 1024.0:.0f} KiB/CTA SMEM.",
         "If Split-K/Stream-K is selected, verify L2 residency of FP32 partials; if partials evict weights, prefer smaller zero-workspace `(BM, BN)`.",
         "Validate forward + backward numerical parity against FP32 reference whenever changing reduction order or accumulation precision.",
     ]
@@ -247,10 +245,16 @@ def _report(q: _Query, domain: Search, ep_list: tuple[str, ...], target_name: st
     return {
         "target": target_name,
         "problem": {"batch": q.batch, "M": q.m, "N": q.n, "K": q.k, "dtype": dk},
-        "device": q.device.name,
+        "device": cap.profile.name,
+        "constraint_revision": cap.revision(),
         "arch": cap.arch,
-        "pipeline_isa_note": recommend_async_pipeline_note(
-            q.device, best["num_stages"] if best else 2, op_family="gemm"
+        # The catalog's human-facing pipeline template is optional metadata;
+        # a detached target should never pick up the host's ISA or labels.
+        "pipeline_isa_note": (
+            recommend_async_pipeline_note(dev, best["num_stages"] if best else 2, op_family="gemm")
+            if dev is not None
+            else f"{cap.arch}: {best['num_stages']}-stage {best['mma_instruction']}"
+            if best else f"{cap.arch}: no feasible schedule"
         ),
         "baseline_assumed_tile": {
             "BLOCK_M": ref.bm,

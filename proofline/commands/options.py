@@ -5,13 +5,47 @@ from __future__ import annotations
 import argparse
 from collections.abc import Iterable
 from functools import partial
-from typing import Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from proofline.config import effective_settings, settings
 from proofline.config.domains import validate_option
 
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+
 _Namespace = TypeVar("_Namespace")
 _INHERIT: object = object()
+
+
+def _saved_target(path: str) -> ConstraintIR:
+    from proofline.hardware.constraints import load_constraints
+
+    try:
+        return load_constraints(path)
+    except (OSError, TypeError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def add_physical_target(
+    parser: argparse.ArgumentParser | argparse._ArgumentGroup,
+    *aliases: str,
+    default: str | None = None,
+) -> None:
+    """Keep the caller's selector default separate from explicit replay."""
+    target: argparse._MutuallyExclusiveGroup = parser.add_mutually_exclusive_group()
+    target.add_argument(
+        "--gpu",
+        *aliases,
+        metavar="DEVICE",
+        default=default,
+        help="Preset, configured device or measured JSON profile",
+    )
+    target.add_argument(
+        "--constraints",
+        type=_saved_target,
+        metavar="FILE",
+        help="Use a saved physical environment produced by proofline constraints",
+    )
 
 
 class CommandParser(argparse.ArgumentParser):

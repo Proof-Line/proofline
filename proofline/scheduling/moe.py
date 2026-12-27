@@ -9,14 +9,10 @@ from proofline._native import moe_search, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline.hardware.arch_specs import (
     ArchCapability,
-    _occupancy_limits,
     get_arch_capability,
 )
-from proofline.hardware.devices import (
-    GPU,
-    _dtype_key,
-    dtype_bytes,
-)
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.expert_routing import (
     _build_routing_counts,
@@ -26,6 +22,7 @@ from proofline.scheduling.non_gemm_common import (
     _cached_plan,
     _require_bool,
     _require_str,
+    _resolve_gpu,
     _safe_float,
     _safe_int_ratio,
     _validate_device_numbers,
@@ -46,7 +43,7 @@ def solve_moe_grouped_gemm_schedule(
     policy: str | Default = INHERIT,
     dtype: Any = None,
     weight_dtype: Any | None | Default = INHERIT,
-    device: GPU | str | None = None,
+    device: GPU | ConstraintIR | str | None = None,
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str = "moe_grouped_gemm",
@@ -78,10 +75,8 @@ def solve_moe_grouped_gemm_schedule(
     ):
         raise ValueError(f"skew_factor must be finite and >= 1.0, got {skew_factor!r}")
 
-    dev: GPU = defaults.device(device)
-    dk: str = _dtype_key(defaults.dtype(dtype))
-    w_dk: str = _dtype_key(weight_dtype) if weight_dtype is not None else dk
-    _validate_device_numbers(dev, dk)
+    spelling: str = str(defaults.dtype(dtype))
+    dev: GPU = _resolve_gpu(device, defaults, spelling)
 
     counts, routing_source = _build_routing_counts(e_num, t_tok, tk_e, routing_counts, skew_factor)
     counts_t: tuple[int, ...] = tuple(counts)
@@ -97,8 +92,8 @@ def solve_moe_grouped_gemm_schedule(
         routing_source,
         skew_out,
         gated_b,
-        dk,
-        w_dk,
+        spelling,
+        str(weight_dtype) if weight_dtype is not None else None,
         dev,
         top_k_i,
         max_regs_i,
@@ -118,17 +113,20 @@ def _solve_moe_grouped_gemm_schedule_impl(
     routing_source: str,
     skew_out: float | int | None,
     gated_b: bool,
-    dk: str,
-    w_dk: str,
+    spelling: str,
+    weight_dtype: str | None,
     dev: GPU,
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
-    limits: occupancy.Limits = _occupancy_limits(dev)
-    b_act: float = _safe_float(dtype_bytes(dk), "b_act")
-    b_w: float = _safe_float(dtype_bytes(w_dk), "b_w")
+    ir: ConstraintIR = dev.constraint_ir()
+    limits: occupancy.Limits = ir.limits
+    dk: str = ir.canonical_format(spelling)
+    w_dk: str = ir.canonical_format(weight_dtype) if weight_dtype is not None else dk
+    b_act: float = _safe_float(ir.profile.storage_bytes(dk), "b_act")
+    b_w: float = _safe_float(ir.profile.storage_bytes(w_dk), "b_w")
     n_sm, f_tc, _f_fp32, _f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
     counts: list[int] = list(counts_t)
     active_counts: list[int] = [c for c in counts if c > 0]
@@ -251,7 +249,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
     else:
         uniform_waste_bm = None
 
-    mma_isa, _, _, _ = cap.mma_atom(dk)
+    mma_isa: str = ir.instruction(spelling)["instruction_family"]
     mixed_note: str = (
         f" (mixed {dk}/{w_dk} requires on-the-fly weight dequant)" if dk != w_dk else ""
     )
@@ -265,6 +263,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
         "target": tgt_str,
         "op_family": "moe_grouped_gemm",
         "device": dev.name,
+        "constraint_revision": ir.revision(),
         "arch": cap.arch,
         "problem": {
             "num_experts": e_num,

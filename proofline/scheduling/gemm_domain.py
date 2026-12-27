@@ -15,11 +15,12 @@ from proofline._native import occupancy, schedule
 from proofline.config import current_config
 from proofline.hardware.arch_specs import (
     ArchCapability,
-    _compute_sm_occupancy_ro,
     _occupancy_limits,
+    _occupancy_report,
     get_arch_capability,
 )
-from proofline.hardware.devices import GPU, _dtype_key, dtype_bytes
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, ScheduleDefaults
 from proofline.scheduling.layout_policy import LAYOUT
 from proofline.scheduling.policies import GemmPolicy, resolve_policy
@@ -104,46 +105,30 @@ class Search:
 
 
 def _prepare(
-    dev: GPU, key: str, atom: tuple[int, int, int], policy: GemmPolicy
+    constraints: ConstraintIR, spelling: str, policy: GemmPolicy
 ) -> gemm_search.GemmPlanner:
     from proofline._native import gemm_search
 
-    cap: ArchCapability = get_arch_capability(dev)
-    rate: float = dev.l2_bw_gbs * 1e9 if dev.l2_bw_gbs else dev.BW * policy.fallback_l2_bw_ratio
-    return gemm_search.GemmPlanner(
-        machine(dev),
-        cap,
-        atom,
-        float(dtype_bytes(key)),
-        dev.peak_flops(key),
-        rate,
-        dev.l2_bytes,
-        dev.tmem_per_sm_kb * 1024.0,
-        policy,
-        LAYOUT["shared_memory"],
-    )
+    return gemm_search.GemmPlanner(constraints, spelling, policy, LAYOUT["shared_memory"])
 
 
 def _planner_cache() -> Callable[
-    [GPU, str, tuple[int, int, int], GemmPolicy], gemm_search.GemmPlanner
+    [ConstraintIR, str, GemmPolicy], gemm_search.GemmPlanner
 ]:
     return lru_cache(maxsize=128)(_prepare)
 
 
 def prepare_gemm_planner(
-    dev: GPU, dtype: Any, policy: GemmPolicy | None = None
+    dev: GPU | ConstraintIR, dtype: Any, policy: GemmPolicy | None = None
 ) -> gemm_search.GemmPlanner:
     """Bind the same typed planner for code generation, recommendations and proofs."""
     if policy is None:
         policy = resolve_policy(ScheduleDefaults().policy("gemm", INHERIT), GemmPolicy)
-    key: str = _dtype_key(dtype)
-    _, am, an, ak = get_arch_capability(dev).mma_atom(dtype)
-    atom: tuple[int, int, int] = (am, an, ak)
-    try:
-        hash(dev)
-    except TypeError:
-        return _prepare(dev, key, atom, policy)
-    return current_config().memoize(_planner_cache)(dev, key, atom, policy)
+    if dtype is None:
+        raise ValueError("MMA dtype must be explicitly specified (got None)")
+    # ISA aliases distinguish instructions sharing a throughput channel.
+    spelling: str = str(dtype).strip().lower().removeprefix("torch.")
+    return current_config().memoize(_planner_cache)(compile_constraints(dev), spelling, policy)
 
 
 def _simulate_l2_swizzle_reuse(
@@ -193,7 +178,7 @@ def _describe(
     row: Report,
     shape: tuple[int, int, int],
     weights: float,
-    cap: ArchCapability,
+    smem_limit_bytes: float,
     policy: GemmPolicy,
     mma: str,
     atom: tuple[int, int, int],
@@ -222,7 +207,7 @@ def _describe(
         n_tail_utilization_pct=tail(n, bn),
         k_tail_utilization_pct=tail(k, bk),
         staged_smem_kb=round(smem_kb, 2),
-        smem_limit_per_cta_kb=round(cap.max_smem_per_cta_kb, 1),
+        smem_limit_per_cta_kb=round(smem_limit_bytes / 1024.0, 1),
         tmem_kb=round(row.pop("_tmem_bytes") / 1024.0, 2),
         occupancy_pct=round(row["_raw_occ_pct"], 1),
         next_reg_cliff_down=cliff if row["occupancy_limiter"] == "registers" else None,
@@ -243,8 +228,8 @@ def enumerate_gemm(
     n: int,
     k: int,
     batch: int,
-    dk: str,
-    dev: GPU,
+    dtype: str,
+    constraints: ConstraintIR,
     *,
     policy: GemmPolicy,
     allow_split_k: bool = True,
@@ -252,15 +237,13 @@ def enumerate_gemm(
     allow_warp_spec: bool = True,
     max_regs_per_thread: int,
     exhaustive_for_proof: bool,
-    raw_dtype: Any,
     top_k: int = 0,
 ) -> Search:
-    cap: ArchCapability = get_arch_capability(dev)
-    mma, am, an, ak = cap.mma_atom(raw_dtype if raw_dtype is not None else dk)
-    atom: tuple[int, int, int] = am, an, ak
-    planner: gemm_search.GemmPlanner = prepare_gemm_planner(
-        dev, raw_dtype if raw_dtype is not None else dk, policy
-    )
+    limits: occupancy.Limits = constraints.limits
+    isa: Report = constraints.instruction(dtype)
+    atom: tuple[int, int, int] = isa["atom"]
+    mma: str = isa["instruction_family"]
+    planner: gemm_search.GemmPlanner = prepare_gemm_planner(constraints, dtype, policy)
     result, bm, bn, witness, audits = planner.search(
         m,
         n,
@@ -274,18 +257,18 @@ def enumerate_gemm(
         exhaustive_for_proof,
     )
     rows, failures, histogram, attempted, feasible, selected, baseline = result
-    weights: float = batch * k * n * float(dtype_bytes(dk))
+    weights: float = batch * k * n * constraints.profile.storage_bytes(constraints.canonical_format(dtype))
     for row in rows:
-        _describe(row, (m, n, k), weights, cap, policy, mma, atom, audits)
+        _describe(row, (m, n, k), weights, limits.smem_per_cta, policy, mma, atom, audits)
     rejected: list[Report] = []
     for kind, tile, regs, smem, bucket in failures[: policy.explain_limit]:
         if bucket == "tmem_limit":
             del tile["num_warps"]
             size: float = tile["BLOCK_M"] * tile["BLOCK_N"] * 4 / 1024.0
-            reason: str = f"TMEM accumulator ({size:.1f} KiB) > {cap.arch} TMEM limit ({dev.tmem_per_sm_kb:.0f} KiB)"
+            reason: str = f"TMEM accumulator ({size:.1f} KiB) > {constraints.arch} TMEM limit ({constraints.tensor_memory_bytes / 1024.0:.0f} KiB)"
         else:
-            occ: Report = _compute_sm_occupancy_ro(
-                regs, tile["num_warps"] * cap.warp_size, smem, dev
+            occ: Report = _occupancy_report(
+                regs, tile["num_warps"] * limits.warp_size, smem, constraints.arch, limits
             )
             reason = occ["infeasible_reason"] or (
                 f"est regs/thread ({occ['quantized_regs_per_thread']}) > cap ({max_regs_per_thread})"

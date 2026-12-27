@@ -87,6 +87,16 @@ main() {
     const auto latency = proof.enumeration.candidates.at(*proof.witness).latency_us;
     assert(planner.feasibility(q, {0., 0., latency}).witness == proof.witness);
     assert(!planner.feasibility(q, {0., 0., std::nextafter(latency, 0.)}).witness);
+    // A single-stage 16x32 block fits; widening N for FP8 scale ownership
+    // needs a new allocation and can exhaust the same physical carveout.
+    GemmTarget small = target;
+    small.machine.limits.smem_per_sm = small.machine.limits.smem_per_cta = 4096;
+    const GemmPlanner constrained(small, policy, banks);
+    const auto one = constrained.triton_tile(q, false);
+    assert(one && one->strategy.stages == 1 && one->strategy.kind == Kind::data);
+    assert(!constrained.triton_tile(q, true));
+    assert(planner.triton_tile(q, true)->n == 128);
+
     // A changed source policy does not alter a prepared search.
     policy.block_k = {8};
     assert(GemmPlanner(target, policy, banks).search(q).ranking.attempted == 0);

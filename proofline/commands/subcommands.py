@@ -22,6 +22,7 @@ _VERBS: tuple[str, ...] = (
     "optimize",
     "compile",
     "source",
+    "constraints",
     "schedule",
     "bench",
     "autoloop",

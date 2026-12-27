@@ -9,7 +9,7 @@ from typing import Any
 from proofline.compiler.lowering.expressions import _emit_cuda_graph_runner
 from proofline.compiler.lowering.patterns import _format_py_literal
 from proofline.compiler.lowering.types import _safe_ident
-from proofline.hardware.devices import GPU
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
@@ -87,7 +87,7 @@ def _emit_combined_module(
     gm: Any,
     groups: Sequence[Mapping[str, Any]],
     emitted: Sequence[Mapping[str, Any]],
-    dev: GPU,
+    cap: ConstraintIR,
     dtype: str,
     summary: Mapping[str, Any],
 ) -> str:
@@ -135,7 +135,15 @@ def _emit_combined_module(
                 call_args.append(var_map[en])
             out_v = _safe_ident(g["out_node"].name, prefix="v_")
             var_map[g["out_node"]] = out_v
-            orchestrator_lines.append(f"    {out_v} = {em['launcher_name']}({', '.join(call_args)})")
+            orchestrator_lines.append(
+                f"    {out_v} = {em['launcher_name']}({', '.join(call_args)}, _defer=True)"
+            )
+            orchestrator_lines.append(f"    if {out_v} is None:")
+            for operation in g["nodes"]:
+                result: str = _safe_ident(operation.name, prefix="v_")
+                fallback: str = _emit_fx_expr_for_node(operation, var_map)
+                var_map[operation] = result
+                orchestrator_lines.append(f"        {result} = {fallback}")
 
         elif pat == "fused_rowwise_reduction":
             kernel_sections.append(em["kernel_and_launcher_code"])
@@ -202,7 +210,7 @@ def _emit_combined_module(
         orchestrator_lines.append("    return None")
 
     header = (
-        f'"""Proofline FX->Triton Stitched Module | gpu={dev.name} ({dev.arch}) | dtype={dtype} | '
+        f'"""Proofline FX->Triton Stitched Module | gpu={cap.profile.name} ({cap.arch}) | dtype={dtype} | '
         f'kernels={summary["unfused_kernels"]}->{summary["fused_kernels"]} ({summary["launch_reduction_x"]:.2f}x) | '
         f'HBM={summary["unfused_hbm_mb"]:.4f}->{summary["fused_hbm_mb"]:.4f} MB ({summary["hbm_reduction_x"]:.2f}x)."""\n'
         "from __future__ import annotations\n\n"

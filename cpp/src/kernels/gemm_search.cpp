@@ -1,7 +1,9 @@
 #include <proofline/kernels/bank_repair.hpp>
+#include <proofline/kernels/codegen.hpp>
 #include <proofline/kernels/gemm_search.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -67,6 +69,14 @@ reference_block(const GemmPolicy::Pairs& choices, Count extent, Count fallback) 
         if (extent <= limit)
             return value;
     return fallback;
+}
+
+double
+issue_efficiency(const GemmPolicy& policy, Count m, Count n) {
+    for (const auto& [area, value] : policy.issue_by_area)
+        if (m <= area / n)
+            return value;
+    return 1.;
 }
 
 std::vector<schedule::Strategy>
@@ -146,13 +156,7 @@ GemmPlanner::GemmPlanner(GemmTarget target, GemmPolicy policy, const BankPolicy&
     for (const auto& [m, n] : policy_.tiles) {
         if (m <= 0 || n <= 0)
             throw std::invalid_argument("GEMM tiles must be positive");
-        double efficiency = 1.;
-        for (const auto& [area, value] : policy_.issue_by_area) {
-            if (m <= area / n) {
-                efficiency = value;
-                break;
-            }
-        }
+        const double efficiency = issue_efficiency(policy_, m, n);
         blocks_.push_back(
             {m, n, efficiency, m >= am && n >= std::min(an, policy_.specialize_n_cap)}
         );
@@ -172,10 +176,9 @@ GemmPlanner::GemmPlanner(GemmTarget target, GemmPolicy policy, const BankPolicy&
     }
 }
 
-GemmPlan
-GemmPlanner::search(const GemmRequest& q) const {
-    const GemmPolicy& policy = policy_;
-    const schedule::Gemm problem{
+schedule::Gemm
+GemmPlanner::problem(const GemmRequest& q) const {
+    return {
         q.m,
         q.n,
         q.k,
@@ -187,6 +190,11 @@ GemmPlanner::search(const GemmRequest& q) const {
         target_.tmem_per_sm,
         target_.tmem
     };
+}
+
+schedule::Domain
+GemmPlanner::domain(const GemmRequest& q) const {
+    const GemmPolicy& policy = policy_;
     // An undersized problem still admits a masked tile. Keep only declared
     // choices, including the first legal K tile and all ties in proof mode.
     const auto large = [&](Count tile, Count extent) {
@@ -220,7 +228,54 @@ GemmPlanner::search(const GemmRequest& q) const {
     domain.workspace_fraction = policy.workspace_fraction;
     domain.reject_limit = policy.reject_limit;
     domain.exhaustive = q.exhaustive;
+    return domain;
+}
 
+std::optional<schedule::Tile>
+GemmPlanner::triton_tile(GemmRequest request, bool fp8_epilogue, double traffic_bytes) const {
+    request.split = request.stream = request.specialize = false;
+    schedule::Domain axes = domain(request);
+    const auto power = [](Count n) { return std::has_single_bit(static_cast<std::uint64_t>(n)); };
+    // tl.arange dimensions are powers of two. Give each FP8 scale column
+    // a single writer, including one masked tile for short outputs.
+    if (fp8_epilogue) {
+        const Count width =
+            std::bit_ceil(static_cast<unsigned>(std::clamp<Count>(request.n, 16, 128)));
+        std::vector<schedule::Block> projected;
+        for (const auto& block : axes.blocks) {
+            if (std::ranges::find(projected, block.m, &schedule::Block::m) == projected.end())
+                projected.push_back(
+                    {block.m, width, issue_efficiency(policy_, block.m, width), false}
+                );
+        }
+        axes.blocks = std::move(projected);
+    }
+    std::erase_if(axes.blocks, [&](const auto& block) {
+        return block.m < 16 || block.n < 16 || !power(block.m) || !power(block.n);
+    });
+    std::erase_if(axes.inner, [&](const auto& tile) { return tile.k < 16 || !power(tile.k); });
+    std::erase_if(axes.strategies, [&](const auto& s) { return !power(s.warps); });
+    auto work = problem(request);
+    if (traffic_bytes > 0.)
+        work.element_bytes = traffic_bytes;
+    const auto result = schedule::search_with_warp_limit(
+        work,
+        target_.machine,
+        axes,
+        1,
+        dot_warp_limit,
+        target_.element_bytes
+    );
+    if (result.candidates.empty())
+        return {};
+    return result.candidates.front().tile;
+}
+
+GemmPlan
+GemmPlanner::search(const GemmRequest& q) const {
+    const GemmPolicy& policy = policy_;
+    const schedule::Gemm problem = this->problem(q);
+    const schedule::Domain domain = this->domain(q);
     GemmPlan plan{};
     plan.ranking = schedule::search(problem, target_.machine, domain, q.top_k);
     plan.reference_m = reference_block(policy.reference_m, q.m, policy.default_m);

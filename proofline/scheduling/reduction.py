@@ -9,19 +9,16 @@ from proofline._native import nongemm, occupancy, reduction_search
 from proofline._utils import ceil_div as _ceil_div
 from proofline.hardware.arch_specs import (
     ArchCapability,
-    _occupancy_limits,
     get_arch_capability,
 )
-from proofline.hardware.devices import (
-    GPU,
-    _dtype_key,
-    dtype_bytes,
-)
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.non_gemm_common import (
     _assert_finite_json,
     _cached_plan,
     _require_str,
+    _resolve_gpu,
     _safe_float,
     _sm_load_balance_eff,
     _validate_device_numbers,
@@ -103,20 +100,19 @@ def solve_fused_reduction_schedule(
     op_kind: str | Default = INHERIT,
     policy: str | Default = INHERIT,
     dtype: Any = None,
-    device: GPU | str | None = None,
+    device: GPU | ConstraintIR | str | None = None,
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str | None = None,
 ) -> dict[str, Any]:
     """Solve persistent-register vs persistent-SMEM vs looped vs split-row schedules with sound data dependencies."""
     defaults: ScheduleDefaults = ScheduleDefaults()
-    if op_kind is INHERIT:
-        op_kind = defaults.values["op"]
+    op: str = defaults.values["op"] if op_kind is INHERIT else op_kind
     n_rows: int = defaults.count("rows", num_rows, "num_rows")
     h_dim: int = defaults.count("hidden", hidden_dim, "hidden_dim")
     kind: str
     operation: RowOperation
-    kind, operation = resolve_row_operation(op_kind)
+    kind, operation = resolve_row_operation(op)
     if operation.pattern == "paired_residual" and h_dim % 2:
         raise ValueError(
             f"{kind} requires an even hidden_dim for adjacent RoPE rotation pairs (2i, 2i+1), got {h_dim}"
@@ -131,21 +127,15 @@ def solve_fused_reduction_schedule(
         else f"{kind}({n_rows}x{h_dim})"
     )
 
-    dev: GPU = defaults.device(device)
-    dk: str = _dtype_key(defaults.dtype(dtype))
-    b_elem: float = _safe_float(dtype_bytes(dk), "b_elem")
-    if b_elem < 1.0:
-        raise ValueError(
-            f"Sub-byte packed reduction dtype ({dk}) is not supported directly."
-        )
-    _validate_device_numbers(dev, dk)
+    spelling: str = str(defaults.dtype(dtype))
+    dev: GPU = _resolve_gpu(device, defaults, spelling)
     return _solve_fused_reduction_schedule_impl(
         resolve_policy(defaults.policy("reduction", policy), Reduction),
         operation,
         n_rows,
         h_dim,
         kind,
-        dk,
+        spelling,
         dev,
         top_k_i,
         max_regs_i,
@@ -214,16 +204,22 @@ def _solve_fused_reduction_schedule_impl(
     n_rows: int,
     h_dim: int,
     kind: str,
-    dk: str,
+    spelling: str,
     dev: GPU,
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
-    limits: occupancy.Limits = _occupancy_limits(dev)
-    b_elem: float = _safe_float(dtype_bytes(dk), "b_elem")
+    ir: ConstraintIR = dev.constraint_ir()
+    limits: occupancy.Limits = ir.limits
+    dk: str = ir.canonical_format(spelling)
+    b_elem: float = _safe_float(ir.profile.storage_bytes(dk), "b_elem")
     b_elem_i: int = round(b_elem)
+    if b_elem < 1.0:
+        raise ValueError(
+            f"Sub-byte packed reduction dtype ({dk}) is not supported directly."
+        )
     n_sm, _f_tc, f_fp32, f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 
     is_scalar_out: bool = operation.pattern == "scalar_loss"
@@ -338,6 +334,7 @@ def _solve_fused_reduction_schedule_impl(
         "op_family": "fused_reduction",
         "op_kind": kind,
         "device": dev.name,
+        "constraint_revision": ir.revision(),
         "arch": cap.arch,
         "problem": {
             "num_rows": n_rows,
