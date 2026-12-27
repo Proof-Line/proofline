@@ -9,7 +9,8 @@ from typing import Any, Sequence
 
 from proofline._compat import publish_records
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 
 
 def _fmt_shape(shape: Sequence[int] | None) -> str:
@@ -94,7 +95,8 @@ def _validate_device_and_params(
         if isinstance(max_halo_radius, bool) or not isinstance(max_halo_radius, int) or max_halo_radius < 0:
             raise ValueError(f"max_halo_radius must be an integer >= 0, got {max_halo_radius!r}")
 
-    b_elem = float(dtype_bytes(dtype))
+    ir: ConstraintIR = device.constraint_ir()
+    b_elem: float = ir.profile.storage_bytes(ir.canonical_format(str(dtype)))
     f_tc = float(device.peak_flops(dtype))
     f_alu = float(device.peak_flops("fp32"))
     f_sfu = float(device.sfu_flops())

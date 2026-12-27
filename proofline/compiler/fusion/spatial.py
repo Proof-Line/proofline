@@ -121,6 +121,8 @@ def spatial_model(
     device: GPU,
     b_elem: float,
     max_regs_per_thread: int,
+    *,
+    partition: tuple[float, float] | None = None,
 ) -> native.SpatialModel:
     policy: SpatialSearch = spatial_search()
     cap: ArchCapability = get_arch_capability(device)
@@ -132,6 +134,7 @@ def spatial_model(
         b_elem,
         max_regs_per_thread,
         policy.threads(cap.warp_size, cap.max_threads_per_cta),
+        partition,
     )
 
 
@@ -188,6 +191,7 @@ def _solve_2d_sram_tile(
         device,
         max_regs_per_thread,
         resolve_policy("spatial", SpatialPolicy),
+        binary_warps=True,
     )
     return tile
 
@@ -217,12 +221,14 @@ def _find_on_the_fly_recompute(
     return out[:6]
 
 
-class _DepthExtent(TypedDict, total=False):
+class _SpatialDetails(TypedDict, total=False):
     tile_d: int
     req_in_d: int
+    num_warps: int
+    domain: dict[str, Any]
 
 
-class BackwardTile(_DepthExtent):
+class BackwardTile(_SpatialDetails):
     """Spatial and pointwise dX contracts share these cost and geometry fields."""
 
     has_spatial_2d: bool

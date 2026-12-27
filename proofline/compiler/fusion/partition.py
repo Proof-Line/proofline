@@ -241,18 +241,21 @@ def partition_graph(problem: ForwardProblem) -> Partition:
     patterns: list[dict[str, Any]] = _detect_manual_attention_groups(
         region, active_ids, problem.by_id, problem.b_elem
     )
+    shared_kib: float = float(problem.device.smem_per_sm_kb) * policy.split_smem_fraction
+    halo_pct: float = float(problem.max_halo_overhead_pct)
     spatial: SpatialModel = spatial_model(
         active,
         problem.roles,
         problem.device,
         problem.b_elem,
         problem.max_regs_per_thread,
+        partition=(shared_kib * 1024, halo_pct),
     )
     limits: native.Limits = native.Limits(
         policy.small_tensor_bytes(problem.l2_b),
-        float(problem.device.smem_per_sm_kb) * policy.split_smem_fraction,
+        shared_kib,
         int(problem.max_regs_per_thread),
-        float(problem.max_halo_overhead_pct),
+        halo_pct,
         problem.max_halo_radius,
     )
     groups: list[tuple[str, list[OpNode], dict[str, Any] | None]] = []

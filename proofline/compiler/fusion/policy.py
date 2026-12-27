@@ -10,6 +10,7 @@ from typing import Any, Mapping
 from proofline._native.attention_forward import tile_space
 from proofline._native.fusion import TileSpace
 from proofline.config import Catalog
+from proofline.scheduling.policies import Domain, Tiles
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,8 +51,8 @@ class AttentionSearch:
 
 @dataclass(frozen=True, slots=True)
 class SpatialSearch:
-    tiles: tuple[tuple[int, int], ...]
-    channels: tuple[int, ...]
+    tiles: Tiles
+    channels: Domain
     preferred_smem_fraction: float
     depth: int
     threads_per_cta: int
@@ -61,7 +62,7 @@ class SpatialSearch:
     gradient_registers: int
     gradient_channels: int
     fallback_occupancy_fraction: float
-    min_tile_size: int
+    min_tile_size: int  # Legacy snapshots only; a failed search has no fallback launch.
     register_base: int
     registers_per_op: int
     registers_per_stencil: int
@@ -110,6 +111,10 @@ def _decode(name: str, values: Mapping[str, Any]) -> FusionPolicy:
         schema = PartitionPolicy
     elif name == "spatial" or "tiles" in values:
         schema = SpatialSearch
+        # Older snapshots and native model constructors carry the former
+        # fallback size. It no longer restricts or supplies a legal tile.
+        if "min_tile_size" not in values:
+            values = {**values, "min_tile_size": 1}
     else:
         schema = AttentionPolicy
     expected: set[str] = {field.name for field in fields(schema)}
@@ -121,6 +126,8 @@ def _decode(name: str, values: Mapping[str, Any]) -> FusionPolicy:
     x: Any
     for key, x in values.items():
         if key in {"tiles", "channels", "rows", "columns", "threads"}:
+            if schema is SpatialSearch and x == "derive":
+                continue
             if not isinstance(x, tuple) or not x:
                 raise ValueError(f"{key} requires a nonempty array")
             item: Any

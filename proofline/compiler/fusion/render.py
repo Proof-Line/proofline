@@ -285,6 +285,7 @@ def render_plan(
         "phase": problem.phase,
         "model": problem.dag.name,
         "device": problem.device.name,
+        "constraint_revision": problem.device.constraint_ir().revision(),
         "dtype": problem.dtype,
         "eval_mode": bool(problem.eval_mode),
         "n_ops_unfused": len(problem.nodes),

@@ -82,9 +82,9 @@ class GemmPolicy:
 @dataclass(frozen=True)
 class SpatialPolicy:
     max_regs_per_thread: int
-    tiles: Pairs
-    channels: Axis
-    warps: Axis
+    tiles: Tiles
+    channels: Domain
+    warps: Domain
     bandwidth_floor: float
     occupancy_floor: float
     saturation_pct: float

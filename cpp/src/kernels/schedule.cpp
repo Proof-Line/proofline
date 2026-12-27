@@ -1,6 +1,6 @@
 #include "gemm_cost.hpp"
+#include "spatial_domain.hpp"
 #include <proofline/decimal.hpp>
-#include <proofline/pareto.hpp>
 #include <proofline/roofline.hpp>
 #include <proofline/schedule.hpp>
 
@@ -658,78 +658,184 @@ search_with_warp_limit(
     return result;
 }
 
-Frontier
-spatial(
-    const Spatial& p,
-    const Machine& m,
-    std::span<const Extent> extents,
-    std::span<const Count> channels,
-    std::span<const Count> warps
-) {
-    validate(m);
-    require(
-        p.h > 0
-            && p.w > 0
-            && p.channels > 0
-            && p.batch > 0
-            && p.element_bytes > 0
-            && p.bandwidth_floor > 0
-            && p.occupancy_floor > 0
-            && p.occupancy_floor <= 1
-            && p.saturation_pct > 0,
-        "invalid spatial problem or model"
-    );
-    Frontier result;
-    std::vector<SpatialPoint> points;
-    std::set<std::tuple<Count, Count, Count, Count>> seen;
-    for (std::size_t i = 0; i < extents.size(); ++i) {
-        const Extent& e = extents[i];
+namespace {
+using Plane = std::array<Count, 2>;
+using spatial_detail::fitting;
+
+// Score one legal launch class at a time. The three-dimensional skyline,
+// not the full (plane, channel, warp) product, is the live search state.
+class SpatialSweep {
+    const Spatial& p;
+    const Machine& m;
+    const SpatialDomain& domain;
+    spatial_detail::WarpDomain warps;
+    const spatial_detail::Counts channels;
+    const double inflight_bytes;
+    bool preferred{};
+    bool keep_all_ties{};
+
+    void
+    reject(SpatialTile tile) {
+        if (result.frontier.rejected.size() < p.reject_limit)
+            result.frontier.rejected.push_back(tile);
+    }
+
+    void
+    offer(const SpatialPoint& point, double halo) {
+        std::vector<SpatialPoint>& points = result.frontier.points;
+        std::size_t ties = 0;
+        for (const SpatialPoint& old : points) {
+            if (old.latency_us > point.latency_us)
+                break;
+            const double other = result.extents[old.tile.extent].halo;
+            if (other > halo || old.occupancy < point.occupancy)
+                continue;
+            if (old.latency_us < point.latency_us
+                || other < halo
+                || old.occupancy > point.occupancy)
+                return;
+            // Each displayed alternative describes a distinct tile. All
+            // exact ties share any future dominator, so the first requested
+            // distinct representatives suffice even for launch-bound grids.
+            if (!keep_all_ties
+                && ((old.tile.extent == point.tile.extent
+                     && old.tile.channels == point.tile.channels)
+                    || ++ties > domain.alternatives))
+                return;
+        }
+        std::erase_if(points, [&](const SpatialPoint& old) {
+            const double other = result.extents[old.tile.extent].halo;
+            return point.latency_us <= old.latency_us
+                   && halo <= other
+                   && point.occupancy >= old.occupancy
+                   && (point.latency_us < old.latency_us
+                       || halo < other
+                       || point.occupancy > old.occupancy);
+        });
+        const auto rank = [&](const SpatialPoint& row) {
+            return std::array{row.latency_us, result.extents[row.tile.extent].halo, -row.occupancy};
+        };
+        points.insert(
+            std::upper_bound(
+                points.begin(),
+                points.end(),
+                point,
+                [&](const auto& a, const auto& b) { return rank(a) < rank(b); }
+            ),
+            point
+        );
+    }
+
+public:
+    SpatialReport result;
+    const Count minimum_channels;
+
+    SpatialSweep(
+        const Spatial& problem,
+        const Machine& machine,
+        const SpatialDomain& query,
+        bool explicit_rows = false
+    )
+        : p(problem),
+          m(machine),
+          domain(query),
+          warps(m.limits, p, domain),
+          channels(spatial_detail::axis(domain.channels, p.channels)),
+          inflight_bytes(occupancy::inflight(0, m.bandwidth, m.dram_latency, m.sms).required),
+          keep_all_ties(explicit_rows),
+          minimum_channels(
+              channels.empty() ? 1 : *std::min_element(channels.begin(), channels.end())
+          ) {
+        validate(m);
         require(
-            e.h > 0 && e.w > 0 && e.required_h > 0 && e.required_w > 0,
+            p.h > 0
+                && p.w > 0
+                && p.channels > 0
+                && p.batch > 0
+                && p.buffers >= 0
+                && p.element_bytes > 0
+                && std::isfinite(p.element_bytes)
+                && p.bandwidth_floor > 0
+                && p.occupancy_floor > 0
+                && p.occupancy_floor <= 1
+                && p.saturation_pct > 0,
+            "invalid spatial problem or model"
+        );
+        result.coverage = {
+            .shared_bytes = warps.capacity.shared_bytes,
+            .warp_limit = warps.capacity.warps,
+            .derive_tiles = !explicit_rows && query.tiles.empty(),
+            .derive_channels = channels.empty(),
+            .derive_warps = domain.warps.empty(),
+            .binary_warps = domain.binary_warps
+        };
+    }
+
+    // Return whether the smallest queried channel width fits. Only native,
+    // monotone halo propagation can use this to bound the next row.
+    bool
+    visit(const Extent& e, std::size_t i) {
+        require(
+            e.h > 0
+                && e.w > 0
+                && e.required_h > 0
+                && e.required_w > 0
+                && std::isfinite(e.halo)
+                && std::isfinite(e.work),
             "invalid spatial extent"
         );
+        SpatialCoverage& counts = result.coverage;
+        ++counts.planes;
+        const double plane = double(e.required_h) * e.required_w * p.element_bytes;
+        const double storage = plane * p.buffers;
+        const Count max_c = fitting(p.channels, storage, counts.shared_bytes);
+        if (max_c < minimum_channels) {
+            reject({i, minimum_channels, 0, storage * minimum_channels});
+            return false;
+        }
+        const spatial_detail::Launches& profile = warps.at(e.registers);
+        for (Count nw : profile.excluded) {
+            if (result.frontier.rejected.size() >= p.reject_limit)
+                break;
+            reject({i, minimum_channels, nw, storage * minimum_channels});
+        }
+        if (!profile.count)
+            return true;
+        counts.max_warps = std::max(counts.max_warps, profile.max_warps);
+        ++counts.fitting_planes;
         const Count grid = multiply(multiply(p.batch, ceil_div(p.h, e.h)), ceil_div(p.w, e.w));
         const double traffic =
             double(p.batch) * p.h * p.w * p.channels * p.element_bytes * (e.halo + 1);
-        for (const Count c : channels) {
-            require(c > 0, "channel tile must be positive");
-            const Count ct = std::min(c, p.channels);
-            const double plane = double(e.required_h) * e.required_w * ct * p.element_bytes;
-            const double smem = plane * p.buffers;
-            if (smem > m.limits.smem_per_cta + 1e-6) {
-                if (result.rejected.size() < p.reject_limit) {
-                    result.rejected.push_back({i, ct, 0, smem});
-                }
-                continue;
+        const bool halo_fits = decimal::round_scaled(std::max(0., e.halo - 1.) * 100., 10.)
+                               <= domain.preferred_overhead_pct;
+        const auto score = [&](Count ct) {
+            const double smem = storage * ct;
+            if (ct > max_c) {
+                reject({i, ct, 0, smem});
+                return;
             }
-            for (const Count nw : warps) {
-                require(nw > 0, "warp count must be positive");
-                if (!seen.emplace(e.h, e.w, ct, nw).second) {
-                    continue;
+            counts.max_channels = std::max(counts.max_channels, ct);
+            counts.feasible += profile.count;
+            if (domain.preferred_shared_bytes > 0) {
+                const bool fits = halo_fits && smem <= domain.preferred_shared_bytes;
+                if (preferred && !fits)
+                    return;
+                if (fits && !preferred) {
+                    preferred = true;
+                    result.frontier.points.clear();
                 }
-                const Count threads = multiply(nw, m.limits.warp_size);
-                const auto occ = occupancy::evaluate(m.limits, {e.registers, threads, smem});
-                const SpatialTile tile{i, ct, nw, smem};
-                if (occ.infeasible || occ.quantized_regs > p.max_registers) {
-                    if (result.rejected.size() < p.reject_limit) {
-                        result.rejected.push_back(tile);
-                    }
-                    continue;
-                }
-                const Count ctas = multiply(grid, ceil_div(p.channels, ct));
-                const double wave = double(ctas) / (double(ceil_div(ctas, m.sms)) * m.sms);
-                const double pct = m.limits.supported ? decimal::round_scaled(occ.occupancy_pct, 10)
-                                                      : p.saturation_pct;
-                const Count resident = m.limits.supported ? occ.resident_ctas : 1;
+            }
+            const Count ctas = multiply(grid, ceil_div(p.channels, ct));
+            const double wave = double(ctas) / (double(ceil_div(ctas, m.sms)) * m.sms);
+            for (const spatial_detail::Launch& launch : warps.active(profile, smem)) {
+                ++counts.scored;
+                const Count resident = std::max<Count>(1, launch.resident);
                 const double ratio = decimal::round_scaled(
-                    std::min(
-                        1.0,
-                        occupancy::inflight(plane * resident, m.bandwidth, m.dram_latency, m.sms)
-                            .ratio
-                    ),
+                    std::min(1.0, plane * ct * resident / inflight_bytes),
                     1000
                 );
-                const double occupancy = std::clamp(pct / p.saturation_pct, p.occupancy_floor, 1.0);
+                const double occupancy =
+                    std::clamp(launch.occupancy / p.saturation_pct, p.occupancy_floor, 1.0);
                 const auto bound = roofline::evaluate(
                     e.work,
                     traffic,
@@ -739,37 +845,101 @@ spatial(
                     m.launch
                 );
                 const double score = std::max({bound.compute / wave, bound.memory, bound.serial});
-                points.push_back(
-                    {tile,
-                     occ.quantized_regs,
-                     occ.resident_ctas,
+                offer(
+                    {{i, ct, launch.warps, smem},
+                     launch.quantized,
+                     launch.resident,
                      ctas,
-                     pct,
+                     launch.occupancy,
                      wave,
                      ratio,
-                     score * 1e6}
+                     score * 1e6},
+                    e.halo
                 );
+            }
+        };
+        if (channels.empty()) {
+            for (Count ct = max_c; ct > 0; --ct)
+                score(ct);
+        } else {
+            for (Count ct : channels)
+                score(ct);
+        }
+        return true;
+    }
+};
+} // namespace
+
+SpatialReport
+solve_spatial(
+    const Spatial& p,
+    const Machine& m,
+    const SpatialDomain& domain,
+    const std::function<Extent(Count, Count)>& measure,
+    const std::function<void()>& retain
+) {
+    SpatialSweep sweep(p, m, domain);
+    SpatialReport& out = sweep.result;
+    const auto visit = [&](Count h, Count w) {
+        const std::size_t i = out.extents.size();
+        const Extent& e = out.extents.emplace_back(measure(h, w));
+        require(
+            e.h == h && e.w == w && e.required_h >= h && e.required_w >= w,
+            "spatial storage must cover the output plane"
+        );
+        const bool fits = sweep.visit(e, i);
+        if (retain && !out.frontier.points.empty() && out.frontier.points.front().tile.extent == i)
+            retain();
+        return fits;
+    };
+    if (!domain.tiles.empty()) {
+        std::set<Plane> seen;
+        for (const Plane& tile : domain.tiles) {
+            require(tile[0] > 0 && tile[1] > 0, "tile extents must be positive");
+            const Plane clipped{std::min(p.h, tile[0]), std::min(p.w, tile[1])};
+            if (seen.insert(clipped).second)
+                visit(clipped[0], clipped[1]);
+        }
+    } else {
+        // Even a zero-halo output occupies h*w cells. A graph callback
+        // supplies the true footprint; never infer monotonicity for opaque
+        // Python operators. The native DAG is monotone in both dimensions.
+        const double cell = p.element_bytes * p.buffers * sweep.minimum_channels;
+        const Count budget = out.coverage.shared_bytes;
+        const Count max_h = fitting(p.h, cell, budget);
+        if (!max_h)
+            visit(1, 1); // record the smallest impossible request
+        Count width = p.w;
+        for (Count h = 1; h <= max_h && width; ++h) {
+            width = fitting(width, h * cell, budget);
+            for (Count w = 1; w <= width; ++w) {
+                if (!visit(h, w) && domain.monotone_halo) {
+                    width = w - 1;
+                    break;
+                }
             }
         }
     }
-    if (points.empty()) {
-        return result;
+    return std::move(sweep.result);
+}
+
+Frontier
+spatial(
+    const Spatial& p,
+    const Machine& m,
+    std::span<const Extent> extents,
+    std::span<const Count> channels,
+    std::span<const Count> warps
+) {
+    const SpatialDomain domain{{}, channels, warps, 0};
+    SpatialSweep sweep(p, m, domain, true);
+    std::set<Plane> seen;
+    sweep.result.extents.assign(extents.begin(), extents.end());
+    for (std::size_t i = 0; i < extents.size(); ++i) {
+        const Extent& e = extents[i];
+        if (seen.insert({e.h, e.w}).second)
+            sweep.visit(e, i);
     }
-    const auto objectives = [&](const SpatialPoint& point) {
-        return std::array{point.latency_us, extents[point.tile.extent].halo, -point.occupancy};
-    };
-    std::stable_sort(points.begin(), points.end(), [&](const auto& a, const auto& b) {
-        return objectives(a) < objectives(b);
-    });
-    std::vector<double> costs;
-    costs.reserve(points.size() * 3);
-    for (const auto& point : points) {
-        const auto values = objectives(point);
-        costs.insert(costs.end(), values.begin(), values.end());
-    }
-    for (const std::size_t i : pareto::frontier(costs, 3)) {
-        result.points.push_back(points[i]);
-    }
-    return result;
+    return std::move(sweep.result.frontier);
 }
 } // namespace proofline::schedule

@@ -37,34 +37,8 @@
     "decode_reduction_registers": 36
   },
   "spatial": {
-    "tiles": [
-      [
-        32,
-        32
-      ],
-      [
-        32,
-        16
-      ],
-      [
-        16,
-        16
-      ],
-      [
-        16,
-        8
-      ],
-      [
-        8,
-        8
-      ]
-    ],
-    "channels": [
-      64,
-      32,
-      16,
-      8
-    ],
+    "tiles": "derive",
+    "channels": "derive",
     "preferred_smem_fraction": 0.85,
     "depth": 8,
     "threads_per_cta": 256,
@@ -74,7 +48,6 @@
     "gradient_registers": 64,
     "gradient_channels": 64,
     "fallback_occupancy_fraction": 0.5,
-    "min_tile_size": 8,
     "register_base": 24,
     "registers_per_op": 5,
     "registers_per_stencil": 14,

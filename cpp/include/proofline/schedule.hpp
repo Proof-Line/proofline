@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <map>
 #include <span>
 #include <string_view>
@@ -249,6 +251,43 @@ struct Frontier {
     std::vector<SpatialTile> rejected;
 };
 
+// On each unrestricted axis (empty span), generate all positive integer
+// extents that the semantic grid and a resident CTA can accommodate.
+struct SpatialDomain {
+    std::span<const std::array<Count, 2>> tiles;
+    std::span<const Count> channels;
+    std::span<const Count> warps;
+    std::size_t alternatives;
+    double preferred_shared_bytes{};
+    bool monotone_halo{};
+    bool binary_warps{};
+    double preferred_overhead_pct{std::numeric_limits<double>::infinity()};
+};
+
+struct SpatialCoverage {
+    Count shared_bytes{}, warp_limit{};
+    Count planes{}, fitting_planes{}, max_channels{}, max_warps{};
+    Count feasible{}, scored{};
+    bool derive_tiles{}, derive_channels{}, derive_warps{}, binary_warps{};
+};
+
+struct SpatialReport {
+    std::vector<Extent> extents;
+    Frontier frontier;
+    SpatialCoverage coverage;
+};
+
+// Each clipped plane is measured once. If it becomes the new optimum,
+// retain() can preserve its caller-owned provenance before the next probe.
+[[nodiscard]] SpatialReport solve_spatial(
+    const Spatial& problem,
+    const Machine& machine,
+    const SpatialDomain& domain,
+    const std::function<Extent(Count, Count)>& measure,
+    const std::function<void()>& retain = {}
+);
+
+// Explicit, pre-measured SDK query; indices refer to the caller's rows.
 [[nodiscard]] Frontier spatial(
     const Spatial& problem,
     const Machine& machine,

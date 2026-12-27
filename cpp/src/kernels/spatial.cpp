@@ -96,14 +96,15 @@ struct Group {
                 sink[p] = false;
     }
 
-    Halo
-    forward(Plane tile) const {
-        Halo halo;
+    void
+    forward(Plane tile, Halo& halo, SpatialShape& radius) const {
+        halo.radius = 0;
+        halo.ratio = 1;
         halo.height = tile[0];
         halo.width = tile[1];
         halo.needs.assign(ops.size(), tile);
         halo.strides.assign(ops.size(), {1, 1});
-        SpatialShape radius(ops.size());
+        radius.assign(ops.size(), 0);
         for (auto it = graph.order.rbegin(); it != graph.order.rend(); ++it) {
             const std::size_t i = *it;
             const Node& n = *ops[i];
@@ -126,15 +127,15 @@ struct Group {
                 radius[p] = std::max(radius[p], radius[i]);
             }
         }
-        return halo;
     }
 
     // Propagate dX requirements in forward graph order. Only entries are
     // seeded: a downstream pointwise operation must preserve stride contraction.
-    Halo
-    backward(Plane tile) const {
-        Halo halo;
-        SpatialShape radius(ops.size());
+    void
+    backward(Plane tile, Halo& halo, SpatialShape& radius) const {
+        halo.height = halo.width = halo.radius = 0;
+        halo.ratio = 1;
+        radius.assign(ops.size(), 0);
         halo.needs.resize(ops.size());
         for (const std::size_t i : graph.order) {
             const Node& n = *ops[i];
@@ -176,7 +177,6 @@ struct Group {
         }
         if (ops.empty())
             halo.height = halo.width = 1;
-        return halo;
     }
 };
 
@@ -221,12 +221,159 @@ struct Grid {
         w = std::max<Count>(1, w);
         c = std::max<Count>(1, c);
     }
-
-    Plane
-    clip(Plane tile) const {
-        return {std::min(h, tile[0]), std::min(w, tile[1])};
-    }
 };
+
+double
+gradient_area(const Node& n, Plane tile) {
+    if (n.role == Role::Upsample) {
+        const auto& in = n.sample_input;
+        const auto& out = n.sample_output;
+        if (in.size() < 2 || out.size() < 2 || in[in.size() - 2] <= 0 || in.back() <= 0)
+            return area(tile);
+        // Price work at the source/output ratio; the interpolator rounds
+        // spatial support independently when propagating the halo.
+        return std::ceil(tile[0] * double(out[out.size() - 2]) / in[in.size() - 2])
+               * std::ceil(tile[1] * double(out.back()) / in.back());
+    }
+    return area(
+        {ceil_div(tile[0], std::max<Count>(1, n.stride[0])),
+         ceil_div(tile[1], std::max<Count>(1, n.stride[1]))}
+    );
+}
+
+void
+usage(
+    SpatialTile& t,
+    const SpatialPolicy& p,
+    const occupancy::Limits& cap,
+    Count registers,
+    double bytes
+) {
+    const occupancy::Result occ =
+        occupancy::evaluate(cap, {registers, t.warps * cap.warp_size, bytes});
+    t.infeasible |= occ.infeasible;
+    t.registers = occ.quantized_regs;
+    t.next_cliff = occ.next_reg_cliff;
+    t.limiter = occupancy::primary_limiter(cap, occ);
+    t.smem_kb = decimal::round_scaled(bytes / 1024, 100);
+    t.occupancy_pct =
+        t.infeasible ? 0.
+                     : decimal::round_scaled(
+                           cap.supported ? occ.occupancy_pct : 100 * p.fallback_occupancy_fraction,
+                           10
+                       );
+}
+
+void
+plan(
+    SpatialTile& t,
+    const Group& g,
+    const Grid& grid,
+    const SpatialPolicy& p,
+    const schedule::Machine& machine,
+    Count registers,
+    Count buffers,
+    bool gradient
+) {
+    const auto& tiles = gradient ? p.gradient_tiles : p.tiles;
+    const auto& channels = gradient ? p.gradient_channels : p.channels;
+    const Count depth = std::max<Count>({1, t.depth, t.required_depth});
+    // The blueprint register target limits forward fusion. dX is a distinct
+    // kernel: its larger register estimate raises a spill-risk warning, while
+    // actual admission follows the hardware grant for each warp team.
+    const Count register_budget = gradient ? occupancy::unbounded_registers : p.max_registers;
+    const schedule::Spatial request{
+        grid.h,
+        grid.w,
+        grid.c,
+        grid.batch,
+        buffers,
+        p.element_bytes * depth,
+        register_budget,
+        p.bandwidth_floor,
+        p.occupancy_floor,
+        p.saturation_pct,
+        p.reject_limit
+    };
+    const schedule::SpatialDomain domain{
+        .tiles = tiles,
+        .channels = channels,
+        .warps = p.warps,
+        .alternatives = gradient ? 0 : p.alternatives,
+        .preferred_shared_bytes = gradient ? p.preferred_smem_fraction * machine.limits.smem_per_sm
+                                           : p.preferred_forward_bytes,
+        .monotone_halo = true,
+        .binary_warps = true,
+        .preferred_overhead_pct =
+            gradient ? std::numeric_limits<double>::infinity() : p.preferred_overhead_pct
+    };
+    // Each solve owns its scratch. Traversing the physical plane envelope
+    // reuses the per-node arrays and leaves this DAG snapshot immutable.
+    Halo halo;
+    SpatialShape radius;
+    const auto extent = [&](Count h, Count w) {
+        const Plane tile{h, w};
+        if (gradient)
+            g.backward(tile, halo, radius);
+        else
+            g.forward(tile, halo, radius);
+        double work = 0;
+        for (std::size_t i = 0; i < g.ops.size(); ++i) {
+            const Node& n = *g.ops[i];
+            const double base =
+                gradient ? gradient_area(n, tile) : area(tile) * area(halo.strides[i]);
+            work += (gradient ? n.gradient_work : n.work)
+                    * std::max(1., area(halo.needs[i]) / std::max(1., base));
+        }
+        // dY can be smaller than dX after a strided stencil. Each buffer
+        // must accommodate both, even when the reported input halo shrinks.
+        return schedule::Extent{
+            h,
+            w,
+            std::max(h, halo.height),
+            std::max(w, halo.width),
+            registers,
+            halo.ratio,
+            work
+        };
+    };
+    schedule::SpatialReport report = schedule::solve_spatial(request, machine, domain, extent);
+    t.coverage = report.coverage;
+    t.candidates = std::move(report.extents);
+    t.frontier = std::move(report.frontier);
+    t.infeasible = t.frontier.points.empty();
+    // With no legal point retain the actual measured demand for diagnostics.
+    // In particular a query outside the domain must never become a successful
+    // launch through a separate fallback tile.
+    schedule::SpatialTile choice;
+    if (t.infeasible) {
+        const Count ct =
+            channels.empty()
+                ? 1
+                : std::min(grid.c, *std::min_element(channels.begin(), channels.end()));
+        const auto& e = t.candidates.front();
+        choice = {
+            0,
+            ct,
+            p.warps.empty() ? 1 : p.warps.front(),
+            e.required_h * double(e.required_w) * request.element_bytes * buffers * ct
+        };
+    } else {
+        choice = t.frontier.points.front().tile;
+    }
+    const schedule::Extent& e = t.candidates[choice.extent];
+    t.h = e.h;
+    t.w = e.w;
+    t.channels = choice.channels;
+    t.warps = choice.warps;
+    t.work = e.work;
+    t.overhead_pct = overhead_pct(e.halo);
+    if (gradient)
+        g.backward({t.h, t.w}, halo, radius);
+    t.required_h = gradient ? halo.height : e.required_h;
+    t.required_w = gradient ? halo.width : e.required_w;
+    usage(t, p, machine.limits, registers, choice.smem_bytes);
+}
 } // namespace
 
 Halo
@@ -237,7 +384,13 @@ spatial_extent(std::span<const SpatialNode> nodes, Plane tile, bool backward) {
     Group g(std::move(ops));
     for (Count& axis : tile)
         axis = std::max<Count>(1, axis);
-    return backward ? g.backward(tile) : g.forward(tile);
+    Halo halo;
+    SpatialShape radius;
+    if (backward)
+        g.backward(tile, halo, radius);
+    else
+        g.forward(tile, halo, radius);
+    return halo;
 }
 
 SpatialModel::SpatialModel(
@@ -288,7 +441,12 @@ SpatialModel::forward(Ids ids) const {
     }
     grid.normalize();
     t.spatial = (t.spatial || stencils) && grid.nchw;
-    t.radius = stencils ? g.forward({1, 1}).radius : 0;
+    if (stencils) {
+        Halo halo;
+        SpatialShape radius;
+        g.forward({1, 1}, halo, radius);
+        t.radius = halo.radius;
+    }
     const Count buffers = t.radius >= 2 ? 3 : 2;
     Count body = static_cast<Count>(ids.size());
     // Repeated kernels on parallel branches are not a rolled recurrence.
@@ -298,100 +456,19 @@ SpatialModel::forward(Ids ids) const {
         stencils = 1;
         norms = std::min<Count>(norms, 2);
     }
-    const Count registers = std::min(
-        cap.max_registers_per_thread,
-        p.register_base
-            + body * p.registers_per_op
-            + stencils * p.registers_per_stencil
-            + norms * p.registers_per_norm
-            + t.radius * p.registers_per_halo
-    );
-
-    Count threads = p.threads;
-    double bytes{};
+    const Count registers = p.register_base
+                            + body * p.registers_per_op
+                            + stencils * p.registers_per_stencil
+                            + norms * p.registers_per_norm
+                            + t.radius * p.registers_per_halo;
     if (t.spatial) {
-        auto extent = [&](Plane tile) {
-            const Halo halo = g.forward(tile);
-            double work = 0;
-            for (std::size_t i = 0; i < ids.size(); ++i)
-                work += g.ops[i]->work
-                        * std::max(1., area(halo.needs[i]) / (area(tile) * area(halo.strides[i])));
-            return schedule::Extent{
-                tile[0],
-                tile[1],
-                halo.height,
-                halo.width,
-                registers,
-                halo.ratio,
-                work
-            };
-        };
-        // Narrow outputs can collapse several policy tiles to the same plane.
-        // Keep policy positions for rejection diagnostics while propagating once.
-        t.candidates.reserve(p.tiles.size());
-        for (const Plane tile : p.tiles) {
-            const Plane clipped = grid.clip(tile);
-            const auto prior = std::find_if(
-                t.candidates.begin(),
-                t.candidates.end(),
-                [&](const schedule::Extent& e) { return e.h == clipped[0] && e.w == clipped[1]; }
-            );
-            t.candidates.push_back(prior == t.candidates.end() ? extent(clipped) : *prior);
-        }
-        const schedule::Spatial request{
-            grid.h,
-            grid.w,
-            grid.c,
-            grid.batch,
-            buffers,
-            p.element_bytes,
-            p.max_registers,
-            p.bandwidth_floor,
-            p.occupancy_floor,
-            p.saturation_pct,
-            p.reject_limit
-        };
-        t.frontier = schedule::spatial(request, machine_, t.candidates, p.channels, p.warps);
-        const bool fallback = t.frontier.points.empty();
-        const schedule::SpatialTile choice =
-            fallback ? schedule::SpatialTile{0, std::min(grid.c, p.min_tile_size), 0, 0}
-                     : t.frontier.points.front().tile;
-        const schedule::Extent shape = fallback
-                                           ? extent(grid.clip({p.min_tile_size, p.min_tile_size}))
-                                           : t.candidates[choice.extent];
-        t.h = shape.h;
-        t.w = shape.w;
-        t.required_h = shape.required_h;
-        t.required_w = shape.required_w;
-        t.channels = choice.channels;
-        t.work = shape.work;
-        t.overhead_pct = overhead_pct(shape.halo);
-        bytes = fallback ? double(buffers)
-                               * shape.required_h
-                               * shape.required_w
-                               * choice.channels
-                               * p.element_bytes
-                         : choice.smem_bytes;
-        if (!fallback)
-            threads = choice.warps * cap.warp_size;
+        plan(t, g, grid, p, machine_, registers, buffers, false);
     } else {
         t.channels =
             grid.nchw ? std::min(p.max_pointwise_channels, grid.c) : p.max_pointwise_channels;
-        bytes = double(t.channels) * buffers * 4 * p.element_bytes;
+        t.warps = p.threads / cap.warp_size;
+        usage(t, p, cap, registers, double(t.channels) * buffers * 4 * p.element_bytes);
     }
-    const occupancy::Result occ = occupancy::evaluate(cap, {registers, threads, bytes});
-    t.warps = threads / cap.warp_size;
-    t.infeasible = occ.infeasible || bytes > cap.smem_per_sm;
-    t.registers = occ.quantized_regs;
-    t.next_cliff = occ.next_reg_cliff;
-    t.limiter = occupancy::primary_limiter(cap, occ);
-    t.smem_kb = decimal::round_scaled(bytes / 1024, 100);
-    t.occupancy_pct =
-        t.infeasible ? 0.
-                     : decimal::round_scaled(
-                           cap.supported ? occ.occupancy_pct : 100 * p.fallback_occupancy_fraction,
-                           10
-                       );
     return t;
 }
 
@@ -428,81 +505,15 @@ SpatialModel::backward(Ids ids, bool spatial, Count radius, Count registers) con
                 );
         }
     }
-    double bytes = 0;
     if (t.spatial) {
-        if (p.gradient_tiles.empty() || p.gradient_channels.empty())
-            throw std::invalid_argument("empty backward spatial domain");
-        const Count depth = std::max<Count>({1, t.depth, t.required_depth});
-        // Try the preferred SRAM budget first, retaining the first viable full-budget
-        // candidate for fallback. The last trial describes the infeasible case.
-        Halo best;
-        bool have_full = false;
-        for (const Plane tile : p.gradient_tiles) {
-            const Plane clipped = grid.clip(tile);
-            const Halo halo = g.backward(clipped);
-            const double per_channel = double(buffers)
-                                       * depth
-                                       * std::max(halo.height, clipped[0])
-                                       * std::max(halo.width, clipped[1])
-                                       * p.element_bytes;
-            for (const Count channels : p.gradient_channels) {
-                const Count ct = std::min(grid.c, channels);
-                const double required = per_channel * ct;
-                if (!have_full || required <= p.preferred_smem_fraction * cap.smem_per_sm) {
-                    best = halo;
-                    t.h = clipped[0];
-                    t.w = clipped[1];
-                    t.channels = ct;
-                    bytes = required;
-                    have_full = required <= cap.smem_per_sm;
-                }
-                if (have_full && bytes <= p.preferred_smem_fraction * cap.smem_per_sm)
-                    break;
-            }
-            if (have_full && bytes <= p.preferred_smem_fraction * cap.smem_per_sm)
-                break;
-        }
-        t.required_h = best.height;
-        t.required_w = best.width;
-        t.overhead_pct = overhead_pct(best.ratio);
-        for (std::size_t i = 0; i < ids.size(); ++i) {
-            const Node& n = *g.ops[i];
-            double base_area = area({t.h, t.w});
-            if (n.role == Role::Upsample) {
-                const auto& in = n.sample_input;
-                const auto& out = n.sample_output;
-                if (in.size() >= 2 && out.size() >= 2 && in[in.size() - 2] > 0 && in.back() > 0) {
-                    // Normalize work with the exact source/output ratio. The geometric
-                    // halo, by contrast, uses the interpolator's rounded scale.
-                    base_area = std::ceil(t.h * double(out[out.size() - 2]) / in[in.size() - 2])
-                                * std::ceil(t.w * double(out.back()) / in.back());
-                }
-            } else {
-                base_area = area(
-                    {ceil_div(t.h, std::max<Count>(1, n.stride[0])),
-                     ceil_div(t.w, std::max<Count>(1, n.stride[1]))}
-                );
-            }
-            t.work += n.gradient_work * std::max(1., area(best.needs[i]) / std::max(1., base_area));
-        }
+        plan(t, g, grid, p, machine_, registers, buffers, true);
     } else {
         t.channels = std::min(grid.c, p.max_pointwise_channels);
-        bytes = double(buffers) * t.channels * 4 * p.element_bytes;
+        t.warps = p.threads / cap.warp_size;
         for (const Node* n : g.ops)
             t.work += n->gradient_work;
+        usage(t, p, cap, registers, double(buffers) * t.channels * 4 * p.element_bytes);
     }
-    t.smem_kb = decimal::round_scaled(bytes / 1024, 100);
-    if (registers <= 0)
-        throw std::invalid_argument("expected positive gradient registers");
-    const Count by_registers =
-        registers > cap.max_registers_per_thread ? 0 : cap.register_words / registers / p.threads;
-    const double resident =
-        std::min<double>(by_registers, std::floor(cap.smem_per_sm / std::max(1., bytes)));
-    t.infeasible = resident <= 0;
-    t.occupancy_pct = decimal::round_scaled(
-        std::min(100., 100. * resident * (p.threads / cap.warp_size) / cap.max_warps),
-        10
-    );
     return t;
 }
 } // namespace proofline::kernels

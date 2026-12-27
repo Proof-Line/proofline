@@ -67,9 +67,9 @@
   "spatial": {
     "kind": "spatial",
     "max_regs_per_thread": 128,
-    "tiles": [[32,32], [32,16], [16,32], [16,16], [16,8], [8,16], [8,8], [4,8], [4,4]],
-    "channels": [64, 32, 16, 8, 4],
-    "warps": [4, 8],
+    "tiles": "derive",
+    "channels": "derive",
+    "warps": "derive",
     "bandwidth_floor": 0.4,
     "occupancy_floor": 0.35,
     "saturation_pct": 50.0,

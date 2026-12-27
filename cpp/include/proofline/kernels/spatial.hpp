@@ -37,7 +37,7 @@ struct SpatialPolicy {
     SpatialCount max_registers;
     SpatialCount threads;
     SpatialCount max_pointwise_channels;
-    SpatialCount min_tile_size;
+    SpatialCount min_tile_size; // Legacy aggregate slot; empty domains remain infeasible.
     SpatialCount register_base, registers_per_op, registers_per_stencil, registers_per_norm,
         registers_per_halo;
     double fallback_occupancy_fraction;
@@ -50,6 +50,9 @@ struct SpatialPolicy {
     SpatialShape gradient_channels;
     double preferred_smem_fraction;
     SpatialCount depth;
+    std::size_t alternatives{};
+    double preferred_forward_bytes{};
+    double preferred_overhead_pct{std::numeric_limits<double>::infinity()};
 };
 
 struct SpatialTile {
@@ -62,6 +65,7 @@ struct SpatialTile {
     std::string_view limiter;
     std::vector<schedule::Extent> candidates;
     schedule::Frontier frontier;
+    schedule::SpatialCoverage coverage;
 };
 
 struct Halo {

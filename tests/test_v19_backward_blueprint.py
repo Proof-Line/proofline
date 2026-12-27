@@ -717,7 +717,11 @@ def test_round1_autodiff_remat_gemm_halo_and_roofline_regressions() -> None:
 
     bp_sdw = plan_fusion_blueprint(_StridedDW(), (1, 8, 64, 64), "rtx5090_measured", dtype="bf16", eval_mode=False, include_backward=True)
     sdw_dx = next(bk for bk in bp_sdw["backward_kernels"] if bk["bwd_role"] == "dx")
-    assert sdw_dx["tile_config"]["IN_TILE_H"] == 17 and sdw_dx["tile_config"]["IN_TILE_W"] == 17
+    # A stride-2, 3x3 stencil needs ceil((dX + 2) / 2) output-gradient
+    # cells per axis, clipped to dY. The optimal dX tile is target-dependent.
+    sdw_tile = sdw_dx["tile_config"]
+    for axis in ("H", "W"):
+        assert sdw_tile[f"IN_TILE_{axis}"] == min(32, (sdw_tile[f"BLOCK_{axis}"] + 3) // 2)
     assert any(inp.startswith("W (") for inp in sdw_dx["inputs"])
 
     class _LN2D(nn.Module):

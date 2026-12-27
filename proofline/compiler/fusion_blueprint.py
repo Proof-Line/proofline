@@ -58,13 +58,14 @@ from proofline.graph.autodiff_bounds import (
     ComputeDAG,
     dag_from_torch_module,
 )
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
 
 
 def plan_fusion_blueprint(
     model: nn.Module,
     example_input: Any,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     eval_mode: bool = True,
@@ -106,8 +107,13 @@ def plan_fusion_blueprint(
             raise ValueError(str(exc)) from exc
     elif isinstance(gpu, GPU):
         device = gpu
+    elif isinstance(gpu, ConstraintIR):
+        device = DeviceSelection.resolve(gpu).gpu
     else:
-        raise ValueError(f"gpu must be a GPU preset name, GPU instance, or None; got {type(gpu).__name__}")
+        # Keep the existing public error type for invalid blueprint inputs.
+        raise ValueError(  # noqa: TRY004
+            f"gpu must be a GPU preset name, GPU instance, ConstraintIR or None; got {type(gpu).__name__}"
+        )
 
     if not isinstance(eval_mode, bool):
         raise ValueError(f"eval_mode must be a bool, got {eval_mode!r}")
@@ -146,10 +152,14 @@ def plan_fusion_blueprint(
     resolved_in_rg: bool | Sequence[bool] = (
         (True if include_backward else (not eval_mode)) if input_requires_grad is None else input_requires_grad
     )
+    target: ConstraintIR = device.constraint_ir()
+    # A detached image may use a spelling absent from the ambient catalog.
+    # Trace the captured arithmetic format; the schedule uses its stored width.
+    layout: dict[str, Any] = target.layouts.get(target.canonical_format(str(dtype)), {})
     dag: ComputeDAG = dag_from_torch_module(
         model,
         example_input,
-        dtype=dtype,
+        dtype=layout.get("trace_dtype", dtype),
         gpu=device,
         input_requires_grad=resolved_in_rg,
         eval_mode=bool(eval_mode),
@@ -178,6 +188,7 @@ def plan_fusion_blueprint(
                 "phase": phase,
                 "model": dag.name,
                 "device": device.name,
+                "constraint_revision": target.revision(),
                 "dtype": dtype,
                 "eval_mode": bool(eval_mode),
                 "n_ops_unfused": 0,

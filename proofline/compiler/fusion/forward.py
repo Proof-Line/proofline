@@ -372,8 +372,9 @@ def emit_forward(
         knotes: list[str] = []
         if tile_info["infeasible"]:
             knotes.append(
-                f"INFEASIBLE: minimum 2D tile requires {tile_info['est_smem_kb']:.1f} KB SMEM "
-                f"(limit {problem.device.smem_per_sm_kb:.1f} KB/SM, 0.0% occupancy)."
+                f"INFEASIBLE: tile demand {tile_info['est_smem_kb']:.1f} KiB SMEM, "
+                f"{tile_info['est_regs_per_thread']} regs/thread "
+                f"(query budget {problem.max_regs_per_thread}, 0.0% occupancy)."
             )
         if tile_info["halo_radius"] > 0 and g_kind == "triton_sram_2d_tile":
             knotes.append(
@@ -423,6 +424,9 @@ def emit_forward(
             "halo_radius": tile_info["halo_radius"],
             "halo_overhead_pct": tile_info["halo_compute_overhead_pct"],
         }
+        if "domain" in tile_info:
+            triton_tile_cfg["num_warps"] = tile_info["num_warps"]
+            triton_tile_cfg["domain"] = tile_info["domain"]
         triton_red_k = _extract_contract_reduction_len(knodes)
         if triton_red_k is not None:
             triton_tile_cfg["reduction_len"] = triton_red_k
