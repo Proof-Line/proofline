@@ -8,17 +8,38 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
     _parse_cli_float_bounds,
     _parse_cli_ge1_float,
+    _parse_cli_nonempty_raw_str,
     _parse_cli_pos_float,
     _parse_kv_dims,
 )
+from proofline.config import effective_settings
+from proofline.host.analysis import _parse_single_gpu_spec
+from proofline.host.documents import read_json
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
+
+
+def _object(value: str) -> dict[str, Any]:
+    """Consume a trial's config or a JSON report, inline or as a local artifact."""
+    data: object
+    try:
+        if value == "-":
+            data = json.load(sys.stdin)
+        elif value.lstrip().startswith(("{", "[")):
+            data = json.loads(value)
+        else:
+            data = read_json(Path(value))
+    except (OSError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return data
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -39,17 +60,21 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         sp.add_argument("--mode", choices=AUTOOPT_MODES, setting="mode")
         sp.add_argument(
             "--spec-json",
-            default=None,
-            help="Raw JSON spec dict (overrides individual flags)",
+            type=_object,
+            metavar="JSON",
+            help="Operator spec as inline JSON, a JSON file or - for stdin (overrides individual flags)",
         )
         sp.add_argument("--family", setting="family")
         sp.add_argument("--equation", default=None)
         sp.add_argument("--dims", default=None, help="Comma-separated k=int dims for einsum mode")
         sp.add_argument("--preset", setting="preset")
         sp.add_argument("--kind", setting="kind")
-        sp.add_argument("--gpu", setting="gpu")
+        add_physical_target(sp, default=effective_settings("autoopt")["gpu"])
         sp.add_argument("--dtype", setting="dtype")
         sp.add_argument("--target-eff", type=float, setting="target_eff")
+
+    def _add_portfolio_args(sp: CommandParser) -> None:
+        _add_spec_args(sp)
         sp.add_argument(
             "--max-rel-error",
             type=_parse_cli_pos_float,
@@ -79,7 +104,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "plan",
         help="One-shot algorithmic discovery + candidate portfolio + 4-gate pre-GPU pruning",
     )
-    _add_spec_args(pp)
+    _add_portfolio_args(pp)
     pp.add_argument("--max-candidates", type=int, setting="max_candidates")
     pp.add_argument(
         "--harness-out",
@@ -90,10 +115,30 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     pi: CommandParser = sub.add_parser("init", help="Create a persistent JSON OperatorOptSession on disk")
     pi.add_argument("--state", required=True, help="Path to session state JSON file")
-    _add_spec_args(pi)
+    _add_portfolio_args(pi)
     pi.add_argument("--max-rounds", type=int, setting="max_rounds")
     pi.add_argument("--patience", type=int, setting="patience")
     pi.add_argument("--json", action="store_true")
+
+    mutate: CommandParser = sub.add_parser(
+        "mutate",
+        help="Adapt an operator configuration to supplied evidence without creating a session",
+    )
+    _add_spec_args(mutate)
+    mutate.add_argument(
+        "--current-config", type=_object, required=True, metavar="JSON",
+        help="Candidate config as an inline JSON object, a JSON file or - for stdin",
+    )
+    mutate.add_argument(
+        "--floor-us", type=_parse_cli_pos_float, metavar="US",
+        help="Override the current row's physical estimate or the configured default for other operators",
+    )
+    mutate.add_argument("--measured-us", type=_parse_cli_pos_float)
+    for flag in ("--ptx", "--ptxas-log", "--sass", "--ncu-csv"):
+        mutate.add_argument(flag, type=_parse_cli_nonempty_raw_str, help="Evidence as text or file path")
+    for flag in ("--error-json", "--bench-json", "--schedule-hint"):
+        mutate.add_argument(flag, type=_object, metavar="JSON", help="JSON object, file or - for stdin")
+    mutate.add_argument("--json", action="store_true")
 
     ppr: CommandParser = sub.add_parser(
         "propose",
@@ -158,20 +203,18 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _cmd_autoopt(argv: list[str]) -> None:
-    """Assisted autonomous operator optimization (`proofline autoopt <plan|init|propose|next|observe|record|harness|status|export>`)."""
+    """Run a fresh operator query or continue a pinned session."""
     a: argparse.Namespace = _parse_args(argv)
     from proofline.compiler.op_autoopt import (
         OperatorOptSession,
         auto_optimize_operator,
         format_autoopt_report,
+        mutate_kernel_from_evidence,
     )
 
     def _build_spec() -> dict[str, Any]:
-        if a.spec_json:
-            obj: Any = json.loads(str(a.spec_json))
-            if not isinstance(obj, dict):
-                raise ValueError("--spec-json must decode to a JSON object")
-            return obj
+        if a.spec_json is not None:
+            return a.spec_json
         if a.mode == "family":
             return {"mode": "family", "family": a.family}
         if a.mode == "einsum":
@@ -186,11 +229,13 @@ def _cmd_autoopt(argv: list[str]) -> None:
             return {"mode": "egraph", "preset": a.preset}
         return {"mode": "semiring", "kind": a.kind}
 
+    def _target() -> GPU | ConstraintIR:
+        return a.constraints or _parse_single_gpu_spec(a.gpu, command="autoopt")
+
     if a.action == "plan":
-        gpu_o: GPU = _parse_single_gpu_spec(a.gpu, command="autoopt")
         rep: dict[str, Any] = auto_optimize_operator(
             _build_spec(),
-            gpu_o,
+            _target(),
             dtype=a.dtype,
             target_efficiency=a.target_eff,
             max_candidates=a.max_candidates,
@@ -203,11 +248,10 @@ def _cmd_autoopt(argv: list[str]) -> None:
             with open(a.harness_out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["bench_harness_code"]))
     elif a.action == "init":
-        gpu_o = _parse_single_gpu_spec(a.gpu, command="autoopt")
         sess: OperatorOptSession = OperatorOptSession.create(
             a.state,
             _build_spec(),
-            gpu_o,
+            _target(),
             dtype=a.dtype,
             target_efficiency=a.target_eff,
             max_rounds=a.max_rounds,
@@ -218,6 +262,23 @@ def _cmd_autoopt(argv: list[str]) -> None:
             outlier_ratio=a.outlier_ratio,
         )
         rep = sess.status()
+    elif a.action == "mutate":
+        rep = mutate_kernel_from_evidence(
+            _build_spec(),
+            a.current_config,
+            _target(),
+            dtype=a.dtype,
+            target_efficiency=a.target_eff,
+            floor_us=a.floor_us,
+            measured_us=a.measured_us,
+            ptx_source=a.ptx,
+            ptxas_log=a.ptxas_log,
+            sass_dump=a.sass,
+            ncu_csv=a.ncu_csv,
+            error_report=a.error_json,
+            bench_report=a.bench_json,
+            schedule_hint=a.schedule_hint,
+        )
     elif a.action == "propose":
         rep = OperatorOptSession.load(a.state).propose_next_batch(batch_size=a.batch_size)
     elif a.action == "next":

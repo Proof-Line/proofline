@@ -21,7 +21,9 @@ from proofline.compiler.tuning.search import _config_signature, schedule_coordin
 Record = dict[str, Any]
 _SHAPE: Record = {"op_kind": "rmsnorm", "num_rows": 4, "hidden_dim": 16384}
 _SPEC: Record = {"family": "reduction", **_SHAPE}
-_SLOW: Path = Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
+_SLOW: Path = (
+    Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
+)
 
 
 def _measure_initial(path: Path, target: ConstraintIR) -> list[Record]:
@@ -31,7 +33,11 @@ def _measure_initial(path: Path, target: ConstraintIR) -> list[Record]:
     trials: list[Record] = session.next_batch(12)
     assert {row["backend"] for row in trials} == {"triton", "pytorch_eager"}
     observations: list[Record] = [
-        {"trial_key": row["trial_key"], "measured_us": 12.0 + index, "parity_passed": True}
+        {
+            "trial_key": row["trial_key"],
+            "measured_us": 12.0 + index,
+            "parity_passed": True,
+        }
         for index, row in enumerate(trials)
     ]
     receipt: Record = session.observe(observations)
@@ -39,11 +45,20 @@ def _measure_initial(path: Path, target: ConstraintIR) -> list[Record]:
     with use_config({"catalogs": {"nongemm": {"reduction": {"splits": [1]}}}}):
         resumed: OperatorOptSession = OperatorOptSession.load(path)
         assert resumed.observe(observations)["accepted"] == 0
-        return resumed.next_batch(10)
+        batch: Record = resumed.request_batch(10)
+        assert resumed.status()["constraint_revision"] == target.revision()
+        assert batch["constraint_revision"] == target.revision()
+        assert all(
+            trial["constraint_revision"] == target.revision()
+            for trial in batch["proposed_candidates"]
+        )
+        return batch["proposed_candidates"]
 
 
 @pytest.mark.parametrize("slow", [False, True])
-def test_row_neighbors_reprice_real_ownership_after_reload(tmp_path: Path, slow: bool) -> None:
+def test_row_neighbors_reprice_real_ownership_after_reload(
+    tmp_path: Path, slow: bool
+) -> None:
     target: ConstraintIR = compile_constraints("h100", config=_SLOW if slow else None)
     proposals: list[Record] = _measure_initial(tmp_path / "session.json", target)
     assert {row["config"]["split_row"] > 1 for row in proposals} == {True, False}
@@ -63,18 +78,24 @@ def test_row_neighbors_reprice_real_ownership_after_reload(tmp_path: Path, slow:
             config_overrides=cfg,
         )
         assert direct["override_in_domain"] and direct["code"] == row["code"]
-        assert schedule_coordinates(direct["schedule_summary"]) == schedule_coordinates(cfg)
+        assert schedule_coordinates(direct["schedule_summary"]) == schedule_coordinates(
+            cfg
+        )
         chain: Record = direct["launch_plan"]
         assert row["launch_mode"] == cfg["launch_mode"] == chain["recommended_regime"]
-        assert row["predicted_wall_us"] == pytest.approx(chain["recommended_wall_us"], abs=0.0001)
+        assert row["predicted_wall_us"] == pytest.approx(
+            chain["recommended_wall_us"], abs=0.0001
+        )
         assert row["smem_kb"] * 1024 == direct["schedule_summary"]["shared_bytes"]
         if cfg["split_row"] == 1:
             assert (
-                chain["num_kernels_in_chain"] == 1 and row["launch_mode"] != "pdl_cuda_graph_chain"
+                chain["num_kernels_in_chain"] == 1
+                and row["launch_mode"] != "pdl_cuda_graph_chain"
             )
         else:
             assert (
-                chain["num_kernels_in_chain"] == 2 and f"SPLITS={cfg['split_row']}," in row["code"]
+                chain["num_kernels_in_chain"] == 2
+                and f"SPLITS={cfg['split_row']}," in row["code"]
             )
 
 
@@ -93,12 +114,16 @@ def test_manual_team_intersects_the_row_policy_before_ranking(tmp_path: Path) ->
     assert {row["config"]["split_row"] > 1 for row in proposals} == {True, False}
 
 
-def test_feedback_switches_row_chain_and_applies_register_evidence(tmp_path: Path) -> None:
+def test_feedback_switches_row_chain_and_applies_register_evidence(
+    tmp_path: Path,
+) -> None:
     target: ConstraintIR = compile_constraints("h100", config=_SLOW)
     session: OperatorOptSession = OperatorOptSession.create(
         tmp_path / "feedback.json", _SPEC, target, dtype="bf16", max_rounds=24
     )
-    parent: Record = next(row for row in session.next_batch(12) if row["backend"] == "triton")
+    parent: Record = next(
+        row for row in session.next_batch(12) if row["backend"] == "triton"
+    )
     cfg: Record = parent["config"]
     assert cfg["split_row"] > 1
     spill: str = (
@@ -106,7 +131,13 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(tmp_path: Pat
         "ptxas info : Used 168 registers, 256 bytes stack frame, 64 bytes spill stores, 64 bytes spill loads\n"
     )
     edited: Record = mutate_kernel_from_evidence(
-        _SPEC, cfg, target, dtype="bf16", floor_us=8.0, measured_us=15.0, ptxas_log=spill
+        _SPEC,
+        cfg,
+        target,
+        dtype="bf16",
+        floor_us=8.0,
+        measured_us=15.0,
+        ptxas_log=spill,
     )
     assert edited["forge_iteration"]["launch_plan"]["kernel_exec_floor_us"] == 8.0
     assert "num_stages" not in edited["mutated_config"]
@@ -121,11 +152,13 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(tmp_path: Pat
     )
     measured: Record = repair["forge_iteration"]["launch_plan"]
     assert measured["num_kernels_in_chain"] == 2
-    assert not next(row for row in measured["regimes"] if row["regime"] == "persistent_megakernel")[
-        "feasible"
-    ]
+    assert not next(
+        row for row in measured["regimes"] if row["regime"] == "persistent_megakernel"
+    )["feasible"]
     assert (
-        repair["mutated_config"]["split_row"] == repair["launch_plan"]["num_kernels_in_chain"] == 1
+        repair["mutated_config"]["split_row"]
+        == repair["launch_plan"]["num_kernels_in_chain"]
+        == 1
     )
     assert repair["mutated_config"]["launch_mode"] == "cuda_graph_capture"
     assert repair["schedule_summary"]["workspace_bytes"] == 0
@@ -156,7 +189,9 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(tmp_path: Pat
             }
         ]
     )
-    child: Record = session.state["candidates"][receipt["receipts"][0]["spawned_candidate_id"]]
+    child: Record = session.state["candidates"][
+        receipt["receipts"][0]["spawned_candidate_id"]
+    ]
     assert child["config"] == edited["mutated_config"]
     assert (
         child["config_signature"]
@@ -166,7 +201,9 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(tmp_path: Pat
     assert child["code"] == edited["code"]
 
 
-@pytest.mark.parametrize("config", [{"backend": "cuda"}, {"backend": "triton", "num_warps": 3}])
+@pytest.mark.parametrize(
+    "config", [{"backend": "cuda"}, {"backend": "triton", "num_warps": 3}]
+)
 def test_template_or_inadmissible_row_has_no_priced_mutation(config: Record) -> None:
     feedback: Record = mutate_kernel_from_evidence(
         _SPEC,
@@ -183,7 +220,11 @@ def test_template_or_inadmissible_row_has_no_priced_mutation(config: Record) -> 
 def test_execute_proposed_single_and_split_rmsnorm(tmp_path: Path) -> None:
     torch = pytest.importorskip("torch")
     pytest.importorskip("triton")
-    if not torch.cuda.is_available() or torch.version.hip or not torch.cuda.is_bf16_supported():
+    if (
+        not torch.cuda.is_available()
+        or torch.version.hip
+        or not torch.cuda.is_bf16_supported()
+    ):
         pytest.skip("requires NVIDIA BF16 support")
     target: ConstraintIR = compile_constraints("h100", config=_SLOW)
     proposals: list[Record] = _measure_initial(tmp_path / "physical.json", target)
@@ -195,7 +236,9 @@ def test_execute_proposed_single_and_split_rmsnorm(tmp_path: Path) -> None:
         * weight.float()
     )
     for split in (False, True):
-        trial: Record = next(row for row in proposals if (row["config"]["split_row"] > 1) == split)
+        trial: Record = next(
+            row for row in proposals if (row["config"]["split_row"] > 1) == split
+        )
         code: Path = tmp_path / f"row_{split}.py"
         code.write_text(trial["code"], encoding="utf-8")
         actual = runpy.run_path(str(code))["launch_proofline_reduction"](x, weight)

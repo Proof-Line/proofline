@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.commands.mcp.arguments import (
     _req_nonempty_str,
@@ -11,8 +11,13 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
 from proofline.commands.mcp.schema import _OBJ, _act_branch, _b, _i, _n, _ns, _s
 from proofline.config import effective_settings
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
 
 
 def description() -> dict[str, Any]:
@@ -20,6 +25,7 @@ def description() -> dict[str, Any]:
         "spec": _OBJ,
         "state_path": _ns(),
         "gpu": _ns(),
+        "constraints": CONSTRAINTS,
         "dtype": _ns(),
         "target_efficiency": _n(0.1, 1.0),
         "max_candidates": _i(1, 16),
@@ -79,11 +85,14 @@ def description() -> dict[str, Any]:
             "Assisted autonomous operator optimization engine: run one-shot algorithmic discovery + "
             "4-gate pre-GPU pruned candidate portfolio + paired benchmark harness ('plan'), manage "
             "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status'), "
-            "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate')."
+            "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate'). "
+            "Select gpu or inline constraints for plan, init and mutate. Session actions reuse the saved target. "
+            "Omit floor_us to estimate the current reduction geometry; other operators inherit the configured floor."
         ),
         "inputSchema": {
             "type": "object",
             "required": ["action"],
+            **EXCLUSIVE_TARGET,
             "properties": {"action": _s(enum=list(_ACTIONS))},
             "allOf": [
                 _act_branch(
@@ -92,6 +101,7 @@ def description() -> dict[str, Any]:
                     [
                         "spec",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "target_efficiency",
                         "max_candidates",
@@ -110,6 +120,7 @@ def description() -> dict[str, Any]:
                         "state_path",
                         "spec",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "target_efficiency",
                         "max_rounds",
@@ -159,6 +170,7 @@ def description() -> dict[str, Any]:
                         "spec",
                         "current_config",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "floor_us",
                         "measured_us",
@@ -179,17 +191,15 @@ def description() -> dict[str, Any]:
     }
 
 
-def _plan(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
+def _plan(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import auto_optimize_operator
 
     policy: dict[str, Any] = effective_settings("autoopt")
     if "spec" not in args or not isinstance(args["spec"], dict):
         raise ValueError("proofline_autoopt(plan) requires object 'spec'")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_autoopt")
     return auto_optimize_operator(
         args["spec"],
-        gpu_o,
+        target,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         target_efficiency=_req_strict_float(
             args, "target_efficiency", policy["target_eff"], min_val=0.1, max_val=1.0
@@ -211,18 +221,16 @@ def _plan(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _init(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
+def _init(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     policy: dict[str, Any] = effective_settings("autoopt")
     if "spec" not in args or not isinstance(args["spec"], dict):
         raise ValueError("proofline_autoopt(init) requires object 'spec'")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_autoopt")
     sess = OperatorOptSession.create(
         _req_nonempty_str(args, "state_path"),
         args["spec"],
-        gpu_o,
+        target,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         target_efficiency=_req_strict_float(
             args, "target_efficiency", policy["target_eff"], min_val=0.1, max_val=1.0
@@ -289,8 +297,7 @@ def _record(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _mutate(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
+def _mutate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import mutate_kernel_from_evidence
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -303,13 +310,14 @@ def _mutate(args: dict[str, Any]) -> dict[str, Any]:
     for sk_opt in ("ptx_source", "ptxas_log", "sass_dump", "ncu_csv"):
         if sk_opt in args:
             _req_nonempty_str(args, sk_opt)
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_autoopt")
     return mutate_kernel_from_evidence(
         args["spec"],
         args["current_config"],
-        gpu_o,
+        target,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        floor_us=_req_strict_float(args, "floor_us", policy["floor_us"], min_val=0.0, exclusive_min=True),
+        floor_us=_req_strict_float(args, "floor_us", policy["floor_us"], min_val=0.0, exclusive_min=True)
+        if "floor_us" in args
+        else None,
         measured_us=_req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True)
         if "measured_us" in args
         else None,
@@ -332,14 +340,27 @@ def _status(args: dict[str, Any]) -> dict[str, Any]:
     return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).status()
 
 
+def _fresh(
+    operation: Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]],
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Only new requests resolve a target. Sessions own their saved image."""
+
+    def invoke_on_target(args: dict[str, Any]) -> dict[str, Any]:
+        default: str = effective_settings("autoopt")["gpu"]
+        with device(args, default, "proofline_autoopt") as target:
+            return operation(args, target)
+
+    return invoke_on_target
+
+
 _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
-    "plan": _plan,
-    "init": _init,
+    "plan": _fresh(_plan),
+    "init": _fresh(_init),
     "propose": _propose,
     "next": _propose,
     "observe": _observe,
     "record": _record,
-    "mutate": _mutate,
+    "mutate": _fresh(_mutate),
     "status": _status,
 }
 

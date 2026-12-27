@@ -41,7 +41,8 @@ This program requests only compute, so the latency is the work divided by the co
 ## Send a physical environment with a request
 
 `proofline_schedule` (all four families), `proofline_forge` (all four actions),
-`proofline_optimize` and `proofline_compile` accept an inline [Constraint IR](constraint-ir.md).
+`proofline_optimize`, `proofline_compile` and `proofline_autoopt` (`plan`, `init`,
+`mutate`) accept an inline [Constraint IR](constraint-ir.md).
 Choose one target source:
 
 - `gpu` selects a preset or measured profile on the server.
@@ -78,6 +79,51 @@ observations remain request inputs. The server validates the snapshot
 with the same reader as CLI `--constraints`. A path or JSON-encoded string
 in `constraints` produces a tool error. The [cross-frontend examples](../tests/commands/test_mcp_constraints.py)
 compare the reports and compiled patches under conflicting catalogs.
+
+## Plan, mutate and resume AutoOpt trials
+
+Send a fresh `proofline_autoopt` query using the same `tools/call` envelope
+as above. This client example uses a [custom bandwidth](../examples/physical_rows/low-bandwidth.toml)
+for a four-row BF16 RMSNorm:
+
+```python
+import proofline as pl
+
+target = pl.compile_constraints("h100", config="examples/physical_rows/low-bandwidth.toml")
+query = {
+    "spec": {"family": "reduction", "op_kind": "rmsnorm", "num_rows": 4, "hidden_dim": 16384},
+    "dtype": "bf16",
+    "constraints": target.to_dict(),
+}
+arguments = {"action": "plan", **query}
+```
+
+After decoding the result as `plan`, use the selected candidate's
+`config` as `current_config`. For example, pass a diagnostic about
+nondeterministic output to request a deterministic reduction:
+
+```python
+trial = next(row for row in plan["surviving_candidates"] if row["backend"] == "triton")
+arguments = {
+    "action": "mutate", **query,
+    "current_config": trial["config"],
+    "error_report": {"summary": {"primary_root_cause": "NONDETERMINISM_OR_RACE"}},
+}
+```
+
+For a recognized row trial the tool prices the **current** geometry before
+interpreting evidence. The example uses ten parts per row and 160 bytes
+for FP32 partial sums. The two launches have a different modeled floor from
+the single-owner alternative. `floor_us` explicitly overrides the estimate;
+other operators use the configured AutoOpt default when omitted.
+
+To keep a search across requests, send `{"action": "init", **query, "state_path": "rows.json"}`.
+The server saves the environment with the workload and search policy.
+Use `{"action": "next", "state_path": "rows.json"}` to obtain keyed trials.
+Session-bound actions take the saved target, so omit both `gpu` and
+`constraints`. Compare `constraint_revision` across status, proposal and
+worker records. The [CLI and stdio tests](../tests/commands/test_autoopt_constraints.py)
+show how to continue a session in either frontend after a catalog change.
 
 ## Publish optimized source on the server
 
