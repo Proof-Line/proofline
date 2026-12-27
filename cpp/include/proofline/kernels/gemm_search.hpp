@@ -148,6 +148,8 @@ public:
     ) const;
     // The FX emitter owns a single data-parallel grid. Its FP8 epilogue
     // fixes the width of each scale column before checking launch limits.
+    [[nodiscard]] std::optional<schedule::Candidate>
+    triton_candidate(GemmRequest request, bool fp8_epilogue, double traffic_bytes = 0.) const;
     [[nodiscard]] std::optional<schedule::Tile>
     triton_tile(GemmRequest request, bool fp8_epilogue, double traffic_bytes = 0.) const;
     [[nodiscard]] GemmDomain

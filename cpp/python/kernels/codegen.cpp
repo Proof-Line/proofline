@@ -63,6 +63,9 @@ bind_codegen(py::module_& module) {
         .def_readonly("k", &FxGemmLaunch::k)
         .def_readonly("warps", &FxGemmLaunch::warps)
         .def_readonly("stages", &FxGemmLaunch::stages);
+    py::class_<FxGemmSchedule, FxGemmLaunch>(module, "FxGemmSchedule")
+        .def_readonly("group_m", &FxGemmSchedule::group_m);
+    module.def("fx_gemm_schedule", &fx_gemm_schedule, py::call_guard<py::gil_scoped_release>());
     module.def(
         "fx_gemm_launch",
         py::overload_cast<const FxGemmPlanner&, GemmSize, GemmSize, GemmSize, GemmSize, bool>(

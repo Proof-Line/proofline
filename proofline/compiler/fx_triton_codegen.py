@@ -140,7 +140,8 @@ def _launch_report(group: Mapping[str, Any]) -> dict[str, Any]:
             "launches": {
                 key: {
                     "m": tile.m, "n": tile.n, "k": tile.k, "warps": tile.warps,
-                    "stages": tile.stages, "maxnreg": group["register_limits"][key],
+                    "stages": tile.stages, "group_m": tile.group_m,
+                    "maxnreg": group["register_limits"][key],
                 }
                 for key, tile in group["launches"].items()
             },

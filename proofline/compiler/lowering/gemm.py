@@ -8,8 +8,8 @@ from functools import lru_cache
 from typing import Any
 
 from proofline._native.codegen import (
-    FxGemmLaunch,
-    fx_gemm_launch,
+    FxGemmSchedule,
+    fx_gemm_schedule,
     fx_target_restriction,
 )
 from proofline.compiler.forge.common import _register_option
@@ -24,7 +24,7 @@ from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 
 
-def _launch_cache() -> Callable[[int, int, int, str, ConstraintIR, bool], FxGemmLaunch]:
+def _launch_cache() -> Callable[[int, int, int, str, ConstraintIR, bool], FxGemmSchedule]:
     from proofline._native.gemm_search import FxGemmPlanner
     from proofline.scheduling.defaults import INHERIT, ScheduleDefaults
     from proofline.scheduling.layout_policy import LAYOUT
@@ -43,6 +43,8 @@ def _launch_cache() -> Callable[[int, int, int, str, ConstraintIR, bool], FxGemm
         if tuning.fx_tile != "derive":
             m, n, k = tuning.fx_tile
             pins.update(tiles=((m, n),), block_k=(k,))
+        if tuning.fx_group_m != "derive":
+            pins["group_m"] = (tuning.fx_group_m,)
         if tuning.fx_warps != "derive":
             pins["warps"] = (tuning.fx_warps,)
         if tuning.fx_stages != "derive":
@@ -58,15 +60,15 @@ def _launch_cache() -> Callable[[int, int, int, str, ConstraintIR, bool], FxGemm
     @lru_cache(maxsize=256)
     def launch(
         m: int, n: int, k: int, dtype: str, target: ConstraintIR, fp8: bool
-    ) -> FxGemmLaunch:
-        return fx_gemm_launch(prepare(target, dtype), m, n, k, max_regs, fp8)
+    ) -> FxGemmSchedule:
+        return fx_gemm_schedule(prepare(target, dtype), m, n, k, max_regs, fp8)
 
     return launch
 
 
 def _choose_gemm_tile(
     m: int, n: int, k: int, dtype: str, dev: GPU | ConstraintIR, fp8_epilogue: bool
-) -> FxGemmLaunch:
+) -> FxGemmSchedule:
     return current_config().memoize(_launch_cache)(
         m, n, k, dtype, compile_constraints(dev), fp8_epilogue
     )
@@ -86,13 +88,13 @@ _POINTER_TYPES: dict[str, str] = {
 
 def _bind_gemm_tiles(
     product: Mapping[str, Any], precision: Mapping[str, Any], target: ConstraintIR,
-) -> tuple[dict[str, FxGemmLaunch], dict[str, str]]:
+) -> tuple[dict[str, FxGemmSchedule], dict[str, str]]:
     requested: str = precision["dtype"]
     primary: str = {"tf32": "fp32", "fp16_accum": "fp16"}.get(requested, requested)
     observed: str = str(_node_tensor_meta(product["a_node"])[1])
     sampled: str = target.canonical_format(observed)
     fp8: bool = precision["fuse_fp8_epilogue"]
-    launches: dict[str, FxGemmLaunch] = {}
+    launches: dict[str, FxGemmSchedule] = {}
     reason: str = ""
     # ShapeProp often uses FP32 even when deployment will pass BF16.
     # Price both independently; the epilogue owns the same scale width.
@@ -108,7 +110,7 @@ def _bind_gemm_tiles(
             if reason:
                 continue
         try:
-            tile: FxGemmLaunch = _choose_gemm_tile(
+            tile: FxGemmSchedule = _choose_gemm_tile(
                 product["m"], product["n"], product["k"],
                 requested if dtype == primary else dtype, target, fp8,
             )
@@ -134,7 +136,6 @@ def _emit_gemm_epilogue_kernel(
 ) -> dict[str, Any]:
     g = group["gemm"]
     ep_steps: Sequence[Mapping[str, Any]] = group["epilogue"]
-    group_m: int = TUNING["default"].fx_group_m
     fp32_accum = bool(prec["fp32_accum"])
     allow_tf32 = prec["allow_tf32"]
     fast_sfu = bool(prec["fast_math_sfu"])
@@ -142,8 +143,8 @@ def _emit_gemm_epilogue_kernel(
     eff_dtype = str(prec["dtype"])
     qmode = str(prec["quant_mode"])
 
-    launches: dict[str, FxGemmLaunch] = group["launches"]
-    tile: FxGemmLaunch = next(iter(launches.values()))
+    launches: dict[str, FxGemmSchedule] = group["launches"]
+    tile: FxGemmSchedule = next(iter(launches.values()))
     # Triton promotes a double-precision dot to FP64. The accumulator
     # crossing the loop backedge must already have that type.
     acc_tl: str = "EP_TYPE" if fp32_accum else "tl.float16"
@@ -360,7 +361,7 @@ def _emit_gemm_epilogue_kernel(
                 f"{indent}    {', '.join(call_args)},",
                 f"{indent}    M, N, K,",
                 f"{indent}    {', '.join(stride_call)},",
-                f"{indent}    BLOCK_M={tile.m}, BLOCK_N={tile.n}, BLOCK_K={tile.k}, GROUP_M={group_m},",
+                f"{indent}    BLOCK_M={tile.m}, BLOCK_N={tile.n}, BLOCK_K={tile.k}, GROUP_M={tile.group_m},",
                 f"{indent}    num_warps={tile.warps}, num_stages={tile.stages}{_register_option(group['register_limits'][spelling])},",
                 f"{indent})",
             ]

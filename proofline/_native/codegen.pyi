@@ -75,6 +75,19 @@ class FxGemmLaunch:
     @property
     def stages(self) -> int: ...
 
+class FxGemmSchedule(FxGemmLaunch):
+    @property
+    def group_m(self) -> int: ...
+
+def fx_gemm_schedule(
+    planner: FxGemmPlanner,
+    m: int,
+    n: int,
+    k: int,
+    max_registers: int,
+    fp8_epilogue: bool,
+    /,
+) -> FxGemmSchedule: ...
 @overload
 def fx_gemm_launch(
     planner: FxGemmPlanner,

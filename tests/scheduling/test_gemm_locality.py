@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
@@ -57,3 +57,48 @@ group_m = [13, 16]
         pytest.raises(ValueError, match="group_m"),
     ):
         study("gemm")
+
+
+def test_fx_preserves_the_traversal_per_pointer_type() -> None:
+    if TYPE_CHECKING:
+        import torch
+    else:
+        torch = pytest.importorskip("torch")
+
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+
+    class Product(torch.nn.Module):
+        def forward(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+            return torch.relu(a @ b)
+
+    # The sampled FP32 route and deployment BF16 route have distinct grids.
+    # Check actual arguments in the dispatcher as well as both report rows.
+    sample: tuple[torch.Tensor, torch.Tensor] = torch.ones(512, 32), torch.ones(32, 512)
+    for pin in ("derive", 3):
+        with use_config({"catalogs": {"tuning": {"default": {"fx_group_m": pin}}}}):
+            result: dict[str, Any] = lower_fx_module_to_triton(
+                Product(), sample, "h100", dtype="bf16"
+            )
+        launches: dict[str, dict[str, int]] = result["kernels"][0]["launches"]
+        assert set(launches) == {"torch.bfloat16", "torch.float32"}
+        for spelling, tile in launches.items():
+            if pin == "derive":
+                best: dict[str, Any] = solve_gemm_schedule(
+                    512,
+                    512,
+                    32,
+                    device="h100",
+                    dtype=spelling,
+                    backend="triton",
+                    allow_split_k=False,
+                )["best_schedule"]
+                assert tile["group_m"] == best["group_m"]
+            else:
+                assert tile["group_m"] == pin
+            actual: str = (
+                f"BLOCK_M={tile['m']}, BLOCK_N={tile['n']}, "
+                f"BLOCK_K={tile['k']}, GROUP_M={tile['group_m']},"
+            )
+            assert actual in result["combined_code"]
+        if pin == "derive":
+            assert len({tile["group_m"] for tile in launches.values()}) == 2

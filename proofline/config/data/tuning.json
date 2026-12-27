@@ -30,7 +30,7 @@
     "register_overhead": 28,
     "wave_efficiency_floor": 0.35,
     "pipeline_penalties": [0.12, 0.04],
-    "fx_group_m": 8,
+    "fx_group_m": "derive",
     "fx_tile": "derive",
     "fx_warps": "derive",
     "fx_stages": "derive"

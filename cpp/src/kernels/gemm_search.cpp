@@ -644,15 +644,23 @@ GemmPlanner::inspect(
     return slice;
 }
 
-std::optional<schedule::Tile>
-GemmPlanner::triton_tile(GemmRequest request, bool fp8_epilogue, double traffic_bytes) const {
+std::optional<schedule::Candidate>
+GemmPlanner::triton_candidate(GemmRequest request, bool fp8_epilogue, double traffic_bytes) const {
     request.split = request.stream = request.specialize = false;
     request.backend = GemmBackend::Triton;
     request.top_k = 1;
     const auto result = solve(request, fp8_epilogue, traffic_bytes, nullptr, {});
     if (result.ranking.candidates.empty())
         return {};
-    return result.ranking.candidates.front().tile;
+    return result.ranking.candidates.front();
+}
+
+std::optional<schedule::Tile>
+GemmPlanner::triton_tile(GemmRequest request, bool fp8_epilogue, double traffic_bytes) const {
+    const auto selected = triton_candidate(request, fp8_epilogue, traffic_bytes);
+    if (!selected)
+        return {};
+    return selected->tile;
 }
 
 GemmDomain

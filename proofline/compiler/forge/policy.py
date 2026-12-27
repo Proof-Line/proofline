@@ -162,7 +162,7 @@ class Tuning:
     register_overhead: int
     wave_efficiency_floor: float
     pipeline_penalties: tuple[float, ...]
-    fx_group_m: int
+    fx_group_m: int | Derived
     fx_tile: tuple[int, int, int] | Derived
     fx_warps: int | Derived
     fx_stages: int | Derived
@@ -198,7 +198,7 @@ class Tuning:
         if self.fx_tile != "derive" and len(self.fx_tile) != 3:
             raise ValueError("fx_tile must contain M, N, K")
         for field in ("fx_group_m", "fx_warps", "fx_stages", "autotune_limit"):
-            if field in ("fx_warps", "fx_stages") and getattr(self, field) == "derive":
+            if field != "autotune_limit" and getattr(self, field) == "derive":
                 continue
             strict_int(getattr(self, field), field, min_val=1)
         strict_int(self.spill_allowance, "spill_allowance", min_val=0)

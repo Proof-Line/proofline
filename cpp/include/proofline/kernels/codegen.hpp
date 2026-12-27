@@ -218,6 +218,21 @@ struct FxGemmLaunch {
     std::int64_t m, n, k, warps, stages;
 };
 
+// Keep the five-field launch layout available to existing SDK callers.
+// A schedule includes the traversal used to price this particular grid.
+struct FxGemmSchedule : FxGemmLaunch {
+    std::int64_t group_m;
+};
+
+[[nodiscard]] FxGemmSchedule fx_gemm_schedule(
+    const FxGemmPlanner&,
+    std::int64_t m,
+    std::int64_t n,
+    std::int64_t k,
+    std::int64_t max_registers,
+    bool fp8_epilogue
+);
+
 [[nodiscard]] FxGemmLaunch fx_gemm_launch(
     const FxGemmPlanner&,
     std::int64_t m,

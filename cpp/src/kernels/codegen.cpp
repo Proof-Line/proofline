@@ -486,7 +486,7 @@ plan_kernel(
 }
 
 namespace {
-FxGemmLaunch
+FxGemmSchedule
 choose_fx_tile(
     const GemmPlanner& planner,
     GemmSize m,
@@ -496,7 +496,7 @@ choose_fx_tile(
     bool fp8_epilogue,
     double traffic_bytes
 ) {
-    const auto tile = planner.triton_tile(
+    const auto chosen = planner.triton_candidate(
         {std::max<GemmSize>(1, m),
          std::max<GemmSize>(1, n),
          std::max<GemmSize>(1, k),
@@ -506,16 +506,17 @@ choose_fx_tile(
         fp8_epilogue,
         traffic_bytes
     );
-    if (!tile)
+    if (!chosen)
         throw std::domain_error(
             "No feasible data-parallel Triton GEMM tile for this target and policy"
         );
-    return {tile->m, tile->n, tile->k, tile->strategy.warps, tile->strategy.stages};
+    const auto& tile = chosen->tile;
+    return {{tile.m, tile.n, tile.k, tile.strategy.warps, tile.strategy.stages}, chosen->group};
 }
 } // namespace
 
-FxGemmLaunch
-fx_gemm_launch(
+FxGemmSchedule
+fx_gemm_schedule(
     const FxGemmPlanner& planner,
     GemmSize m,
     GemmSize n,
@@ -532,6 +533,18 @@ fx_gemm_launch(
         fp8_epilogue,
         planner.traffic_bytes
     );
+}
+
+FxGemmLaunch
+fx_gemm_launch(
+    const FxGemmPlanner& planner,
+    GemmSize m,
+    GemmSize n,
+    GemmSize k,
+    GemmSize max_registers,
+    bool fp8_epilogue
+) {
+    return fx_gemm_schedule(planner, m, n, k, max_registers, fp8_epilogue);
 }
 
 FxGemmLaunch
