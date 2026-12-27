@@ -2,7 +2,7 @@
 fusion_blueprint -- Zero-GPU Roofline-guided Kernel Fusion Partitioner & Blueprint Generator.
 
 Synthesizes heuristic multi-kernel GPU execution blueprints from traceable PyTorch `nn.Module`
-graphs on zero-VRAM `meta` tensors, combining:
+graphs on zero-VRAM `meta` tensors or saved semantic programs, combining:
   1. Convex Quotients & Tile-Graph Min-Cut Partitioning (Welder, OSDI 2023): guarantees an
      acyclic contracted kernel DAG and prefers cuts at small intermediate tensors (e.g. coarse
      downsampled tensors that fit within single-tensor L2 capacity estimates).
@@ -25,9 +25,9 @@ distinct from Proofline's Z3/Lean 4 idealized-model lower-bound certificates.
 from __future__ import annotations
 
 import math
-from typing import Any, Mapping, Sequence
-
-import torch.nn as nn
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from proofline.compiler.fusion.contracts import KernelContract as KernelContract
 from proofline.compiler.fusion.contracts import (
@@ -54,17 +54,26 @@ from proofline.compiler.fusion.verification import (
     _verify_joint_graph_acyclic as _verify_joint_graph_acyclic,
 )
 from proofline.config import effective_settings
-from proofline.graph.autodiff_bounds import (
-    ComputeDAG,
-    dag_from_torch_module,
-)
+from proofline.graph.ir import ComputeDAG
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
+from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from torch import nn
+
+    from proofline.host.ir import SemanticInput
+
+
+def dag_from_torch_module(*args: Any, **kwargs: Any) -> ComputeDAG:
+    """Load the framework adapter on the live invocation path only."""
+    from proofline.graph.autodiff_bounds import dag_from_torch_module as capture
+
+    return capture(*args, **kwargs)
 
 
 def plan_fusion_blueprint(
-    model: nn.Module,
-    example_input: Any,
+    model: nn.Module | ComputeDAG | SemanticInput | Mapping[str, Any] | Path,
+    example_input: Any = None,
     gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
@@ -77,8 +86,16 @@ def plan_fusion_blueprint(
     memory_budget_mb: float | None = None,
     emit_tensorlean: bool = False,
     input_requires_grad: bool | Sequence[bool] | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Generate a zero-GPU Roofline-guided Multi-Kernel Fusion Blueprint (Mermaid + SM Contracts + D2K Prompt).
+
+    Pass a SemanticInput to supply entry, shapes and bindings, or pass an
+    image or Path directly for a self-contained program. The free B, T, S
+    axes follow batch_size, prompt_len and context_len. A ComputeDAG can
+    be partitioned directly when the caller already projected its operands.
 
     Handles:
       - Unfused & native Attention -> Online-Softmax FlashAttention / FlashDecoding (Split-KV + LSE Reduce + GQA)
@@ -99,17 +116,7 @@ def plan_fusion_blueprint(
             max_regs_per_thread = defaults["max_regs"]
     if max_halo_overhead_pct is None:
         max_halo_overhead_pct = partition_policy().max_halo_overhead_pct
-    device: GPU
-    if isinstance(gpu, str):
-        try:
-            device, _ = parse_device_spec(gpu)
-        except KeyError as exc:
-            raise ValueError(str(exc)) from exc
-    elif isinstance(gpu, GPU):
-        device = gpu
-    elif isinstance(gpu, ConstraintIR):
-        device = DeviceSelection.resolve(gpu).gpu
-    else:
+    if not isinstance(gpu, (str, GPU, ConstraintIR)):
         # Keep the existing public error type for invalid blueprint inputs.
         raise ValueError(  # noqa: TRY004
             f"gpu must be a GPU preset name, GPU instance, ConstraintIR or None; got {type(gpu).__name__}"
@@ -140,35 +147,101 @@ def plan_fusion_blueprint(
         elif not isinstance(input_requires_grad, bool):
             raise ValueError(f"input_requires_grad must be a bool, sequence of bool, or None; got {input_requires_grad!r}")
 
-    b_elem, f_tc, f_alu, _f_sfu, bw, tau_g, _tau_e, l2_b, _smem_kb = _validate_device_and_params(
-        device, dtype, max_regs_per_thread, max_halo_overhead_pct, max_halo_radius
-    )
-
-    if include_backward:
-        phase = "train_fwd_bwd" if (not eval_mode) else "eval_mode_fwd_bwd"
-    else:
-        phase = "forward_eval" if eval_mode else "forward_train"
+    from proofline.host.ir import SemanticInput, physical
 
     resolved_in_rg: bool | Sequence[bool] = (
-        (True if include_backward else (not eval_mode)) if input_requires_grad is None else input_requires_grad
+        (include_backward or not eval_mode) if input_requires_grad is None else input_requires_grad
     )
-    target: ConstraintIR = device.constraint_ir()
-    # A detached image may use a spelling absent from the ambient catalog.
-    # Trace the captured arithmetic format; the schedule uses its stored width.
-    layout: dict[str, Any] = target.layouts.get(target.canonical_format(str(dtype)), {})
-    dag: ComputeDAG = dag_from_torch_module(
-        model,
-        example_input,
-        dtype=layout.get("trace_dtype", dtype),
-        gpu=device,
-        input_requires_grad=resolved_in_rg,
-        eval_mode=bool(eval_mode),
-        enable_grad=(True if include_backward else None),
-    )
+    subject: SemanticInput | None = None
+    live: nn.Module | None = None
+    with physical(gpu) as bound:
+        device: GPU = bound.gpu
+        target: ConstraintIR = bound.constraints
+        rates = _validate_device_and_params(
+            device, dtype, max_regs_per_thread, max_halo_overhead_pct, max_halo_radius
+        )
+        dag: ComputeDAG
+        if isinstance(model, (SemanticInput, Mapping, Path)):
+            if example_input is not None:
+                raise ValueError("Bind saved input shapes with SemanticInput(inputs=...)")
+            subject = SemanticInput.coerce(model)
+            dag = subject.dag(
+                dtype,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                context_len=context_len,
+                training=not eval_mode,
+                input_requires_grad=resolved_in_rg,
+            )
+        elif isinstance(model, ComputeDAG):
+            dag = model
+        else:
+            live = model
+            layout: dict[str, Any] = target.layouts.get(target.canonical_format(str(dtype)), {})
+            dag = dag_from_torch_module(
+                model,
+                example_input,
+                dtype=layout.get("trace_dtype", dtype),
+                gpu=device,
+                input_requires_grad=resolved_in_rg,
+                eval_mode=eval_mode,
+                enable_grad=True if include_backward else None,
+            )
+        b_elem, f_tc, f_alu, _f_sfu, bw, tau_g, _tau_e, l2_b, _smem_kb = rates
+        if include_backward:
+            phase = "train_fwd_bwd" if (not eval_mode) else "eval_mode_fwd_bwd"
+        else:
+            phase = "forward_eval" if eval_mode else "forward_train"
 
+        nodes = list(dag.nodes)
+        by_id = {n.id: n for n in nodes}
+        roles: dict[int, tuple[str, int]] = {n.id: _node_role(n) for n in nodes}
+        output_node_ids: set[int] = set(dag.notes.get("output_node_ids") or ())
+        mutated_external_node_ids: set[int] = set(dag.notes.get("mutated_external_node_ids") or ())
+        warnings_list: list[str] = list(dag.notes.get("warnings") or ())
+
+        problem: ForwardProblem = ForwardProblem(
+            model=live,
+            dag=dag,
+            nodes=nodes,
+            by_id=by_id,
+            roles=roles,
+            output_node_ids=output_node_ids,
+            mutated_external_node_ids=mutated_external_node_ids,
+            warnings_list=warnings_list,
+            eval_mode=eval_mode,
+            include_backward=include_backward,
+            device=device,
+            dtype=dtype,
+            b_elem=b_elem,
+            f_tc=f_tc,
+            f_alu=f_alu,
+            bw=bw,
+            tau_g=tau_g,
+            l2_b=l2_b,
+            max_regs_per_thread=max_regs_per_thread,
+            max_halo_radius=max_halo_radius,
+            max_halo_overhead_pct=max_halo_overhead_pct,
+            memory_budget_mb=memory_budget_mb,
+            recompute_policy=recompute_policy,
+            phase=phase,
+            emit_tensorlean=emit_tensorlean,
+        )
+        report: dict[str, Any] = _partition(problem)
+        if subject is not None:
+            report.update(subject.identity(target))
+        return report
+
+
+def _partition(problem: ForwardProblem) -> dict[str, Any]:
+    dag: ComputeDAG = problem.dag
     # Abort cleanly on any trace error — never return partial kernels or fake speedups!
     trace_err = dag.notes.get("trace_error")
     if trace_err:
+        device: GPU = problem.device
+        dtype: str = problem.dtype
+        eval_mode: bool = problem.eval_mode
+        phase: str = problem.phase
         err_str = str(trace_err)
         safe_err = _sanitize_mermaid_label(err_str[:160])
         mermaid_err = f'flowchart LR\n    ERR["Trace Error: {safe_err}"]'
@@ -188,7 +261,7 @@ def plan_fusion_blueprint(
                 "phase": phase,
                 "model": dag.name,
                 "device": device.name,
-                "constraint_revision": target.revision(),
+                "constraint_revision": device.constraint_ir().revision(),
                 "dtype": dtype,
                 "eval_mode": bool(eval_mode),
                 "n_ops_unfused": 0,
@@ -216,46 +289,12 @@ def plan_fusion_blueprint(
                 "tensorlean_spec": None,
             }
         )
-        if emit_tensorlean:
-            from proofline.evidence.ptx_verify import emit_tensorlean_spec
+        if problem.emit_tensorlean:
+            from proofline.evidence.ptx.tensorlean import emit_tensorlean_spec
 
             err_bp["tensorlean_spec"] = emit_tensorlean_spec(err_bp)
         return err_bp
 
-    nodes = list(dag.nodes)
-    by_id = {n.id: n for n in nodes}
-    roles: dict[int, tuple[str, int]] = {n.id: _node_role(n) for n in nodes}
-    output_node_ids: set[int] = set(dag.notes.get("output_node_ids") or ())
-    mutated_external_node_ids: set[int] = set(dag.notes.get("mutated_external_node_ids") or ())
-    warnings_list: list[str] = list(dag.notes.get("warnings") or ())
-
-    problem: ForwardProblem = ForwardProblem(
-        model=model,
-        dag=dag,
-        nodes=nodes,
-        by_id=by_id,
-        roles=roles,
-        output_node_ids=output_node_ids,
-        mutated_external_node_ids=mutated_external_node_ids,
-        warnings_list=warnings_list,
-        eval_mode=eval_mode,
-        include_backward=include_backward,
-        device=device,
-        dtype=dtype,
-        b_elem=b_elem,
-        f_tc=f_tc,
-        f_alu=f_alu,
-        bw=bw,
-        tau_g=tau_g,
-        l2_b=l2_b,
-        max_regs_per_thread=max_regs_per_thread,
-        max_halo_radius=max_halo_radius,
-        max_halo_overhead_pct=max_halo_overhead_pct,
-        memory_budget_mb=memory_budget_mb,
-        recompute_policy=recompute_policy,
-        phase=phase,
-        emit_tensorlean=emit_tensorlean,
-    )
     partition: Partition = partition_graph(problem)
     forward: ForwardPlan = emit_forward(problem, partition)
     boundary: Boundary = connect_forward(problem, partition, forward)

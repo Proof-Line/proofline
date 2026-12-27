@@ -11,10 +11,13 @@ from proofline._native import attribution, evidence
 from proofline.config import settings
 from proofline.evidence.kineto import EventFields, read_events
 from proofline.evidence.policy import TimelinePolicy, timeline_policy
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.devices import GPU
+from proofline.host.ir import SemanticInput, physical
 
 if TYPE_CHECKING:
     import torch.nn as nn
+
+    from proofline.hardware.constraints import ConstraintIR
 
 
 _Event: TypeAlias = tuple[float, float, int, bool]
@@ -112,25 +115,59 @@ def model_floors(
 
 def attribute_from_profiler_trace(
     trace_json_path: str | os.PathLike[str],
-    model: nn.Module | None = None,
+    model: nn.Module | SemanticInput | None = None,
     example_input: Any = None,
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | str | None = None,
     *,
     dtype: Any = None,
     n_steps_in_trace: int | None = None,
+    semantic: SemanticInput | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    gen_len: int = 0,
+    quant: str | None = None,
 ) -> dict[str, Any]:
     """Attribute wall time across explicit profiler windows, or the observed GPU span."""
-    device: GPU = gpu or parse_device_spec(settings("analysis")["gpu"])[0]
+    precision: Any = settings("analysis")["dtype"] if dtype is None else dtype
+    if isinstance(model, SemanticInput) or semantic is not None:
+        from proofline.evidence.semantic import analyze_gap
+
+        if semantic is not None and model is not None:
+            raise ValueError("Supply the semantic program as model or semantic, once")
+        return analyze_gap(
+            semantic if semantic is not None else model, gpu, trace=trace_json_path,
+            dtype=precision, batch_size=batch_size, prompt_len=prompt_len,
+            context_len=context_len, gen_len=gen_len, quant=quant, n_steps_in_trace=n_steps_in_trace,
+        )
+    with physical(gpu) as target:
+        sample, policy, _ = _read_trace(trace_json_path)
+        floors: tuple[float, float] | None = None
+        if model is not None and example_input is not None:
+            floors = model_floors(model, example_input, target.gpu, precision)
+        report, _ = _attribute(sample, policy, trace_json_path, target.gpu, n_steps_in_trace, floors)
+        return report
+
+
+def _read_trace(trace_json_path: str | os.PathLike[str]) -> tuple[_Samples, TimelinePolicy, dict[str, Any]]:
     policy: TimelinePolicy = timeline_policy()
+    metadata: dict[str, Any] = {}
     events: Iterable[EventFields] = read_events(
         trace_json_path,
         projection_min_bytes=policy.projection_min_bytes,
+        metadata=metadata,
     )
-    sample: _Samples = _project(events, policy)
-    floors: tuple[float, float] | None = None
-    if model is not None and example_input is not None:
-        precision: Any = settings("analysis")["dtype"] if dtype is None else dtype
-        floors = model_floors(model, example_input, device, precision)
+    return _project(events, policy), policy, metadata
+
+
+def _attribute(
+    sample: _Samples,
+    policy: TimelinePolicy,
+    trace_json_path: str | os.PathLike[str],
+    device: GPU,
+    n_steps_in_trace: int | None,
+    floors: tuple[float, float] | None,
+) -> tuple[dict[str, Any], float]:
     result: attribution.TraceAttribution = attribution.attribute_trace(
         sample.samples,
         sample.windows,
@@ -177,4 +214,4 @@ def attribute_from_profiler_trace(
             }
             for row in result.kernels
         ],
-    }
+    }, result.wall_us

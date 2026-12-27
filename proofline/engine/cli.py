@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 from typing import Any
 
 from .bindings import Number
@@ -71,6 +72,8 @@ def _print_result(result: dict[str, Any]) -> None:
 
 
 def main(argv: list[str] | None = None) -> None:
+    from proofline.commands.options import add_ir_input, add_physical_target, ir_input
+
     parser: argparse.ArgumentParser = argparse.ArgumentParser(
         prog="proofline solve",
         description="Solve a configured resource DAG and rank feasible settings.",
@@ -78,9 +81,17 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument(
         "program",
         nargs="?",
-        help="TOML/JSON document; defaults to the current [program]",
+        help="TOML/JSON Cost Program, or a saved Semantic IR with --from ir",
     )
-    parser.add_argument("--gpu", help="override program.device")
+    add_physical_target(parser)
+    add_ir_input(parser)
+    parser.add_argument("--ir", type=Path, help="Prepend a Semantic IR to this Cost Program")
+    parser.add_argument("--batch-size", type=int, default=1, help="Semantic request batch B")
+    parser.add_argument("--prompt-len", type=int, default=1, help="New tokens T per input")
+    parser.add_argument("--context-len", type=int, help="Full context S, including cached prefix")
+    parser.add_argument("--gen-len", type=int, default=0, help="Decoder steps after prefill")
+    parser.add_argument("--num-gpus", type=int, help="Value for the devices slot")
+    parser.add_argument("--hourly-usd", type=float, help="Rate per device-hour (0 means unknown)")
     parser.add_argument("--dtype", help="override program.dtype")
     parser.add_argument(
         "--set",
@@ -103,8 +114,16 @@ def main(argv: list[str] | None = None) -> None:
     if args.schema:
         print(json.dumps(program_schema(), indent=2))
         return
+    if args.ir and args.frontend == "ir":
+        parser.error("Use --from ir FILE or --ir FILE alongside a Cost Program")
+    subject = ir_input(args, args.program)
+    if subject is None and (args.entry or args.inputs or args.members or args.bindings):
+        parser.error("Semantic bindings require --ir FILE or --from ir FILE")
     plan: CompiledProgram = compile_program(
-        args.program, device=args.gpu, dtype=args.dtype
+        None if args.frontend == "ir" else args.program, device=args.gpu, dtype=args.dtype,
+        semantic=subject, constraints=args.constraints, batch_size=args.batch_size,
+        prompt_len=args.prompt_len, context_len=args.context_len, gen_len=args.gen_len,
+        num_gpus=args.num_gpus, hourly_usd=args.hourly_usd,
     )
     result: dict[str, Any] = plan.solve(
         _overrides(args.overrides), frontier_only=args.frontier or not args.json

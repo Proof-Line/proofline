@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict
 from typing import Any
 
+from proofline._native.graph import gemm_io as _hong_kung_gemm_io
 from proofline.compiler.fusion.adjoints import (
     _backward_adjoint_op_name,
     _op_needs_input_for_dw,
@@ -20,10 +22,7 @@ from proofline.compiler.fusion.passes import (
 )
 from proofline.config import settings
 from proofline.evidence._fp_bounds import infer_fp_error_bound
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-    _hong_kung_gemm_io,
-)
+from proofline.graph.ir import OpNode
 
 
 def emit_gemm(
@@ -71,7 +70,7 @@ def emit_gemm(
     if group.knodes:
         nd0 = group.knodes[0]
         if nd0.attrs.get("is_pointwise_1x1") or nd0.kind == "conv":
-            osh0 = nd0.attrs.get("out_shape") or ()
+            osh0: Sequence[int] = nd0.attrs.get("out_shape") or ()
             if len(osh0) >= 3:
                 m_red = int(osh0[0]) * int(math.prod(int(d) for d in osh0[2:]))
             else:

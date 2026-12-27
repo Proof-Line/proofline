@@ -9,6 +9,7 @@ import sys
 from typing import Any
 
 from proofline.commands.options import CommandParser
+from proofline.commands.runtime import add_pair, cli_pair
 from proofline.commands.verbs.random_state import _seed_all_rngs_for_init
 
 
@@ -20,7 +21,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p.add_argument("baseline", help="Baseline PyTorch model/callable spec ('file.py:Class(k=v)')")
     p.add_argument("candidate", help="Candidate PyTorch model/callable spec ('file.py:Class(k=v)')")
-    p.add_argument("--input", required=True, help="Input shape/spec, e.g. '1,256,512'")
+    add_pair(p)
     p.add_argument("--dtype", setting="dtype")
     p.add_argument("--backend", choices=("cuda", "cpu", "mps"), default=None)
     p.add_argument("--warmup", type=int, setting="warmup")
@@ -46,41 +47,48 @@ def _cmd_bench(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
     import torch
 
-    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.experiments.bench import (
         _isolated_rng_context,
         benchmark_pair,
         format_bench_report,
     )
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
-    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-        with _isolated_rng_context(torch.device("cpu"), 0, seed=None):
-            _seed_all_rngs_for_init(a.seed)
-            lb, base_mod = _instantiate_model(a.baseline, meta_init=False)
-            _seed_all_rngs_for_init(a.seed)
-            lc, cand_mod = _instantiate_model(a.candidate, meta_init=False)
-            _seed_all_rngs_for_init(a.seed)
-            inp: Any = parse_input_spec(a.input, default_dtype=a.dtype)
-            rep: dict[str, Any] = benchmark_pair(
-                base_mod,
-                cand_mod,
-                inp,
-                dtype=a.dtype,
-                backend=a.backend,
-                warmup=a.warmup,
-                iters=a.iters,
-                flush_l2=not a.no_flush_l2,
-                flush_l2_mb=a.flush_l2_mb,
-                allow_shared_gpu=a.allow_shared_gpu,
-                check_parity=not a.no_parity,
-                rtol=a.rtol,
-                atol=a.atol,
-                seed=a.seed,
-                eval_mode=not a.train,
-                max_regression_pct=a.fail_on_regression,
-                label_baseline=lb,
-                label_candidate=lc,
-            )
+    pair = cli_pair(a)
+    rep: dict[str, Any]
+    if pair is not None:
+        from proofline.experiments.semantic import benchmark_ir
+        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+            rep = benchmark_ir(**pair,dtype=a.dtype,backend=a.backend,seed=a.seed,eval_mode=not a.train,rtol=a.rtol,atol=a.atol,warmup=a.warmup,iters=a.iters,flush_l2=not a.no_flush_l2,flush_l2_mb=a.flush_l2_mb,allow_shared_gpu=a.allow_shared_gpu,check_parity=not a.no_parity,max_regression_pct=a.fail_on_regression)
+    else:
+        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+            with _isolated_rng_context(torch.device("cpu"), 0, seed=None):
+                _seed_all_rngs_for_init(a.seed)
+                lb, base_mod = _instantiate_model(a.baseline, meta_init=False)
+                _seed_all_rngs_for_init(a.seed)
+                lc, cand_mod = _instantiate_model(a.candidate, meta_init=False)
+                _seed_all_rngs_for_init(a.seed)
+                inp: Any = parse_input_spec(a.input, default_dtype=a.dtype)
+                rep = benchmark_pair(
+                    base_mod,
+                    cand_mod,
+                    inp,
+                    dtype=a.dtype,
+                    backend=a.backend,
+                    warmup=a.warmup,
+                    iters=a.iters,
+                    flush_l2=not a.no_flush_l2,
+                    flush_l2_mb=a.flush_l2_mb,
+                    allow_shared_gpu=a.allow_shared_gpu,
+                    check_parity=not a.no_parity,
+                    rtol=a.rtol,
+                    atol=a.atol,
+                    seed=a.seed,
+                    eval_mode=not a.train,
+                    max_regression_pct=a.fail_on_regression,
+                    label_baseline=lb,
+                    label_candidate=lc,
+                )
 
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))

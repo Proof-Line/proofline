@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, NamedTuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from proofline._native import portfolio
 from proofline._utils import strict_bool as _strict_bool
@@ -34,6 +35,7 @@ from proofline.compiler.tuning.search import (
     _workspace_fields,
     schedule_coordinates,
 )
+from proofline.compiler.tuning.semantic import Operator, bind_operator
 from proofline.config import effective_settings, use_config
 from proofline.discovery.accuracy_pareto import analyze_operator_pareto
 from proofline.discovery.alg_discover import (
@@ -50,6 +52,9 @@ from proofline.hardware.arch_specs import (
 )
 from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU, dtype_bytes
+
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
 
 
 class _Offer(NamedTuple):
@@ -208,7 +213,7 @@ def _family_offer(
 
 
 def auto_optimize_operator(
-    spec: Mapping[str, Any],
+    spec: Mapping[str, Any] | SemanticInput | Path,
     gpu: str | GPU | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
@@ -219,10 +224,17 @@ def auto_optimize_operator(
     min_sqnr_db: float | None = None,
     input_bound: float | None = None,
     outlier_ratio: float | None = None,
+    region: str | int | None = None,
+    family: str | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Build a complete zero-GPU operator optimization plan, pruned candidate portfolio, and harness.
 
-    `spec` selects `'mode'` (default: `defaults.autoopt.mode`) in `('family', 'einsum', 'egraph', 'semiring')`:
+    A saved Semantic IR or SemanticInput selects a standalone kernel region.
+    Supply region by name or ID when multiple operators are eligible.
+    A conventional `spec` selects `'mode'` (default: `defaults.autoopt.mode`) in `('family', 'einsum', 'egraph', 'semiring')`:
       - `family`: `{'mode': 'family', 'family': 'gemm'|'attention'|'reduction'|'moe'|'fused_mlp'|'recurrent_megakernel', ...shape kwargs}`
       - `einsum`: `{'mode': 'einsum', 'equation': 'ijk,jr,kr->ir', 'dim_sizes': {...}, 'atomic_dims': [...]}`
       - `egraph`: `{'mode': 'egraph', 'preset': 'mla_decode', ...}` OR `{'mode': 'egraph', 'expr': '...', 'tensors': {...}}`
@@ -230,26 +242,27 @@ def auto_optimize_operator(
     """
     dev: GPU = _resolve_gpu(gpu)
     with use_config(host_configuration(dev)):
+        operator: Operator = bind_operator(
+            spec, dev, dtype, region, family, batch_size, prompt_len, context_len
+        )
         return _portfolio(
-            spec, dev, dtype, target_efficiency, max_candidates, verify_numeric,
+            operator, dev, target_efficiency, max_candidates, verify_numeric,
             max_rel_error, min_sqnr_db, input_bound, outlier_ratio,
         )
 
 
 def _portfolio(
-    spec: Mapping[str, Any], dev: GPU, dtype: str | None, target_efficiency: float | None,
+    operator: Operator, dev: GPU, target_efficiency: float | None,
     max_candidates: int | None, verify_numeric: bool, max_rel_error: float | None,
     min_sqnr_db: float | None, input_bound: float | None, outlier_ratio: float | None,
 ) -> dict[str, Any]:
     options: dict[str, Any] = effective_settings("autoopt")
-    dtype = options["dtype"] if dtype is None else dtype
+    dtype: str = operator.dtype or options["dtype"]
     target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
     max_candidates = options["max_candidates"] if max_candidates is None else max_candidates
     input_bound = options["input_bound"] if input_bound is None else input_bound
     outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
-    if not isinstance(spec, Mapping):
-        raise ValueError("spec must be a mapping with 'mode'")
-    spec_clean: dict[str, Any] = _resolve_spec(spec)
+    spec_clean: dict[str, Any] = _resolve_spec(operator.spec)
     mode = str(spec_clean["mode"]).strip().lower()
     if mode not in AUTOOPT_MODES:
         raise ValueError(f"spec['mode'] must be one of {AUTOOPT_MODES}, got {mode!r}")
@@ -809,11 +822,13 @@ def _portfolio(
         dtype=dtype,
         rtol=harness_rtol,
         atol=harness_atol,
+        identity=operator.identity,
     )
     best_pred_us = float(surviving[0]["predicted_wall_us"]) if surviving else model_floor_us
 
     return {
         "kind": "operator_autoopt_plan",
+        **operator.identity,
         "constraint_revision": dev.constraint_ir().revision(),
         "mode": mode,
         "device": dev.name,

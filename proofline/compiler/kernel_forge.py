@@ -101,6 +101,7 @@ def synthesize_kernel_scaffold(
     top_k_experts: int | None = None,
     ffn_dim: int | None = None,
     skew_factor: float | None = None,
+    gated_mlp: bool = True,
     hbl_tile_hint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Emit a starter for an admitted schedule, or report its rejected domain.
@@ -227,7 +228,7 @@ def synthesize_kernel_scaffold(
             backend="triton" if backend == "triton" else "model",
             dtype=dtype,
             weight_dtype=None,
-            gated_mlp=True,
+            gated_mlp=gated_mlp,
             device=target,
             max_regs_per_thread=max_regs,
         )

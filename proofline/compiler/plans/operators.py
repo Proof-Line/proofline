@@ -12,7 +12,7 @@ from proofline.compiler.plans.policy import current_policy
 from proofline.compiler.plans.quantities import (
     _prod_shape_strict,
 )
-from proofline.graph.autodiff_bounds import OpNode
+from proofline.graph.ir import OpNode
 
 
 def _name_tokens(text: str) -> set[str]:

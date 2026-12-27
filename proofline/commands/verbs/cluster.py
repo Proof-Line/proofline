@@ -6,11 +6,15 @@ import argparse
 import json
 import math
 import os
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
-from proofline.host.targets import Target, resolve_target
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
 from proofline.commands.verbs.arguments import (
     _parse_cli_float_bounds,
     _parse_cli_ge1_float,
@@ -20,10 +24,16 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_pos_float,
     _parse_cli_pos_int,
 )
+from proofline.config import effective_settings
+from proofline.host.analysis import _parse_single_gpu_spec
+from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
     from proofline.fleet.profiles import ClusterReliabilitySpec
+    from proofline.fleet.system import SystemIR
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
+    from proofline.host.ir import SemanticInput
     from proofline.serving.models import LLMConfig
 
 
@@ -72,6 +82,7 @@ def _parse_loop_depth_cli(raw: str) -> dict[int, float]:
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
+    from proofline.commands.verbs.constraints import _environment
     from proofline.fleet.cluster_scale import (
         CLUSTER_STORAGE_PRESETS,
         CLUSTER_TOPOLOGY_PRESETS,
@@ -85,8 +96,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     sub: argparse._SubParsersAction[CommandParser] = p.add_subparsers(dest="cluster_action", required=True)
 
-    def _add_shared(sp: CommandParser, *, include_storage: bool = True) -> None:
-        sp.add_argument("--gpu", setting="gpu", help="GPU/TPU preset or profile .json")
+    policy: dict[str, Any] = effective_settings("cluster")
+
+    def _add_shared(sp: CommandParser, *, include_storage: bool = True, numbers: bool = False) -> None:
+        add_physical_target(sp, default=policy["gpu"], loader=_environment)
+        add_ir_input(sp, positional=not numbers)
+        if not numbers:
+            sp.add_argument(
+                "--hourly-usd", type=_parse_cli_nonneg_float,
+                help="USD per GPU-hour (detached targets default to unknown price)",
+            )
         sp.add_argument(
             "--topology",
             default=None,
@@ -115,9 +134,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_num: CommandParser = sub.add_parser(
         "numbers", help="Jeff-Dean-style AI-cluster latency & bandwidth hierarchy", allow_abbrev=False
     )
-    _add_shared(p_num)
+    _add_shared(p_num, numbers=True)
     p_num.add_argument(
-        "--model", setting="model", help="Reference LLM preset or config.json for KV & checkpoint sizing"
+        "--model", type=_parse_cli_nonempty_str, help="Reference LLM preset or config.json for KV & checkpoint sizing"
     )
     p_num.add_argument("--prompt-len", type=_parse_cli_pos_int, setting="prompt_len")
     p_num.add_argument("--kv-dtype", setting="kv_dtype")
@@ -128,7 +147,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     _add_shared(p_tr)
     p_tr.add_argument(
-        "model", help="LLM preset (e.g. deepseek-v3, llama3-70b), HF config.json, or key=val spec"
+        "model", help="LLM preset (e.g. deepseek-v3, llama3-70b), HF config.json, key=val spec or Semantic IR (--from ir)"
     )
     p_tr.add_argument("--dp", type=_parse_cli_pos_int, default=None)
     p_tr.add_argument("--tp", type=_parse_cli_pos_int, setting="tp")
@@ -183,7 +202,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     _add_shared(p_rec)
-    p_rec.add_argument("model", help="LLM preset or HF config.json")
+    p_rec.add_argument("model", help="LLM preset, HF config.json or Semantic IR (--from ir)")
     p_rec.add_argument("--seq-len", type=_parse_cli_pos_int, setting="seq_len")
     p_rec.add_argument("--global-batch-seqs", type=_parse_cli_pos_int, setting="global_batch_seqs")
     p_rec.add_argument("--quant", setting="quant")
@@ -197,7 +216,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     _add_shared(p_srv, include_storage=False)
-    p_srv.add_argument("model", help="LLM preset or HF config.json")
+    p_srv.add_argument("model", help="LLM preset, HF config.json or Semantic IR (--from ir)")
     p_srv.add_argument("--quant", setting="serve_quant")
     p_srv.add_argument("--mode", choices=("auto", "colocated", "pd_disaggregated"), setting="mode")
     p_srv.add_argument("--prefill-tp", type=_parse_cli_pos_int, default=None)
@@ -287,7 +306,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_ev.add_argument("--html", type=_parse_cli_nonempty_str, default=None, help="Optional HTML output path")
     p_ev.add_argument("--json", action="store_true")
 
-    return p.parse_args(argv)
+    args: argparse.Namespace = p.parse_args(argv)
+    if args.cluster_action == "numbers":
+        if args.ir is not None and args.model is not None:
+            p.error("Supply either --ir or --model for cluster numbers")
+        if args.ir is None and args.model is None:
+            args.model = policy["model"]
+    return args
 
 
 def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
@@ -300,6 +325,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
         recommend_cluster_training,
         reconcile_cluster_evidence,
     )
+    from proofline.fleet.system import SystemIR
     from proofline.serving.models import resolve_llm_config
 
     if a.cluster_action == "reconcile":
@@ -323,9 +349,17 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             tolerance_pct=a.tolerance_pct,
         )
 
-    target: Target = resolve_target(a.model, None)
-    cfg: LLMConfig = resolve_llm_config(target.spec)
-    gpu: GPU = _parse_single_gpu_spec(a.gpu, command=f"cluster {a.cluster_action}")
+    semantic: SemanticInput | None = ir_input(a) if a.cluster_action == "numbers" else ir_input(a, a.model)
+    cfg: SemanticInput | LLMConfig
+    if semantic is not None:
+        cfg = semantic
+    else:
+        target: Target = resolve_target(a.model, None)
+        cfg = resolve_llm_config(target.spec)
+    gpu: GPU | ConstraintIR | SystemIR = (
+        a.constraints if a.constraints is not None
+        else _parse_single_gpu_spec(a.gpu, command=f"cluster {a.cluster_action}")
+    )
     if a.cluster_action == "numbers":
         return cluster_latency_numbers(
             gpu,
@@ -344,12 +378,12 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             "checkpoint_mode": a.ckpt_mode,
             "rank_jitter_cv": a.jitter_cv,
         }
-        rel: ClusterReliabilitySpec = default_reliability(
-            **{k: v for k, v in overrides.items() if v is not None}
-        )
+        resolve: Callable[..., ClusterReliabilitySpec] = gpu.resolve_reliability if isinstance(gpu, SystemIR) else default_reliability
+        rel: ClusterReliabilitySpec = resolve(**{k: v for k, v in overrides.items() if v is not None})
         rep: dict[str, Any] = analyze_cluster_training(
             cfg,
             gpu,
+            hourly_usd=a.hourly_usd,
             world_size=a.world_size,
             dp=a.dp,
             tp=a.tp,
@@ -380,6 +414,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
         return recommend_cluster_training(
             cfg,
             gpu,
+            hourly_usd=a.hourly_usd,
             world_size=a.world_size,
             seq_len=a.seq_len,
             global_batch_seqs=a.global_batch_seqs,
@@ -392,6 +427,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
         return analyze_cluster_inference(
             cfg,
             gpu,
+            hourly_usd=a.hourly_usd,
             world_size=a.world_size,
             topology=a.topology,
             quant=a.quant,
@@ -413,7 +449,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             layerwise_kv_transfer=not a.no_layerwise_kv,
             chunked_prefill=not a.no_chunked_prefill,
             moe_skew_factor=a.moe_skew,
-            rank_jitter_cv=default_reliability().rank_jitter_cv if a.jitter_cv is None else a.jitter_cv,
+            rank_jitter_cv=a.jitter_cv,
             loop_depth_dist=a.loop_depth_dist,
             depth_batching_mode=a.depth_mode,
         )

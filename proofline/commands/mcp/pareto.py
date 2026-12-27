@@ -13,6 +13,8 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
+from proofline.commands.mcp.semantic import fields, read
 from proofline.commands.mcp.schema import _INT64_MAX, _act_branch, _b, _i, _n, _ns, _s
 from proofline.config import catalog, effective_settings
 
@@ -22,7 +24,13 @@ def description() -> dict[str, Any]:
 
     policy: dict[str, Any] = effective_settings("pareto")
     search: Search = search_policy()
+    axes: dict[str, Any] = {"batch_size": _i(1), "prompt_len": _i(1), "context_len": _i(1)}
     properties: dict[str, Any] = {
+        **fields(),
+        **fields("ir", optional=True),
+        **axes,
+        "constraints": CONSTRAINTS,
+        "region": {"anyOf": [_ns(), _i(0)]},
         "action": _s(enum=list(_ACTIONS)),
         "op_family": _s("Operator family", enum=list(catalog("precision_costs"))),
         "gpu": _ns(
@@ -73,11 +81,11 @@ def description() -> dict[str, Any]:
         "h": _i(1),
         "w": _i(1),
         "kernel_size": _i(1),
+        "groups": _i(1),
         "num_experts": _i(1),
         "total_tokens": _i(1),
         "top_k_experts": _i(1),
         "ffn_dim": _i(1),
-        "target": _ns("PyTorch module factory spec ('file.py:Class(k=v)' or 'module:fn')"),
         "input_shape": _ns("Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'"),
         "verify_end_to_end_cpu": _b(
             "Verify composed mixed-precision module end-to-end on CPU", default=search.verify_end_to_end_cpu
@@ -95,17 +103,22 @@ def description() -> dict[str, Any]:
         "description": (
             "Zero-GPU Error-Bounded Precision & Approximation Pareto optimizer: compute single-operator "
             "accuracy-vs-speedup Pareto frontiers with overflow/conditioning cliff gating across 9 op families "
-            "('operator'), or solve whole-model per-layer mixed-precision MCKP with CPU end-to-end verification ('module')."
+            "('operator'), or solve whole-model per-layer mixed-precision MCKP with CPU end-to-end verification for live weights or analytical search on saved IR ('module')."
         ),
         "inputSchema": {
             "type": "object",
             "properties": properties,
             "required": ["action"],
+            **EXCLUSIVE_TARGET,
             "allOf": [
                 _act_branch(
                     "operator",
                     properties,
                     [
+                        *fields("ir", optional=True),
+                        *axes,
+                        "constraints",
+                        "region",
                         "op_family",
                         "gpu",
                         "input_bound",
@@ -139,18 +152,24 @@ def description() -> dict[str, Any]:
                         "h",
                         "w",
                         "kernel_size",
+                        "groups",
                         "num_experts",
                         "total_tokens",
                         "top_k_experts",
                         "ffn_dim",
                     ],
-                    req=["op_family"],
+                    extra={"anyOf": [{"required": ["op_family"]}, {"required": ["ir"]}]},
                 ),
                 _act_branch(
                     "module",
                     properties,
                     [
-                        "target",
+                        *fields(),
+                        *axes,
+                        "input_bound",
+                        "outlier_ratio",
+                        "condition_number",
+                        "constraints",
                         "input_shape",
                         "gpu",
                         "error_budgets",
@@ -161,7 +180,11 @@ def description() -> dict[str, Any]:
                         "include_cast_boundary_cost",
                         "seed",
                     ],
-                    req=["target", "input_shape"],
+                    req=["target"],
+                    extra={"oneOf": [
+                        {"properties": {"target": _ns()}, "required": ["input_shape"]},
+                        {"properties": {"target": {"type": "object"}}, "not": {"required": ["input_shape"]}},
+                    ]},
                 ),
             ],
             "additionalProperties": False,
@@ -169,8 +192,18 @@ def description() -> dict[str, Any]:
     }
 
 
+def _axes(args: dict[str, Any], linked: bool) -> dict[str, Any]:
+    values: dict[str, Any] = {
+        key: _req_strict_int(args, key, 1, min_val=1)
+        for key in ("batch_size", "prompt_len", "context_len") if key in args
+    }
+    if not linked and (values or "region" in args):
+        raise ValueError("Region and IR dimensions require an inline Semantic IR")
+    return values
+
+
 def _operator(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
+    from proofline.discovery.precision_ir import pareto_ir
     from proofline.discovery.accuracy_pareto import analyze_operator_pareto
 
     policy: dict[str, Any] = effective_settings("pareto")
@@ -191,12 +224,13 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
         "h",
         "w",
         "kernel_size",
+        "groups",
         "num_experts",
         "total_tokens",
         "top_k_experts",
         "ffn_dim",
     )
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_pareto")
+    gpu_o = selector(args, policy["gpu"])
     err_mode = _req_nonempty_str(args, "error_mode", policy["error_mode"])
     if err_mode not in ("typical_rms", "worst_case", "empirical_rms"):
         raise ValueError(
@@ -209,9 +243,7 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
     for option in ("causal", "use_cuda_graph"):
         if option in args:
             shape_kw[option] = _opt_strict_bool(args, option)
-    return analyze_operator_pareto(
-        _req_nonempty_str(args, "op_family"),
-        gpu_o,
+    options: dict[str, Any] = dict(
         input_bound=_req_strict_float(
             args, "input_bound", policy["input_bound"], min_val=0.0, exclusive_min=True
         ),
@@ -233,22 +265,25 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
         seed=_req_strict_int(args, "seed", policy["seed"], min_val=0, max_val=_INT64_MAX),
         **shape_kw,
     )
+    subject = read(args, "ir")
+    axes: dict[str, Any] = _axes(args, subject is not None)
+    if subject is not None:
+        return pareto_ir(
+            subject, gpu_o, action="operator", op_family=args.get("op_family"),
+            region=args.get("region"), **axes, **options,
+        )
+    return analyze_operator_pareto(_req_nonempty_str(args, "op_family"), gpu_o, **options)
 
 
 def _module(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.host.analysis import _parse_single_gpu_spec
+    from proofline.discovery.precision_ir import pareto_ir
     from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
 
     policy: dict[str, Any] = effective_settings("pareto")
 
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_pareto")
-    _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
-    ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
-    return solve_mixed_precision_pareto(
-        mod,
-        ex_in,
-        gpu_o,
+    gpu_o = selector(args, policy["gpu"])
+    options: dict[str, Any] = dict(
         error_budgets=_opt_pos_float_list(args, "error_budgets"),
         max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True)
         if "max_rel_error" in args
@@ -261,6 +296,21 @@ def _module(args: dict[str, Any]) -> dict[str, Any]:
         include_cast_boundary_cost=_opt_strict_bool(args, "include_cast_boundary_cost"),
         seed=_req_strict_int(args, "seed", policy["seed"], min_val=0, max_val=_INT64_MAX),
     )
+
+    subject = read(args)
+    axes: dict[str, Any] = _axes(args, subject is not None)
+    for name in ("input_bound", "outlier_ratio", "condition_number"):
+        if name in args:
+            if subject is None:
+                raise ValueError(f"{name} is measured for live modules")
+            options[name] = args[name]
+    if subject is not None:
+        if "input_shape" in args:
+            raise ValueError("Bind a semantic image with inputs instead of input_shape")
+        return pareto_ir(subject, gpu_o, **axes, **options)
+    _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+    ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
+    return solve_mixed_precision_pareto(mod, ex_in, gpu_o, **options)
 
 
 _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {

@@ -36,7 +36,8 @@ from proofline.fleet.profiles import (
     infer_cluster_topology,
     network,
 )
-from proofline.fleet.resources import tiers
+from proofline.fleet.resources import ClusterModel, ClusterTarget, tiers
+from proofline.fleet.system import SystemIR
 from proofline.fleet.telemetry import (
     parse_cluster_training_log,
     parse_flight_recorder,
@@ -44,6 +45,7 @@ from proofline.fleet.telemetry import (
     parse_serving_latency_log,
     reconcile_cluster_evidence,
 )
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
 _erlang_c = kernel.erlang_c
@@ -61,6 +63,7 @@ __all__ = [
     "analyze_cluster_inference",
     "analyze_cluster_training",
     "cluster_latency_numbers",
+    "cluster_query",
     "default_reliability",
     "format_cluster_latency_numbers",
     "format_cluster_report",
@@ -87,7 +90,7 @@ def analyze_cluster_collective(
     op: str,
     msg_bytes: float,
     n_ranks: int,
-    topology: ClusterTopologySpec | str | GPU,
+    topology: ClusterTopologySpec | str | GPU | SystemIR | ConstraintIR,
     *,
     rank_stride: int = 1,
     skew_factor: float = 1.0,
@@ -101,6 +104,28 @@ def analyze_cluster_collective(
     Captures NVL72 / XGMI / ICI scale-up domains, leaf rail locality, spine oversubscription,
     ECMP hash polarization, PFC congestion penalties, and concurrent multi-collective fabric sharing.
     """
+    if isinstance(topology, (SystemIR, ConstraintIR)):
+        from proofline.fleet.system import compile_system
+
+        system: SystemIR = topology if isinstance(topology, SystemIR) else compile_system(topology)
+        with system.bind():
+            row: dict[str, Any] = analyze_cluster_collective(
+                op,
+                msg_bytes,
+                n_ranks,
+                system.topology,
+                rank_stride=rank_stride,
+                skew_factor=skew_factor,
+                concurrent_fabric_share=concurrent_fabric_share,
+                congestion_load=congestion_load,
+                use_symmetric_mem=use_symmetric_mem,
+                hierarchical_overlap=hierarchical_overlap,
+            )
+        return {
+            **row,
+            "constraint_revision": system.device.revision(),
+            "system_revision": system.revision(),
+        }
     if congestion_load is None:
         congestion_load = settings("fleet")["collective_load"]
     if op not in _COLLECTIVE_OPS:
@@ -151,6 +176,36 @@ def analyze_cluster_collective(
     }
 
 
+def cluster_query(
+    action: str,
+    model: ClusterModel | None = None,
+    target: ClusterTarget = None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Evaluate one cluster query against an independently reusable semantic and physical image.
+
+    Workload and strategy keywords are those of the corresponding public
+    cluster function. For reconcile, pass the saved prediction as model.
+    """
+    if action == "reconcile":
+        if model is None:
+            return reconcile_cluster_evidence(**options)
+        if model is not None and not isinstance(model, Mapping):
+            raise TypeError("Cluster reconciliation expects a saved prediction object")
+        return reconcile_cluster_evidence(model, **options)
+    if action == "numbers":
+        return cluster_latency_numbers(target, llm_config=model, **options)
+    if model is None:
+        raise ValueError(f"cluster {action} requires a decoder")
+    if action == "serve":
+        return analyze_cluster_inference(model, target, **options)
+    if action == "train":
+        return analyze_cluster_training(model, target, **options)
+    if action in ("recommend_train", "recommend-train"):
+        return recommend_cluster_training(model, target, **options)
+    raise ValueError(f"Unknown cluster action: {action!r}")
+
+
 def format_cluster_report(report: Mapping[str, Any]) -> str:
     """Format any `cluster_scale` report (`numbers`, `train`, `recommend`, `serve`, `reconcile`) cleanly."""
     kind = str(report.get("kind", ""))
@@ -159,6 +214,12 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
     if kind == "cluster_training":
         s = report["strategy"]
         rel = report["reliability"]
+        priced: bool = report["fleet_hourly_usd"] > 0
+        training_cost: str = (
+            f"${report['usd_per_1t_tokens']:,.0f}/1T tok (fleet ${report['fleet_hourly_usd']:,.0f}/hr)"
+            if priced
+            else "unknown price"
+        )
         lines = [
             f"[Cluster Training] {report['model']} on {report['world_size']:,}x {report['device']} ({report['quant_label']} | {report['topology']['name']})",
             (
@@ -173,7 +234,7 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
             ),
             (
                 f"  Goodput   : {report['tokens_per_sec_cluster_goodput']:,.1f} tok/s | {report['days_per_1t_tokens']:.2f} days/1T tok | "
-                f"${report['usd_per_1t_tokens']:,.0f}/1T tok (fleet ${report['fleet_hourly_usd']:,.0f}/hr)"
+                f"{training_cost}"
             ),
             (
                 f"  Fault/Ckpt: MTBF={rel['mtbf_hours']:.2f} hr ({rel['expected_interrupts_per_day']:.2f}/day) | "
@@ -186,7 +247,9 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
             lines.append("  Top ROI Levers (ranked by wall-clock goodput gain):")
             for i, lv in enumerate(levers[:5], 1):
                 saved_s = (
-                    f"save ${lv['saved_usd_per_1t_tokens']:,.0f}/1T"
+                    "unknown price"
+                    if not priced
+                    else f"save ${lv['saved_usd_per_1t_tokens']:,.0f}/1T"
                     if lv["saved_usd_per_1t_tokens"] >= 0
                     else f"cost +${abs(lv['saved_usd_per_1t_tokens']):,.0f}/1T"
                 )
@@ -216,6 +279,11 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
     if kind == "cluster_inference":
         sel = report.get("selected") or {}
         wl = report["workload"]
+        serving_cost: str = (
+            "unknown price"
+            if report.get("fleet_hourly_usd") == 0
+            else f"${sel.get('usd_per_1m_output_tokens', 0.0):.4f}/1M out tok"
+        )
         lines = [
             f"[Cluster Inference] {report['model']} on {report['world_size']:,}x {report['device']} ({report['quant_label']} | {report['topology']['name']})",
             (
@@ -230,9 +298,11 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
                 f"  Latency   : TTFT P50/P95/P99 = {sel.get('TTFT_p50_ms')}/{sel.get('TTFT_p95_ms')}/{sel.get('TTFT_p99_ms')} ms | "
                 f"TPOT P50/P95/P99 = {sel.get('TPOT_p50_ms')}/{sel.get('TPOT_p95_ms')}/{sel.get('TPOT_p99_ms')} ms"
             ),
-            f"  Economics : {sel.get('output_tok_per_s', 0.0):,.1f} out tok/s | ${sel.get('usd_per_1m_output_tokens', 0.0):.4f}/1M out tok",
+            f"  Economics : {sel.get('output_tok_per_s', 0.0):,.1f} out tok/s | {serving_cost}",
         ]
-        if sel.get("mode") == "pd_disaggregated":
+        if sel.get("reason"):
+            lines.append(f"  Capacity  : {sel['reason']}")
+        if sel.get("mode") == "pd_disaggregated" and "kv_transfer" in sel:
             kv = sel["kv_transfer"]
             lines.append(
                 f"  PD Split  : Prefill={sel['prefill_gpus']} GPUs ({sel['prefill_replicas']} reps) | "

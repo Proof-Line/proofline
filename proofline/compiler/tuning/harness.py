@@ -20,6 +20,7 @@ def emit_operator_bench_harness(
     l2_flush_mb: int | None = None,
     rtol: float | None = None,
     atol: float | None = None,
+    identity: Mapping[str, Any] | None = None,
 ) -> str:
     """Emit a self-contained runnable Python benchmark + FP32 parity harness script.
 
@@ -47,6 +48,7 @@ def emit_operator_bench_harness(
         "import time\n"
         "import torch\n\n"
         f"OPERATOR_SPEC = {dict(spec)!r}\n"
+        f"OPERATOR_IDENTITY = {dict(identity or {})!r}\n"
         f"CANDIDATE_IDS = {cand_ids!r}\n"
         f"TARGET_DTYPE = {str(dtype)!r}\n\n"
         "def _bootstrap_ci95(samples, seed=0, n_boot=400):\n"
@@ -99,6 +101,7 @@ def emit_operator_bench_harness(
         "    med_ref = float(statistics.median(ref_us))\n"
         "    med_cand = float(statistics.median(cand_us))\n"
         "    return {\n"
+        "        **OPERATOR_IDENTITY,\n"
         "        **({'trial_key': trial_key} if trial_key is not None else {}),\n"
         "        'ref_median_us': round(med_ref, 4),\n"
         "        'measured_us': round(med_cand, 4),\n"
@@ -109,7 +112,7 @@ def emit_operator_bench_harness(
         "        'max_rel_diff': None if not math.isfinite(max_rel) else float(f'{max_rel:.4e}'),\n"
         "    }\n\n"
         "if __name__ == '__main__':\n"
-        "    print(json.dumps({'spec': OPERATOR_SPEC, 'candidates': CANDIDATE_IDS, 'status': 'harness_ready'}, indent=2))\n"
+        "    print(json.dumps({**OPERATOR_IDENTITY, 'spec': OPERATOR_SPEC, 'candidates': CANDIDATE_IDS, 'status': 'harness_ready'}, indent=2))\n"
     )
     ast.parse(code)
     return code

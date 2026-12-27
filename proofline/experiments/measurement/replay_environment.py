@@ -9,11 +9,9 @@ from proofline.experiments.measurement.contracts import (
     _VALID_BACKEND_RE,
     MIN_INFERENCE_BLOCKS,
     MIN_INFERENCE_ITERS,
+    benchmark_dtype_name,
 )
 from proofline.experiments.measurement.device import _normalize_gpu_model_tokens
-from proofline.experiments.measurement.workload import (
-    _parse_bench_dtype_strict,
-)
 
 from .records import (
     Environment,
@@ -185,18 +183,18 @@ def environment(env: Record, wi: Record) -> Environment | Validation:
     if not isinstance(env_eval, bool):
         return False, "UNMEASURED", "missing_eval_mode"
     try:
-        parsed_env_tdt, canon_env_dk = _parse_bench_dtype_strict(env_dtype)
-    except Exception:
+        parsed_env_tdt, canon_env_dk = benchmark_dtype_name(env_dtype)
+    except ValueError:
         return False, "UNMEASURED", f"invalid_bench_dtype({env_dtype!r})"
-    if not isinstance(env_tdt, str) or env_tdt != str(parsed_env_tdt):
-        return False, "UNMEASURED", f"inconsistent_torch_dtype({env_tdt!r} vs {str(parsed_env_tdt)!r})"
+    if not isinstance(env_tdt, str) or env_tdt != parsed_env_tdt:
+        return False, "UNMEASURED", f"inconsistent_torch_dtype({env_tdt!r} vs {parsed_env_tdt!r})"
     if env_dk != canon_env_dk:
         return False, "UNMEASURED", f"inconsistent_env_dtype_canonical({env_dk!r} vs {canon_env_dk!r})"
     if (
         not isinstance(wi.get("eval_mode"), bool)
         or wi.get("eval_mode") is not env_eval
         or wi.get("dtype_canonical") != canon_env_dk
-        or wi.get("torch_dtype") != str(parsed_env_tdt)
+        or wi.get("torch_dtype") != parsed_env_tdt
     ):
         return False, "UNMEASURED", "inconsistent_environment_vs_workload_identity"
 

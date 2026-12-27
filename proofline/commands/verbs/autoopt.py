@@ -8,12 +8,18 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.options import CommandParser, add_physical_target
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
 from proofline.commands.verbs.arguments import (
     _parse_cli_float_bounds,
     _parse_cli_ge1_float,
     _parse_cli_nonempty_raw_str,
     _parse_cli_pos_float,
+    _parse_cli_pos_int,
     _parse_kv_dims,
 )
 from proofline.config import effective_settings
@@ -23,6 +29,7 @@ from proofline.host.documents import read_json
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
+    from proofline.host.ir import SemanticInput
 
 
 def _object(value: str) -> dict[str, Any]:
@@ -57,20 +64,25 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub: argparse._SubParsersAction[CommandParser] = p.add_subparsers(dest="action", required=True)
 
     def _add_spec_args(sp: CommandParser) -> None:
-        sp.add_argument("--mode", choices=AUTOOPT_MODES, setting="mode")
+        add_ir_input(sp, positional=False)
+        sp.add_argument("--region", help="Semantic site name, operation or ID to tune")
+        sp.add_argument("--batch-size", type=_parse_cli_pos_int, help="IR sequence batch")
+        sp.add_argument("--prompt-len", type=_parse_cli_pos_int, help="IR token extent")
+        sp.add_argument("--context-len", type=_parse_cli_pos_int, help="IR context extent")
+        sp.add_argument("--mode", choices=AUTOOPT_MODES)
         sp.add_argument(
             "--spec-json",
             type=_object,
             metavar="JSON",
             help="Operator spec as inline JSON, a JSON file or - for stdin (overrides individual flags)",
         )
-        sp.add_argument("--family", setting="family")
+        sp.add_argument("--family")
         sp.add_argument("--equation", default=None)
         sp.add_argument("--dims", default=None, help="Comma-separated k=int dims for einsum mode")
-        sp.add_argument("--preset", setting="preset")
-        sp.add_argument("--kind", setting="kind")
+        sp.add_argument("--preset")
+        sp.add_argument("--kind")
         add_physical_target(sp, default=effective_settings("autoopt")["gpu"])
-        sp.add_argument("--dtype", setting="dtype")
+        sp.add_argument("--dtype")
         sp.add_argument("--target-eff", type=float, setting="target_eff")
 
     def _add_portfolio_args(sp: CommandParser) -> None:
@@ -199,7 +211,21 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pex.add_argument("--out", required=True)
     pex.add_argument("--json", action="store_true")
 
-    return p.parse_args(argv)
+    a: argparse.Namespace = p.parse_args(argv)
+    if a.action in ("plan", "init", "mutate"):
+        if a.ir is not None:
+            if a.spec_json is not None or a.mode not in (None, "family") or any(
+                (a.equation, a.dims, a.kind, a.preset)
+            ):
+                p.error("--ir selects a kernel family from the program; use --region or --family")
+        else:
+            if any((a.entry, a.inputs, a.members, a.bindings, a.region, a.batch_size, a.prompt_len, a.context_len)):
+                p.error("Semantic bindings, region and workload flags require --ir")
+            defaults: dict[str, Any] = effective_settings("autoopt")
+            for key in ("mode", "family", "dtype", "kind", "preset"):
+                if getattr(a, key) is None:
+                    setattr(a, key, defaults[key])
+    return a
 
 
 def _cmd_autoopt(argv: list[str]) -> None:
@@ -211,6 +237,19 @@ def _cmd_autoopt(argv: list[str]) -> None:
         format_autoopt_report,
         mutate_kernel_from_evidence,
     )
+
+    def _selection() -> dict[str, Any]:
+        subject: SemanticInput | None = ir_input(a)
+        if subject is not None:
+            return {
+                "spec": subject,
+                "region": a.region,
+                "family": a.family,
+                "batch_size": a.batch_size or 1,
+                "prompt_len": a.prompt_len or 1,
+                "context_len": a.context_len,
+            }
+        return {"spec": _build_spec()}
 
     def _build_spec() -> dict[str, Any]:
         if a.spec_json is not None:
@@ -234,8 +273,8 @@ def _cmd_autoopt(argv: list[str]) -> None:
 
     if a.action == "plan":
         rep: dict[str, Any] = auto_optimize_operator(
-            _build_spec(),
-            _target(),
+            **_selection(),
+            gpu=_target(),
             dtype=a.dtype,
             target_efficiency=a.target_eff,
             max_candidates=a.max_candidates,
@@ -250,8 +289,8 @@ def _cmd_autoopt(argv: list[str]) -> None:
     elif a.action == "init":
         sess: OperatorOptSession = OperatorOptSession.create(
             a.state,
-            _build_spec(),
-            _target(),
+            **_selection(),
+            gpu=_target(),
             dtype=a.dtype,
             target_efficiency=a.target_eff,
             max_rounds=a.max_rounds,
@@ -264,9 +303,9 @@ def _cmd_autoopt(argv: list[str]) -> None:
         rep = sess.status()
     elif a.action == "mutate":
         rep = mutate_kernel_from_evidence(
-            _build_spec(),
-            a.current_config,
-            _target(),
+            **_selection(),
+            current_config=a.current_config,
+            gpu=_target(),
             dtype=a.dtype,
             target_efficiency=a.target_eff,
             floor_us=a.floor_us,

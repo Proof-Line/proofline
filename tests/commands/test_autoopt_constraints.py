@@ -314,3 +314,182 @@ def test_autoopt_advertises_constraints_only_for_new_queries(snapshot: Record) -
     jsonschema.validate(request, schema)
     with pytest.raises(jsonschema.ValidationError):
         jsonschema.validate({**request, "gpu": "h100"}, schema)
+
+
+def _projection() -> Record:
+    from proofline.source import from_spec
+
+    return from_spec(
+        {
+            "name": "project",
+            "inputs": {"x": {"shape": ["B", "T", 32], "dtype": "bf16"}},
+            "parameters": {"w": {"shape": [32, 64], "dtype": "bf16"}},
+            "nodes": [{"name": "y", "op": "matmul", "inputs": ["x", "w"]}],
+        }
+    )
+
+
+def test_dual_ir_plan_mutate_and_resume(tmp_path: Path, snapshot: Record) -> None:
+    from proofline.commands.mcp.autoopt import description
+    from proofline.compiler.op_autoopt import OperatorOptSession, auto_optimize_operator
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.host.ir import SemanticInput
+
+    image: Record = _projection()
+    model: Path = tmp_path / "model.json"
+    model.write_text(json.dumps(image), encoding="utf-8")
+    selector: tuple[str, ...] = (
+        "--ir",
+        "model.json",
+        "--constraints",
+        "target.json",
+        "--region",
+        "matmul",
+        "--batch-size",
+        "2",
+        "--prompt-len",
+        "128",
+    )
+    query: Record = {
+        "ir": image["program"],
+        "constraints": snapshot,
+        "region": "matmul",
+        "batch_size": 2,
+        "prompt_len": 128,
+    }
+    plan: Record = _cli(tmp_path, "autoopt", "plan", *selector)
+    spec: Record = {
+        "mode": "family",
+        "family": "gemm",
+        "batch": 2,
+        "m": 128,
+        "n": 64,
+        "k": 32,
+    }
+    assert plan["spec"] == spec and plan["dtype"] == "bf16"
+    assert plan["semantic_revision"] == SemanticInput(image).revision
+    assert plan["constraint_revision"] == snapshot["revision"]
+    assert plan["region_op"] == "matmul" and plan["scope"] == "standalone_kernel"
+    target: ConstraintIR = ConstraintIR.from_dict(snapshot)
+    direct: Record = auto_optimize_operator(
+        model, target, region=0, batch_size=2, prompt_len=128
+    )
+    assert direct["spec"] == spec and direct["region"] == plan["region"]
+    legacy: Record = auto_optimize_operator(spec, target, dtype="bf16")
+    assert direct["surviving_candidates"] == legacy["surviving_candidates"]
+    config: Record = next(
+        c["config"] for c in plan["surviving_candidates"] if c.get("code")
+    )
+    mutation: Record = _cli(
+        tmp_path, "autoopt", "mutate", *selector, "--current-config", json.dumps(config)
+    )
+    initial: Record = _cli(
+        tmp_path, "autoopt", "init", *selector, "--state", "run.json"
+    )
+    model.unlink()
+    (tmp_path / "target.json").unlink()
+    remote, repaired, batch = _server(
+        tmp_path,
+        {**query, "action": "plan"},
+        {**query, "action": "mutate", "current_config": config},
+        {"action": "next", "state_path": "run.json", "batch_size": 1},
+    )
+    assert remote == plan and repaired == mutation
+    trial: Record = batch["proposed_candidates"][0]
+    for report in (initial, mutation, batch, trial):
+        for key in (
+            "region",
+            "semantic_revision",
+            "constraint_revision",
+            "region_workload",
+        ):
+            assert report[key] == plan[key]
+    session: OperatorOptSession = OperatorOptSession.load(tmp_path / "run.json")
+    assert (
+        session.state["semantic_ir"] == image
+        and session.state["constraint_ir"] == snapshot
+    )
+    # Synthetic target-side observation, using the worker's original key.
+    observation: Record = {
+        "trial_key": trial["trial_key"],
+        "measured_us": 11.0,
+        "parity_passed": True,
+    }
+    with pytest.raises(ValueError, match="region"):
+        session.observe([{**observation, "region": "another call"}])
+    assert session.observe([observation])["accepted"] == 1
+    assert (
+        OperatorOptSession.load(tmp_path / "run.json").observe([observation])[
+            "accepted"
+        ]
+        == 0
+    )
+    session.state["spec"]["n"] += 1
+    session.save()
+    with pytest.raises(ValueError, match="region"):
+        OperatorOptSession.load(tmp_path / "run.json")
+
+    jsonschema = pytest.importorskip("jsonschema")
+    schema: Record = description()["inputSchema"]
+    jsonschema.validate({**query, "action": "plan"}, schema)
+    with pytest.raises(jsonschema.ValidationError):
+        jsonschema.validate({**query, "action": "plan", "spec": spec}, schema)
+
+
+def test_dual_ir_decoder_equal_shapes_have_distinct_trial_revisions(
+    tmp_path: Path,
+) -> None:
+    from proofline.compiler.op_autoopt import OperatorOptSession, auto_optimize_operator
+    from proofline.serving.ir import compile_serving_ir
+
+    image: Record = compile_serving_ir("llama3-8b")
+    with pytest.raises(ValueError, match="Ambiguous"):
+        auto_optimize_operator(image, "h100", family="gemm")
+    trials: list[Record] = []
+    for role in ("decoder.key", "decoder.value"):
+        state: Path = tmp_path / f"{role}.json"
+        session: OperatorOptSession = OperatorOptSession.create(
+            state, image["program"], "h100", region=role, batch_size=2, prompt_len=16
+        )
+        assert session.state["spec"]["m"] == 32
+        trial: Record = OperatorOptSession.load(state).request_batch(1)[
+            "proposed_candidates"
+        ][0]
+        trials.append(trial)
+    first, second = trials
+    assert first["config"] == second["config"]
+    assert first["region"] != second["region"]
+    assert first["trial_key"]["revision"] != second["trial_key"]["revision"]
+
+
+def test_semantic_benchmark_carries_the_selected_operator(tmp_path: Path) -> None:
+    import runpy
+
+    from proofline.compiler.op_autoopt import OperatorOptSession
+
+    torch = pytest.importorskip("torch")
+    session: OperatorOptSession = OperatorOptSession.create(
+        tmp_path / "run.json", _projection(), "h100", prompt_len=4
+    )
+    candidate: Record = session.request_batch(1)["proposed_candidates"][0]
+    harness: Path = tmp_path / "measure.py"
+    harness.write_text(session.state["bench_harness_code"], encoding="utf-8")
+    worker: Record = runpy.run_path(str(harness))
+    assert worker["OPERATOR_SPEC"] == session.state["spec"]
+    # Exercise the generated worker on CPU; its timing belongs to this CPU only.
+    inputs: tuple[Any, Any] = (
+        torch.randn(1, 4, 32, dtype=torch.bfloat16),
+        torch.randn(32, 64, dtype=torch.bfloat16),
+    )
+    result: Record = worker["benchmark_candidate"](
+        torch.matmul,
+        lambda x, w: x @ w,
+        inputs,
+        trial_key=candidate["trial_key"],
+        warmup=1,
+        iters=3,
+        l2_flush_mb=0,
+    )
+    assert result["parity_passed"] and result["measured_us"] > 0
+    for key in ("semantic_revision", "constraint_revision", "region", "trial_key"):
+        assert result[key] == candidate[key]

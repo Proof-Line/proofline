@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
-from proofline.compiler.optimizer import optimize_module
 from proofline.config import settings
 from proofline.evidence.hw_evidence import reconcile_hardware_evidence
 from proofline.evidence.ptx_perf import audit_ptx_performance, inspect_inductor_kernels
@@ -23,8 +23,10 @@ from proofline.experiments.optimization.runtime import (
     _with_target_formats,
     evidence_source,
 )
+from proofline.experiments.optimization.semantic import Invocation, as_subject
+from proofline.host.ir import SemanticInput
 from proofline.experiments.optimization.signals import _has_positive_hw_defect
-from proofline.graph.meter import _parse_dtype, analyze
+from proofline.experiments.optimization.runtime import validate_dtype
 from proofline.graph.trace import require_complete_report
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
@@ -33,7 +35,10 @@ from proofline.hardware.devices import GPU
 @_with_target_formats
 def diagnose_optimization_gap(
     *,
-    model: nn.Module | None = None,
+    model: nn.Module | SemanticInput | Path | Mapping[str, Any] | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     example_input: Any = None,
     gpu: GPU | ConstraintIR | str | Path | None = None,
     dtype: str | None = None,
@@ -70,9 +75,18 @@ def diagnose_optimization_gap(
         measured_latency_us = _finite_pos(measured_latency_us, "measured_latency_us")
 
     gpu_obj: GPU = _resolve_gpu_device(device_spec)
-    _parse_dtype(dtype)
+    validate_dtype(dtype)
 
+    subject: SemanticInput | None = as_subject(model)
+    if subject is not None:
+        request: Invocation = Invocation(batch_size, prompt_len, context_len)
+        if analysis is None:
+            analysis = request.analysis(subject, gpu_obj, dtype, eval_mode)
+        if opt_plan is None:
+            opt_plan = request.plan(subject, gpu_obj, dtype, eval_mode)
     if analysis is None and model is not None:
+        from proofline.graph.meter import analyze
+
         if example_input is None:
             raise ValueError("example_input is required when model is provided")
         analysis = analyze(model, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
@@ -80,6 +94,8 @@ def diagnose_optimization_gap(
         require_complete_report(analysis)
     attribution: Mapping[str, Any] = settings("gap_attribution")
     if opt_plan is None and model is not None:
+        from proofline.compiler.optimizer import optimize_module
+
         if example_input is None:
             raise ValueError("example_input is required when model is provided")
         opt_plan = optimize_module(
@@ -508,6 +524,7 @@ def diagnose_optimization_gap(
     clean_buckets = [{k: v for k, v in b.items() if k != "_share_of_gap_pct_raw"} for b in buckets]
 
     return {
+        **({"semantic_revision": subject.revision} if subject else {}),
         "device": gpu_obj.name,
         "constraint_revision": gpu_obj.constraint_ir().revision(),
         "arch": gpu_obj.arch,

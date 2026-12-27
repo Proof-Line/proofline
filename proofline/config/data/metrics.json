@@ -47,6 +47,12 @@
     "higher_is_better": false,
     "priority": 4
   },
+  "TPOT_no_draft_floor_ms": {
+    "label": "GGUF Decode TPOT Floor",
+    "unit": "ms",
+    "higher_is_better": false,
+    "priority": 4
+  },
   "decode_tokens_per_sec": {
     "label": "Decode Ceiling",
     "unit": "tok/s",

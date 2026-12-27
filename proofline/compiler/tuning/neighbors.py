@@ -98,7 +98,7 @@ def _schedule_moves(
             backend="triton" if triton else "model",
             dtype=precision,
             device=device,
-            gated_mlp=True,
+            gated_mlp=shape.get("gated_mlp", True),
             weight_dtype=None,
             max_regs_per_thread=budget,
             top_k=policy.autotune_limit,

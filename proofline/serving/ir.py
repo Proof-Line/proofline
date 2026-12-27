@@ -44,7 +44,7 @@ def _resolve(target: str | LLMConfig, online: bool) -> tuple[LLMConfig, str]:
 
 
 def _image(cfg: LLMConfig, reference: str, matrices: int) -> dict[str, Any]:
-    return serving_ir.decoder(
+    image: dict[str, Any] = serving_ir.decoder(
         native_shape(cfg, matrices),
         cfg.name,
         reference,
@@ -52,6 +52,26 @@ def _image(cfg: LLMConfig, reference: str, matrices: int) -> dict[str, Any]:
         cfg.unquantized_lm_head,
         cfg.unquantized_embeddings,
     )
+    # The original activation label is provenance; its physical matrix
+    # count is already fixed by decoder.ffn in the portable dialect.
+    if not cfg.mlp_type.startswith("matrices:"):
+        image["program"]["functions"][0]["attributes"]["decoder.mlp_type"] = (
+            cfg.mlp_type
+        )
+    return image
+
+
+def decoder_config(model: serving_ir.Model) -> LLMConfig:
+    """Project a prepared decoder into an immutable, catalog-independent record.
+
+    A source decoder and a saved dialect program share this native shape.
+    The original activation label alone would leave matrix count dependent
+    on the consuming process. A literal count survives configuration scopes.
+    """
+    values: dict[str, Any] = model.decoder_fields
+    values["mlp_type"] = f"matrices:{values.pop('mlp_matrices')}"
+    values["base_dtype"] = values["base_dtype"] or None
+    return LLMConfig(**values)
 
 
 def compile_serving_ir(

@@ -15,6 +15,7 @@ import warnings
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from functools import partial
+from pathlib import Path
 from typing import Any, NamedTuple, cast
 
 from proofline.hardware.calibrate import (
@@ -1203,7 +1204,10 @@ def _run_measurement(
     extended: bool,
     include_hierarchy: bool = False,
     json_only: bool = False,
-) -> None:
+    quiet: bool = False,
+) -> tuple[dict[str, Any], str]:
+    """Publish a single probe and return the exact JSON used for its evidence ID."""
+
     def _sanitize_json_val(v: Any) -> Any:
         if isinstance(v, float) and not math.isfinite(v):
             return None
@@ -1217,17 +1221,26 @@ def _run_measurement(
     for req_k in ("F", "BW", "t", "tau_eager", "tau_graph"):
         rv = r.get(req_k)
         if rv is None or isinstance(rv, bool) or not math.isfinite(float(rv)):
-            raise ValueError(f"measured hardware parameter {req_k!r} must be finite, got {rv!r}")
-    text = json.dumps(_sanitize_json_val(r), indent=2, allow_nan=False)
+            raise ValueError(
+                f"measured hardware parameter {req_k!r} must be finite, got {rv!r}"
+            )
+    profile: dict[str, Any] = _sanitize_json_val(r)
+    text: str = json.dumps(profile, indent=2, allow_nan=False) + "\n"
     if out:
-        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        with open(out, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text + "\n")
-    print(text)
+        from proofline.host.documents import write_report
+
+        write_report(Path(out), text)
+    if quiet:
+        return profile, text
+    sys.stdout.write(text)
     if not json_only:
         print()
         clean_tag = re.sub(r"\s+", "-", r["device_name"].strip()) or str(r["backend"])
-        f_sfu_disp = r["F_sfu"] if r["F_sfu"] is not None else (r["F_sfu_unfused_fallback"] or 0.0)
+        f_sfu_disp = (
+            r["F_sfu"]
+            if r["F_sfu"] is not None
+            else (r["F_sfu_unfused_fallback"] or 0.0)
+        )
         vram_disp = r["vram_gb"] if r["vram_gb"] is not None else 0.0
         print(
             '    GPU("%s", %.3e, %.3e, %.3e, F_fp32=%.3e, F_sfu=%.3e, tau_graph=%.3e, tau_eager=%.3e, vram_gb=%.2f, host_bw_gbs=%.2f),'
@@ -1244,6 +1257,7 @@ def _run_measurement(
                 r["host_bw_gbs"],
             )
         )
+    return profile, text
 
 
 if __name__ == "__main__":

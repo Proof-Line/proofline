@@ -30,6 +30,7 @@ from proofline.serving.quantization import LLMQuantSpec, _coerce_quant_spec
 
 if TYPE_CHECKING:
     from proofline.serving.deployment import Offer
+    from proofline.serving.gguf import GGUFSnapshot
 
 _GIB: int = 1024**3
 
@@ -231,7 +232,7 @@ def _state_elements(layers: int, heads: int, inner: int, state: int) -> int:
     return layers * heads * (inner // heads) * state if heads > 0 else 0
 
 
-def _gguf_layout(source: str | os.PathLike[str], kv_dtype: str) -> _GGUFLayout:
+def _gguf_layout(source: str | os.PathLike[str] | GGUFSnapshot, kv_dtype: str) -> _GGUFLayout:
     from proofline.serving.gguf import _ggml_kv_bytes_per_elem, inspect_gguf_header
 
     hdr: dict[str, Any] = inspect_gguf_header(source)
@@ -258,7 +259,7 @@ def _gguf_layout(source: str | os.PathLike[str], kv_dtype: str) -> _GGUFLayout:
         sliding_layers=0,
         window=0,
         budget=int(hdr.get("sparse_attn_kv_budget") or 0),
-        kv_bytes=kv_dimensions * _ggml_kv_bytes_per_elem(kv_dtype),
+        kv_bytes=kv_dimensions * _ggml_kv_bytes_per_elem(kv_dtype, source),
     )
 
 
@@ -350,7 +351,7 @@ def analyze_moe_offload_placement(
 
 
 def prepare_offload(
-    cfg_or_gguf: LLMConfig | serving_ir.Model | str | os.PathLike[str],
+    cfg_or_gguf: LLMConfig | serving_ir.Model | str | os.PathLike[str] | GGUFSnapshot,
     gpu: GPU | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,

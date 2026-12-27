@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from functools import lru_cache
 from pathlib import Path
 from types import MappingProxyType
@@ -21,7 +21,7 @@ from proofline.hardware.arch_specs import (
 from proofline.hardware.devices import GPU, GPU_PRESETS, DeviceSelection
 from proofline.hardware.formats import FORMATS, _format_aliases, _token
 from proofline.hardware.memory_tier import MemoryTier
-from proofline.hardware.profiles import decode_memory_tiers
+from proofline.hardware.profiles import decode_memory_tiers, decode_profile
 from proofline.host.documents import read_json
 
 __all__ = ["ConstraintIR", "compile_constraints", "load_constraints"]
@@ -59,26 +59,39 @@ def _presets() -> dict[str, ConstraintIR]:
 
 
 def compile_constraints(
-    gpu: str | Path | GPU | DeviceSelection | ConstraintIR | None = None,
+    gpu: str
+    | Path
+    | Mapping[str, Any]
+    | GPU
+    | DeviceSelection
+    | ConstraintIR
+    | None = None,
     *,
     config: Configuration | Source | None = None,
 ) -> ConstraintIR:
     """Pin one device, its effective ISA and its format policy for compilation.
 
     The selector defaults to defaults.analysis.gpu. Pass a preset, a measured
-    device file or an existing device. A config path or mapping overlays the
+    device file, in-memory measurement, serialized Constraint IR or an
+    existing device. A config path or mapping overlays the
     current configuration; a Configuration supplies the complete snapshot.
     An already compiled ConstraintIR is independent of every catalog.
     """
     if isinstance(gpu, ConstraintIR):
         return gpu
+    if isinstance(gpu, Mapping) and str(gpu.get("schema", "")).startswith(
+        "proofline.constraints."
+    ):
+        return ConstraintIR.from_dict(dict(gpu))
     if config is not None:
         with use_config(config):
             return compile_constraints(gpu)
-    if isinstance(gpu, GPU):
-        return gpu.constraint_ir()
     if gpu is None:
         gpu = current_config().settings("analysis")["gpu"]
+    if isinstance(gpu, Mapping):
+        return decode_profile(gpu, source="<measurement>")[0].constraint_ir()
+    if isinstance(gpu, GPU):
+        return gpu.constraint_ir()
     if isinstance(gpu, str):
         presets: dict[str, ConstraintIR] = current_config().memoize(_presets)
         if gpu in presets:
@@ -160,7 +173,7 @@ class _HostDevice(GPU):
         )
 
 
-def _host_device(ir: ConstraintIR) -> GPU:
+def _host_device(ir: ConstraintIR, *, hourly_usd: float | None = None) -> GPU:
     """Project SI quantities once, only when adapting a detached IR to a live host."""
     # Physical equality deliberately excludes these acquisition details.
     # Keep them distinct when adapting equal images for human-facing reports.
@@ -169,7 +182,7 @@ def _host_device(ir: ConstraintIR) -> GPU:
         ir.profile.name,
         ir.profile.source,
         ir.format_overrides,
-        current_config().settings("hardware")["hourly_usd"],
+        current_config().settings("hardware")["hourly_usd"] if hourly_usd is None else hourly_usd,
     )
 
 

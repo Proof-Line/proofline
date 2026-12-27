@@ -10,13 +10,14 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.options import CommandParser, add_physical_target
+from proofline.commands.options import CommandParser, add_ir_input, add_physical_target, ir_input
 from proofline.config import effective_settings
 from proofline.config.domains import numeric_domain
 from proofline.config.export import CHOICES
 
 if TYPE_CHECKING:
     from proofline.export.api import SourcePlan
+    from proofline.host.ir import SemanticInput
 
 
 def _memory_budget_mb(text: str) -> float:
@@ -40,6 +41,19 @@ def _memory_budget_mb(text: str) -> float:
 
 
 def add_export_options(parser: CommandParser) -> None:
+    add_ir_input(parser, input_flag=None)
+    parser.add_argument("--input", action="append", dest="input_values", metavar="SPEC",
+                        help="Live tensor spec or repeated IR name=shape[:dtype]")
+    ir: argparse._ArgumentGroup = parser.add_argument_group("saved program (--from ir)")
+    ir.add_argument("--project-root", type=Path, help="Checkout matching the source map for native edits")
+    ir.add_argument("--emit-kernels", type=Path, metavar="DIR", help="Write backend kernels with site assignments")
+    ir.add_argument("--batch-size", type=int, help="Bind B")
+    ir.add_argument("--prompt-len", type=int, help="Bind T")
+    ir.add_argument("--context-len", type=int, help="Bind S (defaults to T)")
+    ir.add_argument("--dispatch", choices=("static", "multiversion", "adaptive"))
+    ir.add_argument("--cost-model", choices=("auto", "legacy", "ktier"))
+    ir.add_argument("--decode-steps", type=int)
+    ir.add_argument("--frozen", action="store_true", help="Treat model state as frozen during inference")
     group: argparse._ArgumentGroup = parser.add_argument_group("source export")
     group.add_argument(
         "--emit-source",
@@ -155,9 +169,7 @@ def publish_export(plan: SourcePlan, a: argparse.Namespace) -> dict[str, Any]:
         raise ValueError(f"source export for {a.target}: {exc}") from exc
 
 
-def prepare_export(a: argparse.Namespace, target: str, inputs: object) -> SourcePlan:
-    from proofline.export.api import plan_source
-
+def _profile(a: argparse.Namespace) -> dict[str, Any] | None:
     profile: dict[str, Any] | None = None
     if a.profile is not None:
         try:
@@ -166,6 +178,12 @@ def prepare_export(a: argparse.Namespace, target: str, inputs: object) -> Source
             raise ValueError(f"--profile {a.profile}: {exc}") from exc
         if not isinstance(profile, dict):
             raise ValueError(f"--profile {a.profile}: expected a JSON object")
+    return profile
+
+
+def prepare_export(a: argparse.Namespace, target: str, inputs: object) -> SourcePlan:
+    from proofline.export.api import plan_source
+
     try:
         plan: SourcePlan = plan_source(
             target,
@@ -179,7 +197,7 @@ def prepare_export(a: argparse.Namespace, target: str, inputs: object) -> Source
             memory_budget_mb=a.memory_budget_mb,
             dynamic=a.dynamic,
             specialize=a.specialize,
-            profile=profile,
+            profile=_profile(a),
             atol=a.atol,
             rtol=a.rtol,
             rewrite_policy=a.rewrite_policy,
@@ -213,17 +231,73 @@ def run_export(a: argparse.Namespace) -> None:
         print_export(report)
 
 
+def compiler_input(a: argparse.Namespace, *, default: str | None = None) -> SemanticInput | None:
+    subject: SemanticInput | None = ir_input(a, a.target, inputs=a.input_values)
+    if subject is None:
+        a.input = a.input_values[-1] if a.input_values else default
+        if a.frozen or any(getattr(a, key) is not None for key in (
+            "project_root", "emit_kernels", "batch_size", "prompt_len", "context_len", "dispatch",
+            "cost_model", "decode_steps",
+        )):
+            raise ValueError("Saved-program options require --from ir")
+    return subject
+
+
+def compiler_options(a: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "backend": a.backend, "mode": export_mode(a), "semantics": a.semantics, "objective": a.objective,
+        "dynamic": a.dynamic, "specialize": a.specialize, "profile": _profile(a), "atol": a.atol,
+        "rtol": a.rtol, "project_root": a.project_root, "emit_source": a.emit_source,
+        "emit_patch": a.emit_patch, "emit_kernels": a.emit_kernels, "frozen": a.frozen,
+        "batch_size": 1 if a.batch_size is None else a.batch_size,
+        "prompt_len": 1 if a.prompt_len is None else a.prompt_len, "context_len": a.context_len,
+        "cost_model": a.cost_model, "dispatch": a.dispatch, "decode_steps": a.decode_steps,
+    }
+
+
+def print_compilation(report: dict[str, Any]) -> None:
+    plan: dict[str, Any] = report["optimization"]
+    contract: dict[str, Any] = report["compile_contract"]
+    print(f"[Compile] {', '.join(report['linkage']['roots'])} on {plan['target']['gpu']} "
+          f"({contract['dtype']}, {contract['backend']}, {contract['semantics']})")
+    print(f"  Functions: {len(plan['functions'])} | Objective: {contract['objective']} | Dispatch: {contract['dispatch']}")
+    if "physical_plan" in report:
+        physical: dict[str, Any] = report["physical_plan"]
+        print(f"  GEMM schedules: {len(physical['kernel_schedules'])} | "
+              f"Forward stage: {physical['bounds_summary_us']['T_stage_fwd_us']} us")
+    if "deployment" in report:
+        print(f"  Source edits: {len(report['deployment']['changes'])}")
+        for row in report["deployment"]["changes"]:
+            print(f"  {row.get('path', '')}: {row.get('replacement', '')}")
+    if "package" in report:
+        print(f"  Package: {report['package']['output']} (run_fused_module(state, *args))")
+    if "kernels" in report:
+        print(f"  Kernels: {len(report['kernels']['files'])} in {report['kernels']['output']}")
+
+
+def run_ir_export(a: argparse.Namespace, subject: SemanticInput) -> None:
+    from proofline.compiler.semantic import compile_ir
+
+    if a.rewrite_policy is not None:
+        raise ValueError("Use optimize --from ir --rewrite-policy for a graph canonicalization policy")
+    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+        report: dict[str, Any] = compile_ir(
+            subject, a.constraints or a.gpu, dtype=a.dtype, memory_budget_mb=a.memory_budget_mb, **compiler_options(a)
+        )
+    if a.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print_compilation(report)
+
+
 def _cmd_compile(argv: list[str]) -> None:
     parser: CommandParser = CommandParser(
         section="compile",
         prog="proofline compile",
-        description="Turn a PyTorch model into editable code. Select a package, a diff, or both.",
+        description="Compile a live model or saved semantic program. Plan, emit a package, or write a patch.",
         allow_abbrev=False,
     )
     parser.add_target("target", help="file.py:Class, module:factory, or @target recipe")
-    parser.add_argument(
-        "--input", setting="input", help="Input shape or typed tensor specifications"
-    )
     add_physical_target(parser, "--target", default=effective_settings("compile")["gpu"])
     parser.add_argument(
         "--dtype",
@@ -238,6 +312,10 @@ def _cmd_compile(argv: list[str]) -> None:
         "--json", action="store_true", help="Print the export manifest as JSON"
     )
     a: argparse.Namespace = parser.parse_args(argv)
+    subject: SemanticInput | None = compiler_input(a, default=effective_settings("compile")["input"])
+    if subject is not None:
+        run_ir_export(a, subject)
+        return
     if not export_requested(a):
         parser.error("supply --emit-source DIR or --emit-patch FILE")
     run_export(a)

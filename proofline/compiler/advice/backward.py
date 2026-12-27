@@ -2,16 +2,17 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from torch import nn
+if TYPE_CHECKING:
+    from torch import nn
 
-from proofline.graph.autodiff_bounds import ComputeDAG, dag_from_torch_module
+from proofline.graph.ir import ComputeDAG
 from proofline.hardware.devices import GPU
 
 
 def advise_backward(
-    model: nn.Module,
+    model: nn.Module | ComputeDAG,
     example_input: Any,
     device: GPU,
     dtype: Any,
@@ -25,15 +26,21 @@ def advise_backward(
     from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
 
     dt_str: str = str(dtype).replace("torch.", "")
-    dag_bwd: ComputeDAG = dag_from_torch_module(
-        model,
-        example_input,
-        dtype=dtype,
-        gpu=device,
-        input_requires_grad=True,
-        eval_mode=bool(eval_mode),
-        enable_grad=True,
-    )
+    dag_bwd: ComputeDAG
+    if isinstance(model, ComputeDAG):
+        dag_bwd = model
+    else:
+        from proofline.graph.autodiff_bounds import dag_from_torch_module
+
+        dag_bwd = dag_from_torch_module(
+            model,
+            example_input,
+            dtype=dtype,
+            gpu=device,
+            input_requires_grad=True,
+            eval_mode=bool(eval_mode),
+            enable_grad=True,
+        )
     bwd_err: str | None = dag_bwd.notes.get("trace_error")
     if bwd_err:
         raise ValueError(f"Backward trace failed for {model.__class__.__name__}: {bwd_err}")

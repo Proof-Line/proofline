@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from proofline.commands.mcp.arguments import _req_nonempty_str
 
@@ -26,7 +26,28 @@ CONSTRAINTS: dict[str, Any] = {
 EXCLUSIVE_TARGET: dict[str, Any] = {"not": {"required": ["gpu", "constraints"]}}
 
 
-def selector(args: dict[str, Any], default: str) -> str | ConstraintIR:
+_Environment = TypeVar("_Environment")
+
+
+@overload
+def selector(args: dict[str, Any], default: str) -> str | ConstraintIR: ...
+
+
+@overload
+def selector(
+    args: dict[str, Any],
+    default: str,
+    *,
+    loader: Callable[[dict[str, Any]], _Environment],
+) -> str | _Environment: ...
+
+
+def selector(
+    args: dict[str, Any],
+    default: str,
+    *,
+    loader: Callable[[dict[str, Any]], _Environment] | None = None,
+) -> str | ConstraintIR | _Environment:
     if "constraints" not in args:
         return _req_nonempty_str(args, "gpu", default)
     if "gpu" in args:
@@ -34,6 +55,8 @@ def selector(args: dict[str, Any], default: str) -> str | ConstraintIR:
     document: object = args["constraints"]
     if not isinstance(document, dict):
         raise TypeError("constraints must be an inline Constraint IR JSON object")
+    if loader is not None:
+        return loader(document)
     from proofline.hardware.constraints import ConstraintIR
 
     return ConstraintIR.from_dict(document)

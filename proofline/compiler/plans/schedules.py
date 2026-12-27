@@ -5,9 +5,8 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from torch import nn
 
 from proofline._native import schedule_signatures as signatures
 from proofline._native import selection
@@ -18,7 +17,7 @@ from proofline.compiler.plans.comparison import (
     no_blueprint,
 )
 from proofline.compiler.plans.policy import VALID_DEPTHS, Search, current_policy
-from proofline.graph.autodiff_bounds import ComputeDAG
+from proofline.graph.ir import ComputeDAG
 from proofline.graph.ir import OpNode
 from proofline.hardware.devices import GPU
 from proofline.scheduling.non_gemm_solvers import (
@@ -28,12 +27,20 @@ from proofline.scheduling.non_gemm_solvers import (
 from proofline.scheduling.policies import GemmBackend
 from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
+if TYPE_CHECKING:
+    from torch import nn
+
+
 _DEPTH_RANK = {d: i for i, d in enumerate(VALID_DEPTHS)}
 
 
 @contextlib.contextmanager
-def _aligned_eval_mode(model: nn.Module, eval_mode: bool) -> Generator[None, None, None]:
+def _aligned_eval_mode(model: nn.Module | ComputeDAG, eval_mode: bool) -> Generator[None, None, None]:
     """Temporarily set uniform eval/train mode and restore EVERY submodule's `.training` flag non-recursively (handles shared modules!)."""
+    if isinstance(model, ComputeDAG):
+        # The semantic projection already selected its execution scope.
+        yield
+        return
     orig_modes = [(subm, bool(subm.training)) for subm in model.modules()]
     try:
         model.train(not eval_mode)
@@ -109,7 +116,7 @@ def _skipped_conv(node: OpNode) -> dict[str, Any]:
 
 
 def plan_schedules(
-    model: nn.Module,
+    model: nn.Module | ComputeDAG,
     example_input: Any,
     raw_dag: ComputeDAG,
     device: GPU,

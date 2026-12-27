@@ -10,13 +10,11 @@ import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
-
-import torch
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import analysis, stages
 from proofline.config import settings
-from proofline.graph.aten import _short_op_name
+from proofline.graph.operator_policy import _short_op_name
 from proofline.graph.ir import ComputeDAG
 from proofline.graph.stages import stage_policy, stage_target, stage_trace
 from proofline.graph.storage import StorageLayout, storage_layout
@@ -24,8 +22,14 @@ from proofline.graph.trace import CompleteTrace, PartialTrace, TraceResult, repo
 from proofline.serving.quantization import QUANTIZATION, QuantizationPolicy
 
 
+if TYPE_CHECKING:
+    import torch
+
+
 def parse_dtype(dtype: Any) -> torch.dtype:
     """Trace the configured execution format, keeping storage cost separate."""
+    import torch
+
     from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
 
     if dtype is None:
@@ -170,7 +174,7 @@ class StageCapture:
 
 def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
     """Resolve the execution dtype and project one immutable native trace."""
-    from proofline.hardware.formats import NumericFormat, format_spec
+    from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
 
     if isinstance(dag, CompleteTrace):
         dag = dag.graph
@@ -189,18 +193,24 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
         dtype if dtype is not None else dag.notes.get("dtype_key", dag.dtype)
     )
     spec: NumericFormat | None = format_spec(requested)
-    if dtype is None and spec is None:
-        # A trace may carry a PyTorch dtype outside the numeric format catalog (e.g. complex).
-        requested = getattr(torch, str(requested), requested)
-    target_dtype: torch.dtype = parse_dtype(requested)
-    if str(target_dtype).removeprefix("torch.") != str(dag.dtype).removeprefix(
-        "torch."
-    ):
+    # A linked program already supplies the concrete execution width. Only
+    # a historical capture missing that fact needs a framework dtype object.
+    width: int = int(dag.notes.get("trace_width") or 0)
+    if spec is not None and width:
+        trace_name: str = TRACE_TYPES[spec.trace_dtype]
+    else:
+        if dtype is None and spec is None:
+            import torch
+
+            requested = getattr(torch, str(requested), requested)
+        target_dtype: torch.dtype = parse_dtype(requested)
+        trace_name = str(target_dtype).removeprefix("torch.")
+        width = target_dtype.itemsize
+    if trace_name != str(dag.dtype).removeprefix("torch."):
         raise ValueError(
-            f"{dag.name}: {requested} requires {target_dtype}; retrace the {dag.dtype} DAG"
+            f"{dag.name}: {requested} requires torch.{trace_name}; retrace the {dag.dtype} DAG"
         )
-    trace_name: str = str(target_dtype).removeprefix("torch.")
-    layout: StorageLayout = storage_layout(requested, trace_name, target_dtype.itemsize)
+    layout: StorageLayout = storage_layout(requested, trace_name, width)
     per: dict[str, Any] = ss["rec"]
     top: list[tuple[str, Any]] = sorted(per.items(), key=lambda kv: -kv[1]["count"])[
         :12
@@ -225,7 +235,7 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
             param_op_work += float(node.W_fwd)
     if raw_param_read_bytes <= 0.0:
         raw_param_read_bytes = float(ss.get("unique_param_bytes", 0.0))
-    param_read_elements: float = raw_param_read_bytes / max(1, target_dtype.itemsize)
+    param_read_elements: float = raw_param_read_bytes / max(1, width)
     return StageCapture(
         layout,
         trace_name,

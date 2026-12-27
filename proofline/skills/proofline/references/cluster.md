@@ -28,3 +28,32 @@ with `fleet_capacity_qps` and inspect `TTFT_p99_ms` and `TPOT_p99_ms`
 inside `selected`. These are modeled tails. For observed logs or traces,
 see `proofline cluster reconcile --help`; for a simpler capacity screen
 read `proofline skill fit`.
+
+## Reuse a model on a saved site
+
+```bash
+proofline source compile --from llm llama3-8b -o build/model.json
+proofline constraints --system --gpu h100 --topology h100_8gpu_ib_ndr_rail \
+  --storage tier1_lustre_nvme -o build/site.json
+proofline cluster numbers --ir build/model.json --constraints build/site.json --json
+proofline cluster train --from ir build/model.json --constraints build/site.json \
+  --world-size 64 --hourly-usd 2.80 --json
+proofline cluster recommend-train --from ir build/model.json --constraints build/site.json \
+  --world-size 64 --hourly-usd 2.80 --top-k 3 --json
+proofline cluster serve --from ir build/model.json --constraints build/site.json \
+  --world-size 64 --hourly-usd 2.80 --arrival-qps 64 --json
+```
+
+A system image pins the device, network, storage and physical reliability
+assumptions. For a single-device image, omit `--system` at compilation and
+choose a topology at query time. Use either `--constraints` or `--gpu`.
+Set world size, checkpoint policy and price per GPU-hour separately.
+Zero is the unknown price for detached targets. For source-derived decoders
+use `--entry`, `--input`, `--member` and `--bind` as in `source link`.
+
+MCP `proofline_cluster` takes the inline semantic image in `model` and
+the device or system image in `constraints`. Use `recommend_train` for the
+recommendation action and `hourly_usd` for per-device pricing. Keep the
+prediction JSON for `cluster reconcile --prediction` with telemetry.
+Compare `semantic_revision`, `constraint_revision` and `system_revision`
+to distinguish changes in the model, device and site.

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
-from typing import Any, TypeVar, cast
+from functools import wraps
+from inspect import BoundArguments, Signature, signature
+from typing import Any, ParamSpec, TypeVar, cast
 
 from proofline._native import saturation as native
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, effective_settings, settings
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU, DeviceSelection
 
 
 @dataclass(frozen=True)
@@ -181,13 +184,42 @@ def adapter() -> Adapter:
     return cast(Adapter, policies["lora"])
 
 
-def plan_devices(gpu: GPU | str | None, *, fallback: str | None = None) -> tuple[GPU, int]:
+_Args = ParamSpec("_Args")
+_Result = TypeVar("_Result")
+
+
+def bind_plan_target(func: Callable[_Args, _Result]) -> Callable[_Args, _Result]:
+    """Run a low-level Python plan inside its detached format scope.
+
+    These established entry points accept GPU both positionally and by name.
+    Leave live selectors to the original API (including GRPO fleet defaults).
+    """
+    contract: Signature = signature(func)
+    position: int = list(contract.parameters).index("gpu")
+
+    @wraps(func)
+    def bound(*args: _Args.args, **kwargs: _Args.kwargs) -> _Result:
+        selected: Any = args[position] if len(args) > position else kwargs.get("gpu")
+        if not isinstance(selected, ConstraintIR):
+            return func(*args, **kwargs)
+        from proofline.host.ir import physical
+
+        request: BoundArguments = contract.bind(*args, **kwargs)
+        with physical(selected) as target:
+            request.arguments["gpu"] = target.gpu
+            return func(*request.args, **request.kwargs)
+
+    return bound
+
+
+def plan_devices(gpu: GPU | str | ConstraintIR | None, *, fallback: str | None = None) -> tuple[GPU, int]:
     """Keep the plan's rank count until the workload has decided how to use it."""
     if gpu is None:
         gpu = settings("plan")["gpu"]
     if gpu is None:
         gpu = fallback if fallback is not None else settings("analysis")["gpu"]
-    return parse_device_spec(gpu)
+    selection: DeviceSelection = DeviceSelection.resolve(gpu)
+    return selection.gpu, selection.count
 
 
 def plan_dtype() -> str:

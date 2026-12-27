@@ -14,12 +14,13 @@ if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
     from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
+    from proofline.host.ir import SemanticInput
     from proofline.serving.models import LLMConfig
 
 
 @dataclass(frozen=True, slots=True)
 class FitRequest:
-    target: ServingInput
+    target: ServingInput | SemanticInput
     gpu: str | GPU | DeviceSelection | ConstraintIR | FitTarget
     prompt_len: int
     gen_len: int
@@ -104,14 +105,23 @@ def fit(request: FitRequest) -> ServingPlan:
     from proofline.serving.launch import plan_launch
     from proofline.serving.quantization import LLMQuantSpec
 
-    cfg: serving_ir.Model = resolve_serving_model(
-        request.target,
-        online=request.online,
-        entry=request.entry,
-        inputs=request.inputs,
-        members=request.members,
-        bindings=request.bindings,
-    )
+    from collections.abc import Mapping
+    from pathlib import Path
+    from proofline.host.ir import SemanticInput
+
+    subject: SemanticInput | None = None
+    cfg: serving_ir.Model
+    if isinstance(request.target, (SemanticInput, Path, Mapping)):
+        subject = SemanticInput.coerce(request.target)
+        if request.entry or request.inputs or request.members or request.bindings:
+            subject = subject.bind(entry=request.entry or None, inputs=request.inputs,
+                                   members=request.members, bindings=request.bindings)
+        cfg = subject.model
+    else:
+        cfg = resolve_serving_model(
+            request.target, online=request.online, entry=request.entry,
+            inputs=request.inputs, members=request.members, bindings=request.bindings,
+        )
     gpu: GPU
     count: int
     target: str | GPU | DeviceSelection | ConstraintIR | FitTarget = request.gpu
@@ -179,6 +189,9 @@ def fit(request: FitRequest) -> ServingPlan:
             row.update(
                 semantic_kind=cfg.kind, constraint_revision=offer.constraint_revision
             )
+            if subject is not None:
+                row["semantic_revision"] = subject.revision
+                row["binding_revision"] = subject.binding_revision
             if cfg.kind != "tensor":
                 row["geometry"] = cfg.geometry
         return row

@@ -7,6 +7,7 @@ import contextlib
 import json
 import sys
 from dataclasses import replace
+from typing import Any, TYPE_CHECKING
 
 from proofline.host.analysis import (
     CheckRequest,
@@ -14,7 +15,25 @@ from proofline.host.analysis import (
     _suppress_faketensor_logs,
     diff,
 )
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, _saved_target, add_ir_input, ir_input
+from proofline.config import effective_settings
+
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
+
+
+def _side(args: argparse.Namespace, suffix: str, default_input: str | None) -> tuple[SemanticInput | str, str | None]:
+    target: str = getattr(args, f"target_{suffix}")
+    values: dict[str, Any] = {}
+    for key in ("frontend", "entry", "inputs", "members", "bindings"):
+        own: Any = getattr(args, f"{key}_{suffix}")
+        values[key] = own if own is not None else getattr(args, key)
+    live_input: str | None = None
+    if values["frontend"] == "original":
+        live_input = values["inputs"][-1] if values["inputs"] else default_input
+        values["inputs"] = None
+    return ir_input(argparse.Namespace(**values), target) or target, live_input
+
 
 
 def _cmd_diff(argv: list[str]) -> None:
@@ -30,9 +49,21 @@ def _cmd_diff(argv: list[str]) -> None:
     )
     p.add_target("target_a", help="Baseline target or @recipe")
     p.add_target("target_b", help="Candidate target or @recipe")
-    p.add_argument("--input", setting="input")
-    p.add_argument("--gpu", setting="gpu")
-    p.add_argument("--gpu-b", setting="gpu_b", help="Optional second GPU to compare hardware A vs B")
+    policy: dict[str, Any] = effective_settings("diff")
+    add_ir_input(p)
+    for side in ("a", "b"):
+        p.add_argument(f"--from-{side}", dest=f"frontend_{side}", choices=("original", "ir"))
+        p.add_argument(f"--entry-{side}")
+        for flag, key in (("input", "inputs"), ("member", "members"), ("bind", "bindings")):
+            p.add_argument(f"--{flag}-{side}", action="append", dest=f"{key}_{side}")
+    physical_a = p.add_mutually_exclusive_group()
+    physical_a.add_argument("--gpu", "--gpu-a", default=policy["gpu"])
+    physical_a.add_argument("--constraints", "--constraints-a", type=_saved_target, metavar="FILE")
+    physical_b = p.add_mutually_exclusive_group()
+    physical_b.add_argument("--gpu-b", help="Optional second GPU to compare hardware A vs B")
+    physical_b.add_argument("--constraints-b", type=_saved_target, metavar="FILE")
+    p.add_argument("--as-decoder", action="store_true", help="Use generation metrics for linked causal decoders")
+    p.add_argument("--counterfactual", action="store_true", help="Attribute the delta to model, hardware and interaction using all four pairings")
     p.add_argument("--dtype", setting="dtype")
     p.add_argument("--prompt-len", type=int, setting="prompt_len")
     p.add_argument("--gen-len", type=int, setting="gen_len", help="Output tokens; 0 compares prefill only")
@@ -45,10 +76,14 @@ def _cmd_diff(argv: list[str]) -> None:
     p.add_argument("--json", action="store_true")
     a: argparse.Namespace = p.parse_args(argv)
 
+    target_a, inputs_a = _side(a, "a", policy["input"])
+    target_b, inputs_b = _side(a, "b", policy["input"])
+    second = a.constraints_b or a.gpu_b or (None if a.constraints else policy.get("gpu_b"))
     baseline: CheckRequest = CheckRequest(
-        target=a.target_a,
-        gpu=a.gpu,
-        input_spec=a.input,
+        target=target_a,
+        gpu=a.constraints or a.gpu,
+        input_spec=inputs_a,
+        as_decoder=a.as_decoder,
         dtype=a.dtype,
         prompt_len=a.prompt_len,
         gen_len=a.gen_len,
@@ -56,13 +91,13 @@ def _cmd_diff(argv: list[str]) -> None:
         quant=a.quant,
         online=a.online,
     )
-    candidate: CheckRequest = replace(baseline, target=a.target_b, gpu=a.gpu_b or a.gpu)
+    candidate: CheckRequest = replace(baseline, target=target_b, gpu=second or baseline.gpu, input_spec=inputs_b)
     with (
         contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext(),
         _suppress_faketensor_logs(),
     ):
         result: Comparison = diff(
-            baseline, candidate, max_regression_pct=a.fail_on_regression, include_gpu=bool(a.gpu_b)
+            baseline, candidate, max_regression_pct=a.fail_on_regression, include_gpu=bool(second), counterfactual=a.counterfactual
         )
         d = result.report
         la, lb = d["label_a"], d["label_b"]

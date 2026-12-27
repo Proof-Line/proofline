@@ -14,7 +14,7 @@ Zero-NumPy and lazy-`torch` safe: importing this module does not import `torch` 
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from proofline._native.codegen import (
@@ -254,6 +254,25 @@ def lower_fx_module_to_triton(
     with torch.no_grad():
         ShapeProp(gm).propagate(*cpu_args)
 
+    return _lower_partition(
+        list(gm.graph.nodes), _partition_fx_graph(gm), cap, base_dtype,
+        layer_prec_map, mp_summary, eps_budget, fuse_fp8_epilogue,
+        (lambda groups: _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups)) if verify_cpu else None,
+    )
+
+
+def _lower_partition(
+    nodes: Sequence[Any],
+    partition: Sequence[dict[str, Any]],
+    cap: ConstraintIR,
+    base_dtype: str,
+    layer_prec_map: Mapping[str, Mapping[str, Any]],
+    mp_summary: Mapping[str, Any] | None,
+    eps_budget: float | None,
+    fuse_fp8_epilogue: bool,
+    verify: Callable[[Sequence[dict[str, Any]]], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Bind the physical implementation once, regardless of graph frontend."""
     def precision(group: Mapping[str, Any]) -> dict[str, Any]:
         return _resolve_group_precision(
             group.get("module_names") or (),
@@ -270,7 +289,7 @@ def lower_fx_module_to_triton(
     # Bind launches before assigning kernel IDs. A declined group expands
     # to its original framework operations, including external epilogue uses.
     groups: list[dict[str, Any]] = []
-    for group in _partition_fx_graph(gm):
+    for group in partition:
         group["precision"] = precision(group)
         try:
             _bind_launch(group, cap)
@@ -370,7 +389,7 @@ def lower_fx_module_to_triton(
     launch_red_x = (float(total_unfused_k) / float(total_fused_k)) if total_fused_k > 0 else 1.0
 
     summary: dict[str, Any] = {
-        "n_fx_nodes": len([n for n in gm.graph.nodes if n.op not in ("placeholder", "get_attr", "output")]),
+        "n_fx_nodes": len([n for n in nodes if n.op not in ("placeholder", "get_attr", "output")]),
         "n_groups": len(groups),
         "n_triton_kernels": sum(1 for k in kernel_entries if k["pattern"] != "unfused_fallback"),
         "n_fallback_ops": pattern_counts.get("unfused_fallback", 0),
@@ -388,14 +407,14 @@ def lower_fx_module_to_triton(
         "fp8_epilogue_fused": any_fp8_fused,
     }
 
-    combined_code = _emit_combined_module(gm, groups, emitted_records, cap, base_dtype, summary)
+    combined_code = _emit_combined_module(nodes, groups, emitted_records, cap, base_dtype, summary)
     comb_ok, comb_err = _check_ast_valid(combined_code)
     summary["combined_ast_valid"] = comb_ok
     if comb_err is not None:
         summary["combined_ast_error"] = comb_err
 
-    if verify_cpu:
-        parity = _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups)
+    if verify is not None:
+        parity = verify(groups)
         parity_verified = isinstance(parity, Mapping) and parity.get("verified") is True
         provenance = (
             "FX_TRITON_CODEGEN+CPU_FP32_VERIFIED"

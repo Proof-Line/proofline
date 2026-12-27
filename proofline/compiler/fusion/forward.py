@@ -16,6 +16,7 @@ from proofline.compiler.fusion.spatial import (
     _find_on_the_fly_recompute,
     _solve_2d_sram_tile,
 )
+from proofline.hardware.arch_specs import get_arch_capability
 
 if TYPE_CHECKING:
     from proofline.graph.ir import OpNode
@@ -64,7 +65,7 @@ def emit_forward(
         # Keep a split producer and its consumer in the same numerical study.
         nodes: list[OpNode] = [problem.by_id[oid] for oid in main.op_ids if oid in problem.by_id]
         _attach_contract_fp_bound(
-            main, dtype=problem.dtype, arch=str(problem.device.arch), knodes=nodes, merge=merge
+            main, dtype=problem.dtype, arch=get_arch_capability(problem.device), knodes=nodes, merge=merge
         )
         contracts.append(main)
         if merge is not None:

@@ -120,13 +120,17 @@ def validate_catalogs() -> None:
 
 
 def _ggml_tensor_payload_bytes(dims: Sequence[int], ggml_type_id: int) -> int:
+    return _payload(dims, _block(ggml_type_id))
+
+
+def _block(ggml_type_id: int) -> Block:
+    by_id: dict[int, Block] = current_config().memoize(_block_tables)[0]
+    return by_id.get(int(ggml_type_id)) or GGML[selected(GGUF, "gguf").fallback_layout]
+
+
+def _payload(dims: Sequence[int], block: Block) -> int:
     if not dims:
         return 0
-    block: Block | None = (
-        current_config().memoize(_block_tables)[0].get(int(ggml_type_id))
-    )
-    if block is None:
-        block = GGML[selected(GGUF, "gguf").fallback_layout]
     rows: int = 1
     for s in dims[1:]:
         rows *= max(1, int(s))
@@ -138,7 +142,11 @@ def _ggml_tensor_payload_bytes(dims: Sequence[int], ggml_type_id: int) -> int:
     )
 
 
-def _ggml_kv_bytes_per_elem(kv_dtype: str) -> float:
+def _ggml_kv_bytes_per_elem(
+    kv_dtype: str, source: str | os.PathLike[str] | GGUFSnapshot | None = None
+) -> float:
+    if isinstance(source, GGUFSnapshot) and kv_dtype == source.kv_dtype:
+        return source.kv_bytes
     bpe: dict[str, float] = current_config().memoize(_block_tables)[1]
     key: str = str(kv_dtype).lower().strip()
     if key not in bpe:
@@ -301,7 +309,21 @@ def scan_gguf_file(
     return meta, tensor_bytes, fstats
 
 
-def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
+@dataclass(frozen=True)
+class GGUFSnapshot:
+    """A self-contained packing declaration; the path only labels this snapshot."""
+
+    path: str
+    metadata: dict[str, Any]
+    tensors: dict[str, tuple[tuple[int, ...], int, int]]
+    stats: dict[str, Any]
+    defaults: GGUFDefaults
+    layouts: dict[int, tuple[str, Block]]
+    kv_dtype: str
+    kv_bytes: float
+
+
+def inspect_gguf_header(gguf_path: str | os.PathLike[str] | GGUFSnapshot) -> dict[str, Any]:
     """Read a `.gguf` v2/v3 metadata & tensor header in pure Python (`0 MB` weight load).
 
     Separates:
@@ -310,10 +332,16 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
       - `ngram_ple` external lookup tables (e.g. 51.2B N-gram in `Qwen3.8-Flash-Next`),
       - `mtp_nextn` speculative auxiliary blocks, and separate `d_head_k` / `d_head_v` + QSA sparse KV budget.
     """
-    p: pathlib.Path = pathlib.Path(gguf_path)
-    meta, tensor_bytes, fstats = scan_gguf_file(p)
-
-    defaults: GGUFDefaults = selected(GGUF, "gguf")
+    p: pathlib.Path
+    defaults: GGUFDefaults
+    if isinstance(gguf_path, GGUFSnapshot):
+        p = pathlib.Path(gguf_path.path)
+        meta, tensor_bytes, fstats = gguf_path.metadata, gguf_path.tensors, gguf_path.stats
+        defaults = gguf_path.defaults
+    else:
+        p = pathlib.Path(gguf_path)
+        meta, tensor_bytes, fstats = scan_gguf_file(p)
+        defaults = selected(GGUF, "gguf")
     arch: str = str(meta.get("general.architecture", defaults.architecture))
     block_count: int = int(meta.get(f"{arch}.block_count", defaults.layers))
     nextn_layers: int = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
@@ -495,7 +523,7 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
 
 
 def analyze_gguf_generation(
-    gguf_path: str | os.PathLike[str],
+    gguf_path: str | os.PathLike[str] | GGUFSnapshot,
     gpu: GPU | None = None,
     *,
     prompt_len: int | None = None,
@@ -516,7 +544,8 @@ def analyze_gguf_generation(
     convention: Mapping[str, Any] = settings("serving")
     prompt_len = convention["prompt_len"] if prompt_len is None else prompt_len
     gen_len = convention["gguf_gen_len"] if gen_len is None else gen_len
-    kv_dtype = convention["gguf_kv_dtype"] if kv_dtype is None else kv_dtype
+    if kv_dtype is None:
+        kv_dtype = gguf_path.kv_dtype if isinstance(gguf_path, GGUFSnapshot) else convention["gguf_kv_dtype"]
     batch_size = convention["batch_size"] if batch_size is None else batch_size
     device: GPU = gpu or default_device()
     info: dict[str, Any] = inspect_gguf_header(gguf_path)
@@ -528,7 +557,7 @@ def analyze_gguf_generation(
         if t_gen and draft_gguf_path is not None
         else None
     )
-    b_kv: float = _ggml_kv_bytes_per_elem(kv_dtype)
+    b_kv: float = _ggml_kv_bytes_per_elem(kv_dtype, gguf_path)
 
     f_tc: float = float(device.peak_flops("bf16"))
     f_alu: float = float(device.peak_flops("fp32"))

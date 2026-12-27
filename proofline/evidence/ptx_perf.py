@@ -553,17 +553,20 @@ def audit_ptx_performance(
 
     # Separate module target resolution from explicit deployment target override (preserve mod `.target` `'a'` suffix unless explicit arch overrides)
     explicit_target = arch if arch is not None else (device.arch if device is not None else None)
-    mod_dev, mod_known, _ = _resolve_device_for_arch(mod_target)
-    if arch is not None:
-        resolved_target_str: str | None = arch
-    elif device is not None:
-        resolved_target_str = mod_target if (mod_known and mod_dev is not None and mod_dev.arch == device.arch) else device.arch
+    if device is not None and arch is None:
+        # A supplied device can have a private ISA or resource limits.
+        # Its arch spelling must not send us back to a catalog preset.
+        mod_arch = _canon_ptx_arch(mod_target)
+        same = mod_arch is not None and mod_arch.removesuffix("a") == _canon_ptx_arch(device.arch)
+        resolved_target_str: str | None = mod_target if same else device.arch
+        cap_dev, arch_known = device, True
+        target_has_a_suffix = bool(resolved_target_str and resolved_target_str.endswith("a"))
     else:
-        resolved_target_str = mod_target
-    cap_dev, arch_known, target_has_a_suffix = _resolve_device_for_arch(resolved_target_str)
-    if cap_dev is None and device is not None:
-        cap_dev = device
-        arch_known = True
+        resolved_target_str = arch if arch is not None else mod_target
+        cap_dev, arch_known, target_has_a_suffix = _resolve_device_for_arch(resolved_target_str)
+        if cap_dev is None and device is not None:
+            cap_dev = device
+            arch_known = True
     cap = get_arch_capability(cap_dev) if cap_dev is not None else None
 
     kernel_reports: list[dict[str, Any]] = []

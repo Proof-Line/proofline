@@ -6,11 +6,8 @@ import re
 from typing import Any
 
 from proofline.experiments.measurement.device import _gpu_devices_match
-from proofline.experiments.measurement.workload import (
-    _parse_bench_dtype_strict,
-)
 
-from .contracts import _BOUND_MODULE_IDENTITY_KINDS
+from .contracts import _BOUND_MODULE_IDENTITY_KINDS, benchmark_dtype_name
 from .records import (
     Binding,
     Environment,
@@ -37,8 +34,8 @@ def binding(
     baseline_only_bound = False
     if expected_dtype is not None:
         try:
-            _, canon_exp_dk = _parse_bench_dtype_strict(expected_dtype)
-        except Exception:
+            _, canon_exp_dk = benchmark_dtype_name(str(expected_dtype))
+        except ValueError:
             canon_exp_dk = str(expected_dtype).strip().lower()
         if canon_env_dk != canon_exp_dk:
             return False, "UNMATCHED_WORKLOAD", f"bench dtype {canon_env_dk!r} != plan dtype {canon_exp_dk!r}"

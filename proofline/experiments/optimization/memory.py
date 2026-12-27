@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 from proofline._native import liveness
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
-from proofline.graph.autodiff_bounds import ComputeDAG, dag_from_torch_module
+from proofline.graph.ir import ComputeDAG
 from proofline.graph.trace import require_complete_dag, require_complete_report
 from proofline.hardware.devices import GPU
 
@@ -72,6 +73,8 @@ def _estimate_module_peak_mem_mb(
     eval_mode: bool,
 ) -> float | None:
     try:
+        from proofline.graph.autodiff_bounds import dag_from_torch_module
+
         dag = dag_from_torch_module(
             model,
             example_input,

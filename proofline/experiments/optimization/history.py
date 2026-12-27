@@ -15,11 +15,13 @@ from proofline.experiments.optimization.runtime import (
     _session_gpu,
     _strict_int,
 )
-from proofline.graph.meter import _parse_dtype
+from proofline.experiments.optimization.runtime import validate_dtype
+from proofline.experiments.optimization.semantic import Invocation, restore
 from proofline.hardware.constraints import host_configuration
 from proofline.hardware.devices import GPU
 
 _SESSION_SCHEMA_VERSION = "2.1.0"
+_IR_SESSION_SCHEMA_VERSION = "2.2.0"
 
 
 def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
@@ -27,7 +29,7 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
     if not p.is_file():
         raise FileNotFoundError(f"OptimizationSession state file not found: {p}")
     data = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != _SESSION_SCHEMA_VERSION:
+    if not isinstance(data, dict) or data.get("schema_version") not in (_SESSION_SCHEMA_VERSION, _IR_SESSION_SCHEMA_VERSION):
         raise ValueError(f"Unsupported or corrupted OptimizationSession file: {p}")
     cfg = data.get("config")
     base = data.get("baseline")
@@ -43,7 +45,7 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
             raise ValueError(f"Corrupted OptimizationSession file (missing config.{req_s}): {p}")
     device: GPU = _session_gpu(cfg)
     with use_config(host_configuration(device)):
-        _parse_dtype(cfg["dtype"])
+        validate_dtype(cfg["dtype"])
     if not isinstance(cfg.get("eval_mode"), bool):
         raise ValueError(f"Corrupted OptimizationSession file (invalid config.eval_mode): {p}")
     _strict_int(cfg.get("max_regs_per_thread"), "config.max_regs_per_thread", min_val=1, max_val=255)
@@ -153,6 +155,16 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
                     f"vs speedup_ci95_x_raw[{ci_i}]={crf}): {p}"
                 )
     wl = base.get("workload_identity")
+    if data["schema_version"] == _IR_SESSION_SCHEMA_VERSION:
+        try:
+            subject = restore(base)
+            request: Invocation = Invocation(**cfg["invocation"])
+            with use_config(host_configuration(device)):
+                if wl != request.interface(subject, cfg["dtype"], cfg["eval_mode"]):
+                    raise ValueError("baseline semantic workload identity mismatch")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Corrupted OptimizationSession semantic binding: {p}: {exc}") from exc
+        return p, data, device
     if not isinstance(wl, dict) or any(
         not isinstance(wl.get(k), str) or not str(wl.get(k)).strip()
         for k in ("input_shape_digest", "input_layout_digest", "baseline_class")

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import keyword
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
@@ -14,7 +14,8 @@ from proofline.config import ConfigError, Configuration, current_config, use_con
 from proofline.config.documents import Rows, inherit_rows, read_table, table
 
 if TYPE_CHECKING:
-    from proofline.hardware.devices import GPU
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.host.ir import BoundTarget
     from proofline.hardware.formats import NumericFormat
 
 Table: TypeAlias = Mapping[str, Any]
@@ -98,13 +99,30 @@ class Samples:
     machines: tuple[MachineSample, ...] = ()
     case_fields: tuple[str, ...] = ()
     cases: tuple[tuple[str, Axis], ...] = ()
+    revisions: tuple[tuple[str, str], ...] = ()
 
 
-def _fields(gpu: GPU, count: int, precision: NumericFormat) -> dict[str, float]:
+@dataclass(frozen=True, slots=True)
+class Environment:
+    """Bind the physical snapshot and machine-specific semantic demand together."""
+
+    constraints: ConstraintIR | None = None
+    num_gpus: int | None = None
+    hourly_usd: float | None = None
+    project: Callable[[BoundTarget, NumericFormat], dict[str, float]] | None = None
+
+    @property
+    def explicit(self) -> bool:
+        return any(v is not None for v in (self.constraints, self.num_gpus, self.hourly_usd, self.project))
+
+
+
+def _fields(target: BoundTarget, precision: NumericFormat) -> dict[str, float]:
     # Rates are per device. The model, not the kernel, decides which resources
     # scale with replicas and whether the link becomes a bottleneck.
+    gpu = target.gpu
     return {
-        "devices": float(count),
+        "devices": float(target.count),
         "peak_flops": gpu.peak_flops(precision.name),
         "bandwidth": gpu.BW,
         "tau_graph": gpu.tau_graph,
@@ -118,41 +136,50 @@ def _fields(gpu: GPU, count: int, precision: NumericFormat) -> dict[str, float]:
         "sm_count": float(gpu.sm_count),
         "host_bandwidth": gpu.host_bw_gbs * 1e9,
         "interconnect_bandwidth": gpu.interconnect_bw_gbs * 1e9,
-        "hourly_usd": gpu.hourly_usd,
+        "hourly_usd": target.hourly_usd,
     }
 
 
-def _machines(data: Table) -> Samples:
-    from proofline.hardware.devices import parse_device_spec
+def _machines(data: Table, environment: Environment) -> Samples:
     from proofline.hardware.formats import format_spec
+    from proofline.host.ir import physical
 
     defaults: Table = current_config().settings("analysis")
-    devices: tuple[str, ...] = _selectors("device", data.get("device", defaults["gpu"]))
+    devices: tuple[str, ...] = (
+        (environment.constraints.profile.name,)
+        if environment.constraints is not None
+        else _selectors("device", data.get("device", defaults["gpu"]))
+    )
     dtypes: tuple[str, ...] = _selectors("dtype", data.get("dtype", defaults["dtype"]))
     contexts: list[MachineSample] = []
     fields: dict[str, float] = {}
+    revisions: dict[str, str] = {}
     name: str
     for name in devices:
-        gpu: GPU
-        count: int
         try:
-            gpu, count = parse_device_spec(name)
+            with physical(
+                environment.constraints or name, num_gpus=environment.num_gpus,
+                hourly_usd=environment.hourly_usd,
+            ) as target:
+                if environment.explicit:
+                    revisions[name] = target.revision
+                for dtype in dtypes:
+                    precision: NumericFormat | None = format_spec(dtype)
+                    if precision is None:
+                        raise ConfigError(f"program.dtype: unknown numeric format {dtype!r}")
+                    fields = _fields(target, precision)
+                    if environment.project is not None:
+                        fields.update(environment.project(target, precision))
+                    contexts.append(MachineSample(name, precision.name, tuple(fields.values())))
         except (KeyError, ValueError, OSError) as exc:
             raise ConfigError(f"program.device {name!r}: {exc}") from exc
-        dtype: str
-        for dtype in dtypes:
-            precision: NumericFormat | None = format_spec(dtype)
-            if precision is None:
-                raise ConfigError(f"program.dtype: unknown numeric format {dtype!r}")
-            fields = _fields(gpu, count, precision)
-            contexts.append(MachineSample(name, precision.name, tuple(fields.values())))
-    return Samples(tuple(fields), tuple(contexts))
+    return Samples(tuple(fields), tuple(contexts), revisions=tuple(revisions.items()))
 
 
-def contexts(data: Table) -> Samples:
+def contexts(data: Table, environment: Environment = Environment()) -> Samples:
     """Correlated values share a row. Independent sweeps use input axes instead."""
     if "cases" not in data:
-        return _machines(data)
+        return _machines(data, environment)
 
     raw: Rows = table(data["cases"], "program.cases")
     if not raw:
@@ -169,8 +196,8 @@ def contexts(data: Table) -> Samples:
     # A study may have no tensor hardware at all. In that case even a machine
     # selected by the surrounding application is irrelevant to its formulas.
     hardware: Samples = Samples()
-    if "device" in data or "dtype" in data:
-        hardware = _machines(data)
+    if environment.explicit or "device" in data or "dtype" in data:
+        hardware = _machines(data, environment)
         duplicates: set[str] = set(fields).intersection(hardware.machine_fields)
         if duplicates:
             raise ConfigError(
@@ -189,5 +216,5 @@ def contexts(data: Table) -> Samples:
             )
         values[name] = tuple(_number(row[k], f"{path}.{k}") for k in fields)
     return Samples(
-        hardware.machine_fields, hardware.machines, fields, tuple(values.items())
+        hardware.machine_fields, hardware.machines, fields, tuple(values.items()), hardware.revisions
     )

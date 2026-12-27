@@ -19,10 +19,10 @@ Detects, quantifies (`saved_us` / `saved_ms`), and ranks concrete graph transfor
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-from torch import nn
+if TYPE_CHECKING:
+    from torch import nn
 
 from proofline._native import advice as native
 from proofline._native import analysis, graph
@@ -32,13 +32,10 @@ from proofline.compiler.advice.graph import Gradient, GraphAdvice
 from proofline.compiler.advice.prescriptions import (
     GraphPrescription as GraphPrescription,
 )
-from proofline.compiler.canonical import trace_canonical_dag
+from proofline.compiler.canonical_passes import canonicalize_dag
 from proofline.compiler.plans.policy import Pipeline, current_policy
 from proofline.config import settings
-from proofline.graph.autodiff_bounds import (
-    ComputeDAG,
-    dag_from_torch_module,
-)
+from proofline.graph.ir import ComputeDAG
 from proofline.graph.bounds import compile_dag
 from proofline.graph.phase import Phase
 from proofline.graph.stage_checks import check_dag, prepare
@@ -75,6 +72,8 @@ def advise_torch_graph(
         )
     device: GPU = gpu or default_gpu()
     dtype = settings("analysis")["dtype"] if dtype is None else dtype
+    from proofline.graph.autodiff_bounds import dag_from_torch_module
+
     raw_dag: ComputeDAG = dag_from_torch_module(
         model, example_input, dtype=dtype, gpu=device
     )
@@ -97,7 +96,7 @@ def advise_torch_graph(
 def advise_checked(
     raw_dag: ComputeDAG,
     checked: analysis.TraceCheck,
-    model: nn.Module,
+    model: nn.Module | ComputeDAG,
     example_input: Any,
     device: GPU,
     dtype: Any,
@@ -112,9 +111,15 @@ def advise_checked(
     from proofline.scheduling.gemm_domain import prepare_gemm_planner
     from proofline.scheduling.layout_analyzer import analyze_dag_layouts
 
-    canon_dag, canon_stats = trace_canonical_dag(
-        model, example_input, dtype=dtype, gpu=device
-    )
+    if isinstance(model, ComputeDAG):
+        canon_dag = canonicalize_dag(raw_dag, device)
+        canon_stats = canon_dag.notes.get("canonical_stats", {})
+    else:
+        from proofline.compiler.canonical import trace_canonical_dag
+
+        canon_dag, canon_stats = trace_canonical_dag(
+            model, example_input, dtype=dtype, gpu=device
+        )
     canonical: graph.Estimate = compile_dag(canon_dag).estimate(device, phase="forward")
     layout: dict[str, Any] = analyze_dag_layouts(raw_dag, device)
     pipeline: Pipeline = current_policy()
@@ -234,6 +239,8 @@ def _resolve_gpu_arg(gpu: GPU | str | None) -> GPU:
     backend: str = ""
     name: str = ""
     try:
+        import torch
+
         if torch.cuda.is_available():
             backend = "cuda"
             name = torch.cuda.get_device_name(0).lower()
@@ -265,6 +272,8 @@ def diagnose(
 
     device = _resolve_gpu_arg(gpu)
     dtype = settings("analysis")["dtype"] if dtype is None else dtype
+    from proofline.graph.autodiff_bounds import dag_from_torch_module
+
     raw_dag: ComputeDAG = dag_from_torch_module(
         model, example_input, dtype=dtype, gpu=device
     )

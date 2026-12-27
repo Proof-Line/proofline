@@ -1,0 +1,246 @@
+"""Attach a caller-selected semantic site and pinned target to a code inspection.
+
+The mapping is a hypothesis supplied by the caller. A static instruction
+audit is neither execution evidence nor proof of whole-region equivalence.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
+    from proofline.host.ir import BoundTarget, SemanticInput
+
+
+@dataclass(frozen=True)
+class Inspection:
+    target: BoundTarget
+    subject: SemanticInput | None
+    site: dict[str, Any] | None
+    dtype: str
+
+    def report(self) -> dict[str, Any]:
+        facts: dict[str, Any] = self.target.identity(self.subject)
+        if self.site is None:
+            return facts
+        site: dict[str, Any] = self.site
+        ir: ConstraintIR = self.target.constraints
+        precision: str = self.dtype
+        tensors: float = site["tensor_flops"]
+        scalars: float = site["scalar_flops"]
+        activation: float = ir.layouts[precision]["activation_bytes"]
+        traffic: float = (
+            site["weight_reads"] * ir.profile.storage_bytes(precision)
+            + (site["buffer_reads"] + site["activation_traffic"]) * activation
+        )
+        times: dict[str, float] = {
+            "tensor": tensors / ir.profile.peak_flops(precision),
+            "scalar": scalars / ir.profile.peak_flops("fp32"),
+            "traffic": traffic / ir.profile.bandwidth(),
+        }
+        facts["region"] = {
+            key: site[key]
+            for key in (
+                "id",
+                "name",
+                "function",
+                "term",
+                "op",
+                "kind",
+                "input_shapes",
+                "output_shape",
+                "visits",
+            )
+        }
+        facts["region"].update(
+            correspondence="caller_selected",
+            scope="Logical demand across site visits; code equivalence is not established.",
+            dtype=precision,
+            semantic_dtype=site.get("dtype"),
+            tensor_flops=tensors,
+            scalar_flops=scalars,
+            logical_bytes=traffic,
+            resource_times_us={k: 1e6 * v for k, v in times.items()},
+            roofline_us=1e6 * max(times.values()),
+            evidence="MODELED",
+        )
+        return facts
+
+    def arithmetic(
+        self, input_bound: float, tolerance: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Price the full logical reduction separately from the code's local tile."""
+        from proofline.evidence._fp_bounds import infer_fp_error_bound
+        from proofline.host.regions import region_dimensions
+
+        if self.site is None:
+            return {}
+        dims = region_dimensions(self.site, "gemm")
+        if dims is None or not dims["k"]:
+            return {}
+        # A packed storage label is not an arithmetic operand type.
+        dtype: str = self.target.constraints.layouts[self.dtype]["trace_dtype"]
+        try:
+            bound = infer_fp_error_bound(
+                "gemm",
+                dtype=dtype,
+                reduction_len=dims["k"],
+                input_bound=input_bound,
+                spec_tol=tolerance,
+            )
+        except ValueError as exc:
+            return {"status": "unavailable", "reason": str(exc)}
+        return {
+            "scope": "logical dot product only, excluding epilogues and code-level reassociation",
+            "dimensions": dims,
+            "fp_error_bound": bound,
+        }
+
+    def tiles(
+        self, bm: int, bn: int, programs: int, dots: int
+    ) -> dict[str, Any] | None:
+        """One output tile per program is a diagnostic model, not an execution claim."""
+        if self.site is None:
+            return None
+        shape: list[int] = self.site["output_shape"]
+        if self.site["kind"] == "gemm" and dots and len(shape) >= 2:
+            from proofline.host.regions import region_dimensions
+
+            dims = region_dimensions(self.site, "gemm")
+            if dims is None:
+                return None
+            required: int = (
+                dims["batch"]
+                * ((dims["m"] + bm - 1) // bm)
+                * ((dims["n"] + bn - 1) // bn)
+            )
+            mapping: str = "matrix_tile"
+        elif self.site["kind"] in {"copy", "pointwise"} and not dots:
+            required = (math.prod(shape) + bm * bn - 1) // (bm * bn)
+            mapping = "flat_tile"
+        else:
+            return None
+        return {
+            "assumption": "one output tile per program per invocation",
+            "mapping": mapping,
+            "required_programs": required,
+            "launch_programs": programs,
+            "covers_output": programs >= required,
+        }
+
+
+@contextmanager
+def inspection(
+    target: GPU | str | ConstraintIR | None,
+    image: SemanticInput | Mapping[str, Any] | Path | None,
+    region: str | int | None,
+    dtype: str | None,
+    fallback: str,
+    batch_size: int,
+    prompt_len: int,
+    context_len: int | None,
+) -> Iterator[Inspection]:
+    from proofline.host.ir import SemanticInput, physical
+
+    with physical(target) as device:
+        if device.count != 1:
+            raise ValueError("Kernel evidence describes one device")
+        subject: SemanticInput | None = None
+        site: dict[str, Any] | None = None
+        if image is not None:
+            from proofline.host.regions import all_sites, select_site
+
+            subject = SemanticInput.coerce(image)
+            sites: list[dict[str, Any]] = all_sites(
+                subject,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                context_len=context_len,
+            )
+            site = select_site(sites, region)
+        elif region is not None:
+            raise ValueError("region requires a Semantic IR")
+        requested: str = dtype or (site and site.get("dtype")) or fallback
+        precision: str = device.constraints.canonical_format(requested)
+        if precision not in device.constraints.layouts:
+            raise ValueError(f"Unknown format {requested!r} in constraint image")
+        yield Inspection(device, subject, site, precision)
+
+
+def ptx_resources(
+    kernel: dict[str, Any], ir: ConstraintIR, findings: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Inspect fixed launch requirements; maxntid alone never fixes the launch."""
+    requested: int | None = kernel.get("reqntid")
+    local: list[dict[str, Any]] = kernel["local_shared"]
+    largest: int = max(
+        (d["size_bytes"] or 0 for d in local if not d["is_extern"]), default=0
+    )
+    limit: float = ir.limits.smem_per_cta
+    issues: list[tuple[str, str]] = []
+    if requested and ir.limits.max_threads and requested > ir.limits.max_threads:
+        issues.append(
+            (
+                "THREADS",
+                f".reqntid requires {requested} threads; target allows {ir.limits.max_threads} per CTA.",
+            )
+        )
+    if limit and largest > limit:
+        issues.append(
+            (
+                "SMEM",
+                f"One shared declaration requires {largest} bytes; target allows {limit:g} per CTA.",
+            )
+        )
+
+    # Instruction eligibility is a property of the pinned ISA, even when
+    # another device uses exactly the same SM architecture label.
+    capabilities: dict[str, Any] = ir.architecture_facts()
+    needed: set[str] = set()
+    for ins in kernel["instructions"]:
+        op: str = ins["opcode"]
+        if op.startswith("wgmma."):
+            needed.add("has_wgmma")
+        elif op.startswith("tcgen05."):
+            needed.add("has_tcgen05")
+        elif op.startswith("cp.async.bulk.tensor."):
+            needed.add("has_tma")
+        elif op.startswith("cp.async.") and not op.startswith("cp.async.bulk."):
+            needed.add("has_cp_async")
+        elif op.startswith("setmaxnreg."):
+            needed.add("has_setmaxnreg")
+    for capability in sorted(needed):
+        if not capabilities[capability]:
+            issues.append(
+                ("ISA", f"PTX requires {capability} on target {ir.profile.name}.")
+            )
+    for code, message in issues:
+        findings.append(
+            {
+                "code": "PTX-TARGET-" + code,
+                "category": "target_requirements",
+                "severity": "high",
+                "kernel": kernel["name"],
+                "line": kernel["line"],
+                "instr_idx": -1,
+                "message": message,
+                "counterexample": None,
+                "reference": "Constraint IR",
+            }
+        )
+    return {
+        "required_threads": requested,
+        "max_threads": ir.limits.max_threads,
+        "largest_local_shared_bytes": largest,
+        "shared_limit_bytes": limit,
+        "dynamic_shared": any(d["is_extern"] for d in local),
+        "required_features": sorted(needed),
+        "evidence": "STATIC",
+    }

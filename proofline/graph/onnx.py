@@ -80,24 +80,65 @@ _ONNX_DTYPE_BYTES = {
 }
 
 
-def _pb_parse_tensor_shape(buf: memoryview, batch_fallback: int = 1) -> tuple[int, ...]:
-    dims: list[int] = []
+_TYPES: dict[int, str] = {
+    1: "fp32",
+    2: "uint8",
+    3: "int8",
+    4: "uint16",
+    5: "int16",
+    6: "int32",
+    7: "int64",
+    8: "string",
+    9: "bool",
+    10: "fp16",
+    11: "fp64",
+    12: "uint32",
+    13: "uint64",
+    14: "complex64",
+    15: "complex128",
+    16: "bf16",
+    17: "float8_e4m3fn",
+    18: "float8_e4m3fnuz",
+    19: "float8_e5m2",
+    20: "float8_e5m2fnuz",
+    21: "uint4",
+    22: "int4",
+    23: "float4_e2m1",
+}
+_WIDTHS: dict[str, float] = {_TYPES[k]: v for k, v in _ONNX_DTYPE_BYTES.items()}
+
+
+@dataclass(frozen=True)
+class TensorType:
+    shape: tuple[int | str, ...]
+    dtype: str
+
+    def concrete(self, batch: int) -> tuple[tuple[int, ...], float]:
+        dims: tuple[int, ...] = tuple(
+            int(axis) if str(axis).isdigit() else (batch if index == 0 else 1)
+            for index, axis in enumerate(self.shape)
+        )
+        return dims, _WIDTHS.get(self.dtype, 4.0)
+
+
+def _pb_parse_tensor_shape(buf: memoryview) -> tuple[int | str, ...]:
+    dims: list[int | str] = []
     for fno, wtype, val in _pb_iter_fields(buf):
-        if fno == 1 and wtype == 2:  # Dimension
-            dim_v = batch_fallback if not dims else 1
+        if fno == 1 and wtype == 2:
+            dim_v: int | str = "?"
             for dfno, dwtype, dval in _pb_iter_fields(val):
-                if dfno == 1 and dwtype == 0:  # dim_value
+                if dfno == 1 and dwtype == 0:
                     dim_v = max(1, int(dval))
+                elif dfno == 2 and dwtype == 2:
+                    dim_v = bytes(dval).decode("utf-8", errors="replace") or "?"
             dims.append(dim_v)
     return tuple(dims)
 
 
-def _pb_parse_value_info(
-    buf: memoryview, batch_fallback: int = 1
-) -> tuple[str, tuple[int, ...], float]:
-    name = ""
-    shape: tuple[int, ...] = ()
-    elem_bytes = 4.0
+def _pb_parse_value_info(buf: memoryview) -> tuple[str, TensorType]:
+    name: str = ""
+    shape: tuple[int | str, ...] = ()
+    dtype_id: int = 1
     for fno, wtype, val in _pb_iter_fields(buf):
         if fno == 1 and wtype == 2:
             name = bytes(val).decode("utf-8", errors="replace")
@@ -106,13 +147,13 @@ def _pb_parse_value_info(
                 if tfno == 1 and twtype == 2:  # TensorTypeProto
                     for ttfno, ttwtype, ttval in _pb_iter_fields(tval):
                         if ttfno == 1 and ttwtype == 0:
-                            elem_bytes = _ONNX_DTYPE_BYTES.get(int(ttval), 4.0)
+                            dtype_id = int(ttval)
                         elif ttfno == 2 and ttwtype == 2:
-                            shape = _pb_parse_tensor_shape(ttval, batch_fallback=batch_fallback)
-    return name, shape, elem_bytes
+                            shape = _pb_parse_tensor_shape(ttval)
+    return name, TensorType(shape, _TYPES.get(dtype_id, f"onnx_{dtype_id}"))
 
 
-def _pb_parse_initializer(buf: memoryview) -> tuple[str, tuple[int, ...], float]:
+def _pb_parse_initializer(buf: memoryview) -> tuple[str, TensorType]:
     dims: list[int] = []
     dtype_id = 1
     name = ""
@@ -129,7 +170,7 @@ def _pb_parse_initializer(buf: memoryview) -> tuple[str, tuple[int, ...], float]
             dtype_id = int(val)
         elif fno == 8 and wtype == 2:
             name = bytes(val).decode("utf-8", errors="replace")
-    return name, tuple(dims), _ONNX_DTYPE_BYTES.get(dtype_id, 4.0)
+    return name, TensorType(tuple(dims), _TYPES.get(dtype_id, f"onnx_{dtype_id}"))
 
 
 def _pb_parse_node(buf: memoryview) -> dict[str, Any]:
@@ -149,7 +190,7 @@ def _pb_parse_node(buf: memoryview) -> dict[str, Any]:
             op_type = bytes(val).decode("utf-8", errors="replace")
         elif fno == 5 and wtype == 2:
             a_name = ""
-            a_int = None
+            a_int: int | str | None = None
             a_ints: list[int] = []
             for afno, awtype, aval in _pb_iter_fields(val):
                 if afno == 1 and awtype == 2:
@@ -179,6 +220,59 @@ def _pb_parse_node(buf: memoryview) -> dict[str, Any]:
 
 def inspect_onnx_file(path: str | Path, *, batch_override: int = 1) -> dict[str, Any]:
     """Parse an `.onnx` model file with pure stdlib protobuf decoding (zero `onnx` package required)."""
+    return read_onnx(path).summary(batch_override)
+
+
+@dataclass(frozen=True)
+class OnnxGraph:
+    path: str
+    name: str
+    version: int
+    producer: str
+    nodes: list[dict[str, Any]]
+    inputs: dict[str, TensorType]
+    initializers: dict[str, TensorType]
+    outputs: dict[str, TensorType]
+    values: dict[str, TensorType]
+    rules: Mapping[str, _Operator] | None = None
+
+    def summary(self, batch: int) -> dict[str, Any]:
+        initializers = {k: v.concrete(batch) for k, v in self.initializers.items()}
+        shapes = {
+            k: v.concrete(batch)
+            for k, v in {
+                **self.initializers,
+                **self.inputs,
+                **self.values,
+                **self.outputs,
+            }.items()
+        }
+        op_hist: dict[str, int] = {}
+        for nd in self.nodes:
+            ot = nd["op_type"]
+            op_hist[ot] = op_hist.get(ot, 0) + 1
+        return {
+            "path": self.path,
+            "graph_name": self.name,
+            "ir_version": self.version,
+            "producer": self.producer,
+            "n_nodes": len(self.nodes),
+            "n_initializers": len(initializers),
+            "total_params": sum(_prod(sh) for sh, _ in initializers.values()),
+            "total_param_bytes": sum(
+                round(_prod(sh) * eb) for sh, eb in initializers.values()
+            ),
+            "inputs": {k: list(v.concrete(batch)[0]) for k, v in self.inputs.items()},
+            "outputs": {k: list(v.concrete(batch)[0]) for k, v in self.outputs.items()},
+            "op_histogram": op_hist,
+            "_nodes": self.nodes,
+            "_initializers": initializers,
+            "_value_shapes": shapes,
+        }
+
+
+def read_onnx(path: str | Path) -> OnnxGraph:
+    """Preserve symbolic axes until a concrete query binds the graph."""
     raw = Path(path).read_bytes()
     mv = memoryview(raw)
     ir_version = 0
@@ -196,58 +290,33 @@ def inspect_onnx_file(path: str | Path, *, batch_override: int = 1) -> dict[str,
 
     nodes: list[dict[str, Any]] = []
     graph_name = Path(path).stem
-    initializers: dict[str, tuple[tuple[int, ...], float]] = {}
-    inputs: dict[str, tuple[tuple[int, ...], float]] = {}
-    outputs: dict[str, tuple[tuple[int, ...], float]] = {}
-    value_infos: dict[str, tuple[tuple[int, ...], float]] = {}
-
+    fields: dict[int, dict[str, TensorType]] = {5: {}, 11: {}, 12: {}, 13: {}}
     for fno, wtype, val in _pb_iter_fields(graph_buf):
-        if fno == 1 and wtype == 2:
+        if wtype != 2:
+            continue
+        if fno == 1:
             nodes.append(_pb_parse_node(val))
-        elif fno == 2 and wtype == 2:
+        elif fno == 2:
             graph_name = bytes(val).decode("utf-8", errors="replace")
-        elif fno == 5 and wtype == 2:
-            nm, sh, eb = _pb_parse_initializer(val)
-            if nm:
-                initializers[nm] = (sh, eb)
-        elif fno == 11 and wtype == 2:
-            nm, sh, eb = _pb_parse_value_info(val, batch_fallback=batch_override)
-            if nm:
-                inputs[nm] = (sh, eb)
-        elif fno == 12 and wtype == 2:
-            nm, sh, eb = _pb_parse_value_info(val, batch_fallback=batch_override)
-            if nm:
-                outputs[nm] = (sh, eb)
-        elif fno == 13 and wtype == 2:
-            nm, sh, eb = _pb_parse_value_info(val, batch_fallback=batch_override)
-            if nm:
-                value_infos[nm] = (sh, eb)
-
-    # Remove initializers listed in graph inputs (legacy ONNX IR <= 3 style)
-    act_inputs = {k: v for k, v in inputs.items() if k not in initializers}
-    total_params = sum(_prod(sh) for sh, _ in initializers.values())
-    total_param_bytes = sum(int(round(_prod(sh) * eb)) for sh, eb in initializers.values())
-    op_hist: dict[str, int] = {}
-    for nd in nodes:
-        ot = nd["op_type"]
-        op_hist[ot] = op_hist.get(ot, 0) + 1
-
-    return {
-        "path": str(path),
-        "graph_name": graph_name,
-        "ir_version": ir_version,
-        "producer": producer,
-        "n_nodes": len(nodes),
-        "n_initializers": len(initializers),
-        "total_params": total_params,
-        "total_param_bytes": total_param_bytes,
-        "inputs": {k: list(v[0]) for k, v in act_inputs.items()},
-        "outputs": {k: list(v[0]) for k, v in outputs.items()},
-        "op_histogram": op_hist,
-        "_nodes": nodes,
-        "_initializers": initializers,
-        "_value_shapes": {**initializers, **inputs, **value_infos, **outputs},
-    }
+        elif fno in fields:
+            name, tensor = (
+                _pb_parse_initializer(val) if fno == 5 else _pb_parse_value_info(val)
+            )
+            if name:
+                fields[fno][name] = tensor
+    # Legacy ONNX (IR <= 3) lists initializers among graph inputs.
+    inputs = {k: v for k, v in fields[11].items() if k not in fields[5]}
+    return OnnxGraph(
+        str(path),
+        graph_name,
+        ir_version,
+        producer,
+        nodes,
+        inputs,
+        fields[5],
+        fields[12],
+        fields[13],
+    )
 
 
 _DIMENSIONS: tuple[str, ...] = (
@@ -288,7 +357,7 @@ def _operator(name: str, row: Mapping[str, Any]) -> _Operator:
     if type(op.weight_index) is not int or op.weight_index < 0:
         raise ValueError("expected nonnegative weight_index")
     if not isinstance(op.save_output, bool):
-        raise ValueError("expected boolean save_output")
+        raise TypeError("expected boolean save_output")
     for field in ("dx_ratio", "dw_ratio", "store_ratio", "remat_ratio"):
         ratio: Any = row[field]
         if type(ratio) not in (int, float) or not math.isfinite(ratio) or ratio < 0:
@@ -315,7 +384,12 @@ def _convolution(
     dilation: list[int] = attrs.get("dilations") or [1] * rank
     pads: list[int] = attrs.get("pads") or [0] * (2 * rank)
     extra: list[int] = attrs.get("output_padding") or [0] * rank
-    if len(strides) != rank or len(dilation) != rank or len(pads) != 2 * rank or len(extra) != rank:
+    if (
+        len(strides) != rank
+        or len(dilation) != rank
+        or len(pads) != 2 * rank
+        or len(extra) != rank
+    ):
         raise ValueError(f"convolution attributes must match spatial rank {rank}")
     dims: list[int] = [x[0], channels]
     for i, size in enumerate(x[2:]):
@@ -339,7 +413,9 @@ def _dimensions(
     attrs: Mapping[str, Any],
 ) -> tuple[tuple[int, ...], dict[str, int], tuple[int, ...]]:
     x: tuple[int, ...] = inputs[0] if inputs else ()
-    w: tuple[int, ...] = inputs[op.weight_index] if op.weight_index < len(inputs) else ()
+    w: tuple[int, ...] = (
+        inputs[op.weight_index] if op.weight_index < len(inputs) else ()
+    )
     meta: dict[str, int] = {}
     if op.shape == "matmul" and x and w:
         lhs: tuple[int, ...] = (1, *x) if len(x) == 1 else x
@@ -394,14 +470,30 @@ def analyze_onnx_file(
     phase: str = "forward",
 ) -> dict[str, Any]:
     """Trace an `.onnx` model into a `ComputeDAG` and compute Roofline + 5-wall microarch bounds (zero GPU)."""
-    from proofline.graph.autodiff_bounds import ComputeDAG, OpNode, evaluate_dag_bounds
+    return analyze_onnx_graph(
+        read_onnx(path), gpu, dtype=dtype, batch_override=batch_override, phase=phase
+    )
+
+
+def analyze_onnx_graph(
+    graph: OnnxGraph,
+    gpu: GPU | str | None = None,
+    *,
+    dtype: str | None = None,
+    batch_override: int = 1,
+    phase: str = "forward",
+) -> dict[str, Any]:
+    from proofline.graph.bounds import evaluate_dag_bounds
+    from proofline.graph.ir import ComputeDAG, OpNode
     from proofline.hardware.microarch import evaluate_microarch_dag
 
     if dtype is None:
         dtype = settings("analysis")["dtype"]
-    device: GPU = parse_device_spec(gpu if gpu is not None else settings("analysis")["gpu"])[0]
+    device: GPU = parse_device_spec(
+        gpu if gpu is not None else settings("analysis")["gpu"]
+    )[0]
 
-    info = inspect_onnx_file(path, batch_override=batch_override)
+    info = graph.summary(batch_override)
     shapes: dict[str, tuple[tuple[int, ...], float]] = dict(info["_value_shapes"])
     inits = info["_initializers"]
     b_dt = float(dtype_bytes(dtype))
@@ -410,6 +502,7 @@ def analyze_onnx_file(
     producer_of: dict[str, int] = {}
     n_views = 0
 
+    operators = _OPERATORS if graph.rules is None else graph.rules
     estimated: dict[str, str] = {}
     for nd in info["_nodes"]:
         ot = str(nd["op_type"])
@@ -417,16 +510,15 @@ def analyze_onnx_file(
         out_names = [x for x in nd["outputs"] if x]
         attrs = nd["attrs"]
 
-        if ot in _OPERATORS:
-            op: _Operator = _OPERATORS[ot]
+        if ot in operators:
+            op: _Operator = operators[ot]
         else:
-            op = _OPERATORS["default"]
+            op = operators["default"]
             estimated[ot] = "onnx.default"
         if op.kind == "view":
             n_views += 1
             if in_names and in_names[0] in shapes and out_names:
-                out_sh = shapes.get(out_names[0], shapes[in_names[0]])
-                shapes[out_names[0]] = out_sh
+                shapes[out_names[0]] = shapes.get(out_names[0], shapes[in_names[0]])
                 if in_names[0] in producer_of:
                     producer_of[out_names[0]] = producer_of[in_names[0]]
             continue
@@ -508,6 +600,7 @@ def analyze_onnx_file(
         "dag": dag,
         "auto_inferred_ops": estimated,
         "runtime_caveats": [
-            f"ONNX operator {name} estimated with the default cost rule." for name in estimated
+            f"ONNX operator {name} estimated with the default cost rule."
+            for name in estimated
         ],
     }

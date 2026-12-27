@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.config import settings
-from proofline.experiments.measurement.workload import _module_structure_fingerprint
+from proofline.experiments.optimization.semantic import binding_revision
+from proofline.host.ir import SemanticInput
 from proofline.experiments.optimization.runtime import (
     _sanitize_json,
     as_mapping,
@@ -28,7 +30,11 @@ def _candidate_pattern_signature(cand: Mapping[str, Any], *, dtype: str = "bf16"
     prob_norm = json.dumps(_sanitize_json(prob), sort_keys=True) if isinstance(prob, Mapping) else ""
     mod_sig = ""
     mod = cand.get("model")
-    if isinstance(mod, nn.Module):
+    if isinstance(mod, SemanticInput):
+        mod_sig = binding_revision(mod)
+    elif mod is not None:
+        from proofline.experiments.measurement.workload import _module_structure_fingerprint
+
         try:
             dig, pcnt, ikind = _module_structure_fingerprint(mod, str(dtype))
             mod_sig = f"{type(mod).__qualname__}:{ikind}:{pcnt}:{dig or ''}"

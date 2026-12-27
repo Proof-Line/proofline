@@ -170,7 +170,7 @@ def _cmd_source(argv: list[str]) -> None:
             nargs="+",
             help="Python files or directories"
             if stage in {"index", "extract"}
-            else "Python files, directories, JSON documents or an LLM selector (--from llm)"
+            else "Python files, directories, JSON documents, ONNX, GGUF or an LLM selector (--from llm)"
             if stage == "compile"
             else "Python files, directories or --from JSON documents",
         )
@@ -194,7 +194,7 @@ def _cmd_source(argv: list[str]) -> None:
             continue
         frontends: tuple[str, ...] = ("python", "ir", "spec", "trace")
         if stage == "compile":
-            frontends += ("llm",)
+            frontends += ("llm", "onnx", "gguf")
             cmd.add_argument(
                 "--online",
                 action="store_true",
@@ -233,14 +233,19 @@ def _cmd_source(argv: list[str]) -> None:
                 parser.error(f"{args.profile}: --profile expects a JSON object")
             options["profile"] = profile
         result: dict[str, Any] | str
-        if frontend == "llm":
-            from proofline.serving.ir import compile_serving_ir
-
+        if frontend in {"llm", "onnx", "gguf"}:
             if len(args.paths) != 1 or args.library or args.root:
                 parser.error(
-                    "--from llm expects one model selector; --library and --root apply to Python sources"
+                    f"--from {frontend} expects one model selector; --library and --root apply to Python sources"
                 )
-            result = compile_serving_ir(args.paths[0], online=online)
+            if frontend == "llm":
+                from proofline.serving.ir import compile_serving_ir
+
+                result = compile_serving_ir(args.paths[0], online=online)
+            else:
+                from proofline.host.interchange import compile_interchange_ir
+
+                result = compile_interchange_ir(args.paths[0], frontend=frontend)
             if options["text"]:
                 result = _run("ir", result, **options)
         else:

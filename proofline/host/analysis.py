@@ -2,20 +2,24 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from proofline._compat import preserve_record_paths
 from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
+    from proofline.graph.ir import ComputeDAG
+    from proofline.host.ir import SemanticInput
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.graph.meta_inputs import TensorInputs
     from proofline.hardware.devices import GPU, DeviceSelection
 
 Report = dict[str, Any]
-Kind = Literal["torch", "llm", "gguf", "onnx"]
+Kind = Literal["tensor", "torch", "llm", "gguf", "onnx"]
 
 
 @contextmanager
@@ -71,8 +75,8 @@ def _classify(spec: str) -> Kind:
 
 @dataclass(frozen=True, slots=True)
 class CheckRequest:
-    target: str
-    gpu: str
+    target: SemanticInput | Mapping[str, Any] | Path | str
+    gpu: ConstraintIR | DeviceSelection | GPU | str
     dtype: str
     input_spec: str | None
     prompt_len: int
@@ -84,8 +88,21 @@ class CheckRequest:
     advise: bool = False
     backward: bool = False
 
+    as_decoder: bool = False
+
+    def __setstate__(self, state: list[Any]) -> None:
+        # Requests saved before the optional source decoder view retain their defaults.
+        type(self).__init__(self, *state)
+
     def label(self, include_gpu: bool) -> str:
-        return f"{self.target}@{self.gpu}" if include_gpu else self.target
+        from proofline.host.ir import SemanticInput
+        from proofline.hardware.devices import DeviceSelection
+
+        name: str = self.target if isinstance(self.target, str) else SemanticInput.coerce(self.target).name
+        if not include_gpu:
+            return name
+        device: str = self.gpu if isinstance(self.gpu, str) else DeviceSelection.resolve(self.gpu).selector
+        return f"{name}@{device}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,18 +115,14 @@ class CheckResult:
 
     def peak_tflops(self, request: CheckRequest) -> float:
         """Use the generation format when the request describes a serving model."""
-        peak: float
-        if self.kind == "llm":
-            from proofline.serving.quantization import LLMQuantSpec
+        from proofline.host.ir import physical
 
-            peak = (
-                LLMQuantSpec(request.quant)
-                .for_device(self.gpu)
-                .tensor_core_flops(self.gpu)
-            )
-        else:
-            peak = self.gpu.peak_flops(request.dtype)
-        return peak / 1e12
+        with physical(self.gpu):
+            if self.kind == "llm":
+                from proofline.serving.quantization import LLMQuantSpec
+
+                return LLMQuantSpec(request.quant).for_device(self.gpu).tensor_core_flops(self.gpu) / 1e12
+            return self.gpu.peak_flops(request.dtype) / 1e12
 
     def payload(self, *, stages: bool = False) -> Report:
         hidden: set[str] = {"rec"} if stages else {"rec", "stages"}
@@ -123,91 +136,34 @@ class CheckResult:
         return out
 
 
-def check(request: CheckRequest) -> CheckResult:
-    target: Target = resolve_target(request.target, request.input_spec)
-    kind: Kind = _classify(target.spec)
-    if request.backward and not request.advise:
-        raise ValueError("--backward on 'proofline check' requires --advise")
-    if request.backward and kind != "torch":
-        raise ValueError(
-            "--backward on 'proofline check --advise' is only supported for PyTorch modules"
-        )
-    if request.formal_z3 and kind != "torch":
-        raise ValueError("--formal-z3 is only supported for PyTorch modules")
-    if request.advise and kind not in ("torch", "gguf"):
-        raise ValueError(
-            "--advise is only supported for PyTorch modules and .gguf files"
-        )
-
-    gpu: GPU = _parse_single_gpu_spec(request.gpu, command="proofline check/diff")
-    report: Report
-    advice: Report | None = None
-    if kind == "onnx":
-        from proofline.graph.onnx import analyze_onnx_file
-
-        report = analyze_onnx_file(target.spec, gpu=gpu, dtype=request.dtype)
-        report.pop("dag", None)
-    elif kind == "gguf":
-        from proofline.serving.gguf import analyze_gguf_generation
-
-        report = analyze_gguf_generation(
-            target.spec,
-            gpu=gpu,
-            prompt_len=request.prompt_len,
-            gen_len=request.gen_len,
-            batch_size=request.batch_size,
-        )
-        if request.advise:
-            from proofline.compiler.advisor import advise_gguf_graph
-
-            advice = advise_gguf_graph(
-                target.spec,
-                gpu=gpu,
-                prompt_len=request.prompt_len,
-                gen_len=request.gen_len,
-                batch_size=request.batch_size,
-            )
-    elif kind == "llm":
-        from proofline.serving.generation import analyze_llm_generation
-        from proofline.serving.models import resolve_llm_config
-
-        report = analyze_llm_generation(
-            resolve_llm_config(target.spec, allow_hub=request.online),
-            gpu=gpu,
-            prompt_len=request.prompt_len,
-            gen_len=request.gen_len,
-            batch_size=request.batch_size,
-            quant=request.quant,
-        )
-    else:
-        return _check_module(request, target, gpu)
-    return CheckResult(kind, gpu, report, advice)
-
-
-def _check_module(request: CheckRequest, target: Target, gpu: GPU) -> CheckResult:
+def _capture(request: CheckRequest, target: Target, gpu: GPU) -> tuple[ComputeDAG, Any, TensorInputs]:
     from proofline.graph.autodiff_bounds import dag_from_torch_module
-    from proofline.graph.ir import ComputeDAG
-    from proofline.graph.stage_checks import check_dag
     from proofline.host.models import _instantiate_model, parse_input_spec
 
     if not target.inputs:
-        raise ValueError(
-            f"PyTorch target {target.spec!r} requires --input / input_spec (e.g. '1,256,512')"
-        )
+        raise ValueError(f"PyTorch target {target.spec!r} requires --input / input_spec (e.g. '1,256,512')")
     inputs: TensorInputs = parse_input_spec(target.inputs, default_dtype=request.dtype)
     model: Any
     _, model = _instantiate_model(target.spec, meta_init=True)
-    # A Python forward may mutate state or take a different branch every time.
-    # The latency estimate and certificate must refer to the very same execution.
+    # A Python forward can mutate state. Price and certify the same execution.
     dag: ComputeDAG = dag_from_torch_module(model, inputs, dtype=request.dtype, gpu=gpu)
+    return dag, model, inputs
+
+
+def _check_graph(
+    request: CheckRequest, gpu: GPU, dag: ComputeDAG, *,
+    model: Any = None, inputs: TensorInputs | None = None,
+) -> CheckResult:
+    from proofline.graph.stage_checks import check_dag
+
     result, report = check_dag(dag, gpu, dtype=request.dtype)
-    report["model"] = dag.name
-    report["device"] = gpu.name
-    report["input_spec"] = target.inputs
+    report.update(model=dag.name, device=gpu.name)
+    kind: Kind = "tensor" if model is None else "torch"
+    if model is not None:
+        report["input_spec"] = request.input_spec
     if not result.complete:
-        # Keep prefix diagnostics exportable. Planning or certification would
-        # otherwise present properties of a prefix as properties of the model.
-        return CheckResult("torch", gpu, report)
+        # Planning or certification would present a prefix as a complete model.
+        return CheckResult(kind, gpu, report)
 
     advice: Report | None = None
     certificate: Report | None = None
@@ -215,19 +171,166 @@ def _check_module(request: CheckRequest, target: Target, gpu: GPU) -> CheckResul
         from proofline.compiler.advisor import advise_checked
 
         advice = advise_checked(
-            dag,
-            result,
-            model,
-            inputs,
-            gpu,
-            request.dtype,
-            include_backward=request.backward,
+            dag, result, dag if model is None else model, inputs, gpu, request.dtype,
+            include_backward=request.backward, eval_mode=model is None,
         )
     if request.formal_z3:
         from proofline.graph.formal_prover import prove_lower_bound_z3
 
         certificate = prove_lower_bound_z3(dag, gpu, phase="forward")
-    return CheckResult("torch", gpu, report, advice, certificate)
+    return CheckResult(kind, gpu, report, advice, certificate)
+
+
+def _check_bound(
+    request: CheckRequest, gpu: GPU, subject: SemanticInput | None,
+) -> CheckResult:
+    target: Target | None = None
+    kind: Kind
+    if subject is not None:
+        from proofline.host.interchange import interchange_kind
+
+        kind = interchange_kind(subject.document) or ("llm" if subject.is_decoder or request.as_decoder else "tensor")
+    else:
+        assert isinstance(request.target, str)
+        target = resolve_target(request.target, request.input_spec)
+        kind = _classify(target.spec)
+    if request.as_decoder and kind != "llm":
+        raise ValueError("--as-decoder requires a decoder semantic entry")
+    if request.backward and not request.advise:
+        raise ValueError("--backward on 'proofline check' requires --advise")
+    graph_view: bool = kind in ("torch", "tensor") or (subject is not None and kind == "llm")
+    if request.backward and not graph_view:
+        raise ValueError("--backward on 'proofline check --advise' requires a PyTorch module or tensor graph")
+    if request.formal_z3 and not graph_view:
+        raise ValueError("--formal-z3 is only supported for PyTorch modules and tensor graphs")
+    if request.advise and not graph_view and kind != "gguf":
+        raise ValueError("--advise is only supported for PyTorch modules, tensor graphs and .gguf files")
+
+    report: Report
+    advice: Report | None = None
+    certificate: Report | None = None
+    if kind == "torch":
+        assert target is not None
+        dag, model, inputs = _capture(request, target, gpu)
+        return _check_graph(replace(request, input_spec=target.inputs), gpu, dag, model=model, inputs=inputs)
+    if subject is not None and (kind == "tensor" or (kind == "llm" and (request.advise or request.formal_z3))):
+        dag = subject.dag(request.dtype, batch_size=request.batch_size, prompt_len=request.prompt_len)
+        graph_result: CheckResult = _check_graph(request, gpu, dag)
+        if kind == "tensor" or not graph_result.report["ok"]:
+            return graph_result
+        # The generation estimate prices the full token stream. A graph proof
+        # and a rewrite plan are explicitly scoped to the prompt forward pass.
+        advice, certificate = graph_result.advice, graph_result.certificate
+
+    if kind == "llm":
+        from proofline.serving.generation import analyze_llm_generation
+        from proofline.serving.models import resolve_llm_config
+
+        assert subject is not None or target is not None
+        config = subject.decoder() if subject is not None else resolve_llm_config(target.spec, allow_hub=request.online)
+        report = analyze_llm_generation(
+            config, gpu=gpu, prompt_len=request.prompt_len, gen_len=request.gen_len,
+            batch_size=request.batch_size, quant=request.quant,
+        )
+        if advice is not None or certificate is not None:
+            scope: Report = {"phase": "prompt_forward", "dtype": request.dtype, "batch_size": request.batch_size, "prompt_len": request.prompt_len}
+            report["graph_scope"] = scope
+            if advice is not None:
+                advice["graph_scope"] = scope
+            if certificate is not None:
+                certificate["graph_scope"] = scope
+    elif subject is not None:
+        from proofline.host.interchange import analyze_interchange
+
+        report, advice = analyze_interchange(
+            subject, gpu, dtype=request.dtype, prompt_len=request.prompt_len, gen_len=request.gen_len,
+            batch_size=request.batch_size, advise=request.advise,
+        )
+    elif kind == "onnx":
+        from proofline.graph.onnx import analyze_onnx_file
+
+        assert target is not None
+        report = analyze_onnx_file(target.spec, gpu=gpu, dtype=request.dtype, batch_override=request.batch_size)
+        report.pop("dag", None)
+    else:
+        from proofline.serving.gguf import analyze_gguf_generation
+
+        assert target is not None
+        report = analyze_gguf_generation(
+            target.spec, gpu=gpu, prompt_len=request.prompt_len, gen_len=request.gen_len, batch_size=request.batch_size,
+        )
+        if request.advise:
+            from proofline.compiler.advice.gguf import advise_gguf_graph
+
+            advice = advise_gguf_graph(
+                target.spec, gpu=gpu, prompt_len=request.prompt_len, gen_len=request.gen_len, batch_size=request.batch_size,
+            )
+    return CheckResult(kind, gpu, report, advice, certificate)
+
+
+def check(request: CheckRequest) -> CheckResult:
+    """Bind the physical vocabulary before interpreting any workload format."""
+    from proofline.host.ir import SemanticInput, physical
+
+    subject: SemanticInput | None = None if isinstance(request.target, str) else SemanticInput.coerce(request.target)
+    with physical(request.gpu) as target:
+        if target.count != 1:
+            raise ValueError(
+                f"Multi-GPU spec {request.gpu!r} (n_gpu={target.count}) is not supported by single-GPU proofline check/diff; "
+                "pass a single GPU preset or use multi-GPU fit / plan --mode parallel|grpo."
+            )
+        result: CheckResult = _check_bound(request, target.gpu, subject)
+        identity: dict[str, str] = target.identity(subject)
+        if subject is not None:
+            identity["semantic_kind"] = ("decoder" if subject.is_decoder else "source_decoder") if result.kind == "llm" else result.kind
+        result.report.update(identity)
+        if result.advice is not None:
+            result.advice.update(identity)
+        if result.certificate is not None:
+            result.certificate.update(identity)
+        return result
+
+
+def _request(
+    section: str,
+    model: SemanticInput | Mapping[str, Any] | Path | str,
+    target: ConstraintIR | GPU | DeviceSelection | str | None,
+    *, dtype: str | None = None, input_spec: str | None = None, prompt_len: int | None = None,
+    gen_len: int | None = None, batch_size: int | None = None, quant: str | None = None,
+    online: bool = False, formal_z3: bool = False, advise: bool = False,
+    backward: bool = False, as_decoder: bool = False,
+) -> CheckRequest:
+    from proofline.config import effective_settings
+    from proofline.config.domains import validate_option
+
+    policy: Report = effective_settings(section)
+    for key, value in (("prompt_len", prompt_len), ("gen_len", gen_len), ("batch_size", batch_size)):
+        validate_option(section, key, value)
+    return CheckRequest(
+        model, policy["gpu"] if target is None else target, policy["dtype"] if dtype is None else dtype,
+        policy["input"] if input_spec is None else input_spec,
+        policy["prompt_len"] if prompt_len is None else prompt_len,
+        policy["gen_len"] if gen_len is None else gen_len,
+        policy["quant"] if quant is None else quant,
+        policy["batch_size"] if batch_size is None else batch_size,
+        online, formal_z3, advise, backward, as_decoder,
+    )
+
+
+def check_model(
+    model: SemanticInput | Mapping[str, Any] | Path | str,
+    target: ConstraintIR | GPU | DeviceSelection | str | None = None,
+    *, dtype: str | None = None, input_spec: str | None = None, prompt_len: int | None = None,
+    gen_len: int | None = None, batch_size: int | None = None, quant: str | None = None,
+    online: bool = False, formal_z3: bool = False, advise: bool = False,
+    backward: bool = False, as_decoder: bool = False,
+) -> CheckResult:
+    """Check a live selector (str), saved image (Path or mapping), or prebound SemanticInput."""
+    return check(_request(
+        "check", model, target, dtype=dtype, input_spec=input_spec, prompt_len=prompt_len,
+        gen_len=gen_len, batch_size=batch_size, quant=quant, online=online, formal_z3=formal_z3,
+        advise=advise, backward=backward, as_decoder=as_decoder,
+    ))
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,25 +339,117 @@ class Comparison:
     candidate: CheckResult
 
 
+def _freeze(request: CheckRequest) -> CheckRequest:
+    """Capture each mutable live frontend once for both physical environments."""
+    from proofline.host.ir import SemanticInput, physical
+
+    if not isinstance(request.target, str):
+        return replace(request, target=SemanticInput.coerce(request.target))
+
+    target: Target = resolve_target(request.target, request.input_spec)
+    kind: Kind = _classify(target.spec)
+    image: Report
+    if kind == "llm":
+        from proofline.serving.ir import compile_serving_ir
+
+        image = compile_serving_ir(target.spec, online=request.online)
+    elif kind in ("onnx", "gguf"):
+        from proofline.host.interchange import compile_interchange_ir
+
+        image = compile_interchange_ir(target.spec)
+    else:
+        from proofline.source import from_trace
+
+        with physical(request.gpu) as bound:
+            dag, _, _ = _capture(request, target, bound.gpu)
+            image = from_trace(dag)
+    return replace(request, target=SemanticInput(image))
+
+
 def diff(
     a: CheckRequest,
     b: CheckRequest,
     *,
     max_regression_pct: float | None,
     include_gpu: bool,
+    counterfactual: bool = False,
 ) -> Comparison:
-    from proofline.presentation.reporting import diff_reports
+    from proofline.hardware.devices import DeviceSelection
+    from proofline.presentation.comparison import counterfactual_effects, diff_reports
+    from proofline.host.ir import SemanticInput
 
-    baseline: CheckResult = check(a)
-    candidate: CheckResult = check(b)
+    # Resolve siblings in the caller's scope. Nesting the two format scopes
+    # would let a detached A replace the catalog used by a preset B.
+    device_a: DeviceSelection
+    device_b: DeviceSelection
+    try:
+        device_a = DeviceSelection.resolve(a.gpu)
+        device_b = device_a if b.gpu is a.gpu or (isinstance(b.gpu, str) and a.gpu == b.gpu) else DeviceSelection.resolve(b.gpu)
+    except KeyError as exc:
+        raise ValueError(exc.args[0]) from exc
+    a = replace(a, gpu=device_a, target=a.target if isinstance(a.target, str) else SemanticInput.coerce(a.target))
+    b = replace(b, gpu=device_b, target=b.target if isinstance(b.target, str) else SemanticInput.coerce(b.target))
+    left: CheckRequest = _freeze(a) if counterfactual else a
+    right: CheckRequest = _freeze(b) if counterfactual else b
+    baseline: CheckResult = check(left)
+    candidate: CheckResult = check(right)
+
+    def label(request: CheckRequest, result: CheckResult) -> str:
+        # Use the evaluated entry name; linking an interchange image a second
+        # time can demand shapes intentionally left symbolic for the backend.
+        if not isinstance(request.target, str):
+            request = replace(request, target=result.report.get("model") or request.target)
+        return request.label(include_gpu)
+
     report: Report = diff_reports(
-        baseline.report,
-        candidate.report,
-        label_a=a.label(include_gpu),
-        label_b=b.label(include_gpu),
+        baseline.report, candidate.report, label_a=label(a, baseline), label_b=label(b, candidate),
         max_regression_pct=max_regression_pct,
     )
+    for side, result in (("a", baseline), ("b", candidate)):
+        for field in ("semantic_revision", "constraint_revision", "semantic_kind"):
+            if field in result.report:
+                report[f"{field}_{side}"] = result.report[field]
+    if counterfactual:
+        ba: CheckResult = check(replace(right, gpu=device_a))
+        ab: CheckResult = check(replace(left, gpu=device_b))
+        attribution: Report = counterfactual_effects(report, baseline.report, ba.report, ab.report, candidate.report)
+        report["counterfactual"] = attribution
+        if attribution["status"] == "complete":
+            values: str = ", ".join(f"{key}={attribution[key]}" for key in ("model", "hardware", "interaction", "total"))
+            report["runtime_caveats"].append(
+                f"Counterfactual {attribution['metric']} ({attribution['unit']}): {values}"
+            )
+        else:
+            report["runtime_caveats"].append(f"Counterfactual: {attribution['status']}")
     return Comparison(report, candidate)
+
+
+def diff_models(
+    a: SemanticInput | Mapping[str, Any] | Path | str,
+    b: SemanticInput | Mapping[str, Any] | Path | str,
+    target: ConstraintIR | GPU | DeviceSelection | str | None = None,
+    *,
+    target_b: ConstraintIR | GPU | DeviceSelection | str | None = None,
+    counterfactual: bool = False,
+    max_regression_pct: float | None = None,
+    as_decoder: bool = False,
+    **workload: Any,
+) -> Comparison:
+    """Compare two models, optionally evaluating all four model/device pairs."""
+    from proofline.config import effective_settings
+    from proofline.config.domains import validate_option
+
+    policy: Report = effective_settings("diff")
+    baseline: CheckRequest = _request("diff", a, target, as_decoder=as_decoder, **workload)
+    if target_b is None:
+        target_b = (policy["gpu_b"] if target is None else None) or baseline.gpu
+    if max_regression_pct is None:
+        max_regression_pct = policy["fail_on_regression"]
+    validate_option("diff", "fail_on_regression", max_regression_pct)
+    return diff(
+        baseline, replace(baseline, target=b, gpu=target_b),
+        max_regression_pct=max_regression_pct, include_gpu=True, counterfactual=counterfactual,
+    )
 
 
 preserve_record_paths(

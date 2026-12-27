@@ -1,9 +1,7 @@
 """Fusion planning: roles."""
 from __future__ import annotations
 
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-)
+from proofline.graph.ir import OpNode
 
 _RESAMPLE_UP_NAMES = (
     "upsample_bilinear2d",

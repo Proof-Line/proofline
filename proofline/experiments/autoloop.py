@@ -6,30 +6,18 @@ import copy
 import math
 import time
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-import torch
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 from proofline._compat import publish_records
 from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
-from proofline.compiler.optimizer import optimize_module
 from proofline.config import use_config
 from proofline.evidence.hw_evidence import reconcile_hardware_evidence
 from proofline.evidence.ptx_perf import audit_ptx_performance
-from proofline.experiments.bench import (
-    benchmark_pair,
-    validate_bench_report,
-)
-from proofline.experiments.bench import (
-    build_workload_identity as build_workload_identity,
-)
 from proofline.experiments.measurement.device import _gpu_devices_match
-from proofline.experiments.optimization.baseline import verify_baseline
-from proofline.experiments.optimization.buffers import (
-    _compute_module_buffer_digest as _compute_module_buffer_digest,
-)
 from proofline.experiments.optimization.diagnosis import (
     diagnose_optimization_gap as diagnose_optimization_gap,
 )
@@ -40,11 +28,9 @@ from proofline.experiments.optimization.frontier import (
     _pareto_provably_dominated_ids as _pareto_provably_dominated_ids,
 )
 from proofline.experiments.optimization.history import (
+    _IR_SESSION_SCHEMA_VERSION,
     _SESSION_SCHEMA_VERSION,
     read_session,
-)
-from proofline.experiments.optimization.identity import (
-    _compute_module_code_digest as _compute_module_code_digest,
 )
 from proofline.experiments.optimization.memory import (
     _estimate_dag_peak_mem_mb as _estimate_dag_peak_mem_mb,
@@ -75,6 +61,7 @@ from proofline.experiments.optimization.runtime import (
     _with_target_formats,
     as_mapping,
     evidence_source,
+    validate_dtype,
 )
 from proofline.experiments.optimization.runtime import (
     _normalize_bound_label as _normalize_bound_label,
@@ -92,7 +79,10 @@ from proofline.experiments.optimization.store import SessionStore, _with_session
 from proofline.experiments.optimization.workload import (
     _candidate_pattern_signature as _candidate_pattern_signature,
 )
-from proofline.graph.meter import _parse_dtype, analyze
+from proofline.experiments.optimization.semantic import (
+    Invocation, as_subject, binding_revision, candidate_spec, restore, snapshot,
+)
+from proofline.host.ir import SemanticInput
 from proofline.graph.trace import (
     IncompleteTraceError,
     report_error,
@@ -100,6 +90,30 @@ from proofline.graph.trace import (
 )
 from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU, DeviceSelection, _dtype_key
+
+
+def _compute_module_buffer_digest(model: nn.Module) -> str | None:
+    from proofline.experiments.optimization.buffers import _compute_module_buffer_digest as digest
+
+    return digest(model)
+
+
+def _compute_module_code_digest(model: nn.Module) -> str:
+    from proofline.experiments.optimization.identity import _compute_module_code_digest as digest
+
+    return digest(model)
+
+
+def build_workload_identity(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from proofline.experiments.bench import build_workload_identity as identity
+
+    return identity(*args, **kwargs)
+
+
+def optimize_module(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    from proofline.compiler.optimizer import optimize_module as optimize
+
+    return optimize(*args, **kwargs)
 
 
 def _measured_median_us(report: Mapping[str, object], role: str) -> float | None:
@@ -113,10 +127,13 @@ def _measured_median_us(report: Mapping[str, object], role: str) -> float | None
 
 
 def prune_and_rank_candidates(
-    baseline: nn.Module | Mapping[str, Any],
-    candidates: Sequence[Mapping[str, Any]],
+    baseline: nn.Module | SemanticInput | Path | Mapping[str, Any],
+    candidates: Sequence[Mapping[str, Any] | SemanticInput | Path],
     *,
     example_input: Any = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     gpu: GPU | ConstraintIR | str | Path | None = None,
     dtype: str | None = None,
     eval_mode: bool = True,
@@ -138,6 +155,7 @@ def prune_and_rank_candidates(
             baseline,
             candidates,
             evaluate_schedule=_evaluate_schedule_candidate,
+            invocation=Invocation(batch_size, prompt_len, context_len),
             example_input=example_input,
             gpu=gpu,
             dtype=dtype,
@@ -163,8 +181,11 @@ class OptimizationSession(SessionStore):
         cls,
         state_path: str | Path,
         *,
-        baseline_model: nn.Module,
-        example_input: Any,
+        baseline_model: nn.Module | SemanticInput | Mapping[str, Any] | Path,
+        example_input: Any = None,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        context_len: int | None = None,
         gpu: GPU | ConstraintIR | str | Path | None = None,
         dtype: str | None = None,
         eval_mode: bool = True,
@@ -184,8 +205,14 @@ class OptimizationSession(SessionStore):
         min_remaining_headroom_x = option("min_headroom", min_remaining_headroom_x)
         max_regs_per_thread = option("max_regs", max_regs_per_thread)
         min_expected_speedup_x = option("session_min_speedup", min_expected_speedup_x)
-        if not isinstance(baseline_model, nn.Module):
-            raise TypeError(f"baseline_model must be an nn.Module, got {type(baseline_model).__name__}")
+        subject: SemanticInput | None = as_subject(baseline_model)
+        request: Invocation = Invocation(batch_size, prompt_len, context_len)
+        if subject is None:
+            import torch.nn as nn
+            from proofline.graph.meter import analyze
+
+            if not isinstance(baseline_model, nn.Module):
+                raise TypeError(f"baseline_model must be an nn.Module or SemanticInput, got {type(baseline_model).__name__}")
         baseline_label_s = str(baseline_label).strip() if isinstance(baseline_label, str) else ""
         if not baseline_label_s:
             raise ValueError(f"baseline_label must be a non-empty string, got {baseline_label!r}")
@@ -193,7 +220,7 @@ class OptimizationSession(SessionStore):
         if isinstance(target_efficiency, bool) or not isinstance(target_efficiency, (int, float)) or not (math.isfinite(float(target_efficiency)) and 0.0 < float(target_efficiency) <= 1.0):
             raise ValueError(f"target_efficiency must be in (0, 1], got {target_efficiency!r}")
         target_efficiency = float(target_efficiency)
-        _parse_dtype(dtype)
+        validate_dtype(dtype)
         profile: GPU = _resolve_gpu_device(device_spec)
         constraints: ConstraintIR = profile.constraint_ir()
         gpu_obj: GPU = _resolve_gpu_device(constraints)
@@ -208,55 +235,73 @@ class OptimizationSession(SessionStore):
         # Planning can retrace a canonical graph even after the initial trace
         # succeeds. Publish the baseline estimates and plan as one unit.
         trace_error: str | None = None
-        try:
-            base_an = analyze(baseline_model, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
-            require_complete_report(base_an)
-            base_plan = optimize_module(
-                baseline_model,
-                example_input,
-                gpu=gpu_obj,
-                dtype=dtype,
-                depth="kernel",
-                eval_mode=eval_mode,
-                include_backward=not eval_mode,
-                memory_budget_mb=memory_budget_mb if not eval_mode else None,
-                max_regs_per_thread=max_regs_per_thread,
+        persisted: dict[str, Any]
+        if subject is not None:
+            base_an = request.analysis(subject, gpu_obj, dtype, eval_mode)
+            base_plan = request.plan(
+                subject, gpu_obj, dtype, eval_mode,
+                memory_budget_mb=memory_budget_mb, max_regs_per_thread=max_regs_per_thread,
             )
             require_complete_report(base_plan)
-        except IncompleteTraceError as exc:
-            # Identity checks and empirical benchmarks remain valid even
-            # when static pruning and calibration have no complete trace.
-            trace_error = str(exc)
-            base_an = {}
-            base_plan = {}
-        # Benchmark identity uses the concrete tensor ABI; the session keeps
-        # the user's spelling for instruction and schedule selection.
-        wl_id = build_workload_identity(
-            baseline_model,
-            example_input,
-            dtype=_dtype_key(dtype),
-            eval_mode=eval_mode,
-            phase_scope="fwd",
-        )
-        wl_binding = {
-            k: wl_id[k]
-            for k in (
-                "schema",
-                "workload_match_scope",
-                "weights_value_bound",
-                "dtype_canonical",
-                "torch_dtype",
-                "input_shape_digest",
-                "input_layout_digest",
-                "eval_mode",
-                "phase_scope",
-                "baseline_class",
-                "baseline_identity_kind",
-                "baseline_param_digest",
-                "baseline_param_count",
+            wl_binding = base_an["workload_identity"]
+            persisted = snapshot(subject)
+        else:
+            try:
+                base_an = analyze(baseline_model, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
+                require_complete_report(base_an)
+                base_plan = optimize_module(
+                    baseline_model,
+                    example_input,
+                    gpu=gpu_obj,
+                    dtype=dtype,
+                    depth="kernel",
+                    eval_mode=eval_mode,
+                    include_backward=not eval_mode,
+                    memory_budget_mb=memory_budget_mb if not eval_mode else None,
+                    max_regs_per_thread=max_regs_per_thread,
+                )
+                require_complete_report(base_plan)
+            except IncompleteTraceError as exc:
+                # Identity checks and empirical benchmarks remain valid even
+                # when static pruning and calibration have no complete trace.
+                trace_error = str(exc)
+                base_an = {}
+                base_plan = {}
+            # Benchmark identity uses the concrete tensor ABI; the session keeps
+            # the user's spelling for instruction and schedule selection.
+            wl_id = build_workload_identity(
+                baseline_model,
+                example_input,
+                dtype=_dtype_key(dtype),
+                eval_mode=eval_mode,
+                phase_scope="fwd",
             )
-            if k in wl_id
-        }
+            wl_binding = {
+                k: wl_id[k]
+                for k in (
+                    "schema",
+                    "workload_match_scope",
+                    "weights_value_bound",
+                    "dtype_canonical",
+                    "torch_dtype",
+                    "input_shape_digest",
+                    "input_layout_digest",
+                    "eval_mode",
+                    "phase_scope",
+                    "baseline_class",
+                    "baseline_identity_kind",
+                    "baseline_param_digest",
+                    "baseline_param_count",
+                )
+                if k in wl_id
+            }
+            base_buf_dig: str | None = _compute_module_buffer_digest(baseline_model)
+            persisted = {
+                "code_digest": _compute_module_code_digest(baseline_model),
+                "buffer_digest": base_buf_dig,
+                "buffer_digest_meta": base_buf_dig is None,
+                "source_sha256": str(baseline_source_sha256) if baseline_source_sha256 else None,
+            }
         init_diag = diagnose_optimization_gap(
             gpu=gpu_obj,
             dtype=dtype,
@@ -277,7 +322,9 @@ class OptimizationSession(SessionStore):
         ]
         base_mem_mb = _extract_peak_mem_mb(base_an, base_plan)
         mod_peak_mb: float | None = None
-        if trace_error is None:
+        if subject is not None:
+            init_diag.update(subject.identity(constraints))
+        elif trace_error is None:
             mod_peak_mb = _estimate_module_peak_mem_mb(
                 baseline_model, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode,
             )
@@ -287,10 +334,11 @@ class OptimizationSession(SessionStore):
             base_mem_mb = max(base_mem_mb, mod_peak_mb) if base_mem_mb is not None else mod_peak_mb
         base_bsum: dict[str, object] = dict(as_mapping(base_plan.get("bounds_summary_us")))
         state: dict[str, Any] = {
-            "schema_version": _SESSION_SCHEMA_VERSION,
+            "schema_version": _IR_SESSION_SCHEMA_VERSION if subject else _SESSION_SCHEMA_VERSION,
             "created_at_epoch_s": round(time.time(), 3),
             "updated_at_epoch_s": round(time.time(), 3),
             "config": {
+                **({"invocation": request.options()} if subject else {}),
                 "gpu_spec": gpu_spec_str,
                 "gpu_profile": _serialize_gpu_profile(profile),
                 "constraint_ir": constraints.to_dict(),
@@ -340,12 +388,10 @@ class OptimizationSession(SessionStore):
                 "counterfactual_plans": _sanitize_json(base_plan.get("counterfactual_plans") or []),
                 "kernel_schedules": _sanitize_json(base_kernel_scheds),
                 "workload_identity": _sanitize_json(wl_binding),
-                "code_digest": _compute_module_code_digest(baseline_model),
-                "buffer_digest": (base_buf_dig := _compute_module_buffer_digest(baseline_model)),
-                "buffer_digest_meta": bool(base_buf_dig is None),
-                "source_sha256": str(baseline_source_sha256) if baseline_source_sha256 else None,
+                **persisted,
             },
             "best_candidate": {
+                **(subject.identity(constraints) if subject else {}),
                 "id": str(baseline_label),
                 "is_baseline": True,
                 "speedup_vs_baseline_x": 1.0,
@@ -375,6 +421,20 @@ class OptimizationSession(SessionStore):
     @classmethod
     def load(cls, state_path: str | Path) -> "OptimizationSession":
         return cls(*read_session(state_path))
+
+    @property
+    def semantic_baseline(self) -> SemanticInput | None:
+        if self.state["schema_version"] == _IR_SESSION_SCHEMA_VERSION:
+            return restore(self.state["baseline"])
+        return None
+
+    def _checked_subject(self, supplied: object) -> SemanticInput | None:
+        baseline: SemanticInput | None = self.semantic_baseline
+        if baseline is not None and supplied is not None:
+            other: SemanticInput | None = as_subject(supplied)
+            if other is None or binding_revision(other) != binding_revision(baseline):
+                raise ValueError("Supplied Semantic IR conflicts with persisted session baseline")
+        return baseline
 
     def diagnose(
         self,
@@ -446,26 +506,35 @@ class OptimizationSession(SessionStore):
         )
         if not using_promoted_cand and report_error(base):
             diag["trace_error"] = report_error(base)
+        active = best if using_promoted_cand else base
+        if active.get("semantic_revision"):
+            diag["semantic_revision"] = active["semantic_revision"]
+            diag["binding_revision"] = active["binding_revision"]
         self.state["latest_diagnosis"] = _sanitize_json(diag)
         self._save()
         return copy.deepcopy(diag)
 
     def prune(
         self,
-        candidates: Sequence[Mapping[str, Any]],
+        candidates: Sequence[Mapping[str, Any] | SemanticInput | Path],
         *,
         example_input: Any = None,
         top_k: int | None = None,
         min_expected_speedup_x: float | None = None,
         prune_pareto_dominated: bool = False,
         gpu_override: GPU | ConstraintIR | str | Path | None = None,
-        baseline_model: nn.Module | None = None,
+        baseline_model: nn.Module | SemanticInput | Path | Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         cfg = self.state["config"]
         base_gpu = self._gpu(None)
         eff_gpu = self._gpu(gpu_override, allow_retarget=True)
-        base_target: nn.Module | Mapping[str, Any] = self.state["baseline"]
-        if eff_gpu is not base_gpu:
+        base_target: nn.Module | SemanticInput | Mapping[str, Any] = self.state["baseline"]
+        subject: SemanticInput | None = self._checked_subject(baseline_model) if baseline_model is not None or eff_gpu is not base_gpu else None
+        if eff_gpu is not base_gpu and subject is not None:
+            base_target = subject
+        elif eff_gpu is not base_gpu:
+            from proofline.experiments.optimization.baseline import verify_baseline
+
             if baseline_model is None or example_input is None:
                 raise ValueError(
                     "gpu_override differs from persisted session GPU; pass baseline_model and example_input "
@@ -496,6 +565,7 @@ class OptimizationSession(SessionStore):
             online_calibrator=use_calibrator,
             failure_blacklist=self.state.get("failure_blacklist") or [],
             expected_workload=self.state["baseline"].get("workload_identity"),
+            **cfg.get("invocation", {}),
         )
         pt = self.state["pruning_totals"]
         pt["batches_run"] = int(pt.get("batches_run", 0)) + 1
@@ -564,9 +634,14 @@ class OptimizationSession(SessionStore):
         cand_opt_plan: Mapping[str, Any] | None = None,
         hw_evidence_summary: Mapping[str, Any] | None = None,
         error_localization_summary: Mapping[str, Any] | None = None,
+        runtime_workload: Mapping[str, Any] | None = None,
+        evidence: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
+        from proofline.experiments.measurement.validation import validate_bench_report
+
         cfg = self.state["config"]
-        base_wl = self.state["baseline"].get("workload_identity")
+        base_wl = runtime_workload or self.state["baseline"].get("workload_identity")
+        provenance: dict[str, Any] = dict(evidence or {})
         gpu_target: GPU = self._gpu(expected_device_override)
         dev_name_cfg = str(gpu_target.name or "")
         wl_valid = bool(
@@ -584,7 +659,7 @@ class OptimizationSession(SessionStore):
             val_ok, val_tier, val_reason = validate_bench_report(
                 bench_rep,
                 expected_device=exp_dev,
-                expected_dtype=_dtype_key(cfg["dtype"]),
+                expected_dtype=base_wl["dtype_canonical"] if runtime_workload else _dtype_key(cfg["dtype"]),
                 expected_workload=dict(base_wl),
                 require_workload_binding=True,
             )
@@ -702,6 +777,7 @@ class OptimizationSession(SessionStore):
                 self.state["best_candidate"] = {
                     "id": candidate_id,
                     "is_baseline": False,
+                    **provenance,
                     "speedup_vs_baseline_x": round(eff_sp_med, 4),
                     "speedup_vs_baseline_x_raw": float(eff_sp_med),
                     "speedup_ci95_x": list(eff_sp_ci) if eff_sp_ci is not None else None,
@@ -725,6 +801,7 @@ class OptimizationSession(SessionStore):
         rec = {
             "iteration": len(self.state["history"]) + 1,
             "candidate_id": candidate_id,
+            **provenance,
             "status": status,
             "detail": detail,
             "pattern_sig": pattern_sig,
@@ -799,14 +876,61 @@ class OptimizationSession(SessionStore):
             or (arch_l == "generic" and vendor_l in ("", "generic", "cpu"))
         )
 
+    def _benchmark_backend(
+        self, base_gpu: GPU, cfg: Mapping[str, Any], backend: str | None,
+    ) -> str | None:
+        is_cpu_sess = self._is_cpu_profile(base_gpu, cfg)
+        eff_backend = backend
+        if is_cpu_sess:
+            if eff_backend is None:
+                eff_backend = "cpu"
+            elif str(eff_backend).strip().lower() != "cpu":
+                raise ValueError(
+                    f"CPU session ({base_gpu.name}) cannot execute benchmark on non-CPU backend={eff_backend!r}"
+                )
+        else:
+            import torch
+
+            if eff_backend is not None and str(eff_backend).strip().lower() == "cpu":
+                raise ValueError(
+                    f"GPU session ({base_gpu.name}) cannot execute benchmark on CPU backend={eff_backend!r}"
+                )
+            if eff_backend is None:
+                if torch.cuda.is_available():
+                    eff_backend = "cuda"
+                elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+                    eff_backend = "mps"
+                else:
+                    raise ValueError(
+                        f"GPU session ({base_gpu.name}) requires a matching GPU backend, but no CUDA/MPS accelerator is available"
+                    )
+            if str(eff_backend).strip().lower().startswith("cuda"):
+                if not torch.cuda.is_available():
+                    raise ValueError(
+                        f"GPU session ({base_gpu.name}) requested backend={eff_backend!r}, but CUDA is unavailable"
+                    )
+                bk_s = str(eff_backend).strip().lower()
+                dev_i = int(bk_s.split(":", 1)[1]) if ":" in bk_s else torch.cuda.current_device()
+                act_dev_name = torch.cuda.get_device_name(dev_i)
+                if not _gpu_devices_match(base_gpu.name, act_dev_name):
+                    raise ValueError(
+                        f"Active CUDA device {act_dev_name!r} does not match persisted session GPU {base_gpu.name!r}"
+                    )
+        return eff_backend
+
     @_with_session_formats
     def evaluate_candidate(
         self,
         candidate_id: str,
-        candidate_model: nn.Module,
+        candidate_model: nn.Module | SemanticInput | Path | Mapping[str, Any],
         *,
-        baseline_model: nn.Module,
-        example_input: Any,
+        baseline_model: nn.Module | SemanticInput | Path | Mapping[str, Any] | None = None,
+        example_input: Any = None,
+        plan_only: bool = False,
+        project_root: str | Path | None = None,
+        candidate_root: str | Path | None = None,
+        factory: str | None = None,
+        candidate_factory: str | None = None,
         backend: str | None = None,
         warmup: int | None = None,
         iters: int | None = None,
@@ -838,54 +962,44 @@ class OptimizationSession(SessionStore):
         cid = candidate_id.strip()
         base_gpu: GPU = self._gpu(gpu_override)
         cfg = self.state["config"]
-        verify_baseline(
-            self.state["baseline"], cfg, baseline_model, example_input, measuring=True
-        )
-        base_src_sha = self.state["baseline"].get("source_sha256")
-        if isinstance(base_src_sha, str) and base_src_sha.strip():
-            if not (isinstance(baseline_source_sha256, str) and baseline_source_sha256.strip()):
-                raise ValueError(
-                    "Session baseline requires baseline_source_sha256 authentication, but none was supplied"
-                )
-            if str(baseline_source_sha256).strip() != base_src_sha.strip():
-                raise ValueError(
-                    "Supplied baseline source file conflicts with persisted session baseline (source_sha256 mismatch)"
-                )
-        is_cpu_sess = self._is_cpu_profile(base_gpu, cfg)
-        eff_backend = backend
-        if is_cpu_sess:
-            if eff_backend is None:
-                eff_backend = "cpu"
-            elif str(eff_backend).strip().lower() != "cpu":
-                raise ValueError(
-                    f"CPU session ({base_gpu.name}) cannot execute benchmark on non-CPU backend={eff_backend!r}"
-                )
+        subject: SemanticInput | None = self._checked_subject(baseline_model)
+        request: Invocation = Invocation(**cfg.get("invocation", {}))
+        trial: SemanticInput | None = None
+        provenance: dict[str, Any] = {}
+        if subject is not None:
+            trial = as_subject(candidate_spec({"model": candidate_model}, baseline=subject).get("model"))
+            if trial is None:
+                raise ValueError("A semantic session requires a Semantic IR candidate")
+            candidate_model = trial
+            provenance = {
+                **trial.identity(base_gpu.constraint_ir()), "binding_revision": binding_revision(trial),
+                "baseline_semantic_revision": subject.revision,
+            }
+            if force_skip_prune and request.interface(trial, cfg["dtype"], cfg["eval_mode"]) != self.state["baseline"]["workload_identity"]:
+                raise ValueError("Semantic candidate input or output signature differs from baseline")
         else:
-            if eff_backend is not None and str(eff_backend).strip().lower() == "cpu":
-                raise ValueError(
-                    f"GPU session ({base_gpu.name}) cannot execute benchmark on CPU backend={eff_backend!r}"
-                )
-            if eff_backend is None:
-                if torch.cuda.is_available():
-                    eff_backend = "cuda"
-                elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
-                    eff_backend = "mps"
-                else:
+            from proofline.experiments.optimization.baseline import verify_baseline
+
+            if baseline_model is None or example_input is None:
+                raise ValueError("A module session requires baseline_model and example_input")
+            verify_baseline(
+                self.state["baseline"], cfg, baseline_model, example_input, measuring=True
+            )
+            base_src_sha = self.state["baseline"].get("source_sha256")
+            if isinstance(base_src_sha, str) and base_src_sha.strip():
+                if not (isinstance(baseline_source_sha256, str) and baseline_source_sha256.strip()):
                     raise ValueError(
-                        f"GPU session ({base_gpu.name}) requires a matching GPU backend, but no CUDA/MPS accelerator is available"
+                        "Session baseline requires baseline_source_sha256 authentication, but none was supplied"
                     )
-            if str(eff_backend).strip().lower().startswith("cuda"):
-                if not torch.cuda.is_available():
+                if str(baseline_source_sha256).strip() != base_src_sha.strip():
                     raise ValueError(
-                        f"GPU session ({base_gpu.name}) requested backend={eff_backend!r}, but CUDA is unavailable"
+                        "Supplied baseline source file conflicts with persisted session baseline (source_sha256 mismatch)"
                     )
-                bk_s = str(eff_backend).strip().lower()
-                dev_i = int(bk_s.split(":", 1)[1]) if ":" in bk_s else torch.cuda.current_device()
-                act_dev_name = torch.cuda.get_device_name(dev_i)
-                if not _gpu_devices_match(base_gpu.name, act_dev_name):
-                    raise ValueError(
-                        f"Active CUDA device {act_dev_name!r} does not match persisted session GPU {base_gpu.name!r}"
-                    )
+        # Keep the existing live-module backend check before touching session state.
+        # IR requests can be entirely pruned on a worker without a tensor runtime.
+        eff_backend: str | None = None
+        if subject is None and not plan_only:
+            eff_backend = self._benchmark_backend(base_gpu, cfg, backend)
         cand_spec = {"id": cid, "model": candidate_model, "tags": list(tags), "notes": notes}
         pat_sig = _candidate_pattern_signature(cand_spec, dtype=str(cfg["dtype"]))
 
@@ -907,6 +1021,7 @@ class OptimizationSession(SessionStore):
                     "iteration": len(self.state["history"]) + 1,
                     "candidate_id": cid,
                     "status": "PRUNED_BEFORE_GPU",
+                    **provenance,
                     "detail": f"{pruned_info.get('prune_reason')}: {pruned_info.get('prune_detail')}",
                     "pattern_sig": pat_sig,
                     "tags": list(tags),
@@ -921,7 +1036,8 @@ class OptimizationSession(SessionStore):
                     "evidence_tier": "STATIC_PRUNED",
                     "hardware_evidence": None,
                 }
-                self.state["history"].append(rec)
+                if not plan_only:
+                    self.state["history"].append(rec)
                 diag = self.diagnose(gpu_override=gpu_override)
                 return {
                     "record": copy.deepcopy(rec),
@@ -937,40 +1053,52 @@ class OptimizationSession(SessionStore):
 
         cand_an_full: dict[str, Any] | None = None
         cand_opt_full: dict[str, Any] | None = None
-        try:
-            gpu_eff: GPU = base_gpu
-            cand_an_full = analyze(
-                candidate_model,
-                example_input,
-                gpu_eff,
-                dtype=str(cfg["dtype"]),
-                eval_mode=bool(cfg["eval_mode"]),
-            )
-            require_complete_report(cand_an_full)
-            if force_skip_prune:
-                cand_est_us = _extract_primary_est_us(cand_an_full, eval_mode=bool(cfg["eval_mode"]))
-                cand_bound = _normalize_bound_label(cand_an_full.get("binding") or cand_an_full.get("bound"))
-            cand_opt_full = optimize_module(
-                candidate_model,
-                example_input,
-                gpu=gpu_eff,
-                dtype=str(cfg["dtype"]),
-                depth="kernel",
-                eval_mode=bool(cfg["eval_mode"]),
-                include_backward=not bool(cfg["eval_mode"]),
-                memory_budget_mb=cfg.get("memory_budget_mb") if not bool(cfg["eval_mode"]) else None,
-                max_regs_per_thread=int(cfg["max_regs_per_thread"]),
+        if trial is not None:
+            cand_an_full = request.analysis(trial, base_gpu, cfg["dtype"], cfg["eval_mode"])
+            cand_est_us = _extract_primary_est_us(cand_an_full, eval_mode=cfg["eval_mode"])
+            cand_bound = _normalize_bound_label(cand_an_full.get("binding"))
+            cand_opt_full = request.plan(
+                trial, base_gpu, cfg["dtype"], cfg["eval_mode"],
+                memory_budget_mb=cfg.get("memory_budget_mb"), max_regs_per_thread=cfg["max_regs_per_thread"],
             )
             require_complete_report(cand_opt_full)
-        except IncompleteTraceError:
-            # A forced benchmark can measure an untraceable model. Treat both
-            # analysis passes as one estimate, as for the persisted baseline.
-            cand_an_full = None
-            cand_opt_full = None
-            cand_est_us = None
-            cand_bound = "unknown"
-        except Exception:
-            pass
+        else:
+            from proofline.graph.meter import analyze
+
+            try:
+                gpu_eff: GPU = base_gpu
+                cand_an_full = analyze(
+                    candidate_model,
+                    example_input,
+                    gpu_eff,
+                    dtype=str(cfg["dtype"]),
+                    eval_mode=bool(cfg["eval_mode"]),
+                )
+                require_complete_report(cand_an_full)
+                if force_skip_prune:
+                    cand_est_us = _extract_primary_est_us(cand_an_full, eval_mode=bool(cfg["eval_mode"]))
+                    cand_bound = _normalize_bound_label(cand_an_full.get("binding") or cand_an_full.get("bound"))
+                cand_opt_full = optimize_module(
+                    candidate_model,
+                    example_input,
+                    gpu=gpu_eff,
+                    dtype=str(cfg["dtype"]),
+                    depth="kernel",
+                    eval_mode=bool(cfg["eval_mode"]),
+                    include_backward=not bool(cfg["eval_mode"]),
+                    memory_budget_mb=cfg.get("memory_budget_mb") if not bool(cfg["eval_mode"]) else None,
+                    max_regs_per_thread=int(cfg["max_regs_per_thread"]),
+                )
+                require_complete_report(cand_opt_full)
+            except IncompleteTraceError:
+                # A forced benchmark can measure an untraceable model. Treat both
+                # analysis passes as one estimate, as for the persisted baseline.
+                cand_an_full = None
+                cand_opt_full = None
+                cand_est_us = None
+                cand_bound = "unknown"
+            except Exception:
+                pass
 
         # Step 2: Optional PTX/ptxas/NCU/SASS/cache audit
         # Use the same decoded evidence for reconciliation and the later diagnosis.
@@ -995,12 +1123,52 @@ class OptimizationSession(SessionStore):
                 )
                 hw_sum["reconcile_summary"] = rc.get("summary")
 
-        # Step 3: Isolated anti-cheat paired benchmark
+        if plan_only:
+            return {
+                "record": {
+                    "iteration": len(self.state["history"]) + 1,
+                    "candidate_id": cid, "pattern_sig": pat_sig, **provenance,
+                    "status": "PLANNED", "evidence_tier": "STATIC_MODEL",
+                    "est_latency_us": cand_est_us, "measured_median_us": None,
+                    "timing_valid": False, "hardware_evidence": hw_sum,
+                    "detail": f"Modeled {cand_bound}-bound latency: {cand_est_us} us",
+                },
+                "analysis": cand_an_full, "opt_plan": cand_opt_full,
+                "best_candidate": copy.deepcopy(self.state["best_candidate"]),
+                "calibrator": self._calibrator().fit_parameters(),
+            }
+
+        # Step 3: Isolated paired benchmark. One generated input tuple is shared
+        # by both implementations, with the same seeded state initialization.
+        runtime_workload: dict[str, Any] | None = None
+        runtime_precision: str = _dtype_key(cfg["dtype"])
+        if subject is not None and trial is not None:
+            from proofline.experiments.semantic import materialize, runtime_dtype
+
+            eff_backend = self._benchmark_backend(base_gpu, cfg, backend)
+            runtime_precision = runtime_dtype(cfg["dtype"])
+            ref = materialize(subject, project_root=project_root, factory=factory,
+                              dtype=cfg["dtype"], seed=seed, **request.options())
+            alt = materialize(trial, project_root=candidate_root or project_root, factory=candidate_factory,
+                              dtype=cfg["dtype"], seed=seed, **request.options())
+            if ref.evidence["inputs"] != alt.evidence["inputs"]:
+                raise ValueError("Paired runtime input shapes and dtypes must agree")
+            baseline_model, candidate_model, example_input = ref.model, alt.model, ref.inputs
+            runtime_workload = build_workload_identity(
+                baseline_model, example_input, dtype=runtime_precision, eval_mode=cfg["eval_mode"],
+            )
+            provenance["runtime_evidence"] = {
+                "baseline": ref.evidence, "candidate": alt.evidence,
+                "phase_scope": "fwd", "seed": seed,
+            }
+
+        from proofline.experiments.bench import benchmark_pair
+
         bench_rep = benchmark_pair(
             baseline_model,
             candidate_model,
             example_input,
-            dtype=_dtype_key(cfg["dtype"]),
+            dtype=runtime_precision,
             backend=eff_backend,
             warmup=warmup,
             iters=iters,
@@ -1026,7 +1194,7 @@ class OptimizationSession(SessionStore):
                     baseline_model,
                     candidate_model,
                     example_input,
-                    dtype=_dtype_key(cfg["dtype"]),
+                    dtype=runtime_precision,
                     backend=eff_backend,
                     rtol=rtol,
                     atol=atol,
@@ -1066,6 +1234,8 @@ class OptimizationSession(SessionStore):
             cand_opt_plan=cand_opt_full,
             hw_evidence_summary=hw_sum,
             error_localization_summary=err_loc_sum,
+            runtime_workload=runtime_workload,
+            evidence=provenance,
         )
 
     @_with_session_formats
@@ -1109,6 +1279,8 @@ class OptimizationSession(SessionStore):
             {
                 "schema_version": self.state["schema_version"],
                 "state_path": str(self.state_path),
+                **{key: self.state["baseline"][key] for key in ("semantic_revision", "binding_revision")
+                   if key in self.state["baseline"]},
                 "device": self.state["config"]["device_name"],
                 "constraint_revision": self.state["config"].get("constraint_revision"),
                 "arch": self.state["config"]["arch"],

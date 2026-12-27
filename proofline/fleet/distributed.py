@@ -28,10 +28,11 @@ from proofline.fleet.interconnect import (
     ParallelPolicy,
     infer_interconnect,
 )
-from proofline.fleet.training_and_concurrency import _opt_bytes_and_traffic_per_param
-from proofline.fleet.training_policy import plan_devices, plan_dtype
+from proofline.fleet.training_and_concurrency import _Capture, _capture, _opt_bytes_and_traffic_per_param
+from proofline.fleet.training_policy import bind_plan_target, plan_devices, plan_dtype
 from proofline.graph.phase import Phase
 from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.host.ir import SemanticInput
 from proofline.serving.generation import SERVING, architecture, prefill_metrics
 from proofline.serving.llm_moe import (
     LLMConfig,
@@ -41,6 +42,9 @@ from proofline.serving.llm_moe import (
 
 if TYPE_CHECKING:
     from torch import nn
+
+    from proofline.graph.ir import ComputeDAG
+    from proofline.hardware.constraints import ConstraintIR
 
 
 __all__ = [
@@ -99,17 +103,16 @@ class _ModuleProfile:
 
 
 def _module_profile(
-    model: nn.Module, example_input: Any, gpu: GPU, dtype: Any, train: bool
+    model: nn.Module | SemanticInput, example_input: Any, gpu: GPU, dtype: Any, train: bool,
+    *, batch_size: int | None = None, prompt_len: int | None = None,
 ) -> _ModuleProfile:
-    from torch import nn
+    from proofline.graph.bounds import evaluate_dag_bounds
 
-    from proofline.fleet.training_and_concurrency import _dag_saved_act_bytes
-    from proofline.graph.autodiff_bounds import (
-        dag_from_torch_module,
-        evaluate_dag_bounds,
+    sample: _Capture = _capture(
+        model, example_input, gpu, dtype, train=train, input_grad=train,
+        batch=batch_size, seq_len=prompt_len,
     )
-
-    dag = dag_from_torch_module(model, example_input, gpu=gpu, dtype=dtype, input_requires_grad=train)
+    dag: ComputeDAG = sample.dag
     if dag.notes.get("trace_error"):
         raise RuntimeError(f"distributed meta trace failed: {dag.notes['trace_error']}")
     bounds = evaluate_dag_bounds(dag, gpu, phase=Phase.TRAIN_STORE if train else Phase.FORWARD)
@@ -126,32 +129,39 @@ def _module_profile(
     attention = [node for node in dag.nodes if node.kind == "sdpa"]
     attention_work = sum(node.W_fwd + (node.W_bwd_dx + node.W_bwd_dw if train else 0.0) for node in attention)
     kv_payload = max((node.Q_fwd - 2 * node.attrs.get("out_bytes", 0.0) for node in attention), default=0.0)
-    shape = _shape_of(example_input)
-    container_blocks = max(
-        (
-            len(m)
-            for m in model.modules()
-            if (isinstance(m, nn.ModuleList) or (m is model and isinstance(m, nn.Sequential))) and len(m) >= 2
-        ),
-        default=0,
-    )
+    if isinstance(model, SemanticInput):
+        batch: int = sample.batch
+        max_param: int = int(dag.notes["max_param_elements"])
+        container_blocks: int = model.decoder().n_layers if model.is_decoder else 0
+    else:
+        from torch import nn
+
+        shape: tuple[int, ...] = _shape_of(example_input)
+        batch = batch_size or (max(1, shape[0]) if shape else 1)
+        max_param = max((p.numel() for p in model.parameters()), default=0)
+        container_blocks = max(
+            (len(m) for m in model.modules()
+             if (isinstance(m, nn.ModuleList) or (m is model and isinstance(m, nn.Sequential))) and len(m) >= 2),
+            default=0,
+        )
+    format_key: str = dag.notes.get("dtype_key", dag.dtype) if isinstance(model, SemanticInput) else dag.dtype
     inferred_blocks = container_blocks or max(1, (len(gemms) // 2) if len(gemms) >= 2 else len(compute_ops))
     return _ModuleProfile(
         bounds["W_tot_GFLOP"] * 1e9,
         bounds["Q_min_io_MB"] * 1e6,
-        _dag_saved_act_bytes(dag, "train" if train else "forward"),
-        payload or max(dag.input_bytes, dag.output_bytes),
-        sum(p.numel() for p in model.parameters()),
-        sum(p.numel() for p in model.parameters() if p.requires_grad),
-        max((p.numel() for p in model.parameters()), default=0),
-        sum(b.numel() * b.element_size() for b in model.buffers()),
+        sample.saved("train" if train else "forward"),
+        (payload or max(dag.input_bytes, dag.output_bytes)) * sample.activation_scale,
+        sample.params,
+        sample.trainable,
+        max_param,
+        int(sample.buffers),
         inferred_blocks,
         len(attention),
         attention_work,
-        max(0.0, kv_payload),
-        max(1, shape[0]) if shape else 1,
-        float(dtype_bytes(dag.dtype)),
-        dag.dtype,
+        max(0.0, kv_payload) * sample.activation_scale,
+        batch,
+        float(dtype_bytes(format_key)),
+        format_key,
     )
 
 
@@ -314,15 +324,18 @@ def _module_phase(value: str) -> Phase:
     return phase
 
 
+@bind_plan_target
 def analyze_distributed_module(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | None = None,
+    model: nn.Module | SemanticInput,
+    example_input: Any = None,
+    gpu: GPU | ConstraintIR | None = None,
     strategy: ParallelStrategy | None = None,
     *,
     interconnect: InterconnectSpec | str | None = None,
     dtype: Any = None,
     phase: str = "train",
+    batch_size: int | None = None,
+    prompt_len: int | None = None,
     optimizer: str | None = None,
     vram_reserve_gib: float | None = None,
 ) -> dict[str, Any]:
@@ -335,10 +348,9 @@ def analyze_distributed_module(
         optimizer = policy.optimizer
     if vram_reserve_gib is None:
         vram_reserve_gib = policy.reserve_gib
-    if gpu is None:
-        gpu = plan_devices(None)[0]
+    gpu = plan_devices(gpu)[0]
     train: bool = module_phase is Phase.TRAIN_STORE
-    profile = _module_profile(model, example_input, gpu, dtype, train)
+    profile = _module_profile(model, example_input, gpu, dtype, train, batch_size=batch_size, prompt_len=prompt_len)
     ic: InterconnectSpec = infer_interconnect(gpu, interconnect)
     target: _parallel.Target = _target(gpu, ic, gpu.peak_flops(profile.dtype), vram_reserve_gib)
     s: ParallelStrategy = strategy or ParallelStrategy()
@@ -429,9 +441,10 @@ def _generation_report(
     }
 
 
+@bind_plan_target
 def analyze_distributed_llm(
-    cfg: LLMConfig,
-    gpu: GPU | None = None,
+    cfg: LLMConfig | SemanticInput,
+    gpu: GPU | ConstraintIR | None = None,
     strategy: ParallelStrategy | None = None,
     *,
     interconnect: InterconnectSpec | str | None = None,
@@ -443,14 +456,15 @@ def analyze_distributed_llm(
     vram_reserve_gib: float | None = None,
 ) -> dict[str, Any]:
     """Model prefill and autoregressive generation for a global serving batch."""
+    if isinstance(cfg, SemanticInput):
+        cfg = cfg.decoder()
     if prompt_len is None:
         prompt_len = settings("legacy")["prompt_len"]
     if batch_size is None:
         batch_size = settings("legacy")["batch_size"]
     if gen_len is None:
         gen_len = settings("fleet_api")["parallel_gen_len"]
-    if gpu is None:
-        gpu = plan_devices(None)[0]
+    gpu = plan_devices(gpu)[0]
     s = strategy or ParallelStrategy()
     ic = infer_interconnect(gpu, interconnect)
     if vram_reserve_gib is None:
@@ -462,14 +476,15 @@ def analyze_distributed_llm(
     return _generation_report(row, target, ic, cfg, prompt_len, gen_len, batch_size, phase)
 
 
+@bind_plan_target
 def recommend_optimal_parallelism(
     *,
     world_size: int | None = None,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     interconnect: InterconnectSpec | str | None = None,
-    model: nn.Module | None = None,
+    model: nn.Module | SemanticInput | None = None,
     example_input: Any = None,
-    llm_config: LLMConfig | None = None,
+    llm_config: LLMConfig | SemanticInput | None = None,
     dtype: Any = None,
     phase: str = "train",
     global_batch_size: int | None = None,
@@ -483,6 +498,9 @@ def recommend_optimal_parallelism(
     gpu, device_count = plan_devices(gpu)
     if world_size is None:
         world_size = device_count if device_count > 1 else settings("plan_parallel")["world_size"]
+    derive_global_batch: bool = global_batch_size is None
+    if isinstance(llm_config, SemanticInput):
+        llm_config = llm_config.decoder()
     if global_batch_size is None:
         global_batch_size = settings("fleet_api")["parallel_global_batch_size"]
     if prompt_len is None:
@@ -499,7 +517,7 @@ def recommend_optimal_parallelism(
         dtype = plan_dtype()
     world_size = int(world_size)
     global_batch_size = int(global_batch_size)
-    if (model is None) == (llm_config is None) or (model is not None and example_input is None):
+    if (model is None) == (llm_config is None) or (model is not None and not isinstance(model, SemanticInput) and example_input is None):
         raise ValueError("provide either llm_config or both model and example_input")
     if objective not in ("max_throughput", "min_latency", "pareto"):
         raise ValueError("objective must be max_throughput, min_latency, or pareto")
@@ -513,6 +531,21 @@ def recommend_optimal_parallelism(
         raise ValueError("none of the allowed protocols are supported by the interconnect")
 
     policy: ParallelPolicy = PARALLEL_POLICY["default"]
+    train: bool = model is not None and _module_phase(phase) is Phase.TRAIN_STORE
+    probe: _ModuleProfile | None = None
+    fixed: bool = isinstance(model, SemanticInput) and not model.graph.dynamic_batch
+    constraints: dict[str, int] = {}
+    if model is not None:
+        probe = _module_profile(
+            model, example_input, gpu, dtype, train,
+            batch_size=None if fixed else 1, prompt_len=prompt_len,
+        )
+        if fixed:
+            constraints["fixed_microbatch_size"] = probe.batch
+            if derive_global_batch and global_batch_size % probe.batch:
+                # The captured invocation is indivisible. A whole replica per
+                # rank is feasible even when a configured default is smaller.
+                global_batch_size = probe.batch * world_size
     search: _parallel.Search = _parallel.Search(
         world_size,
         global_batch_size,
@@ -528,19 +561,16 @@ def recommend_optimal_parallelism(
     )
     workload: _parallel.Training | _parallel.Generation
     target: _parallel.Target
-    train: bool = model is not None and _module_phase(phase) is Phase.TRAIN_STORE
     if model is not None:
-        from proofline.evidence.recurrent_and_gap import _scale_batch_spec
-
-        # The host only captures requested shapes. Search and what-if alternatives run natively.
-        probe: _ModuleProfile = _module_profile(model, _scale_batch_spec(example_input, 1), gpu, dtype, train)
+        assert probe is not None
         profiles: list[_parallel.Microbatch] = [_microbatch(probe, train, policy.optimizer)]
-        for batch in _parallel.required_batches(search, probe.blocks, probe.attention_blocks > 0):
-            if batch != 1:
-                profile: _ModuleProfile = _module_profile(
-                    model, _scale_batch_spec(example_input, batch), gpu, dtype, train
-                )
-                profiles.append(_microbatch(profile, train, policy.optimizer, requested_batch=batch))
+        if not fixed:
+            for batch in _parallel.required_batches(search, probe.blocks, probe.attention_blocks > 0):
+                if batch != 1:
+                    profile: _ModuleProfile = _module_profile(
+                        model, example_input, gpu, dtype, train, batch_size=batch, prompt_len=prompt_len,
+                    )
+                    profiles.append(_microbatch(profile, train, policy.optimizer))
         workload = _parallel.Training(train, profiles)
         target = _target(gpu, ic, gpu.peak_flops(probe.dtype), policy.reserve_gib)
     else:
@@ -550,7 +580,12 @@ def recommend_optimal_parallelism(
         workload = _generation(llm_config, q, prompt_len, gen_len, global_batch_size, phase)
         target = _target(gpu, ic, q.tensor_core_flops(gpu), policy.reserve_gib)
 
-    selection: _parallel.Recommendation = _parallel.recommend(target, workload, search)
+    selection: _parallel.Recommendation
+    if fixed:
+        assert isinstance(workload, _parallel.Training)
+        selection = _parallel.recommend_fixed(target, workload, search)
+    else:
+        selection = _parallel.recommend(target, workload, search)
 
     def report(row: _parallel.Estimate) -> dict[str, Any]:
         result: dict[str, Any]
@@ -575,7 +610,13 @@ def recommend_optimal_parallelism(
             advice = [f"None of the {selection.candidates} valid layouts fit the per-GPU VRAM budget."]
             assert selection.least_bytes is not None
             advice.append(f"The lightest layout needs {selection.least_bytes / _GIB:.2f} GiB per GPU.")
+        if fixed and not selection.candidates:
+            advice.append(
+                f"Each invocation fixes a microbatch of {constraints['fixed_microbatch_size']}. "
+                "Select a compatible global batch or rebind the input with a symbolic B axis."
+            )
         return {
+            **constraints,
             "best": None,
             "pareto_frontier": [],
             "advice": advice,
@@ -642,6 +683,7 @@ def recommend_optimal_parallelism(
                 f"The pipeline bubble is {100 * bubble:.1f}%."
             )
     return {
+        **constraints,
         "best": best,
         "pareto_frontier": frontier,
         "advice": advice,
@@ -653,9 +695,9 @@ def recommend_optimal_parallelism(
 
 
 def prove_distributed_step_z3(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | None = None,
+    model: nn.Module | SemanticInput,
+    example_input: Any = None,
+    gpu: GPU | ConstraintIR | None = None,
     strategy: ParallelStrategy | None = None,
     *,
     interconnect: InterconnectSpec | str | None = None,
@@ -804,9 +846,9 @@ end {ns}
 
 
 def emit_distributed_lean4_certificate(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | None = None,
+    model: nn.Module | SemanticInput,
+    example_input: Any = None,
+    gpu: GPU | ConstraintIR | None = None,
     strategy: ParallelStrategy | None = None,
     out_path: str | Path = "DistStepCert.lean",
     *,

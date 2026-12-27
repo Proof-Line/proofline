@@ -92,7 +92,8 @@ from proofline.compiler.plans.stages import _estimate_stage_ctas as _estimate_st
 from proofline.compiler.plans.timeline import timeline
 from proofline.compiler.plans.topology import _validate_and_topo_sort_dag
 from proofline.config import effective_settings
-from proofline.graph.autodiff_bounds import ComputeDAG, evaluate_dag_bounds
+from proofline.graph.bounds import evaluate_dag_bounds
+from proofline.graph.ir import ComputeDAG
 from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU, parse_device_spec
 from proofline.hardware.formats import NumericFormat, format_spec, trace_format

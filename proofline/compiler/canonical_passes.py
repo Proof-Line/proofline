@@ -2,20 +2,23 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
 from proofline._native import canonical as native
 from proofline._native import recipes, silicon
-from proofline.compiler.rewrite_policy import RewritePolicy
+from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.config import current_config, settings
-from proofline.graph.ir import OpNode
+from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.operator_policy import attention_accounting
 from proofline.graph.output_mapping import remap_outputs
-from proofline.hardware.devices import GPU
+from proofline.graph.stages import default_gpu
+from proofline.graph.trace import require_complete_dag
+from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.hardware.microarch import _compile_policy
-from proofline.semantics import Region
+from proofline.semantics import Region, capture_dag
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,3 +80,62 @@ def canonical_nodes(
         eval_mode,
     )
     return Projection(*native.project(region, nodes, policy, model, inputs, parameters, Label, OpNode))
+
+
+def canonicalize_dag(
+    dag: ComputeDAG,
+    device: GPU | None = None,
+    *,
+    rewrite_policy: str | None = None,
+) -> ComputeDAG:
+    """Canonicalize an already-built ComputeDAG (associative chains + sibling projections + stage fusion)."""
+    require_complete_dag(dag)
+    if dag.notes.get("is_canonical"):
+        return dag
+    g: GPU = device or default_gpu()
+    # Rewriting uses the trace's concrete element width. Storage projection
+    # belongs to the target-dependent cost pass that follows.
+    b_elem: int = dag.notes.get("trace_width") or max(1, math.ceil(dtype_bytes(dag.dtype)))
+    policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
+    projection: Projection = canonical_nodes(
+        dag.nodes, g, b_elem, policy, region=capture_dag(dag),
+        already_fused=bool(dag.notes.get("is_stage_fused")),
+    )
+    return ComputeDAG(
+        name=dag.name,
+        nodes=projection.stages,
+        dtype=dag.dtype,
+        param_bytes=dag.param_bytes,
+        input_bytes=dag.input_bytes,
+        output_bytes=dag.output_bytes,
+        notes={
+            **projection.notes(dag.notes),
+            "rewrite_policy": policy.name,
+            "canonical_stats": {**projection.stats, "canonical_stages": len(projection.stages)},
+        },
+    )
+
+
+def evaluate_canonical_bounds(
+    g_star: ComputeDAG,
+    device: GPU,
+    phase: str = "forward",
+) -> dict[str, Any]:
+    """Evaluate implementation-invariant persistent-kernel floor and optimal stage floor on `G*`.
+
+    Key invariance guarantee:
+      - `W_opt_flops`: total canonical FLOPs after zero/identity elimination, CSE/LICM, DCE, and associative DP.
+      - `Q_opt_min_bytes`: boundary compulsory I/O (`input + output + live_params`) bounded below by
+        any single fused stage's Hong-Kung SRAM spill (`max_i Q_hk(i)`), completely independent of
+        how many intermediate stages an unfused implementation wrote to HBM.
+      - `S_persistent`: 1 persistent kernel launch for forward (2 for train), completely independent of
+        how many unfused eager kernels an implementation launched.
+    """
+    from proofline.graph.bounds import compile_dag
+
+    canon: ComputeDAG = canonicalize_dag(g_star, device=device)
+    return {
+        **compile_dag(canon).evaluate_canonical(device, phase),
+        "canonical_dag": canon,
+        "canonical_stats": canon.notes.get("canonical_stats", {}),
+    }

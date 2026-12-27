@@ -5,11 +5,15 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import equality
 from proofline._utils import strict_int as _strict_int
 from proofline.discovery.policies import COSTS
+
+
+if TYPE_CHECKING:
+    from proofline._native.semantic_search import Projection
 
 
 @dataclass(frozen=True)
@@ -40,7 +44,7 @@ class TensorExpression:
 
     @classmethod
     def from_selection(
-        cls, result: equality.Discovery, tensors: Mapping[str, Mapping[str, Any]]
+        cls, result: equality.Discovery | Projection, tensors: Mapping[str, Mapping[str, Any]]
     ) -> TensorExpression:
         nodes: list[ENode] = []
         metadata: list[EClassMeta] = []

@@ -12,7 +12,7 @@ from proofline.compiler.fusion.policy import (
     spatial_search,
 )
 from proofline.compiler.fusion.roles import _is_pure_deterministic_op
-from proofline.graph.autodiff_bounds import OpNode
+from proofline.graph.ir import OpNode
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
 from proofline.hardware.devices import GPU
 from proofline.scheduling.gemm_domain import machine

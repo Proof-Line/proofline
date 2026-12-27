@@ -28,9 +28,7 @@ from proofline.compiler.fusion.policy import (
 )
 from proofline.compiler.fusion.roles import _NORM_TOKENS, _is_fft_op
 from proofline.compiler.fusion.spatial import BackwardTile, _solve_2d_sram_tile_backward
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-)
+from proofline.graph.ir import OpNode
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
 
 

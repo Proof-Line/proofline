@@ -9,7 +9,7 @@ import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline import __version__
 from proofline._compat import publish_records
@@ -41,6 +41,7 @@ from proofline.compiler.tuning.search import (
     _resolve_spec,
     _safe_stability_dtype,
 )
+from proofline.compiler.tuning.semantic import identity, semantic_input, validate_replay
 from proofline.config import (
     Configuration,
     current_config,
@@ -51,6 +52,9 @@ from proofline.config import (
 from proofline.discovery.alg_discover import check_algebraic_stability
 from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
 
 
 def _family_query(spec: Mapping[str, Any]) -> dict[str, Any]:
@@ -102,10 +106,15 @@ class OperatorOptSession:
     def create(
         cls,
         state_path: str | Path,
-        spec: Mapping[str, Any],
+        spec: Mapping[str, Any] | SemanticInput | Path,
         gpu: str | GPU | ConstraintIR | None = None,
         *,
         dtype: str | None = None,
+        region: str | int | None = None,
+        family: str | None = None,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        context_len: int | None = None,
         target_efficiency: float | None = None,
         max_rounds: int | None = None,
         patience: int | None = None,
@@ -120,16 +129,21 @@ class OperatorOptSession:
     ) -> OperatorOptSession:
         options: dict[str, Any] = effective_settings("autoopt")
         gpu = options["gpu"] if gpu is None else gpu
-        dtype = options["dtype"] if dtype is None else dtype
+        subject: SemanticInput | None = semantic_input(spec)
         target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
         max_rounds = options["max_rounds"] if max_rounds is None else max_rounds
         patience = options["patience"] if patience is None else patience
         input_bound = options["input_bound"] if input_bound is None else input_bound
         outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
         plan: dict[str, Any] = auto_optimize_operator(
-            spec,
+            subject if subject is not None else spec,
             gpu,
             dtype=dtype,
+            region=region,
+            family=family,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
             target_efficiency=target_efficiency,
             max_rel_error=max_rel_error,
             min_sqnr_db=min_sqnr_db,
@@ -146,7 +160,7 @@ class OperatorOptSession:
             "gpu_dict": dataclasses.asdict(dev),
             "constraint_ir": dev.constraint_ir().to_dict(),
             "family_query": _family_query(plan["spec"]),
-            "dtype": dtype,
+            "dtype": plan["dtype"],
             "spec": plan["spec"],
             "model_floor_us": plan["model_floor_us"],
             "baseline_wall_us": plan["baseline_wall_us"],
@@ -192,6 +206,8 @@ class OperatorOptSession:
             },
             "bench_harness_code": plan["bench_harness_code"],
         }
+        if subject is not None:
+            state.update(identity(plan), semantic_ir=subject.document, semantic_options=subject.options)
         sess: OperatorOptSession = cls(state_path, state)
         sess.save()
         return sess
@@ -209,6 +225,7 @@ class OperatorOptSession:
             or not isinstance(data.get("trials"), list)
         ):
             raise ValueError(f"Invalid AutoOpt session JSON: {str(p)!r}")  # noqa: TRY004 - legacy file format error
+        validate_replay(data)
         resolved: dict[str, Any] = _resolve_spec(data["spec"], legacy=True)
         if resolved != data["spec"]:
             # An in-flight worker signed the original sparse workload. Recover
@@ -314,6 +331,7 @@ class OperatorOptSession:
             {
                 **state["candidates"][trial.key.candidate_id],
                 "calibrated_pred_us": trial.predicted_us,
+                **identity(state),
                 "constraint_revision": revision,
                 "trial_key": key_fields(trial.key),
             }
@@ -321,6 +339,7 @@ class OperatorOptSession:
         ]
         return {
             "kind": "operator_autoopt_proposal",
+            **identity(state),
             "constraint_revision": revision,
             "round": state["round"],
             "stop_status": state["stop_status"],
@@ -373,6 +392,7 @@ class OperatorOptSession:
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
         return {
             "kind": "operator_autoopt_trial_result",
+            **identity(self.state),
             "trial": trial,
             "promoted": receipt["promoted"],
             "noisy_skip": receipt["noisy_skip"],
@@ -414,6 +434,13 @@ class OperatorOptSession:
                 for s in (state.get("heldout_shapes") or [])
                 if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
             )
+            if "semantic_revision" in state:
+                expected: dict[str, Any] = identity(state)
+                for observation in observations:
+                    if isinstance(observation, Mapping):
+                        for key, value in expected.items():
+                            if key in observation and observation[key] != value:
+                                raise ValueError(f"Observation {key} conflicts with the pinned operator")
             rows: list[Measurement] = [
                 Measurement.read(row, heldout_names=heldout_names) for row in observations
             ]
@@ -501,6 +528,7 @@ class OperatorOptSession:
             self._commit(state)
         return {
             "kind": "operator_autoopt_batch_result",
+            **identity(state),
             "session_id": snapshot.session_id,
             "accepted": accepted,
             "receipts": [
@@ -542,6 +570,7 @@ class OperatorOptSession:
         cand_feats: tuple[float, float, float, float] | None = _extract_physical_features(cand)
         is_noisy: bool = bool(decision.noisy_skip)
         trial_entry: dict[str, Any] = {
+            **identity(state),
             "round": decision.round,
             "candidate_id": cid,
             "trial_key": key_fields(row.key),
@@ -622,6 +651,7 @@ class OperatorOptSession:
         best_us: float | None = self.state.get("best_measured_us")
         return {
             "kind": "operator_autoopt_status",
+            **identity(self.state),
             "state_path": str(self.state_path),
             "gpu": self.state["gpu"],
             "constraint_revision": self.state.get("constraint_ir", {}).get("revision"),
@@ -727,6 +757,7 @@ class OperatorOptSession:
         )
         return {
             "kind": "operator_autoopt_dispatch_table",
+            **identity(self.state),
             "gpu": self.state["gpu"],
             "dtype": self.state["dtype"],
             "min_specialization_gain": float(min_specialization_gain),
@@ -748,6 +779,7 @@ class OperatorOptSession:
         p.write_text(str(code), encoding="utf-8")
         return {
             "exported": True,
+            **identity(self.state),
             "candidate_id": best_id,
             "path": str(p),
             "measured_us": best_cand.get("measured_us"),

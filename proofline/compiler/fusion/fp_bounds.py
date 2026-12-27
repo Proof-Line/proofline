@@ -7,9 +7,7 @@ from typing import TYPE_CHECKING, Any
 from proofline.compiler.fusion.contracts import KernelContract
 from proofline.compiler.fusion.roles import _REDUCE_NAMES, _RESAMPLE_UP_NAMES
 from proofline.config import settings
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-)
+from proofline.graph.ir import OpNode
 from proofline.hardware.arch_specs import ARCHITECTURES, ArchCapability
 
 if TYPE_CHECKING:
@@ -226,7 +224,7 @@ def _attach_split_bounds(
 def _attach_contract_fp_bound(
     kc: KernelContract,
     dtype: str,
-    arch: str,
+    arch: str | ArchCapability,
     *,
     knodes: list[OpNode] | None = None,
     merge: KernelContract | None = None,
@@ -278,7 +276,9 @@ def _attach_contract_fp_bound(
         raw_scale = tc.get("scale")
         if raw_scale is not None:
             score_scale = float(raw_scale)
-        capability: ArchCapability | None = ARCHITECTURES.get(str(arch).lower())
+        capability: ArchCapability | None = (
+            arch if isinstance(arch, ArchCapability) else ARCHITECTURES.get(arch.lower())
+        )
         approx_exp = capability.approximate_exp if capability is not None else False
 
         if split_kv > 1:

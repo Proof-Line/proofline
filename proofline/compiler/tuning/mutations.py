@@ -5,7 +5,8 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from proofline._native.refinement import Action, Plan
 from proofline.compiler.forge.refinement import refine_kernel
@@ -28,13 +29,17 @@ from proofline.compiler.tuning.search import (
     _workspace_ceiling,
     _workspace_fields,
 )
+from proofline.compiler.tuning.semantic import Operator, bind_operator
 from proofline.config import effective_settings, use_config
 from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU
 
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
+
 
 def mutate_kernel_from_evidence(
-    spec: Mapping[str, Any],
+    spec: Mapping[str, Any] | SemanticInput | Path,
     current_config: Mapping[str, Any],
     gpu: str | GPU | ConstraintIR | None = None,
     *,
@@ -49,14 +54,23 @@ def mutate_kernel_from_evidence(
     bench_report: Mapping[str, Any] | None = None,
     schedule_hint: Mapping[str, Any] | None = None,
     target_efficiency: float | None = None,
+    region: str | int | None = None,
+    family: str | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Map hardware/correctness evidence via `forge_iterate` into concrete mutated configs & runnable code."""
-    with use_config(host_configuration(gpu)):
-        return prepare_mutation(
-            spec,
+    device: GPU = _resolve_gpu(gpu)
+    with use_config(host_configuration(device)):
+        operator: Operator = bind_operator(
+            spec, device, dtype, region, family, batch_size, prompt_len, context_len
+        )
+        report: dict[str, Any] = prepare_mutation(
+            operator.spec,
             current_config,
-            gpu,
-            dtype=dtype,
+            device,
+            dtype=operator.dtype,
             floor_us=floor_us,
             measured_us=measured_us,
             ptx_source=ptx_source,
@@ -68,6 +82,7 @@ def mutate_kernel_from_evidence(
             schedule_hint=schedule_hint,
             target_efficiency=target_efficiency,
         ).report
+        return {**report, **operator.identity}
 
 
 @dataclass(frozen=True, slots=True)

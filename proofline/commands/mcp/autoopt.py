@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
+from proofline.commands.mcp import semantic
 from proofline.commands.mcp.arguments import (
     _req_nonempty_str,
     _req_strict_bool,
@@ -18,11 +19,27 @@ from proofline.config import effective_settings
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
+    from proofline.host.ir import SemanticInput
 
 
 def description() -> dict[str, Any]:
+    region_fields: dict[str, Any] = {
+        **semantic.fields("ir", optional=True),
+        "region": {"anyOf": [_ns(), _i(0)]},
+        "family": _ns(),
+        "prompt_len": _i(1),
+        "context_len": _i(1),
+        "batch_size": _i(1),
+    }
+    source: dict[str, Any] = {
+        "oneOf": [
+            {"required": ["spec"], "not": {"anyOf": [{"required": [key]} for key in region_fields]}},
+            {"required": ["ir"], "not": {"required": ["spec"]}},
+        ]
+    }
     properties: dict[str, Any] = {
         "spec": _OBJ,
+        **region_fields,
         "state_path": _ns(),
         "gpu": _ns(),
         "constraints": CONSTRAINTS,
@@ -32,7 +49,6 @@ def description() -> dict[str, Any]:
         "verify_numeric": _b(),
         "max_rounds": _i(1, 200),
         "patience": _i(1, 50),
-        "batch_size": _i(1, 16),
         "candidate_id": _ns(),
         "measured_us": _n(gt=0.0),
         "parity_passed": _b(),
@@ -86,7 +102,7 @@ def description() -> dict[str, Any]:
             "4-gate pre-GPU pruned candidate portfolio + paired benchmark harness ('plan'), manage "
             "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status'), "
             "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate'). "
-            "Select gpu or inline constraints for plan, init and mutate. Session actions reuse the saved target. "
+            "Use spec or an inline ir plus optional region and linkage fields. Select gpu or inline constraints for plan, init and mutate. Session actions reuse the saved target. "
             "Omit floor_us to estimate the current reduction geometry; other operators inherit the configured floor."
         ),
         "inputSchema": {
@@ -100,6 +116,7 @@ def description() -> dict[str, Any]:
                     properties,
                     [
                         "spec",
+                        *region_fields,
                         "gpu",
                         "constraints",
                         "dtype",
@@ -111,7 +128,8 @@ def description() -> dict[str, Any]:
                         "input_bound",
                         "outlier_ratio",
                     ],
-                    req=["spec"],
+                    req=[],
+                    extra=source,
                 ),
                 _act_branch(
                     "init",
@@ -119,6 +137,7 @@ def description() -> dict[str, Any]:
                     [
                         "state_path",
                         "spec",
+                        *region_fields,
                         "gpu",
                         "constraints",
                         "dtype",
@@ -130,9 +149,10 @@ def description() -> dict[str, Any]:
                         "input_bound",
                         "outlier_ratio",
                     ],
-                    req=["state_path", "spec"],
+                    req=["state_path"],
+                    extra=source,
                 ),
-                _act_branch("next", properties, ["state_path", "batch_size"], req=["state_path"]),
+                _act_branch("next", {**properties, "batch_size": _i(1, 16)}, ["state_path", "batch_size"], req=["state_path"]),
                 _act_branch(
                     "observe",
                     properties,
@@ -141,7 +161,7 @@ def description() -> dict[str, Any]:
                 ),
                 _act_branch(
                     "propose",
-                    properties,
+                    {**properties, "batch_size": _i(1, 16)},
                     ["state_path", "batch_size"],
                     req=["state_path"],
                 ),
@@ -168,6 +188,7 @@ def description() -> dict[str, Any]:
                     properties,
                     [
                         "spec",
+                        *region_fields,
                         "current_config",
                         "gpu",
                         "constraints",
@@ -183,7 +204,8 @@ def description() -> dict[str, Any]:
                         "schedule_hint",
                         "target_efficiency",
                     ],
-                    req=["spec", "current_config"],
+                    req=["current_config"],
+                    extra=source,
                 ),
                 _act_branch("status", properties, ["state_path"], req=["state_path"]),
             ],
@@ -191,16 +213,40 @@ def description() -> dict[str, Any]:
     }
 
 
+def _selection(args: dict[str, Any]) -> dict[str, Any]:
+    subject: SemanticInput | None = semantic.read(args, "ir")
+    if subject is None:
+        if not isinstance(args.get("spec"), dict):
+            raise ValueError(f"proofline_autoopt({args['action']}) requires object 'spec' or 'ir'")
+        if args.keys() & {"entry", "inputs", "members", "bindings", "region", "family", "batch_size", "prompt_len", "context_len"}:
+            raise ValueError("Semantic bindings, region and workload fields require ir")
+        return {"spec": args["spec"]}
+    if "spec" in args:
+        raise ValueError("Supply either spec or ir")
+    region: str | int | None = None
+    if "region" in args:
+        region = (
+            _req_nonempty_str(args, "region") if isinstance(args["region"], str)
+            else _req_strict_int(args, "region", 0, min_val=0)
+        )
+    return {
+        "spec": subject,
+        "region": region,
+        "family": _req_nonempty_str(args, "family") if "family" in args else None,
+        "batch_size": _req_strict_int(args, "batch_size", 1, min_val=1),
+        "prompt_len": _req_strict_int(args, "prompt_len", 1, min_val=1),
+        "context_len": _req_strict_int(args, "context_len", 1, min_val=1) if "context_len" in args else None,
+    }
+
+
 def _plan(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import auto_optimize_operator
 
     policy: dict[str, Any] = effective_settings("autoopt")
-    if "spec" not in args or not isinstance(args["spec"], dict):
-        raise ValueError("proofline_autoopt(plan) requires object 'spec'")
     return auto_optimize_operator(
-        args["spec"],
-        target,
-        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
+        **_selection(args),
+        gpu=target,
+        dtype=_req_nonempty_str(args, "dtype") if "dtype" in args else None,
         target_efficiency=_req_strict_float(
             args, "target_efficiency", policy["target_eff"], min_val=0.1, max_val=1.0
         ),
@@ -225,13 +271,11 @@ def _init(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     policy: dict[str, Any] = effective_settings("autoopt")
-    if "spec" not in args or not isinstance(args["spec"], dict):
-        raise ValueError("proofline_autoopt(init) requires object 'spec'")
     sess = OperatorOptSession.create(
         _req_nonempty_str(args, "state_path"),
-        args["spec"],
-        target,
-        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
+        **_selection(args),
+        gpu=target,
+        dtype=_req_nonempty_str(args, "dtype") if "dtype" in args else None,
         target_efficiency=_req_strict_float(
             args, "target_efficiency", policy["target_eff"], min_val=0.1, max_val=1.0
         ),
@@ -301,9 +345,8 @@ def _mutate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import mutate_kernel_from_evidence
 
     policy: dict[str, Any] = effective_settings("autoopt")
-    for dk_m in ("spec", "current_config"):
-        if dk_m not in args or not isinstance(args[dk_m], dict):
-            raise ValueError(f"proofline_autoopt(mutate) requires object '{dk_m}'")
+    if not isinstance(args.get("current_config"), dict):
+        raise ValueError("proofline_autoopt(mutate) requires object 'current_config'")  # noqa: TRY004 - MCP error
     for dk_opt in ("error_report", "bench_report", "schedule_hint"):
         if dk_opt in args and not isinstance(args[dk_opt], dict):
             raise ValueError(f"'{dk_opt}' must be an object if provided")
@@ -311,10 +354,10 @@ def _mutate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
         if sk_opt in args:
             _req_nonempty_str(args, sk_opt)
     return mutate_kernel_from_evidence(
-        args["spec"],
-        args["current_config"],
-        target,
-        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
+        **_selection(args),
+        current_config=args["current_config"],
+        gpu=target,
+        dtype=_req_nonempty_str(args, "dtype") if "dtype" in args else None,
         floor_us=_req_strict_float(args, "floor_us", policy["floor_us"], min_val=0.0, exclusive_min=True)
         if "floor_us" in args
         else None,

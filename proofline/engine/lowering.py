@@ -112,13 +112,14 @@ def _stages(data: Any) -> list[StudyStage]:
     return stages
 
 
-def link(data: Table) -> ResourceStudy:
+def link(data: Table, samples: Samples | None = None) -> ResourceStudy:
     _keys(data, program_schema()["properties"], "program")
     title: str = data.get("name", "program")
     if not isinstance(title, str) or not title.strip():
         raise ConfigError("program.name: expected a nonempty string")
     defaults: Table = settings("solver")
-    samples: Samples = contexts(data)
+    if samples is None:
+        samples = contexts(data)
     inputs: Table = table(data.get("inputs", {}), "inputs")
     axes: list[tuple[str, Axis]] = []
     for key, values in inputs.items():

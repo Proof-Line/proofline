@@ -6,9 +6,7 @@ from typing import Any
 from proofline.compiler.fusion.adjoints import _node_primary_out_bytes
 from proofline.compiler.fusion.contracts import _max_warps_per_sm
 from proofline.compiler.fusion.passes import BackwardProblem, Liveness, Resources
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-)
+from proofline.graph.ir import OpNode
 
 
 def resource_limits(

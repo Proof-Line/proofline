@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from proofline._native import cluster_training as native
 from proofline._native import fleet as kernel
@@ -19,14 +19,19 @@ from proofline.fleet.profiles import (
     ClusterReliabilitySpec,
     ClusterStorageSpec,
     ClusterTopologySpec,
-    _resolve_gpu,
-    default_reliability,
-    infer_cluster_storage,
-    infer_cluster_topology,
 )
-from proofline.fleet.resources import _GIB, native_device, native_model, tiers
-from proofline.hardware.devices import GPU
-from proofline.serving.llm_moe import LLMConfig, LLMQuantSpec, _coerce_quant_spec
+from proofline.fleet.resources import (
+    _GIB,
+    ClusterInputs,
+    ClusterModel,
+    ClusterTarget,
+    bind_cluster,
+    tiers,
+)
+from proofline.serving.llm_moe import LLMQuantSpec, _coerce_quant_spec
+
+if TYPE_CHECKING:
+    from proofline._native import cluster_ir
 
 
 class Layout(NamedTuple):
@@ -72,11 +77,7 @@ class Plan:
 
 
 def _plan(
-    cfg: LLMConfig,
-    gpu: GPU,
-    topology: ClusterTopologySpec,
-    storage: ClusterStorageSpec,
-    reliability: ClusterReliabilitySpec,
+    bound: ClusterInputs,
     quant: LLMQuantSpec,
     *,
     ranks: int,
@@ -107,24 +108,18 @@ def _plan(
         a.stored,
         a.weight_reads,
     )
+    rank: cluster_ir.Projection = bound.project(quant, reserve)
     study: native.Study = native.Study(
-        native_model(cfg, quant),
-        native_device(gpu, quant, reserve),
-        profiles.network(topology),
+        rank.model,
+        rank.device,
+        profiles.network(bound.topology),
         run,
         policy,
-        reliability,
-        storage,
-        gpu.hourly_usd,
+        bound.reliability,
+        bound.storage,
+        bound.hourly_usd,
     )
-    return Plan(
-        study,
-        topology,
-        storage,
-        reliability,
-        run,
-        gpu.usable_vram_bytes(reserve_gib=reserve),
-    )
+    return Plan(study, bound.topology, bound.storage, bound.reliability, run, rank.usable_bytes)
 
 
 _BREAKDOWN: tuple[str, ...] = (
@@ -238,8 +233,7 @@ def _training_report(
     plan: Plan,
     estimate: native.Estimate,
     impacts: Sequence[native.Impact],
-    cfg: LLMConfig,
-    gpu: GPU,
+    bound: ClusterInputs,
     quant: LLMQuantSpec,
     activation: str,
     roi: profiles.Roi | None,
@@ -248,8 +242,9 @@ def _training_report(
     return _sanitize_json(
         {
             "kind": "cluster_training",
-            "model": cfg.name,
-            "device": gpu.name,
+            **bound.identity,
+            "model": bound.model.name,
+            "device": bound.gpu.name,
             "quant_label": quant.label,
             "world_size": plan.run.ranks,
             "strategy": _strategy(Layout(*estimate.layout), plan.run, activation),
@@ -263,10 +258,11 @@ def _training_report(
 
 
 def analyze_cluster_training(
-    cfg: LLMConfig,
-    gpu: GPU | str | None = None,
+    cfg: ClusterModel,
+    gpu: ClusterTarget = None,
     *,
     world_size: int | None = None,
+    hourly_usd: float | None = None,
     dp: int | None = None,
     tp: int | None = None,
     pp: int | None = None,
@@ -290,8 +286,6 @@ def analyze_cluster_training(
     include_roi_levers: bool = True,
 ) -> dict[str, Any]:
     """Analyze 1k-10k+ GPU production training goodput, 4-tier congestion, stragglers, and ETTR."""
-    if world_size is None:
-        world_size = settings("cluster")["world_size"]
     if tp is None:
         tp = settings("cluster")["tp"]
     if pp is None:
@@ -324,7 +318,6 @@ def analyze_cluster_training(
         deepep_overlap = settings("fleet")["deepep_overlap"]
     if sequence_parallel is None:
         sequence_parallel = settings("fleet")["sequence_parallel"]
-    ws = _strict_int(world_size, "world_size", min_val=1)
     tp_v = _strict_int(tp, "tp", min_val=1)
     pp_v = _strict_int(pp, "pp", min_val=1)
     cp_v = _strict_int(cp, "cp", min_val=1)
@@ -344,53 +337,50 @@ def analyze_cluster_training(
         )
 
     dp_v: int = 0 if dp is None else _strict_int(dp, "dp", min_val=1)
-    g = _resolve_gpu(gpu)
-    topo = infer_cluster_topology(g, topology)
-    stor = infer_cluster_storage(storage)
-    rel = reliability or default_reliability()
-    qspec = _coerce_quant_spec(quant)
+    with bind_cluster(
+        cfg, gpu, topology=topology, storage=storage, reliability=reliability, hourly_usd=hourly_usd
+    ) as bound:
+        ws: int = bound.world_size(world_size)
+        qspec = _coerce_quant_spec(quant)
 
-    plan: Plan = _plan(
-        cfg,
-        g,
-        topo,
-        stor,
-        rel,
-        qspec,
-        ranks=ws,
-        sequence=slen,
-        batch=gbs,
-        micro_batch=mbs,
-        chunks=vpp_v,
-        skew=skew_v,
-        checkpointing=activation_checkpointing,
-        reserve=vres_v,
-    )
-    layout: Layout = Layout(
-        dp_v,
-        tp_v,
-        pp_v,
-        cp_v,
-        ep_v,
-        zero_v,
-        pipeline_schedule,
-        deepep_overlap,
-        sequence_parallel,
-    )
-    roi: profiles.Roi | None = profiles.roi() if include_roi_levers else None
-    estimate: native.Estimate
-    impacts: list[native.Impact]
-    estimate, impacts = plan.study.analyze(layout, roi)
-    return _training_report(
-        plan, estimate, impacts, cfg, g, qspec, activation_checkpointing, roi
-    )
+        plan: Plan = _plan(
+            bound,
+            qspec,
+            ranks=ws,
+            sequence=slen,
+            batch=gbs,
+            micro_batch=mbs,
+            chunks=vpp_v,
+            skew=skew_v,
+            checkpointing=activation_checkpointing,
+            reserve=vres_v,
+        )
+        layout: Layout = Layout(
+            dp_v,
+            tp_v,
+            pp_v,
+            cp_v,
+            ep_v,
+            zero_v,
+            pipeline_schedule,
+            deepep_overlap,
+            sequence_parallel,
+        )
+        roi: profiles.Roi | None = profiles.roi() if include_roi_levers else None
+        estimate: native.Estimate
+        impacts: list[native.Impact]
+        estimate, impacts = plan.study.analyze(layout, roi)
+        return _training_report(
+            plan, estimate, impacts, bound, qspec, activation_checkpointing, roi
+        )
 
 
 def recommend_cluster_training(
-    cfg: LLMConfig,
-    gpu: GPU | str | None = None,
+    cfg: ClusterModel,
+    gpu: ClusterTarget = None,
     *,
     world_size: int | None = None,
+    hourly_usd: float | None = None,
     seq_len: int | None = None,
     global_batch_seqs: int | None = None,
     quant: LLMQuantSpec | str | None = None,
@@ -400,8 +390,6 @@ def recommend_cluster_training(
     top_k: int | None = None,
 ) -> dict[str, Any]:
     """Rank configured parallel layouts by goodput, then by per-rank VRAM."""
-    if world_size is None:
-        world_size = settings("cluster")["world_size"]
     if seq_len is None:
         seq_len = settings("cluster")["seq_len"]
     if global_batch_seqs is None:
@@ -410,77 +398,73 @@ def recommend_cluster_training(
         quant = settings("cluster")["quant"]
     if top_k is None:
         top_k = settings("cluster")["top_k"]
-    ws = _strict_int(world_size, "world_size", min_val=1)
     k_top = _strict_int(top_k, "top_k", min_val=1, max_val=20)
-    g = _resolve_gpu(gpu)
-    topo = infer_cluster_topology(g, topology)
-    stor = infer_cluster_storage(storage)
-    rel = reliability or default_reliability()
+    with bind_cluster(
+        cfg, gpu, topology=topology, storage=storage, reliability=reliability, hourly_usd=hourly_usd
+    ) as bound:
+        ws: int = bound.world_size(world_size)
 
-    seq: int = _strict_int(seq_len, "seq_len", min_val=1)
-    batch: int = _strict_int(global_batch_seqs, "global_batch_seqs", min_val=1)
-    search: profiles.Search = profiles.search()
-    spec: LLMQuantSpec = _coerce_quant_spec(quant)
+        seq: int = _strict_int(seq_len, "seq_len", min_val=1)
+        batch: int = _strict_int(global_batch_seqs, "global_batch_seqs", min_val=1)
+        search: profiles.Search = profiles.search()
+        spec: LLMQuantSpec = _coerce_quant_spec(quant)
 
-    plan: Plan = _plan(
-        cfg,
-        g,
-        topo,
-        stor,
-        rel,
-        spec,
-        ranks=ws,
-        sequence=seq,
-        batch=batch,
-        micro_batch=search.micro_batch,
-        chunks=search.chunks,
-        skew=search.skew,
-        checkpointing=search.activation,
-        reserve=search.reserve_gib,
-    )
-    roi: profiles.Roi = profiles.roi()
-    ranking: native.Ranking = plan.study.recommend(search, k_top, roi)
-    best: dict[str, Any] | None = None
-    ranked: list[dict[str, Any]] = []
-    for estimate in ranking.top:
-        metrics: dict[str, Any] = _step_metrics(plan, estimate)
-        strategy: dict[str, Any] = _strategy(
-            Layout(*estimate.layout), plan.run, search.activation
+        plan: Plan = _plan(
+            bound,
+            spec,
+            ranks=ws,
+            sequence=seq,
+            batch=batch,
+            micro_batch=search.micro_batch,
+            chunks=search.chunks,
+            skew=search.skew,
+            checkpointing=search.activation,
+            reserve=search.reserve_gib,
         )
-        if best is None:
-            best = _training_report(
-                plan, estimate, ranking.impacts, cfg, g, spec, search.activation, roi
+        roi: profiles.Roi = profiles.roi()
+        ranking: native.Ranking = plan.study.recommend(search, k_top, roi)
+        best: dict[str, Any] | None = None
+        ranked: list[dict[str, Any]] = []
+        for estimate in ranking.top:
+            metrics: dict[str, Any] = _step_metrics(plan, estimate)
+            strategy: dict[str, Any] = _strategy(
+                Layout(*estimate.layout), plan.run, search.activation
             )
-        ranked.append(
+            if best is None:
+                best = _training_report(
+                    plan, estimate, ranking.impacts, bound, spec, search.activation, roi
+                )
+            ranked.append(
+                {
+                    "strategy": strategy,
+                    **{
+                        key: metrics[key]
+                        for key in (
+                            "effective_goodput_mfu_pct",
+                            "step_mfu_ideal_pct",
+                            "ettr_pct",
+                            "tokens_per_sec_cluster_goodput",
+                            "usd_per_1t_tokens",
+                            "vram_per_gpu_GiB",
+                            "dominant_bottleneck",
+                        )
+                    },
+                }
+            )
+        return _sanitize_json(
             {
-                "strategy": strategy,
-                **{
-                    key: metrics[key]
-                    for key in (
-                        "effective_goodput_mfu_pct",
-                        "step_mfu_ideal_pct",
-                        "ettr_pct",
-                        "tokens_per_sec_cluster_goodput",
-                        "usd_per_1t_tokens",
-                        "vram_per_gpu_GiB",
-                        "dominant_bottleneck",
-                    )
-                },
+                "kind": "cluster_training_recommend",
+                **bound.identity,
+                "model": bound.model.name,
+                "device": bound.gpu.name,
+                "topology": bound.topology.name,
+                "world_size": ws,
+                "num_candidates_evaluated": ranking.evaluated,
+                "num_fitting": ranking.fitting,
+                "best": best,
+                "top_candidates": ranked,
             }
         )
-    return _sanitize_json(
-        {
-            "kind": "cluster_training_recommend",
-            "model": cfg.name,
-            "device": g.name,
-            "topology": topo.name,
-            "world_size": ws,
-            "num_candidates_evaluated": ranking.evaluated,
-            "num_fitting": ranking.fitting,
-            "best": best,
-            "top_candidates": ranked,
-        }
-    )
 
 
 def prove_cluster_training_z3(
@@ -496,12 +480,12 @@ def prove_cluster_training_z3(
         min_goodput_mfu_pct = settings("cluster")["min_goodput_mfu"]
     if min_ettr is None:
         min_ettr = settings("cluster")["min_ettr"]
-    _strict_float(
-        min_goodput_mfu_pct, "min_goodput_mfu_pct", min_val=0.0, max_val=100.0
-    )
+    _strict_float(min_goodput_mfu_pct, "min_goodput_mfu_pct", min_val=0.0, max_val=100.0)
     _strict_float(min_ettr, "min_ettr", min_val=0.0, max_val=1.0)
     if max_usd_per_1t_tokens is not None:
         _strict_float(max_usd_per_1t_tokens, "max_usd_per_1t_tokens", exclusive_min=0.0)
+        if report.get("fleet_hourly_usd") == 0:
+            raise ValueError("A cost target requires a price; supply hourly_usd for this study")
     try:
         import z3
     except ImportError:
@@ -532,9 +516,7 @@ def prove_cluster_training_z3(
         goodput_mfu >= z3.RealVal(str(min_goodput_mfu_pct)),
         z3.Bool("target_goodput_mfu_pct"),
     )
-    s.assert_and_track(
-        ettr_val >= z3.RealVal(str(min_ettr)), z3.Bool("target_min_ettr")
-    )
+    s.assert_and_track(ettr_val >= z3.RealVal(str(min_ettr)), z3.Bool("target_min_ettr"))
     if max_usd_per_1t_tokens is not None:
         s.assert_and_track(
             usd_1t <= z3.RealVal(str(max_usd_per_1t_tokens)),
@@ -545,9 +527,7 @@ def prove_cluster_training_z3(
     core = sorted(str(c) for c in s.unsat_core()) if chk == z3.unsat else []
     return {
         "z3_available": True,
-        "status": "SAT"
-        if chk == z3.sat
-        else ("UNSAT" if chk == z3.unsat else "UNKNOWN"),
+        "status": "SAT" if chk == z3.sat else ("UNSAT" if chk == z3.unsat else "UNKNOWN"),
         "feasible": chk == z3.sat,
         "unsat_core": core,
         "checked_targets": {

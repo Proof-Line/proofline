@@ -313,7 +313,7 @@ def render_plan(
         "tensorlean_spec": None,
     }
     if problem.emit_tensorlean:
-        from proofline.evidence.ptx_verify import emit_tensorlean_spec
+        from proofline.evidence.ptx.tensorlean import emit_tensorlean_spec
 
         result_payload["tensorlean_spec"] = emit_tensorlean_spec(result_payload)
 

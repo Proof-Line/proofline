@@ -14,7 +14,8 @@ from proofline.compiler.plans.policy import GGUF, current_policy
 from proofline.config import settings
 from proofline.graph.stages import default_gpu
 from proofline.hardware.devices import GPU
-from proofline.serving.llm_moe import (
+from proofline.serving.gguf import (
+    GGUFSnapshot,
     analyze_gguf_generation,
     scan_gguf_file,
 )
@@ -22,7 +23,7 @@ from proofline.serving.routing import OffloadStudy, prepare_offload
 
 
 def advise_gguf_graph(
-    gguf_path: str | os.PathLike[str],
+    gguf_path: str | os.PathLike[str] | GGUFSnapshot,
     gpu: GPU | None = None,
     *,
     prompt_len: int | None = None,
@@ -40,12 +41,14 @@ def advise_gguf_graph(
     """
     from proofline.serving.gguf import GGML
 
-    names: dict[int, str] = {
-        block.id: name.upper() for name, block in GGML.items() if block.id is not None
-    }
-    nonlinear: set[int] = {
-        block.id for block in GGML.values() if block.id is not None and block.nonlinear
-    }
+    if isinstance(gguf_path, GGUFSnapshot):
+        layouts = gguf_path.layouts
+        tmap = gguf_path.tensors
+    else:
+        layouts = {block.id: (name, block) for name, block in GGML.items() if block.id is not None}
+        _, tmap, _ = scan_gguf_file(gguf_path)
+    names: dict[int, str] = {code: name.upper() for code, (name, _) in layouts.items()}
+    nonlinear: set[int] = {code for code, (_, block) in layouts.items() if block.nonlinear}
     device: GPU = gpu or default_gpu()
     policy: GGUF = current_policy().gguf
     convention: Mapping[str, Any] = settings("serving")
@@ -53,7 +56,6 @@ def advise_gguf_graph(
     # before dispatch so that the GGUF report and placement use the same job.
     gen_len = convention["gen_len"] if gen_len is None else gen_len
     batch: int = max(1, int(convention["batch_size"] if batch_size is None else batch_size))
-    _, tmap, _ = scan_gguf_file(gguf_path)
     base_rep = analyze_gguf_generation(
         gguf_path,
         device,

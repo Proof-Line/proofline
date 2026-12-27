@@ -56,6 +56,7 @@ from proofline.fleet.training_policy import (
     Concurrency,
     Optimizer,
     Saturation,
+    bind_plan_target,
     concurrency,
     optimizers,
     plan_devices,
@@ -64,6 +65,7 @@ from proofline.fleet.training_policy import (
 )
 from proofline.graph.phase import Phase
 from proofline.graph.trace import require_complete_report
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.serving.llm_moe import LLMConfig, LLMQuantSpec, analyze_llm_generation
 
@@ -76,6 +78,9 @@ __all__ = [
 
 if TYPE_CHECKING:
     from torch import nn
+
+    from proofline.graph.ir import ComputeDAG
+    from proofline.host.ir import SemanticInput
 
 
 def _dag_saved_act_bytes(dag: Any, phase: str = "train") -> float:
@@ -116,10 +121,100 @@ def _update_policy(policy: Saturation, sharing: Concurrency) -> native.UpdatePol
     )
 
 
-def workload_from_module(
-    model: nn.Module,
+@dataclasses.dataclass(frozen=True, slots=True)
+class _Capture:
+    dag: ComputeDAG
+    batch: int
+    params: int
+    trainable: int
+    buffers: float
+    updates: int
+    external_bytes: float
+    activation_scale: float = 1.0
+    fixed: bool = False
+    subject: SemanticInput | None = None
+
+    def saved(self, phase: str = "train") -> float:
+        return _dag_saved_act_bytes(self.dag, phase) * self.activation_scale
+
+    def bounds(self, device: GPU, phase: Phase = Phase.TRAIN_STORE) -> dict[str, Any]:
+        from proofline.graph.bounds import CompiledDAG, compile_dag
+
+        compiled: CompiledDAG = compile_dag(self.dag)
+        result: dict[str, Any] = compiled.evaluate(device, phase)
+        if phase is not Phase.FORWARD:
+            # The native plan applies the target's independent weight and
+            # activation scales, including the derivative parameter traffic.
+            if self.dag.notes.get("trace_width") and (
+                self.activation_scale != 1.0
+                or dtype_bytes(self.dag.notes["dtype_key"]) != self.dag.notes["trace_width"]
+            ):
+                fwd: dict[str, Any] = compiled.evaluate(device, Phase.FORWARD)
+                result["backward_bytes"] = (result["Q_stage_MB"] - fwd["Q_stage_MB"]) * 1e6
+            else:
+                result["backward_bytes"] = sum(float(n.Q_bwd_store) for n in self.dag.nodes)
+        return result
+
+    def load(self, width: float) -> native.Load:
+        return native.Load(self.params, self.trainable, self.buffers, width, self.updates)
+
+
+def _capture(
+    model: nn.Module | SemanticInput,
     example_input: Any,
-    gpu: GPU | None = None,
+    device: GPU,
+    dtype: Any,
+    *,
+    train: bool,
+    input_grad: bool,
+    batch: int | None,
+    seq_len: int | None,
+) -> _Capture:
+    from proofline.host.ir import SemanticInput
+
+    if isinstance(model, SemanticInput):
+        from proofline._utils import strict_int
+        from proofline.graph.storage import StorageLayout, storage_layout
+
+        count: int = 1 if batch is None else strict_int(batch, "batch_size", min_val=1)
+        length: int = (
+            settings("serving")["prompt_len"] if model.is_decoder else 1
+        ) if seq_len is None else strict_int(seq_len, "seq_len", min_val=1)
+        dag = model.dag(dtype, batch_size=count, prompt_len=length, training=train)
+        facts: dict[str, Any] = dag.notes
+        layout: StorageLayout = storage_layout(dtype, dag.dtype, facts["trace_width"])
+        actual: int = int(facts["batch_size"])
+        if batch is not None and actual != count:
+            raise ValueError(
+                f"{model.name} fixes the input batch at {actual}; use a symbolic B axis for batch_size={count}"
+            )
+        return _Capture(
+            dag, actual, int(facts["param_elements"]), int(facts["trainable_elements"]),
+            float(facts["buffer_bytes"]), int(facts["n_trainable_tensors"]),
+            float(facts["external_input_bytes"]), layout.activation_scale, not facts["dynamic_batch"], model,
+        )
+
+    from proofline.graph.autodiff_bounds import dag_from_torch_module
+
+    if batch is not None:
+        from proofline.evidence.recurrent_and_gap import _scale_batch_spec
+
+        example_input = _scale_batch_spec(example_input, batch)
+    dag = dag_from_torch_module(model, example_input, dtype=dtype, gpu=device, input_requires_grad=input_grad)
+    return _Capture(
+        dag, infer_leading_batch(example_input),
+        sum(int(p.numel()) for p in model.parameters()),
+        sum(int(p.numel()) for p in model.parameters() if p.requires_grad),
+        sum(int(b.numel()) * int(b.element_size()) for b in model.buffers()),
+        sum(1 for p in model.parameters() if p.requires_grad), dag.input_bytes,
+    )
+
+
+@bind_plan_target
+def workload_from_module(
+    model: nn.Module | SemanticInput,
+    example_input: Any = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     name: str | None = None,
     dtype: Any = None,
@@ -128,17 +223,14 @@ def workload_from_module(
     fused_optimizer: bool | None = None,
     grad_accum_steps: int | None = None,
     mixed_precision_master_fp32: bool | None = None,
+    batch_size: int | None = None,
+    seq_len: int | None = None,
 ) -> ConcurrentWorkloadSpec:
-    """Build a zero-GPU `ConcurrentWorkloadSpec` directly from a PyTorch `nn.Module`."""
+    """Project a module capture or bound semantic entry into a native concurrent job."""
+    from proofline.graph.stage_checks import check_dag
+    from proofline.host.ir import SemanticInput
 
-    from proofline.graph.autodiff_bounds import (
-        dag_from_torch_module,
-        evaluate_dag_bounds,
-    )
-    from proofline.graph.meter import _parse_dtype, report_from_dag
-    from proofline.hardware.microarch import _raw_unit_flops
-
-    device = gpu or default_device()
+    device: GPU = default_device(gpu)
     if dtype is None:
         dtype = settings("analysis")["dtype"]
     if fused_optimizer is None:
@@ -147,25 +239,41 @@ def workload_from_module(
         grad_accum_steps = settings("legacy")["grad_accum"]
     if mixed_precision_master_fp32 is None:
         mixed_precision_master_fp32 = settings("fleet_api")["mixed_precision_master_fp32"]
-    tdt = _parse_dtype(dtype)
-    dt_str = str(tdt).replace("torch.", "")
-    b_elem = float(dtype_bytes(dt_str))
-    is_fp32_compute = dt_str in ("float32", "fp32", "float64", "fp64")
+    if not isinstance(model, SemanticInput):
+        from proofline.graph.stage_checks import parse_dtype
 
-
-    policy: Concurrency = concurrency()
+        dtype = parse_dtype(dtype)
     selected: Phase = Phase.parse(phase)
     if selected is Phase.FORWARD:
         phase = "forward"
-    dag = dag_from_torch_module(
-        model, example_input, dtype=tdt, gpu=device, input_requires_grad=(phase != "forward")
+    train: bool = phase != "forward"
+    sample: _Capture = _capture(
+        model, example_input, device, dtype, train=train, input_grad=train,
+        batch=batch_size, seq_len=seq_len,
     )
-    m_rep: dict[str, Any] = report_from_dag(dag, device, dtype=tdt)
+    _, m_rep = check_dag(sample.dag, device, dtype=dtype)
     require_complete_report(m_rep)
-    ev = evaluate_dag_bounds(dag, device, phase=selected.value)
+    ev: dict[str, Any] = sample.bounds(device, selected)
+    return _workload(
+        sample, device, m_rep, ev,
+        name=name or (model.name if isinstance(model, SemanticInput) else model.__class__.__name__),
+        dtype=dtype, phase=phase, optimizer=optimizer, fused_optimizer=fused_optimizer,
+        grad_accum_steps=grad_accum_steps, mixed_precision_master_fp32=mixed_precision_master_fp32,
+    )
 
-    b_sz: int = infer_leading_batch(example_input)
 
+def _workload(
+    sample: _Capture, device: GPU, m_rep: dict[str, Any], ev: dict[str, Any], *,
+    name: str, dtype: Any, phase: str, optimizer: str | None, fused_optimizer: bool,
+    grad_accum_steps: int, mixed_precision_master_fp32: bool,
+) -> ConcurrentWorkloadSpec:
+    from proofline.hardware.microarch import _raw_unit_flops
+
+    dag: ComputeDAG = sample.dag
+    dt_str: str = str(dtype).replace("torch.", "")
+    b_elem: float = float(dtype_bytes(dt_str))
+    is_fp32_compute: bool = dt_str in ("float32", "fp32", "float64", "fp64")
+    policy: Concurrency = concurrency()
     train: bool = phase != "forward"
     operators: list[native.Operator] = []
     for node in dag.nodes:
@@ -179,19 +287,14 @@ def workload_from_module(
     work: native.Work = native.aggregate(
         operators, train, is_fp32_compute, policy.gemm_tile, int(device.sm_count)
     )
-    load: native.Load = native.Load(
-        sum(int(p.numel()) for p in model.parameters()),
-        sum(int(p.numel()) for p in model.parameters() if p.requires_grad),
-        sum(int(b.numel()) * int(b.element_size()) for b in model.buffers()),
-        b_elem, sum(1 for p in model.parameters() if p.requires_grad),
-    )
+    load: native.Load = sample.load(b_elem)
     profile: native.ModuleProfile = native.ModuleProfile(
         work,
         float(m_rep["Q_fused_MB"]) * 1e6,
         float(m_rep["repeated_param_MB"]) * 1e6 if m_rep["l2_recurrent_resident"] else 0.0,
-        sum(float(n.Q_bwd_store) for n in dag.nodes) if train else 0.0,
-        _dag_saved_act_bytes(dag, phase),
-        0.0 if device.unified_memory else float(dag.input_bytes),
+        ev.get("backward_bytes", 0.0),
+        sample.saved(phase),
+        0.0 if device.unified_memory else sample.external_bytes,
         float(ev["T_stage_floor_us"] if train else m_rep["T_stage_l2_recurrent_us"]) * 1e-6,
         _dag_train_eager_s(dag, ev, device) if train else float(m_rep["T_eager_us"]) * 1e-6,
         int(m_rep["n_kernels"]),
@@ -208,10 +311,10 @@ def workload_from_module(
     )
     demand: training.Job = projection.demand
     return ConcurrentWorkloadSpec(
-        name=name or model.__class__.__name__,
+        name=name,
         dtype=dt_str,
         phase=phase,
-        batch_size=b_sz,
+        batch_size=sample.batch,
         W_tc_flops=demand.tensor,
         W_alu_flops=demand.alu,
         W_sfu_flops=demand.sfu,
@@ -226,12 +329,14 @@ def workload_from_module(
         T_eager_solo_s=projection.eager,
         n_kernels=int(demand.kernels),
         mean_sm_occupancy=work.mean_occupancy,
+        **(sample.subject.identity(device.constraint_ir()) if sample.subject is not None else {}),
     )
 
 
+@bind_plan_target
 def workload_from_llm(
     cfg: LLMConfig,
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
     phase: str = "decode",
@@ -248,7 +353,7 @@ def workload_from_llm(
         gen_len = settings("fleet_api")["workload_gen_len"]
     if batch_size is None:
         batch_size = settings("legacy")["batch_size"]
-    device = gpu or default_device()
+    device = default_device(gpu)
     policy: Concurrency = concurrency()
     rep = analyze_llm_generation(
         cfg, device, prompt_len=prompt_len, gen_len=max(1, gen_len), batch_size=batch_size, quant=quant
@@ -288,8 +393,9 @@ def workload_from_llm(
     )
 
 
+@bind_plan_target
 def residual_gpu_envelope(
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     used_vram_gb: float | None = None,
     tc_util_pct: float | None = None,
@@ -302,7 +408,7 @@ def residual_gpu_envelope(
     """Compute the remaining effective `GPU` envelope when background processes occupy
     a fraction of compute/bandwidth and `used_vram_gb` of device memory.
     """
-    base = gpu or default_device()
+    base = default_device(gpu)
     if used_vram_gb is None:
         used_vram_gb = settings("legacy")["bg_vram_gb"]
     if tc_util_pct is None:
@@ -337,11 +443,14 @@ def residual_gpu_envelope(
     )
 
 
+@bind_plan_target
 def analyze_training_saturation(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | None = None,
+    model: nn.Module | SemanticInput,
+    example_input: Any = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
+    batch_size: int | None = None,
+    seq_len: int | None = None,
     dtype: Any = None,
     optimizer: str | None = None,
     fused_optimizer: bool | None = None,
@@ -355,17 +464,13 @@ def analyze_training_saturation(
     lock_batch_size: bool | None = None,
     vram_reserve_gib: float | None = None,
 ) -> dict[str, Any]:
-    """Diagnose why a PyTorch training loop under-utilizes the GPU and compute exact prescriptions
+    """Estimate training saturation for a live module or a bound Semantic IR entry
     (`B_max_vram`, `B_saturation`, activation checkpointing net throughput test, `AdamW(fused=True)`,
     `grad_accum_steps`, DataLoader floor, and multi-seed concurrency `P*` when `batch_size` is locked).
     """
 
-    from proofline.evidence.recurrent_and_gap import _scale_batch_spec
-    from proofline.graph.autodiff_bounds import (
-        dag_from_torch_module,
-        evaluate_dag_bounds,
-    )
-    from proofline.graph.meter import _parse_dtype, report_from_dag
+    from proofline.graph.stage_checks import check_dag
+    from proofline.host.ir import SemanticInput
 
     device: GPU = plan_devices(gpu)[0]
     if dtype is None:
@@ -388,30 +493,34 @@ def analyze_training_saturation(
         per_step_item_sync = settings("fleet_api")["per_step_item_sync"]
     if lock_batch_size is None:
         lock_batch_size = settings("fleet_api")["lock_batch_size"]
-    tdt = _parse_dtype(dtype)
-    dt_str = str(tdt).replace("torch.", "")
-    b_elem = float(dtype_bytes(dt_str))
+    if not isinstance(model, SemanticInput):
+        from proofline.graph.stage_checks import parse_dtype
 
+        dtype = parse_dtype(dtype)
+    b_elem: float = float(dtype_bytes(dtype))
     policy: Saturation = saturation()
     optimizer = policy.default_optimizer if optimizer is None else optimizer
-    b_cur: int = infer_leading_batch(example_input)
-    spec_b1 = _scale_batch_spec(example_input, 1)
-    spec_b2 = _scale_batch_spec(example_input, 2)
 
-    dag_b1 = dag_from_torch_module(model, spec_b1, dtype=tdt, gpu=device, input_requires_grad=False)
-    dag_b2 = dag_from_torch_module(model, spec_b2, dtype=tdt, gpu=device, input_requires_grad=False)
-    ev_b1_s = evaluate_dag_bounds(dag_b1, device, phase="train_store")
-    ev_b2_s = evaluate_dag_bounds(dag_b2, device, phase="train_store")
+    def capture(batch: int | None) -> _Capture:
+        return _capture(model, example_input, device, dtype, train=True, input_grad=False,
+                        batch=batch, seq_len=seq_len)
 
-    dag_cur = dag_from_torch_module(model, example_input, dtype=tdt, gpu=device, input_requires_grad=False)
-    ev_cur_store = evaluate_dag_bounds(dag_cur, device, phase="train_store")
-    m_cur: dict[str, Any] = report_from_dag(dag_cur, device, dtype=tdt)
+    current: _Capture = capture(batch_size)
+    b_cur: int = current.batch
+    dag_cur: ComputeDAG = current.dag
+    ev_cur_store: dict[str, Any] = current.bounds(device)
+    _, m_cur = check_dag(dag_cur, device, dtype=dtype)
 
-    p_trainable = sum(int(p.numel()) for p in model.parameters() if p.requires_grad)
-    p_total = sum(int(p.numel()) for p in model.parameters())
-    n_param_tensors = max(1, sum(1 for p in model.parameters() if p.requires_grad))
-    buf_bytes = sum(int(b.numel()) * int(b.element_size()) for b in model.buffers())
+    def scaling_point(batch: int) -> tuple[_Capture, dict[str, Any]]:
+        if current.fixed or (isinstance(model, SemanticInput) and batch == b_cur):
+            return current, ev_cur_store
+        probe: _Capture = capture(batch)
+        return probe, probe.bounds(device)
 
+    sample_b1, ev_b1_s = scaling_point(1)
+    sample_b2, ev_b2_s = scaling_point(2)
+    p_trainable: int = current.trainable
+    n_param_tensors: int = max(1, current.updates)
     require_complete_report(m_cur)
     g_acc: int = max(1, int(grad_accum_steps))
     is_unified: bool = device.unified_memory
@@ -421,35 +530,38 @@ def analyze_training_saturation(
         float(ev_cur_store["T_fwd_stage_us"]) * 1e-6
     )
 
-    def _probe(dag: Any, estimate: dict[str, Any]) -> training.Probe:
+    def _probe(sample: _Capture, estimate: dict[str, Any]) -> training.Probe:
         return training.Probe(
             float(estimate["W_tot_GFLOP"]) * 1e9,
-            sum(float(n.Q_fwd + n.Q_bwd_store) for n in dag.nodes),
-            _dag_saved_act_bytes(dag, "train"),
+            float(estimate["Q_stage_MB"]) * 1e6,
+            sample.saved(),
         )
 
-    # Independent seeds use the full input-gradient trace, unlike the scaling probes.
-    wl_cur = workload_from_module(
-        model,
-        example_input,
-        device,
-        dtype=tdt,
-        phase="train",
-        optimizer=optimizer,
-        fused_optimizer=True,
-        grad_accum_steps=g_acc,
-        mixed_precision_master_fp32=mixed_precision_master_fp32,
-    )
+    # Semantic images already own their differentiation boundary. Live
+    # captures retain the full input-gradient trace for concurrent seeds.
+    wl_cur: ConcurrentWorkloadSpec
+    if isinstance(model, SemanticInput):
+        wl_cur = _workload(
+            current, device, m_cur, ev_cur_store, name=model.name, dtype=dtype, phase="train",
+            optimizer=optimizer, fused_optimizer=True, grad_accum_steps=g_acc,
+            mixed_precision_master_fp32=mixed_precision_master_fp32,
+        )
+    else:
+        wl_cur = workload_from_module(
+            model, example_input, device, dtype=dtype, phase="train", optimizer=optimizer,
+            fused_optimizer=True, grad_accum_steps=g_acc, mixed_precision_master_fp32=mixed_precision_master_fp32,
+            batch_size=batch_size,
+        )
     sharing: Concurrency = concurrency()
     request: native.Request = native.Request(
         capacity=_resources(device, vram_reserve_gib),
-        compute_rate=device.peak_flops(tdt),
+        compute_rate=device.peak_flops(dtype),
         unified=is_unified,
-        load=native.Load(p_total, p_trainable, buf_bytes, b_elem, n_param_tensors),
+        load=current.load(b_elem),
         update=_optimizer(optimizer).per_parameter(b_elem, mixed_precision_master_fp32),
         update_policy=_update_policy(policy, sharing),
         step=native.StepProfile(
-            b_cur, float(ev_cur_store["W_tot_GFLOP"]) * 1e9, dag_cur.input_bytes,
+            b_cur, float(ev_cur_store["W_tot_GFLOP"]) * 1e9, current.external_bytes,
             m_cur["n_stages"], t_fwd_fused_s, t_bwd_fused_s,
             _dag_train_eager_s(dag_cur, ev_cur_store, device),
         ),
@@ -457,8 +569,8 @@ def analyze_training_saturation(
             g_acc, grad_clip, sync_free_grad_clip, fused_optimizer, host_pinned_h2d,
             per_step_item_sync, lock_batch_size, float(cpu_data_ms_per_sample) * 1e-3,
         ),
-        one=_probe(dag_b1, ev_b1_s),
-        two=_probe(dag_b2, ev_b2_s),
+        one=_probe(sample_b1, ev_b1_s),
+        two=_probe(sample_b2, ev_b2_s),
         critical_steps=ev_b1_s["S_crit_tot"],
         scaling=native.Scaling(
             policy.candidate_batches, policy.target_fraction, policy.reference_ratio,
@@ -471,13 +583,34 @@ def analyze_training_saturation(
             policy.compile_threshold_us * 1e-6, policy.optimizer_threshold_us * 1e-6,
             policy.packing_threshold_pct,
         ),
-        seed=_job(wl_cur),
+        seed=_job(wl_cur, device),
         packing=native.PackingPolicy(policy.packing_max_jobs, sharing.packing_min_gain),
     )
-    return _render_saturation(
-        native.analyze(request), wl_cur, device, p_trainable, optimizer,
+    plan: native.Plan = (
+        native.analyze_invocation(request, current.saved(), current.fixed)
+        if isinstance(model, SemanticInput)
+        else native.analyze(request)
+    )
+    report: dict[str, Any] = _render_saturation(
+        plan, wl_cur, device, p_trainable, optimizer,
         policy.eager_update_launches * n_param_tensors, t_fwd_fused_s, t_bwd_fused_s,
     )
+    if isinstance(model, SemanticInput):
+        report.update(
+            model.identity(device.constraint_ir()),
+            batch_domain="fixed" if current.fixed else "symbolic",
+            parameter_elements=current.params,
+            trainable_tensors=current.updates,
+            buffer_bytes=current.buffers,
+            saved_activation_bytes=current.saved(),
+            external_input_bytes=current.external_bytes,
+            static_bytes=plan.static_bytes,
+            total_bytes=plan.total_bytes,
+            usable_vram_bytes=device.usable_vram_bytes(reserve_gib=vram_reserve_gib),
+            forward_flops=ev_cur_store["W_fwd_GFLOP"] * 1e9,
+            backward_flops=ev_cur_store["W_bwd_GFLOP"] * 1e9,
+        )
+    return report
 
 
 def _render_saturation(

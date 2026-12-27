@@ -20,6 +20,13 @@ from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
 
 
+def validate_dtype(dtype: str) -> None:
+    from proofline.hardware.formats import format_spec
+
+    if format_spec(dtype) is None:
+        raise ValueError(f"Unsupported dtype={dtype!r}")
+
+
 def evidence_source(
     value: str | Path | Mapping[str, Any] | None,
 ) -> str | Path | dict[str, Any] | None:

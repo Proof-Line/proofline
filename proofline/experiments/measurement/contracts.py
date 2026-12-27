@@ -6,8 +6,6 @@ import math
 import re
 from typing import Any
 
-import torch
-
 from proofline._native import paired
 
 MIN_INFERENCE_BLOCKS: int = paired.minimum_blocks
@@ -82,7 +80,30 @@ def _require_nonneg_finite(val: Any, name: str) -> float:
     return f
 
 
-def _default_tolerances(tdt: torch.dtype) -> tuple[float, float]:
+# The v2 wire vocabulary belongs to the protocol, independent of both a
+# live tensor runtime and the active target's configurable format catalog.
+_BENCH_DTYPES: dict[str, tuple[str, str]] = {
+    alias: (f"torch.{name}", key)
+    for name, key, aliases in (
+        ("float32", "fp32", ("float",)),
+        ("bfloat16", "bf16", ()),
+        ("float16", "fp16", ("half",)),
+        ("float64", "fp64", ("double",)),
+    )
+    for alias in (name, key, *aliases)
+}
+
+
+def benchmark_dtype_name(dtype: str) -> tuple[str, str]:
+    """Resolve the torch spelling and compact key recorded in a paired report."""
+    if isinstance(dtype, str):
+        result: tuple[str, str] | None = _BENCH_DTYPES.get(dtype.strip().lower().removeprefix("torch."))
+        if result is not None:
+            return result
+    raise ValueError(f"Unsupported benchmark dtype={dtype!r}; expected fp32/bf16/fp16/fp64.")
+
+
+def _default_tolerances(tdt: object) -> tuple[float, float]:
     from proofline.experiments.policy import tolerances
 
     name: str = str(tdt).removeprefix("torch.")

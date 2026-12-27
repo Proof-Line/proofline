@@ -228,8 +228,10 @@ def _resolve_ptr_elem_dtype(
 
 def _extract_triton_ast_unwrapped(kernel_obj: Any) -> tuple[Any, dict[str, Any], ast.FunctionDef | None, str | None]:
     """Unwrap Triton kernel wrapper chain and extract AST strictly from the unwrapped kernel (#72 #6, #84 #9)."""
-    from proofline.graph.auto_custom import _unwrap_triton_jit
+    from proofline.graph.triton_wrapper import _unwrap_triton_jit
 
+    if isinstance(kernel_obj, ast.FunctionDef):
+        return kernel_obj, {}, kernel_obj, kernel_obj.name
     jf, meta_defaults = _unwrap_triton_jit(kernel_obj)
     fn_def: ast.FunctionDef | None = None
     raw_src: str | None = None

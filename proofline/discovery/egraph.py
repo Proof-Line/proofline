@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import equality
@@ -36,6 +36,10 @@ from proofline.discovery.witnesses import (
     check_extraction,
 )
 from proofline.hardware.devices import GPU, dtype_bytes
+
+
+if TYPE_CHECKING:
+    from proofline._native.semantic_search import Projection
 
 
 class TensorEGraph:
@@ -276,6 +280,8 @@ def _discover(
     preset: str | None = None,
     attributes: Mapping[str, Any] | None = None,
     allow_strassen: bool = False,
+    *,
+    projection: Projection | None = None,
 ) -> dict[str, Any]:
     policy: Mapping[str, Any] = ALGEBRA["egraph"]
     if max_rel_error_budget is None:
@@ -289,22 +295,21 @@ def _discover(
         max_rel_error_budget, "max_rel_error_budget", min_val=1e-15, exclusive_min=True
     )
 
-    original: TensorExpression = parse_expression(expr, tensors, attributes, allow_strassen)
+    original: TensorExpression = (
+        TensorExpression.from_selection(projection, tensors) if projection is not None
+        else parse_expression(expr, tensors, attributes, allow_strassen)
+    )
     max_nodes: int = policy["max_expression_nodes" if preset is None else "max_nodes"]
     search: equality.SearchPolicy = current_config().memoize(_search_policy)
     budget: equality.ErrorBudget = _budget(dk, tol)
-    result: equality.Discovery = search.discover(
-        original.nodes,
-        original.metadata,
-        original.root,
-        budget,
-        eval_mode,
-        max_nodes,
-        dev.peak_flops(dk),
-        dev.BW,
-        b_elem,
-        *_launch_inputs(dev),
-    )
+    target = (dev.peak_flops(dk), dev.BW, b_elem, *_launch_inputs(dev))
+    result: equality.Discovery
+    if projection is not None:
+        result = projection.discover(search, budget, eval_mode, max_nodes, *target)
+    else:
+        result = search.discover(
+            original.nodes, original.metadata, original.root, budget, eval_mode, max_nodes, *target
+        )
     base: equality.Assessment = result.baseline
     opt: equality.Assessment = result.candidate
     selected: TensorExpression = TensorExpression.from_selection(result, tensors)
@@ -313,10 +318,17 @@ def _discover(
         witness = _run_pure_python_schwartz_zippel(preset)
     elif verify_numeric and tensors:
         witness = check_extraction(original, selected, tensors)
+    if projection is not None:
+        witness["scope"] = "synthetic_tensor_identity"
+        expr = original.render(False)
 
     return {
         "kind": "egraph_algebraic_discovery",
-        "preset": preset or "custom_expr",
+        "preset": "semantic_ir" if projection is not None else preset or "custom_expr",
+        **({"selected_dag": {"root": result.root, "terms": [
+            {"op": op, "inputs": list(children), "symbol": symbol, "shape": list(shape), "constant": constant}
+            for op, children, symbol, shape, constant in result.terms
+        ]}, "symbols": dict(tensors)} if projection is not None else {}),
         **({"input_expression": expr.strip()} if preset is None else {}),
         "device": dev.name,
         "dtype": dk,

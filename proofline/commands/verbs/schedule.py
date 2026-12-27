@@ -151,46 +151,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return p.parse_args(argv)
 
 
-def solve_schedule(
-    family: str,
-    *,
-    device: GPU | ConstraintIR,
-    kwargs: dict[str, Any],
-    use_z3: bool = False,
-) -> dict[str, Any]:
-    """Solve one validated CLI/MCP request; the certificate shares its search domain."""
-    if family == "gemm":
-        from proofline.scheduling.schedule_solver import (
-            prove_schedule_z3,
-            solve_gemm_schedule,
-        )
-
-        report: dict[str, Any] = solve_gemm_schedule(device=device, **kwargs)
-        if use_z3:
-            # Neither the displayed shortlist nor an explanation changes the proof domain.
-            display: set[str] = {"top_k", "inspect", "inspect_mode", "inspect_split_k"}
-            domain: dict[str, Any] = {k: v for k, v in kwargs.items() if k not in display}
-            report["z3_certificate"] = prove_schedule_z3(device=device, **domain)
-        return report
-    if use_z3:
-        raise ValueError("Schedule certificates are only supported for GEMM")
-    if family == "attention":
-        from proofline.scheduling.non_gemm_solvers import solve_attention_schedule
-
-        return solve_attention_schedule(device=device, **kwargs)
-    if family == "moe":
-        from proofline.scheduling.non_gemm_solvers import (
-            solve_moe_grouped_gemm_schedule,
-        )
-
-        return solve_moe_grouped_gemm_schedule(device=device, **kwargs)
-    if family == "reduction":
-        from proofline.scheduling.non_gemm_solvers import solve_fused_reduction_schedule
-
-        return solve_fused_reduction_schedule(device=device, **kwargs)
-    raise ValueError(f"Unknown schedule family: {family!r}")
-
-
 def _bytes(value: float) -> str:
     # Keep the byte boundary visible even for large workspaces and for
     # analytical formats with a fractional byte price.

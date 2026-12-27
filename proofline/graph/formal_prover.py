@@ -46,13 +46,13 @@ try:
 except ImportError:  # pragma: no cover - optional [formal] dependency
     z3 = None  # type: ignore[assignment]
 
-from proofline.compiler.canonical import canonicalize_dag, evaluate_canonical_bounds
+from proofline.compiler.canonical_passes import canonicalize_dag, evaluate_canonical_bounds
 from proofline.compiler.graph_rewrites import (
     RewriteGroup,
     enumerate_equivalence_candidates,
 )
-from proofline.graph.autodiff_bounds import ComputeDAG, evaluate_dag_bounds
-from proofline.graph.ir import OpNode
+from proofline.graph.bounds import evaluate_dag_bounds
+from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.l1_contracts import (
     EquivalenceContract,
     L1Certificate,

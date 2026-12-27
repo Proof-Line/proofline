@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import inference
 from proofline._native import post_training as native
 from proofline.config import settings
-from proofline.fleet.training_policy import Adapter, adapter, plan_devices, plan_dtype
-from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.fleet.training_policy import Adapter, adapter, bind_plan_target, plan_devices, plan_dtype
+from proofline.hardware.devices import GPU
+from proofline.hardware.formats import NumericFormat, format_spec
+from proofline.host.ir import SemanticInput
 
 if TYPE_CHECKING:
     from torch import nn
+
+    from proofline.graph.ir import ComputeDAG
+    from proofline.hardware.constraints import ConstraintIR
 
 
 def _policy(row: Adapter) -> native.Policy:
@@ -31,9 +37,42 @@ def _device(device: GPU, dtype: str, usable: float) -> native.Device:
     return native.Device(device.peak_flops(dtype), device.BW, device.tau_graph, usable)
 
 
+def _base_bytes(policy: Adapter, key: str) -> float:
+    """Stock LoRA formats include quantizer side tables; custom layouts carry their own widths."""
+    from proofline.config.documents import builtin_rows
+
+    layout: NumericFormat | None = format_spec(key)
+    if layout is None:
+        return policy.base_bytes.get(key, policy.base_bytes["bf16"])
+    shipped: Any = builtin_rows("formats").get(layout.name)
+    if shipped is None or shipped["storage_bytes"] != layout.storage_bytes:
+        return layout.storage_bytes
+    return policy.base_bytes.get(key, policy.base_bytes.get(layout.name, layout.storage_bytes))
+
+
+def _activation_bytes(dtype: str) -> float:
+    layout: NumericFormat | None = format_spec(dtype)
+    return layout.activation_bytes if layout is not None else 2.0
+
+
+def _linear_widths(subject: SemanticInput, batch: int, sequence: int) -> int:
+    # Each matrix owns one pair of adapters, even when several calls read
+    # the same storage or read it through different transpose views.
+    matrices: dict[int, int] = {}
+    for site in subject.sites(batch_size=batch, prompt_len=sequence, training=True):
+        if site["kind"] != "gemm":
+            continue
+        for operand in site["inputs"]:
+            shape: list[int] = operand["shape"]
+            if operand["kind"] == "parameter" and len(shape) == 2:
+                matrices[operand["storage"]] = sum(shape)
+    return sum(matrices.values())
+
+
+@bind_plan_target
 def analyze_lora_training(
     cfg_or_model: Any,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     example_input: Any = None,
     dtype: str | None = None,
@@ -79,38 +118,51 @@ def analyze_lora_training(
     gib = float(1024**3)
     bq_key = str(base_quant).lower().strip()
     policy: Adapter = adapter()
-    b_base: float = policy.base_bytes.get(bq_key, policy.base_bytes["bf16"])
-    b_act = float(dtype_bytes(dtype))
+    b_base: float = _base_bytes(policy, bq_key)
+    b_act: float = _activation_bytes(dtype)
     r_lora = max(1, int(rank))
     b_sz = max(1, int(batch_size))
     s_len = max(1, int(seq_len))
     g_acc = max(1, int(grad_accum_steps))
     usable_vram_b = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
 
+    if isinstance(cfg_or_model, SemanticInput) and cfg_or_model.is_decoder:
+        cfg_or_model = cfg_or_model.decoder()
     base: inference.Architecture | native.Module
     if isinstance(cfg_or_model, LLMConfig):
         name: str = cfg_or_model.name
         base = architecture(cfg_or_model)
     else:
-        if example_input is None:
-            raise ValueError("analyze_lora_training requires example_input when passing a torch.nn.Module")
-        from torch import nn
+        from proofline.graph.bounds import evaluate_dag_bounds
 
-        from proofline.graph.autodiff_bounds import (
-            dag_from_torch_module,
-            evaluate_dag_bounds,
-        )
+        dag: ComputeDAG
+        parameters: int
+        widths: int
+        if isinstance(cfg_or_model, SemanticInput):
+            name = cfg_or_model.name
+            dag = cfg_or_model.dag(dtype, batch_size=b_sz, prompt_len=s_len, training=True)
+            parameters = int(dag.notes["param_elements"])
+            widths = _linear_widths(cfg_or_model, b_sz, s_len)
+            b_sz = int(dag.notes["batch_size"])
+            if not dag.notes.get("dynamic_prompt"):
+                s_len = 1
+        else:
+            if example_input is None:
+                raise ValueError("analyze_lora_training requires example_input when passing a torch.nn.Module")
+            from torch import nn
 
-        name = cfg_or_model.__class__.__name__
-        dag = dag_from_torch_module(cfg_or_model, example_input, dtype=dtype, gpu=device)
-        bounds = evaluate_dag_bounds(dag, device, phase="forward")
-        base = native.Module(
-            sum(p.numel() for p in cfg_or_model.parameters()),
-            sum(
+            from proofline.graph.autodiff_bounds import dag_from_torch_module
+
+            name = cfg_or_model.__class__.__name__
+            dag = dag_from_torch_module(cfg_or_model, example_input, dtype=dtype, gpu=device)
+            parameters = sum(p.numel() for p in cfg_or_model.parameters())
+            widths = sum(
                 mod.in_features + mod.out_features
-                for mod in cfg_or_model.modules()
-                if isinstance(mod, nn.Linear)
-            ),
+                for mod in cfg_or_model.modules() if isinstance(mod, nn.Linear)
+            )
+        bounds: dict[str, Any] = evaluate_dag_bounds(dag, device, phase="forward")
+        base = native.Module(
+            parameters, widths,
             bounds["W_tot_GFLOP"] * 1e9,
             bounds["Q_min_io_MB"] * 1e6,
             sum(nd.act_save_bytes for nd in dag.nodes),
@@ -149,9 +201,10 @@ def analyze_lora_training(
     }
 
 
+@bind_plan_target
 def analyze_grpo_step(
     cfg: Any,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_gpus: int | None = None,
     prompt_len: int | None = None,
@@ -169,10 +222,11 @@ def analyze_grpo_step(
     Quantifies the three-phase time split (`1_rollout_gen`, `2_ref_logprob_fwd`, `3_policy_update_train`),
     total cluster VRAM footprint, and actionable bottleneck advice (e.g., FP8 rollout or LoRA policy).
     """
-    from proofline.serving.economics import _scale_device_for_tp
-    from proofline.serving.generation import lower_target, make_plan, serving_policy
+    from proofline.serving.generation import _Target, lower_target, make_plan, serving_policy
     from proofline.serving.quantization import _coerce_quant_spec
 
+    if isinstance(cfg, SemanticInput):
+        cfg = cfg.decoder()
     policy: Adapter = adapter()
     base_gpu: GPU
     parsed_n: int
@@ -197,33 +251,42 @@ def analyze_grpo_step(
     if vram_reserve_gib is None:
         vram_reserve_gib = settings("fleet_api")["post_training_reserve_gib"]
 
-    eff_gpu = _scale_device_for_tp(base_gpu, n_gpu)
+    def replica(precision: str) -> _Target:
+        # Aggregate the resolved machine. Rebuilding the GPU from the host
+        # dataclass would discard measured rates and detached format aliases.
+        target: _Target = lower_target(base_gpu, _coerce_quant_spec(precision))
+        machine: inference.Machine = target.machine
+        return replace(target, machine=inference.Machine(
+            machine.tensor_rate * n_gpu, machine.scalar_rate * n_gpu,
+            machine.bandwidth * n_gpu, machine.launch_seconds,
+        ))
+
     g_sz = max(1, int(group_size))
     p_batch = max(1, int(prompts_per_batch))
     hit: float = min(serving_policy().prefix_hit_cap, (g_sz - 1) / g_sz)
     rollout: inference.Plan = make_plan(
         cfg,
-        lower_target(eff_gpu, _coerce_quant_spec(quant_rollout)),
+        replica(quant_rollout),
         max(1, int(prompt_len)),
         max(0, int(gen_len)),
         hit_rate=hit,
     )
-    reference = lower_target(eff_gpu, _coerce_quant_spec(train_dtype))
-    base_bytes: float = policy.base_bytes.get(train_dtype.lower().strip(), policy.base_bytes["bf16"])
+    reference: _Target = replica(train_dtype)
+    base_bytes: float = _base_bytes(policy, train_dtype.lower().strip())
     update: native.Adapter = native.Adapter(
         max(0, int(lora_rank)),
         max(1, int(settings("fleet_api")["lora_target_modules"])),
         max(1, int(settings("legacy")["grad_accum"])),
         base_bytes,
-        float(dtype_bytes(train_dtype)),
+        _activation_bytes(train_dtype),
         settings("fleet_api")["lora_checkpointing"],
     )
-    usable: float = eff_gpu.usable_vram_bytes(reserve_gib=vram_reserve_gib * n_gpu)
+    usable: float = base_gpu.usable_vram_bytes(reserve_gib=vram_reserve_gib) * n_gpu
     estimate: native.GroupEstimate = native.grpo(
         rollout,
         reference.machine,
         reference.precision,
-        _device(eff_gpu, train_dtype, usable),
+        native.Device(base_gpu.peak_flops(train_dtype)*n_gpu, base_gpu.BW*n_gpu, base_gpu.tau_graph, usable),
         _policy(policy),
         native.Group(p_batch, g_sz, ref_model_on_gpu, update),
     )
@@ -281,21 +344,21 @@ def analyze_grpo_step(
     }
 
 
+@bind_plan_target
 def analyze_diffusion_generation(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | str | None = None,
+    model: nn.Module | SemanticInput,
+    example_input: Any = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_steps: int | None = None,
     cfg_scale: float | None = None,
     dtype: str | None = None,
-    vae_model: nn.Module | None = None,
+    batch_size: int | None = None,
+    seq_len: int | None = None,
+    vae_model: nn.Module | SemanticInput | None = None,
     vae_input: Any = None,
 ) -> dict[str, Any]:
     """Model multi-step Diffusion / Video (DiT / Flux / Wan) generation latency floor on zero-VRAM meta tensors."""
-    from proofline.graph.meter import analyze as meter_analyze
-    from proofline.graph.trace import require_complete_report
-
     device: GPU = plan_devices(gpu)[0]
     if num_steps is None:
         num_steps = settings("plan_diffusion")["steps"]
@@ -305,13 +368,23 @@ def analyze_diffusion_generation(
         dtype = plan_dtype()
 
     steps = max(1, int(num_steps))
-    rep_step = meter_analyze(model, example_input, device, dtype=dtype)
-    require_complete_report(rep_step)
+    def stage(subject: nn.Module | SemanticInput, sample: Any) -> dict[str, Any]:
+        if isinstance(subject, SemanticInput):
+            from proofline.graph.stage_checks import check_dag
+
+            dag: ComputeDAG = subject.dag(dtype, batch_size=batch_size or 1, prompt_len=seq_len or 1)
+            return check_dag(dag, device, dtype=dtype)[1]
+        from proofline.graph.meter import analyze as meter_analyze
+        from proofline.graph.trace import require_complete_report
+
+        report: dict[str, Any] = meter_analyze(subject, sample, device, dtype=dtype)
+        require_complete_report(report)
+        return report
+
+    rep_step: dict[str, Any] = stage(model, example_input)
     decoder_us: float = 0.0
-    if vae_model is not None and vae_input is not None:
-        rep_vae = meter_analyze(vae_model, vae_input, device, dtype=dtype)
-        require_complete_report(rep_vae)
-        decoder_us = float(rep_vae["T_stage_fwd_us"])
+    if vae_model is not None and (vae_input is not None or isinstance(vae_model, SemanticInput)):
+        decoder_us = float(stage(vae_model, vae_input)["T_stage_fwd_us"])
     projection: native.GenerationEstimate = native.diffusion(
         native.Diffusion(
             rep_step["T_stage_fwd_us"],
@@ -324,7 +397,7 @@ def analyze_diffusion_generation(
         float(cfg_scale),
     )
     return {
-        "model": model.__class__.__name__,
+        "model": model.name if isinstance(model, SemanticInput) else model.__class__.__name__,
         "device": device.name,
         "dtype": dtype,
         "num_steps": steps,

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from proofline._native import pipeline
-from proofline.graph.autodiff_bounds import OpNode
+from proofline.graph.ir import OpNode
 
 
 def _validate_and_topo_sort_dag(nodes: list[OpNode]) -> list[OpNode]:

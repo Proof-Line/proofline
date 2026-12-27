@@ -10,11 +10,14 @@ from proofline.commands.mcp.arguments import (
     _req_strict_bool,
 )
 from proofline.commands.mcp.numbers import NumericFields
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
+from proofline.commands.mcp.semantic import fields, read
 from proofline.commands.mcp.schema import _b, _s
 from proofline.config import effective_settings
 
 if TYPE_CHECKING:
     from proofline.host.analysis import CheckRequest
+    from proofline.hardware.constraints import ConstraintIR
 
 
 _WORKLOADS: dict[str, NumericFields] = {
@@ -31,6 +34,7 @@ def workload_fields(section: str, policy: dict[str, Any]) -> dict[str, Any]:
         "dtype": _s(default=policy["dtype"]),
         **workload,
         "quant": _s(default=policy["quant"]),
+        "as_decoder": _b("Use the generation view for a linked causal decoder", default=False),
     }
 
 
@@ -38,15 +42,17 @@ def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("check")
     return {
         "description": (
-            "Zero-GPU latency, VRAM, and bottleneck check for a PyTorch model spec ('file.py:Class(k=v)' or "
+            "Zero-GPU latency, VRAM and bottleneck check for a saved Semantic IR, PyTorch model spec ('file.py:Class(k=v)' or "
             "'torch.nn:Linear(4096,4096)'), local HuggingFace config.json/dir, LLM preset, .gguf, or .onnx file."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "target": _s(
-                    "@recipe from catalogs.targets, model spec, LLM preset, config.json, .gguf, or .onnx path"
-                ),
+                **fields(),
+                "constraints": CONSTRAINTS,
+                "advise": _b(default=False),
+                "backward": _b(default=False),
+                "stages": _b(default=False),
                 **workload_fields("check", policy),
                 "gpu": _s(
                     "Single GPU preset (e.g. 'h200', 'rtx5090_measured') or profile .json",
@@ -55,6 +61,7 @@ def description() -> dict[str, Any]:
                 "formal_z3": _b(default=False),
             },
             "required": ["target"],
+            **EXCLUSIVE_TARGET,
             "additionalProperties": False,
         },
     }
@@ -65,32 +72,37 @@ def request_for(
     policy: dict[str, Any],
     *,
     section: str,
-    target: str,
-    gpu: str,
-    formal_z3: bool = False,
+    default_gpu: str | ConstraintIR | None = None,
 ) -> CheckRequest:
     from proofline.host.analysis import CheckRequest
 
+    subject = read(args)
+    input_spec: str | None = _opt_nonempty_str(args, "input_spec")
+    if subject is not None and input_spec is not None:
+        if "inputs" in args:
+            raise ValueError("Supply either inputs or input_spec for a saved Semantic IR")
+        subject = subject.bind(inputs=[input_spec])
+    selected: str | ConstraintIR = (
+        default_gpu if default_gpu is not None and "gpu" not in args and "constraints" not in args
+        else selector(args, policy["gpu"])
+    )
     return CheckRequest(
-        target=_req_nonempty_str(args, target),
-        gpu=_req_nonempty_str(args, gpu, policy["gpu"]),
+        target=subject or _req_nonempty_str(args, "target"),
+        gpu=selected,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        input_spec=_opt_nonempty_str(args, "input_spec") or policy.get("input"),
+        input_spec=None if subject is not None else input_spec or policy.get("input"),
         **_WORKLOADS[section].decode(args, policy),
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
-        formal_z3=formal_z3,
+        formal_z3=_req_strict_bool(args, "formal_z3", False),
+        as_decoder=_req_strict_bool(args, "as_decoder", False),
+        advise=_req_strict_bool(args, "advise", False),
+        backward=_req_strict_bool(args, "backward", False),
     )
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.host.analysis import check
 
-    request: CheckRequest = request_for(
-        args,
-        effective_settings("check"),
-        section="check",
-        target="target",
-        gpu="gpu",
-        formal_z3=_req_strict_bool(args, "formal_z3", False),
-    )
-    return check(request).payload()
+    request: CheckRequest = request_for(args, effective_settings("check"), section="check")
+    stages: bool = _req_strict_bool(args, "stages", False)
+    return check(request).payload(stages=stages)

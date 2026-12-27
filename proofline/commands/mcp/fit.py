@@ -14,6 +14,7 @@ from proofline.commands.mcp.arguments import (
 from proofline.commands.mcp.numbers import NumericFields
 from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
 from proofline.commands.mcp.schema import _i, _n, _ns, _s
+from proofline.commands.mcp.semantic import fields, read
 from proofline.config import effective_settings
 
 if TYPE_CHECKING:
@@ -51,31 +52,8 @@ def description() -> dict[str, Any]:
             **EXCLUSIVE_TARGET,
             "properties": {
                 **_FLEET,
-                "entry": _ns("Root function or model for a saved program"),
+                **fields(),
                 "model_ref": _ns("Model path or repository used in launch commands"),
-                "inputs": {"type": "object", "description": "Tensor input names to shapes or typed shapes"},
-                "members": {"type": "object", "description": "Model members to shapes or typed shapes"},
-                "bindings": {
-                    "type": "object",
-                    "description": "Symbolic dimensions or constructor bindings",
-                },
-                "target": {
-                    "anyOf": [
-                        _ns("LLM preset or local model configuration"),
-                        {
-                            "type": "object",
-                            "description": "Inline Semantic IR from proofline source compile --json",
-                            "properties": {"schema": {"const": "proofline.source.v1"}},
-                            "required": ["schema", "program", "files", "classes", "diagnostics"],
-                        },
-                        {
-                            "type": "object",
-                            "description": "Bare program from the Semantic IR image",
-                            "required": ["models", "functions"],
-                            "not": {"required": ["schema"]},
-                        },
-                    ]
-                },
                 "gpu": _s(
                     "Single or Nx multi-GPU spec like '8xh200' or '2xrtx5090_measured'",
                     default=policy["gpu"],
@@ -141,9 +119,6 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(args["compare_gpus"], list):
             raise ValueError("'compare_gpus' must be a list of GPU specs")
         compare = [_comparison(item) for item in args["compare_gpus"]]
-    for key in ("inputs", "members", "bindings"):
-        if key in args and not isinstance(args[key], dict):
-            raise ValueError(f"{key} must be an object")
     kv_dtype: str | None = _req_nonempty_str(args, "kv_dtype") if args.get("kv_dtype") is not None else None
     lm_head_dtype: str | None = (
         _req_nonempty_str(args, "lm_head_dtype") if args.get("lm_head_dtype") is not None else None
@@ -152,17 +127,11 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         _req_nonempty_str(args, "embed_dtype") if args.get("embed_dtype") is not None else None
     )
     request: FitRequest = FitRequest(
-        target=args["target"]
-        if isinstance(args.get("target"), dict)
-        else _req_nonempty_str(args, "target"),
+        target=read(args) or _req_nonempty_str(args, "target"),
         gpu=selector(args, policy["gpu"]),
         num_gpus=_req_strict_int(args, "num_gpus", 1, min_val=1) if "num_gpus" in args else None,
         hourly_usd=_price(args),
-        entry=_opt_nonempty_str(args, "entry") or "",
         model_ref=_opt_nonempty_str(args, "model_ref"),
-        inputs=args.get("inputs"),
-        members=args.get("members"),
-        bindings=args.get("bindings"),
         **_LIMITS.decode(args, policy),
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
         compare_gpus=compare,
