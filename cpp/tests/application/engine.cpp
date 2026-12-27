@@ -38,6 +38,7 @@ main() {
         });
     assert((progress == std::vector<std::size_t>{0, 1, 3}));
     assert(compiled.target_revision == engine.target().revision());
+    assert(compiled.constraint_revision == engine.constraints().revision());
     assert(compiled.decisions.size() == 3);
     assert(compiled.decisions[0].variants.front().shape.front() == 256);
     assert(compiled.decisions[1].variants.empty());
@@ -57,6 +58,51 @@ main() {
     }
     assert(interrupted);
     assert(engine.compile(request).decisions[0].expected_us == 1.);
+
+    // Keep the rate profile fixed and vary the maximum CTA allocation.
+    // An attractive GEMM measurement cannot bypass the target; a neighbor
+    // sharing its workload still gets its own dispatch entry.
+    const kernels::KernelProgram product{
+        kernels::KernelFamily::Gemm,
+        2,
+        {{kernels::Op::Relu, {0}}}
+    };
+    const CompilationRequest mixed{
+        {{"product", product}, {"activation", program}},
+        {{{{{128, 128}, 1., 10., 1.}}}},
+        kernels::Backend::Triton,
+        "torch.float32",
+        "numerical"
+    };
+    const Compilation normal = engine.compile(mixed);
+    assert(normal.decisions.front().variants.size() == 2);
+    resources::BuiltinArchitecture arch = engine.constraints().architecture();
+    arch.carveout.smem_per_cta = 512;
+    const Engine tight(
+        resources::ConstraintIR(engine.target(), std::move(arch), engine.constraints().aliases())
+    );
+    const Compilation reduced = tight.compile(mixed);
+    assert(reduced.target_revision == normal.target_revision);
+    assert(reduced.constraint_revision != normal.constraint_revision);
+    assert(!reduced.decisions.front().reason.empty());
+    assert(reduced.decisions.front().variants.empty());
+    assert(reduced.decisions.back().variants.size() == 2);
+    assert(reduced.source.find("dispatch_product") == std::string::npos);
+    assert(reduced.source.find("dispatch_activation") != std::string::npos);
+    assert(engine.compile(mixed).source == normal.source);
+
+    // Sharing a launcher across repeated expressions must preserve signed
+    // literals. Their comparison affects the source being rendered.
+    kernels::KernelProgram zero = program;
+    zero.program.front().literal = 0.;
+    kernels::KernelProgram negative = zero;
+    negative.program.front().literal = -0.;
+    const Compilation signs = engine.compile(
+        CompilationRequest{{{"zero", zero}, {"same", zero}, {"negative", negative}}}
+    );
+    assert(signs.source.find("def _launch_zero(") != std::string::npos);
+    assert(signs.source.find("def _launch_same(") == std::string::npos);
+    assert(signs.source.find("def _launch_negative(") != std::string::npos);
 
     for (const kernels::Backend backend : {kernels::Backend::Triton, kernels::Backend::Cuda}) {
         const kernels::KernelArtifact code = engine.compile(program, {.backend = backend});

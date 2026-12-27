@@ -10,6 +10,7 @@ from .contract import Lowered
 if TYPE_CHECKING:
     from torch import nn
 
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -19,7 +20,7 @@ def lower_regions(
     model: nn.Module | None,
     examples: tuple[Any, ...],
     *,
-    target: str | GPU,
+    target: str | GPU | ConstraintIR,
     backend: str,
     specialize: str,
     dynamic: bool,

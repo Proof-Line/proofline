@@ -19,6 +19,7 @@ from proofline.compiler.rewrite_policy import resolve_rewrite_policy
 from proofline.config import effective_settings
 from proofline.config.export import CHOICES
 from proofline.graph.stage_checks import parse_dtype
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, DeviceSelection
 from proofline.host.source import SourceEdits, source_encoding
 
@@ -29,6 +30,7 @@ from .capture import Captured, region_samples
 @dataclass(frozen=True, slots=True)
 class Options:
     target: DeviceSelection
+    constraints: ConstraintIR
     dtype: str
     backend: str
     mode: str
@@ -73,7 +75,7 @@ class Options:
         for key in ("atol", "rtol"):
             values[key] = strict_float(values[key], key, min_val=0.0)
         values["rewrite_policy"] = resolve_rewrite_policy(values["rewrite_policy"]).name
-        gpu: str | GPU | DeviceSelection | None = overrides.get("gpu")
+        gpu: str | GPU | DeviceSelection | ConstraintIR | None = overrides.get("gpu")
         try:
             values["target"] = DeviceSelection.resolve(
                 settings["gpu"] if gpu is None else gpu
@@ -82,6 +84,7 @@ class Options:
             raise ValueError(exc.args[0]) from exc
         if values["target"].count != 1:
             raise ValueError("Source compilation expects one target device")
+        values["constraints"] = values["target"].gpu.constraint_ir()
         parse_dtype(values["dtype"])
         return cls(**values)
 
@@ -207,7 +210,7 @@ def _compile_unit(
                     name,
                     model,
                     examples,
-                    target=options.target.gpu,
+                    target=options.constraints,
                     backend=backend,
                     specialize=options.specialize,
                     dynamic=options.dynamic,
@@ -275,7 +278,7 @@ def prepare(captured: Captured, options: Options) -> Compilation:
     metadata: dict[str, Any] = {
         field.name: getattr(options, field.name)
         for field in fields(options)
-        if field.name != "target"
+        if field.name not in {"target", "constraints"}
     }
     root: Path = project_root(captured.path)
     metadata["captured_revisions"] = {
@@ -290,7 +293,8 @@ def prepare(captured: Captured, options: Options) -> Compilation:
     metadata.update(
         {
             "schema_version": 1,
-            "resource_revision": options.target.gpu.resource_profile().revision(),
+            "resource_revision": options.constraints.profile.revision(),
+            "constraint_revision": options.constraints.revision(),
             "trace_dtype": str(parse_dtype(options.dtype)).removeprefix("torch."),
             "proofline_version": __version__,
             "torch_version": str(torch.__version__),

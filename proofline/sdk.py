@@ -19,14 +19,17 @@ if TYPE_CHECKING:
     from proofline.export.capture import Captured
     from proofline.graph.bounds import CompiledDAG
     from proofline.graph.trace import TraceResult
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
     from proofline.host.serving import ServingPlan
 
 
 def _scoped(report: dict[str, Any], device: GPU) -> dict[str, Any]:
     """The same display name can refer to two different calibrated devices."""
+    constraints: ConstraintIR = device.constraint_ir()
     report["device"] = device.name
-    report["target_revision"] = device.resource_profile().revision()
+    report["target_revision"] = constraints.profile.revision()
+    report["constraint_revision"] = constraints.revision()
     return report
 
 
@@ -41,10 +44,11 @@ class Engine:
 
     def __init__(
         self,
-        target: str | GPU | DeviceSelection | None = None,
+        target: str | GPU | DeviceSelection | ConstraintIR | None = None,
         dtype: str | None = None,
         config: Configuration | None = None,
     ) -> None:
+        from proofline.hardware.constraints import host_configuration
         from proofline.hardware.devices import DeviceSelection
 
         snapshot: Configuration = current_config() if config is None else config
@@ -52,6 +56,7 @@ class Engine:
             target = snapshot.settings("analysis")["gpu"]
         with use_config(snapshot):
             selection: DeviceSelection = DeviceSelection.resolve(target)
+            snapshot = host_configuration(selection)
         object.__setattr__(self, "target", selection.selector)
         object.__setattr__(self, "config", snapshot)
         object.__setattr__(self, "dtype", dtype)
@@ -66,11 +71,16 @@ class Engine:
         return self._selection.gpu
 
     @cached_property
+    def constraints(self) -> ConstraintIR:
+        """Physical facts shared by all compiler queries in this study."""
+        with use_config(self.config):
+            return self.device.constraint_ir()
+
+    @cached_property
     def native(self) -> NativeEngine:
         from proofline._native.engine import Engine as NativeEngine
 
-        with use_config(self.config):
-            return NativeEngine(self.device.resource_profile())
+        return NativeEngine(self.constraints)
 
     def capture(
         self,
@@ -216,29 +226,51 @@ class CapturedProgram:
             )
             return _scoped(report, self.engine.device)
 
-    def sweep(self, targets: Sequence[str]) -> list[dict[str, Any]]:
-        """Replay the same captured stages and assumptions across single devices."""
+    def sweep(self, targets: Sequence[str | ConstraintIR]) -> list[dict[str, Any]]:
+        """Replay a trace on physical targets, preserving order and duplicates."""
         from proofline.graph.meter import reports_from_dag
+        from proofline.hardware.formats import NumericFormat, format_spec
 
+        # A native batch shares its trace's storage scales. A detached target
+        # may bind the same dtype spelling to another layout, even under the
+        # same device label. Reproject each layout once, retaining the trace.
+        dtype: str | None = self.engine.dtype
         with use_config(self.engine.config):
-            devices: list[GPU] = [
-                self.engine.device
+            original: NumericFormat | None = format_spec(dtype)
+        # A preset uses the capture's complete catalogs, even if a detached
+        # image with a matching layout happens to be the first target.
+        groups: dict[
+            NumericFormat | None, tuple[Configuration, list[tuple[int, GPU]]]
+        ] = {original: (self.engine.config, [])}
+        for index, name in enumerate(targets):
+            engine: Engine = (
+                self.engine
                 if name == self.engine.target
-                else Engine(name, self.engine.dtype, self.engine.config).device
-                for name in targets
-            ]
-            reports: list[dict[str, Any]] = reports_from_dag(
-                self.trace, devices, dtype=self.engine.dtype
+                else Engine(name, dtype, self.engine.config)
             )
-            return [
-                _scoped(report, device)
-                for report, device in zip(reports, devices, strict=True)
-            ]
+            layout: NumericFormat | None = original
+            if engine.config is not self.engine.config:
+                with use_config(engine.config):
+                    layout = format_spec(dtype)
+            groups.setdefault(layout, (engine.config, []))[1].append(
+                (index, engine.device)
+            )
+        ordered: list[dict[str, Any]] = [{}] * len(targets)
+        for config, batch in groups.values():
+            if not batch:
+                continue
+            with use_config(config):
+                reports: list[dict[str, Any]] = reports_from_dag(
+                    self.trace, [device for _, device in batch], dtype=dtype
+                )
+                for (index, device), report in zip(batch, reports, strict=True):
+                    ordered[index] = _scoped(report, device)
+        return ordered
 
     def optimize(
         self,
         *,
-        target: str | None = None,
+        target: str | ConstraintIR | None = None,
         backend: str | None = None,
         semantics: str | None = None,
         specialize: str | None = None,
@@ -260,7 +292,9 @@ class CapturedProgram:
                 "Editable Python source required for source optimization; "
                 "capture a file.py:factory selector or use plan_fx_rewrites for an FX graph"
             )
-        with use_config(self.engine.config):
+        from proofline.hardware.constraints import host_configuration
+
+        with use_config(self.engine.config), use_config(host_configuration(target)):
             options: Options = Options.resolve(
                 gpu=self.engine._selection if target is None else target,
                 dtype=self.engine.dtype,
@@ -283,7 +317,7 @@ def capture(
     model: nn.Module | str,
     example_inputs: object = None,
     *,
-    target: str | None = None,
+    target: str | ConstraintIR | None = None,
     dtype: str | None = None,
     training: bool = False,
 ) -> CapturedProgram:

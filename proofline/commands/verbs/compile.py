@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.config import effective_settings
 from proofline.config.domains import numeric_domain
 from proofline.config.export import CHOICES
@@ -170,7 +170,7 @@ def prepare_export(a: argparse.Namespace, target: str, inputs: object) -> Source
         plan: SourcePlan = plan_source(
             target,
             inputs,
-            gpu=a.gpu,
+            gpu=a.constraints or a.gpu,
             dtype=a.dtype,
             backend=a.backend,
             mode=export_mode(a),
@@ -224,9 +224,7 @@ def _cmd_compile(argv: list[str]) -> None:
     parser.add_argument(
         "--input", setting="input", help="Input shape or typed tensor specifications"
     )
-    parser.add_argument(
-        "--gpu", "--target", setting="gpu", help="GPU preset or calibrated JSON profile"
-    )
+    add_physical_target(parser, "--target", default=effective_settings("compile")["gpu"])
     parser.add_argument(
         "--dtype",
         help="Target tensor format (otherwise infer from typed inputs or policy)",

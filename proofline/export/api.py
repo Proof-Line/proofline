@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     from torch import nn
 
     from proofline.graph.meta_inputs import TensorInputs
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
     from .capture import Captured
@@ -139,7 +140,7 @@ def plan_source(
     target: str | nn.Module,
     example_inputs: object = None,
     *,
-    gpu: str | None = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     dtype: str | None = None,
     backend: str | None = None,
     mode: str | None = None,
@@ -154,31 +155,34 @@ def plan_source(
     memory_budget_mb: float | None = None,
 ) -> SourcePlan:
     """Prepare a plan for a trusted Python model without writing artifacts."""
+    from proofline.config import use_config
+    from proofline.hardware.constraints import host_configuration
     from proofline.host.invocation import ModelCall
 
     from .capture import capture
     from .compilation import Options
 
-    # A constructor may itself change files or configuration. Resolve the
-    # workload and device before running arbitrary model code.
-    call: ModelCall = ModelCall.resolve(target, example_inputs, dtype)
-    options: Options = Options.resolve(
-        gpu=gpu,
-        dtype=call.dtype,
-        backend=backend,
-        mode=mode,
-        semantics=semantics,
-        dynamic=dynamic,
-        specialize=specialize,
-        profile=profile,
-        atol=atol,
-        rtol=rtol,
-        rewrite_policy=rewrite_policy,
-        objective=objective,
-        memory_budget_mb=memory_budget_mb,
-    )
-    unit: Captured = capture(call)
-    return SourcePlan.prepare(unit, options)
+    with use_config(host_configuration(gpu)):
+        # A constructor may itself change files or configuration. Resolve the
+        # workload and device before running arbitrary model code.
+        call: ModelCall = ModelCall.resolve(target, example_inputs, dtype)
+        options: Options = Options.resolve(
+            gpu=gpu,
+            dtype=call.dtype,
+            backend=backend,
+            mode=mode,
+            semantics=semantics,
+            dynamic=dynamic,
+            specialize=specialize,
+            profile=profile,
+            atol=atol,
+            rtol=rtol,
+            rewrite_policy=rewrite_policy,
+            objective=objective,
+            memory_budget_mb=memory_budget_mb,
+        )
+        unit: Captured = capture(call)
+        return SourcePlan.prepare(unit, options)
 
 
 def export_source(
@@ -187,7 +191,7 @@ def export_source(
     *,
     output: Path | str | None = None,
     patch: Path | str | None = None,
-    gpu: str | None = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     dtype: str | None = None,
     backend: str | None = None,
     mode: str | None = None,
@@ -234,7 +238,7 @@ def compile(
     model: nn.Module,
     example_inputs: object = None,
     *,
-    target: str | None = None,
+    target: str | GPU | ConstraintIR | None = None,
     dtype: str | None = None,
     backend: str | None = None,
     mode: str | None = None,

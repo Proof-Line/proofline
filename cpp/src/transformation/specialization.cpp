@@ -125,7 +125,11 @@ select(
             const double k = static_cast<double>(row.shape.back());
             const double m = k > 0. ? elements / k : 0.;
             const double n = k;
-            const double block = static_cast<double>(std::max(16, sample.guard.block));
+            const std::size_t edge =
+                static_cast<std::size_t>(std::max(is_triton ? 16 : 8, sample.guard.block));
+            const double block = static_cast<double>(edge);
+            const double columns = is_triton ? kernel.matrix.tile_n(edge) : edge;
+            const double panel = is_triton ? kernel.matrix.tile_k(edge) : edge;
             const double gemm_flops = 2. * m * n * k;
             const double gemm_bytes = (m * k + k * n + m * n) * elem_bytes;
             const double h_gemm = l2_hit_prob(gemm_bytes, l2_bytes);
@@ -160,8 +164,8 @@ select(
             }
             default_baseline = calibration::predict(cold_model, ref_prog).us;
 
-            // 2. Candidate: emitted fixed square-tile GEMM (emit_triton.cpp / emit_cuda.cpp):
-            //    accounts for wave quantization, tile arithmetic-intensity ratio (block/128),
+            // 2. Candidate: use the actual fitted output tile and reduction panel,
+            //    accounting for wave quantization, tile arithmetic-intensity ratio,
             //    issue efficiency, input_precision='ieee' / sm70-sm75 FP16 scalar fallback,
             //    uncoalesced transposed-B loads, active-SM L2 throttling, K-loop span, and
             //    eager Triton Python wrapper overhead.
@@ -176,14 +180,15 @@ select(
                         ? scalar_flops
                         : peak_flops;
                 const double rows = std::max(1.0, std::ceil(m / block));
-                const double cols = std::max(1.0, std::ceil(n / block));
+                const double cols = std::max(1.0, std::ceil(n / columns));
                 const double ctas = rows * cols;
                 const double waves = std::max(1.0, std::ceil(ctas / sms));
                 const double act_sm = std::clamp(ctas / sms, 1.0 / sms, 1.0);
-                const double k_steps = std::max(1.0, std::ceil(k / block));
-                const double padded_work = 2.0 * waves * sms * block * block * (k_steps * block);
+                const double k_steps = std::max(1.0, std::ceil(k / panel));
+                const double padded_work = 2.0 * waves * sms * block * columns * (k_steps * panel);
 
-                const double tile_ai = std::min(1.0, block / 128.0);
+                const double intensity = 2. * block * columns / (block + columns);
+                const double tile_ai = std::min(1.0, intensity / 128.0);
                 const double issue_eff = block <= 32.0 ? 0.78 : (block <= 64.0 ? 0.94 : 1.0);
                 const double uncoal_pen =
                     (sm7x_fp16 && block <= 64.0) ? 4.0 : (k >= 128.0 ? 1.8 : 1.0);

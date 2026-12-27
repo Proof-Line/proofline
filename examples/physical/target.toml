@@ -1,0 +1,12 @@
+version = 1
+
+# Keep the rate profile fixed and isolate one physical allocation limit.
+[defaults.analysis]
+gpu = "lab_h100"
+
+[catalogs.devices.lab_h100]
+extends = "h100"
+name = "H100-derived target, 16 KiB per block"
+
+[catalogs.architectures.sm90]
+max_smem_per_cta_kb = 16

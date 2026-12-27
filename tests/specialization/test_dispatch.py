@@ -14,6 +14,8 @@ import pytest
 import torch
 
 from proofline.compiler.specialization import Lowered, lower_regions
+from proofline.config import use_config
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
 
 _DYNAMIC: str = '''"""The user's public module."""
 from __future__ import annotations
@@ -111,6 +113,73 @@ def test_native_portfolio_decision_reaches_exported_guards(tmp_path: Path) -> No
     omitted: Lowered = _program(profile={**profile, "dispatch_us": 5})
     assert omitted.source == _DYNAMIC and not omitted.helpers
     assert "reference preferred" in omitted.decisions[0]["reason"]
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_live_dispatch_uses_pinned_thread_limit(tmp_path: Path, backend: str) -> None:
+    with use_config(
+        {"catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 64}}}}
+    ):
+        limited: ConstraintIR = compile_constraints("h100")
+
+    baseline: Lowered = _program(backend=backend, specialize="aot")
+    constrained: Lowered = _program(target=limited, backend=backend, specialize="aot")
+    row: dict[str, Any] = constrained.decisions[0]
+    assert row["constraint_revision"] == limited.revision()
+    assert row["variants"] != baseline.decisions[0]["variants"]
+    exact, dynamic = row["variants"]
+    assert 0 < exact["warps"] <= 2
+    _, helper = _module(tmp_path, constrained)
+    dispatch: Any = getattr(helper, "dispatch_" + row["site"])
+    assert dispatch._choose((2, 128), 256)[1] == (exact["block"], exact["warps"])
+    for limit, block, warps in dynamic["buckets"]:
+        assert 0 < warps <= 2
+        if backend == "cuda":
+            assert block <= 64
+        # A new extent should be admitted using the fitted bucket, even
+        # after leaving the configuration that supplied the constraint.
+        assert dispatch._choose((limit,), limit)[1] == (block, warps)
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_repeated_fitted_program_has_independent_dispatch(
+    tmp_path: Path, backend: str
+) -> None:
+    source: str = """import torch
+
+class Branches(torch.nn.Module):
+    def forward(self, x, branch):
+        if branch == 1:
+            return torch.relu(x + 1.0) * x
+        if branch == 2:
+            return torch.relu(x + 1.0) * x
+        return torch.relu(x + 2.0) * x
+"""
+    lowered: Lowered = lower_regions(
+        source,
+        "Branches",
+        None,
+        (torch.ones(2, 128), 1),
+        target="h100",
+        backend=backend,
+        specialize="hybrid",
+        dynamic=True,
+        mode="inference",
+        semantics="exact",
+        profile={"hot_threshold": 2},
+    )
+    module, helper = _module(tmp_path, lowered)
+    first, second, other = (
+        getattr(helper, "dispatch_" + row["site"]) for row in lowered.decisions
+    )
+    assert first.launcher is second.launcher and other.launcher is not first.launcher
+    assert first._choose((3, 32), 96)[0] == "cold"
+    assert first._choose((3, 32), 96)[0] == "admit"
+    assert second._choose((3, 32), 96)[0] == "cold"
+    x: torch.Tensor = torch.ones(3, 32)
+    torch.testing.assert_close(module.Branches()(x, 1), torch.relu(x + 1.0) * x)
+    assert first.stats()["last"] is not None
+    assert second.stats()["last"] is None
 
 
 def test_shape_static_portfolio_and_per_site_profiles(tmp_path: Path) -> None:

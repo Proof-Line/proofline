@@ -1,19 +1,25 @@
 #include "proofline/application/engine.hpp"
+#include "proofline/transformation/launch_fit.hpp"
 
+#include <cmath>
+#include <map>
 #include <unordered_set>
 #include <utility>
 
 namespace proofline {
 
 Engine::Engine(std::string_view target)
-    : Engine(resources::builtin_target(target)) {}
+    : Engine(resources::builtin_constraints(target)) {}
 
 Engine::Engine(resources::ResourceProfile target)
-    : target_(std::move(target)) {}
+    : constraints_(std::move(target)) {}
+
+Engine::Engine(resources::ConstraintIR constraints)
+    : constraints_(std::move(constraints)) {}
 
 kernels::GemmPlanner
 Engine::gemm(std::string_view format) const {
-    return kernels::builtin_gemm(target_, format);
+    return kernels::builtin_gemm(constraints_, format);
 }
 
 performance::Analysis
@@ -23,7 +29,7 @@ Engine::analyze(
     graph::Phase phase,
     double sram_ratio
 ) const {
-    return performance::analyze(plan, performance::dag_target(target_, format), phase, sram_ratio);
+    return performance::analyze(plan, performance::dag_target(target(), format), phase, sram_ratio);
 }
 
 performance::TraceCheck
@@ -35,7 +41,7 @@ Engine::check(
 ) const {
     return performance::check(
         trace,
-        performance::stage_target(target_, format),
+        performance::stage_target(target(), format),
         policy,
         std::move(trace_error)
     );
@@ -53,7 +59,13 @@ Engine::optimize(
 Compilation
 Engine::compile(const CompilationRequest& request, const Progress& progress) const {
     const std::size_t count = request.sites.size();
-    std::vector<std::vector<std::size_t>> cohorts(request.workloads.size());
+
+    struct Member {
+        std::size_t site;
+        std::size_t plan{};
+    };
+
+    std::vector<std::vector<Member>> cohorts(request.workloads.size());
     std::unordered_set<std::string_view> names;
     for (std::size_t i = 0; i < count; ++i) {
         const KernelSite& site = request.sites[i];
@@ -64,14 +76,17 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
             throw std::invalid_argument(
                 "Kernel site " + std::to_string(i) + ": unknown workload " + std::to_string(index)
             );
-        cohorts[index].push_back(i);
+        cohorts[index].push_back({i});
     }
 
-    Compilation result{target_.revision(), {}, {}};
+    Compilation result{target().revision(), {}, {}, constraints_.revision()};
     result.decisions.resize(count);
+    const std::string dtype = constraints_.canonical_format(request.dtype);
+    const transformation::machine::Target machine =
+        transformation::machine::launch_target(constraints_, dtype);
     std::size_t complete = 0;
     for (std::size_t index = 0; index < cohorts.size(); ++index) {
-        const std::vector<std::size_t>& members = cohorts[index];
+        std::vector<Member>& members = cohorts[index];
         if (members.empty())
             continue;
         if (progress && !progress(complete, count))
@@ -80,35 +95,86 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
         const transformation::DispatchPolicy policy{
             request.mode,
             request.dynamic,
-            target_.bandwidth(),
-            target_.eager_seconds() * 1e6,
+            target().bandwidth(),
+            target().eager_seconds() * 1e6,
             work.dispatch_us,
             work.setup_us,
             work.reuse,
             work.max_variants,
             work.hot_threshold
         };
-        std::vector<kernels::KernelSpec> kernels;
-        kernels.reserve(members.size());
-        for (const std::size_t site : members)
-            kernels.push_back(
-                kernels::kernel_spec(
-                    request.sites[site].program,
-                    request.backend,
-                    request.dtype,
-                    request.semantics
-                )
+
+        // Keep the fitted program for emission: regenerating a launch from the
+        // input expression would lose the selected tile and dynamic buckets.
+        struct FittedSite {
+            std::size_t index;
+            kernels::KernelProgram program;
+        };
+
+        std::vector<FittedSite> sites;
+        std::vector<kernels::KernelSpec> specs;
+        sites.reserve(members.size());
+        specs.reserve(members.size());
+        // Layers often repeat the same operator under the same observations.
+        // Remember the latest template per family, so interleaved layers share
+        // planning and launcher code while keeping per-site dispatch state.
+        std::map<kernels::KernelFamily, std::size_t> latest;
+        for (Member& member : members) {
+            const std::size_t site = member.site;
+            const kernels::KernelProgram& input = request.sites[site].program;
+            if (const auto match = latest.find(input.family); match != latest.end()) {
+                const FittedSite& previous = sites[match->second];
+                const kernels::KernelProgram& prior = request.sites[previous.index].program;
+                if (prior == input
+                    && (!input.epsilon
+                        || std::signbit(*prior.epsilon) == std::signbit(*input.epsilon))) {
+                    member.plan = match->second;
+                    continue;
+                }
+            }
+            kernels::KernelProgram program = input;
+            std::string reason = transformation::fit_launch(
+                program,
+                request.backend,
+                dtype,
+                request.semantics,
+                machine
             );
+            if (!reason.empty()) {
+                // A hardware miss must not turn a malformed SSA input into a valid fallback.
+                kernels::check_program(program);
+                result.decisions[site] = {
+                    .reason = std::move(reason),
+                    .hot_threshold = policy.hot_threshold,
+                    .adaptive = policy.mode != transformation::Specialize::Aot,
+                    .max_variants = policy.max_variants
+                };
+                continue;
+            }
+            specs.push_back(
+                kernels::kernel_spec(program, request.backend, dtype, request.semantics)
+            );
+            member.plan = sites.size();
+            if (members.size() > 1)
+                latest.insert_or_assign(input.family, member.plan);
+            sites.emplace_back(site, std::move(program));
+        }
         std::vector<transformation::Portfolio> rows;
         try {
-            rows = transformation::plan_specializations(kernels, work.scenarios, policy, &target_);
+            rows = transformation::plan_specializations(specs, work.scenarios, policy, &target());
         } catch (const std::invalid_argument& issue) {
             throw std::invalid_argument("Workload " + std::to_string(index) + ": " + issue.what());
         }
-        for (std::size_t i = 0; i < members.size(); ++i) {
-            const KernelSite& site = request.sites[members[i]];
-            transformation::Portfolio& decision = result.decisions[members[i]];
-            decision = std::move(rows[i]);
+        for (const Member& member : members) {
+            transformation::Portfolio& decision = result.decisions[member.site];
+            if (!decision.reason.empty())
+                continue;
+            const FittedSite& site = sites[member.plan];
+            const std::string& name = request.sites[member.site].name;
+            if (member.site == site.index)
+                decision = std::move(rows[member.plan]);
+            else
+                decision = result.decisions[site.index];
             if (decision.variants.empty())
                 continue;
             if (request.autograd
@@ -120,19 +186,20 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
                     "training mode omits forward-only kernel without analytic backward";
                 continue;
             }
-            const kernels::KernelArtifact fragment = transformation::emit_dispatch_site(
+            const kernels::KernelArtifact fragment = transformation::bind_dispatch_site(
                 site.program,
                 request.backend,
-                request.dtype,
+                dtype,
                 request.semantics,
                 decision,
                 request.mode,
-                site.name,
-                request.autograd
+                name,
+                request.autograd,
+                request.sites[site.index].name
             );
             if (!fragment.guard.supported)
                 throw std::logic_error(
-                    "Cannot emit selected site " + site.name + ": " + fragment.guard.reason
+                    "Cannot emit selected site " + name + ": " + fragment.guard.reason
                 );
             if (result.source.empty())
                 result.source = kernels::kernel_preamble(request.backend);
@@ -178,7 +245,7 @@ Engine::fit(
     std::span<const planning::deployment::Offer> comparisons
 ) const {
     return planning::deployment::fit(
-        target_,
+        target(),
         model,
         devices,
         format,

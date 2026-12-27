@@ -78,6 +78,7 @@ def main() -> None:
     # used by wheel builders. The emitters package their runtime as source.
     study: proofline.Engine = proofline.Engine("h100", "fp32")
     revision: str = study.native.target.revision()
+    assert study.native.constraints == study.constraints
     assert set(profile.builtin_targets()) == set(GPU_PRESETS)
     # A compiler can preserve the catalog's keys and lengths while corrupting
     # its field values. Compare each compiled record with the installed JSON.
@@ -94,6 +95,7 @@ def main() -> None:
             [("unit", kernel, 0)], [workload], backend, "fp32", "exact", "hybrid", True
         )
         assert artifact.target_revision == revision and artifact.decisions[0].variants
+        assert artifact.constraint_revision == study.constraints.revision()
         assert "dispatch_unit" in artifact.source
         compile(artifact.source, f"wheel-{backend}.py", "exec")
 
@@ -188,6 +190,44 @@ def main() -> None:
         solution: dict[str, Any] = run_cli(work, "solve", config.name)
         assert solution["feasible"] == 2 and solution["frontier"] == [0]
         assert isclose(solution["rows"][0]["metrics"]["latency_s"], seconds)
+
+        # A compiler worker can reopen both images after the configuration
+        # and the original source have left its filesystem.
+        environment: dict[str, Any] = run_cli(
+            work,
+            "--config",
+            config.name,
+            "constraints",
+            "--gpu",
+            "h100",
+            "-o",
+            "env.json",
+        )
+        semantic: dict[str, Any] = run_cli(
+            work, "source", "compile", layer.name, "-o", "program.json"
+        )
+        config.unlink()
+        layer.unlink()
+        replay: dict[str, Any] = run_cli(
+            work,
+            "source",
+            "optimize",
+            "--from",
+            "ir",
+            "program.json",
+            "--constraints",
+            "env.json",
+            "--entry",
+            "Layer",
+            "--input",
+            "x=8,16;u=16,256;d=256,16",
+            "--semantics",
+            "algebraic",
+        )
+        target: dict[str, Any] = replay["optimization"]["target"]
+        assert replay["program"] == semantic["program"]
+        assert target["constraint_revision"] == environment["revision"]
+        assert target["bandwidth"] == h100.BW / 2
 
         # A real serving report also exercises packaged HTML, CSS and JavaScript.
         html: Path = work / "report.html"

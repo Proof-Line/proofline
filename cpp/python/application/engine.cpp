@@ -28,10 +28,13 @@ bind_engine(py::module_& module) {
         );
     py::class_<Compilation>(module, "Compilation")
         .def_readonly("target_revision", &Compilation::target_revision)
+        .def_readonly("constraint_revision", &Compilation::constraint_revision)
         .def_readonly("decisions", &Compilation::decisions)
         .def_readonly("source", &Compilation::source);
     py::class_<Engine>(module, "Engine")
         .def(py::init<resources::ResourceProfile>())
+        .def(py::init<resources::ConstraintIR>())
+        .def_property_readonly("constraints", [](const Engine& self) { return self.constraints(); })
         .def_property_readonly(
             "target",
             [](const Engine& self) -> const resources::ResourceProfile& { return self.target(); },

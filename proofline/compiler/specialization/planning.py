@@ -8,6 +8,7 @@ from typing import Any
 
 from proofline._native import emission, engine
 from proofline._native import specialization as native
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 
 from .contract import Site
@@ -128,7 +129,7 @@ def compile_sites(
     sites: Sequence[Site],
     example: tuple[int, ...],
     *,
-    target: GPU,
+    target: GPU | ConstraintIR,
     backend: str,
     dtype: str,
     semantics: str,
@@ -162,7 +163,7 @@ def compile_sites(
         )
         for item in keys
     ]
-    compiler: engine.Engine = engine.Engine(target.resource_profile())
+    compiler: engine.Engine = engine.Engine(compile_constraints(target))
     return compiler.compile(
         requests, workloads, backend, dtype, semantics, mode, dynamic, autograd
     )

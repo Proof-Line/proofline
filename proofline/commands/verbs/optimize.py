@@ -9,7 +9,7 @@ import math
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.compile import (
     add_export_options,
     export_mode,
@@ -19,7 +19,7 @@ from proofline.commands.verbs.compile import (
     publish_export,
     run_export,
 )
-from proofline.config import current_config, effective_settings
+from proofline.config import current_config, effective_settings, use_config
 from proofline.host.analysis import _parse_single_gpu_spec, _suppress_faketensor_logs
 from proofline.host.targets import Target, resolve_target
 
@@ -44,7 +44,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p.add_argument("target", help="'file.py:Class(k=v)' or 'module:factory' for a PyTorch nn.Module")
     p.add_argument("--input", help="Input shape/spec e.g. '1,256,512' or '2,64,128,128'")
-    p.add_argument("--gpu", setting="gpu", help="Target GPU preset or calibrated JSON")
+    add_physical_target(p, default=effective_settings("optimize")["gpu"])
     p.add_argument("--dtype", help="Element dtype (bf16|fp16|fp32|fp8|tf32)")
     p.add_argument(
         "--depth", choices=VALID_DEPTHS, setting="depth", help="Analysis depth (graph|kernel|warp|instruction)"
@@ -116,7 +116,14 @@ def _joint_budget_mb(a: argparse.Namespace) -> float | None:
 
 
 def _cmd_optimize(argv: list[str]) -> None:
+    from proofline.hardware.constraints import host_configuration
+
     a: argparse.Namespace = _parse_args(argv)
+    with use_config(host_configuration(a.constraints)):
+        _optimize(a, argv)
+
+
+def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
     exporting: bool = export_requested(a)
     if a.dtype is None and (not exporting or current_config().has_override("optimize", "dtype")):
         # Preserve the analytical defaults; source exports also have a typed
@@ -170,7 +177,12 @@ def _cmd_optimize(argv: list[str]) -> None:
                 gpu, model, inp = prepared.device, prepared.model, prepared.example_inputs
             else:
                 inp = parse_input_spec(target.inputs, default_dtype=a.dtype)
-                gpu = _parse_single_gpu_spec(a.gpu, command="proofline optimize")
+                if a.constraints is not None:
+                    from proofline.hardware.devices import DeviceSelection
+
+                    gpu = DeviceSelection.resolve(a.constraints).gpu
+                else:
+                    gpu = _parse_single_gpu_spec(a.gpu, command="proofline optimize")
                 _, model = _instantiate_model(target.spec, meta_init=True)
             rep: dict[str, Any] = optimize_module(
                 model,

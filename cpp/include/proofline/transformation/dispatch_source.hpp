@@ -28,4 +28,18 @@ namespace proofline::transformation {
     const std::string& name,
     bool autograd = false
 );
+
+// A consumer can bind several independent dispatch sites to one previously
+// emitted implementation. The owning site names itself as the launcher.
+[[nodiscard]] kernels::KernelArtifact bind_dispatch_site(
+    const kernels::KernelProgram& program,
+    kernels::Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    const Portfolio& portfolio,
+    Specialize mode,
+    const std::string& name,
+    bool autograd,
+    const std::string& launcher
+);
 } // namespace proofline::transformation

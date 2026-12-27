@@ -9,7 +9,11 @@
 int
 main(int argc, char** argv) {
     using namespace proofline;
-    const Engine engine("h100");
+    const resources::ConstraintIR environment = resources::builtin_constraints("h100");
+    const Engine engine(environment);
+    if (engine.constraints() != environment
+        || environment.evaluate_launch({32, 128, 16 * 1024}).infeasible)
+        return 6;
     const std::vector<graph::Node> nodes{
         {42, {.work = 4096, .traffic = 32768}, {}},
         {88, {.work = 4096, .traffic = 32768}, {42}},

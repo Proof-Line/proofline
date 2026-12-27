@@ -8,9 +8,8 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from proofline._native.engine import Compilation
-from proofline._utils import resolve_gpu
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
-from proofline.hardware.formats import _dtype_key
 
 from .capture import capture
 from .contract import Lowered, Site
@@ -119,7 +118,7 @@ def lower(
     model: nn.Module | None,
     examples: tuple[Any, ...],
     *,
-    target: str | GPU,
+    target: str | GPU | ConstraintIR,
     backend: str,
     specialize: str,
     dynamic: bool,
@@ -128,8 +127,8 @@ def lower(
     profile: Mapping[str, Any] | None,
     dtype: str,
 ) -> Lowered:
-    device: GPU = resolve_gpu(target, single_only=True, caller="specialization")
-    dtype = _dtype_key(dtype)
+    constraints: ConstraintIR = compile_constraints(target)
+    dtype = constraints.canonical_format(dtype)
     if backend == "python":
         return Lowered(source, {}, [])
     if backend not in {"auto", "cuda", "triton"}:
@@ -158,7 +157,7 @@ def lower(
     compilation: Compilation = compile_sites(
         sites,
         example,
-        target=device,
+        target=constraints,
         backend=backend,
         dtype=dtype,
         semantics=semantics,
@@ -179,6 +178,7 @@ def lower(
             "column": site.column,
             "site": key,
             "backend": backend,
+            "constraint_revision": compilation.constraint_revision,
             "dtype": dtype,
             "mode": mode,
             "semantics": semantics,

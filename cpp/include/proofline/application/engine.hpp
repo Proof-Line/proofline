@@ -4,6 +4,7 @@
 #include <proofline/performance/analysis.hpp>
 #include <proofline/planning/catalog.hpp>
 #include <proofline/resources/catalog.hpp>
+#include <proofline/resources/constraints.hpp>
 #include <proofline/transformation/dispatch_source.hpp>
 #include <proofline/transformation/rewrites.hpp>
 #include <proofline/transformation/specialization.hpp>
@@ -58,6 +59,8 @@ struct Compilation {
     std::vector<transformation::Portfolio> decisions;
     // One importable helper containing dispatch_<site name> for accepted sites.
     std::string source;
+    // Includes effective ISA and allocation limits, in addition to the rate profile.
+    std::string constraint_revision;
 };
 
 class Cancelled : public std::runtime_error {
@@ -75,15 +78,26 @@ class Engine {
 public:
     explicit Engine(std::string_view target);
     explicit Engine(resources::ResourceProfile target);
+    explicit Engine(resources::ConstraintIR constraints);
+
+    [[nodiscard]] const resources::ConstraintIR&
+    constraints() const& noexcept {
+        return constraints_;
+    }
+
+    [[nodiscard]] resources::ConstraintIR
+    constraints() && noexcept {
+        return std::move(constraints_);
+    }
 
     [[nodiscard]] const resources::ResourceProfile&
     target() const& noexcept {
-        return target_;
+        return constraints_.profile();
     }
 
     [[nodiscard]] resources::ResourceProfile
-    target() && noexcept {
-        return std::move(target_);
+    target() && {
+        return constraints_.profile();
     }
 
     [[nodiscard]] kernels::GemmPlanner gemm(std::string_view format = {}) const;
@@ -123,6 +137,6 @@ public:
         std::span<const planning::deployment::Offer> comparisons = {}) const;
 
 private:
-    resources::ResourceProfile target_;
+    resources::ConstraintIR constraints_;
 };
 } // namespace proofline
