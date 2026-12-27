@@ -366,6 +366,8 @@ select(
         }
         plan.expected_us = expected;
     }
+    // A tile that fits establishes launch feasibility. Replacing the
+    // matrix library also needs a cost comparison for this workload.
     if (samples.empty() && is_gemm) {
         plan.reason = epilogue_ops == 0
                           ? "bare GEMM without timings defers to incumbent cuBLAS"
@@ -379,6 +381,7 @@ select(
                                           : "specialization budget is zero";
     return plan;
 }
+
 std::vector<Portfolio>
 portfolios(
     std::span<const kernels::KernelSpec> kernels,

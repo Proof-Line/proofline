@@ -178,6 +178,50 @@ comparison. Use `"sites": {"14:19": {...}}` for overrides by one-based
 source line and zero-based character column. A shape is the region's
 leading operand, not necessarily the shape passed to the entire model.
 
+### Fit a launch to observed products
+
+The [live compiler](../cpp/src/application/engine.cpp) passes the workload
+and pinned [physical environment](hardware.md) to the launch planner before
+pricing a candidate. For `x @ weight`, an observation of `x=[2,16,128]` and
+`weight=[128,768]` means $M=32$, $K=128$, $N=768$. Capture also reads the
+logical output width from a transposed right operand or a registered
+`nn.Linear.weight` of shape `[768,128]`. These are workload observations;
+the launcher checks current operands each time it runs.
+
+For example, the following profile describes two widths behind **one**
+left-shape dispatch key. The planner accounts for both when choosing
+geometry and aggregating expected savings.
+
+```json
+{
+  "shapes": [
+    {"shape": [2,16,128], "output_columns": 768, "weight": 4},
+    {"shape": [2,16,128], "output_columns": 128, "weight": 1}
+  ]
+}
+```
+
+An explicit `output_columns` takes precedence over the captured width.
+For a left-only sample with unknown $N$ (zero in the C++ `Scenario`), the
+legacy portfolio estimate uses $N=K$; the launch domain receives an open
+width. Zero-weight samples and tensors outside the indexing domain do
+not drive launch geometry.
+
+In the decision's `schedule`, inspect `domain` for the candidate count,
+scope and per-block resource ceilings. Each `buckets` row has an inclusive
+`limit`, a `block` and a warp count. The lookup axis is total elements for
+pointwise work, reduction width for rows and $M$ for products. Triton GEMM
+also records the shared output tile width (`columns`), reduction panel
+(`depth`) and pipeline depth (`stages`) when fixed across buckets.
+Compare this table with the selected `variants` and execution counters:
+a physical schedule can fit and still lose to the reference on latency.
+In particular, the [live selector](../cpp/src/transformation/specialization.cpp)
+keeps the incumbent matrix library for a bare product without timings.
+A direct `schedule gemm` study or an explicit `forge scaffold` request
+can explore the same dimensions independently of deployment.
+Identical sites under the same observations may reuse one fitted launcher;
+each site owns its admission history and counters.
+
 | Policy | On a profiled winner | On a new compatible shape |
 |---|---|---|
 | `aot` | Select static tile immediately | Use a preselected masked tile bucket |
@@ -199,7 +243,7 @@ The [native launch policy](../cpp/src/kernels/codegen.cpp) sizes the warp
 team **after** it knows the actual output tile. A warp processing an
 [`mma.m16n8k16` fragment](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-fragment-mma-16816-float)
 has a 16×8 output. A 16×16 tile has two such fragments. The Triton
-launch table uses two warps for that tile and four for 32×32. FX launch
+launch table can therefore assign at most two warps to that tile. FX launch
 selection applies the same cap after resizing the output tile for FP8
 scale ownership. The CUDA emitter has a different layout: eight thread
 rows per tile, with each lane computing multiple outputs.
