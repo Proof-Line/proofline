@@ -143,3 +143,151 @@ FP32 launches with 1, 4 or 8 B traffic prices all selected 16x32x16,
 spills and 3072 dynamic shared bytes (4096 B with reservation). The model
 reported 131072, 524288 and 1048576 fused HBM bytes respectively. Each
 launch had maximum absolute error 2.29e-5 against eager FP32.
+
+
+## Derived families and emitted limits (2026-12-27, from a456365)
+
+The default policy now delegates all seven geometry axes to the native
+generator. The old explicit Cartesian list remains available as
+`gemm_legacy`. The [Python query](../proofline/scheduling/schedule_solver.py)
+and its CLI can inspect a stage window without affecting rank or proof.
+D4 release, H100 BF16 (1024,4096,4096) at default 255 registers:
+183 panels, 68,164 nonempty windows, 303,514 feasible candidates and
+18,300 actual price evaluations. A (64,128,32,8) data-parallel slice
+used 12,352 B/stage within 232,448 B of user shared memory: 18 stages
+by storage, 128 by the reduction loop. The interpretation of the old
+[FX memory experiment](../tests/scheduling/test_gemm_constraints.py) changed:
+FP32 16×16×16 now fits *exactly* at 3 KiB per SM, two warps, one stage
+(SM86 compiled: 62 regs, 2048 B + 1024 B reservation, no spills); at
+2.5 KiB only BF16 fits. An explicit width pin must also intersect the
+one-writer FP8 scale contract.
+
+RTX 3070 Ti Laptop, torch 2.11 cu128, Triton 3.6.0, pinned SM86 A10G,
+seed 826. FX ReLU(x @ w) generated legal BF16 and FP32 launches for
+(M,N,K)=(77,137,231), (512,256,512), (55,715,4096), (256,4096,4096),
+(512,8192,127), (192,2304,5120). No kernel reported spills. BF16
+(512,256,512) used 32×128×64 with 32 warps and 3 stages. The wide-N
+case used 64×512×16 with 16 warps, one stage. Comparing BF16 GPU
+reference libraries directly can be misleading: FP32 accumulation
+was closer to FP64 than the default reduced-precision library result.
+For the last shape, RMS error versus the FP64 reference rounded to
+FP32 was 0.08426 (generated) versus 0.16033 (eager); FP32-accumulator
+matmul, converted to BF16, matched under rtol=atol=0.01 across all six.
+The [Forge split test](../tests/compiler/test_forge_constraints.py)
+uses exact integer data, a non-divisible K tail, three owners and
+broadcast batches (2,1) and (1,3). Each CTA writes its own FP32 plane;
+one launch writes all partials before the reduction.
+
+### FX strip-mining under register pressure
+
+At D6, only the FX row emitter supported both a single-pass and a multi-pass
+loop. The [D18–D24 source and Forge paths](derived-replay.md#wide-rows-and-bounded-partials)
+now select their own ownership and scanning protocols.
+Its [launch policy](../cpp/src/kernels/fx_vector.hpp) can keep the selected
+warp team while reducing the binary chunk size. Reserve the CUDA ABI floor
+for scalar values and allow one FP32 intermediate per lane per remaining
+word. This is a working-set estimate, not a legality test. The compiler
+receives the actual effective limit from the shared register allocator.
+
+D6 comparison on the same laptop, random FP32 softmax rows of width 4096,
+seed 427. Reduce the SM86 shared budget to 1 KiB (one warp by shuffles,
+zero dynamic bytes), then change only BLOCK_N and maxnreg. Each entry is
+the median of seven CUDA event measurements of eight CUDA Graph replays
+of 24 launches, alternating traversal order, hot data. Columns are
+microseconds per launch. Every result matched torch.softmax; largest
+observed absolute error < 3e-9.
+
+| register cap | rows | 4096 | 2048 | 1024 | 512 | 256 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 64 | 16 | 12.432 | 8.768 | 7.125 | 7.893 | 11.525 |
+| 64 | 512 | 138.779 | 75.189 | 60.992 | 61.381 | 61.707 |
+| 96 | 16 | 8.331 | 5.813 | 5.952 | 6.576 | 9.616 |
+| 96 | 512 | 91.312 | 61.168 | 61.051 | 61.200 | 61.627 |
+
+The selected 1024 and 2048 chunks compiled to 54 and 93 registers,
+respectively, both with zero reported spills, down from 246 and 168
+spill slots for the full-width variant. This measurement is specific to
+the workload, target and compiler version, not a universal ranking rule.
+
+## Executable row feedback · D18 · 2026-12-27
+
+A row trial owns the team, split, chunk, iteration tile and vector width
+together. [Search](../proofline/compiler/tuning/search.py) intersects a
+manual tuning team list with the selected row policy **before** ranking.
+The proposal pool includes the single-owner and split winners even when the
+shortlist covers only one protocol. The usual calibrated ranking still chooses
+the batch. [Feedback](../proofline/compiler/tuning/mutations.py) resolves the
+measured point against its pinned target. A spill changes the register budget
+and re-solves the row; a wave hint selects the first ranked point improving
+wave efficiency. The exact edited trial owns its launch recommendation,
+workspace, source, price and signature. Eager timing stays calibration data.
+A legacy streaming tile missing the split coordinate retains its one owner.
+
+[Reproduction](../tests/compiler/test_row_feedback.py): D18, BF16 RMSNorm
+4 × 16384, stock H100 vs [bandwidth overlay](../examples/physical_rows/low-bandwidth.toml).
+Submit synthetic 12/13 µs observations for the initial pair, retry after
+reload under a conflicting splits=[1] profile, and request ten trials. Every
+returned trial replays as a direct Forge query. The bandwidth overlay yields
+a 10-way split (160 B workspace, two launches, PDL, modeled 4.050 µs) and
+the single-owner alternative (0 B workspace, one graph launch, modeled
+7.554 µs). The recorded device floor is 2.000 µs for the split; adding the
+portfolio wall as another device floor would double-count dispatch. On an
+RTX 3070 Ti Laptop GPU (SM86), both proposed ownership protocols executed
+with the same BF16 input and agreed with the FP32 RMSNorm reference cast to
+BF16 (rtol 0.008, atol 0.001). The GPU check verifies generated code, not
+H100 latency.
+
+## AutoLoop concrete schedule evaluation · 2026-12-27 · D21 integration
+
+[Experiment adapter](../proofline/experiments/optimization/schedules.py) ·
+[Reproducers](../tests/experiments/test_physical_schedule_trials.py)
+
+`prune_and_rank_candidates(..., gpu=ir)` binds the detached format table
+while preserving the active search policy. Use `config.backend` to select
+model/Triton or GEMM CUDA; `config.lowering` selects the row family. The
+adapter applies concrete choices before ranking. An experiment with
+`defaults.optimization_tiles.selector_pool_size = 1` can still inspect an
+exact split row, asymmetric CUDA strip, GEMM, attention or MoE panel.
+
+A `triton_config` fixes its axes, including a declared pipeline deeper than
+the number of useful K iterations. The same planner inspection as Forge
+determines pointer storage, output exchange, register pressure, warp team
+and workspace. AutoLoop keeps its wave-adjusted throughput convention and
+charges both writes and reads of partials, with the calibrated traffic price.
+For a 16×16×16 tile a 4-warp request exceeds the two independent MMA
+fragments; the existing traffic-only fixture now uses two warps and still
+checks 6,656 bytes. A BF16 64×64×16 tile needs a 4,096-byte stage but an
+8,192-byte output exchange, rising to 16,384 bytes for FP32 partials.
+
+Use `metrics.workspace_bytes` and `est_mem_mb_raw` for arithmetic. The
+4×16,384 BF16 RMSNorm split-10 example above is denied at 159 bytes and
+admitted at 160 bytes. In both reports the rounded MB field is 0.0002.
+Earlier MiB- and MB-only reports retain their original conversion path.
+
+### Workspace is a query bound · D22 · 2026-12-27
+
+[AutoLoop selector tests](../tests/experiments/test_physical_schedule_trials.py)
+and [AutoOpt replay](../tests/compiler/test_workspace_feedback.py) distinguish
+three inputs: the pinned device capacity, the family query, and a candidate
+request that can tighten that query. The physical revision is invariant.
+Zero is a real workspace-free query. In AutoLoop, decimal MB must be inverted
+at the float rounding boundary: 249 / 1e6 multiplied back rounds below 249,
+and the float just below 160 / 1e6 multiplied back rounds *to* 160. The query
+admits the former and excludes a 160-byte leaf at the latter.
+
+At selector pool size 1, D22 generated these BF16 Triton winners before
+ranking. Values are modeled for H100; the row uses the bandwidth overlay.
+
+| Workload | Open split | Byte cap → split | One byte less → split | Zero → split |
+|---|---:|---|---|---|
+| RMSNorm 4 × 16384 | 10 | 64 → 4 | 63 → 3 | 1 |
+| Attention Q=1 KV=32768 H=1 D=128 | 8 | 1548 → 3 | 1547 → 2 | 1 |
+| GEMM 64 × 128 × 65536 | 4 | 98304 → 3 | 98303 → 2 | 1 |
+
+For the 64-byte row, post-filtering the single displayed winner had produced
+a 6.554 µs single-owner alternative instead of the admitted 2.706 µs split.
+An empty intersection now triggers a diagnostic replay of the *same*
+selector with only the caller allowance removed. It reports the required
+bytes of an over-budget geometry, never a successful replacement. AutoOpt
+keeps the byte allowance in its workload identity through reload, tightening,
+feedback and retries; each executable trial records its actual workspace.

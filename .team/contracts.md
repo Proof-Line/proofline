@@ -4,6 +4,11 @@
 (scheduling), 09c74de (source), 6a99c71 (live compiler). For a runnable
 example see [the compiler walkthrough](../docs/constraint-ir.md).
 
+The original admission counts below describe the explicit policies in
+that revision. For generated domains and their replay names, see
+[the physical inverse and selection rules](derived-domains.md) and
+[updated hardware observations](derived-replay.md).
+
 ## Decisions to preserve
 
 - [Saved definitions](semantic-reuse.md) are still `proofline.source.v1`.
