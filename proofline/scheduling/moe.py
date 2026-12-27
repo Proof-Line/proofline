@@ -237,6 +237,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
             "total_tiles": rows * columns,
             "wave_efficiency": round(c.efficiency, 4),
             "padding_waste_pct": round(c.waste, 2),
+            "shared_bytes": c.smem_bytes,
             "staged_smem_kb": round(c.smem_bytes / 1024.0, 2),
             "smem_limit_per_cta_kb": round(cap.max_smem_per_cta_kb, 1),
             "est_regs_per_thread": c.registers,

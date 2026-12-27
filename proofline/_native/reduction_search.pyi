@@ -13,8 +13,10 @@ class Schedule:
     chunk: int | None
     vector: int
     iteration_elements: int
+    merge_iteration_elements: int
     shared_bytes: float
     registers: int
+    register_grant: int
     reread: bool
     cache_hit: bool
     ctas: int
@@ -42,6 +44,7 @@ class Plan:
 
 class Request:
     operand_bytes: float
+    partial_words: int
     def __init__(
         self,
         machine: Machine,
@@ -52,10 +55,13 @@ class Request:
         l2_bytes: float,
         register_limit: int,
         top_k: int,
-        lowering: Literal["any", "streaming"] = "any",
+        lowering: Literal["any", "streaming", "triton"] = "any",
         dtype: str = "",
+        workspace_capacity_bytes: float = 0.0,
+        coordinates: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0),
         /,
     ) -> None: ...
+    def workspace_split_limit(self, rows: int, /) -> int: ...
     def search(self, rows: int, width: int, /) -> Plan: ...
     def partitions(
         self, rows: int, width: int, vector: int, /

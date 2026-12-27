@@ -15,7 +15,7 @@ Pairs = tuple[tuple[int, int], ...]
 # explicit restrictions distinct from delegating an axis to the generator.
 DotBackend = Literal["model", "triton"]
 GemmBackend = Literal[DotBackend, "cuda"]
-RowLowering = Literal["any", "streaming"]
+RowLowering = Literal["any", "streaming", "triton"]
 Derived = Literal["derive"]
 Domain = Axis | Derived
 Tiles = Pairs | Derived

@@ -103,7 +103,7 @@ def test_synthesize_kernel_scaffold_all_families_and_backends() -> None:
         assert "c.sum(dim=0)" in rep_gemm_sk["code"]
         assert "tl.atomic_add" not in rep_gemm_sk["code"]
     # Distinct reduction bodies + tiled loop for hidden_dim=8192
-    for rk, marker in (("layernorm", "mean = s1 / N"), ("cross_entropy", "tgt_logit"), ("rmsnorm_residual_rope", "cos_ptr")):
+    for rk, marker in (("layernorm", "tile_m2"), ("cross_entropy", "target_logit"), ("rmsnorm_residual_rope", "cos_ptr")):
         rep_r = synthesize_kernel_scaffold("reduction", "h100", op_kind=rk, hidden_dim=8192)
         assert rep_r["static_audit"]["ast_syntax_valid"] is True and marker in rep_r["code"] and "range(0, N, BLOCK_N)" in rep_r["code"]
 

@@ -27,6 +27,11 @@ main() {
     const ReductionPlan replay = schedule_reduction(legacy, 4, 16384);
     assert(replay.attempted == 105 && replay.feasible == 104);
     assert(replay.ranked.front().cost.seconds == best.cost.seconds);
+    ReductionRequest centered = builtin_reduction(target, "LayerNorm", "bf16");
+    centered.lowering = RowLowering::triton;
+    assert(centered.operation.pattern == RowPattern::centered);
+    assert(centered.partial_words() == 2);
+    assert(centered.workspace_capacity_bytes == target.usable_vram_bytes());
     const auto loss = schedule_reduction(target, 4, 16384, "cross_entropy", "bf16");
     assert(loss.ranked.front().strategy == RowStrategy::streaming && !loss.ranked.front().reread);
     try {

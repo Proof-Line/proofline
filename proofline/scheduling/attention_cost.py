@@ -286,6 +286,7 @@ class Tile:
             "smem_bank_conflict_free": bool(
                 k_layout["conflict_free"] and v_layout["conflict_free"]
             ),
+            "shared_bytes": row["smem_bytes"],
             "staged_smem_kb": round(row["smem_bytes"] / 1024.0, 2),
             "est_regs_per_thread": row["est_regs_per_thread"],
             "occupancy_pct": occupancy if occupancy >= 0 else None,

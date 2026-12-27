@@ -37,6 +37,12 @@ lookup(std::string_view name) {
 }
 } // namespace
 
+const ReductionPolicy&
+builtin_reduction_policy() {
+    static const ReductionPolicy policy = default_policy();
+    return policy;
+}
+
 ReductionRequest
 builtin_reduction(
     const resources::ResourceProfile& target,
@@ -86,9 +92,10 @@ builtin_reduction(
         std::min(default_limit, hardware.limits.max_registers_per_thread),
         default_top_k,
         lookup(operation.empty() ? default_operation : operation),
-        policy == nongemm::AxisPolicy::Legacy ? legacy_policy() : default_policy(),
+        policy == nongemm::AxisPolicy::Legacy ? legacy_policy() : builtin_reduction_policy(),
         RowLowering::any,
-        pointer_bytes
+        pointer_bytes,
+        constraints.profile().usable_vram_bytes()
     };
 }
 

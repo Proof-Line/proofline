@@ -5,6 +5,8 @@
 
 namespace proofline::kernels {
 
+[[nodiscard]] const ReductionPolicy& builtin_reduction_policy();
+
 // Resolve the packaged search domain and row dataflow into a standalone
 // request. Customize the returned policy before reusing it for many shapes.
 [[nodiscard]] ReductionRequest builtin_reduction(

@@ -21,6 +21,8 @@ RowPattern
 pattern(const std::string& value) {
     if (value == "normalized")
         return RowPattern::normalized;
+    if (value == "centered")
+        return RowPattern::centered;
     if (value == "paired_residual")
         return RowPattern::paired_residual;
     if (value == "exponential")
@@ -41,11 +43,13 @@ request(
     occupancy::Count register_limit,
     std::size_t top_k,
     const std::string& lowering,
-    const std::string& dtype
+    const std::string& dtype,
+    double workspace_capacity_bytes,
+    const std::array<nongemm::Count, 5>& coordinates
 ) {
     using Count = nongemm::Count;
     using Size = occupancy::Count;
-    if (lowering != "any" && lowering != "streaming")
+    if (lowering != "any" && lowering != "streaming" && lowering != "triton")
         throw py::value_error("unknown reduction lowering: " + lowering);
     return {
         element_bytes,
@@ -72,8 +76,12 @@ request(
          policy.attr("cache_fraction").cast<double>(),
          policy.attr("cache_traffic_fraction").cast<double>(),
          py::getattr(policy, "scratch_floor_bytes", py::int_(0)).cast<Count>()},
-        lowering == "streaming" ? RowLowering::streaming : RowLowering::any,
-        emitted_element_bytes(dtype)
+        lowering == "streaming" ? RowLowering::streaming
+        : lowering == "triton"  ? RowLowering::triton
+                                : RowLowering::any,
+        emitted_element_bytes(dtype),
+        workspace_capacity_bytes,
+        {coordinates[0], coordinates[1], coordinates[2], coordinates[3], coordinates[4]}
     };
 }
 } // namespace
@@ -93,8 +101,10 @@ bind_reduction_search(py::module_& m) {
         .def_readonly("chunk", &Row::chunk)
         .def_readonly("vector", &Row::vector_elements)
         .def_property_readonly("iteration_elements", &Row::iteration_elements)
+        .def_property_readonly("merge_iteration_elements", &Row::merge_iteration_elements)
         .def_readonly("shared_bytes", &Row::shared_bytes)
         .def_readonly("registers", &Row::registers)
+        .def_readonly("register_grant", &Row::register_grant)
         .def_readonly("reread", &Row::reread)
         .def_readonly("cache_hit", &Row::cache_hit)
         .def_property_readonly("ctas", [](const Row& x) { return x.occupancy.resident_ctas; })
@@ -145,9 +155,13 @@ bind_reduction_search(py::module_& m) {
             py::arg("register_limit"),
             py::arg("top_k"),
             py::arg("lowering") = "any",
-            py::arg("dtype") = ""
+            py::arg("dtype") = "",
+            py::arg("workspace_capacity_bytes") = 0.,
+            py::arg("coordinates") = std::array<nongemm::Count, 5>{}
         )
         .def_property_readonly("operand_bytes", &ReductionRequest::operand_bytes)
+        .def_property_readonly("partial_words", &ReductionRequest::partial_words)
+        .def("workspace_split_limit", &ReductionRequest::workspace_split_limit)
         .def("partitions", &reduction_partitions, py::call_guard<py::gil_scoped_release>())
         .def(
             "search",

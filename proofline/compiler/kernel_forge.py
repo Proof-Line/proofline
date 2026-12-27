@@ -104,8 +104,8 @@ def synthesize_kernel_scaffold(
     """Emit a starter for an admitted schedule, or report its rejected domain.
 
     Explicit config_overrides edit the starter even without a winner. In that
-    case the result has code but no launch plan. Prices always refer to the
-    selected base schedule, never to the user's edits.
+    case the result has code but no launch plan. Prices refer to the base
+    schedule or, for a re-solved row trial, its admitted physical geometry.
     """
     options: dict[str, Any] = effective_settings("forge")
     dtype = options["dtype"] if dtype is None else dtype
@@ -201,7 +201,7 @@ def synthesize_kernel_scaffold(
         hd = _strict_int(hidden_dim, "hidden_dim", min_val=1)
         sched = solve_fused_reduction_schedule(
             op_kind=op_kind, num_rows=nr, hidden_dim=hd, dtype=dtype, device=target,
-            max_regs_per_thread=max_regs, lowering="streaming" if backend == "triton" else "any",
+            max_regs_per_thread=max_regs, lowering="triton" if backend == "triton" else "any",
         )
     elif family == "moe":
         from proofline.scheduling.non_gemm_solvers import (
@@ -343,6 +343,24 @@ def synthesize_kernel_scaffold(
             report["override_in_domain"] = resources is not None
             if resources is not None:
                 report["override_resources"] = resources
+        elif family == "reduction" and backend == "triton":
+            from proofline.compiler.forge.reduction import _reduction_override
+
+            bs, admitted = _reduction_override(
+                sched["problem"], best or {}, config_overrides, warps,
+                target=target, max_regs=max_regs,
+            )
+            report["override_in_domain"] = admitted
+            if admitted:
+                # The row planner can price this exact edited geometry,
+                # including a change in the number of kernels in the chain.
+                best = bs
+                report["estimate_scope"] = "admitted_geometry"
+                report["override_resources"] = {
+                    "shared_bytes": bs["shared_bytes"],
+                    "registers": bs["est_regs_per_thread"],
+                    "workspace_bytes": bs["workspace_bytes"],
+                }
         if best:
             report["schedule_summary"] = bs
 
@@ -406,14 +424,19 @@ def synthesize_kernel_scaffold(
             "reduction": "FusedReduction", "moe": "PersistentMoE",
             "recurrent_megakernel": "PersistentRecurrentLoop",
         }
-        smem_u = float(best["staged_smem_kb"])
+        smem_u = float(best["shared_bytes"]) / 1024
+        time_us: float = (
+            float(best["estimated_seconds"]) * 1e6
+            if "estimated_seconds" in best and family == "reduction" else float(best["est_effective_us"])
+        )
         report["launch_plan"] = plan_launch_strategy(
-            step_us if family == "recurrent_megakernel" else float(best["est_effective_us"]) / n_chain,
+            step_us if family == "recurrent_megakernel" else time_us / n_chain,
             dev,
             num_kernels_in_chain=n_chain,
             static_shapes=static_shapes,
             homogeneous_batch_launches=family == "moe",
-            can_fuse_megakernel=family in ("reduction", "recurrent_megakernel"),
+            # A split reduction needs a grid-wide handoff of the partials.
+            can_fuse_megakernel=family == "recurrent_megakernel" or (family == "reduction" and n_chain == 1),
             smem_union_kb=smem_u,
             regs_union=int(best["est_regs_per_thread"]),
             fn_name=labels[family],
@@ -527,7 +550,8 @@ def format_forge_report(report: Mapping[str, Any]) -> str:
                 detail += f"\n  Explicit starter override (unverified)\n{report['code']}"
             return detail
         if report.get("status") == "override":
-            heading += "\n  Explicit starter override (unverified); estimates refer to the base schedule."
+            scope: str = "admitted geometry" if report.get("estimate_scope") == "admitted_geometry" else "base schedule"
+            heading += f"\n  Explicit starter override (unverified); estimates refer to the {scope}."
         lines = [
             heading,
             f"  Schedule   : {report['schedule_summary'].get('schedule_kind')} | exec_floor={lp['kernel_exec_floor_us']:.2f} us | "

@@ -9,7 +9,7 @@
 
 namespace proofline::kernels {
 
-enum class RowPattern { normalized, paired_residual, exponential, scalar_loss };
+enum class RowPattern { normalized, paired_residual, exponential, scalar_loss, centered };
 
 struct RowOperation {
     RowPattern pattern;
@@ -32,9 +32,15 @@ struct ReductionPolicy {
     nongemm::Count scratch_floor_bytes{};
 };
 
-// Query restriction for a concrete emitter. The streaming scaffold loops
-// over one vector tile at a time and owns a complete row in one CTA.
-enum class RowLowering { any, streaming };
+// The recurrent template owns one row per CTA. Explicit Triton reductions
+// can also hand FP32 sufficient statistics to a second grid.
+enum class RowLowering { any, streaming, triton };
+
+struct RowTrial {
+    // Zero leaves a coordinate open. A trial intersects the generated
+    // domain; it never replaces the policy's structural axes.
+    nongemm::Count warps{}, split{}, iteration{}, vector{}, chunk{};
+};
 
 struct ReductionRequest {
     // Calibrated bytes per element for traffic and analytical studies.
@@ -50,13 +56,17 @@ struct ReductionRequest {
     // A concrete streaming emitter may have a fixed pointer ABI even
     // when the traffic model asks about compressed or padded elements.
     nongemm::Count pointer_bytes{};
+    double workspace_capacity_bytes{}; // zero denotes an unspecified device capacity
+    RowTrial trial{};
 
     [[nodiscard]] double
     operand_bytes() const noexcept {
-        return lowering == RowLowering::streaming && pointer_bytes
-                   ? static_cast<double>(pointer_bytes)
-                   : element_bytes;
+        return lowering != RowLowering::any && pointer_bytes ? static_cast<double>(pointer_bytes)
+                                                             : element_bytes;
     }
+
+    [[nodiscard]] nongemm::Count partial_words() const noexcept;
+    [[nodiscard]] nongemm::Count workspace_split_limit(nongemm::Count rows) const;
 };
 
 // A host with arbitrary-precision shapes may project indivisible tasks before
@@ -91,9 +101,11 @@ struct ReductionSchedule {
     occupancy::Result occupancy;
     bool reread, cache_hit;
     nongemm::Duration cost;
+    occupancy::Count register_grant{};
 
     // Binary iteration extent for a streaming Triton program.
     [[nodiscard]] nongemm::Count iteration_elements() const;
+    [[nodiscard]] nongemm::Count merge_iteration_elements() const;
 };
 
 struct ReductionDomain {

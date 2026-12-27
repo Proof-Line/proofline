@@ -114,7 +114,7 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
         path: str = f"nongemm.{key}.{name}"
         value: Any = row[name]
         if fields[name] is str:
-            if value not in ("normalized", "paired_residual", "exponential", "scalar_loss"):
+            if value not in ("normalized", "centered", "paired_residual", "exponential", "scalar_loss"):
                 raise ValueError(f"{path}: unknown row pattern {value!r}")
             values[name] = value
         elif fields[name] == Axis:

@@ -14,7 +14,12 @@ from proofline.commands.verbs.arguments import (
 )
 from proofline.config import effective_settings
 from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.scheduling.policies import GEMM_MODES, DotBackend, GemmBackend, RowLowering
+from proofline.scheduling.policies import (
+    GEMM_MODES,
+    DotBackend,
+    GemmBackend,
+    RowLowering,
+)
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -96,7 +101,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_red.add_argument("--hidden", type=int, setting="hidden")
     sp_red.add_argument(
         "--lowering", choices=get_args(RowLowering), default="any",
-        help="Compare all row strategies or select the streaming one-CTA implementation.",
+        help="Compare all row models, one-owner streaming, or executable Triton reductions.",
     )
 
     sp_gemm: CommandParser = sub.add_parser(

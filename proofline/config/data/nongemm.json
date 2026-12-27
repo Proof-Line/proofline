@@ -95,7 +95,7 @@
   },
   "layernorm": {
     "kind": "row",
-    "pattern": "normalized",
+    "pattern": "centered",
     "alu_per_element": 7,
     "parameter_vectors": 2,
     "saved_vectors": 0

@@ -28,6 +28,7 @@ Report = dict[str, Any]
         ("attention", "backend", "triton", solve_attention_schedule),
         ("moe", "backend", "triton", solve_moe_grouped_gemm_schedule),
         ("reduction", "lowering", "streaming", solve_fused_reduction_schedule),
+        ("reduction", "lowering", "triton", solve_fused_reduction_schedule),
         ("gemm", "backend", "cuda", solve_gemm_schedule),
     ],
 )

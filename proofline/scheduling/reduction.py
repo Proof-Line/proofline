@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from typing import Any
 
 from proofline._native import nongemm, occupancy, reduction_search
@@ -33,6 +34,10 @@ from proofline.scheduling.nongemm_policy import (
     row_operations as row_operations,  # noqa: PLC0414
 )
 from proofline.scheduling.policies import RowLowering
+
+_Trial = tuple[int, int, int, int, int]
+_OPEN: _Trial = (0, 0, 0, 0, 0)
+_U64_MAX = (1 << 64) - 1
 
 
 def _persistent_reg_elems_per_thread(
@@ -111,8 +116,9 @@ def solve_fused_reduction_schedule(
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str | None = None,
     lowering: RowLowering = "any",
+    _trial: _Trial = _OPEN,
 ) -> dict[str, Any]:
-    """Solve row schedules; 'streaming' restricts to Forge's single-CTA loop."""
+    """Compare analytical strategies, a single-CTA loop or the executable Triton family."""
     defaults: ScheduleDefaults = ScheduleDefaults()
     op: str = defaults.values["op"] if op_kind is INHERIT else op_kind
     n_rows: int = defaults.count("rows", num_rows, "num_rows")
@@ -148,10 +154,49 @@ def solve_fused_reduction_schedule(
         max_regs_i,
         tgt_str,
         lowering,
+        _trial,
     )
 
 
-_U64_MAX = (1 << 64) - 1
+def resolve_reduction_trial(
+    *,
+    num_rows: int,
+    hidden_dim: int,
+    op_kind: str,
+    dtype: Any,
+    device: GPU | ConstraintIR | str,
+    max_regs_per_thread: int,
+    coordinates: Mapping[str, Any],
+    policy: str | Default = INHERIT,
+) -> dict[str, Any] | None:
+    """Bind edits to the same physical domain, including unlisted vector variants."""
+    fields: tuple[str, ...] = (
+        "num_warps",
+        "split_row",
+        "iteration_elements",
+        "vector_elems",
+        "chunk_hidden_dim",
+    )
+    for field in fields:
+        if field in coordinates:
+            x: Any = coordinates[field]
+            if not isinstance(x, int) or isinstance(x, bool) or not 1 <= x <= _U64_MAX:
+                return None
+    warps, split, tile, vector, chunk = (coordinates.get(key, 0) for key in fields)
+    point: _Trial = (warps, split, tile, vector, chunk)
+    result: dict[str, Any] = solve_fused_reduction_schedule(
+        num_rows=num_rows,
+        hidden_dim=hidden_dim,
+        op_kind=op_kind,
+        dtype=dtype,
+        device=device,
+        max_regs_per_thread=max_regs_per_thread,
+        lowering="triton",
+        policy=policy,
+        top_k=1,
+        _trial=point,
+    )
+    return result["best_schedule"]
 
 
 def _wide_projection(
@@ -218,6 +263,7 @@ def _solve_fused_reduction_schedule_impl(
     max_regs_i: int,
     tgt_str: str,
     lowering: RowLowering = "any",
+    trial: _Trial = _OPEN,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()
@@ -230,6 +276,7 @@ def _solve_fused_reduction_schedule_impl(
     paired: bool = operation.pattern == "paired_residual"
     exponential: bool = operation.pattern == "exponential"
     machine: nongemm.Machine = nongemm.Machine(_f_tc, f_fp32, f_sfu, bw, tau_g_s, n_sm)
+    workspace: float = ir.profile.usable_vram_bytes()
     request: reduction_search.Request = reduction_search.Request(
         machine,
         limits,
@@ -241,6 +288,8 @@ def _solve_fused_reduction_schedule_impl(
         min(top_k_i, _U64_MAX),
         lowering,
         dk,
+        workspace,
+        trial,
     )
     operand_bytes: float = request.operand_bytes
     if operand_bytes < 1.0:
@@ -257,6 +306,9 @@ def _solve_fused_reduction_schedule_impl(
     max_h_persistent_regs, max_h_persistent_smem = plan.capacity
     base_vec_elems: int = plan.vector
     base_vec_bytes: int = base_vec_elems * b_elem_i
+    executable: bool = lowering != "any"
+    partial_words: int = request.partial_words
+    workspace_capacity: int | None = int(workspace) if workspace > 0 else None
     regime_keys: tuple[str, ...] = (
         (
             "persistent_register",
@@ -284,6 +336,7 @@ def _solve_fused_reduction_schedule_impl(
         h_chunk: int = c.chunk or chunks[split_r, alignment]
         elems_per_thread: int = _ceil_div(h_chunk, threads * vector) * vector
         cta_count: int = n_rows * split_r
+        active: int = _ceil_div(h_dim, h_chunk)
         waves, sm_wave_eff = _sm_load_balance_eff(cta_count, n_sm)
         resources: tuple[str, ...] = (
             "hbm_bandwidth_two_pass_split"
@@ -304,11 +357,34 @@ def _solve_fused_reduction_schedule_impl(
             "num_warps": threads // cap.warp_size,
             "split_row": split_r,
             "chunk_hidden_dim": h_chunk,
+            "workspace_bytes": cta_count * partial_words * 4 if split_r > 1 else 0,
             "vector_load_bytes": vector * b_elem_i,
             "vector_elems": vector,
             **(
-                {"iteration_elements": c.iteration_elements}
-                if lowering == "streaming"
+                {
+                    "iteration_elements": c.iteration_elements,
+                    "register_grant": c.register_grant,
+                    "estimated_seconds": c.seconds,
+                }
+                if executable
+                else {}
+            ),
+            **(
+                {
+                    "split_alignment": max(2, vector) if paired else vector,
+                    "active_shards": active,
+                    "tail_hidden_dim": h_dim - (active - 1) * h_chunk,
+                    "partial_words": partial_words if split_r > 1 else 0,
+                    "workspace_capacity_bytes": workspace_capacity,
+                    "merge_iteration_elements": c.merge_iteration_elements,
+                    "merge_cta_count": (n_rows if is_scalar_out else cta_count)
+                    if split_r > 1
+                    else 0,
+                    "merge_order": "ascending_tiles_tree_within_tile"
+                    if split_r > 1
+                    else None,
+                }
+                if lowering == "triton"
                 else {}
             ),
             "elems_per_thread": elems_per_thread,
@@ -329,6 +405,7 @@ def _solve_fused_reduction_schedule_impl(
             "waves": waves,
             "wave_efficiency": round(sm_wave_eff, 4),
             "sm_fill_ratio": round(min(1.0, float(cta_count) / n_sm), 4),
+            "shared_bytes": int(c.shared_bytes),
             "staged_smem_kb": round(c.shared_bytes / 1024.0, 2),
             "est_regs_per_thread": c.registers,
             "occupancy_pct": round(c.occupancy, 1)
@@ -362,6 +439,19 @@ def _solve_fused_reduction_schedule_impl(
                 if getattr(policy, axis) == "derive"
             ],
             **plan.domain,
+            **(
+                {
+                    "workspace_capacity_bytes": workspace_capacity,
+                    "workspace_split_limit": request.workspace_split_limit(
+                        min(n_rows, _U64_MAX)
+                    )
+                    if workspace_capacity is not None
+                    else None,
+                    "partial_words": partial_words,
+                }
+                if lowering != "streaming"
+                else {}
+            ),
         },
         "problem": {
             "num_rows": n_rows,
@@ -369,7 +459,16 @@ def _solve_fused_reduction_schedule_impl(
             "dtype": dk,
             **(
                 {"operand_bytes": operand_bytes, "traffic_operand_bytes": b_elem}
-                if lowering == "streaming"
+                if executable
+                else {}
+            ),
+            **(
+                {
+                    "op_kind": kind,
+                    "partial_words": partial_words,
+                    "workspace_capacity_bytes": workspace_capacity,
+                }
+                if lowering == "triton"
                 else {}
             ),
             "max_legal_vector_bytes": base_vec_bytes,

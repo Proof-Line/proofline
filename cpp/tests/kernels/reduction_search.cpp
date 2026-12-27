@@ -78,4 +78,31 @@ main() {
     request.lowering = RowLowering::any;
     const ReductionPlan analytical = schedule_reduction(request, 2, 64);
     assert(analytical.vector_elements == 16 && analytical.traffic == emitted.traffic);
+
+    // A compact RMS record consumes one FP32 word. Rebinding an unlisted
+    // scalar variant preserves its own cut rather than the widest load's.
+    request.lowering = RowLowering::triton;
+    request.register_limit = 43;
+    request.workspace_capacity_bytes = 20;
+    request.trial = {1, 5, 16, 1, 13};
+    const ReductionPlan fifth = schedule_reduction(request, 1, 64);
+    assert(fifth.feasible == 1 && fifth.ranked.front().register_grant == 40);
+    assert(fifth.ranked.front().merge_iteration_elements() == 8);
+    request.trial.chunk = 14;
+    assert(schedule_reduction(request, 1, 64).feasible == 0);
+    request.trial = {};
+    request.workspace_capacity_bytes = 19;
+    assert(request.workspace_split_limit(1) == 4);
+    assert(schedule_reduction(request, 1, 64).domain.splits.back() == 4);
+    request.operation.pattern = RowPattern::centered;
+    assert(request.partial_words() == 2 && request.workspace_split_limit(1) == 2);
+    request.operation.pattern = RowPattern::scalar_loss;
+    assert(request.partial_words() == 3 && request.workspace_split_limit(1) == 1);
+    request.lowering = RowLowering::any;
+    assert(request.partial_words() == 4 && request.workspace_split_limit(1) == 1);
+    request.policy.splits = {2};
+    request.register_limit = 255;
+    const ReductionPlan forced = schedule_reduction(request, 1, 64);
+    assert(forced.feasible == 0 && forced.attempted == 5);
+    assert(forced.rejections.at("workspace_cap_exceeded") == forced.attempted);
 }

@@ -139,7 +139,7 @@ price(
     const double cache = p.cache_fraction * r.l2_bytes;
     const double rows = row.rows;
     const double split = static_cast<double>(part.split);
-    const double workspace = rows * split * 16;
+    const double workspace = rows * split * r.partial_words() * sizeof(float);
     Work local{};
     std::optional<Work> merge;
     if (part.split == 1) {
@@ -161,7 +161,8 @@ price(
     } else if (row.scalar) {
         // A loss merge launches one CTA per row, regardless of split count.
         local = {
-            rows * row.read + workspace,
+            rows * (row.read + (r.lowering == RowLowering::triton ? 8 * (split - 1) : 0))
+                + workspace,
             plan.alu,
             row.elements,
             bandwidth,
@@ -186,7 +187,7 @@ price(
         };
     } else {
         // The row-preserving second launch repeats the merge in each output CTA.
-        c.cache_hit = row.live <= cache;
+        c.cache_hit = row.elements * r.operand_bytes() <= cache;
         const double reload = c.cache_hit ? p.cache_traffic_fraction : 1.;
         const double first = rows * row.read + (row.paired ? row.live : 0) + workspace;
         const double second = split * workspace + row.live * reload + row.parameters + row.live;
@@ -211,14 +212,25 @@ price(
 // A reduction keeps two FP32 statistics live through the exchange (e.g.
 // maximum and normalizer). One warp can exchange both with shuffles.
 double
-scratch(const ReductionPolicy& p, Size warps) {
+scratch(const ReductionRequest& r, Size warps) {
     // Archived exchanges kept a shared slot even on a single wavefront.
-    return std::max<double>(p.scratch_floor_bytes, 2. * triton_row_shared_bytes(warps));
+    // The Triton pair of kernels exchanges statistics sequentially.
+    const Size fields = r.lowering == RowLowering::any ? 2 : 1;
+    return std::max<double>(r.policy.scratch_floor_bytes, fields * triton_row_shared_bytes(warps));
 }
 
 Size
 register_limit(const ReductionRequest& r) {
     return std::min(r.register_limit, r.limits.max_registers_per_thread);
+}
+
+Size
+team_registers(const ReductionRequest& r, Size warps) {
+    // Assembly grants constrain quantized register words, whereas the
+    // analytical row query historically budgets raw per-thread estimates.
+    if (r.lowering != RowLowering::any)
+        return occupancy::register_capacity(r.limits, warps, 1, register_limit(r));
+    return std::min(register_limit(r), occupancy::register_capacity(r.limits, warps));
 }
 
 Size
@@ -242,6 +254,7 @@ fill_limit(Count rows, Count sms, const occupancy::Result& occupancy) {
 
 struct SplitGrant {
     Count vector, max_split;
+    Size registers;
     occupancy::Result allocation;
 };
 
@@ -280,16 +293,23 @@ split_grants(
 ) {
     std::vector<SplitGrant> grants;
     const Size reserve = loop_reserve(r, true);
+    // The merge folds at most one FP32 record per lane at a time; the
+    // output loop then reuses those registers for two input vectors.
+    const Size record =
+        r.lowering == RowLowering::triton ? static_cast<Size>(r.partial_words()) : 0;
+    if (registers - reserve < record)
+        return grants;
     const Count vectors = vector_limit(vector, registers, reserve, false);
     grants.reserve(std::bit_width(vectors));
     for (Count v = vectors; v; v /= 2) {
+        const Size pressure = reserve + std::max(record, static_cast<Size>(2 * v));
         const occupancy::Result allocation =
-            occupancy::evaluate(r.limits, {reserve + static_cast<Size>(2 * v), threads, exchange});
+            occupancy::evaluate(r.limits, {pressure, threads, exchange});
         const Count limit =
             r.policy.splits.empty()
                 ? fill_limit(rows, static_cast<Count>(r.machine.processors), allocation)
                 : std::numeric_limits<Count>::max();
-        grants.push_back({v, limit, allocation});
+        grants.push_back({v, limit, pressure, allocation});
     }
     return grants;
 }
@@ -302,16 +322,16 @@ teams(const ReductionRequest& r, const ReductionGrid& grid, ReductionPlan& plan)
     const Size warp = r.limits.warp_size;
     const Size cap = register_limit(r);
     const bool splitting =
-        r.lowering == RowLowering::any
+        r.lowering != RowLowering::streaming
         && grid.rows < r.machine.processors
         && std::ranges::any_of(grid.shards, [](const Shard& part) { return part.split > 1; });
     std::vector<Team> result;
     const auto append = [&](Size threads) {
         const Size warps = threads / warp;
-        const double bytes = scratch(p, warps);
-        const Size registers = bytes <= physical.shared_bytes
-                                   ? std::min(cap, occupancy::register_capacity(r.limits, warps))
-                                   : 0;
+        if (r.trial.warps && r.trial.warps != static_cast<Count>(warps))
+            return;
+        const double bytes = scratch(r, warps);
+        const Size registers = bytes <= physical.shared_bytes ? team_registers(r, warps) : 0;
         const nongemm::Capacity storage = nongemm::capacity(
             r.limits,
             threads,
@@ -339,7 +359,7 @@ teams(const ReductionRequest& r, const ReductionGrid& grid, ReductionPlan& plan)
     if (p.threads.empty()) {
         // Triton layouts have binary warp teams. Both the physical warp
         // ceiling and the exchange allocation bound their construction.
-        for (Size w = 1; w <= physical.warps && scratch(p, w) <= physical.shared_bytes; w *= 2) {
+        for (Size w = 1; w <= physical.warps && scratch(r, w) <= physical.shared_bytes; w *= 2) {
             append(w * warp);
             if (w > physical.warps / 2)
                 break;
@@ -432,6 +452,10 @@ search_shard(
     const ReductionPolicy& p = r.policy;
     const bool split = part.split > 1;
     const bool explicit_query = !p.threads.empty() || !p.splits.empty();
+    const bool over_workspace =
+        split && part.split > r.workspace_split_limit(static_cast<Count>(row.rows));
+    if (over_workspace && p.splits.empty())
+        return;
     // Splits with the same vector bandwidth class issue identical local
     // and merge work. Only occupancy changes when their team changes.
     std::array<std::optional<nongemm::Duration>, 2> prices;
@@ -475,9 +499,6 @@ search_shard(
                               Size registers,
                               double shared,
                               const occupancy::Result& occupancy) {
-            ++plan.attempted;
-            ++plan.feasible;
-            team.used = true;
             const bool reread = !row.scalar && (strategy == RowStrategy::streaming || split);
             ReductionSchedule c{
                 strategy,
@@ -492,6 +513,19 @@ search_shard(
                 false,
                 {}
             };
+            c.register_grant = team.registers;
+            const RowTrial& trial = r.trial;
+            if ((trial.iteration && c.iteration_elements() != trial.iteration)
+                || (trial.vector && trial.vector != v)
+                || (trial.chunk && part.chunk != trial.chunk))
+                return;
+            ++plan.attempted;
+            if (over_workspace) {
+                ++plan.rejections["workspace_cap_exceeded"];
+                return;
+            }
+            ++plan.feasible;
+            team.used = true;
             if (split) {
                 auto& cached = prices[v * bytes >= p.fast_vector_bytes];
                 if (!cached) {
@@ -499,7 +533,9 @@ search_shard(
                     cached = c.cost;
                 } else {
                     c.cost = *cached;
-                    c.cache_hit = !row.scalar && row.live <= p.cache_fraction * r.l2_bytes;
+                    c.cache_hit =
+                        !row.scalar
+                        && row.elements * r.operand_bytes() <= p.cache_fraction * r.l2_bytes;
                 }
             } else {
                 price(r, plan, row, part, bytes, c);
@@ -515,7 +551,7 @@ search_shard(
                 emit(
                     RowStrategy::split,
                     grant.vector,
-                    reserve + static_cast<Size>(2 * grant.vector),
+                    grant.registers,
                     team.scratch,
                     grant.allocation
                 );
@@ -580,7 +616,7 @@ search_shard(
         }
         for (const RowStrategy strategy : {RowStrategy::shared, RowStrategy::streaming}) {
             const bool staged = strategy == RowStrategy::shared;
-            if (staged && r.lowering == RowLowering::streaming)
+            if (staged && r.lowering != RowLowering::any)
                 continue;
             const Size reserve = staged ? p.shared_reserve : loop_reserve(r, false);
             const double shared =
@@ -641,12 +677,51 @@ validate(const ReductionRequest& r) {
 } // namespace
 
 Count
+ReductionRequest::partial_words() const noexcept {
+    // The analytical model uses its original four-word exchange envelope.
+    // The concrete kernels write only the fields needed by their merge.
+    if (lowering == RowLowering::any)
+        return 4;
+    switch (operation.pattern) {
+    case RowPattern::normalized:
+    case RowPattern::paired_residual:
+        return 1; // sum of squares
+    case RowPattern::centered:
+    case RowPattern::exponential:
+        return 2; // mean and M2, or maximum and rescaled denominator
+    case RowPattern::scalar_loss:
+        return 3; // online normalizer and target logit
+    }
+    return 0;
+}
+
+Count
+ReductionRequest::workspace_split_limit(Count rows) const {
+    if (!rows)
+        throw std::invalid_argument("workspace requires positive rows");
+    if (!(workspace_capacity_bytes > 0))
+        return std::numeric_limits<Count>::max();
+    const double slots = std::floor(workspace_capacity_bytes / (partial_words() * sizeof(float)));
+    if (slots >= 0x1p64)
+        return std::numeric_limits<Count>::max();
+    return static_cast<Count>(slots) / rows;
+}
+
+Count
 ReductionSchedule::iteration_elements() const {
     // Bound a padded tl.arange tile by the live vector per lane, even
     // when the symbolic row is wider than a native integer.
     const Count lanes = static_cast<Count>(threads);
     const Count tile = std::bit_floor(lanes * vector_elements);
     return chunk && *chunk < tile ? std::bit_ceil(*chunk) : tile;
+}
+
+Count
+ReductionSchedule::merge_iteration_elements() const {
+    if (split == 1)
+        return 0;
+    const Count tile = std::bit_floor(static_cast<Count>(threads));
+    return split < tile ? std::bit_ceil(split) : tile;
 }
 
 std::vector<std::pair<Count, Count>>
@@ -656,20 +731,26 @@ reduction_partitions(const ReductionRequest& r, Count rows, Count width, Count v
         throw std::invalid_argument("invalid row projection dimensions");
     const ReductionPolicy& p = r.policy;
     const Count sms = static_cast<Count>(r.machine.processors);
-    const bool underfilled =
-        r.lowering == RowLowering::any && rows < sms && width >= p.split_min_width;
+    const Count workspace_limit = r.workspace_split_limit(rows);
+    const bool underfilled = r.lowering != RowLowering::streaming
+                             && rows < sms
+                             && width >= p.split_min_width
+                             && r.trial.split != 1;
     std::vector<std::pair<Count, Count>> result;
     if (!p.splits.empty()) {
         for (const Count split : p.splits) {
             if (!split)
                 throw std::invalid_argument("row split count must be positive");
-            if (split == 1 || underfilled)
+            // A forced split retains its historical points and an explicit
+            // workspace rejection. Generated cuts stop at the byte ceiling.
+            if ((!r.trial.split || split == r.trial.split) && (split == 1 || underfilled))
                 result.emplace_back(split, vector);
         }
         return result;
     }
-    result.emplace_back(1, vector);
-    if (!underfilled)
+    if (r.trial.split <= 1)
+        result.emplace_back(1, vector);
+    if (!underfilled || workspace_limit < 2)
         return result;
 
     // For a fixed vector, residency decreases monotonically with team size.
@@ -685,11 +766,10 @@ reduction_partitions(const ReductionRequest& r, Count rows, Count width, Count v
         if (!threads)
             return result;
     }
-    const double exchange = scratch(p, threads / warp);
+    const double exchange = scratch(r, threads / warp);
     if (exchange > occupancy::shared_capacity(r.limits))
         return result;
-    const Size registers =
-        std::min(register_limit(r), occupancy::register_capacity(r.limits, threads / warp));
+    const Size registers = team_registers(r, threads / warp);
 
     struct Cuts {
         Count vector, units, upper, next;
@@ -701,11 +781,19 @@ reduction_partitions(const ReductionRequest& r, Count rows, Count width, Count v
         // five 8-wide shards would leave the last CTA empty. Each load
         // width therefore owns its own aligned partition sequence.
         const Count v = grant.vector;
+        if (r.trial.vector && v != r.trial.vector)
+            continue;
         const Count alignment =
             r.operation.pattern == RowPattern::paired_residual ? std::max<Count>(2, v) : v;
         const Count units = divide_up(width, alignment);
-        const Count upper = std::min(units, grant.max_split);
-        if (upper > 1)
+        const Count upper = std::min({units, grant.max_split, workspace_limit});
+        if (r.trial.split > 1) {
+            // Directly invert the nonempty-cut condition for an edited
+            // point instead of reconstructing the recommendation list.
+            const Count split = r.trial.split;
+            if (split <= upper && divide_up(units, divide_up(units, split)) == split)
+                result.emplace_back(split, v);
+        } else if (upper > 1)
             cuts.push_back({v, units, upper, 2});
     }
     // Merge the short list of vector streams in (split, descending load)
@@ -772,8 +860,9 @@ schedule_reduction(const ReductionRequest& r, const ReductionGrid& grid) {
     Ranking ranking(r);
     Count previous = 0;
     for (const ReductionShard& part : grid.shards) {
-        // A projected population can be shared by several emitters. Only
-        // the general lowering implements a second, cross-shard launch.
+        // A projected population can be shared by several emitters.
+        if (r.trial.split && r.trial.split != part.split)
+            continue;
         if (part.split > 1 && r.lowering == RowLowering::streaming)
             continue;
         if ((part.split > 1 && grid.rows >= r.machine.processors)
