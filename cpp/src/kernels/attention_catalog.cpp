@@ -1,3 +1,4 @@
+#include "kernel_catalog_internal.hpp"
 #include <proofline/kernels/attention_catalog.hpp>
 #include <proofline/kernels/bank_repair.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
@@ -77,6 +78,11 @@ builtin_attention_defaults() {
 
 AttentionSchedule
 builtin_attention(const resources::ResourceProfile& profile, const AttentionProblem& p) {
+    return builtin_attention(resources::ConstraintIR(profile), p);
+}
+
+AttentionSchedule
+builtin_attention(const resources::ConstraintIR& constraints, const AttentionProblem& p) {
     const bool latent = p.mla_kv_lora_rank.has_value();
     const Count kv_heads = latent ? 1 : p.num_kv_heads.value_or(p.num_q_heads);
     constexpr Count maximum = std::numeric_limits<Count>::max();
@@ -99,11 +105,11 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
         throw std::overflow_error("attention dimensions exceed the SDK integer range");
     const Count width = latent ? *p.mla_kv_lora_rank + p.mla_rope_dim : p.head_dim;
     const Count value = latent ? *p.mla_kv_lora_rank : p.v_head_dim.value_or(p.head_dim);
-    const KernelTarget target = builtin_kernel_target(profile, p.dtype);
+    const KernelTarget target = builtin_kernel_target(constraints, p.dtype);
     const nongemm::Machine& m = target.machine;
     const double q_bytes = target.element_bytes;
     const double kv_bytes =
-        p.kv_dtype ? builtin_kernel_target(profile, *p.kv_dtype).element_bytes : q_bytes;
+        p.kv_dtype ? catalog::rate(constraints, *p.kv_dtype).storage_bytes : q_bytes;
     if (!(q_bytes >= 1. && kv_bytes >= 1. && kv_bytes < 0x1p64 && std::floor(kv_bytes) == kv_bytes))
         throw std::invalid_argument("packed attention requires explicit dequantization");
     const bool decode = p.q_len <= policy.decode_max_rows;
@@ -144,7 +150,7 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
         m,
         target.limits,
         domain,
-        profile.cache_capacity(),
+        constraints.profile().cache_capacity(),
         static_cast<double>(p.max_regs_per_thread),
         grouped || target.architecture.has_tcgen05,
         latent,

@@ -42,14 +42,23 @@ builtin_reduction(
     std::string_view operation,
     std::string_view dtype
 ) {
-    const KernelTarget hardware = builtin_kernel_target(target, dtype);
+    return builtin_reduction(resources::ConstraintIR(target), operation, dtype);
+}
+
+ReductionRequest
+builtin_reduction(
+    const resources::ConstraintIR& constraints,
+    std::string_view operation,
+    std::string_view dtype
+) {
+    const KernelTarget hardware = builtin_kernel_target(constraints, dtype);
     if (hardware.element_bytes < 1.)
         throw std::invalid_argument("Sub-byte packed reduction dtype is not supported directly");
     return {
         hardware.element_bytes,
         hardware.machine,
         hardware.limits,
-        target.cache_capacity(),
+        constraints.profile().cache_capacity(),
         std::min(default_limit, hardware.limits.max_registers_per_thread),
         default_top_k,
         lookup(operation.empty() ? default_operation : operation),
@@ -65,6 +74,17 @@ schedule_reduction(
     std::string_view operation,
     std::string_view dtype
 ) {
-    return schedule_reduction(builtin_reduction(target, operation, dtype), rows, width);
+    return schedule_reduction(resources::ConstraintIR(target), rows, width, operation, dtype);
+}
+
+ReductionPlan
+schedule_reduction(
+    const resources::ConstraintIR& constraints,
+    nongemm::Count rows,
+    nongemm::Count width,
+    std::string_view operation,
+    std::string_view dtype
+) {
+    return schedule_reduction(builtin_reduction(constraints, operation, dtype), rows, width);
 }
 } // namespace proofline::kernels

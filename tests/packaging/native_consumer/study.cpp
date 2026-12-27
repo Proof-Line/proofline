@@ -28,6 +28,11 @@ main(int argc, char** argv) {
     if (gemm.ranking.candidates.empty())
         return 2;
 
+    const kernels::LaunchPlan launch = kernels::builtin_launch(environment, {1., 5});
+    const kernels::ReductionPlan rows = kernels::schedule_reduction(environment, 4, 16384);
+    if (launch.recommended().wall_us <= 0. || rows.ranked.empty())
+        return 7;
+
     const planning::deployment::Fit serving =
         engine.fit(planning::deployment::builtin_model("llama3-8b"), 1, "w4a16", 2.8);
     if (!serving.recommendation.primary.meets_slo())

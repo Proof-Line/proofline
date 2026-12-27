@@ -24,8 +24,8 @@ struct FxGemmPlanner {
     const BankPolicy& layout
 );
 
-// Project the bundled hardware and ISA catalogs once. Explicitly prepared
-// planners remain available for user-provided machine and policy snapshots.
+// Built-in planners supply the search policy. ConstraintIR supplies all
+// target facts; the ResourceProfile overloads use the bundled ISA defaults.
 struct KernelTarget {
     nongemm::Machine machine;
     occupancy::Limits limits;
@@ -34,6 +34,8 @@ struct KernelTarget {
 };
 
 [[nodiscard]] std::string_view builtin_kernel_dtype();
+[[nodiscard]] KernelTarget
+builtin_kernel_target(const resources::ConstraintIR&, std::string_view format = {});
 [[nodiscard]] KernelTarget
 builtin_kernel_target(const resources::ResourceProfile&, std::string_view format = {});
 [[nodiscard]] const BankPolicy& builtin_bank_policy();
@@ -46,5 +48,6 @@ gemm_target(const resources::ConstraintIR&, std::string_view format, double fall
 builtin_gemm(const resources::ConstraintIR&, std::string_view format = {});
 [[nodiscard]] GemmPlanner
 builtin_gemm(const resources::ResourceProfile&, std::string_view format = {});
+[[nodiscard]] LaunchPlan builtin_launch(const resources::ConstraintIR&, const LaunchRequest&);
 [[nodiscard]] LaunchPlan builtin_launch(const resources::ResourceProfile&, const LaunchRequest&);
 } // namespace proofline::kernels

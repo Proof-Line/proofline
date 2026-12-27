@@ -1,8 +1,8 @@
+#include "kernel_catalog_internal.hpp"
 #include "schedule_tags.hpp"
 #include <proofline/kernels/codegen.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
 
-#include <cmath>
 #include <initializer_list>
 #include <stdexcept>
 
@@ -25,17 +25,9 @@ decode(
 
 #include "kernel.inc"
 
-std::string
-normalize(std::string_view dtype) {
-    if (dtype.empty())
-        dtype = format_default;
-    if (dtype.starts_with("torch."))
-        dtype.remove_prefix(6);
-    std::string spelling(dtype);
-    for (char& c : spelling)
-        if ('A' <= c && c <= 'Z')
-            c = static_cast<char>(c - 'A' + 'a');
-    return spelling;
+std::string_view
+precision(std::string_view dtype) {
+    return dtype.empty() ? format_default : dtype;
 }
 } // namespace
 
@@ -46,23 +38,25 @@ builtin_kernel_dtype() {
 
 KernelTarget
 builtin_kernel_target(const resources::ResourceProfile& profile, std::string_view dtype) {
-    const auto spelling = normalize(dtype);
-    if (!profile.rates().contains(spelling))
-        throw std::invalid_argument("Unknown kernel precision: " + spelling);
-    auto arch = resources::builtin_architecture(profile);
+    return builtin_kernel_target(resources::ConstraintIR(profile), dtype);
+}
+
+KernelTarget
+builtin_kernel_target(const resources::ConstraintIR& constraints, std::string_view dtype) {
+    const auto& rate = catalog::rate(constraints, dtype);
+    const auto& profile = constraints.profile();
+    const auto& arch = constraints.architecture();
     const auto& device = profile.device();
-    if (!(device.sms >= 1 && device.sms < 0x1p63 && std::floor(device.sms) == device.sms))
-        throw std::invalid_argument("Expected a positive whole number of SMs");
     const auto fp32 = device.channels.find("F_fp32");
     const nongemm::Machine machine{
-        profile.peak_flops(spelling),
+        rate.dense,
         fp32 == device.channels.end() ? profile.peak_flops("fp32") : fp32->second,
         profile.sfu_flops(arch.sfu_fp32_ratio),
         profile.bandwidth(),
         profile.graph_seconds(),
         device.sms
     };
-    return {machine, arch.limits(profile), profile.storage_bytes(spelling), std::move(arch)};
+    return {machine, constraints.limits(), rate.storage_bytes, arch};
 }
 
 const BankPolicy&
@@ -86,7 +80,7 @@ gemm_target(
     const auto& profile = constraints.profile();
     const auto& arch = constraints.architecture();
     const auto& device = profile.device();
-    const auto spelling = normalize(format);
+    const auto spelling = precision(format);
     const auto atom = constraints.instruction(spelling).atom;
     const auto canonical = constraints.canonical_format(spelling);
     const double cache_rate = profile.cache_bandwidth() > 0
@@ -125,7 +119,7 @@ fx_gemm(
 ) {
     auto target = gemm_target(constraints, format, fallback_l2_bw_ratio);
     const double traffic_bytes = target.element_bytes;
-    const auto physical = emitted_element_bytes(constraints.canonical_format(format));
+    const auto physical = emitted_element_bytes(constraints.canonical_format(precision(format)));
     if (!physical)
         throw std::invalid_argument("No direct GEMM pointer type for " + std::string(format));
     target.element_bytes = static_cast<double>(physical);
@@ -134,11 +128,9 @@ fx_gemm(
 
 GemmPlanner
 builtin_gemm(const resources::ConstraintIR& constraints, std::string_view format) {
-    const auto spelling = normalize(format);
-    if (!constraints.profile().rates().contains(spelling))
-        throw std::invalid_argument("Unknown kernel precision: " + spelling);
+    catalog::rate(constraints, format);
     return GemmPlanner(
-        gemm_target(constraints, spelling, fallback_l2_ratio),
+        gemm_target(constraints, format, fallback_l2_ratio),
         builtin_gemm_policy(),
         builtin_bank_policy()
     );
@@ -151,7 +143,13 @@ builtin_gemm(const resources::ResourceProfile& profile, std::string_view format)
 
 LaunchPlan
 builtin_launch(const resources::ResourceProfile& profile, const LaunchRequest& request) {
-    const auto arch = resources::builtin_architecture(profile);
+    return builtin_launch(resources::ConstraintIR(profile), request);
+}
+
+LaunchPlan
+builtin_launch(const resources::ConstraintIR& constraints, const LaunchRequest& request) {
+    const auto& profile = constraints.profile();
+    const auto& arch = constraints.architecture();
     const auto& device = profile.device();
     const bool capture =
         std::find(graph_vendors.begin(), graph_vendors.end(), device.vendor) != graph_vendors.end()
@@ -163,8 +161,8 @@ builtin_launch(const resources::ResourceProfile& profile, const LaunchRequest& r
         {profile.eager_seconds() * 1e6,
          profile.graph_seconds() * 1e6,
          device.grid_sync_seconds * 1e6,
-         arch.carveout.smem_per_cta / 1024.,
-         static_cast<double>(arch.carveout.max_registers_per_thread),
+         constraints.limits().smem_per_cta / 1024.,
+         static_cast<double>(constraints.limits().max_registers_per_thread),
          capture,
          pdl},
         launch_defaults,

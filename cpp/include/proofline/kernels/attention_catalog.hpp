@@ -1,6 +1,6 @@
 #pragma once
 #include <proofline/kernels/attention_search.hpp>
-#include <proofline/resources/profile.hpp>
+#include <proofline/resources/constraints.hpp>
 #include <string>
 
 namespace proofline::kernels {
@@ -19,6 +19,8 @@ struct AttentionProblem {
 
 [[nodiscard]] AttentionProblem builtin_attention_defaults();
 
+[[nodiscard]] AttentionSchedule
+builtin_attention(const resources::ConstraintIR& constraints, const AttentionProblem& problem);
 [[nodiscard]] AttentionSchedule
 builtin_attention(const resources::ResourceProfile& profile, const AttentionProblem& problem);
 } // namespace proofline::kernels
