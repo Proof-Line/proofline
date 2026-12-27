@@ -152,7 +152,9 @@ def _materialize(
     policy: GemmPolicy = replace(resolve_policy("gemm", GemmPolicy), modes=modes)
     expected = _forward(target, shape, policy, cap, dtype=dtype, batch=batch, triton=triton)
     planner: GemmPlanner = prepare_gemm_planner(target, dtype, policy)
-    domain: GemmDomain = planner.feasibility(*shape, batch, cap, 0.0, 0.0, None, triton)
+    domain: GemmDomain = planner.feasibility(
+        *shape, batch, cap, 0.0, 0.0, None, "triton" if triton else "model"
+    )
     actual: dict[Tile, tuple[float, int, float]] = {}
     points: list[tuple[float, float, int, float]] = domain.points()
     for index, (latency, storage, registers, pct) in enumerate(points):
@@ -253,7 +255,7 @@ def test_slice_and_rank_are_projections_of_the_same_domain() -> None:
     policy: GemmPolicy = replace(resolve_policy("gemm", GemmPolicy), modes=(_DATA, _SPLIT))
     planner: GemmPlanner = prepare_gemm_planner(target, "bf16", policy)
     forward = _forward(target, shape, policy, cap=96)
-    request: GemmRequest = GemmRequest(*shape, 1, 96, 0, True, False, False, True, False)
+    request: GemmRequest = GemmRequest(*shape, 1, 96, 0, True, False, False, True)
     result, *_, info = planner.solve(request)
     rows = result[0]
     assert {_tile(row) for row in rows} == set(forward)
@@ -293,7 +295,7 @@ def test_slice_and_rank_are_projections_of_the_same_domain() -> None:
     for row in ordered:
         tile = _tile(row)
         winners.setdefault((tile.m, tile.n, tile.split), tile)
-    top: GemmRequest = GemmRequest(*shape, 1, 96, 7, True, False, False, True, False)
+    top: GemmRequest = GemmRequest(*shape, 1, 96, 7, True, False, False, True)
     shortlist = planner.solve(top)[0]
     assert shortlist[4] == len(forward)
     assert [_tile(row) for row in shortlist[0][:7]] == list(winners.values())[:7]
@@ -358,7 +360,7 @@ def test_register_cap_applies_after_warp_allocation() -> None:
     assert Tile(16, 32, 16, 2, 1, 1, _DATA) in larger - smaller
     assert Tile(16, 32, 16, 4, 1, 1, _DATA) in smaller
     planner: GemmPlanner = prepare_gemm_planner(target, "bf16")
-    request: GemmRequest = GemmRequest(*shape, 1, 47, 0, False, False, False, True, False)
+    request: GemmRequest = GemmRequest(*shape, 1, 47, 0, False, False, False, True)
     window = planner.inspect(request, *shape, 2, _DATA, 1)
     assert window["status"] == "registers"
     assert window["registers"] == 46 and window["register_limit"] == 40

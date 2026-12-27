@@ -9,7 +9,7 @@ from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.gemm_domain import prepare_gemm_planner, triton_config
-from proofline.scheduling.policies import GemmBackend, GemmPolicy, is_triton, resolve_policy
+from proofline.scheduling.policies import GemmBackend, GemmPolicy, resolve_policy
 
 if TYPE_CHECKING:
     from proofline._native.gemm_search import GemmDomain, GemmPlanner
@@ -33,7 +33,7 @@ def prove_schedule_z3(
 
     This certificate minimizes latency and then maximizes occupancy. The report's
     recommendation ranking is independent (e.g. minimum workspace first).
-    Select backend="triton" for that emitter's parameter and allocation rules.
+    Select backend="triton" or "cuda" for that emitter's parameter and allocation rules.
 
     The full search streams into one optimum per truth pattern of the tracked
     predicates. This preserves feasibility for every subset of those predicates
@@ -41,7 +41,6 @@ def prove_schedule_z3(
     the native optimum is also available without the optional Z3 package.
     """
     defaults: ScheduleDefaults = ScheduleDefaults()
-    triton: bool = is_triton(backend)
     policy_name: str = defaults.policy("gemm", policy)
     options: GemmPolicy = resolve_policy(policy_name, GemmPolicy)
     if min_occupancy_pct is INHERIT:
@@ -74,7 +73,9 @@ def prove_schedule_z3(
     b_elem: float = cap.profile.storage_bytes(dk)
     w_flops: float = 2.0 * float(b_i * m_i * n_i * k_i)
     q_comp: float = float(b_i) * float(m_i * k_i + k_i * n_i + m_i * n_i) * b_elem
-    f_tc: float = max(cap.profile.peak_flops(dk), 1.0)
+    compute_dtype: str = "fp32" if backend == "cuda" else dk
+    compute_unit: str = "fp32_fma" if backend == "cuda" else "tensor_core"
+    f_tc: float = max(cap.profile.peak_flops(compute_dtype), 1.0)
     bw: float = max(cap.profile.bandwidth(), 1.0)
     tau_g_us: float = cap.profile.graph_seconds() * 1e6
     roof_comp_us: float = (w_flops / f_tc) * 1e6
@@ -83,7 +84,7 @@ def prove_schedule_z3(
 
     planner: GemmPlanner = prepare_gemm_planner(cap, dtype, options)
     domain: GemmDomain = planner.certificate(
-        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, triton
+        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, backend
     )
     report: dict[str, Any] = {
         "constraint_revision": cap.revision(),
@@ -96,7 +97,7 @@ def prove_schedule_z3(
         "n_domain_representatives": len(domain),
         "abs_roofline_floor_us": round(max(walls), 3),
         "walls_us": {
-            "tensor_core_throughput_wall": roof_comp_us,
+            f"{compute_unit}_throughput_wall": roof_comp_us,
             "hbm_bandwidth_wall": roof_mem_us,
             "kernel_launch_wall": tau_g_us,
         },
@@ -143,7 +144,7 @@ def prove_schedule_z3(
         diag: list[str] = []
         if target_us is not None:
             if float(target_us) < roof_comp_us:
-                diag.append(f"tensor_core_wall({roof_comp_us:.3f}us > target {target_us}us)")
+                diag.append(f"{compute_unit}_wall({roof_comp_us:.3f}us > target {target_us}us)")
             if float(target_us) < roof_mem_us:
                 diag.append(f"hbm_bandwidth_wall({roof_mem_us:.3f}us > target {target_us}us)")
             if float(target_us) < tau_g_us:

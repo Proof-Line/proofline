@@ -26,7 +26,6 @@ from proofline.scheduling.policies import (
     GEMM_MODES,
     GemmBackend,
     GemmPolicy,
-    is_triton,
     resolve_policy,
 )
 from proofline.scheduling.spatial import solve_2d_tile_pareto as solve_2d_tile_pareto
@@ -46,7 +45,7 @@ class _Query:
     stream: bool
     specialized: bool
     max_registers: int
-    triton: bool
+    backend: GemmBackend
 
 
 def _search(q: _Query) -> Search:
@@ -64,7 +63,7 @@ def _search(q: _Query) -> Search:
         exhaustive_for_proof=False,
         policy=q.policy,
         top_k=q.top_k,
-        triton=q.triton,
+        backend=q.backend,
     )
 
 
@@ -157,7 +156,8 @@ def _candidate(row: Report) -> Report:
     for key in ("_raw_smem_kb", "_raw_est_us", "_raw_occ_pct", "_raw_ws_alloc_b"):
         del public[key]
     for key in ("triton_config", "smem_bank_audit", "mma_atom"):
-        public[key] = row[key].copy()
+        if key in row:
+            public[key] = row[key].copy()
     return public
 
 
@@ -296,7 +296,7 @@ def _describe_domain(
             "split_k",
         )
     }
-    legacy: bool = not q.triton and "derive" not in axes.values()
+    legacy: bool = q.backend == "model" and "derive" not in axes.values()
     limiters: list[str] = []
     if window["stages"]:
         last: int = max(window["stages"])
@@ -317,7 +317,7 @@ def _describe_domain(
     window["limiters"] = limiters
     return {
         "policy": key,
-        "backend": "triton" if q.triton else "model",
+        "backend": q.backend,
         "source": "explicit_grid" if legacy else "derived",
         "geometry": "explicit_pairs"
         if axes["tiles"] != "derive"
@@ -327,7 +327,10 @@ def _describe_domain(
         "stage_axis": info["stage_axis"],
         "instruction_status": info["instruction_status"],
         "instruction_family": info["instruction_family"],
-        "triton_unavailable_reason": info["unavailable_reason"],
+        "unavailable_reason": info["unavailable_reason"],
+        "triton_unavailable_reason": info["unavailable_reason"]
+        if q.backend != "cuda"
+        else None,
         "physical": {
             "occupancy_supported": info["occupancy_supported"],
             "warp_size": limits.warp_size,
@@ -384,7 +387,7 @@ def solve_gemm_schedule(
 ) -> dict[str, Any]:
     """Rank the joint GEMM domain induced by shape, target, lowering and policy.
 
-    Use backend="triton" for direct-pointer Triton schedules. Supply
+    Use backend="triton" for direct-pointer dot tiles or "cuda" for the FMA strip. Supply
     inspect=(BM, BN, BK, warps) to explain a particular family's pipeline
     depths in domain["slice"]; the ranking and certificate remain unchanged.
     """
@@ -406,11 +409,11 @@ def solve_gemm_schedule(
         constraints,
         resolve_policy(policy_key, GemmPolicy),
         defaults.count("top_k", top_k),
-        bool(allow_split_k),
-        bool(allow_stream_k) and backend != "triton",
-        bool(allow_warp_spec) and backend != "triton",
+        bool(allow_split_k) and backend != "cuda",
+        bool(allow_stream_k) and backend == "model",
+        bool(allow_warp_spec) and backend == "model",
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
-        is_triton(backend),
+        backend,
     )
     ep_list: tuple[str, ...] = tuple(str(op) for op in epilogue_ops if str(op).strip())
     domain: Search = current_config().memoize(_search_cache)(q)
@@ -442,10 +445,12 @@ def _report(
     rejected_summary: list[Report] = _rejections(domain)
     # Native selection already guarantees distinct schedule/tile/split signatures.
     autotune_configs: list[Report] = [
-        row["triton_config"] for row in rows[: policy.autotune_limit]
+        row["triton_config"]
+        for row in rows[: policy.autotune_limit]
+        if "triton_config" in row
     ]
     falsification_conditions: list[str] = [
-        "Reject custom Triton schedule if idle-GPU wall-clock latency regresses vs cuBLASLt (`F.linear` / `torch._scaled_mm`).",
+        "Reject custom schedule if idle-GPU wall-clock latency regresses vs cuBLASLt (`F.linear` / `torch._scaled_mm`).",
         f"Reject if matched `ptxas --verbose` shows register spilling (`spill stores > 0`) or exceeds {cap.limits.smem_per_cta / 1024.0:.0f} KiB/CTA SMEM.",
         "If Split-K/Stream-K is selected, verify L2 residency of FP32 partials; if partials evict weights, prefer smaller zero-workspace `(BM, BN)`.",
         "Validate forward + backward numerical parity against FP32 reference whenever changing reduction order or accumulation precision.",
@@ -460,9 +465,12 @@ def _report(
             f"{best['num_warps']} warps, {best['mma_instruction']}"
         )
         if dev is not None and best["schedule_kind"] == "warp_specialized_persistent":
-            note += "; " + recommend_async_pipeline_note(dev, best["num_stages"], op_family="gemm")
+            note += "; " + recommend_async_pipeline_note(
+                dev, best["num_stages"], op_family="gemm"
+            )
     if domain.info["unavailable_reason"]:
-        note += f"; Triton unavailable: {domain.info['unavailable_reason']}"
+        emitter: str = "CUDA" if q.backend == "cuda" else "Triton"
+        note += f"; {emitter} unavailable: {domain.info['unavailable_reason']}"
         autotune_configs.clear()
 
     return {

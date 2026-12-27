@@ -23,10 +23,11 @@ struct GemmTarget {
     layout::Bytes banks, bank_width;
     // A manually supplied target may use the same width for both. Zero
     // means the catalogue format has no direct pointer ABI.
-    double triton_bytes = -1.;
+    double pointer_bytes = -1.;
     double workspace_bytes = std::numeric_limits<double>::infinity();
     std::string triton_restriction{};
     bool matrix_instruction = true;
+    std::string cuda_restriction{};
 };
 
 struct BankPolicy {
@@ -64,6 +65,10 @@ struct GemmPolicy {
     GemmAxes derived{};
 };
 
+// A lowering fixes ownership, operand representation and live storage.
+// Model permits analytical protocols that the executable starters do not.
+enum class GemmBackend { Model, Triton, Cuda };
+
 struct GemmRequest {
     GemmSize m, n, k, batch;
     GemmSize max_registers;
@@ -72,7 +77,7 @@ struct GemmRequest {
     bool stream = true;
     bool specialize = true;
     bool exhaustive = false;
-    bool triton = false;
+    GemmBackend backend = GemmBackend::Model;
 };
 
 struct BankAudit {
@@ -92,7 +97,7 @@ struct GemmDomainInfo {
     std::size_t windows{}; // nonempty (panel, warps, mode, split) stage sets
     GemmSize max_stages{}, max_warps{}, max_split_k{};
     std::size_t priced{};             // actual score evaluations after exact dominance
-    std::string unavailable_reason{}; // Triton eligibility, advisory on the analytical model
+    std::string unavailable_reason{}; // backend eligibility; Triton advisory for the model
 };
 
 struct GemmSlice {
@@ -157,6 +162,10 @@ public:
     audits() const noexcept {
         return audits_;
     }
+
+    // The CUDA scalar FMA strip uses the native pointer width and a
+    // dense pitch, including K smaller than a matrix instruction atom.
+    [[nodiscard]] BankAudit cuda_audit(GemmSize k) const;
 
 private:
     [[nodiscard]] schedule::Domain domain(const GemmRequest&) const;

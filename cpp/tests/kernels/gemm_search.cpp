@@ -11,12 +11,12 @@ namespace {
 using namespace proofline::schedule;
 
 void
-verify_search(const GemmTarget& target, bool triton, std::vector<Metric> ranking) {
+verify_search(const GemmTarget& target, GemmBackend backend, std::vector<Metric> ranking) {
     GemmPolicy policy = builtin_gemm_policy();
     policy.ranking = std::move(ranking);
     const GemmPlanner planner(target, policy, builtin_bank_policy());
     GemmRequest q{81, 49, 1027, 1, 142, 0};
-    q.triton = triton;
+    q.backend = backend;
     const auto full = planner.search(q);
     const auto& rows = full.ranking.candidates;
     assert(!rows.empty() && full.domain.priced == rows.size());
@@ -199,10 +199,14 @@ main() {
 
     verify_search(
         target,
-        false,
+        GemmBackend::Model,
         {Metric::latency, Metric::workspace, Metric::occupancy, Metric::wave}
     );
-    verify_search(target, true, {Metric::wave, Metric::occupancy});
-    verify_search(target, false, {Metric::occupancy, Metric::latency});
-    verify_search(target, true, {Metric::workspace});
+    verify_search(target, GemmBackend::Triton, {Metric::wave, Metric::occupancy});
+    verify_search(target, GemmBackend::Model, {Metric::occupancy, Metric::latency});
+    verify_search(target, GemmBackend::Triton, {Metric::workspace});
+    GemmTarget cuda = target;
+    cuda.machine.limits.smem_per_cta = 2048;
+    cuda.machine.limits.max_threads = 96;
+    verify_search(cuda, GemmBackend::Cuda, {Metric::latency, Metric::occupancy});
 }

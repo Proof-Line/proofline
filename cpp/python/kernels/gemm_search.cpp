@@ -9,6 +9,17 @@ namespace {
 using namespace proofline::kernels;
 using namespace gemm_adapter;
 
+GemmBackend
+backend(std::string_view name) {
+    if (name == "model")
+        return GemmBackend::Model;
+    if (name == "triton")
+        return GemmBackend::Triton;
+    if (name == "cuda")
+        return GemmBackend::Cuda;
+    throw std::invalid_argument("GEMM backend must be 'model', 'triton' or 'cuda'");
+}
+
 template <class Axis>
 Axis
 axis(py::handle policy, const char* name, bool& derived) {
@@ -193,16 +204,24 @@ evaluate_plan(const GemmPlanner& planner, const GemmRequest& request, bool expla
         plan = planner.search(request);
     }
     py::dict audits;
-    for (const auto& audit : planner.audits()) {
+    const auto emit_audit = [&](const BankAudit& audit) {
         audits[py::int_(audit.k)] = py::dict(
             "recommended_mode"_a = audit.mode,
             "pad_elems_per_row"_a = audit.padding,
             "simulated_vec_bytes"_a = audit.vector_bytes,
             "unswizzled_col_conflict_way"_a = audit.before,
             "repaired_col_conflict_way"_a = audit.after,
-            "xor_swizzle_conflict_free"_a = audit.after == 1,
+            "xor_swizzle_conflict_free"_a = audit.mode != "DENSE" && audit.after == 1,
             "evidence"_a = "DERIVED"
         );
+    };
+    if (request.backend == GemmBackend::Cuda) {
+        for (const auto& row : plan.ranking.candidates)
+            if (!audits.contains(py::int_(row.tile.k)))
+                emit_audit(planner.cuda_audit(row.tile.k));
+    } else {
+        for (const auto& audit : planner.audits())
+            emit_audit(audit);
     }
     py::tuple result = py::make_tuple(
         report(plan.ranking, plan.reference),
@@ -219,19 +238,31 @@ void
 bind_gemm_search(py::module_& m) {
     py::class_<GemmRequest>(m, "GemmRequest")
         .def(
-            py::init<
-                Count,
-                Count,
-                Count,
-                Count,
-                Count,
-                std::size_t,
-                bool,
-                bool,
-                bool,
-                bool,
-                bool
-            >(),
+            py::init([](Count m,
+                        Count n,
+                        Count k,
+                        Count batch,
+                        Count registers,
+                        std::size_t top_k,
+                        bool split,
+                        bool stream,
+                        bool specialize,
+                        bool exhaustive,
+                        std::string_view name) {
+                return GemmRequest{
+                    m,
+                    n,
+                    k,
+                    batch,
+                    registers,
+                    top_k,
+                    split,
+                    stream,
+                    specialize,
+                    exhaustive,
+                    backend(name)
+                };
+            }),
             "m"_a,
             "n"_a,
             "k"_a,
@@ -242,7 +273,7 @@ bind_gemm_search(py::module_& m) {
             "stream"_a,
             "specialize"_a,
             "exhaustive"_a,
-            "triton"_a
+            "backend"_a = "model"
         );
     py::class_<kernels::GemmDomain>(m, "GemmDomain")
         .def_readonly("witness", &kernels::GemmDomain::witness)
@@ -340,9 +371,9 @@ bind_gemm_search(py::module_& m) {
                double minimum_occupancy,
                const std::array<double, 3>& walls_us,
                std::optional<double> target_us,
-               bool triton) {
+               std::string_view name) {
                 return planner.certificate(
-                    {m, n, k, batch, registers, 0, true, true, true, true, triton},
+                    {m, n, k, batch, registers, 0, true, true, true, true, backend(name)},
                     {minimum_occupancy, std::ranges::max(walls_us), target_us},
                     walls_us
                 );
@@ -356,7 +387,7 @@ bind_gemm_search(py::module_& m) {
             "minimum_occupancy"_a,
             "walls_us"_a,
             "target_us"_a,
-            "triton"_a = false,
+            "backend"_a = "model",
             py::call_guard<py::gil_scoped_release>()
         )
         .def(
@@ -370,9 +401,9 @@ bind_gemm_search(py::module_& m) {
                double minimum_occupancy,
                double floor_us,
                std::optional<double> target_us,
-               bool triton) {
+               std::string_view name) {
                 return planner.feasibility(
-                    {m, n, k, batch, registers, 0, true, true, true, true, triton},
+                    {m, n, k, batch, registers, 0, true, true, true, true, backend(name)},
                     {minimum_occupancy, floor_us, target_us}
                 );
             },
@@ -384,7 +415,7 @@ bind_gemm_search(py::module_& m) {
             "minimum_occupancy"_a,
             "floor_us"_a,
             "target_us"_a,
-            "triton"_a = false,
+            "backend"_a = "model",
             py::call_guard<py::gil_scoped_release>()
         );
 }

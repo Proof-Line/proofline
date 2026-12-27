@@ -11,7 +11,7 @@ import pytest
 from proofline import prove_schedule_z3
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.scheduling.gemm_domain import prepare_gemm_planner
-from proofline.scheduling.policies import GemmPolicy, resolve_policy
+from proofline.scheduling.policies import GemmBackend, GemmPolicy, resolve_policy
 
 if TYPE_CHECKING:
     from proofline._native.gemm_search import GemmDomain, GemmPlanner
@@ -20,9 +20,10 @@ Point = tuple[float, float, int, float]
 
 
 @pytest.mark.parametrize(
-    ("policy", "triton"), [("gemm", False), ("gemm", True), ("gemm_legacy", False)]
+    ("policy", "backend"),
+    [("gemm", "model"), ("gemm", "triton"), ("gemm", "cuda"), ("gemm_legacy", "model")],
 )
-def test_predicate_partition_retains_each_class_optimum(policy: str, triton: bool) -> None:
+def test_predicate_partition_retains_each_class_optimum(policy: str, backend: GemmBackend) -> None:
     # Keep the independent full-materialization oracle small through real resource
     # limits. The generated case still derives its axes from the environment.
     target: ConstraintIR = compile_constraints(
@@ -36,7 +37,7 @@ def test_predicate_partition_retains_each_class_optimum(policy: str, triton: boo
     )
     planner: GemmPlanner = prepare_gemm_planner(target, "bf16", resolve_policy(policy, GemmPolicy))
     shape: tuple[int, int, int] = (96, 128, 256)
-    full: GemmDomain = planner.feasibility(*shape, 1, 255, 0.0, 0.0, None, triton)
+    full: GemmDomain = planner.feasibility(*shape, 1, 255, 0.0, 0.0, None, backend)
     points: list[Point] = full.points()
     times: list[float] = sorted({point[0] for point in points})
     # Deliberately put the individual lower bounds inside the latency range.
@@ -68,23 +69,23 @@ def test_predicate_partition_retains_each_class_optimum(policy: str, triton: boo
         score: tuple[float, float] = objective(point)
         expected[key] = min(expected.get(key, score), score)
     assert 5 <= len(expected) < len(points)
-    partition: GemmDomain = planner.certificate(*shape, 1, 255, threshold, walls, deadline, triton)
+    partition: GemmDomain = planner.certificate(*shape, 1, 255, threshold, walls, deadline, backend)
     assert partition.attempted == full.attempted
     assert partition.histogram == full.histogram
     assert partition.feasible == len(points)
     assert len(partition) == len(expected)
     assert {signature(p): objective(p) for p in partition.points()} == expected
     assert set(partition.points()) <= set(points)
-    if triton:
+    if backend != "model":
         proof: dict[str, Any] = prove_schedule_z3(
             *shape,
             device=target,
-            backend="triton",
+            backend=backend,
             dtype="bf16",
             min_occupancy_pct=0.0,
             max_regs_per_thread=255,
         )
-        assert proof["backend"] == "triton"
+        assert proof["backend"] == backend
         assert proof["n_domain_candidates"] == len(points)
         floor: float = max(proof["walls_us"].values())
         assert min(objective(p) for p in points if p[0] >= floor) == (

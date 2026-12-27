@@ -99,8 +99,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_gemm.add_argument("--n", type=int, setting="n")
     sp_gemm.add_argument("--k", type=int, setting="k")
     sp_gemm.add_argument(
-        "--backend", choices=("model", "triton"), default="model",
-        help="Inspect the model domain or the Triton lowering family.",
+        "--backend", choices=("model", "triton", "cuda"), default="model",
+        help="Inspect the model, Triton dot or CUDA FMA lowering family.",
     )
     sp_gemm.add_argument(
         "--inspect",
@@ -178,7 +178,9 @@ def _print_gemm_domain(domain: dict[str, Any]) -> None:
         f"  Domain [{domain['policy']}/{domain['backend']}]: {scope} "
         f"| priced={domain['priced']} | explicit axes: {explicit or 'none'}"
     )
-    if domain["triton_unavailable_reason"]:
+    if domain["backend"] == "cuda" and domain["unavailable_reason"]:
+        print(f"  CUDA unavailable: {domain['unavailable_reason']}")
+    elif domain["triton_unavailable_reason"]:
         print(f"  Triton unavailable: {domain['triton_unavailable_reason']}")
     print(
         f"  CTA budget: {physical['shared_bytes_per_cta']} B usable shared memory, "

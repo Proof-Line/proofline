@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from proofline.compiler.forge.common import _maxnreg
 from proofline.compiler.forge.launches import _supports_pdl
 from proofline.hardware.constraints import ConstraintIR
+
+if TYPE_CHECKING:
+    from proofline.scheduling.policies import GemmBackend
 
 # NVRTC can compile these directly, without a particular toolkit include path.
 _FORMATS: dict[str, tuple[int, str, str, str]] = {
@@ -28,6 +32,23 @@ _FORMATS: dict[str, tuple[int, str, str, str]] = {
 }
 
 
+def gemm_backend(backend: str, target: ConstraintIR, dtype: str) -> GemmBackend:
+    """CuTe exercises describe matrix instructions; the executable strip uses scalar FMA."""
+    if backend == "triton":
+        return "triton"
+    return "cuda" if target.canonical_format(dtype) in _FORMATS else "model"
+
+
+def _declaration(symbol: str, threads: int, maxnreg: int | None) -> str:
+    # NVIDIA forbids __launch_bounds__ and __maxnreg__ on the same entry point.
+    qualifier: str = (
+        f"void __maxnreg__({maxnreg})"
+        if maxnreg is not None
+        else f"__launch_bounds__({threads}, 1) void"
+    )
+    return f"__global__ {qualifier} {symbol}"
+
+
 def _portable_fma(
     declaration: str,
     dtype: str,
@@ -36,7 +57,6 @@ def _portable_fma(
     bk: int,
     stages: int,
     threads: int,
-    padding: int,
     group_m: int,
     epilogue: Sequence[str],
 ) -> str:
@@ -62,7 +82,7 @@ __device__ __forceinline__ scalar encode(float x) {{ {encode} }}
 extern "C" {declaration}(
     const scalar* A, const scalar* B, {bias}scalar* C, int M, int N, int K) {{
     constexpr int BM = {bm}, BN = {bn}, BK = {bk}, STAGES = {stages}, THREADS = {threads};
-    constexpr int PITCH = BK + {padding}, ITEMS = (BM * BN + THREADS - 1) / THREADS;
+    constexpr int PITCH = BK, ITEMS = (BM * BN + THREADS - 1) / THREADS;
     extern __shared__ scalar panels[];
     const int tid = threadIdx.x;
     const int rows = (M - 1) / BM + 1, cols = (N - 1) / BN + 1;
@@ -134,7 +154,7 @@ def _cute_example(
     stages: int,
     blocks: int,
 ) -> str:
-    """Optional instruction-side exercise; never switch the priced CTA team."""
+    """Instruction-side exercise with a separately admitted matrix schedule."""
     facts: dict[str, Any] = target.architecture_facts()
     atom_m, atom_n, atom_k = instruction["atom"]
     if instruction["status"] != "native" or bm < atom_m or bn < atom_n or bk % atom_k:
@@ -152,18 +172,20 @@ def _cute_example(
             and target.device_facts()["cluster_size"] >= 2
             and blocks % 2 == 0
         ):
-            declaration = declaration.replace("__global__", "__global__ __cluster_dims__(2, 1, 1)")
+            declaration = declaration.replace(
+                "__global__", "__global__ __cluster_dims__(2, 1, 1)"
+            )
         comment += "    // Load the resulting TMEM accumulator into registers for the epilogue.\n"
     elif "wgmma" in isa:
         if not (facts["has_wgmma"] and tma and warps >= 4 and warps % 4 == 0):
             return ""
         if facts["has_setmaxnreg"]:
-            comment = (
-                "    // setmaxnreg redistribution requires a separate warp-specialized schedule.\n"
-            )
+            comment = "    // setmaxnreg redistribution requires a separate warp-specialized schedule.\n"
     elif "mma.sync" not in isa:
         return ""
-    params: str = "CUtensorMap a, CUtensorMap b" if tma else "const void* a, const void* b"
+    params: str = (
+        "CUtensorMap a, CUtensorMap b" if tma else "const void* a, const void* b"
+    )
     copy: str = "TMA" if tma else "cp.async" if facts["has_cp_async"] else "cooperative"
     return f"""
 // Educational CuTe layout and instruction contract. Supply copy, MMA and store operations.
@@ -188,6 +210,8 @@ def _render_cuda_cute_scaffold(
     warps: int,
     epilogue: Sequence[str],
     maxnreg: int | None,
+    matrix_example: Mapping[str, Any] | None = None,
+    requested_registers: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     ov: dict[str, Any] = dict(config_overrides or {})
@@ -195,15 +219,26 @@ def _render_cuda_cute_scaffold(
     dtype = target.canonical_format(dtype)
     product: bool = family in ("gemm", "fused_mlp")
     threads: int = warps * target.limits.warp_size
-    if target.profile.vendor.lower() != "nvidia" or target.limits.warp_size != 32:
+    if (
+        target.architecture_facts()["vendor"] != "nvidia"
+        or target.limits.warp_size != 32
+    ):
         raise ValueError("CUDA requires an NVIDIA target with 32-lane warps")
     channels: Mapping[str, Any] = target.device_facts()["channels"]
     property_name: str = f"supports_{dtype}"
-    if product and (
-        instruction["status"] == "unsupported"
-        or (property_name in channels and not target.profile.supports(property_name))
+    if (
+        product
+        and dtype not in _FORMATS
+        and (
+            instruction["status"] == "unsupported"
+            or (
+                property_name in channels and not target.profile.supports(property_name)
+            )
+        )
     ):
-        raise ValueError(f"{target.arch}: unsupported CUDA product instruction for {dtype}")
+        raise ValueError(
+            f"{target.arch}: unsupported CUDA product instruction for {dtype}"
+        )
     if warps > target.capacity().warps:
         raise ValueError(f"{target.arch}: a {warps}-warp CTA exceeds target capacity")
     bm: int = int(ov.get("BLOCK_M") or bs.get("BLOCK_M", bs.get("Br", 16)))
@@ -212,20 +247,18 @@ def _render_cuda_cute_scaffold(
     stages: int = int(ov.get("num_stages") or bs.get("num_stages", 1))
     group_m: int = int(ov.get("group_m") or ov.get("GROUP_M") or bs.get("group_m", 1))
     if product and int(ov.get("split_k") or ov.get("SPLIT_K") or 1) != 1:
-        raise ValueError("This CUDA starter requires a single data-parallel owner per output tile")
+        raise ValueError(
+            "This CUDA starter requires a single data-parallel owner per output tile"
+        )
     blocks: int = (
-        problem["batch"] * ((problem["M"] + bm - 1) // bm) * ((problem["N"] + bn - 1) // bn)
+        problem["batch"]
+        * ((problem["M"] + bm - 1) // bm)
+        * ((problem["N"] + bn - 1) // bn)
         if product
         else int(bs.get("cta_count", 1))
     )
     symbol: str = f"proofline_{family}_kernel"
-    # NVIDIA forbids __launch_bounds__ and __maxnreg__ on the same entry point.
-    qualifier: str = (
-        f"void __maxnreg__({maxnreg})"
-        if maxnreg is not None
-        else f"__launch_bounds__({threads}, 1) void"
-    )
-    declaration: str = f"__global__ {qualifier} {symbol}"
+    declaration: str = _declaration(symbol, threads, maxnreg)
     label: str = "Starter" if ov else "Solved"
     code: str = (
         f"// Proofline Forge CUDA | family={family} | {target.arch} | dtype={dtype}\n"
@@ -234,37 +267,72 @@ def _render_cuda_cute_scaffold(
     if _supports_pdl(target.arch):
         code += "// Optional PDL integration: cudaTriggerProgrammaticLaunchCompletion() after the final write.\n"
     shared: int | None = None
+    tutorial: dict[str, int] | None = None
     if product:
-        example: str = _cute_example(
-            target, dtype, instruction, declaration, warps, bm, bn, bk, stages, blocks
-        )
         if dtype in _FORMATS:
             width: int = _FORMATS[dtype][0]
-            padding: int = int(bs.get("smem_bank_audit", {}).get("pad_elems_per_row", 0))
-            shared = stages * (bm + bn) * (bk + padding) * width
-            if shared > target.capacity().shared_bytes and not ov:
-                raise ValueError(f"CUDA {dtype} panels require {shared} B of shared memory per CTA")
+            shared = stages * (bm + bn) * bk * width
             code += (
                 f"// Launch {blocks} blocks of {threads} threads, dynamic shared memory = {shared} bytes.\n"
                 "// Use cudaFuncAttributeMaxDynamicSharedMemorySize above the default per-block limit.\n"
             )
             code += _portable_fma(
-                declaration, dtype, bm, bn, bk, stages, threads, padding, group_m, epilogue
+                declaration, dtype, bm, bn, bk, stages, threads, group_m, epilogue
             )
-            if example:
-                code += (
-                    "\n#if defined(PROOFLINE_CUTE_EXAMPLE)\n"
-                    + example.replace(symbol, symbol + "_cute")
-                    + "#endif\n"
+            if matrix_example:
+                # The optional MMA exercise can use a different team and operand
+                # layout. Never reinterpret the scalar launch as a matrix tile.
+                team: int = matrix_example["num_warps"]
+                example: str = _cute_example(
+                    target,
+                    dtype,
+                    instruction,
+                    _declaration(
+                        symbol + "_cute",
+                        team * target.limits.warp_size,
+                        _maxnreg(target, team, requested_registers),
+                    ),
+                    team,
+                    matrix_example["BLOCK_M"],
+                    matrix_example["BLOCK_N"],
+                    matrix_example["BLOCK_K"],
+                    matrix_example["num_stages"],
+                    matrix_example["cta_count"],
                 )
+                if example:
+                    tutorial = {
+                        key: matrix_example[key]
+                        for key in (
+                            "BLOCK_M",
+                            "BLOCK_N",
+                            "BLOCK_K",
+                            "num_warps",
+                            "num_stages",
+                        )
+                    }
+                    code += (
+                        "\n#if defined(PROOFLINE_CUTE_EXAMPLE)\n" + example + "#endif\n"
+                    )
             implementation: str = "portable_fma"
-        elif example:
+        else:
+            example = _cute_example(
+                target,
+                dtype,
+                instruction,
+                declaration,
+                warps,
+                bm,
+                bn,
+                bk,
+                stages,
+                blocks,
+            )
+            if not example:
+                raise ValueError(
+                    f"{target.arch}: {dtype} has no CUDA template for the selected {warps}-warp team"
+                )
             code += example
             implementation = "cute_skeleton"
-        else:
-            raise ValueError(
-                f"{target.arch}: {dtype} has no CUDA template for the selected {warps}-warp team"
-            )
     else:
         # Non-product CUDA scaffolds are editing contracts, not tensor-core GEMMs.
         code += f"""// Educational {family} skeleton. Launch {threads} threads per CTA.
@@ -277,6 +345,7 @@ template<class TileBody>
         implementation = "family_skeleton"
     return code, {
         "implementation": implementation,
+        "cute_example": tutorial,
         "symbol": symbol,
         "num_warps": warps,
         "threads": threads,

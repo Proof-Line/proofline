@@ -46,7 +46,10 @@ issue_efficiency(const GemmPolicy& policy, Count m, Count n) {
 // The template's binary lane mapping sets the stride, while operand
 // demand and the allocation inverse determine the end of each axis.
 inline std::array<Count, 3>
-grains(const GemmTarget& target, bool triton, double width) {
+grains(const GemmTarget& target, GemmBackend backend, double width) {
+    if (backend == GemmBackend::Cuda)
+        return {1, 1, 1}; // One scalar FMA, independent of the target's matrix ISA.
+    const bool triton = backend == GemmBackend::Triton;
     const auto [am, an, ak] = target.atom;
     // Small tiles on a grouped machine lower through the warp path.
     // Specialized launches below require complete consumer groups.
@@ -59,14 +62,32 @@ grains(const GemmTarget& target, bool triton, double width) {
 }
 
 inline double
-operand_bytes(const GemmTarget& target, bool triton) {
-    return triton && target.triton_bytes >= 0. ? target.triton_bytes : target.element_bytes;
+operand_bytes(const GemmTarget& target, GemmBackend backend) {
+    return backend != GemmBackend::Model && target.pointer_bytes >= 0. ? target.pointer_bytes
+                                                                       : target.element_bytes;
+}
+
+inline const std::string&
+restriction(const GemmTarget& target, GemmBackend backend) {
+    return backend == GemmBackend::Cuda ? target.cuda_restriction : target.triton_restriction;
 }
 
 inline ProductLayout
-layout_for(const GemmTarget& target, const GemmPolicy& policy, bool triton, bool split = false) {
-    const double width = operand_bytes(target, triton);
+layout_for(
+    const GemmTarget& target,
+    const GemmPolicy& policy,
+    GemmBackend backend,
+    bool split = false
+) {
+    const double width = operand_bytes(target, backend);
     auto costs = policy.registers;
+    if (backend == GemmBackend::Cuda) {
+        // The FMA starter reads one A and B scalar at a time from the
+        // loaded strip. Its fixed temporaries are covered by the base.
+        costs.fragment_k = 0;
+        return {width, width, costs};
+    }
+    const bool triton = backend == GemmBackend::Triton;
     if (triton)
         costs.fragment_k = occupancy::unbounded_registers;
     // The second-stage reducer reads FP32 partials, even for BF16 inputs.
@@ -139,12 +160,12 @@ struct Family {
         case Kind::data:
             return true;
         case Kind::split:
-            return q.split;
+            return q.split && q.backend != GemmBackend::Cuda;
         case Kind::stream:
-            return q.stream && !q.triton;
+            return q.stream && q.backend == GemmBackend::Model;
         case Kind::specialized:
             return q.specialize
-                   && !q.triton
+                   && q.backend == GemmBackend::Model
                    && target.grouped_mma
                    && target.dynamic_registers
                    && target.atom[0] >= 16;
@@ -188,7 +209,15 @@ struct Family {
                 groups_m >= ceil_div(cap - 1, groups_n) ? cap - 1 : groups_m * groups_n;
             return (groups + 1) * unit;
         }
-        if (q.triton || derives_teams(mode))
+        if (q.backend == GemmBackend::Cuda) {
+            // Flat ownership: the last warp may have a masked tail,
+            // but another wholly idle warp owns no output.
+            const Count lanes = target.machine.limits.warp_size;
+            if (b.m >= ceil_div(available * lanes, b.n))
+                return available;
+            return ceil_div(b.m * b.n, lanes);
+        }
+        if (q.backend == GemmBackend::Triton || derives_teams(mode))
             return std::min<Count>(available, dot_warp_limit(b.m, b.n));
         return available;
     }
@@ -198,6 +227,11 @@ struct Family {
         if (!derives_teams(mode))
             return explicit_teams(mode);
         const Count limit = team_limit(b, mode);
+        if (q.backend == GemmBackend::Cuda) {
+            std::vector<Count> result(limit);
+            std::iota(result.begin(), result.end(), Count{1});
+            return result;
+        }
         if (mode != Kind::specialized)
             return bounded_doublings(1, 0, limit);
         std::vector<Count> result;
@@ -238,7 +272,7 @@ struct Family {
     void
     blocks(Count min_k, auto&& visit) const {
         const auto append = [&](Count m, Count n) {
-            if (q.triton && (m < 16 || n < 16 || !power(m) || !power(n)))
+            if (q.backend == GemmBackend::Triton && (m < 16 || n < 16 || !power(m) || !power(n)))
                 return;
             visit(Block{m, n, issue_efficiency(policy, m, n), true});
         };
@@ -264,11 +298,12 @@ struct Family {
 
     [[nodiscard]] bool
     legal_k(Count k) const {
-        if (q.triton && (!power(k) || k < grain[2]))
+        if (q.backend == GemmBackend::Triton && (!power(k) || k < grain[2]))
             return false;
         if (policy.derived.block_k)
             return k % grain[2] == 0 && power(k / grain[2]) && (k == grain[2] || (k / 2) < q.k);
-        return k % target.atom[2] == 0 && contains(policy.block_k, k);
+        return (q.backend == GemmBackend::Cuda || k % target.atom[2] == 0)
+               && contains(policy.block_k, k);
     }
 
     [[nodiscard]] bool
@@ -279,7 +314,11 @@ struct Family {
             const Count unit = policy.registers.producer_warps;
             if (w <= unit || (derives_teams(mode) && w % unit))
                 return false;
-        } else if ((q.triton || derives_teams(mode)) && !power(w)) {
+        } else if (
+            q.backend != GemmBackend::Cuda
+            && (q.backend == GemmBackend::Triton || derives_teams(mode))
+            && !power(w)
+        ) {
             return false;
         }
         return derives_teams(mode) || contains(explicit_teams(mode), w);
@@ -297,10 +336,11 @@ struct Family {
         const auto grid = schedule::gemm::grid(work, target.machine, domain, b);
         const auto r = reduction(b, k, grid);
         GemmSlice answer{};
-        answer.padding = q.triton ? 0 : audit_bank_layout(k, target, banks).padding;
+        answer.padding =
+            q.backend == GemmBackend::Model ? audit_bank_layout(k, target, banks).padding : 0;
         answer.resources = window({m, n, k, answer.padding}, w, mode);
         answer.max_warps = team_limit(b, mode);
-        answer.max_split_k = r.max_split;
+        answer.max_split_k = q.backend == GemmBackend::Cuda ? 1 : r.max_split;
         answer.useful_stages = r.useful(mode, split);
         answer.workspace_bytes = mode == Kind::stream  ? r.stream_bytes
                                  : mode == Kind::split ? r.split_bytes * split
@@ -311,7 +351,7 @@ struct Family {
         const auto status = [&]() -> std::string_view {
             if (!enabled(mode) || !contains(policy.modes, mode))
                 return "mode";
-            if (q.triton && (m < 16 || n < 16 || !power(m) || !power(n)))
+            if (q.backend == GemmBackend::Triton && (m < 16 || n < 16 || !power(m) || !power(n)))
                 return "shape";
             if (policy.derived.tiles) {
                 if (!legal(m, grain[0], q.m) || !legal(n, grain[1], q.n))
@@ -374,9 +414,9 @@ family(
         work,
         domain,
         banks,
-        ProductSpace(target.machine.limits, layout_for(target, policy, q.triton)),
-        ProductSpace(target.machine.limits, layout_for(target, policy, q.triton, true)),
-        grains(target, q.triton, operand_bytes(target, q.triton)),
+        ProductSpace(target.machine.limits, layout_for(target, policy, q.backend)),
+        ProductSpace(target.machine.limits, layout_for(target, policy, q.backend, true)),
+        grains(target, q.backend, operand_bytes(target, q.backend)),
         scale
     };
 }

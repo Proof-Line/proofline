@@ -19,7 +19,7 @@ from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, ScheduleDefaults
 from proofline.scheduling.layout_policy import LAYOUT
-from proofline.scheduling.policies import GemmPolicy, resolve_policy
+from proofline.scheduling.policies import GemmBackend, GemmPolicy, resolve_policy
 
 if TYPE_CHECKING:
     from proofline._native import gemm_search
@@ -234,7 +234,6 @@ def _describe(
         est_dram_traffic_mib=round(row.pop("_dram_bytes") / 2**20, 3),
         est_reduce_us=round(row.pop("_reduction_us"), 3),
         est_effective_us=round(row["_raw_est_us"], 3),
-        triton_config=triton_config(row, policy),
     )
 
 
@@ -253,7 +252,7 @@ def enumerate_gemm(
     max_regs_per_thread: int,
     exhaustive_for_proof: bool,
     top_k: int = 0,
-    triton: bool = False,
+    backend: GemmBackend = "model",
 ) -> Search:
     from proofline._native.gemm_search import GemmRequest
 
@@ -273,16 +272,23 @@ def enumerate_gemm(
         allow_stream_k,
         allow_warp_spec,
         exhaustive_for_proof,
-        triton,
+        backend,
     )
     result, bm, bn, witness, audits, info = planner.solve(request)
-    info["instruction_status"] = isa["status"]
+    if backend == "cuda":
+        atom = (1, 1, 1)
+        mma = "fma.rn.f32"
+        info["instruction_status"] = (
+            "unsupported" if info["unavailable_reason"] else "native"
+        )
+    else:
+        info["instruction_status"] = isa["status"]
     info["instruction_family"] = mma
     facts: Report = constraints.architecture_facts()
     info["stage_axis"] = (
         "async_stages" if facts["has_cp_async"] or facts["has_tma"] else "sync_stages"
     )
-    if triton:
+    if backend == "triton":
         # Bank repair describes a possible staged layout. Triton itself
         # chooses the layout; its actual panel has no explicit row padding.
         for audit in audits.values():
@@ -298,6 +304,8 @@ def enumerate_gemm(
         _describe(
             row, (m, n, k), weights, limits.smem_per_cta, policy, mma, atom, audits
         )
+        if backend != "cuda":
+            row["triton_config"] = triton_config(row, policy)
     rejected: list[Report] = []
     for kind, tile, regs, smem, bucket in failures[: policy.explain_limit]:
         if bucket == "tmem_limit":

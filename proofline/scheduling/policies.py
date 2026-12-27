@@ -13,18 +13,12 @@ Axis = tuple[int, ...]
 Pairs = tuple[tuple[int, int], ...]
 # Empty split and specialized-warp lists disable their modes. Keep these
 # explicit restrictions distinct from delegating an axis to the generator.
-GemmBackend = Literal["model", "triton"]
+GemmBackend = Literal["model", "triton", "cuda"]
 Derived = Literal["derive"]
 Domain = Axis | Derived
 Tiles = Pairs | Derived
 Efficiency = tuple[tuple[int, float], ...]
 Order = tuple[str, ...]
-
-
-def is_triton(backend: GemmBackend) -> bool:
-    if backend not in ("model", "triton"):
-        raise ValueError(f"GEMM backend must be 'model' or 'triton', got {backend!r}")
-    return backend == "triton"
 
 
 @dataclass(frozen=True)

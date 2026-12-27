@@ -102,7 +102,7 @@ def description() -> dict[str, Any]:
                     "gemm",
                     {
                         "use_z3": _b(default=False),
-                        "backend": _s(enum=["model", "triton"], default="model"),
+                        "backend": _s(enum=["model", "triton", "cuda"], default="model"),
                         "inspect": {
                             "type": "array",
                             "description": "Explain the stage domain at [BM, BN, BK, warps].",

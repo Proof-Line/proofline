@@ -50,7 +50,13 @@ main() {
     assert(limited.search(work).ranking.attempted == 0);
     assert(limited.inspect(work, 16, 16, 16, 1).status == "shared_memory");
     auto emitted = work;
-    emitted.triton = true;
+    emitted.backend = kernels::GemmBackend::Cuda;
+    const auto strip = limited.inspect(emitted, 16, 16, 16, 3);
+    assert(strip.status == "feasible" && strip.stages.size() == 1);
+    assert(strip.resources.stage_bytes == 1024. && strip.resources.tmem_bytes == 0.);
+    assert(limited.inspect(emitted, 16, 16, 16, 4, schedule::Kind::split, 2).status == "mode");
+    emitted.backend = kernels::GemmBackend::Triton;
+    assert(limited.inspect(emitted, 16, 16, 16, 3).status == "team");
     assert(limited.search(emitted).ranking.feasible > 0);
     const kernels::LaunchRequest request{1., 5, true, false, false, true, 2.};
     const auto persistent = static_cast<std::size_t>(kernels::Regime::Persistent);

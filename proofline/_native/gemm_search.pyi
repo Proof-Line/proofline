@@ -5,7 +5,7 @@ from proofline._native.schedule import Failure
 from proofline.hardware.arch_specs import ArchCapability
 from proofline.scheduling.gemm_domain import Machine
 from proofline.scheduling.layout_policy import LayoutPolicy
-from proofline.scheduling.policies import GemmPolicy
+from proofline.scheduling.policies import GemmBackend, GemmPolicy
 
 Ranking: TypeAlias = tuple[
     list[dict[str, Any]],
@@ -30,7 +30,7 @@ class GemmRequest:
         stream: bool,
         specialize: bool,
         exhaustive: bool,
-        triton: bool,
+        backend: GemmBackend = "model",
     ) -> None: ...
 
 class GemmDomain:
@@ -122,7 +122,7 @@ class GemmPlanner:
         minimum_occupancy: float,
         walls_us: tuple[float, float, float],
         target_us: float | None,
-        triton: bool = False,
+        backend: GemmBackend = "model",
     ) -> GemmDomain: ...
     def feasibility(
         self,
@@ -134,5 +134,5 @@ class GemmPlanner:
         minimum_occupancy: float,
         floor_us: float,
         target_us: float | None,
-        triton: bool = False,
+        backend: GemmBackend = "model",
     ) -> GemmDomain: ...

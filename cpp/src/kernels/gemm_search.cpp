@@ -12,6 +12,14 @@ using layout::Bytes;
 using schedule::InnerTile;
 using schedule::Strategy;
 
+double
+loop_efficiency(const GemmPolicy& policy, Count k, double width) {
+    for (const auto& [bytes, value] : policy.loop_by_bytes)
+        if (k * width < bytes)
+            return value;
+    return 1.;
+}
+
 BankAudit
 audit_bank_layout(Count k, const GemmTarget& target, const BankPolicy& policy) {
     if (k <= 0 || !policy.phase_lane_bytes || !policy.alignment)
@@ -156,7 +164,9 @@ struct Pricing {
                 machine.limits,
                 {bounds.registers, w * machine.limits.warp_size, shared}
             );
-            Strategy s = strategy(family.target, family.policy, mode, 1, w, depth);
+            Strategy s = family.q.backend == GemmBackend::Cuda
+                             ? Strategy{mode, 1, w, depth, 1., 1.}
+                             : strategy(family.target, family.policy, mode, 1, w, depth);
             const auto rates = schedule::gemm::launch(
                 family.work,
                 machine,
@@ -224,7 +234,7 @@ Family::enumerate(GemmPlan& plan, selection::Certificate* certificate) const {
     for (auto tile : domain.inner) {
         if (!legal_k(tile.k))
             continue;
-        if (q.triton)
+        if (q.backend != GemmBackend::Model)
             tile.padding = 0;
         min_k = std::min(min_k, tile.k + tile.padding);
         inner.push_back(tile);
@@ -232,8 +242,10 @@ Family::enumerate(GemmPlan& plan, selection::Certificate* certificate) const {
     if (inner.empty())
         return;
 
-    const bool prune_splits =
-        q.top_k && q.split && policy.derived.split_k && contains(policy.modes, Kind::split);
+    const bool prune_splits = q.top_k
+                              && enabled(Kind::split)
+                              && policy.derived.split_k
+                              && contains(policy.modes, Kind::split);
     blocks(min_k, [&](const Block& block) {
         const auto& machine = target.machine;
         const auto grid = schedule::gemm::grid(work, machine, domain, block);
@@ -423,9 +435,9 @@ GemmPlanner::GemmPlanner(GemmTarget target, GemmPolicy policy, const BankPolicy&
     // target-wide; each concrete panel solves its own tighter inequality.
     auto depths = policy_.block_k;
     if (axes.block_k) {
-        ProductLayout abi = layout_for(target_, policy_, false);
-        if (target_.triton_bytes > 0.)
-            abi.left_bytes = abi.right_bytes = std::min(abi.left_bytes, target_.triton_bytes);
+        ProductLayout abi = layout_for(target_, policy_, GemmBackend::Model);
+        if (target_.pointer_bytes > 0.)
+            abi.left_bytes = abi.right_bytes = std::min(abi.left_bytes, target_.pointer_bytes);
         abi.barrier_bytes = 0;
         const ProductSpace space(target_.machine.limits, abi);
         depths = bounded_doublings(dot_grain(ak), 0, space.max_depth(min_m, min_n));
@@ -436,15 +448,22 @@ GemmPlanner::GemmPlanner(GemmTarget target, GemmPolicy policy, const BankPolicy&
         if (k % ak)
             continue;
         audits_.push_back(audit_bank_layout(k, target_, layout));
-        double efficiency = 1.;
-        for (const auto& [bytes, value] : policy_.loop_by_bytes) {
-            if (k * target_.element_bytes < bytes) {
-                efficiency = value;
-                break;
-            }
-        }
-        inner_.push_back({k, audits_.back().padding, efficiency});
+        inner_.push_back(
+            {k, audits_.back().padding, loop_efficiency(policy_, k, target_.element_bytes)}
+        );
     }
+}
+
+BankAudit
+GemmPlanner::cuda_audit(Count k) const {
+    const Bytes width = static_cast<Bytes>(operand_bytes(target_, GemmBackend::Cuda));
+    const Bytes cols = static_cast<Bytes>(k);
+    const Bytes warp = static_cast<Bytes>(target_.machine.limits.warp_size);
+    const layout::Banks banks{target_.banks, target_.bank_width, warp, warp};
+    const auto degree =
+        layout::bank_conflicts({warp, cols, width, cols, width}, layout::Axis::column, banks, {})
+            .degree;
+    return {k, "DENSE", 0, width, degree, degree};
 }
 
 schedule::Gemm
@@ -455,11 +474,11 @@ GemmPlanner::problem(const GemmRequest& q) const {
         q.k,
         q.batch,
         target_.element_bytes,
-        target_.mma_rate,
+        q.backend == GemmBackend::Cuda ? target_.machine.alu_rate : target_.mma_rate,
         target_.l2_rate,
         target_.l2_bytes,
         target_.tmem_per_sm,
-        target_.tmem
+        q.backend != GemmBackend::Cuda && target_.tmem
     };
 }
 
@@ -470,7 +489,7 @@ GemmPlanner::domain(const GemmRequest& q) const {
     // choices, including the first legal K tile and all ties in proof mode.
     const auto large = [&](Count tile, Count extent) {
         return !policy.derived.any()
-               && !q.triton
+               && q.backend == GemmBackend::Model
                && !q.exhaustive
                && tile > policy.oversize_floor
                && (tile - 1) / policy.oversize_multiple >= extent;
@@ -481,9 +500,24 @@ GemmPlanner::domain(const GemmRequest& q) const {
             domain.blocks.push_back(block);
     if (domain.blocks.empty())
         domain.blocks = blocks_;
-    for (const auto& tile : inner_)
-        if (domain.inner.empty() || !large(tile.k, q.k))
-            domain.inner.push_back(tile);
+    if (q.backend == GemmBackend::Cuda) {
+        const double width = operand_bytes(target_, q.backend);
+        if (width > 0.) {
+            const ProductSpace space(
+                target_.machine.limits,
+                layout_for(target_, policy, q.backend)
+            );
+            const auto depths = policy.derived.block_k
+                                    ? bounded_doublings(1, q.k, space.max_depth(1, 1))
+                                    : policy.block_k;
+            for (const Count k : depths)
+                domain.inner.push_back({k, 0, loop_efficiency(policy, k, width)});
+        }
+    } else {
+        for (const auto& tile : inner_)
+            if (domain.inner.empty() || !large(tile.k, q.k))
+                domain.inner.push_back(tile);
+    }
     for (const auto& s : strategies_) {
         if ((s.kind == Kind::split && !q.split)
             || (s.kind == Kind::stream && !q.stream)
@@ -497,7 +531,8 @@ GemmPlanner::domain(const GemmRequest& q) const {
     domain.max_registers = q.max_registers;
     domain.max_split_waves =
         policy.max_split_waves ? policy.max_split_waves : std::numeric_limits<Count>::max();
-    domain.barrier_bytes = target_.tma ? policy.barrier_bytes : 0;
+    domain.barrier_bytes =
+        target_.tma && q.backend == GemmBackend::Model ? policy.barrier_bytes : 0;
     domain.bandwidth_floor = policy.bandwidth_floor;
     domain.workspace_fraction = policy.workspace_fraction;
     domain.reject_limit = policy.reject_limit;
@@ -524,21 +559,21 @@ GemmPlanner::solve(
     if (!(work.l2_rate > 0. && policy_.bandwidth_floor > 0.) || q.max_registers < 0)
         throw std::invalid_argument("Invalid GEMM cache rate, bandwidth floor or register budget");
     const auto& limits = target_.machine.limits;
-    const double width = operand_bytes(target_, q.triton);
+    const double width = operand_bytes(target_, q.backend);
     plan.domain = {
         policy_.derived,
         occupancy::capacity(limits),
-        grains(target_, q.triton, width),
+        grains(target_, q.backend, width),
         width,
         target_.workspace_bytes
     };
-    plan.domain.unavailable_reason = target_.triton_restriction;
-    if (!width || (q.triton && !target_.triton_restriction.empty()))
+    plan.domain.unavailable_reason = restriction(target_, q.backend);
+    if (!width || (q.backend != GemmBackend::Model && !plan.domain.unavailable_reason.empty()))
         return plan;
     std::optional<selection::Certificate> proof;
     if (certificate)
         proof.emplace(limits, q.max_registers, *certificate, walls_us);
-    if (q.triton || policy_.derived.any()) {
+    if (q.backend != GemmBackend::Model || policy_.derived.any()) {
         const auto generator = family(target_, policy_, q, work, axes, banks_, fp8_epilogue);
         generator.enumerate(plan, proof ? &*proof : nullptr);
     } else {
@@ -574,16 +609,17 @@ GemmPlanner::inspect(
 ) const {
     if (std::min({q.m, q.n, q.k, q.batch, m, n, k, w, split}) <= 0)
         throw std::invalid_argument("Expected a positive GEMM shape, tile, warp and split");
-    if (q.triton && (!operand_bytes(target_, true) || !target_.triton_restriction.empty())) {
+    if (q.backend != GemmBackend::Model
+        && (!operand_bytes(target_, q.backend) || !restriction(target_, q.backend).empty())) {
         GemmSlice missing{};
-        missing.status = operand_bytes(target_, true) ? "instruction" : "operand";
+        missing.status = operand_bytes(target_, q.backend) ? "instruction" : "operand";
         return missing;
     }
     const auto work = problem(q);
     const auto axes = domain(q);
     const auto generator = family(target_, policy_, q, work, axes, banks_, false);
     auto slice = generator.slice(m, n, k, w, mode, split);
-    if (!q.triton && !policy_.derived.any()) {
+    if (q.backend == GemmBackend::Model && !policy_.derived.any()) {
         // Explicit domains also apply the archived recommendation trims
         // and may contain intentional duplicates or oversized launches.
         auto all = q;
@@ -611,7 +647,7 @@ GemmPlanner::inspect(
 std::optional<schedule::Tile>
 GemmPlanner::triton_tile(GemmRequest request, bool fp8_epilogue, double traffic_bytes) const {
     request.split = request.stream = request.specialize = false;
-    request.triton = true;
+    request.backend = GemmBackend::Triton;
     request.top_k = 1;
     const auto result = solve(request, fp8_epilogue, traffic_bytes, nullptr, {});
     if (result.ranking.candidates.empty())

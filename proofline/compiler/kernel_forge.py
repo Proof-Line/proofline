@@ -36,7 +36,7 @@ from proofline.compiler.forge.common import (
     _requested_registers,
     _resolve_gpu,
 )
-from proofline.compiler.forge.cuda import _render_cuda_cute_scaffold
+from proofline.compiler.forge.cuda import _render_cuda_cute_scaffold, gemm_backend
 from proofline.compiler.forge.launches import DEVICE_BACKENDS as DEVICE_BACKENDS
 from proofline.compiler.forge.launches import HOST_LANGS as HOST_LANGS
 from proofline.compiler.forge.launches import (
@@ -141,6 +141,7 @@ def synthesize_kernel_scaffold(
     cap = get_arch_capability(dev)
     ep_ops: list[str] = list(epilogue_ops) if epilogue_ops else (["silu"] if family == "fused_mlp" else [])
     sched: dict[str, Any]
+    matrix_example: dict[str, Any] | None = None
 
     if family in ("gemm", "fused_mlp"):
         from proofline.scheduling.schedule_solver import solve_gemm_schedule
@@ -160,12 +161,18 @@ def synthesize_kernel_scaffold(
         sched = solve_gemm_schedule(
             m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, epilogue_ops=ep_ops,
             max_regs_per_thread=max_regs,
-            backend="triton" if triton else "model",
+            backend=gemm_backend(backend, target, str(dtype)),
             allow_stream_k=False, allow_warp_spec=False,
             allow_split_k=triton and not ep_ops,
             inspect=probe,
             inspect_split_k=int(knobs.get("split_k") or knobs.get("SPLIT_K") or 1) if probe else None,
         )
+        if sched["domain"]["backend"] == "cuda" and sched["best_schedule"] and not knobs:
+            matrix_example = solve_gemm_schedule(
+                m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, top_k=1,
+                max_regs_per_thread=max_regs, backend="model", allow_stream_k=False,
+                allow_warp_spec=False, allow_split_k=False,
+            )["best_schedule"]
     elif family == "attention":
         sched = plan_attention_tiles(
             target, dtype, {
@@ -279,8 +286,8 @@ def synthesize_kernel_scaffold(
                 f"shared, {domain['physical']['shared_bytes_per_cta']} B available; "
                 f"{window['registers']} registers/thread requested, {window['register_limit']} available"
             )
-            if domain["backend"] == "triton" and domain["triton_unavailable_reason"]:
-                detail = domain["triton_unavailable_reason"]
+            if domain["backend"] != "model" and domain["unavailable_reason"]:
+                detail = domain["unavailable_reason"]
             reasons = f"{reasons}; {detail}" if reasons else detail
         elif family == "attention" and not reasons:
             reasons = "; ".join(sched["alerts"])
@@ -328,6 +335,7 @@ def synthesize_kernel_scaffold(
             code, report["cuda"] = _render_cuda_cute_scaffold(
                 family, target, bs, dtype=str(dtype), problem=sched["problem"],
                 warps=warps, epilogue=ep_ops, maxnreg=cap_regs, config_overrides=config_overrides,
+                matrix_example=matrix_example, requested_registers=requested,
             )
         except ValueError as exc:
             report.update(status="unplaced", reason=str(exc), estimate_scope=None, schedule_summary={})

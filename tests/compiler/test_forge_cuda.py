@@ -10,15 +10,63 @@ import pytest
 from proofline import (
     ConstraintIR,
     compile_constraints,
+    solve_gemm_schedule,
     synthesize_kernel_scaffold,
     use_config,
 )
 
 
+@pytest.mark.parametrize("price", [1, 4, 8])
+def test_cuda_fma_inverts_physical_storage_independently_of_traffic(price: int) -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {
+                "formats": {"fp32": {"storage_bytes": price}},
+                "architectures": {"sm90": {"max_smem_per_cta_kb": 2}},
+            }
+        },
+    )
+    args: dict[str, Any] = dict(device=target, dtype="fp32", backend="cuda")
+    report: dict[str, Any] = solve_gemm_schedule(
+        128, 128, 1024, inspect=(16, 16, 16, 3), **args
+    )
+    domain: dict[str, Any] = report["domain"]
+    assert domain["operand_bytes"] == 4 and domain["traffic_operand_bytes"] == price
+    assert domain["query"]["modes"] == ["data_parallel"]
+    assert domain["grain"] == [1, 1, 1]
+    assert domain["slice"]["stage_bytes"] == 2048
+    assert domain["slice"]["stages"] == [1]
+    assert domain["slice"]["max_warps"] == 8
+    assert not report["triton_autotune_configs"]
+    result: dict[str, Any] = synthesize_kernel_scaffold(
+        "gemm", target, dtype="fp32", backend="cuda", m=128, n=128, k=1024
+    )
+    best: dict[str, Any] = result["schedule_summary"]
+    assert result["status"] == "scheduled"
+    assert result["n_feasible"] == report["n_feasible"] > 0
+    assert best == report["best_schedule"]
+    assert best["shared_bytes"] == result["cuda"]["dynamic_shared_bytes"] <= 2048
+
+
+def test_portable_strip_allocates_scalar_accumulators_on_a_tmem_target() -> None:
+    report: dict[str, Any] = solve_gemm_schedule(
+        64, 32, 113, device="b200", dtype="bf16", backend="cuda", inspect=(8, 16, 4, 3)
+    )
+    point: dict[str, Any] = report["domain"]["slice"]
+    assert point["stage_bytes"] == (8 + 16) * 4 * 2
+    assert point["tmem_bytes"] == 0
+    assert point["stages"] == list(range(1, 30))
+    assert report["best_schedule"]["mma_instruction"] == "fma.rn.f32"
+    assert report["best_schedule"]["tmem_kb"] == 0
+
+
 def _narrow(threads: int) -> ConstraintIR:
     return compile_constraints(
         "h100",
-        config={"catalogs": {"architectures": {"sm90": {"max_threads_per_cta": threads}}}},
+        config={
+            "catalogs": {"architectures": {"sm90": {"max_threads_per_cta": threads}}}
+        },
     )
 
 
@@ -57,7 +105,9 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
     assert shared <= target.capacity().shared_bytes
     code: str = result["code"]
     assert "__maxnreg__(64)" in code and "__launch_bounds__" not in code
-    assert not any(token in code for token in ("wgmma", "setmaxnreg", "tcgen05", "CUtensorMap"))
+    assert not any(
+        token in code for token in ("wgmma", "setmaxnreg", "tcgen05", "CUtensorMap")
+    )
     assert f"THREADS = {threads}" in code
     assert "cudaTriggerProgrammaticLaunchCompletion" in code
 
@@ -76,15 +126,25 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
         _cuda_value,
     )
 
-    storage = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[dtype]
+    storage = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}[
+        dtype
+    ]
     assert _cuda_image(code, 90, storage, 0).startswith(b"\x7fELF")
     if not torch.cuda.is_available() or torch.version.hip:
         return
     major, minor = torch.cuda.get_device_capability()
     image: bytearray = _cuda_image(code, 10 * major + minor, storage, 0)
     driver = _cuda_driver()
-    left = (torch.arange(batch * m * k, device="cuda") % 7 - 3).reshape(batch, m, k).to(storage)
-    right = (torch.arange(batch * k * n, device="cuda") % 5 - 2).reshape(batch, k, n).to(storage)
+    left = (
+        (torch.arange(batch * m * k, device="cuda") % 7 - 3)
+        .reshape(batch, m, k)
+        .to(storage)
+    )
+    right = (
+        (torch.arange(batch * k * n, device="cuda") % 5 - 2)
+        .reshape(batch, k, n)
+        .to(storage)
+    )
     output = left.new_empty((batch, m, n))
     module = _cuda_value(driver.cuModuleLoadData(image), "load module")
     try:
@@ -92,7 +152,9 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
             driver.cuModuleGetFunction(module, abi["symbol"].encode()), "resolve kernel"
         )
         regs: int = _cuda_value(
-            driver.cuFuncGetAttribute(driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS, fn),
+            driver.cuFuncGetAttribute(
+                driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_NUM_REGS, fn
+            ),
             "read register use",
         )
         assert regs <= result["maxnreg"] == 64

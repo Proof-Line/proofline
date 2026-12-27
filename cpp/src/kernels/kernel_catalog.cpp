@@ -106,6 +106,19 @@ gemm_target(
         && device.channels.contains("supports_fp8")
         && !profile.supports("supports_fp8"))
         restriction = "Target disables FP8 execution";
+    std::string cuda_restriction;
+    if (arch.vendor != "nvidia" || constraints.limits().warp_size != 32)
+        cuda_restriction = "CUDA requires an NVIDIA target with 32-lane warps";
+    else if (canonical != "fp32" && canonical != "fp16" && canonical != "bf16")
+        cuda_restriction = "No portable CUDA FMA pointer type for " + canonical;
+    else if (
+        instruction.eligibility == resources::Eligibility::Unsupported
+        || (device.channels.contains("supports_" + canonical)
+            && !profile.supports("supports_" + canonical))
+    )
+        cuda_restriction = "unsupported CUDA product instruction for " + canonical;
+    else
+        cuda_restriction = target_restriction(profile, {.min_sm = 0});
     const double cache_rate = profile.cache_bandwidth() > 0
                                   ? profile.cache_bandwidth()
                                   : profile.bandwidth() * fallback_l2_bw_ratio;
@@ -134,7 +147,8 @@ gemm_target(
                                          : std::numeric_limits<double>::infinity(),
         std::move(restriction),
         instruction.eligibility == resources::Eligibility::Native
-            || instruction.eligibility == resources::Eligibility::Dequantize
+            || instruction.eligibility == resources::Eligibility::Dequantize,
+        std::move(cuda_restriction)
     };
 }
 
