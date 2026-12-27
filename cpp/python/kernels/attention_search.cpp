@@ -1,4 +1,5 @@
 #include "proofline/kernels/attention_search.hpp"
+#include "proofline/kernels/codegen.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -7,6 +8,24 @@ namespace py = pybind11;
 
 namespace {
 using namespace proofline::kernels;
+using Layouts = std::vector<std::tuple<AttentionCount, double, double, bool>>;
+
+std::vector<AttentionLayout>
+lower(const Layouts& layouts) {
+    std::vector<AttentionLayout> result;
+    result.reserve(layouts.size());
+    for (const auto& [columns, key, value, aligned] : layouts)
+        result.push_back({columns, key, value, aligned});
+    return result;
+}
+
+py::list
+present(const std::vector<AttentionShape>& shapes) {
+    py::list result;
+    for (const AttentionShape& s : shapes)
+        result.append(py::make_tuple(s.rows, s.columns, s.split, s.packed));
+    return result;
+}
 
 py::dict
 allocation(const AttentionAllocation& a) {
@@ -43,7 +62,39 @@ present(const AttentionPlan& plan) {
         rejected.append(
             py::make_tuple(static_cast<std::size_t>(r.limit), allocation(r.allocation))
         );
-    return py::make_tuple(plan.attempted, plan.feasible, plan.rejected, rejected, choices);
+    using namespace pybind11::literals;
+    py::list windows;
+    for (const AttentionWindow& window : plan.domain.windows) {
+        py::list warps, registers;
+        for (const AttentionTeam& team : window.teams) {
+            warps.append(team.warps);
+            registers.append(team.registers);
+        }
+        windows.append(
+            py::dict(
+                "Br"_a = window.rows,
+                "Bc"_a = window.columns,
+                "gqa_packed_heads"_a = window.packed,
+                "fixed_shared_bytes"_a = window.fixed_shared_bytes,
+                "stage_bytes"_a = window.stage_bytes,
+                "storage_stages"_a = window.storage_stages,
+                "warps"_a = warps,
+                "registers"_a = registers,
+                "max_split_kv"_a = window.max_split_kv,
+                "max_stages"_a = window.max_stages,
+                "launches"_a = window.launches
+            )
+        );
+    }
+    const py::dict domain(
+        "warps"_a = plan.domain.warps,
+        "max_stages"_a = plan.domain.max_stages,
+        "shared_bytes_per_cta"_a = plan.domain.capacity.shared_bytes,
+        "max_warps_per_cta"_a = plan.domain.capacity.warps,
+        "occupancy_supported"_a = plan.domain.capacity.supported,
+        "windows"_a = windows
+    );
+    return py::make_tuple(plan.attempted, plan.feasible, plan.rejected, rejected, choices, domain);
 }
 } // namespace
 
@@ -51,6 +102,7 @@ void
 bind_attention_search(py::module_& module) {
     using namespace proofline::kernels;
     using Axis = std::vector<AttentionCount>;
+    module.def("emitted_element_bytes", &emitted_element_bytes);
     module.def(
         "shapes",
         [](const std::vector<std::pair<AttentionCount, double>>& rows,
@@ -79,10 +131,7 @@ bind_attention_search(py::module_& module) {
             };
             for (const auto& [height, blocks] : rows)
                 grid.rows.push_back({height, blocks});
-            py::list shapes;
-            for (const AttentionShape& s : attention_shapes(grid))
-                shapes.append(py::make_tuple(s.rows, s.columns, s.split, s.packed));
-            return shapes;
+            return present(attention_shapes(grid));
         }
     );
     py::class_<AttentionTasks>(module, "Tasks")
@@ -123,6 +172,12 @@ bind_attention_search(py::module_& module) {
                         py::object launch,
                         py::object work) {
                 const bool paged = work.attr("paged").cast<bool>();
+                std::optional<AttentionOperands> triton;
+                const py::object physical = launch.attr("triton");
+                if (!physical.is_none()) {
+                    const auto [width, bytes] = physical.cast<std::pair<double, double>>();
+                    triton = AttentionOperands{width, width, bytes, bytes};
+                }
                 const AttentionDomain domain{
                     launch.attr("warps").cast<Axis>(),
                     launch.attr("stages").cast<Axis>(),
@@ -135,7 +190,10 @@ bind_attention_search(py::module_& module) {
                     policy.attr("kv_reload_fraction").cast<double>(),
                     policy.attr("query_cache_fraction").cast<double>(),
                     paged ? policy.attr("aligned_page_factor").cast<double>() : 1.,
-                    paged ? policy.attr("unaligned_page_factor").cast<double>() : 1.
+                    paged ? policy.attr("unaligned_page_factor").cast<double>() : 1.,
+                    launch.attr("atom_k").cast<occupancy::Count>(),
+                    launch.attr("async_copy").cast<bool>(),
+                    launch.attr("derived_geometry").cast<bool>()
                 };
                 return AttentionSearch{
                     machine,
@@ -154,8 +212,64 @@ bind_attention_search(py::module_& module) {
                     work.attr("compulsory_kv").cast<double>(),
                     work.attr("output_bytes").cast<double>(),
                     work.attr("floor").cast<double>(),
+                    triton,
+                    launch.attr("workspace_bytes").cast<double>(),
                 };
             })
+        )
+        .def(
+            "axes",
+            [](const AttentionSearch& request,
+               py::object batch,
+               const Axis& rows,
+               const Axis& columns) {
+                const AttentionAxes axes = attention_axes(
+                    request,
+                    batch.attr("queries").cast<double>(),
+                    batch.attr("keys").cast<double>(),
+                    batch.attr("group_heads").cast<double>(),
+                    batch.attr("decode").cast<bool>(),
+                    rows,
+                    columns
+                );
+                return py::make_tuple(axes.rows, axes.columns, axes.minimum_unpadded_shared_bytes);
+            }
+        )
+        .def(
+            "shapes",
+            [](const AttentionSearch& request,
+               py::object batch,
+               const std::vector<std::pair<AttentionCount, double>>& rows,
+               const Axis& splits,
+               const Layouts& layouts,
+               py::object policy) {
+                AttentionGrid grid{
+                    {},
+                    {},
+                    splits,
+                    batch.attr("queries").cast<double>(),
+                    batch.attr("keys").cast<double>(),
+                    batch.attr("group_heads").cast<double>(),
+                    batch.attr("batch_kv_heads").cast<double>(),
+                    policy.attr("max_split_waves").cast<double>() * request.machine.processors,
+                    policy.attr("oversize_floor").cast<double>(),
+                    policy.attr("oversize_multiple").cast<double>(),
+                    batch.attr("decode").cast<bool>(),
+                    batch.attr("causal").cast<bool>()
+                };
+                for (const auto& [height, blocks] : rows) {
+                    // The clipped tail survives even when Q exceeds 64 bits.
+                    const auto tail =
+                        batch.attr("queries").attr("__mod__")(height).cast<AttentionCount>();
+                    grid.rows.push_back(
+                        {height, blocks, (blocks - 1.) * height + (tail ? tail : height)}
+                    );
+                }
+                const std::vector<AttentionLayout> native_layouts = lower(layouts);
+                for (const AttentionLayout& layout : native_layouts)
+                    grid.columns.push_back(layout.columns);
+                return present(attention_shapes(request, grid, native_layouts));
+            }
         )
         .def(
             "schedule",
@@ -163,7 +277,7 @@ bind_attention_search(py::module_& module) {
                py::object batch,
                const Axis& rows,
                const Axis& splits,
-               const std::vector<std::tuple<AttentionCount, double, double, bool>>& layouts,
+               const Layouts& layouts,
                py::object policy,
                std::size_t top_k) -> py::object {
                 const AttentionExtent extent{
@@ -180,13 +294,11 @@ bind_attention_search(py::module_& module) {
                     extent,
                     rows,
                     splits,
-                    {},
+                    lower(layouts),
                     policy.attr("max_split_waves").cast<double>() * extent.processors,
                     policy.attr("oversize_floor").cast<double>(),
                     policy.attr("oversize_multiple").cast<double>()
                 };
-                for (const auto& [columns, key, value, aligned] : layouts)
-                    geometry.layouts.push_back({columns, key, value, aligned});
                 std::optional<AttentionSchedule> result;
                 {
                     py::gil_scoped_release release;
@@ -194,12 +306,7 @@ bind_attention_search(py::module_& module) {
                 }
                 if (!result)
                     return py::none();
-                py::list shapes;
-                for (const AttentionShape& shape : result->shapes)
-                    shapes.append(
-                        py::make_tuple(shape.rows, shape.columns, shape.split, shape.packed)
-                    );
-                return py::make_tuple(shapes, present(result->plan));
+                return py::make_tuple(present(result->shapes), present(result->plan));
             }
         )
         .def(

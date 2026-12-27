@@ -83,6 +83,26 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
 
 AttentionSchedule
 builtin_attention(const resources::ConstraintIR& constraints, const AttentionProblem& p) {
+    return builtin_attention(constraints, p, nongemm::AxisPolicy::Catalog);
+}
+
+AttentionSchedule
+builtin_attention(
+    const resources::ResourceProfile& profile,
+    const AttentionProblem& p,
+    nongemm::AxisPolicy selection
+) {
+    return builtin_attention(resources::ConstraintIR(profile), p, selection);
+}
+
+AttentionSchedule
+builtin_attention(
+    const resources::ConstraintIR& constraints,
+    const AttentionProblem& p,
+    nongemm::AxisPolicy selection
+) {
+    const AttentionPolicy& policy =
+        selection == nongemm::AxisPolicy::Legacy ? legacy_attention : catalog_attention;
     const bool latent = p.mla_kv_lora_rank.has_value();
     const Count kv_heads = latent ? 1 : p.num_kv_heads.value_or(p.num_q_heads);
     constexpr Count maximum = std::numeric_limits<Count>::max();
@@ -115,6 +135,9 @@ builtin_attention(const resources::ConstraintIR& constraints, const AttentionPro
     const bool decode = p.q_len <= policy.decode_max_rows;
     const bool async = target.architecture.has_tma || target.architecture.has_cp_async;
     const bool grouped = target.architecture.has_wgmma;
+    const auto& rows = decode ? policy.decode_rows : policy.rows;
+    const auto& columns = decode ? policy.decode_columns : policy.columns;
+    const auto& splits = decode ? policy.decode_splits : policy.splits;
     const AttentionDomain domain{
         decode && !grouped ? policy.decode_warps : policy.warps,
         async ? policy.async_stages : policy.sync_stages,
@@ -127,7 +150,10 @@ builtin_attention(const resources::ConstraintIR& constraints, const AttentionPro
         policy.kv_reload_fraction,
         policy.query_cache_fraction,
         p.paged_kv_block_size ? policy.aligned_page_factor : 1.,
-        p.paged_kv_block_size ? policy.unaligned_page_factor : 1.
+        p.paged_kv_block_size ? policy.unaligned_page_factor : 1.,
+        constraints.instruction(p.dtype.empty() ? builtin_kernel_dtype() : p.dtype).atom.k,
+        async,
+        rows.empty() || columns.empty() || splits.empty()
     };
 
     // The logical causal mask is suffix-aligned; empty query rows write
@@ -162,8 +188,12 @@ builtin_attention(const resources::ConstraintIR& constraints, const AttentionPro
         pairs,
         kv,
         output,
-        minimum
+        minimum,
+        {},
+        constraints.profile().usable_vram_bytes()
     };
+    const AttentionAxes axes =
+        attention_axes(request, p.q_len, p.kv_len, p.num_q_heads / kv_heads, decode, rows, columns);
     const AttentionGeometry geometry{
         {p.q_len,
          p.kv_len,
@@ -173,16 +203,9 @@ builtin_attention(const resources::ConstraintIR& constraints, const AttentionPro
          static_cast<Count>(m.processors),
          p.causal,
          decode},
-        decode ? policy.decode_rows : policy.rows,
-        decode ? policy.decode_splits : policy.splits,
-        layouts(
-            target,
-            p,
-            width,
-            value,
-            static_cast<Count>(kv_bytes),
-            decode ? policy.decode_columns : policy.columns
-        ),
+        axes.rows,
+        splits,
+        layouts(target, p, width, value, static_cast<Count>(kv_bytes), axes.columns),
         m.processors * policy.max_split_waves,
         policy.oversize_floor,
         policy.oversize_multiple

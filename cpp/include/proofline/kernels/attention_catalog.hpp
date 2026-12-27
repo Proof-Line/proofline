@@ -23,4 +23,14 @@ struct AttentionProblem {
 builtin_attention(const resources::ConstraintIR& constraints, const AttentionProblem& problem);
 [[nodiscard]] AttentionSchedule
 builtin_attention(const resources::ResourceProfile& profile, const AttentionProblem& problem);
+[[nodiscard]] AttentionSchedule builtin_attention(
+    const resources::ConstraintIR& constraints,
+    const AttentionProblem& problem,
+    nongemm::AxisPolicy policy
+);
+[[nodiscard]] AttentionSchedule builtin_attention(
+    const resources::ResourceProfile& profile,
+    const AttentionProblem& problem,
+    nongemm::AxisPolicy policy
+);
 } // namespace proofline::kernels

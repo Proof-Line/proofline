@@ -71,6 +71,46 @@ main() {
     assert(schedule && schedule->shapes.size() == 2);
     assert(schedule->plan.attempted == 8 && schedule->plan.feasible == 4);
     assert(schedule->plan.choices.size() == 2);
+
+    // At 5000 B, Q + P + barrier costs 1280 B for Bc=16. The 1024 B
+    // K/V panel fits three times. Four panels split into 1..4 shards
+    // give useful depths 3,2,2,1. Bc=32 fits just one stage and has two
+    // shards; the two dots occupy at most 2 and 4 warps respectively.
+    AttentionSearch physical = request;
+    physical.domain.warps.clear();
+    physical.domain.stages.clear();
+    physical.domain.async_copy = true;
+    const AttentionAxes axes = attention_axes(physical, 1, 64, 8, true);
+    assert((axes.rows == std::vector<AttentionCount>{16}));
+    assert((axes.columns == std::vector<AttentionCount>{16, 32}));
+    const AttentionGeometry derived{
+        geometry.extent,
+        axes.rows,
+        {},
+        {{16, 0., 0., true}, {32, 0., 0., true}},
+        12.,
+        32.,
+        2.
+    };
+    const auto full = schedule_attention(physical, derived, 32).value();
+    assert(full.shapes.size() == 6 && full.shapes[2].split == 3);
+    assert(full.plan.feasible == (3 + 2 + 2 + 1) * 2 + 2 * 3);
+    assert(full.plan.attempted == full.plan.feasible && full.plan.domain.max_stages == 3);
+
+    // The CTA cap remains 5000 B. A smaller SM after reservation leaves
+    // only 2816 B, dropping Bc=32 and the deeper Bc=16 pipelines together.
+    physical.limits.smem_per_sm = 3072.;
+    physical.limits.smem_reservation = 256;
+    const AttentionAxes narrow = attention_axes(physical, 1, 64, 8, true);
+    assert((narrow.columns == std::vector<AttentionCount>{16}));
+    const auto tight = schedule_attention(physical, derived, 32).value();
+    assert(tight.shapes.size() == 4 && tight.plan.feasible == 8);
+    assert(tight.plan.domain.capacity.shared_bytes == 2816 && tight.plan.domain.max_stages == 1);
+    physical.register_cap = 40;
+    const auto registers = schedule_attention(physical, derived, 32).value();
+    assert(registers.plan.feasible == 4);
+    for (const AttentionChoice& choice : registers.plan.choices)
+        assert(choice.allocation.warps == 2);
     const auto wide_result = schedule_attention(
         request,
         AttentionGeometry{

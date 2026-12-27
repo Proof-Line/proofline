@@ -75,6 +75,11 @@ class LaunchDomain:
     l2_bytes: float
     register_cap: int
     overlap: bool
+    atom_k: int
+    async_copy: bool
+    derived_geometry: bool
+    triton: tuple[int, int] | None = None
+    workspace_bytes: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)

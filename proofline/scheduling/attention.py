@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+import sys
+from typing import Any, Literal
 
-from proofline._native import attention_search, nongemm, occupancy
+from proofline._native import attention_search, codegen, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline.hardware.arch_specs import (
@@ -38,7 +39,7 @@ from proofline.scheduling.non_gemm_common import (
     _strip_private,
     _validate_device_numbers,
 )
-from proofline.scheduling.nongemm_policy import Attention, resolve_policy
+from proofline.scheduling.nongemm_policy import Attention, explicit, resolve_policy
 
 
 def _audit_smem_matrix_layout(rows: int, cols: int, elem_bytes: int, dev: GPU) -> dict[str, Any]:
@@ -110,9 +111,12 @@ def solve_attention_schedule(
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str = "attention",
+    backend: Literal["model", "triton"] = "model",
 ) -> dict[str, Any]:
     """Competitively search FlashAttention / GQA / MLA / FlashDecoding tile & split-KV schedules."""
     defaults: ScheduleDefaults = ScheduleDefaults()
+    if backend not in ("model", "triton"):
+        raise ValueError("attention backend must be 'model' or 'triton'")
     num_kv_heads = defaults.optional("kv_heads", num_kv_heads)
     v_head_dim = defaults.optional("v_head_dim", v_head_dim)
     mla_kv_lora_rank = defaults.optional("mla_rank", mla_kv_lora_rank)
@@ -179,6 +183,7 @@ def solve_attention_schedule(
         top_k_i,
         max_regs_i,
         tgt_str,
+        backend,
     )
 
 
@@ -203,12 +208,27 @@ def _solve_attention_schedule_impl(
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
+    backend: Literal["model", "triton"],
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()
     limits: occupancy.Limits = ir.limits
     dk: str = ir.canonical_format(spelling)
     kv_dk: str = ir.canonical_format(kv_dtype) if kv_dtype is not None else dk
+    atom_k: int = ir.instruction(spelling)["atom"][2]
+    emitted: tuple[int, int] | None = None
+    restriction: str = ""
+    if backend == "triton":
+        if mla_rank_i or page_blk_i or d_qk != d_v or dk != kv_dk:
+            raise ValueError("Triton attention requires dense Q, K and V with equal head widths and dtype")
+        physical_bytes: int = attention_search.emitted_element_bytes(dk)
+        if not physical_bytes:
+            raise ValueError(f"No direct Triton attention pointer type for {dk}")
+        restriction = codegen.fx_target_restriction(
+            ir, dk, True, dk == "tf32", dk == "fp8" and ir.profile.vendor.lower() == "nvidia"
+        )
+        minimum: int = max(atom_k, 32 if physical_bytes == 1 else 16)
+        emitted = (1 << (max(minimum, d_qk) - 1).bit_length(), physical_bytes)
     b_q: float = _safe_float(ir.profile.storage_bytes(dk), "b_q")
     b_kv: float = _safe_float(ir.profile.storage_bytes(kv_dk), "b_kv")
     if b_q < 1.0 or b_kv < 1.0:
@@ -249,43 +269,30 @@ def _solve_attention_schedule_impl(
     q_comp_total: float = _safe_fsum([q_compulsory_bytes, kv_comp_bytes, o_bytes], "q_comp_total")
     t_lb_s: float = max(total_mma_flops / f_tc, base_exp2_ops / f_sfu, q_comp_total / bw, tau_g_s)
 
-    if is_decode:
-        br_opts: tuple[int, ...] = policy.decode_rows
-        bc_opts: tuple[int, ...] = policy.decode_columns
-        warp_opts: tuple[int, ...] = policy.warps if cap.has_wgmma else policy.decode_warps
-        split_opts: tuple[int, ...] = policy.decode_splits
-    else:
-        br_opts = policy.rows
-        bc_opts = policy.columns
-        warp_opts = policy.warps
-        split_opts = policy.splits
-
-    stage_opts: tuple[int, ...] = (
-        policy.async_stages if (cap.has_cp_async or cap.has_tma) else policy.sync_stages
-    )
+    async_copy: bool = cap.has_cp_async or cap.has_tma
+    inputs: dict[str, tuple[int, ...]] = {
+        "rows": explicit(policy.decode_rows if is_decode else policy.rows),
+        "columns": explicit(policy.decode_columns if is_decode else policy.columns),
+        "splits": explicit(policy.decode_splits if is_decode else policy.splits),
+        "warps": explicit(policy.decode_warps if is_decode and not cap.has_wgmma else policy.warps),
+        "stages": explicit(policy.async_stages if async_copy else policy.sync_stages),
+    }
     can_overlap_sfu_hw: bool = bool(cap.has_wgmma or cap.has_tcgen05)
-
-    # Pre-cache independent K and V SMEM bank-conflict audits OUTSIDE the 5-deep loop!
-    k_cols: int = (mla_rank_i + mla_rope_i) if mla_rank_i is not None else d_qk
-    v_cols: int = d_v
-    b_kv_i: int = round(b_kv)
-    k_bank_cache: dict[int, dict[str, Any]] = {}
-    v_bank_cache: dict[int, dict[str, Any]] = {}
-    for bc in bc_opts:
-        k_bank_cache[bc] = _audit_smem_matrix_layout(bc, k_cols, b_kv_i, dev)
-        if mla_rank_i is not None or v_cols == k_cols:
-            v_bank_cache[bc] = k_bank_cache[bc]
-        else:
-            v_bank_cache[bc] = _audit_smem_matrix_layout(bc, v_cols, b_kv_i, dev)
-
     batch: AttentionBatch = AttentionBatch(
         ql_i, kvl_i, d_qk, b_i * hq_i, b_i * hkv_i, gqa_group, n_sm, causal_b, is_decode, page_blk_i
     )
-    barrier: int = (
-        policy.async_barrier_bytes if cap.has_tma or cap.has_cp_async else policy.sync_barrier_bytes
-    )
     launch: LaunchDomain = LaunchDomain(
-        warp_opts, stage_opts, barrier, l2_b, max_regs_i, can_overlap_sfu_hw
+        inputs["warps"],
+        inputs["stages"],
+        policy.async_barrier_bytes if async_copy else policy.sync_barrier_bytes,
+        l2_b,
+        max_regs_i,
+        can_overlap_sfu_hw,
+        atom_k,
+        async_copy,
+        not (inputs["rows"] and inputs["columns"] and inputs["splits"]),
+        emitted,
+        ir.profile.usable_vram_bytes(),
     )
     work: AttentionWork = AttentionWork(
         query_width=d_qk,
@@ -303,6 +310,21 @@ def _solve_attention_schedule_impl(
     request: attention_search.Search = attention_search.Search(
         machine, limits, policy, launch, work
     )
+    br_opts, bc_opts, minimum_bytes = request.axes(batch, inputs["rows"], inputs["columns"])
+    if restriction:
+        br_opts, bc_opts = [], []
+    # The physical envelope bounds bank audits. Padded K/V storage then
+    # determines the precise stage interval for each tile and KV shard.
+    k_cols: int = emitted[0] if emitted else d_qk
+    b_kv_i: int = emitted[1] if emitted else round(b_kv)
+    k_bank_cache: dict[int, dict[str, Any]] = {}
+    v_bank_cache: dict[int, dict[str, Any]] = {}
+    for bc in bc_opts:
+        k_bank_cache[bc] = _audit_smem_matrix_layout(bc, k_cols, b_kv_i, dev)
+        if mla_rank_i is not None or d_v == d_qk:
+            v_bank_cache[bc] = k_bank_cache[bc]
+        else:
+            v_bank_cache[bc] = _audit_smem_matrix_layout(bc, d_v, b_kv_i, dev)
     layouts: list[tuple[int, int, int, bool]] = [
         (
             bc,
@@ -312,7 +334,7 @@ def _solve_attention_schedule_impl(
         )
         for bc in bc_opts
     ]
-    limit: int = min(top_k_i, len(br_opts) * len(bc_opts) * len(split_opts) * len(warp_opts))
+    limit: int = min(top_k_i, sys.maxsize)
 
     def describe(shape: tuple[int, int, int, int]) -> Tile:
         return Tile(
@@ -320,26 +342,20 @@ def _solve_attention_schedule_impl(
         )
 
     result: tuple[list[tuple[int, int, int, int]], attention_search.Plan] | None = (
-        request.schedule(batch, br_opts, split_opts, layouts, policy, limit)
-        if batch.fits_word() and (not causal_b or min(ql_i, kvl_i) <= min(br_opts) * 4096)
+        request.schedule(batch, br_opts, inputs["splits"], layouts, policy, limit)
+        if batch.fits_word()
         else None
     )
     if result is None:
         # Count blocks in the arbitrary-width input domain before projecting rates
         # to binary64: subtracting rounded lengths would lose the final active block.
         masked: int = max(0, ql_i - kvl_i) if causal_b else 0
-        shapes: list[tuple[int, int, int, int]] = attention_search.shapes(
+        shapes: list[tuple[int, int, int, int]] = request.shapes(
+            batch,
             [(br, _ceil_div(ql_i, br) - masked // br) for br in br_opts],
-            bc_opts,
-            split_opts,
-            ql_i,
-            kvl_i,
-            gqa_group,
-            b_i * hkv_i,
-            n_sm * policy.max_split_waves,
-            policy.oversize_floor,
-            policy.oversize_multiple,
-            is_decode,
+            inputs["splits"],
+            layouts,
+            policy,
         )
         facts: list[attention_search.Population] = [
             describe(shape).wide_population(batch) for shape in shapes
@@ -347,7 +363,27 @@ def _solve_attention_schedule_impl(
         plan: attention_search.Plan = request.search(facts, limit)
     else:
         shapes, plan = result
-    attempted, n_feasible, histogram, failures, choices = plan
+    attempted, n_feasible, histogram, failures, choices, domain = plan
+    domain.update(
+        backend=backend,
+        derived=[name for name, axis in inputs.items() if not axis],
+        rows=br_opts,
+        columns=bc_opts,
+        splits=list(dict.fromkeys(shape[2] for shape in shapes)),
+        stages=list(inputs["stages"]) if inputs["stages"] else "derive",
+        async_copy=async_copy,
+        max_regs_per_thread=max_regs_i,
+        max_split_waves=policy.max_split_waves,
+        minimum_unpadded_shared_bytes=minimum_bytes,
+        workspace_capacity_bytes=launch.workspace_bytes if launch.workspace_bytes > 0 else None,
+        n_shapes=len(shapes),
+    )
+    if emitted:
+        domain.update(
+            padded_head_dim=emitted[0],
+            operand_bytes=emitted[1],
+            triton_unavailable_reason=restriction,
+        )
 
     buckets: tuple[str, ...] = (
         "register_cap_exceeded",
@@ -391,6 +427,24 @@ def _solve_attention_schedule_impl(
     t_lb_us: float = t_lb_s * 1e6
 
     alerts: list[str] = []
+    if best is None and not rejected:
+        available: int = domain["shared_bytes_per_cta"]
+        if restriction:
+            alerts.append(restriction)
+        elif minimum_bytes > available:
+            alerts.append(
+                f"The minimum attention tile needs at least {minimum_bytes:g} B shared "
+                f"before bank padding; the target provides {available} B per CTA."
+            )
+        elif not domain["warps"]:
+            alerts.append(
+                f"The selected warp teams exceed the {domain['max_warps_per_cta']}-warp CTA limit."
+            )
+        else:
+            alerts.append(
+                f"The selected tiles exhaust the launch domain with {max_regs_i} registers/thread "
+                f"({policy.register_reserve} reserved) and {available} B shared per CTA."
+            )
     if best is not None:
         if best["_raw_sfu_ratio"] >= policy.sfu_alert:
             alerts.append(
@@ -472,6 +526,7 @@ def _solve_attention_schedule_impl(
             dev, best["num_stages"] if best else 2, op_family="attention"
         ) or ir.instruction(spelling)["instruction_family"],
         "n_candidates_evaluated": attempted,
+        "domain": domain,
         "n_feasible": n_feasible,
         "rejection_histogram": rej_hist,
         "best_schedule": _strip_private(best) if best else None,
