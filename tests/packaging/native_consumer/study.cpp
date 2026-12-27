@@ -78,6 +78,27 @@ main(int argc, char** argv) {
         || !projection.origins().contains("ir_decode"))
         return 11;
 
+    // A second offer reuses the linked workload and the resolved ISA.
+    // Only the available memory bandwidth changes.
+    const resources::ConstraintIR contended = resources::residual(
+        environment, {1., 1., 1., .5, 1., 1., 0., 0., 0., false}
+    );
+    if (contended.profile().bandwidth() != environment.profile().bandwidth() / 2.
+        || contended.canonical_format("awq") != "w4a16")
+        return 12;
+    const std::vector<application::semantic_cost::Offer> offers{
+        {offer, "dedicated", std::string("w4a16")},
+        {{contended, 1, 2.8}, "shared", std::string("w4a16")}
+    };
+    const performance::ResourceStudy comparison(
+        application::semantic_cost::bind({}, offers, &projection)
+    );
+    const performance::StudyResult sweep = comparison.solve();
+    const auto slot = sweep.layout().slot("latency_s").value();
+    if (sweep.points().feasible != 2
+        || sweep.points().rows[0].frame.at(slot) >= sweep.points().rows[1].frame.at(slot))
+        return 13;
+
     // Slots: x, one, x+1, relu(x+1), relu(x+1)*x.
     using kernels::Op;
     const kernels::KernelProgram region{

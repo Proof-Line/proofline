@@ -165,6 +165,14 @@ bind_serving_ir(py::module_& module) {
             py::arg("new_tokens") = py::none(),
             py::call_guard<py::gil_scoped_release>()
         )
+        .def(
+            "encoding",
+            [](const Model& model,
+               const resources::ConstraintIR& target,
+               const planning::deployment::Encoding& spec) {
+                return planning::deployment::resolve_encoding(target, spec, model.decoder());
+            }
+        )
         .def("offer", &Model::offer);
 
     module.def(

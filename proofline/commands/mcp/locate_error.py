@@ -13,7 +13,7 @@ from proofline.commands.mcp.arguments import (
     _req_strict_int,
 )
 from proofline.commands.mcp.schema import _BACKEND_RE, _INT64_MAX, _b, _i, _n, _ns, _s
-from proofline.commands.runtime import pair_fields, pair_schema, wire_pair
+from proofline.commands.runtime import pair_fields, pair_schema, run_pair, wire_pair
 from proofline.config import effective_settings
 
 
@@ -44,13 +44,6 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.commands.verbs.random_state import (
-        _isolated_rng_context_for_autoloop,
-        _seed_all_rngs_for_init,
-    )
-    from proofline.experiments.error_locator import locate_operator_error
-
     policy: dict[str, Any] = effective_settings("locate_error")
 
     pair = wire_pair(args)
@@ -67,37 +60,14 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     )
     backend_v = _opt_backend(args)
     ptx_e = _opt_raw_str(args, "ptx_source")
-    if pair is not None:
-        from proofline.experiments.semantic import locate_error_ir
-
-        return locate_error_ir(
-            **pair,
-            dtype=dtype_s,
-            backend=backend_v,
-            seed=seed_raw,
-            eval_mode=eval_m,
-            rtol=rtol_v,
-            atol=atol_v,
-            ptx_source=ptx_e,
-        )
-    base_spec = _req_nonempty_str(args, "baseline")
-    cand_spec = _req_nonempty_str(args, "candidate")
-    inp_s = _req_nonempty_str(args, "input_spec")
-    with _isolated_rng_context_for_autoloop(seed_raw):
-        inp = parse_input_spec(inp_s, default_dtype=dtype_s)
-        _seed_all_rngs_for_init(seed_raw)
-        _lb, bmod = _instantiate_model(base_spec, meta_init=False)
-        _seed_all_rngs_for_init(seed_raw)
-        _lc, cmod = _instantiate_model(cand_spec, meta_init=False)
-        return locate_operator_error(
-            bmod,
-            cmod,
-            inp,
-            dtype=dtype_s,
-            backend=backend_v,
-            rtol=rtol_v,
-            atol=atol_v,
-            eval_mode=eval_m,
-            seed=seed_raw,
-            ptx_source=ptx_e,
-        )
+    return run_pair(
+        "locate_error",
+        **pair,
+        dtype=dtype_s,
+        backend=backend_v,
+        seed=seed_raw,
+        eval_mode=eval_m,
+        rtol=rtol_v,
+        atol=atol_v,
+        ptx_source=ptx_e,
+    )

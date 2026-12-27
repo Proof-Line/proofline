@@ -14,7 +14,6 @@ from proofline.commands.kernel_inputs import (
     cli_kernel_options,
     cli_subject,
     routing_counts,
-    run_forge,
 )
 from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
@@ -35,8 +34,10 @@ from proofline.commands.verbs.schedule import (
 )
 from proofline.config import effective_settings, use_config
 from proofline.host.analysis import _parse_single_gpu_spec
+from proofline.host.kernels import forge_ir
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -196,19 +197,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _cmd_forge(argv: list[str]) -> None:
     from proofline.hardware.constraints import host_configuration
-    from proofline.hardware.devices import DeviceSelection
 
     a: argparse.Namespace = _parse_args(argv)
     with use_config(host_configuration(a.constraints)):
-        gpu: GPU = (
-            DeviceSelection.resolve(a.constraints).gpu
-            if a.constraints is not None
-            else _parse_single_gpu_spec(a.gpu, command=f"forge {a.forge_action}")
+        target: GPU | ConstraintIR = a.constraints or _parse_single_gpu_spec(
+            a.gpu, command=f"forge {a.forge_action}"
         )
-        _forge(a, gpu)
+        _forge(a, target)
 
 
-def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
+def _forge(a: argparse.Namespace, target: GPU | ConstraintIR) -> None:
     from proofline.compiler.kernel_forge import format_forge_report
 
     subject = cli_subject(a)
@@ -218,7 +216,7 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
             params = cli_kernel_options(a, params)
             if a.forge_action in ("launch", "iterate") and a.dtype is not None:
                 params["dtype"] = a.dtype
-        return run_forge(subject, a.constraints or gpu_o, a.forge_action, **params)
+        return forge_ir(subject, target, a.forge_action, **params)
 
     rep: dict[str, Any]
     if a.forge_action == "launch":
@@ -275,8 +273,8 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
                 fh.write(str(rep["code"]))
     elif a.forge_action == "fx-codegen":
         from proofline.compiler.fx_triton_codegen import (
+            LiveModule,
             format_fx_codegen_report,
-            lower_fx_module_to_triton,
         )
         from proofline.host.models import _instantiate_model
 
@@ -295,9 +293,8 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
             if subject is None:
                 _lbl, mod = _instantiate_model(a.target, meta_init=False)
                 ex_in: Any = _materialize_fx_cli_inputs(a.input)
-                rep = lower_fx_module_to_triton(mod, ex_in, a.constraints or gpu_o, **options)
-            else:
-                rep = query(**options)
+                options["live"] = LiveModule(mod, ex_in)
+            rep = query(**options)
             if out_p_fx is not None:
                 parent = os.path.dirname(out_p_fx)
                 if parent:

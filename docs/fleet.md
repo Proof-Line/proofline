@@ -106,6 +106,46 @@ batches yield an empty frontier and explain the required extent. A symbolic
 uses of one matrix share one frozen allocation and one adapter pair, while
 each call contributes its own weight reads at `--base-quant` precision.
 
+### What a live or saved plan prices
+
+The CLI, MCP, SDK and standalone planners use the same estimates. A preset
+or `LLMConfig` becomes a decoder entry. A live module is observed with the
+selected physical formats. The same trace can be detached and priced
+again without loading PyTorch. The model and runtime capabilities matter
+when asking for more shapes: a live provider can be resampled, a symbolic
+program can bind B, and an isolated observation fixes its original B.
+
+```python
+from torch import nn
+import proofline as pl
+
+model = nn.Sequential(nn.Linear(32, 64), nn.ReLU(), nn.Linear(64, 32))
+engine = pl.Engine("h100", dtype="bf16")
+sample = (7, 32)
+live = engine.plan(model, mode="train", example_input=sample)
+fixed = engine.plan(engine.capture(model, sample).semantic, mode="train")
+assert live["parameter_elements"] == fixed["parameter_elements"]
+assert fixed["batch_size_current"] == 7
+```
+
+The training step and its concurrent job seed share the observed gradient
+boundary. Standalone distributed training includes input gradients when
+capturing a live module; pass a saved observation to price its own boundary.
+For LoRA on traces, `sample_batch_size` records the priced invocation;
+`batch_size` and `seq_len` retain the nominal throughput convention.
+`Q_hbm_per_gpu_MB` includes the transfers of each stage, including repeated
+reads of a shared matrix. `Q_min_io_per_gpu_MB` gives the compulsory I/O
+estimate at that same layout, optimizer and communication schedule.
+Pass the priced step as `report=` to `prove_distributed_step_z3` or
+`emit_distributed_lean4_certificate` to certify it without another capture.
+
+The collective APIs project a `SystemIR` directly; rank count determines
+whether the modeled path crosses the spine. `residual_gpu_envelope` derives a
+new physical image before returning the GPU view. This scales dense and
+sparse rates, private overrides and explicit memory tiers together. The
+original ISA, format aliases and storage widths remain available through
+`residual.constraint_ir()` even after the creating configuration is gone.
+
 ### Evaluate or replay a fixed layout
 
 When you know the placement, pass a strategy instead of searching. For

@@ -22,6 +22,10 @@ from proofline.host.ir import BoundTarget, SemanticInput, physical
 from proofline.source import from_ir
 
 if TYPE_CHECKING:
+    from torch import nn
+
+    from proofline.compiler.optimization_input import OptimizationInput
+    from proofline.experiments.semantic import RuntimeCall
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
 
@@ -35,9 +39,7 @@ class _Workload(TypedDict):
     context_len: int
 
 
-def _workload(
-    batch_size: int, prompt_len: int, context_len: int | None
-) -> _Workload:
+def _workload(batch_size: int, prompt_len: int, context_len: int | None) -> _Workload:
     return {
         "batch_size": strict_int(batch_size, "batch_size", min_val=1),
         "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
@@ -233,6 +235,27 @@ def _kernels(
     return manifest
 
 
+def compile_policy(**overrides: Any) -> Record:
+    """Resolve the compiler vocabulary once for saved and callable programs."""
+    policy: Record = effective_settings("compile")
+    for key, choices in CHOICES.items():
+        value: Any = overrides.get(key)
+        if value is not None:
+            if value not in choices:
+                raise ValueError(f"{key} must be one of {choices}, got {value!r}")
+            policy[key] = value
+    if policy["objective"] == "training-throughput" and policy["mode"] != "training":
+        raise ValueError("training-throughput requires mode='training'")
+    if overrides.get("dynamic") is not None:
+        policy["dynamic"] = overrides["dynamic"]
+    if not isinstance(policy["dynamic"], bool):
+        raise TypeError("dynamic must be a boolean")
+    for key in ("memory_budget_mb", "atol", "rtol"):
+        if overrides.get(key) is not None:
+            policy[key] = numeric_domain("compile", key).parse(overrides[key], key)
+    return policy
+
+
 def _compile(
     subject: SemanticInput,
     target: BoundTarget,
@@ -253,6 +276,8 @@ def _compile(
     decode_steps: int | None = None,
     cost_model: str | None = None,
     frozen: bool = False,
+    rewrite_policy: str | None = None,
+    chain_objective: str = "target",
     project_root: str | Path | None = None,
     emit_source: str | Path | None = None,
     emit_patch: str | Path | None = None,
@@ -260,39 +285,25 @@ def _compile(
     atol: float | None = None,
     rtol: float | None = None,
 ) -> Record:
-    policy: Record = effective_settings("compile")
-    for key, value in (
-        ("backend", backend),
-        ("mode", mode),
-        ("objective", objective),
-        ("semantics", semantics),
-        ("specialize", specialize),
-    ):
-        if value is not None:
-            if value not in CHOICES[key]:
-                raise ValueError(f"{key} must be one of {CHOICES[key]}")
-            policy[key] = value
+    policy: Record = compile_policy(
+        backend=backend,
+        mode=mode,
+        objective=objective,
+        semantics=semantics,
+        specialize=specialize,
+        dynamic=dynamic,
+        memory_budget_mb=memory_budget_mb,
+        atol=atol,
+        rtol=rtol,
+    )
     backend = policy["backend"]
     training: bool = mode == "training"
-    if policy["objective"] == "training-throughput" and not training:
-        raise ValueError("training-throughput requires mode='training'")
-    if dynamic is None:
-        dynamic = policy["dynamic"]
-    if not isinstance(dynamic, bool):
-        raise TypeError("dynamic must be a bool")
     if dispatch is None:
         dispatch = (
             ("multiversion" if policy["specialize"] == "aot" else "adaptive")
-            if dynamic
+            if policy["dynamic"]
             else "static"
         )
-    for key, number in (
-        ("memory_budget_mb", memory_budget_mb),
-        ("atol", atol),
-        ("rtol", rtol),
-    ):
-        if number is not None:
-            policy[key] = numeric_domain("compile", key).parse(number, key)
     budget: float | None = policy["memory_budget_mb"]
     for key, path in (
         ("emit_source", emit_source),
@@ -310,6 +321,8 @@ def _compile(
             "Decoder dialect carries operation shapes. Use --emit-kernels, or a full tensor program for --emit-source"
         )
     options: Record = _source_options(subject, workload)
+    if rewrite_policy is not None or chain_objective != "target":
+        options.update(rewrite_policy=rewrite_policy, chain_objective=chain_objective)
     planned: Record = from_ir(
         subject.document,
         **options,
@@ -350,6 +363,8 @@ def _compile(
         "mode": mode,
         "semantics": policy["semantics"],
         "objective": policy["objective"],
+        "rewrite_policy": rewrite_policy,
+        "chain_objective": chain_objective,
         "dispatch": dispatch,
         "specialize": policy["specialize"],
         "parity": {
@@ -443,9 +458,12 @@ def compile_ir(
 
 
 def optimize_ir(
-    model: Model,
+    model: Model | nn.Module | RuntimeCall | OptimizationInput,
     target: str | GPU | DeviceSelection | ConstraintIR | None = None,
     *,
+    example_input: Any = None,
+    runtime: RuntimeCall | None = None,
+    include_source_plan: bool = True,
     dtype: str | None = None,
     batch_size: int = 1,
     prompt_len: int = 1,
@@ -457,9 +475,9 @@ def optimize_ir(
     **options: Any,
 ) -> Record:
     """Run graph, schedule, evidence and source passes against one bound pair."""
+    from proofline.compiler.optimization_input import OptimizationInput
     from proofline.compiler.optimizer import optimize_module
 
-    subject: SemanticInput = SemanticInput.coerce(model)
     policy: Record = effective_settings("optimize")
     workload: _Workload = _workload(batch_size, prompt_len, context_len)
     if mode is None:
@@ -486,6 +504,7 @@ def optimize_ir(
             "profile",
             "decode_steps",
             "cost_model",
+            "chain_objective",
             "frozen",
             "project_root",
             "emit_source",
@@ -498,9 +517,18 @@ def optimize_ir(
     }
     dtype = policy["dtype"] if dtype is None else dtype
     with physical(policy["gpu"] if target is None else target) as machine:
+        execution: OptimizationInput = OptimizationInput.bind(
+            Path(model) if isinstance(model, str) else model,
+            example_input,
+            gpu=machine.gpu,
+            dtype=dtype,
+            eval_mode=eval_mode,
+            include_backward=include_backward,
+            runtime=runtime,
+        )
         # A failed analysis must leave source and patch destinations intact.
         result: Record = optimize_module(
-            subject,
+            execution,
             gpu=machine.gpu,
             dtype=dtype,
             eval_mode=eval_mode,
@@ -509,8 +537,12 @@ def optimize_ir(
             **workload,
             **options,
         )
+        if not include_source_plan:
+            if source:
+                raise ValueError("Source options require include_source_plan=True")
+            return result
         result["source_plan"] = _compile(
-            subject,
+            execution.subject,
             machine,
             workload,
             dtype=dtype,
@@ -518,6 +550,7 @@ def optimize_ir(
             eval_mode=eval_mode,
             include_backward=include_backward,
             memory_budget_mb=memory_budget_mb,
+            rewrite_policy=options.get("rewrite_policy"),
             **source,
         )
         return result

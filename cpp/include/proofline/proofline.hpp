@@ -23,6 +23,7 @@
 #include <proofline/performance/resource_study.hpp>
 #include <proofline/planning/deployment.hpp>
 #include <proofline/resources/constraints.hpp>
+#include <proofline/resources/residual.hpp>
 #include <proofline/transformation/deployment.hpp>
 #include <proofline/transformation/graph_fusion.hpp>
 #include <proofline/transformation/layout_study.hpp>

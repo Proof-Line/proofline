@@ -1,4 +1,5 @@
 #include "proofline/performance/recipes.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <cassert>
 #include <stdexcept>
@@ -56,6 +57,22 @@ main() {
     assert(standalone.instantiate({4, 0, 2}).boundary.inputs == 5);
     const OperatorRecipe explicit_zero("zero", {{"output_bytes", literal(0)}}, {left});
     assert(explicit_zero.instantiate({4, 0, 2}).boundary.inputs == 0);
+    const RecipeStage product{
+        "gemm",
+        {},
+        literal(1),
+        literal(2),
+        read("weight_bytes"),
+        GemmShape{literal(1), literal(1), literal(1), literal(1)}
+    };
+    const OperatorRecipe linear("linear", {}, {product}, true);
+    const auto machine = proofline::resources::builtin_constraints("h100");
+    const auto result = linear.project(machine, "w4a16", 2);
+    const auto& costs = result.nodes.front().costs;
+    const auto& desc = std::get<proofline::graph::GemmDesc>(costs.contraction);
+    assert(desc.b_a == 2 && desc.b_b == 0.5 && desc.b_c == 2);
+    assert(costs.traffic == desc.b_b);
+    assert(linear.instantiate({4, 0, 2}).nodes.front().costs.traffic == 4);
     const AttentionAccounting
         weights(read("value"), read("masked"), read("pairs"), literal(3), read("softcap"));
     const AttentionWork all = weights.evaluate(8, 3, 7, true, true, true);

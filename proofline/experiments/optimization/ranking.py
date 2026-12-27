@@ -12,9 +12,9 @@ if TYPE_CHECKING:
 
 from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
+from proofline.compiler.optimization_input import OptimizationInput
 from proofline.config import settings
 from proofline.experiments.optimization.memory import (
-    _estimate_module_peak_mem_mb,
     _extract_peak_mem_mb,
     _extract_primary_est_us,
 )
@@ -24,7 +24,6 @@ from proofline.experiments.optimization.runtime import (
     _finite_nonneg,
     _finite_pos,
     _normalize_bound_label,
-    _resolve_gpu_device,
     _strict_int,
     validate_dtype,
 )
@@ -127,7 +126,7 @@ def rank_candidates(
     evaluate_schedule: Callable[..., dict[str, Any]],
     example_input: Any,
     invocation: Invocation,
-    gpu: GPU | str | Path | None,
+    gpu: GPU,
     dtype: str | None,
     eval_mode: bool,
     top_k: int | None,
@@ -141,7 +140,6 @@ def rank_candidates(
     expected_workload: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Zero-GPU millisecond pruner & ranker for module rewrites and kernel schedule candidates."""
-    device_spec: GPU | str | Path = gpu if gpu is not None else option("gpu", None)
     dtype = option("dtype", dtype)
     top_k = option("top_k", top_k)
     max_regs_per_thread = option("max_regs", max_regs_per_thread)
@@ -155,49 +153,41 @@ def rank_candidates(
         memory_budget_mb = _finite_nonneg(memory_budget_mb, "memory_budget_mb")
     ratios: Mapping[str, Any] = settings("workload_match")
     validate_dtype(dtype)
-    gpu_obj = _resolve_gpu_device(device_spec)
 
-    # Carry the selected input bindings to candidate images. Explicitly bound
-    # subjects retain their own entry and may use different parameter names.
+    # Resolve a live call into its observation before pricing, or reuse a
+    # previously priced baseline supplied by a session or schedule caller.
     subject: SemanticInput | None = as_subject(baseline)
-    if subject is not None:
-        baseline = invocation.analysis(subject, gpu_obj, dtype, eval_mode)
-    elif isinstance(baseline, Mapping) and "semantic_ir" in baseline:
-        subject = restore(baseline)
-    if isinstance(baseline, Mapping):
-        require_complete_report(baseline)
-        base_est_us = _opt_finite_nonneg(baseline.get("est_latency_us"))
-        if base_est_us is not None and base_est_us <= 0.0:
-            base_est_us = None
-        if base_est_us is None:
-            base_est_us = _extract_primary_est_us(baseline, eval_mode=eval_mode)
-        if base_est_us is None or base_est_us <= 0.0:
-            raise ValueError("baseline mapping must include a positive modeled latency estimate (e.g. T_stage_fwd_us or T_stage_train_us)")
-        base_w = _opt_finite_nonneg(baseline.get("W_GFLOP"))
-        base_q = _opt_finite_nonneg(baseline.get("Q_MB"))
-        base_ops = _opt_finite_nonneg(baseline.get("n_ops"))
-        base_bound = _normalize_bound_label(baseline.get("binding") or baseline.get("bound"))
-        base_mem = _extract_peak_mem_mb(baseline)
+    detached_metrics: bool = isinstance(baseline, Mapping) and subject is None
+    if isinstance(baseline, Mapping) and subject is None:
+        if "semantic_ir" in baseline:
+            subject = restore(baseline)
     else:
-        import torch.nn as nn
-
-        from proofline.graph.meter import analyze
-
-        if not isinstance(baseline, nn.Module):
-            raise TypeError(f"baseline must be nn.Module or analysis dict or SemanticInput, got {type(baseline).__name__}")
-        if example_input is None:
+        if subject is None and example_input is None:
             raise ValueError("example_input is required when baseline is an nn.Module")
-        base_an = analyze(baseline, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
-        base_est_us = _extract_primary_est_us(base_an, eval_mode=eval_mode)
-        if base_est_us is None or base_est_us <= 0.0:
-            raise ValueError("baseline module analysis did not produce a positive latency estimate")
-        base_w = _opt_finite_nonneg(base_an.get("W_GFLOP"))
-        base_q = _opt_finite_nonneg(base_an.get("Q_MB"))
-        base_ops = _opt_finite_nonneg(base_an.get("n_ops"))
-        base_bound = _normalize_bound_label(base_an.get("binding") or base_an.get("bound"))
-        base_mem = _extract_peak_mem_mb(base_an)
-        if base_mem is None:
-            base_mem = _estimate_module_peak_mem_mb(baseline, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
+        source: OptimizationInput = OptimizationInput.bind(
+            subject if subject is not None else baseline,
+            example_input if subject is None else None,
+            gpu=gpu, dtype=dtype, eval_mode=eval_mode, include_backward=not eval_mode,
+        )
+        subject = source.subject
+        baseline = invocation.analysis(subject, gpu, dtype, eval_mode)
+    require_complete_report(baseline)
+    base_est_us = _opt_finite_nonneg(baseline.get("est_latency_us"))
+    if not base_est_us:
+        base_est_us = _extract_primary_est_us(baseline, eval_mode=eval_mode)
+    if base_est_us is None:
+        raise ValueError("baseline mapping must include a positive modeled latency estimate (e.g. T_stage_fwd_us or T_stage_train_us)")
+    base_w = _opt_finite_nonneg(baseline.get("W_GFLOP"))
+    base_q = _opt_finite_nonneg(baseline.get("Q_MB"))
+    base_ops = _opt_finite_nonneg(baseline.get("n_ops"))
+    base_bound = _normalize_bound_label(baseline.get("binding") or baseline.get("bound"))
+    base_mem = _extract_peak_mem_mb(baseline)
+    expected: Mapping[str, Any] = expected_workload or baseline.get("workload_identity") or {}
+    interface: Mapping[str, Any] | None = baseline.get("semantic_interface")
+    if interface is None and expected.get("schema") == "proofline.autoloop.interface.v1":
+        interface = expected
+    expected_shape_digest: str | None = expected.get("input_shape_digest")
+    expected_layout_digest: str | None = expected.get("input_layout_digest")
 
     base_cal_us = (
         online_calibrator.predict_us(base_est_us)
@@ -301,57 +291,27 @@ def rank_candidates(
         else:
             cand_mem_budget = memory_budget_mb
 
-        eff_expected_workload = expected_workload
-        if eff_expected_workload is None and isinstance(baseline, Mapping) and isinstance(baseline.get("workload_identity"), Mapping):
-            eff_expected_workload = baseline["workload_identity"]
-        expected_shape_digest = (
-            str(eff_expected_workload["input_shape_digest"])
-            if isinstance(eff_expected_workload, Mapping) and eff_expected_workload.get("input_shape_digest")
-            else None
-        )
-        expected_layout_digest = (
-            str(eff_expected_workload["input_layout_digest"])
-            if isinstance(eff_expected_workload, Mapping) and eff_expected_workload.get("input_layout_digest")
-            else None
-        )
-
         if "model" in raw_cand and raw_cand["model"] is not None:
-            mod = raw_cand["model"]
-            if isinstance(mod, SemanticInput):
-                if subject is None and not isinstance(baseline, Mapping):
-                    _add_pruned("PRUNED_WORKLOAD_MISMATCH", "A semantic rewrite requires a semantic baseline")
-                    continue
-                try:
-                    c_an = invocation.analysis(mod, gpu_obj, dtype, eval_mode)
-                except (ValueError, RuntimeError, TypeError) as exc:
-                    _add_pruned("PRUNED_TRACE_ERROR", f"{type(exc).__name__}: {exc}")
-                    continue
-                if eff_expected_workload is not None and c_an["workload_identity"] != eff_expected_workload:
-                    _add_pruned("PRUNED_WORKLOAD_MISMATCH",
-                                "Semantic input or output signature differs from baseline")
-                    continue
-                is_unbound_mapping_baseline = eff_expected_workload is None
-            else:
+            mod: Any = raw_cand["model"]
+            attached: OptimizationInput | None = mod if isinstance(mod, OptimizationInput) else None
+            if attached is not None:
+                mod = attached.live_model if attached.runtime is not None else attached.subject
+            is_standalone_mod: bool = raw_cand.get("standalone_kernel") is True
+            is_unbound_mapping_baseline: bool = (
+                detached_metrics and expected_shape_digest is None and not interface and not is_standalone_mod
+            )
+            c_inp: Any = None
+            if not isinstance(mod, SemanticInput):
                 import torch.nn as nn
 
                 from proofline.experiments.bench import build_workload_identity
-                from proofline.graph.meter import analyze
 
-                if subject is not None:
-                    _add_pruned("PRUNED_WORKLOAD_MISMATCH", "Supply the candidate as a saved Semantic IR")
-                    continue
                 if not isinstance(mod, nn.Module):
                     raise TypeError(f"candidates[{cid}].model must be an nn.Module, got {type(mod).__name__}")
                 has_cand_inp = "example_input" in raw_cand and raw_cand["example_input"] is not None
                 c_inp = raw_cand["example_input"] if has_cand_inp else example_input
                 if c_inp is None:
                     raise ValueError(f"example_input is required to evaluate module candidate {cid!r}")
-                is_standalone_mod = raw_cand.get("standalone_kernel") is True
-                is_unbound_mapping_baseline = (
-                    isinstance(baseline, Mapping)
-                    and expected_shape_digest is None
-                    and not is_standalone_mod
-                )
                 if (
                     expected_shape_digest is not None
                     or expected_layout_digest is not None
@@ -398,16 +358,20 @@ def rank_candidates(
                         "workload metrics; supply baseline workload_identity/W_GFLOP/Q_MB or set standalone_kernel=True",
                     )
                     continue
-                try:
-                    c_an = analyze(mod, c_inp, gpu_obj, dtype=dtype, eval_mode=eval_mode)
-                    require_complete_report(c_an)
-                except Exception as exc:
-                    _add_pruned("PRUNED_TRACE_ERROR", f"{type(exc).__name__}: {exc}")
-                    continue
+            try:
+                bound: OptimizationInput = attached or OptimizationInput.bind(
+                    mod, c_inp, gpu=gpu, dtype=dtype, eval_mode=eval_mode, include_backward=not eval_mode,
+                )
+                revision = invocation.identity(bound.subject, dtype, eval_mode)
+                c_an = invocation.analysis(bound.subject, gpu, dtype, eval_mode)
+            except Exception as exc:
+                _add_pruned("PRUNED_TRACE_ERROR", f"{type(exc).__name__}: {exc}")
+                continue
+            if interface and not is_standalone_mod and c_an["workload_identity"] != interface:
+                _add_pruned("PRUNED_WORKLOAD_MISMATCH", "Semantic input or output signature differs from baseline")
+                continue
             est_us = _extract_primary_est_us(c_an, eval_mode=eval_mode)
             est_mem = _extract_peak_mem_mb(c_an)
-            if est_mem is None and not isinstance(mod, SemanticInput):
-                est_mem = _estimate_module_peak_mem_mb(mod, c_inp, gpu_obj, dtype=dtype, eval_mode=eval_mode)
             c_bound = _normalize_bound_label(c_an.get("binding") or c_an.get("bound"))
             c_w = _opt_finite_nonneg(c_an.get("W_GFLOP"))
             c_q = _opt_finite_nonneg(c_an.get("Q_MB"))
@@ -465,7 +429,7 @@ def rank_candidates(
                 )
                 continue
             priced.append(_Priced(
-                idx, cid, "semantic_ir" if revision else "module", pat_sig, tags, notes, c_bound, est_us, est_mem, cand_mem_budget,
+                idx, cid, "module" if bound.runtime else "semantic_ir", pat_sig, tags, notes, c_bound, est_us, est_mem, cand_mem_budget,
                 {
                     **revision, "W_GFLOP": c_w, "Q_MB": c_q, "n_ops": c_ops,
                     "T_eager_us": _opt_finite_nonneg(c_an.get("T_eager_us")),
@@ -497,7 +461,7 @@ def rank_candidates(
                 continue
             try:
                 s_eval = evaluate_schedule(
-                    raw_cand, gpu_obj, dtype, max_regs_per_thread=max_regs_per_thread, memory_budget_mb=cand_mem_budget,
+                    raw_cand, gpu, dtype, max_regs_per_thread=max_regs_per_thread, memory_budget_mb=cand_mem_budget,
                 )
             except (ValueError, TypeError) as exc:
                 _add_pruned("PRUNED_INVALID_SCHEDULE_SPEC", str(exc), kind=s_kind, binding="invalid_schedule")
@@ -569,9 +533,9 @@ def rank_candidates(
 
     return {
         **(invocation.identity(subject, dtype, eval_mode) if subject else {}),
-        "device": gpu_obj.name,
-        "constraint_revision": gpu_obj.constraint_ir().revision(),
-        "arch": gpu_obj.arch,
+        "device": gpu.name,
+        "constraint_revision": gpu.constraint_ir().revision(),
+        "arch": gpu.arch,
         "dtype": dtype,
         "eval_mode": eval_mode,
         "direction": "lower_is_better",

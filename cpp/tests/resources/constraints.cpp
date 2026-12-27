@@ -1,5 +1,6 @@
 #include <proofline/resources/catalog.hpp>
 #include <proofline/resources/constraints.hpp>
+#include <proofline/resources/residual.hpp>
 
 #include <cassert>
 
@@ -18,6 +19,8 @@ main() {
         assert(snapshot.profile().revision() == profile.revision());
         assert(snapshot.revision() == target.revision());
         assert(snapshot.limits() == snapshot.architecture().limits(profile));
+        const auto idle = residual(target, {1., 1., 1., 1., 1., 1., 0., 0x1p27, 1e9, false});
+        assert(idle == target && idle.revision() == target.revision());
     }
 
     const ConstraintIR hopper = builtin_constraints("h100");
@@ -39,6 +42,13 @@ main() {
     assert(widened != pin && widened.revision() != pin.revision());
 
     Device clone = hopper.profile().device();
+    Device tiny = clone;
+    tiny.vram_bytes = 0x1p26;
+    tiny.available_bytes = 0.;
+    const ConstraintIR small(ResourceProfile(tiny, builtin_formats()));
+    const auto full = residual(small, {1., 1., 1., 1., 1., 1., 0x1p26, 0x1p27, 0., false});
+    assert(full.profile().device().vram_bytes == tiny.vram_bytes);
+    assert(full.profile().device().available_bytes == 0.);
     clone.name = "renamed";
     clone.source = "another frontend";
     assert(ConstraintIR(ResourceProfile(clone, builtin_formats())) == hopper);
@@ -67,4 +77,13 @@ main() {
     assert(changed != constrained && changed.revision() != constrained.revision());
     assert(changed.instruction("fp16").atom.family == "alternate");
     assert(constrained.instruction("fp16").atom.family != "alternate");
+    const auto busy = residual(changed, {.5, .25, .75, .5, .875, 1., 0x1p30, 0., 0., false});
+    assert(busy.revision() != changed.revision());
+    assert(busy.profile().vram_bytes() + 0x1p30 == changed.profile().vram_bytes());
+    assert(busy.profile().peak_flops("bf16") == changed.profile().peak_flops("bf16") * .5);
+    assert(busy.profile().peak_flops("fp32") == changed.profile().peak_flops("fp32") * .25);
+    assert(busy.profile().peak_flops("float32") == changed.profile().peak_flops("fp32") * .25);
+    assert(busy.profile().storage_bytes("w4a16") == changed.profile().storage_bytes("w4a16"));
+    assert(busy.instruction("fp16").atom.family == "alternate");
+    assert(busy.layouts() == changed.layouts() && busy.aliases() == changed.aliases());
 }

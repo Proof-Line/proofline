@@ -327,3 +327,34 @@ the footprint of each projected atomic vector by the ratio of its storage
 width to the activation width. `fast_mem_words` therefore counts equivalent
 activation words. Emitted PyTorch contraction runners expect numeric
 tensors, including weights decoded by the caller.
+
+## One search per operation
+
+A literal equation, catalog preset or saved model is a frontend choice.
+For algebra, the [expression parser](../proofline/discovery/tensor_expression.py)
+and the [linked region projector](../cpp/src/transformation/semantic_search.cpp)
+both produce the same native `Projection`. One equality search sees the
+projection, the pinned device and a numerical budget. The result includes
+the chosen DAG, symbol shapes, physical revision, operand widths and numerical
+scope. Source labels and preset-specific numerical witnesses stay at the
+presentation boundary.
+
+A literal contraction can provide the same per-operand widths as a linked
+product. For instance, this study assigns BF16 activation storage to the
+left matrix and 0.75 bytes per value to its packed right operand:
+
+```python
+from proofline import compile_constraints, solve_einsum_and_hbl_io
+
+device = compile_constraints("h100")
+report = solve_einsum_and_hbl_io(
+    "mk,kn->mn", {"m": 32, "k": 128, "n": 256}, device,
+    dtype="bf16", operand_bytes=[2.0, 0.75],
+)
+assert report["left_to_right_baseline"]["total_hbm_bytes"] == 49152
+```
+
+The same physical binding also applies to indexed reduction and recurrence
+queries, including secondary searches during approximation and checkpoint
+planning. The GPU scalar approximation API supplies its historical one-slot
+division policy to the accelerator study and adapts the result vocabulary.

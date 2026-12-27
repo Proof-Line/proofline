@@ -17,7 +17,6 @@ from proofline.compiler.tuning.overrides import _synthesize_scaffold_with_overri
 from proofline.compiler.tuning.portfolio import _select_neighbors
 from proofline.compiler.tuning.search import (
     _CONFIG_SIG_KEYS,
-    _SCAFFOLD_KWARGS,
     _allowed_row_team,
     _allows_split_k,
     _config_signature,
@@ -30,6 +29,7 @@ from proofline.compiler.tuning.search import (
     _workspace_fields,
     schedule_coordinates,
 )
+from proofline.compiler.tuning.semantic import TuningQuery
 from proofline.discovery.alg_discover import check_algebraic_stability
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
 from proofline.hardware.devices import GPU
@@ -61,6 +61,7 @@ def _schedule_moves(
             shape["n"],
             shape["k"],
             batch=shape["batch"],
+            operand_widths=shape.get("operand_widths"),
             dtype=precision,
             device=device,
             backend=gemm_backend(seed["backend"], device.constraint_ir(), precision),
@@ -99,7 +100,7 @@ def _schedule_moves(
             dtype=precision,
             device=device,
             gated_mlp=shape.get("gated_mlp", True),
-            weight_dtype=None,
+            weight_dtype=shape.get("weight_dtype"),
             max_regs_per_thread=budget,
             top_k=policy.autotune_limit,
         )
@@ -316,12 +317,8 @@ def merge_configs(
 
 
 def _materialize_candidate(
-    fam: str,
-    spec: Mapping[str, Any],
-    dev: GPU,
+    query: TuningQuery,
     cap: ArchCapability,
-    dtype: str,
-    shape_kw: Mapping[str, Any],
     fit: tuning.Forecast,
     pending: Pending,
     cfg: dict[str, Any],
@@ -331,25 +328,24 @@ def _materialize_candidate(
     strategy: str,
     extra: Mapping[str, Any],
 ) -> dict[str, Any] | None:
+    spec: Mapping[str, Any] = query.spec
+    fam: str = query.operation.family
+    dev: GPU = query.target.gpu
     eff_backend: str = (
         str(cfg.get("backend", "triton"))
         if cfg.get("backend") in ("triton", "cuda")
         else "triton"
     )
     cfg = {**cfg, "backend": eff_backend}
-    eff_dt: str = str(cfg.get("dtype") or dtype)
-    if int(cfg.get("split_k") or 1) > 1 and not _allows_split_k(fam, cfg, shape_kw):
+    eff_dt: str = str(cfg.get("dtype") or query.dtype)
+    if int(cfg.get("split_k") or 1) > 1 and not _allows_split_k(fam, cfg, spec):
         return None
     try:
         sc: dict[str, Any] = _synthesize_scaffold_with_overrides(
-            fam,
-            dev,
+            query,
             dtype=eff_dt,
             backend=eff_backend,
-            include_launch_wrapper=True,
             config_overrides=cfg,
-            fallback_dtype=dtype,
-            **shape_kw,
         )
     except ValueError:
         return None
@@ -417,23 +413,21 @@ def _materialize_candidate(
 
 
 def generate_merged_candidates(
-    state: dict[str, Any], pending: Pending, max_to_add: int, dev: GPU
+    state: dict[str, Any], pending: Pending, max_to_add: int, query: TuningQuery
 ) -> list[dict[str, Any]]:
     """Synthesize common-ancestor 3-way merges across complementary Pareto frontier winners."""
     if max_to_add <= 0:
         return []
-    spec: dict[str, Any] = state.get("spec") or {}
-    if str(spec.get("mode", "")).strip().lower() != "family":
+    if query.mode != "family":
         return []
+    dev: GPU = query.target.gpu
     frontier: Mapping[str, Any] = state.get("pareto_frontier") or {}
     pairs: list[Mapping[str, Any]] = list(frontier.get("merge_pairs") or [])
     if not pairs:
         return []
     cands: dict[str, dict[str, Any]] = state.get("candidates") or {}
     cap: ArchCapability = get_arch_capability(dev)
-    fam: str = str(spec["family"]).strip().lower()
-    dtype: str = str(state["dtype"])
-    shape_kw: dict[str, Any] = {k: v for k, v in spec.items() if k in _SCAFFOLD_KWARGS}
+    fam: str = query.operation.family
     fit: tuning.Forecast = pending.forecast
     rnd: int = int(state.get("round", 0))
 
@@ -493,12 +487,8 @@ def generate_merged_candidates(
                 idx += 1
                 cid = f"mrg_r{rnd}_{idx}"
             entry = _materialize_candidate(
-                fam,
-                spec,
-                dev,
+                query,
                 cap,
-                dtype,
-                shape_kw,
                 fit,
                 pending,
                 merged_cfg,
@@ -526,24 +516,22 @@ def generate_merged_candidates(
 
 
 def generate_neighbors(
-    state: dict[str, Any], pending: Pending, max_to_add: int, dev: GPU
+    state: dict[str, Any], pending: Pending, max_to_add: int, query: TuningQuery
 ) -> list[dict[str, Any]]:
     """Materialize feasible neighbors without committing to the persisted catalog."""
     if max_to_add <= 0:
         return []
     fit: tuning.Forecast = pending.forecast
-    spec: dict[str, Any] = state.get("spec") or {}
-    if str(spec.get("mode", "")).strip().lower() != "family":
+    if query.mode != "family":
         return []
+    dev: GPU = query.target.gpu
     best_id: str | None = state.get("best_candidate_id")
     cands: dict[str, dict[str, Any]] = state.get("candidates") or {}
     if not best_id or best_id not in cands:
         return []
 
     cap: ArchCapability = get_arch_capability(dev)
-    fam: str = str(spec["family"]).strip().lower()
-    dtype: str = str(state["dtype"])
-    shape_kw: dict[str, Any] = {k: v for k, v in spec.items() if k in _SCAFFOLD_KWARGS}
+    fam: str = query.operation.family
 
     pareto_ids: list[str] = list(
         (state.get("pareto_frontier") or {}).get("pareto_ids") or []
@@ -595,7 +583,7 @@ def generate_neighbors(
         )
         seed_cfg["backend"] = eff_backend
 
-        for tag, nb_cfg in _moves(fam, seed_cfg, winner, dev, dtype, shape_kw):
+        for tag, nb_cfg in _moves(fam, seed_cfg, winner, dev, query.dtype, query.spec):
             sig: str = _config_signature(nb_cfg)
             psig: str = _physical_config_signature(nb_cfg)
             if sig in seen_sigs or psig in seen_phys:
@@ -608,12 +596,8 @@ def generate_neighbors(
                 suffix += 1
                 cid = f"nbr_r{rnd}_{tag}_{suffix}"
             nb_entry = _materialize_candidate(
-                fam,
-                spec,
-                dev,
+                query,
                 cap,
-                dtype,
-                shape_kw,
                 fit,
                 pending,
                 nb_cfg,

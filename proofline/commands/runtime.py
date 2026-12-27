@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from proofline.experiments.semantic import RuntimeCall
+    from proofline.host.ir import SemanticInput
 
 from proofline.commands.mcp.arguments import _opt_nonempty_str, _req_strict_int
 from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
@@ -43,23 +47,22 @@ def add_pair(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--context-len", type=int, help="IR context axis S")
 
 
-def cli_pair(args: argparse.Namespace) -> dict[str, Any] | None:
+def cli_pair(args: argparse.Namespace) -> dict[str, Any]:
     left = ir_input(args, args.baseline, inputs=args.input)
     if left is None:
         if not args.input:
             raise ValueError("--input is required for live factories")
         if any(getattr(args, k) for k in (*_CHECKOUT, "candidate_entry")):
             raise ValueError("Source binding requires --from ir")
-        if (
-            args.constraints is not None
-            or args.gpu is not None
-            or (args.batch_size, args.prompt_len, args.context_len) != (1, 1, None)
-        ):
-            raise ValueError(
-                "Modeled device and symbolic axes require --from ir; select the live device with --backend"
-            )
-        args.input = ";".join(args.input)
-        return None
+        return {
+            "baseline": args.baseline,
+            "candidate": args.candidate,
+            "input_spec": ";".join(args.input),
+            "target": args.constraints or args.gpu,
+            "batch_size": args.batch_size,
+            "prompt_len": args.prompt_len,
+            "context_len": args.context_len,
+        }
     right = ir_input(args, args.candidate, inputs=args.input)
     assert right is not None
     return dict(
@@ -85,8 +88,14 @@ def pair_schema() -> dict[str, Any]:
             "not": {
                 "anyOf": [
                     {"required": [key]}
-                    for key in pair_fields()
-                    if key not in ("baseline", "candidate")
+                    for key in (
+                        *_CHECKOUT,
+                        "candidate_entry",
+                        "entry",
+                        "inputs",
+                        "bindings",
+                        "members",
+                    )
                 ]
             },
         },
@@ -111,22 +120,19 @@ def pair_fields() -> dict[str, Any]:
     }
 
 
-def wire_pair(args: dict[str, Any]) -> dict[str, Any] | None:
-    left = read(args, "baseline")
-    right = read(args, "candidate")
+def wire_pair(args: dict[str, Any]) -> dict[str, Any]:
+    left: SemanticInput | str | None = read(args, "baseline")
+    right: SemanticInput | str | None = read(args, "candidate")
     if (left is None) != (right is None):
         raise ValueError("Supply two semantic images or two live selectors")
     if left is None or right is None:
         if any(k in args for k in (*_CHECKOUT, "candidate_entry")):
             raise ValueError("Source binding requires inline Semantic IR images")
-        if any(
-            k in args
-            for k in ("constraints", "gpu", "batch_size", "prompt_len", "context_len")
-        ):
-            raise ValueError(
-                "Modeled device and symbolic axes require inline images; select the live device with backend"
-            )
-        return None
+        from proofline.commands.mcp.arguments import _req_nonempty_str
+
+        left = _req_nonempty_str(args, "baseline")
+        right = _req_nonempty_str(args, "candidate")
+        _req_nonempty_str(args, "input_spec")
     return dict(
         baseline=left,
         candidate=right,
@@ -139,4 +145,77 @@ def wire_pair(args: dict[str, Any]) -> dict[str, Any] | None:
             for k in ("batch_size", "prompt_len", "context_len")
             if k in args
         },
+    )
+
+
+def live_calls(
+    baseline: str,
+    candidate: str,
+    input_spec: str,
+    *,
+    dtype: str,
+    seed: int,
+    expected_baseline: str | None = None,
+) -> tuple[RuntimeCall, RuntimeCall]:
+    """Resolve both constructors inside the caller's pinned physical vocabulary."""
+    from proofline.commands.verbs.random_state import (
+        _isolated_rng_context_for_autoloop,
+        _seed_all_rngs_for_init,
+    )
+    from proofline.experiments.semantic import RuntimeCall
+    from proofline.host.models import _instantiate_model, parse_input_spec
+
+    with _isolated_rng_context_for_autoloop(seed):
+        inputs: Any = parse_input_spec(input_spec, default_dtype=dtype)
+        _seed_all_rngs_for_init(seed)
+        left_name, left = _instantiate_model(baseline, meta_init=False)
+        if expected_baseline is not None and left_name != expected_baseline:
+            raise ValueError(
+                f"eval baseline {left_name!r} conflicts with persisted session baseline {expected_baseline!r}"
+            )
+        _seed_all_rngs_for_init(seed)
+        right_name, right = _instantiate_model(candidate, meta_init=False)
+        return RuntimeCall.live(left, inputs, left_name), RuntimeCall.live(
+            right, inputs, right_name
+        )
+
+
+def run_pair(
+    operation: Literal["bench", "locate_error"],
+    *,
+    baseline: Any,
+    candidate: Any,
+    input_spec: str | None = None,
+    target: Any = None,
+    dtype: str,
+    seed: int,
+    **options: Any,
+) -> dict[str, Any]:
+    """Resolve selectors once for both transports; measurement owns execution."""
+    from contextlib import nullcontext
+
+    from proofline.experiments.semantic import benchmark_ir, locate_error_ir
+    from proofline.host.ir import physical
+
+    run = benchmark_ir if operation == "bench" else locate_error_ir
+    if isinstance(baseline, str):
+        if not input_spec:
+            raise ValueError(f"{operation} requires an input_spec for live factories")
+        with physical(target) if target is not None else nullcontext() as bound:
+            if bound is not None:
+                if bound.count != 1:
+                    raise ValueError("A paired benchmark predicts one device at a time")
+                target = bound.constraints
+            baseline, candidate = live_calls(
+                baseline, candidate, input_spec, dtype=dtype, seed=seed
+            )
+            input_spec = None
+    return run(
+        baseline,
+        candidate,
+        input_spec=input_spec,
+        target=target,
+        dtype=dtype,
+        seed=seed,
+        **options,
     )

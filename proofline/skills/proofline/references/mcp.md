@@ -21,7 +21,10 @@ then `result.isError`. Parse the successful tool's `result.content[0].text`
 as JSON for the analysis report. Correct the arguments and retry in the
 same session after a tool error. Diagnostics go to stderr.
 
-A source export writes on the server's filesystem. Return the resulting
+For `proofline_compile` and `proofline_optimize`, send a live selector in
+`target` with its matching lexical image in `source_ir`, or send just the
+image in `target` for a detached query. A source export writes on the
+server's filesystem. Return the resulting
 paths and `plan_id`; use `proofline skill replay` for evidence from the package.
 
 ## Send the two images inline

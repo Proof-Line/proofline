@@ -239,8 +239,10 @@ from proofline.evidence.artifacts.wall import (
 from proofline.evidence.artifacts.wall import (
     _derive_ncu_wall_from_counters as _derive_ncu_wall_from_counters,
 )
+from proofline.evidence.targets import artifact_device, pinned_catalog_device
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU, GPU_PRESETS, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 
 __all__ = [
     "parse_ncu_csv",
@@ -258,13 +260,41 @@ def reconcile_hardware_evidence(
     sass_dump: str | Path | dict[str, Any] | None = None,
     inductor_cache: str | Path | dict[str, Any] | None = None,
     ptxas_log: str | Path | dict[str, Any] | None = None,
-    device: GPU | str | None = None,
+    device: GPU | str | ConstraintIR | None = None,
     target_kernel_name: str | None = None,
     launch_id: str | int | None = None,
     launch_seq: int | None = None,
     report_segment: int | None = None,
 ) -> dict[str, Any]:
     """Unified cross-artifact identity-bound reconciliation of Proofline predictions against NCU, SASS, cache, and ptxas."""
+    with artifact_device(device) as gpu:
+        return _reconcile_hardware_evidence(
+            plan,
+            ncu_csv=ncu_csv,
+            sass_dump=sass_dump,
+            inductor_cache=inductor_cache,
+            ptxas_log=ptxas_log,
+            device=gpu,
+            target_kernel_name=target_kernel_name,
+            launch_id=launch_id,
+            launch_seq=launch_seq,
+            report_segment=report_segment,
+        )
+
+
+def _reconcile_hardware_evidence(
+    plan: dict[str, Any] | None = None,
+    *,
+    ncu_csv: str | Path | dict[str, Any] | None = None,
+    sass_dump: str | Path | dict[str, Any] | None = None,
+    inductor_cache: str | Path | dict[str, Any] | None = None,
+    ptxas_log: str | Path | dict[str, Any] | None = None,
+    device: GPU | None = None,
+    target_kernel_name: str | None = None,
+    launch_id: str | int | None = None,
+    launch_seq: int | None = None,
+    report_segment: int | None = None,
+) -> dict[str, Any]:
     if target_kernel_name is not None:
         if not isinstance(target_kernel_name, str) or not target_kernel_name.strip():
             raise ValueError(f"target_kernel_name must be a non-empty string or None, got {target_kernel_name!r}")
@@ -289,31 +319,42 @@ def reconcile_hardware_evidence(
     plan_dev_arch: str | None = None
     plan_decl_arch: str | None = (
         plan["arch"].strip()
-        if (isinstance(plan, dict) and isinstance(plan.get("arch"), str) and plan["arch"].strip())
+        if (
+            isinstance(plan, dict)
+            and isinstance(plan.get("arch"), str)
+            and plan["arch"].strip()
+        )
         else None
     )
-    if isinstance(device, str):
-        dev_obj, _ = parse_device_spec(device)
-        device_name_label = dev_obj.name
-        explicit_dev_arch = get_arch_capability(dev_obj).arch
-    elif device is not None:
+    if device is not None:
         dev_obj = device
         device_name_label = dev_obj.name
         explicit_dev_arch = get_arch_capability(dev_obj).arch
 
+    plan_revision: str | None = (
+        plan.get("constraint_revision") if isinstance(plan, dict) else None
+    )
     if isinstance(plan, dict) and plan.get("device"):
         plan_dev_label = str(plan["device"]).strip()
         if device_name_label is None:
             device_name_label = plan_dev_label
-        matched_plan_gpu: GPU | None = None
-        for pk_g, g in GPU_PRESETS.items():
-            if g.name == plan_dev_label or pk_g.lower() == plan_dev_label.lower():
-                matched_plan_gpu = g
-                break
-        if matched_plan_gpu is not None:
-            plan_dev_arch = get_arch_capability(matched_plan_gpu).arch
-            if dev_obj is None:
-                dev_obj = matched_plan_gpu
+        # A versioned device label is presentation, not a local catalog key.
+        if not plan_revision:
+            from proofline.evidence.targets import catalog_device
+
+            matched_plan_gpu: GPU | None = pinned_catalog_device(
+                catalog_device(plan_dev_label)
+            )
+            if matched_plan_gpu is not None:
+                plan_dev_arch = get_arch_capability(matched_plan_gpu).arch
+                if dev_obj is None:
+                    dev_obj = matched_plan_gpu
+    revision: str | None = (
+        dev_obj.constraint_ir().revision() if dev_obj is not None else None
+    )
+    revision_conflict: bool = bool(
+        plan_revision and revision and plan_revision != revision
+    )
 
     # Independently compare explicit device arch, plan device arch, AND plan declared arch
     arch_anchors = [
@@ -328,6 +369,11 @@ def reconcile_hardware_evidence(
     distinct_anchor_arches = {_norm_arch_exact(a) for _, a in arch_anchors}
     plan_arch_conflict = len(distinct_anchor_arches) > 1
     arch_conflict_warnings: list[str] = []
+    if revision_conflict:
+        arch_conflict_warnings.append(
+            f"Constraint revision mismatch: plan={plan_revision!r}, device={revision!r}; "
+            "keeping artifacts separate from schedule predictions."
+        )
     if plan_arch_conflict:
         anchor_desc = ", ".join(f"{src}={a!r}" for src, a in arch_anchors)
         arch_conflict_warnings.append(
@@ -394,7 +440,7 @@ def reconcile_hardware_evidence(
 
     def matches_plan(symbol: str | None) -> bool:
         return (
-            not plan_arch_conflict
+            not plan_arch_conflict and not revision_conflict
             and plan_target is not None
             and symbol is not None
             and _symbols_strictly_match(plan_target, symbol)
@@ -440,7 +486,7 @@ def reconcile_hardware_evidence(
             sass_valid
             and isinstance(sass_rep, dict)
             and any(
-                isinstance(ok.get("arch"), str) and ok.get("arch").strip()
+                isinstance(ok.get("arch"), str) and ok["arch"].strip()
                 for ok in (sass_rep.get("kernels") or [])
                 if isinstance(ok, dict)
             )
@@ -503,7 +549,7 @@ def reconcile_hardware_evidence(
         plan_to_sass_bound = False
 
     spill_identity_bound = bool(
-        (not plan_arch_conflict)
+        (not plan_arch_conflict and not revision_conflict)
         and (not cross_artifact_arch_conflict)
         and bound_kernel_for_spill is not None
         and plan_target is not None
@@ -759,12 +805,14 @@ def reconcile_hardware_evidence(
             "status": top_status,
             "device": device_name_label,
             "expected_arch": expected_arch,
+            **({"constraint_revision":revision} if revision else {}),
             "identity_binding": {
                 "target_kernel_name": target_kernel_name,
                 "launch_id": launch_id,
                 "launch_seq": launch_seq,
                 "report_segment": report_segment,
                 "plan_arch_conflict": plan_arch_conflict,
+                "plan_constraint_conflict":revision_conflict,
                 "cross_artifact_arch_conflict": cross_artifact_arch_conflict,
                 "plan_schedule_match": sched_match_status,
                 "matched_plan_target": plan_target,

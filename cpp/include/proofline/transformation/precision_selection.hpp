@@ -86,7 +86,8 @@ public:
     );
 
     // A linked graph supplies actual tensor boundaries, including fan-out
-    // and shared layers. Detached selection finishes before the graph expires.
+    // and shared layers. Borrowed edges require synchronous evaluation.
+    // Use LinkedPrecisionSession to keep them across verification callbacks.
     using Edges = std::optional<std::span<const PrecisionEdge>>;
     PrecisionSession(
         std::vector<PrecisionLayer> layers,
@@ -103,6 +104,17 @@ public:
     [[nodiscard]] const std::vector<BudgetAllocation>& allocations() const;
 
 private:
+    friend class LinkedPrecisionSession;
+    enum class EdgeLifetime { Borrowed, Retained };
+    PrecisionSession(
+        std::vector<PrecisionLayer> layers,
+        std::size_t recipe_count,
+        std::span<const double> budgets,
+        PrecisionPolicy policy,
+        Edges edges,
+        EdgeLifetime lifetime
+    );
+    void record_trial(std::size_t trial, std::optional<double> rms, Edges edges);
     enum class Phase { Uniform, Mixed, ReplayUniform, Done };
     void advance(Edges edges = {});
     void accept_uniform(std::optional<double> rms);
@@ -119,6 +131,43 @@ private:
     Phase phase_{Phase::Uniform};
     std::size_t cursor_{};
     std::size_t trial_{};
+};
+
+// Own the graph separately: installed clients allocate PrecisionSession by
+// value. No span into a temporary graph survives construction or a move.
+class LinkedPrecisionSession {
+public:
+    LinkedPrecisionSession(
+        std::vector<PrecisionLayer> layers,
+        std::size_t recipe_count,
+        std::span<const double> budgets,
+        PrecisionPolicy policy,
+        std::optional<std::vector<PrecisionEdge>> edges
+    );
+
+    [[nodiscard]] std::optional<PrecisionTrial>
+    pending() const {
+        return session_.pending();
+    }
+
+    void
+    observe(std::size_t trial, std::optional<double> rms) {
+        session_.record_trial(trial, rms, edges_);
+    }
+
+    [[nodiscard]] const std::vector<UniformPrecision>&
+    uniforms() const {
+        return session_.uniforms();
+    }
+
+    [[nodiscard]] const std::vector<BudgetAllocation>&
+    allocations() const {
+        return session_.allocations();
+    }
+
+private:
+    PrecisionSession session_;
+    std::optional<std::vector<PrecisionEdge>> edges_;
 };
 
 } // namespace proofline::transformation

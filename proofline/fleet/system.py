@@ -168,8 +168,7 @@ class SystemIR:
         Use the outermost traversed tier for its single striped uplink.
         """
         topo: ClusterTopologySpec = self.topology
-        with self.bind():
-            leaf, spine, spine_alpha = profiles.network(topo).rates(settings("fleet")["collective_load"])
+        leaf, spine, spine_alpha = profiles.network(topo, self.wire).rates(settings("fleet")["collective_load"])
         cross_leaf: bool = world_size > topo.leaf_radix_gpus
         tech: str = topo.scale_up_tech.lower()
         if "nvswitch" in tech:
@@ -247,7 +246,7 @@ def compile_system(
             raise ValueError(f"unknown cluster reliability {reliability!r}") from exc
     return SystemIR(
         device,
-        profiles.infer_cluster_topology(DeviceSelection.resolve(device).gpu, topology),
+        profiles.infer_cluster_topology(device, topology),
         profiles.infer_cluster_storage(storage),
         reliability if reliability is not None else profiles.default_reliability(),
     )

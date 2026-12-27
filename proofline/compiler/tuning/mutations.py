@@ -17,21 +17,18 @@ from proofline.compiler.tuning.features import (
 )
 from proofline.compiler.tuning.overrides import _synthesize_scaffold_with_overrides
 from proofline.compiler.tuning.search import (
-    _SCAFFOLD_KWARGS,
     _allowed_row_team,
     _allows_split_k,
     _config_signature,
     _register_budget,
-    _resolve_gpu,
-    _resolve_spec,
     _row_choices,
     _row_config,
     _workspace_ceiling,
     _workspace_fields,
 )
-from proofline.compiler.tuning.semantic import Operator, bind_operator
-from proofline.config import effective_settings, use_config
-from proofline.hardware.constraints import ConstraintIR, host_configuration
+from proofline.compiler.tuning.semantic import TuningQuery, tuning_query
+from proofline.config import effective_settings
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
 if TYPE_CHECKING:
@@ -61,16 +58,10 @@ def mutate_kernel_from_evidence(
     context_len: int | None = None,
 ) -> dict[str, Any]:
     """Map hardware/correctness evidence via `forge_iterate` into concrete mutated configs & runnable code."""
-    device: GPU = _resolve_gpu(gpu)
-    with use_config(host_configuration(device)):
-        operator: Operator = bind_operator(
-            spec, device, dtype, region, family, batch_size, prompt_len, context_len
-        )
+    with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
         report: dict[str, Any] = prepare_mutation(
-            operator.spec,
+            query,
             current_config,
-            device,
-            dtype=operator.dtype,
             floor_us=floor_us,
             measured_us=measured_us,
             ptx_source=ptx_source,
@@ -82,7 +73,7 @@ def mutate_kernel_from_evidence(
             schedule_hint=schedule_hint,
             target_efficiency=target_efficiency,
         ).report
-        return {**report, **operator.identity}
+        return {**report, **query.identity}
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,11 +202,9 @@ def _row_feedback(
 
 
 def prepare_mutation(
-    spec: Mapping[str, Any],
+    query: TuningQuery,
     current_config: Mapping[str, Any],
-    gpu: str | GPU | ConstraintIR | None = None,
     *,
-    dtype: str | None = None,
     floor_us: float | None = None,
     measured_us: float | None = None,
     ptx_source: str | None = None,
@@ -229,18 +218,17 @@ def prepare_mutation(
 ) -> Mutation:
     """Map hardware/correctness evidence via `forge_iterate` into concrete mutated configs & runnable code."""
     options: dict[str, Any] = effective_settings("autoopt")
-    gpu = options["gpu"] if gpu is None else gpu
-    dtype = options["dtype"] if dtype is None else dtype
+    dtype: str = query.dtype
     target_efficiency = (
         options["target_eff"] if target_efficiency is None else target_efficiency
     )
-    dev: GPU = _resolve_gpu(gpu)
+    dev: GPU = query.target.gpu
     cur_cfg: dict[str, Any] = dict(current_config)
     forge: dict[str, Any] = effective_settings("forge")
-    spec = _resolve_spec(spec)
+    spec: Mapping[str, Any] = query.spec
     cur_launch: str = str(cur_cfg.get("launch_mode", forge["launch_mode"]))
-    mode: str = str(spec.get("mode", "family")).strip().lower()
-    fam: str = str(spec.get("family", options["family"])).strip().lower()
+    mode: str = query.mode
+    fam: str = query.operation.family
 
     row_trial: bool = mode == "family" and fam == "reduction"
     eager: bool = mode == "family" and cur_cfg.get("backend") == "pytorch_eager"
@@ -354,7 +342,7 @@ def prepare_mutation(
 
     res: dict[str, Any] = {
         "kind": "operator_evidence_mutation",
-        "constraint_revision": dev.constraint_ir().revision(),
+        "constraint_revision": query.target.revision,
         "verdict": it["verdict"],
         "should_stop": bool(it["should_stop"]),
         "forge_iteration": it,
@@ -381,9 +369,6 @@ def prepare_mutation(
     mutated_regs: int | None = None
     mutated_feats: tuple[float, float, float, float] | None = None
     if mode == "family" and applied_changes:
-        shape_kw: dict[str, Any] = {
-            k: v for k, v in spec.items() if k in _SCAFFOLD_KWARGS
-        }
         eff_dt: str = str(mutated_cfg.get("dtype") or dtype)
         eff_backend: str = (
             str(mutated_cfg.get("backend", "triton"))
@@ -391,14 +376,10 @@ def prepare_mutation(
             else "triton"
         )
         sc_m: dict[str, Any] = _synthesize_scaffold_with_overrides(
-            fam,
-            dev,
+            query,
             dtype=eff_dt,
             backend=eff_backend,
-            include_launch_wrapper=True,
             config_overrides=mutated_cfg,
-            fallback_dtype=dtype,
-            **shape_kw,
         )
         if sc_m["launch_plan"] is None:
             res.update(

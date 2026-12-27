@@ -10,7 +10,10 @@ replayed under another policy without changing the trace or recompiling a kernel
 `proofline gap --from ir MODEL.json --constraints DEVICE.json` and the
 `proofline_reconcile` MCP tool use the same `analyze_gap` operation. Pass the
 inline model as `target` (or `ir`), its `entry` and linkage facts, and the
-inline `constraints`. Select one evidence source:
+inline `constraints`. A live PyTorch selector with `--input` (MCP
+`target` with `input_spec`) is captured once and follows the same projection.
+The stage estimate and canonical floor use that single invocation, including
+the sampled branch. Select one evidence source:
 
 | CLI | MCP | Compared quantity |
 | --- | --- | --- |
@@ -58,6 +61,26 @@ instructions retain their encoded operand types. The logical demand counts
 site visits; tile coverage describes one invocation and assumes one output
 tile per program. The caller chooses the correspondence, so neither the
 modeled demand nor the static audit establishes execution or equivalence.
+
+The verifier and linter share one parsed Triton invocation, including the
+unwrapped function and launch metadata. The error model retains arithmetic
+encodings such as FP8 E4M3 versus E5M2 even when both use one storage layout.
+A PTX performance report requested alongside verification uses the exact
+same parsed module. A constraint revision pins the physical profile; its
+display name can be reused by an unrelated preset. Explicitly conflicting
+revisions keep artifact observations visible but block plan association.
+
+### Recurrent calls
+
+`analyze_recurrent_rollout(cell, gpu=machine, steps=4, batch_candidates=[1,4,8])`
+accepts a saved cell with a symbolic `B` input. A stationary transition must
+produce the next call's input shapes. Every step pays for the actual reads;
+after the first, the stage engine can charge eligible parameter reads to L2
+when the working set fits. A live Python model can change shape or branch
+between steps, so its state-threading loop is sampled before stage evaluation.
+For `sweep_2d_phase_surface` over a saved image the input builder can return
+query axes (e.g. `{"batch_size": b, "prompt_len": t}`) or entry input bindings.
+
 
 ## Numerical evidence: one envelope per operation
 

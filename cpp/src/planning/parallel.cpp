@@ -158,15 +158,10 @@ struct Transfers {
     }
 };
 
-Estimate
-module_step(const Target& t, const Microbatch& p, const Strategy& s, bool training, Count batch) {
-    if (s.ep != 1)
-        throw std::invalid_argument("expert parallelism requires an LLMConfig with routed experts");
-    if (!p.blocks || !p.samples)
-        throw std::invalid_argument("module profile requires blocks and samples");
+Placement
+module_placement(const Target& t, const Strategy& s, bool training) {
     const auto [dp, tp, pp, cp, ep, micro, zero, seq, sym, async, skew] = s;
-    const Count blocks = ceil_div(p.blocks, pp);
-    const Placement placement{
+    return {
         dp,
         tp,
         pp,
@@ -178,6 +173,17 @@ module_step(const Target& t, const Microbatch& p, const Strategy& s, bool traini
         seq ? 1. : t.shardable_fraction,
         training
     };
+}
+
+Estimate
+module_step(const Target& t, const Microbatch& p, const Strategy& s, bool training, Count batch) {
+    if (s.ep != 1)
+        throw std::invalid_argument("expert parallelism requires an LLMConfig with routed experts");
+    if (!p.blocks || !p.samples)
+        throw std::invalid_argument("module profile requires blocks and samples");
+    const auto [dp, tp, pp, cp, ep, micro, zero, seq, sym, async, skew] = s;
+    const Count blocks = ceil_div(p.blocks, pp);
+    const Placement placement = module_placement(t, s, training);
     const Partition rank = partition(p.module, placement);
     Transfers comm{t, sym};
     comm.tensor(
@@ -544,6 +550,25 @@ required_batches(const Search& search, Count blocks, bool attention) {
             batches.push_back(batch);
     }
     return batches;
+}
+
+double
+minimum_hbm_bytes(
+    const Target& target,
+    const Training& workload,
+    const Estimate& estimate,
+    double minimum_io
+) {
+    const auto& comm = std::get<ModuleCost>(estimate.cost);
+    for (const auto& profile : workload.profiles) {
+        if (profile.samples != estimate.local_batch)
+            continue;
+        distributed::Module module = profile.module;
+        module.traffic = minimum_io;
+        const auto placement = module_placement(target, estimate.strategy, workload.training);
+        return distributed::partition(module, placement).traffic + 2 * comm.link_bytes;
+    }
+    throw std::invalid_argument("missing microbatch profile for selected rank");
 }
 
 Estimate

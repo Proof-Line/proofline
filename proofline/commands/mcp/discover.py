@@ -21,8 +21,7 @@ from proofline.config import catalog, effective_settings, settings
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU
-    from proofline.host.ir import SemanticInput
+    from proofline.host.ir import BoundTarget, SemanticInput
 
 _MONOID_KEYS = (
     "expression",
@@ -247,7 +246,7 @@ def description() -> dict[str, Any]:
     }
 
 
-def _monoid(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
+def _monoid(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
     from proofline.discovery.monoid_policy import POLICIES, MonoidPolicy
     from proofline.discovery.semantic import _discover_monoid
 
@@ -259,7 +258,7 @@ def _monoid(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     return _discover_monoid(
         _req_nonempty_str(args, "expression"),
         args["dim_sizes"],
-        gpu_o,
+        device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         max_rel_error=(
             _req_strict_float(args, "max_rel_error", 0.05, min_val=0, exclusive_min=True)
@@ -280,13 +279,13 @@ def _monoid(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     )
 
 
-def _egraph(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
+def _egraph(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
     from proofline.discovery.alg_discover import discover_egraph_rewrites
 
     policy: dict[str, Any] = effective_settings("discover")
     return discover_egraph_rewrites(
         _req_nonempty_str(args, "preset"),
-        gpu_o,
+        device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         eval_mode=_opt_strict_bool(args, "eval_mode"),
         verify_numeric=_opt_strict_bool(args, "verify_numeric"),
@@ -314,7 +313,7 @@ def _atomic_dims(args: dict[str, Any]) -> list[str] | None:
     return atoms_raw
 
 
-def _einsum(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
+def _einsum(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
     from proofline.discovery.alg_discover import (
         solve_einsum_and_hbl_io,
         synthesize_einsum_kernel,
@@ -332,14 +331,14 @@ def _einsum(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     return fn_ein(
         _req_nonempty_str(args, "equation"),
         args["dim_sizes"],
-        gpu_o,
+        device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         atomic_dims=atoms_raw,
         verify_z3=_opt_strict_bool(args, "verify_z3"),
     )
 
 
-def _expr(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
+def _expr(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
     from proofline.discovery.alg_discover import discover_egraph_from_expr
 
     policy: dict[str, Any] = effective_settings("discover")
@@ -348,7 +347,7 @@ def _expr(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     return discover_egraph_from_expr(
         _req_nonempty_str(args, "expression"),
         args["tensors"],
-        gpu_o,
+        device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         eval_mode=_opt_strict_bool(args, "eval_mode"),
         verify_numeric=_opt_strict_bool(args, "verify_numeric"),
@@ -358,13 +357,13 @@ def _expr(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     )
 
 
-def _semiring(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
+def _semiring(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
     from proofline.discovery.alg_discover import analyze_semiring_and_recurrence
 
     policy: dict[str, Any] = effective_settings("discover")
     return analyze_semiring_and_recurrence(
         _req_nonempty_str(args, "kind"),
-        gpu_o,
+        device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         batch=_req_strict_int(args, "batch", policy["batch"], min_val=1),
         seq_len=_req_strict_int(args, "seq_len", policy["seq_len"], min_val=2),
@@ -375,7 +374,7 @@ def _semiring(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     )
 
 
-def _fx(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
+def _fx(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
     from proofline.discovery.alg_discover import (
         detect_recurrence_semiring_in_module,
@@ -389,15 +388,15 @@ def _fx(args: dict[str, Any], gpu_o: GPU) -> dict[str, Any]:
     dt_d = _req_nonempty_str(args, "dtype", policy["dtype"])
     if act_d == "fx":
         _, rep_fx = discover_fx_rewrites(
-            mod, ex_in, gpu_o, dtype=dt_d, verify_numeric=_opt_strict_bool(args, "verify_numeric")
+            mod, ex_in, device, dtype=dt_d, verify_numeric=_opt_strict_bool(args, "verify_numeric")
         )
         return rep_fx
     return detect_recurrence_semiring_in_module(
-        mod, ex_in, gpu_o, dtype=dt_d, emit_scaffold=_opt_strict_bool(args, "emit_scaffold")
+        mod, ex_in, device, dtype=dt_d, emit_scaffold=_opt_strict_bool(args, "emit_scaffold")
     )
 
 
-_ACTIONS: dict[str, Callable[[dict[str, Any], GPU], dict[str, Any]]] = {
+_ACTIONS: dict[str, Callable[[dict[str, Any], BoundTarget], dict[str, Any]]] = {
     "egraph": _egraph,
     "expr": _expr,
     "einsum": _einsum,
@@ -455,7 +454,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     with physical(target) as device:
         if device.count != 1:
             raise ValueError("Multi-GPU spec is not supported by single-GPU discover")
-        result: dict[str, Any] = _ACTIONS[action](args, device.gpu)
+        result: dict[str, Any] = _ACTIONS[action](args, device)
         if "constraints" in args:
             result.update(device.identity())
         return result

@@ -31,7 +31,8 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, Protocol, TypeVar
 
 if TYPE_CHECKING:
     from z3 import BoolRef
@@ -46,7 +47,11 @@ try:
 except ImportError:  # pragma: no cover - optional [formal] dependency
     z3 = None  # type: ignore[assignment]
 
-from proofline.compiler.canonical_passes import canonicalize_dag, evaluate_canonical_bounds
+from proofline._native.constraints import ConstraintIR
+from proofline.compiler.canonical_passes import (
+    canonicalize_dag,
+    evaluate_canonical_bounds,
+)
 from proofline.compiler.graph_rewrites import (
     RewriteGroup,
     enumerate_equivalence_candidates,
@@ -66,10 +71,10 @@ from proofline.graph.l1_contracts import (
     exact_ad_critical_path_ps,
     floor_int,
     heterogeneous_pigeonhole_wave_work,
-    rat_ceil_int as rat_ceil_int,
     rat_floor_int,
     resolve_node_precision,
 )
+from proofline.graph.l1_contracts import rat_ceil_int as rat_ceil_int
 from proofline.graph.lean_utils import find_lean_bin as _find_lean_bin  # noqa: F401 (legacy import)
 from proofline.graph.lean_utils import safe_lean_ident as _safe_ident
 from proofline.graph.lean_utils import write_and_verify_lean
@@ -94,6 +99,35 @@ _PS_PER_S = 10**12
 _NS_PER_S = 10**9
 _PS_PER_US = 10**6
 _PS_PER_NS = 10**3
+
+
+_Options = ParamSpec("_Options")
+_Result = TypeVar("_Result", covariant=True)
+
+
+class _CertificateQuery(Protocol[_Options, _Result]):
+    def __call__(
+        self, dag: ComputeDAG, device: GPU | ConstraintIR, *args: _Options.args, **kwargs: _Options.kwargs
+    ) -> _Result: ...
+
+
+def _on_target(
+    query: Callable[Concatenate[ComputeDAG, GPU, _Options], _Result],
+) -> _CertificateQuery[_Options, _Result]:
+    """Bind the physical vocabulary for the complete proof, including nested emissions."""
+    @wraps(query)
+    def run(
+        dag: ComputeDAG, device: GPU | ConstraintIR, *args: _Options.args, **kwargs: _Options.kwargs
+    ) -> _Result:
+        from proofline.host.ir import physical
+
+        if isinstance(device, (GPU, ConstraintIR)):
+            with physical(device) as target:
+                return query(dag, target.gpu, *args, **kwargs)
+        # Custom proof adapters carry their own rates and tier measurements.
+        return query(dag, device, *args, **kwargs)
+
+    return run
 
 
 def _require_z3() -> None:
@@ -616,6 +650,7 @@ def _extract_dominant_wall(
 # ---------------------------------------------------------------------------
 
 
+@_on_target
 def prove_unconditional_l1_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -1171,6 +1206,7 @@ def _stage_cta_wave_spec(
     }
 
 
+@_on_target
 def prove_schedule_l1_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -1471,6 +1507,7 @@ def prove_schedule_l1_z3(
 # ---------------------------------------------------------------------------
 
 
+@_on_target
 def prove_equivalence_l1_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2109,6 +2146,7 @@ def prove_equivalence_l1_z3(
 # ---------------------------------------------------------------------------
 
 
+@_on_target
 def prove_lower_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2279,6 +2317,7 @@ def prove_lower_bound_z3(
     }
 
 
+@_on_target
 def prove_microarch_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2368,6 +2407,7 @@ def prove_microarch_bound_z3(
     }
 
 
+@_on_target
 def prove_rewrite_family_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2420,6 +2460,7 @@ def prove_rewrite_family_z3(
     }
 
 
+@_on_target
 def prove_canonical_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2668,6 +2709,7 @@ def _lean_fn_cases(name: str, values: Sequence[int]) -> str:
     return "\n".join(lines)
 
 
+@_on_target
 def emit_unconditional_l1_lean4(
     dag: ComputeDAG,
     device: GPU,
@@ -2899,6 +2941,7 @@ end {ns}
     }
 
 
+@_on_target
 def emit_schedule_l1_lean4(
     dag: ComputeDAG,
     device: GPU,
@@ -3178,6 +3221,7 @@ end {ns}
     return lean_code, t_floor_ns, t_star_ns
 
 
+@_on_target
 def emit_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,
@@ -3258,6 +3302,7 @@ def emit_lean4_certificate(
     }
 
 
+@_on_target
 def emit_rewrite_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,
@@ -3315,6 +3360,7 @@ def emit_rewrite_lean4_certificate(
     }
 
 
+@_on_target
 def emit_canonical_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,

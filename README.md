@@ -109,6 +109,11 @@ assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic
 print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
 ```
 
+Existing calls use [the same engines](docs/architecture.md#one-execution-path-per-question).
+For a live PyTorch model, `captured = engine.capture(layer, inputs)`
+samples one path. Reuse `captured.semantic` for analysis, optimization and
+hardware comparison, or [send it to another worker](docs/dual-ir.md#keep-existing-calls-reuse-the-observation).
+
 Ask a narrower question about the matrix product alone. How many pipeline
 stages fit a `32 × 32 × 32` tile at four warps? The [schedule query](docs/scheduling.md)
 reports the allocation and work limits for that tile alongside the global

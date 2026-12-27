@@ -1,6 +1,8 @@
 #include "proofline/application/semantic_cost.hpp"
 #include "proofline/formula.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <stdexcept>
 #include <unordered_set>
@@ -239,18 +241,99 @@ Projection::fields(
     return result;
 }
 
+inference::Coefficients
+Projection::builtin_costs() const {
+    return decoder_ ? d::builtin_costs(decoder_->shape) : inference::Coefficients{};
+}
+
+namespace {
+void
+prepend(ResourceProgram& body, const ResourceProgram& prefix) {
+    if (body.name.empty())
+        body.name = prefix.name;
+    if (body.objectives.empty())
+        body.objectives = prefix.objectives;
+    body.resources.insert(body.resources.begin(), prefix.resources.begin(), prefix.resources.end());
+    body.stages.insert(body.stages.begin(), prefix.stages.begin(), prefix.stages.end());
+    body.metrics.insert(body.metrics.begin(), prefix.metrics.begin(), prefix.metrics.end());
+    body.constraints
+        .insert(body.constraints.begin(), prefix.constraints.begin(), prefix.constraints.end());
+}
+
+void
+sample(ResourceProgram& program, const Offer& offer, const Projection* invocation) {
+    const auto& target = offer.target;
+    const auto* policy = std::get_if<Pricing>(&offer.precision);
+    const auto& spelling =
+        policy ? policy->encoding.format : std::get<std::string>(offer.precision);
+    Fields fields;
+    std::string format;
+    if (invocation) {
+        auto encoding =
+            policy ? policy->encoding : d::builtin_encoding(target.constraints, spelling);
+        format = target.constraints.canonical_format(encoding.format);
+        fields = invocation->fields(
+            target,
+            std::move(encoding),
+            policy ? policy->costs : invocation->builtin_costs(),
+            policy ? policy->routing : d::builtin_scenario().routing
+        );
+    } else {
+        format = target.constraints.canonical_format(spelling);
+        fields = machine_fields(target, format);
+    }
+    MachineSample row{
+        offer.label.empty() ? target.constraints.profile().device().name : offer.label,
+        std::move(format)
+    };
+    row.values.reserve(fields.size());
+    // Ordered names come from a single projection for the entire grid.
+    const bool first = program.machines.empty();
+    for (const auto& [key, value] : fields) {
+        if (first) {
+            if (std::ranges::find(program.case_fields, key) != program.case_fields.end())
+                throw std::invalid_argument(
+                    "program.cases: device already supplies ['" + key + "']"
+                );
+            program.machine_fields.push_back(key);
+        }
+        row.values.push_back(value);
+    }
+    program.machines.push_back(std::move(row));
+}
+} // namespace
+
+ResourceProgram
+bind(ResourceProgram body, std::span<const Offer> offers, const Projection* invocation) {
+    if (!body.machine_fields.empty() || !body.machines.empty())
+        throw std::invalid_argument("expected an unbound resource program");
+    if (invocation) {
+        if (offers.empty())
+            throw std::invalid_argument("a model invocation requires a physical target");
+        prepend(body, invocation->fragment());
+    }
+    body.machines.reserve(offers.size());
+    for (const auto& offer : offers) {
+        try {
+            sample(body, offer, invocation);
+        } catch (const std::invalid_argument& error) {
+            if (offer.label.empty())
+                throw;
+            throw std::invalid_argument("program.device '" + offer.label + "': " + error.what());
+        }
+    }
+    for (const auto& [key, axis] : body.inputs)
+        if (std::ranges::find(body.machine_fields, key) != body.machine_fields.end()
+            || std::ranges::find(body.case_fields, key) != body.case_fields.end())
+            throw std::invalid_argument(
+                "inputs." + key + ": already supplied by the device or case"
+            );
+    return body;
+}
+
 ResourceProgram
 Projection::program(const serving::Target& target, std::string_view format) const {
-    ResourceProgram result = fragment_;
-    const auto encoding = d::builtin_encoding(target.constraints, format);
-    const auto costs = decoder_ ? d::builtin_costs(decoder_->shape) : inference::Coefficients{};
-    const Fields sample = fields(target, encoding, costs, d::builtin_scenario().routing);
-    MachineSample machine{target.constraints.profile().device().name, encoding.format};
-    for (const auto& [key, value] : sample) {
-        result.machine_fields.push_back(key);
-        machine.values.push_back(value);
-    }
-    result.machines.push_back(std::move(machine));
-    return result;
+    const std::array offers{Offer{target, {}, std::string(format)}};
+    return semantic_cost::bind({}, offers, this);
 }
 } // namespace proofline::application::semantic_cost

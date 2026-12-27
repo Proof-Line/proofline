@@ -25,14 +25,12 @@ from proofline.commands.verbs.arguments import (
 )
 from proofline.config import effective_settings
 from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
     from proofline.fleet.system import SystemIR
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
     from proofline.host.ir import SemanticInput
-    from proofline.serving.models import LLMConfig
 
 
 def _parse_loop_depth_cli(raw: str) -> dict[int, float]:
@@ -326,7 +324,6 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
         prove_cluster_training_z3,
         reconcile_cluster_evidence,
     )
-    from proofline.serving.models import resolve_llm_config
 
     if a.cluster_action == "reconcile":
         pred_obj: dict[str, Any] | None = None
@@ -350,12 +347,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
         )
 
     semantic: SemanticInput | None = ir_input(a) if a.cluster_action == "numbers" else ir_input(a, a.model)
-    cfg: SemanticInput | LLMConfig
-    if semantic is not None:
-        cfg = semantic
-    else:
-        target: Target = resolve_target(a.model, None)
-        cfg = resolve_llm_config(target.spec)
+    cfg: SemanticInput | str = semantic if semantic is not None else a.model
     gpu: GPU | ConstraintIR | SystemIR = (
         a.constraints if a.constraints is not None
         else _parse_single_gpu_spec(a.gpu, command=f"cluster {a.cluster_action}")

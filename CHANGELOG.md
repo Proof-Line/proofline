@@ -4,6 +4,16 @@ All notable changes to Proofline are documented here.
 
 ## Unreleased — paired engine replay
 
+- [Existing calls and saved programs share execution](docs/architecture.md#one-execution-path-per-question).
+  Combined reports observe a stateful model once per invocation. In-memory
+  stages, comparisons, rewrites and kernel trials reuse that observation.
+  Physical views retain their resolved ISA and private format aliases.
+- [Reuse a capture](docs/dual-ir.md#keep-existing-calls-reuse-the-observation)
+  through `Engine.analyze`, or supply direct kernel dimensions to `schedule`
+  and `forge`. Explicit operator specifications and linked sites use the
+  same AutoOpt portfolio. New model sessions retain their observation for
+  detached ranking and retargeting. Older sessions keep their replay contract.
+
 - [Bind a saved semantic program and a physical environment](docs/dual-ir.md)
   once. Reuse them in the SDK, CLI and MCP for analysis, generation,
   training, system planning, compilation, search, tuning and evidence.

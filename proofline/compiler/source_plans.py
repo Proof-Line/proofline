@@ -12,7 +12,9 @@ from dataclasses import dataclass, field
 from proofline._native import edit_policy as native
 from proofline._native import graph
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
 
 
 @dataclass(frozen=True)
@@ -124,17 +126,18 @@ def projections(
     *,
     semantics: str,
     mode: str,
-    target: str | GPU,
+    target: str | GPU | ConstraintIR,
     dtype: str | None = None,
     has_bias: bool = False,
     copy_outputs: bool = True,
     pack_each_call: bool = True,
     rewrite_policy: str | None = None,
 ) -> Decision:
-    device: GPU = parse_device_spec(target)[0]
-    machine: graph.Machine = graph.Machine(
-        device.peak_flops(dtype), device.BW, device.tau_graph, device.eager_tau
-    )
+    with physical(target) as bound:
+        device: GPU = bound.gpu
+        machine: graph.Machine = graph.Machine(
+            device.peak_flops(dtype), device.BW, device.tau_graph, device.eager_tau
+        )
     projection: native.Projection = native.Projection(
         widths,
         input_width,

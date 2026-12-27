@@ -75,12 +75,13 @@ def test_pinned_target_wins_over_the_new_catalog_and_rejects_a_different_revisio
             restored.evaluate_candidate(
                 "bad", model, baseline_model=model, example_input=x, gpu_override=other
             )
-        with pytest.raises(ValueError, match="pass baseline_model and example_input"):
-            restored.prune([_TILE], gpu_override=other)
-        # A supplied baseline intentionally re-prices both sides on another device.
+        # A captured observation can be repriced without importing the module again.
+        detached: Record = restored.prune([_TILE], gpu_override=other)
+        # A supplied baseline still authenticates its concrete call before pricing.
         retarget: Record = restored.prune(
             [_TILE], gpu_override=other, baseline_model=model, example_input=x
         )
+        assert retarget == detached
         assert retarget["constraint_revision"] == other.revision()
         assert retarget["pruned"][0]["prune_reason"] == "PRUNED_INFEASIBLE_SMEM"
         assert OptimizationSession.load(path)._gpu().constraint_ir() == target
@@ -116,10 +117,23 @@ def test_replay_checks_image_pair_and_preserves_profile_only_sessions(
     with pytest.raises(ValueError, match="constraint_ir"):
         OptimizationSession.load(path)
     del cfg["constraint_revision"]
+    # Original 2.1 sessions saved the runtime identity but not the observed path.
+    cfg.pop("invocation")
+    for field in (
+        "semantic_ir",
+        "semantic_revision",
+        "semantic_options",
+        "semantic_interface",
+        "workload_revision",
+        "binding_revision",
+    ):
+        data["baseline"].pop(field)
     path.write_text(json.dumps(data))
     old: OptimizationSession = OptimizationSession.load(path)
     assert old._gpu().name == cfg["device_name"]
     assert old.summary()["constraint_revision"] is None
+    with pytest.raises(ValueError, match="pass baseline_model and example_input"):
+        old.prune([_TILE], gpu_override="a100")
     with pytest.raises(ValueError, match="conflicts with session gpu"):
         old._gpu("cpu_epyc_9654")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -76,3 +77,49 @@ def dag_layout(
             f"{dag.name}: reproject the SemanticInput with dtype={requested!r} for this storage layout"
         )
     return replace(layout, weight_scale=1.0, activation_scale=1.0)
+
+
+def price_stages(
+    original: Mapping[str, Any],
+    ledger: Mapping[str, Any],
+    weight_scale: float,
+    activation_scale: float,
+    unfused_bytes: float | None = None,
+) -> dict[str, Any]:
+    """Bind the same captured stage cuts to independent storage widths."""
+
+    def project(traffic: float, raw_weights: float, fixed_bytes: float) -> float:
+        return (
+            raw_weights * weight_scale
+            + fixed_bytes
+            + max(0.0, traffic - raw_weights - fixed_bytes) * activation_scale
+        )
+
+    stages: list[tuple[float, float]] = []
+    peak: float = 0.0
+    for index, (work, traffic) in enumerate(original["stages"]):
+        raw_weights: float = ledger["stage_weights"][index]
+        storage: float = project(traffic, raw_weights, ledger["stage_fixed"][index])
+        stages.append((work, storage))
+        peak = max(peak, storage - raw_weights * weight_scale)
+    unique: float = original["unique_param_bytes"]
+    if unfused_bytes is None:
+        unfused_bytes = project(
+            sum(row["bytes"] for row in original["rec"].values()),
+            ledger["unfused_weights"],
+            ledger["unfused_fixed"],
+        )
+    return {
+        **original,
+        "stages": stages,
+        "stage_parameter_bytes": [n * weight_scale for n in ledger["stage_weights"]],
+        "unfused_bytes": unfused_bytes,
+        "stage_l2_hits": [n * weight_scale for n in original["stage_l2_hits"]],
+        "unique_param_bytes": unique * weight_scale,
+        "max_stage_act_bytes": peak,
+        "Q_min_io_bytes": project(
+            original["Q_min_io_bytes"],
+            unique,
+            ledger["boundary_fixed"],
+        ),
+    }

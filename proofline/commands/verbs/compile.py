@@ -125,6 +125,9 @@ def add_export_options(parser: CommandParser) -> None:
     group.add_argument(
         "--rtol", type=float, help="Relative tolerance for numerical comparison"
     )
+    group.add_argument("--source-ir", type=Path, help="Bind an existing lexical image to a live selector")
+    group.add_argument("--chain-objective", choices=("work", "target"),
+                       help="Choose the work policy or target cost for matrix chains")
     group.add_argument(
         "--rewrite-policy", help="Named rewrite policy from catalogs.rewrites"
     )
@@ -147,6 +150,8 @@ def export_requested(a: argparse.Namespace) -> bool:
             "atol",
             "rtol",
             "rewrite_policy",
+            "source_ir",
+            "chain_objective",
         )
     ):
         raise ValueError(
@@ -186,28 +191,24 @@ def _profile(a: argparse.Namespace) -> dict[str, Any] | None:
     return profile
 
 
+def _policy(a: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "backend": a.backend, "mode": export_mode(a), "semantics": a.semantics,
+        "objective": a.objective, "dynamic": a.dynamic, "specialize": a.specialize,
+        "profile": _profile(a), "atol": a.atol, "rtol": a.rtol,
+        **({"chain_objective": a.chain_objective} if a.chain_objective else {}),
+    }
+
+
 def prepare_export(a: argparse.Namespace, target: str, inputs: object) -> SourcePlan:
     from proofline.export.api import plan_source
 
     try:
-        plan: SourcePlan = plan_source(
-            target,
-            inputs,
-            gpu=a.constraints or a.gpu,
-            dtype=a.dtype,
-            backend=a.backend,
-            mode=export_mode(a),
-            semantics=a.semantics,
-            objective=a.objective,
-            memory_budget_mb=a.memory_budget_mb,
-            dynamic=a.dynamic,
-            specialize=a.specialize,
-            profile=_profile(a),
-            atol=a.atol,
-            rtol=a.rtol,
-            rewrite_policy=a.rewrite_policy,
+        return plan_source(
+            target, inputs, gpu=a.constraints or a.gpu, dtype=a.dtype,
+            memory_budget_mb=a.memory_budget_mb, rewrite_policy=a.rewrite_policy,
+            source_ir=a.source_ir, **_policy(a),
         )
-        return plan
     except (ImportError, OSError, SyntaxError, TypeError) as exc:
         raise ValueError(f"source export for {a.target}: {exc}") from exc
 
@@ -227,17 +228,10 @@ def print_export(report: dict[str, Any]) -> None:
         )
 
 
-def run_export(a: argparse.Namespace) -> None:
-    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-        report: dict[str, Any] = publish_export(prepare_export(a, a.target, a.input), a)
-    if a.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
-    else:
-        print_export(report)
-
-
 def compiler_input(a: argparse.Namespace, *, default: str | None = None) -> SemanticInput | None:
     subject: SemanticInput | None = ir_input(a, a.target, inputs=a.input_values)
+    if subject is not None and a.source_ir is not None:
+        raise ValueError("Supply the saved source once: --from ir or --source-ir with a live selector")
     if subject is None:
         a.input = a.input_values[-1] if a.input_values else default
         if a.frozen or any(getattr(a, key) is not None for key in (
@@ -248,16 +242,21 @@ def compiler_input(a: argparse.Namespace, *, default: str | None = None) -> Sema
     return subject
 
 
-def compiler_options(a: argparse.Namespace) -> dict[str, Any]:
-    return {
-        "backend": a.backend, "mode": export_mode(a), "semantics": a.semantics, "objective": a.objective,
-        "dynamic": a.dynamic, "specialize": a.specialize, "profile": _profile(a), "atol": a.atol,
-        "rtol": a.rtol, "project_root": a.project_root, "emit_source": a.emit_source,
-        "emit_patch": a.emit_patch, "emit_kernels": a.emit_kernels, "frozen": a.frozen,
-        "batch_size": 1 if a.batch_size is None else a.batch_size,
-        "prompt_len": 1 if a.prompt_len is None else a.prompt_len, "context_len": a.context_len,
-        "cost_model": a.cost_model, "dispatch": a.dispatch, "decode_steps": a.decode_steps,
+def compiler_options(a: argparse.Namespace, *, live: bool = False) -> dict[str, Any]:
+    options: dict[str, Any] = {
+        **_policy(a), "emit_source": a.emit_source, "emit_patch": a.emit_patch,
     }
+    if live:
+        options.update(input_spec=a.input, source_ir=a.source_ir)
+    else:
+        options.update(
+            project_root=a.project_root, emit_kernels=a.emit_kernels, frozen=a.frozen,
+            batch_size=1 if a.batch_size is None else a.batch_size,
+            prompt_len=1 if a.prompt_len is None else a.prompt_len,
+            context_len=a.context_len, cost_model=a.cost_model, dispatch=a.dispatch,
+            decode_steps=a.decode_steps,
+        )
+    return options
 
 
 def print_compilation(report: dict[str, Any]) -> None:
@@ -286,17 +285,22 @@ def print_compilation(report: dict[str, Any]) -> None:
         print(f"  Kernels: {len(report['kernels']['files'])} in {report['kernels']['output']}")
 
 
-def run_ir_export(a: argparse.Namespace, subject: SemanticInput) -> None:
-    from proofline.compiler.semantic import compile_ir
+def run_compilation(a: argparse.Namespace, subject: SemanticInput | None = None) -> None:
+    from proofline.host.compilation import compile_model
 
-    if a.rewrite_policy is not None:
-        raise ValueError("Use optimize --from ir --rewrite-policy for a graph canonicalization policy")
-    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-        report: dict[str, Any] = compile_ir(
-            subject, a.constraints or a.gpu, dtype=a.dtype, memory_budget_mb=a.memory_budget_mb, **compiler_options(a)
-        )
+    try:
+        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+            report: dict[str, Any] = compile_model(
+                a.target if subject is None else subject,
+                a.constraints or a.gpu, dtype=a.dtype, memory_budget_mb=a.memory_budget_mb,
+                rewrite_policy=a.rewrite_policy, **compiler_options(a, live=subject is None),
+            )
+    except (ImportError, OSError, SyntaxError, TypeError) as exc:
+        raise ValueError(f"source export for {a.target}: {exc}") from exc
     if a.json:
         print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    elif "decisions" in report:
+        print_export(report)
     else:
         print_compilation(report)
 
@@ -324,9 +328,6 @@ def _cmd_compile(argv: list[str]) -> None:
     )
     a: argparse.Namespace = parser.parse_args(argv)
     subject: SemanticInput | None = compiler_input(a, default=effective_settings("compile")["input"])
-    if subject is not None:
-        run_ir_export(a, subject)
-        return
-    if not export_requested(a):
+    if subject is None and not export_requested(a):
         parser.error("supply --emit-source DIR or --emit-patch FILE")
-    run_export(a)
+    run_compilation(a, subject)

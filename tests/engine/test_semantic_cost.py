@@ -241,3 +241,69 @@ class Lookup(nn.Module):
             == metrics["ir_traffic_bytes"]
             == 32 * (8 + 3 * weight + 9 * activation)
         )
+
+
+def test_rebind_a_resource_body_across_raw_and_paired_frontends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same unbound program is reusable with captured physical offers."""
+    from proofline._native import semantic_cost
+    from proofline._native.resource_study import ResourceStudy
+    from proofline.hardware.devices import DeviceSelection
+
+    program: Record = {
+        "name": "checkpoint",
+        "device": ["h100", "h200", "h100"],
+        "dtype": ["bf16", "w4a16"],
+        "inputs": {"items": [8, 24]},
+        "resources": {"bus": "bandwidth"},
+        "stages": [{"name": "write", "demand": {"bus": "items * element_bytes"}}],
+        "metrics": {"tariff": "devices * hourly_usd"},
+    }
+    image: Record = pl.compile_serving_ir("llama3-8b")
+    captured: list[
+        tuple[
+            semantic_cost.ResourceProgram,
+            tuple[semantic_cost.Offer, ...],
+            semantic_cost.Projection | None,
+        ]
+    ] = []
+    bind = semantic_cost.link
+
+    def observe(
+        body: semantic_cost.ResourceProgram,
+        offers: tuple[semantic_cost.Offer, ...],
+        prefix: semantic_cost.Projection | None,
+    ) -> ResourceStudy:
+        captured.append((body, offers, prefix))
+        return bind(body, offers, prefix)
+
+    monkeypatch.setattr(semantic_cost, "link", observe)
+    with pl.use_config({"catalogs": {"devices": {"h100": {"BW": 1e12}}}}):
+        plain: Record = pl.solve(program)
+        paired: Record = dispatch("proofline_solve", {"program": program, "ir": image})
+        selection: DeviceSelection = DeviceSelection.resolve("2xh100")
+        pinned: Record = pl.solve(program, device=selection, hourly_usd=1.5)
+    assert plain["evaluated"] == paired["evaluated"] == 12
+    assert pinned["evaluated"] == 4
+    (body, grid, none), (_, paired_grid, prefix), (_, selected, _) = captured
+    assert none is None and isinstance(prefix, semantic_cost.Projection)
+    assert isinstance(body, semantic_cost.ResourceProgram)
+    assert all(isinstance(offer, semantic_cost.Offer) for offer in grid)
+    # Swap the program fragment, not the environment. The original host
+    # catalog can disappear; deleted input dictionaries cannot change a bind.
+    program.clear()
+    image.clear()
+    with pl.use_config({"catalogs": {"devices": {"h100": {"BW": 1e8}}}}):
+        replay: Record = bind(body, paired_grid, prefix).solve([], False)
+        hardware_only: Record = bind(body, selected, None).solve([], False)
+    assert replay["evaluated"] == 12
+    for raw, composed, again in zip(
+        plain["rows"], paired["rows"], replay["rows"], strict=True
+    ):
+        assert raw["metrics"]["duration_write"] == composed["metrics"]["duration_write"]
+        assert composed["metrics"] == again["metrics"]
+        assert raw["device"] == composed["device"] == again["device"]
+    first: Record = hardware_only["rows"][0]["metrics"]
+    assert first["duration_write"] == 16 / 1e12
+    assert first["tariff"] == 3.0

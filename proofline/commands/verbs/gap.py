@@ -7,7 +7,7 @@ import contextlib
 import json
 import sys
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from proofline.commands.options import (
     CommandParser,
@@ -22,9 +22,6 @@ from proofline.host.analysis import (
 )
 from proofline.host.ir import SemanticInput, physical
 from proofline.host.targets import Target, resolve_target
-
-if TYPE_CHECKING:
-    from proofline.hardware.devices import GPU
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -134,107 +131,7 @@ def _cmd_gap(argv: list[str]) -> None:
     elif a.entry or a.members or a.bindings:
         raise ValueError("Semantic entry, members and bindings require --from ir")
     a.input = ";".join(a.inputs) if a.inputs else None
-    if subject is not None:
-        if a.scorecard:
-            raise ValueError(
-                "proofline gap calibration scorecard does not accept a semantic target"
-            )
-        from proofline.evidence.semantic import analyze_gap
-
-        result: dict[str, Any] = analyze_gap(
-            subject,
-            a.constraints or a.gpu,
-            dtype=a.dtype,
-            batch_size=a.batch_size,
-            prompt_len=a.prompt_len,
-            context_len=a.context_len,
-            gen_len=a.gen_len,
-            quant=a.quant,
-            kv_dtype=a.kv_dtype,
-            lm_head_dtype=a.lm_head_dtype,
-            embed_dtype=a.embed_dtype,
-            as_decoder=a.as_decoder,
-            trace=a.from_trace,
-            n_steps_in_trace=a.steps,
-            benchmark=a.benchmark,
-            side=a.side,
-            eval_mode=not a.train,
-            inductor_code=Path(a.inductor_code) if a.inductor_code else None,
-            ncu_csv=a.ncu_csv,
-            sass_dump=a.sass,
-            inductor_cache=a.inductor_cache,
-            ptxas_log=a.ptxas_log,
-            target_kernel_name=a.target_kernel,
-            region=a.region,
-            launch_id=a.launch_id,
-            launch_seq=a.launch_seq,
-            report_segment=a.report_segment,
-        )
-        _print_gap(result, a.json)
-        return
-    if (
-        a.train
-        or a.benchmark is not None
-        or a.region is not None
-        or a.side != "baseline"
-    ):
-        raise ValueError("--benchmark, --train, --side and --region require --from ir")
-    if (
-        a.context_len is not None
-        or a.prompt_len != 1
-        or a.batch_size != 1
-        or a.gen_len
-        or a.quant
-        or a.kv_dtype
-        or a.lm_head_dtype
-        or a.embed_dtype
-        or a.as_decoder
-    ):
-        raise ValueError("Symbolic workload and generation options require --from ir")
-    if a.steps is not None and not a.from_trace:
-        raise ValueError("--steps requires --from-trace")
-    if (
-        any(v is not None for v in (a.launch_id, a.launch_seq, a.report_segment))
-        and not a.ncu_csv
-    ):
-        raise ValueError("Launch selectors require --ncu-csv")
-    with physical(
-        a.constraints or _parse_single_gpu_spec(a.gpu, command="proofline gap")
-    ) as target:
-        _ordinary_gap(a, target.gpu)
-
-
-def _print_gap(report: dict[str, Any], as_json: bool) -> None:
-    if as_json:
-        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
-    elif "identity_binding" in report:
-        from proofline.evidence.hw_evidence import format_reconciliation_report
-
-        print(format_reconciliation_report(report))
-    elif "inductor_kernels" in report:
-        print(
-            f"[Inductor Gap] {report['model']} on {report['device']}: "
-            f"Inductor kernels={report['inductor_kernels']} vs Canonical G*={report['canonical_optimal_nodes']} "
-            f"(fusion breaks={report['n_fusion_breaks']}, est gap=+{report['est_inductor_fusion_gap_us']:.2f} us)"
-        )
-    else:
-        comparison: dict[str, Any] = report["evidence_comparison"]
-        values: str = "  ".join(
-            f"{key}={comparison[key]:.5g}"
-            for key in ("predicted_us", "observed_us", "gap_us")
-            if comparison[key] is not None
-        )
-        print(f"[{comparison['scope']}] {comparison['status']}  {values}")
-        if comparison.get("reason"):
-            print(comparison["reason"])
-        if report.get("buckets_us"):
-            for name, duration in report["buckets_us"].items():
-                if duration is not None:
-                    print(f"  {name}: {duration:.5g}")
-
-
-def _ordinary_gap(a: argparse.Namespace, gpu: GPU) -> None:
-    if a.target:
+    if a.target and subject is None:
         resolved: Target = resolve_target(a.target, a.input)
         a.target, a.input = resolved.spec, resolved.inputs
     for flag_nm, raw_val in (
@@ -269,6 +166,7 @@ def _ordinary_gap(a: argparse.Namespace, gpu: GPU) -> None:
                 has_hw_artifacts,
             ),
             ("--from-trace", a.from_trace is not None),
+            ("--benchmark", a.benchmark is not None),
         )
         if flag
     ]
@@ -282,112 +180,165 @@ def _ordinary_gap(a: argparse.Namespace, gpu: GPU) -> None:
                 "proofline gap calibration scorecard does not accept <target> or --input; "
                 "pass --inductor-code or hardware artifacts (--ncu-csv/--sass/--inductor-cache/--ptxas-log) to analyze a model."
             )
-        from proofline.presentation.profiles import get_validation_scorecard
-
-        sc: dict[str, Any] = get_validation_scorecard()
-        if a.json:
-            print(json.dumps(sc, indent=2, ensure_ascii=False, allow_nan=False))
-            return
-        print(
-            f"[Calibration Validation Scorecard] n={sc['n_benchmarks']} | "
-            f"mean datasheet attainment={sc['mean_datasheet_attainment_pct']:.1f}% "
-            f"(datasheet gap={sc['mean_datasheet_gap_pct']:.1f}%, closed by 15s calibrate)"
-        )
-        print(
-            "%-30s %-14s %10s %10s %10s %8s"
-            % ("Workload", "Device", "Spec(us)", "Cal(us)", "Meas(us)", "Attain")
-        )
-        print("-" * 88)
-        for r in sc["rows"]:
-            print(
-                "%-30s %-14s %10.1f %10.1f %10.1f %7.1f%%"
-                % (
-                    r["workload"][:30],
-                    r["device"][:14],
-                    r["T_spec_floor_us"],
-                    r["T_cal_floor_us"],
-                    r["T_measured_us"],
-                    r["roofline_attainment_pct"],
-                )
-            )
+        _scorecard(a.json)
         return
+    if a.steps is not None and not a.from_trace:
+        raise ValueError("--steps requires --from-trace")
+    if (
+        any(v is not None for v in (a.launch_id, a.launch_seq, a.report_segment))
+        and not a.ncu_csv
+    ):
+        raise ValueError("Launch selectors require --ncu-csv")
+    with physical(
+        a.constraints or _parse_single_gpu_spec(a.gpu, command="proofline gap")
+    ) as target:
+        from proofline.evidence.semantic import analyze_gap, selector_input
 
-    if a.inductor_code:
-        from proofline.evidence.inductor_gap import analyze_inductor_gap
-        from proofline.host.models import _instantiate_model, parse_input_spec
-
-        if not a.target or not a.input:
-            raise ValueError(
-                "proofline gap --inductor-code requires <target> and --input"
-            )
-        with (
-            contextlib.redirect_stdout(sys.stderr)
-            if a.json
-            else contextlib.nullcontext()
-        ):
-            _lbl, mod = _instantiate_model(a.target, meta_init=True)
-            inp: Any = parse_input_spec(a.input, default_dtype=a.dtype)
-            rep: dict[str, Any] = analyze_inductor_gap(
-                mod, inp, a.inductor_code, gpu=gpu, dtype=a.dtype
-            )
-        if a.constraints:
-            rep["constraint_revision"] = a.constraints.revision()
-        _print_gap(rep, a.json)
-        return
-
-    if has_hw_artifacts:
-        from proofline.evidence.hw_evidence import (
-            reconcile_hardware_evidence,
-        )
-
-        if bool(a.target) != bool(a.input):
-            raise ValueError(
-                "proofline gap hardware reconciliation requires both <target> and --input together (or neither)"
-            )
-        plan_opt: dict[str, Any] | None = None
-        if a.target and a.input:
-            from proofline.compiler.optimizer import optimize_module
-            from proofline.host.models import _instantiate_model, parse_input_spec
-
+        if subject is None and a.target:
+            if not a.input:
+                raise ValueError("proofline gap requires <target> and --input together")
             with (
                 contextlib.redirect_stdout(sys.stderr)
                 if a.json
                 else contextlib.nullcontext(),
                 _suppress_faketensor_logs(),
             ):
-                _lbl, mod = _instantiate_model(a.target, meta_init=True)
-                inp = parse_input_spec(a.input, default_dtype=a.dtype)
-                plan_opt = optimize_module(
-                    mod, inp, gpu=gpu, dtype=a.dtype, depth="kernel"
+                subject = selector_input(a.target, a.input, target, a.dtype)
+        if subject is None:
+            if a.input:
+                raise ValueError("proofline gap requires <target> and --input together")
+            if a.region is not None or a.train or a.benchmark or a.side != "baseline":
+                raise ValueError("Paired replay and region selection require a model")
+            if (
+                a.context_len is not None
+                or a.prompt_len != 1
+                or a.batch_size != 1
+                or a.gen_len
+                or a.quant
+                or a.kv_dtype
+                or a.lm_head_dtype
+                or a.embed_dtype
+                or a.as_decoder
+            ):
+                raise ValueError(
+                    "Symbolic workload and generation options require a model"
                 )
-        rep = reconcile_hardware_evidence(
-            plan_opt,
+            if a.from_trace:
+                from proofline.evidence.timeline import attribute_from_profiler_trace
+
+                raw = attribute_from_profiler_trace(
+                    a.from_trace, gpu=target.gpu, n_steps_in_trace=a.steps
+                )
+            elif has_hw_artifacts:
+                from proofline.evidence.hw_evidence import reconcile_hardware_evidence
+
+                raw = reconcile_hardware_evidence(
+                    device=target.gpu,
+                    ncu_csv=a.ncu_csv,
+                    sass_dump=a.sass,
+                    inductor_cache=a.inductor_cache,
+                    ptxas_log=a.ptxas_log,
+                    target_kernel_name=a.target_kernel,
+                    launch_id=a.launch_id,
+                    launch_seq=a.launch_seq,
+                    report_segment=a.report_segment,
+                )
+            else:
+                raise ValueError(
+                    "proofline gap --inductor-code requires <target> and --input"
+                )
+            if a.constraints:
+                raw["constraint_revision"] = target.revision
+            _print_gap(raw, a.json or a.from_trace is not None)
+            return
+        result: dict[str, Any] = analyze_gap(
+            subject,
+            target.gpu,
+            dtype=a.dtype,
+            batch_size=a.batch_size,
+            prompt_len=a.prompt_len,
+            context_len=a.context_len,
+            gen_len=a.gen_len,
+            quant=a.quant,
+            kv_dtype=a.kv_dtype,
+            lm_head_dtype=a.lm_head_dtype,
+            embed_dtype=a.embed_dtype,
+            as_decoder=a.as_decoder,
+            trace=a.from_trace,
+            n_steps_in_trace=a.steps,
+            benchmark=a.benchmark,
+            side=a.side,
+            eval_mode=not a.train,
+            inductor_code=Path(a.inductor_code) if a.inductor_code else None,
             ncu_csv=a.ncu_csv,
             sass_dump=a.sass,
             inductor_cache=a.inductor_cache,
             ptxas_log=a.ptxas_log,
-            device=gpu,
             target_kernel_name=a.target_kernel,
+            region=a.region,
             launch_id=a.launch_id,
             launch_seq=a.launch_seq,
             report_segment=a.report_segment,
         )
-        if a.constraints:
-            rep["constraint_revision"] = a.constraints.revision()
-        _print_gap(rep, a.json)
+        _print_gap(result, a.json)
+
+
+def _scorecard(as_json: bool) -> None:
+    from proofline.presentation.profiles import get_validation_scorecard
+
+    sc: dict[str, Any] = get_validation_scorecard()
+    if as_json:
+        print(json.dumps(sc, indent=2, ensure_ascii=False, allow_nan=False))
         return
-
-    if a.from_trace is not None:
-        if a.target is not None or a.input is not None:
-            raise ValueError(
-                "proofline gap --from-trace does not accept <target> or --input "
-                "(use `proofline optimize <target> --input <spec> --from-trace <path>` for model+trace attribution)"
+    print(
+        f"[Calibration Validation Scorecard] n={sc['n_benchmarks']} | "
+        f"mean datasheet attainment={sc['mean_datasheet_attainment_pct']:.1f}% "
+        f"(datasheet gap={sc['mean_datasheet_gap_pct']:.1f}%, closed by 15s calibrate)"
+    )
+    print(
+        "%-30s %-14s %10s %10s %10s %8s"
+        % ("Workload", "Device", "Spec(us)", "Cal(us)", "Meas(us)", "Attain")
+    )
+    print("-" * 88)
+    for r in sc["rows"]:
+        print(
+            "%-30s %-14s %10.1f %10.1f %10.1f %7.1f%%"
+            % (
+                r["workload"][:30],
+                r["device"][:14],
+                r["T_spec_floor_us"],
+                r["T_cal_floor_us"],
+                r["T_measured_us"],
+                r["roofline_attainment_pct"],
             )
-        from proofline.evidence.timeline import attribute_from_profiler_trace
-
-        rep = attribute_from_profiler_trace(
-            a.from_trace, gpu=gpu, n_steps_in_trace=a.steps
         )
-        if a.constraints:
-            rep["constraint_revision"] = a.constraints.revision()
-        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+    return
+
+
+def _print_gap(report: dict[str, Any], as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    elif "identity_binding" in report:
+        from proofline.evidence.hw_evidence import format_reconciliation_report
+
+        print(format_reconciliation_report(report))
+    elif "inductor_kernels" in report:
+        print(
+            f"[Inductor Gap] {report['model']} on {report['device']}: "
+            f"Inductor kernels={report['inductor_kernels']} vs Canonical G*={report['canonical_optimal_nodes']} "
+            f"(fusion breaks={report['n_fusion_breaks']}, est gap=+{report['est_inductor_fusion_gap_us']:.2f} us)"
+        )
+    else:
+        comparison: dict[str, Any] = report["evidence_comparison"]
+        values: str = "  ".join(
+            f"{key}={comparison[key]:.5g}"
+            for key in ("predicted_us", "observed_us", "gap_us")
+            if comparison[key] is not None
+        )
+        print(f"[{comparison['scope']}] {comparison['status']}  {values}")
+        if comparison.get("reason"):
+            print(comparison["reason"])
+        if report.get("buckets_us"):
+            for name, duration in report["buckets_us"].items():
+                if duration is not None:
+                    print(f"  {name}: {duration:.5g}")

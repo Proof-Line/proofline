@@ -33,6 +33,7 @@ from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.meta_inputs import CapturedOperands
 from proofline.graph.metadata import Packet, TensorInfo, _extract_layout_attrs, annotate
 from proofline.graph.provenance import bind_view, grouped_heads, mask_origin
+from proofline.graph.semantic import epilogue_stage
 from proofline.graph.stages import default_gpu
 from proofline.graph.trace import (
     TraceResult,
@@ -97,6 +98,8 @@ class _DAGTraceMeter(TorchDispatchMode):
             raise ValueError(f"input_requires_grad must be a bool or sequence of bool, got {input_requires_grad!r}")
         self.respect_grad_mode = bool(respect_grad_mode)
 
+        self._capturing_reference: bool = False
+        self._reference_body: bool = False
         self._live_tensors: list[torch.Tensor] = []
         # Aliases keep stable storage and role facts. Producer identity always
         # comes from the current storage version in the native trace session.
@@ -104,6 +107,11 @@ class _DAGTraceMeter(TorchDispatchMode):
         self._access: TraceAccess = TraceAccess()
         self._root_bytes: dict[int, int] = {}
         self._shared_parameter_roots: set[int] = set()
+        self._state_names: dict[int, str] = {}
+        self.interface_inputs: list[dict[str, Any]] = []
+        self._input_indices: dict[int, int] = {}
+        self.input_gradient_flags: list[bool] = []
+        self._detached_views: set[int] = set()
         self._tensor_range: dict[int, tuple[int, int] | None] = {}
         self._tensor_view_sig: dict[int, tuple[Any, ...]] = {}
 
@@ -145,6 +153,9 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.stage_serial_steps: list[float] = []
         self.stage_bwd_ratios: list[float] = []
         self._reads: list[stage_traffic.StageRead] = []
+        self._fixed_roots: set[int] = set()
+        self._fixed_unfused: float = 0
+        self._weight_unfused: float = 0
         self._view_ids: dict[tuple[Any, ...], int] = {}
         self._stage_escaped: list[dict[int, int]] = []
         # Track fusible kernel-launch groups independently of legacy `sid` stage accounting
@@ -205,12 +216,17 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._tensor_carries_grad[tid] = cg
             self._tensor_trainable_param[tid] = False
             self.model_input_roots.add(tid)
+            self._input_indices[tid] = idx_t
+            self.input_gradient_flags.append(cg)
             self.ext_inputs_bytes[tid] = nb
+            self.interface_inputs.append(
+                {"shape": list(t.shape), "dtype": str(t.dtype).removeprefix("torch.")}
+            )
         self._access.register_external(list(self.model_input_roots))
 
     def register_params(self, model: torch.nn.Module) -> float:
         allocations: dict[tuple[torch.UntypedStorage, torch.dtype], int] = {}
-        for p in list(model.parameters()) + list(model.buffers()):
+        for name, p in (*model.named_parameters(), *model.named_buffers()):
             if p is None:
                 continue
             tid = id(p)
@@ -237,11 +253,13 @@ class _DAGTraceMeter(TorchDispatchMode):
                             if self._tensor_range[view] is not None:
                                 start: int = self._tensor_view_sig[view][0] * p.element_size()
                                 self._tensor_range[view] = (start, start + self._tinfo[view][1])
+                self._state_names.setdefault(root, name)
                 self.param_roots[root] = self._root_bytes[root]
                 self.param_root_ids.add(root)
                 if p_req_grad:
                     self._param_requires_grad.add(root)
             else:
+                self._state_names[tid] = name
                 self._buffer_root_ids.add(tid)
         self._access.register_external([*self.param_root_ids, *self._buffer_root_ids])
         return float(sum(self.param_roots.values()))
@@ -396,11 +414,48 @@ class _DAGTraceMeter(TorchDispatchMode):
         # Auxiliary results (pool indices, norm statistics) retain their
         # own storage type rather than following the primary result.
         node_attrs["stage_index"] = sid
+        if any(root in self._input_indices for root, *_ in in_infos):
+            node_attrs["operand_input_indices"] = tuple(
+                self._input_indices.get(root) for root, *_ in in_infos
+            )
+        if any(id(value) in self._detached_views for value in in_tensors):
+            node_attrs["detached_ports"] = "".join(
+                "d" if id(value) in self._detached_views else "." for value in in_tensors
+            )
+        node_attrs["weight_reads"] = sum(
+            nb / t.element_size() for (_, _, _, nb, param, _), t in zip(in_infos, in_tensors) if param
+        )
+        if self._reference_body:
+            node_attrs["output_root_ids"] = tuple(id(t) for t in out_tensors)
+        names: tuple[str | None, ...] = tuple(self._state_names.get(info[0]) for info in in_infos)
+        if any(names):
+            node_attrs["operand_names"] = names
+            weight: str = next((name for name in names if name and name.endswith(".weight")), "")
+            if weight:
+                node_attrs["receiver"] = weight.rpartition(".")[0]
         node_attrs["operand_storage_elements"] = tuple(
             self._root_bytes.get(root, nb) // t.element_size()
             for (root, _, _, nb, _, _), t in zip(in_infos, in_tensors)
         )
         node_attrs["auxiliary_elements"] = sum(t.numel() for t in out_tensors[1:])
+        # Eager execution reads repeated operands; the fused cut below
+        # accounts for the union of each storage only once per stage.
+        declared_read = node_attrs.get("declared_read_bytes")
+        declared_write = node_attrs.get("declared_write_bytes")
+        for (root, _, _, nb, param, _), diff in zip(in_infos, node_attrs["operand_is_diff_dtype"]):
+            if param:
+                if declared_read is None:
+                    self._weight_unfused += nb
+            elif not diff:
+                self._fixed_roots.add(root)
+                if declared_read is None:
+                    self._fixed_unfused += nb
+        for index, value in enumerate(out_tensors):
+            if index or not (value.is_floating_point() or value.is_complex()):
+                self._fixed_roots.add(id(value))
+                if declared_write is None:
+                    self._fixed_unfused += torch_meter._tensor_nbytes(value)
+        self._fixed_unfused += (declared_read or 0) + (declared_write or 0)
 
     def _record_stage_read(
         self,
@@ -462,6 +517,7 @@ class _DAGTraceMeter(TorchDispatchMode):
                 model_outs.append(
                     {
                         "node_id": None,
+                        "dtype": str(t.dtype).removeprefix("torch."),
                         "root_id": tid,
                         "bytes": nb_t,
                         "shape": tuple(int(s) for s in t.shape),
@@ -565,6 +621,30 @@ class _DAGTraceMeter(TorchDispatchMode):
         result: stage_traffic.StageTraffic = self._traffic()
         return result.cache_hits, result.unique_parameters, result.max_reuse
 
+    def _storage_ledger(self, parameters: list[int]) -> dict[str, Any]:
+        # Reuse the native stage-cut algorithm for fixed-width storage,
+        # including escaped results which also have a downstream use.
+        fixed_traffic: list[int] = [0] * len(parameters)
+        fixed_boundary: int = 0
+        if self._fixed_roots:
+            returned: list[dict[int, int]] = [
+                {key: n for key, n in values.items() if key in self._fixed_roots}
+                for values in self._stage_escaped
+            ]
+            fixed: stage_traffic.StageTraffic = stage_traffic.account_stages(
+                [r for r in self._reads if r[2] is not None and r[2][0] in self._fixed_roots],
+                returned,
+            )
+            fixed_traffic = fixed.traffic
+            fixed_boundary = sum(fixed.external_inputs.values()) + sum(sum(row.values()) for row in returned)
+        return {
+            "stage_weights": parameters,
+            "stage_fixed": fixed_traffic,
+            "boundary_fixed": fixed_boundary,
+            "unfused_fixed": self._fixed_unfused,
+            "unfused_weights": self._weight_unfused,
+        }
+
     def build_stage_summary(self) -> dict[str, Any]:
         result: stage_traffic.StageTraffic = self._traffic()
         st_list: list[tuple[float, int]] = list(zip(self.stage_flops, result.traffic, strict=True))
@@ -578,12 +658,67 @@ class _DAGTraceMeter(TorchDispatchMode):
             "stage_serial_steps": list(self.stage_serial_steps),
             "stage_bwd_ratios": list(self.stage_bwd_ratios),
             "stage_l2_hits": result.cache_hits,
+            "storage_ledger": self._storage_ledger(result.parameter_reads),
             "unique_param_bytes": result.unique_parameters,
             "max_param_reuse": result.max_reuse,
             "max_stage_act_bytes": result.peak_activations,
             "Q_min_io_bytes": float(sum(self.external_inputs_seen.values()) + self.final_stage_out_bytes) if st_list else 0.0,
             "host_sync_ops": dict(self.host_sync_ops),
         }
+
+    def record_custom_call(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any],
+        operands: list[torch.Tensor], reference: Any,
+    ) -> None:
+        """Observe the registered math with the same tracer, in a local scope."""
+        from proofline.graph.metadata import _constant_slot
+
+        owner: OpNode = self.nodes[-1]
+        try:
+            owner.attrs["canonical_call"] = (
+                owner.name, owner.W_fwd, _constant_slot(args), _constant_slot(tuple(kwargs.items()))
+            )
+        except TypeError:
+            pass  # The call can carry host objects without a portable equality relation.
+        if reference is None:
+            return
+
+        from proofline.graph.references import reference_region
+
+        child: _DAGTraceMeter = _DAGTraceMeter(
+            self.sm_sram_bytes, self.b_elem, self.input_requires_grad, self.respect_grad_mode
+        )
+        child._reference_body = True
+        for tensor in operands:
+            tid: int = id(tensor)
+            root, size, parameter, argument = self._tinfo[tid]
+            child._tinfo[tid] = (root, size, parameter, argument)
+            child._init_view_meta(tensor, tid, size)
+            child._root_bytes[root] = self._root_bytes.get(root, size)
+            child._tensor_carries_grad[tid] = self._tensor_carries_grad.get(tid, False)
+            child._tensor_trainable_param[tid] = self._tensor_trainable_param.get(tid, False)
+            if parameter:
+                child.param_root_ids.add(root)
+                child.param_roots[root] = child._root_bytes[root]
+            if argument:
+                child.model_input_roots.add(root)
+            if root in self._buffer_root_ids:
+                child._buffer_root_ids.add(root)
+        child._access.register_external(list(owner.attrs["operand_root_ids"]))
+        self._capturing_reference = True
+        try:
+            with bind_active_tracer(child), child:
+                result: Any = reference(*args, **kwargs)
+            child.finalize_outputs(result)
+            if len(child.model_outputs) != len(owner.attrs["output_root_ids"]):
+                raise ValueError("Reference result count differs from the declared result count")
+            owner.attrs["reference_region"] = reference_region(
+                child.nodes, owner.attrs["operand_root_ids"], child.model_outputs, self.b_elem
+            )
+        except Exception as exc:  # noqa: BLE001 - optional callback; retain the measured opaque call.
+            owner.attrs["reference_error"] = f"{type(exc).__name__}: {exc}"[:240]
+        finally:
+            self._capturing_reference = False
 
     def record_custom_op(self, cost: CustomOpCost, in_tensors: list[torch.Tensor], out: Any) -> None:
         self.n_ops += 1
@@ -621,12 +756,10 @@ class _DAGTraceMeter(TorchDispatchMode):
         self.stage_flops[sid] = float(cost.flops_fwd)
 
         op_meta = self._collect_operand_attrs(in_tensors, in_infos)
-        in_bytes_dedup: dict[int, int] = {}
         has_param = False
         any_act_input = False
 
         for idx_in, (root_id, p_nid, p_sid, nb, is_p, is_min) in enumerate(in_infos):
-            in_bytes_dedup[root_id] = max(in_bytes_dedup.get(root_id, 0), nb)
             if is_p:
                 has_param = True
             else:
@@ -640,9 +773,8 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._reads.append((sid, int(cost.bytes_read), None))
 
         w_fwd = float(cost.flops_fwd)
-        q_in = float(cost.bytes_read) if cost.bytes_read is not None else float(sum(in_bytes_dedup.values()))
-        out_bytes = float(cost.bytes_write) if cost.bytes_write is not None else float(sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors))
-        q_fwd = q_in + out_bytes
+        out_bytes = float(cost.bytes_write) if cost.bytes_write is not None else float(q_write_raw)
+        q_fwd = (float(cost.bytes_read) if cost.bytes_read is not None else float(q_read_raw)) + out_bytes
         if cost.sram_hk_bytes_fwd is not None:
             q_hk_fwd = float(cost.sram_hk_bytes_fwd)
         elif cost.kind == "sdpa" and cost.extra_attrs:
@@ -701,6 +833,8 @@ class _DAGTraceMeter(TorchDispatchMode):
         compute_dtype = _infer_compute_dtype(cost.kind, in_tensors, out_tensors)
         node_attrs: dict[str, Any] = {
             "is_custom_op": not cost.is_builtin_aten,
+            "declared_read_bytes": cost.bytes_read,
+            "declared_write_bytes": cost.bytes_write,
             "act_in_bytes": act_save,
             "param_bytes": param_b,
             "out_bytes": out_bytes,
@@ -740,6 +874,9 @@ class _DAGTraceMeter(TorchDispatchMode):
         node_attrs["in_shapes"] = tuple(tuple(int(s) for s in t.shape) for t in in_tensors[:4])
         if out_tensors:
             node_attrs["out_shape"] = tuple(int(s) for s in out_tensors[0].shape)
+        if out_tensors:
+            node_attrs["out_dtype"] = str(out_tensors[0].dtype).removeprefix("torch.")
+            node_attrs["output_root_ids"] = tuple(id(t) for t in out_tensors)
         node_attrs.update(_extract_layout_attrs(in_tensors, out_tensors))
         if cost.kind == "sdpa":
             node_attrs["q_carries_grad"] = bool(op_cg_eff[0]) if len(op_cg_eff) >= 1 else False
@@ -858,7 +995,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self, func: Any, types: Any, args: tuple[Any, ...] = (), kwargs: dict[str, Any] | None = None,
     ) -> Any:
         kwargs = kwargs or {}
-        if is_tracer_paused():
+        if self._capturing_reference or is_tracer_paused():
             return func(*args, **kwargs)
         fname = str(func)
         short = torch_meter._short_op_name(fname)
@@ -902,13 +1039,11 @@ class _DAGTraceMeter(TorchDispatchMode):
         r["bytes"] += int(unfused_bytes)
 
         op_meta = self._collect_operand_attrs(in_tensors, in_infos)
-        in_bytes_dedup: dict[int, int] = {}
         producer_sids: list[int] = []
         has_param = False
         any_act_input = False
 
         for root_id, p_nid, p_sid, nb, is_p, is_min in in_infos:
-            in_bytes_dedup[root_id] = max(in_bytes_dedup.get(root_id, 0), nb)
             if p_sid is not None:
                 producer_sids.append(p_sid)
             if is_p:
@@ -935,9 +1070,8 @@ class _DAGTraceMeter(TorchDispatchMode):
             if not effects.name or func._schema.returns[0].alias_info is not None:
                 mutated[id(out_tensors[0])] = next(iter(mutated.values()))
 
-        if kind == "pointwise" and producer_sids:
-            sid = max(producer_sids)
-        else:
+        sid = epilogue_stage(kind, producer_sids)
+        if sid is None:
             sid = self._new_stage(kind, serial_steps=1.0, bwd_ratio=self._backward_work_ratio)
 
         self.stage_flops[sid] += w_fwd
@@ -950,8 +1084,9 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._record_stage_read(sid, root_id, p_sid, nb, byte_range=b_rng, view_sig=v_sig)
 
         out_bytes = sum(torch_meter._tensor_nbytes(ot) for ot in out_tensors)
-        q_in = sum(in_bytes_dedup.values())
-        q_fwd = float(q_in + out_bytes)
+        # Ordered ports are the eager and operator demand. Only the stage
+        # cut above unions shared storage, including disjoint input views.
+        q_fwd = float(unfused_bytes)
 
         grad_active = (not self.respect_grad_mode) or bool(torch.is_grad_enabled())
         is_non_diff_creation = short in (
@@ -1288,6 +1423,33 @@ def dag_from_torch_module(
     assumptions: dict[str, Any] = trace_assumptions(
         {**meter.host_sync_ops, **meter.dynamic_ops_used}, meter.auto_inferred_ops
     )
+    # Module structure and unused state are capture facts. A saved worker
+    # should never have to load the original module to recover these counts.
+    blocks: int = 0
+    linear_widths: int = 0
+    for module in m_trace.modules():
+        if isinstance(module, torch.nn.ModuleList) or (
+            module is m_trace and isinstance(module, torch.nn.Sequential)
+        ):
+            if len(module) >= 2:
+                blocks = max(blocks, len(module))
+        if isinstance(module, torch.nn.Linear):
+            linear_widths += module.in_features + module.out_features
+    manifest: dict[str, int] = {
+        "n_blocks": blocks,
+        "linear_widths": linear_widths,
+        "param_elements": int(p_bytes / b_elem),
+        "trainable_elements": sum(
+            nb // b_elem for key, nb in meter.param_roots.items() if key in meter._param_requires_grad
+        ),
+        "n_trainable_tensors": len(meter._param_requires_grad),
+        "n_param_tensors": len(meter.param_roots),
+        "max_param_elements": max(meter.param_roots.values(), default=0) // b_elem,
+        "buffer_elements": sum(b.numel() for b in m_trace.buffers() if b.is_floating_point()),
+        "fixed_buffer_bytes": sum(
+            b.numel() * b.element_size() for b in m_trace.buffers() if not b.is_floating_point()
+        ),
+    }
     return ComputeDAG(
         name=model.__class__.__name__,
         nodes=meter.nodes,
@@ -1297,6 +1459,15 @@ def dag_from_torch_module(
         output_bytes=out_bytes if meter.nodes else 0.0,
         notes={
             "n_view_ops": meter.n_views,
+            "state_manifest": manifest,
+            "batch_size": next((v["shape"][0] for v in meter.interface_inputs if v["shape"]), 1),
+            "semantic_interface": {
+                "inputs": meter.interface_inputs,
+                "outputs": [
+                    {"shape": list(value["shape"]), "dtype": value["dtype"]}
+                    for value in meter.model_outputs
+                ],
+            },
             "trace_error": err,
             "dtype_key": _dtype_key(dtype if dtype is not None else target_dtype),
             "trace_width": target_dtype.itemsize,
@@ -1304,6 +1475,8 @@ def dag_from_torch_module(
             "eval_mode": bool(eval_mode),
             "enable_grad": bool(use_enable_grad),
             "input_grad_policy": meter.input_grad_policy,
+            "input_count": len(meter.interface_inputs),
+            "input_gradient_flags": meter.input_gradient_flags,
             "has_grad_boundary": True,
             "output_node_ids": list(meter.output_node_ids),
             "diff_output_node_ids": list(meter.diff_output_node_ids),

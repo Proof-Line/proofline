@@ -32,6 +32,7 @@ from proofline._native import selection
 from proofline.compiler.forge.common import _requested_registers
 from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
 from proofline.compiler.megakernel import analyze_inter_kernel_boundaries
+from proofline.compiler.optimization_input import OptimizationInput
 from proofline.compiler.plans.certification import (
     evaluate_blueprint_step_certification as evaluate_blueprint_step_certification,
 )
@@ -80,24 +81,26 @@ from proofline.compiler.plans.scaffold import (
 from proofline.compiler.plans.schedules import (
     _DEPTH_RANK,
     Schedules,
-    _aligned_eval_mode,
     plan_schedules,
 )
 from proofline.compiler.plans.schedules import VALID_DEPTHS as VALID_DEPTHS
-from proofline.config import effective_settings, use_config
+from proofline.config import effective_settings
 from proofline.graph.bounds import evaluate_dag_bounds
 from proofline.graph.ir import ComputeDAG
+from proofline.graph.semantic import read_dag
 from proofline.graph.trace import require_complete_dag, require_complete_report
 from proofline.hardware.arch_specs import (
     get_arch_capability,
 )
-from proofline.hardware.constraints import ConstraintIR, host_configuration
-from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
 from proofline.scheduling.layout_analyzer import analyze_dag_layouts
 
 if TYPE_CHECKING:
     from torch import nn
 
+    from proofline.experiments.semantic import RuntimeCall
     from proofline.host.ir import SemanticInput
 
 
@@ -122,7 +125,7 @@ def _sanitize_json_tree(obj: Any) -> Any:
 
 
 def optimize_module(
-    model: nn.Module | SemanticInput,
+    model: nn.Module | SemanticInput | OptimizationInput | RuntimeCall,
     example_input: Any = None,
     gpu: GPU | str | ConstraintIR | None = None,
     *,
@@ -149,6 +152,7 @@ def optimize_module(
     prompt_len: int = 1,
     context_len: int | None = None,
     rewrite_policy: str | None = None,
+    runtime: RuntimeCall | None = None,
 ) -> dict[str, Any]:
     """Produce a layered, hardware-grounded low-level optimization plan for a live module or linked semantic input."""
     defaults: dict[str, Any] = effective_settings("optimize")
@@ -201,81 +205,43 @@ def optimize_module(
             raise ValueError("memory_budget_mb requires include_backward=True")
 
     dtype = defaults["dtype"] if dtype is None else dtype
-    device: GPU
-    if isinstance(gpu, ConstraintIR):
-        device = DeviceSelection.resolve(gpu).gpu
-    elif isinstance(gpu, str):
-        device, _ = parse_device_spec(gpu)
-    else:
-        device = gpu
+    from proofline.compiler.canonical_passes import canonicalize_dag
+    from proofline.compiler.semantic import execution_revision
 
-    # Resolve tensor signatures, storage ratios and all downstream schedulers
-    # in the saved device's format namespace. Restore the caller's policies
-    # even if a model callback raises during capture.
-    with use_config(host_configuration(device)):
-        environment: ConstraintIR = device.constraint_ir()
+    with physical(gpu) as target:
+        device: GPU = target.gpu
+        environment: ConstraintIR = target.constraints
         cap = get_arch_capability(device)
         d_rank = _DEPTH_RANK[d_norm]
-        phase_scope = "fwd_bwd" if include_backward else "fwd"
-
-        from proofline.host.ir import SemanticInput
-
-        workload_identity: dict[str, Any]
-        raw_dag: ComputeDAG
-        canon_dag: ComputeDAG
-        canon_stats: dict[str, Any]
-        planner_model: nn.Module | ComputeDAG
-        semantic: SemanticInput | None = None
-        if isinstance(model, SemanticInput):
-            from proofline.compiler.canonical_passes import canonicalize_dag
-            from proofline.compiler.semantic import execution_revision
-
-            if example_input is not None:
-                raise ValueError("Bind semantic inputs on SemanticInput, not example_input")
-            semantic = model
-            # A report can be revalidated without the defining catalog.
-            dtype = environment.canonical_format(dtype)
-            raw_dag = semantic.dag(
-                dtype, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
-                training=not eff_eval_mode, input_requires_grad=include_backward or not eff_eval_mode,
-            )
-            require_complete_dag(raw_dag)
-            planner_model = raw_dag
-            workload_identity = {
-                **semantic.identity(environment),
-                "workload_revision": execution_revision(
-                    semantic, environment, dtype, batch_size=batch_size, prompt_len=prompt_len,
-                    context_len=context_len, eval_mode=eff_eval_mode, include_backward=include_backward,
-                ),
-                "dtype": dtype, "dtype_canonical": dtype,
-                "eval_mode": eff_eval_mode, "phase_scope": phase_scope,
-                "batch_size": batch_size, "prompt_len": prompt_len,
-                "context_len": prompt_len if context_len is None else context_len,
-            }
-            canon_dag = canonicalize_dag(raw_dag, device, rewrite_policy=rewrite_policy)
-            canon_stats = dict(canon_dag.notes.get("canonical_stats", {}))
-            canon_stats.update(n_raw_nodes=len(raw_dag.nodes), n_canon_nodes=len(canon_dag.nodes))
-        else:
-            from proofline.compiler.canonical import trace_canonical_dag
-            from proofline.experiments.bench import build_workload_identity
-            from proofline.graph.autodiff_bounds import dag_from_torch_module
-            from proofline.graph.meter import _parse_dtype
-
-            planner_model = model
-            workload_identity = build_workload_identity(
-                model, example_input, dtype=_parse_dtype(dtype),
-                eval_mode=eff_eval_mode, phase_scope=phase_scope,
-            )
-            with _aligned_eval_mode(model, eff_eval_mode):
-                raw_dag = dag_from_torch_module(
-                    model, example_input, dtype=dtype, gpu=device,
-                    eval_mode=eff_eval_mode, enable_grad=include_backward,
-                )
-                require_complete_dag(raw_dag)
-                canon_dag, canon_stats = trace_canonical_dag(
-                    model, example_input, dtype=dtype, gpu=device, eval_mode=eff_eval_mode,
-                    rewrite_policy=rewrite_policy,
-                )
+        phase_scope: str = "fwd_bwd" if include_backward else "fwd"
+        dtype = environment.canonical_format(dtype)
+        source: OptimizationInput = OptimizationInput.bind(
+            model, example_input, gpu=device, dtype=dtype,
+            eval_mode=eff_eval_mode, include_backward=include_backward, runtime=runtime,
+        )
+        semantic: SemanticInput = source.subject
+        revision: str = execution_revision(
+            semantic, environment, dtype, batch_size=batch_size, prompt_len=prompt_len,
+            context_len=context_len, eval_mode=eff_eval_mode, include_backward=include_backward,
+        )
+        workload_identity: dict[str, Any] = source.runtime_identity(dtype, eff_eval_mode, phase_scope) or {
+            **semantic.identity(environment),
+            "workload_revision": revision,
+            "dtype": dtype, "dtype_canonical": dtype,
+            "eval_mode": eff_eval_mode, "phase_scope": phase_scope,
+            "batch_size": batch_size, "prompt_len": prompt_len,
+            "context_len": prompt_len if context_len is None else context_len,
+        }
+        raw_dag: ComputeDAG = read_dag(
+            semantic, dtype, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
+            training=not eff_eval_mode, input_requires_grad=include_backward or not eff_eval_mode,
+        )
+        require_complete_dag(raw_dag)
+        canon_dag: ComputeDAG = canonicalize_dag(
+            raw_dag, device, rewrite_policy=rewrite_policy, eval_mode=eff_eval_mode,
+        )
+        canon_stats: dict[str, Any] = dict(canon_dag.notes.get("canonical_stats", {}))
+        canon_stats.update(n_raw_nodes=len(raw_dag.nodes), n_canon_nodes=len(canon_dag.nodes))
         m_rep: dict[str, Any] = report_from_dag(raw_dag, device, dtype=dtype)
         require_complete_report(m_rep)
         ev_canon = evaluate_dag_bounds(canon_dag, device, phase="train_store" if include_backward else "forward")
@@ -296,10 +262,10 @@ def optimize_module(
         hbm_canon_stage_mb = _require_finite_nonneg(ev_canon["Q_stage_MB"], "Q_canon_stage_MB")
 
         schedules: Schedules = plan_schedules(
-            planner_model,
-            example_input,
+            source,
             raw_dag,
             device,
+            batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
             dtype=dtype,
             eff_eval_mode=eff_eval_mode,
             include_backward=include_backward,
@@ -313,8 +279,7 @@ def optimize_module(
             requested_regs=requested_regs,
         )
         evidence: Evidence = gather_evidence(
-            model,
-            example_input,
+            semantic,
             raw_dag,
             device,
             cap,
@@ -501,7 +466,6 @@ def optimize_module(
             },
             "validation_protocol": validation_protocol,
         }
-        if semantic is not None:
-            result.update(semantic.identity(environment))
-            result["workload_revision"] = workload_identity["workload_revision"]
+        result.update(semantic.identity(environment))
+        result["workload_revision"] = revision
         return _sanitize_json_tree(result)

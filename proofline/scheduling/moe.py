@@ -12,8 +12,9 @@ from proofline.hardware.arch_specs import (
     ArchCapability,
     get_arch_capability,
 )
-from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.constraints import ConstraintIR, _host_device
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Experts, activation_bytes, activation_spelling
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.expert_routing import (
     _build_routing_counts,
@@ -23,10 +24,10 @@ from proofline.scheduling.non_gemm_common import (
     _cached_plan,
     _require_bool,
     _require_str,
-    _resolve_gpu,
     _safe_float,
     _safe_int_ratio,
     _validate_device_numbers,
+    schedule_target,
 )
 from proofline.scheduling.nongemm_policy import MoE, explicit, resolve_policy
 from proofline.scheduling.policies import DotBackend
@@ -81,58 +82,57 @@ def solve_moe_grouped_gemm_schedule(
         raise ValueError(f"skew_factor must be finite and >= 1.0, got {skew_factor!r}")
 
     spelling: str = str(defaults.dtype(dtype))
-    dev: GPU = _resolve_gpu(device, defaults, spelling)
+    ir: ConstraintIR = schedule_target(device, defaults, spelling)
+    workload: str = ir.canonical_format(spelling)
+    spelling = activation_spelling(ir, spelling)
+    if weight_dtype is None and ir.canonical_format(spelling) != workload:
+        weight_dtype = workload
 
     counts, routing_source = _build_routing_counts(e_num, t_tok, tk_e, routing_counts, skew_factor)
     counts_t: tuple[int, ...] = tuple(counts)
     skew_out: int | float | None = skew_factor if routing_counts is None else None
-    return _solve_moe_grouped_gemm_schedule_impl(
+    report: dict[str, Any] = _solve_moe_grouped_gemm_schedule_impl(
         resolve_policy(defaults.policy("moe", policy), MoE),
-        e_num,
-        t_tok,
-        tk_e,
-        h_dim,
-        f_dim,
+        Experts(e_num, t_tok, tk_e, h_dim, f_dim, gated_b),
         counts_t,
         routing_source,
         skew_out,
-        gated_b,
         spelling,
         str(weight_dtype) if weight_dtype is not None else None,
-        dev,
+        ir,
         top_k_i,
         max_regs_i,
         tgt_str,
         backend,
     )
+    # Equivalent constraint revisions may have distinct presentation names.
+    report["device"] = ir.profile.name
+    return report
 
 
 @_cached_plan
 def _solve_moe_grouped_gemm_schedule_impl(
     policy: MoE,
-    e_num: int,
-    t_tok: int,
-    tk_e: int,
-    h_dim: int,
-    f_dim: int,
+    shape: Experts,
     counts_t: tuple[int, ...],
     routing_source: str,
     skew_out: float | int | None,
-    gated_b: bool,
     spelling: str,
     weight_dtype: str | None,
-    dev: GPU,
+    ir: ConstraintIR,
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
     backend: DotBackend,
 ) -> dict[str, Any]:
+    e_num, t_tok, tk_e = shape.num_experts, shape.total_tokens, shape.top_k_experts
+    h_dim, f_dim, gated_b = shape.hidden_dim, shape.ffn_dim, shape.gated_mlp
+    dev: GPU = _host_device(ir)
     cap: ArchCapability = get_arch_capability(dev)
-    ir: ConstraintIR = dev.constraint_ir()
     limits: occupancy.Limits = ir.limits
     dk: str = ir.canonical_format(spelling)
     w_dk: str = ir.canonical_format(weight_dtype) if weight_dtype is not None else dk
-    b_act: float = _safe_float(ir.profile.storage_bytes(dk), "b_act")
+    b_act: float = _safe_float(activation_bytes(ir, dk), "b_act")
     b_w: float = _safe_float(ir.profile.storage_bytes(w_dk), "b_w")
     n_sm, f_tc, _f_fp32, _f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
     pointer_bytes: int | None = None

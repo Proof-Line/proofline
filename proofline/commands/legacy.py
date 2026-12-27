@@ -10,19 +10,19 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any, TextIO, TypedDict
 
+from proofline.commands.summaries import (
+    _print_distributed_summary,
+    _print_llm_summary,
+    print_distributed_llm,
+)
+from proofline.fleet.batch import infer_leading_batch
 from proofline.host.models import (
     _instantiate_model,
     load_source_file,
     load_target,
     parse_input_spec,
 )
-from proofline.commands.summaries import (
-    _print_distributed_summary,
-    _print_llm_summary,
-    print_distributed_llm,
-)
 from proofline.host.targets import resolve_target
-from proofline.fleet.batch import infer_leading_batch
 
 if TYPE_CHECKING:
     from proofline.fleet.interconnect import InterconnectSpec
@@ -66,14 +66,14 @@ def _device(a: argparse.Namespace) -> GPU:
 
 
 def _generation(a: argparse.Namespace, gpu: GPU) -> None:
-    from proofline.cli import _resolve_llm_config
+    from proofline.host.frontends import decoder_input
     from proofline.serving.llm_moe import (
         analyze_llm_generation,
         analyze_moe_offload_placement,
         llm_quantization_sweep,
     )
 
-    cfg = _resolve_llm_config(a.llm)
+    subject = decoder_input(a.llm)
     if a.dist or a.recommend_parallel:
         from proofline.fleet.distributed import (
             analyze_distributed_llm,
@@ -87,7 +87,7 @@ def _generation(a: argparse.Namespace, gpu: GPU) -> None:
             rep_d = recommend_optimal_parallelism(
                 world_size=a.recommend_parallel,
                 gpu=gpu,
-                llm_config=cfg,
+                llm_config=subject,
                 interconnect=fabric,
                 dtype=a.quant,
                 phase=l_phase,
@@ -97,7 +97,7 @@ def _generation(a: argparse.Namespace, gpu: GPU) -> None:
             )
         else:
             rep_d = analyze_distributed_llm(
-                cfg,
+                subject,
                 gpu,
                 a.dist,
                 interconnect=fabric,
@@ -110,11 +110,11 @@ def _generation(a: argparse.Namespace, gpu: GPU) -> None:
         if a.json:
             print(json.dumps(rep_d, indent=2, ensure_ascii=False, allow_nan=False))
         else:
-            print_distributed_llm(cfg.name, gpu.name, rep_d)
+            print_distributed_llm(subject.name, gpu.name, rep_d)
         return
 
     gen_rep = analyze_llm_generation(
-        cfg,
+        subject,
         gpu,
         prompt_len=a.prompt_len,
         gen_len=a.gen_len,
@@ -123,7 +123,7 @@ def _generation(a: argparse.Namespace, gpu: GPU) -> None:
     )
     off_rep = (
         analyze_moe_offload_placement(
-            cfg,
+            subject,
             gpu,
             quant=a.quant,
             prompt_len=a.prompt_len,
@@ -138,7 +138,11 @@ def _generation(a: argparse.Namespace, gpu: GPU) -> None:
     )
     sw_rep = (
         llm_quantization_sweep(
-            cfg, gpu, prompt_len=a.prompt_len, gen_len=a.gen_len, batch_size=max(1, a.batch_size)
+            subject,
+            gpu,
+            prompt_len=a.prompt_len,
+            gen_len=a.gen_len,
+            batch_size=max(1, a.batch_size),
         )
         if a.llm_sweep
         else None
@@ -169,7 +173,11 @@ def _register_hooks(hooks: list[str]) -> None:
 
 
 def _distributed(
-    a: argparse.Namespace, gpu: GPU, models: dict[str, Any], input_spec: TensorInputs, json_out: TextIO
+    a: argparse.Namespace,
+    gpu: GPU,
+    models: dict[str, Any],
+    input_spec: TensorInputs,
+    json_out: TextIO,
 ) -> None:
     from proofline.fleet.distributed import (
         analyze_distributed_module,
@@ -198,11 +206,13 @@ def _distributed(
         else:
             report = analyze_distributed_module(model, input_spec, gpu, a.dist, **options)
             if a.formal_z3:
-                report["z3"] = prove_distributed_step_z3(model, input_spec, gpu, a.dist, **options)
+                report["z3"] = prove_distributed_step_z3(
+                    model, input_spec, gpu, a.dist, report=report, **options
+                )
             if a.emit_lean:
                 output = a.emit_lean if len(models) == 1 else f"{a.emit_lean}.{name}.lean"
                 report["lean"] = emit_distributed_lean4_certificate(
-                    model, input_spec, gpu, a.dist, output, verify=True, **options
+                    model, input_spec, gpu, a.dist, output, verify=True, report=report, **options
                 )
         reports[name] = report
     if a.json:
@@ -240,13 +250,21 @@ def run_legacy(raw_argv: list[str]) -> None:
 
     if a.list_gpus:
         if a.json:
-            print(json.dumps({k: str(v) for k, v in GPU_PRESETS.items()}, indent=2, allow_nan=False))
+            print(
+                json.dumps({k: str(v) for k, v in GPU_PRESETS.items()}, indent=2, allow_nan=False)
+            )
         else:
             for k, v in GPU_PRESETS.items():
                 print("%-22s -> %s" % (k, v))
         return
 
-    gpu: GPU = _device(a)
+    from proofline.host.ir import physical
+
+    with physical(_device(a)) as target:
+        _run_bound(a, target.gpu)
+
+
+def _run_bound(a: argparse.Namespace, gpu: GPU) -> None:
     if a.advise_gguf:
         from proofline.compiler.advisor import advise_gguf_graph, print_graph_advice
 

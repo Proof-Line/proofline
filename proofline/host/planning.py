@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import effective_settings, settings
+from proofline.fleet.batch import has_decoder
 from proofline.host.ir import SemanticInput, physical
 from proofline.host.targets import Target, resolve_target
 
@@ -52,10 +53,11 @@ class PlanRequest:
     """Shared CLI/MCP training plan. Resolve only the active mode's defaults."""
 
     mode: str
-    target: str | SemanticInput
+    target: str | SemanticInput | LLMConfig | Module
     gpu: str | GPU | DeviceSelection | ConstraintIR | SystemIR
     dtype: str
     input_spec: str | None = None
+    example_input: TensorInputs | None = None
     base_quant: str | None = None
     lora_rank: int | None = None
     world_size: int | None = None
@@ -89,7 +91,7 @@ class PlanRequest:
             )
         return value
 
-    def _grpo(self, cfg: LLMConfig, gpu: GPU, count: int) -> dict[str, Any]:
+    def _grpo(self, cfg: SemanticInput, gpu: GPU, count: int) -> dict[str, Any]:
         from proofline.fleet.training_and_concurrency import analyze_grpo_step
 
         prompt: int
@@ -119,14 +121,22 @@ class PlanRequest:
             vram_reserve_gib=self.vram_reserve_gib,
         )
 
-    def _module(self, target: Target) -> tuple[Module, TensorInputs]:
-        if not target.inputs:
-            raise ValueError(f"--input required for --mode {self.mode} with PyTorch modules")
+    def _module(self, target: Target | Module) -> tuple[Module, TensorInputs]:
         from torch.nn import Module
 
         from proofline.host.models import _instantiate_model, parse_input_spec
 
-        inputs: TensorInputs = parse_input_spec(target.inputs, default_dtype=self.dtype)
+        signature: str | None = target.inputs if isinstance(target, Target) else self.input_spec
+        if self.example_input is not None:
+            inputs: TensorInputs = self.example_input
+        elif signature:
+            inputs = parse_input_spec(signature, default_dtype=self.dtype)
+        elif isinstance(target, Module):
+            inputs = ()
+        else:
+            raise ValueError(f"--input required for --mode {self.mode} with PyTorch modules")
+        if isinstance(target, Module):
+            return target, inputs
         model: object
         _, model = _instantiate_model(target.spec, meta_init=True)
         if not isinstance(model, Module):
@@ -161,6 +171,8 @@ class PlanRequest:
                 self._integer(key)
         if self.recompute is not None and self.recompute not in ("auto", "store_all", "recompute_cheap"):
             raise ValueError("Unknown recompute policy; choose auto, store_all or recompute_cheap")
+        if self.input_spec is not None and self.example_input is not None:
+            raise ValueError("Supply either input_spec or example_input")
         if self.input_spec and (isinstance(self.target, SemanticInput) or self.mode == "grpo"):
             raise ValueError("input_spec is only supported for PyTorch modules; use inputs for Semantic IR")
         if self.max_regs is not None and not 16 <= self.max_regs <= 255:
@@ -208,8 +220,7 @@ class PlanRequest:
         gpu: GPU,
         count: int,
         system: SystemIR | None,
-        cfg: LLMConfig | None,
-        model: Module | SemanticInput | None,
+        model: Module | SemanticInput,
         example: TensorInputs | None,
     ) -> dict[str, Any]:
         from proofline.fleet.distributed import (
@@ -219,31 +230,26 @@ class PlanRequest:
             recommend_optimal_parallelism,
         )
 
-        phase: str = self.phase or ("both" if cfg is not None else "train")
+        decoder: SemanticInput | None = (
+            model if isinstance(model, SemanticInput) and has_decoder(model) else None
+        )
+        phase: str = self.phase or ("both" if decoder is not None else "train")
         length: int | None = self._tokens
         if length is None:
             length = settings("legacy")["prompt_len"]
         fabric: InterconnectSpec | None = system.interconnect(count) if system is not None else None
-        if cfg is not None and phase == "train":
-            # Use full token logits and gradients for a decoder training step.
-            # The serving estimator measures prefill/decode, not backpropagation.
-            from proofline.serving.ir import compile_serving_ir
-
-            model = (
-                self.target
-                if isinstance(self.target, SemanticInput)
-                else SemanticInput(compile_serving_ir(cfg))
-            )
-            cfg = None
-        if cfg is None:
+        # The decoder graph has full logits and gradients for training;
+        # only generation uses the compact serving trajectory.
+        generation: SemanticInput | None = decoder if phase != "train" else None
+        if generation is None:
             if phase not in ("train", "forward") or self.gen_len is not None:
                 raise ValueError("Tensor parallel plans use train or forward; generation requires a decoder")
         elif self.context_len is not None:
             raise ValueError("A generation trajectory derives context from the prompt and decode horizon")
         if self.strategy is None:
             return recommend_optimal_parallelism(
-                llm_config=cfg,
-                model=model,
+                llm_config=generation,
+                model=None if generation is not None else model,
                 example_input=example,
                 gpu=gpu,
                 world_size=count,
@@ -255,9 +261,9 @@ class PlanRequest:
                 context_len=self.context_len,
                 gen_len=self.gen_len,
             )
-        if cfg is not None:
+        if generation is not None:
             report: dict[str, Any] = analyze_distributed_llm(
-                cfg,
+                generation,
                 gpu=gpu,
                 strategy=self.strategy,
                 interconnect=fabric,
@@ -269,7 +275,6 @@ class PlanRequest:
             )
             report["device"] = gpu.name
             return report
-        assert model is not None
         return analyze_distributed_module(
             model,
             example,
@@ -283,49 +288,51 @@ class PlanRequest:
             context_len=self.context_len,
         )
 
-    def _run(self, gpu: GPU, count: int, system: SystemIR | None) -> dict[str, Any]:
-        from proofline.serving.models import is_llm_like, resolve_llm_config
+    def _source(self) -> tuple[Module | SemanticInput, TensorInputs | None]:
+        from proofline.host.frontends import decoder_input
+        from proofline.serving.models import LLMConfig, is_llm_like
 
-        model: Module | SemanticInput | None = None
-        cfg: LLMConfig | None = None
-        example: TensorInputs | None = None
         if isinstance(self.target, SemanticInput):
-            if self.mode == "grpo" or (self.mode in ("parallel", "lora") and self.target.graph.is_decoder):
-                cfg = self.target.decoder()
-            else:
-                model = self.target
-        else:
-            target: Target = resolve_target(self.target, self.input_spec)
+            if self.example_input is not None:
+                raise ValueError("Use inputs to bind a Semantic IR entry")
+            return self.target, None
+        if isinstance(self.target, LLMConfig):
+            if self.example_input is not None or self.input_spec:
+                raise ValueError("Supply decoder dimensions via batch_size and seq_len")
+            return decoder_input(self.target), None
+        target: Target | Module
+        if isinstance(self.target, str):
+            target = resolve_target(self.target, self.input_spec)
             if self.mode == "grpo" or is_llm_like(target.spec):
-                cfg = resolve_llm_config(target.spec, allow_hub=self.online)
-                if self.mode in ("train", "fuse", "diffusion"):
-                    from proofline.serving.ir import compile_serving_ir
+                if self.example_input is not None:
+                    raise ValueError("Supply decoder dimensions via batch_size and seq_len")
+                return decoder_input(target.spec, online=self.online), None
+        else:
+            if self.mode == "grpo":
+                raise ValueError("GRPO requires a decoder semantic entry or LLMConfig")
+            target = self.target
+        if (
+            self.mode not in ("lora", "parallel") and self.batch_size is not None
+            or self.mode != "lora" and self._tokens is not None
+            or self.context_len is not None
+        ):
+            raise ValueError("Set tensor dimensions in --input for a PyTorch module, or use --from ir")
+        return self._module(target)
 
-                    model = SemanticInput(compile_serving_ir(cfg))
-            else:
-                if (
-                    self.mode not in ("lora", "parallel")
-                    and self.batch_size is not None
-                    or (self.mode != "lora" and self._tokens is not None)
-                    or self.context_len is not None
-                ):
-                    raise ValueError(
-                        "Set tensor dimensions in --input for a PyTorch module, or use --from ir"
-                    )
-                model, example = self._module(target)
-
+    def _run(self, gpu: GPU, count: int, system: SystemIR | None) -> dict[str, Any]:
+        model, example = self._source()
         if self.mode == "grpo":
-            assert cfg is not None
-            return self._grpo(cfg, gpu, count)
+            assert isinstance(model, SemanticInput)
+            return self._grpo(model, gpu, count)
         if self.mode == "parallel":
-            return self._parallel(gpu, count, system, cfg, model, example)
+            return self._parallel(gpu, count, system, model, example)
         if self.mode == "lora":
-            if cfg is not None and self.context_len is not None:
+            if self.context_len is not None and isinstance(model, SemanticInput) and has_decoder(model):
                 raise ValueError("Decoder LoRA uses a single sequence; use --seq-len")
             from proofline.fleet.post_training import analyze_lora_training
 
             return analyze_lora_training(
-                cfg if cfg is not None else model,
+                model,
                 gpu,
                 example_input=example,
                 dtype=self.dtype,
@@ -337,7 +344,6 @@ class PlanRequest:
                 grad_accum_steps=self.grad_accum_steps,
                 vram_reserve_gib=self.vram_reserve_gib,
             )
-        assert model is not None
         if self.mode == "diffusion":
             from proofline.fleet.post_training import analyze_diffusion_generation
 
@@ -391,7 +397,7 @@ class PlanRequest:
 
 
 def plan_model(
-    model: str | SemanticInput | Path | Mapping[str, Any],
+    model: str | SemanticInput | Path | Mapping[str, Any] | LLMConfig | Module,
     target: str | GPU | DeviceSelection | ConstraintIR | SystemIR | None = None,
     *,
     mode: str | None = None,
@@ -402,13 +408,13 @@ def plan_model(
     facts: dict[str, Any] = {
         key: options.pop(key) for key in ("entry", "inputs", "members", "bindings") if key in options
     }
-    subject: str | SemanticInput
-    if isinstance(model, str):
+    subject: str | SemanticInput | LLMConfig | Module
+    if isinstance(model, (Mapping, Path, SemanticInput)):
+        subject = SemanticInput.coerce(model, **facts)
+    else:
         if facts:
             raise ValueError("Use SemanticInput, a document or a Path to supply semantic linkage facts")
         subject = model
-    else:
-        subject = SemanticInput.coerce(model, **facts)
     dtype: str | None = options.pop("dtype", None)
     if "strategy" in options:
         from proofline.fleet.communication import ParallelStrategy

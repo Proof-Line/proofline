@@ -10,12 +10,13 @@ void
 bind_stage_traffic(py::module_& m) {
     using namespace proofline::performance;
 
-    py::class_<StageTraffic>(m, "StageTraffic")
+    py::class_<StageBreakdown>(m, "StageTraffic")
         .def_readonly("reads", &StageTraffic::reads)
         .def_readonly("traffic", &StageTraffic::traffic)
         .def_readonly("cache_hits", &StageTraffic::cache_hits)
         .def_readonly("external_inputs", &StageTraffic::external_inputs)
         .def_readonly("reuse", &StageTraffic::reuse)
+        .def_readonly("parameter_reads", &StageBreakdown::parameter_reads)
         .def_readonly("unique_parameters", &StageTraffic::unique_parameters)
         .def_readonly("peak_activations", &StageTraffic::peak_activations)
         .def_readonly("max_reuse", &StageTraffic::max_reuse);
@@ -39,7 +40,7 @@ bind_stage_traffic(py::module_& m) {
                 if (operand)
                     event.operand = std::make_from_tuple<OperandRead>(*operand);
             }
-            return account_stages(reads, returned);
+            return stage_breakdown(reads, returned);
         },
         py::arg("reads"),
         py::arg("returned"),

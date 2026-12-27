@@ -33,7 +33,6 @@ if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
     from proofline.host.ir import SemanticInput
-    from proofline.serving.models import LLMConfig
 
 
 def description() -> dict[str, Any]:
@@ -257,11 +256,9 @@ def description() -> dict[str, Any]:
 
 def _inputs(
     args: dict[str, Any], policy: dict[str, Any], *, model_default: str | None = None
-) -> tuple[SemanticInput | LLMConfig, GPU | ConstraintIR | SystemIR]:
+) -> tuple[SemanticInput | str, GPU | ConstraintIR | SystemIR]:
     from proofline.fleet.system import read_environment
     from proofline.host.analysis import _parse_single_gpu_spec
-    from proofline.host.targets import resolve_target
-    from proofline.serving.models import resolve_llm_config
 
     target: str | ConstraintIR | SystemIR = selector(args, policy["gpu"], loader=read_environment)
     machine: GPU | ConstraintIR | SystemIR = (
@@ -271,7 +268,7 @@ def _inputs(
     if semantic is not None:
         return semantic, machine
     model: str = _req_nonempty_str(args, "model", model_default)
-    return resolve_llm_config(resolve_target(model, None).spec), machine
+    return model, machine
 
 
 def _price(args: dict[str, Any]) -> float | None:

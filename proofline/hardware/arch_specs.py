@@ -28,16 +28,17 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
+from functools import cache, cached_property, lru_cache
 from string import Template
 from types import MappingProxyType
 from typing import Any, get_type_hints
 
 from proofline._compat import publish_records
 from proofline._native import capability, occupancy
+from proofline._native.constraints import ConstraintIR
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline._utils import strict_bool, strict_float, strict_int
-from proofline.config import Catalog, catalog, current_config
+from proofline.config import Catalog, catalog, current_config, load_config
 from proofline.hardware.devices import GPU, _dtype_key
 
 
@@ -291,8 +292,14 @@ def _architecture_cache() -> Callable[
     return lru_cache(maxsize=256)(_resolve_architecture)
 
 
-def _architecture(device: GPU) -> _ResolvedArchitecture:
-    if (pin := getattr(device, "_bound_constraints", None)) is not None:
+def _architecture(device: GPU | ConstraintIR) -> _ResolvedArchitecture:
+    # This is also the lowering primitive used when compiling a GPU. A
+    # detached device already owns an effective ISA, even if its label looks
+    # like a local preset. Never match that label against a second catalog.
+    pin: ConstraintIR | None = (
+        device if isinstance(device, ConstraintIR) else getattr(device, "_bound_constraints", None)
+    )
+    if pin is not None:
         from proofline.hardware.constraints import _host_architecture
 
         return _host_architecture(pin)
@@ -309,20 +316,22 @@ def _architecture(device: GPU) -> _ResolvedArchitecture:
     )
 
 
-def native_architecture(device: GPU) -> capability.EffectiveArchitecture:
+def native_architecture(device: GPU | ConstraintIR) -> capability.EffectiveArchitecture:
     """Get the native ISA and carveout snapshot shared with occupancy planning."""
     return _architecture(device).native
 
 
-def get_arch_capability(device: GPU) -> ArchCapability:
+def get_arch_capability(device: GPU | ConstraintIR) -> ArchCapability:
     """Resolve the architecture template with device-specific capacities."""
     return _architecture(device).record
 
 
-def device_smem_limit_kb(device: GPU) -> float:
+def device_smem_limit_kb(device: GPU | ConstraintIR) -> float:
     """Unspecified ISAs expose the device's declared SMEM without an inferred CTA cap."""
+    if isinstance(device, ConstraintIR):
+        return float(device.limits.smem_per_cta) / 1024
     if (pin := getattr(device, "_bound_constraints", None)) is not None:
-        return float(pin.limits.smem_per_cta) / 1024
+        return device_smem_limit_kb(pin)
     key: str = device.arch.lower().strip()
     if key == "generic" or key not in ARCHITECTURES:
         return float(device.smem_per_sm_kb)
@@ -368,12 +377,11 @@ class _OccupancyModel:
 
 
 @lru_cache(maxsize=256)
-def _occupancy_model(
-    architecture: _ResolvedArchitecture, register_kb: float
-) -> _OccupancyModel:
+def _occupancy_model(physical: ConstraintIR) -> _OccupancyModel:
+    architecture: _ResolvedArchitecture = _architecture(physical)
     cap: ArchCapability = architecture.record
     supported: bool = cap.occupancy_model_supported
-    limits: occupancy.Limits = architecture.native.limits(register_kb)
+    limits: occupancy.Limits = physical.limits
     smem_sm_limit_kb: float = architecture.native.smem_per_sm_kb
     assumptions: list[str]
     if not supported:
@@ -409,15 +417,11 @@ def _occupancy_model(
     )
 
 
-def _device_occupancy(device: GPU) -> _OccupancyModel:
-    architecture: _ResolvedArchitecture = _architecture(device)
-    registers: float = _require_pos_finite(
-        getattr(device, "regfile_per_sm_kb", 256.0), "regfile_per_sm_kb"
-    )
-    return _occupancy_model(architecture, registers)
+def _device_occupancy(device: GPU | ConstraintIR) -> _OccupancyModel:
+    return _occupancy_model(device if isinstance(device, ConstraintIR) else device.constraint_ir())
 
 
-def _occupancy_limits(device: GPU) -> occupancy.Limits:
+def _occupancy_limits(device: GPU | ConstraintIR) -> occupancy.Limits:
     """Share limits between batched schedule scoring and single requests."""
     return _device_occupancy(device).limits
 
@@ -513,7 +517,7 @@ def _compute_sm_occupancy_ro(
     regs_per_thread: int,
     threads_per_cta: int,
     smem_bytes_per_cta: float,
-    device: GPU,
+    device: GPU | ConstraintIR,
 ) -> dict[str, Any]:
     """Read-only cached SM occupancy lookup for internal solver hot loops (do not mutate returned dict)."""
     r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
@@ -527,7 +531,7 @@ def compute_sm_occupancy(
     regs_per_thread: int,
     threads_per_cta: int,
     smem_bytes_per_cta: float,
-    device: GPU,
+    device: GPU | ConstraintIR,
 ) -> dict[str, Any]:
     """Compute hardware-granularity SM occupancy and exact register-cliff headroom."""
     res = _compute_sm_occupancy_ro(
@@ -541,7 +545,7 @@ def compute_sm_occupancy(
 
 def compute_littles_law_hiding(
     in_flight_bytes_per_sm: float,
-    device: GPU,
+    device: GPU | ConstraintIR,
     *,
     memory_tier: str = "hbm",
     active_sms: int | None = None,
@@ -564,6 +568,10 @@ def compute_littles_law_hiding(
             f"memory_tier must be one of ('hbm', 'dram', 'l2'), got {memory_tier!r}"
         )
 
+    if isinstance(device, ConstraintIR):
+        from proofline.hardware.constraints import _host_device
+
+        device = _host_device(device)
     sm_total = _require_pos_int(getattr(device, "sm_count", 0), "device.sm_count")
     n_sm = (
         _require_pos_int(active_sms, "active_sms")
@@ -654,16 +662,45 @@ def _format_pipeline(
     )
 
 
+@cache
+def _pipeline_templates() -> Mapping[str, Mapping[str, Any]]:
+    return load_config(discover=False).catalog("architectures")
+
+
+def _pipeline_template(cap: ArchCapability) -> str:
+    # Presentation strings are not physical constraints and do not travel
+    # in constraints.v1. Pick wording from the installed language templates,
+    # never from a worker's potentially unrelated architecture overrides.
+    if cap.pipeline_note:
+        return cap.pipeline_note
+    templates: Mapping[str, Mapping[str, Any]] = _pipeline_templates()
+    machine: capability.DeviceArchitecture = capability.DeviceArchitecture(
+        cap.arch, cap.vendor, cap.has_cluster_dsm, cap.physical_smem_per_sm_kb,
+        cap.has_tmem, cap.mxu_min_dim,
+    )
+    template: Mapping[str, Any] = templates[machine.match(cap.arch in templates).key]
+    if all(
+        template[key] == getattr(cap, key)
+        for key in ("has_cp_async", "has_tma", "has_wgmma", "has_tcgen05", "has_setmaxnreg")
+    ):
+        return str(template["pipeline_note"])
+    return "$arch: $stages-stage pipeline ($smem KiB/CTA cap, $warps warps per SM)."
+
+
 def recommend_async_pipeline_note(
-    device: GPU, num_stages: int, *, op_family: str = "attention"
+    device: GPU | ConstraintIR, num_stages: int, *, op_family: str = "attention"
 ) -> str:
     """Render the ISA note attached to the effective architecture."""
     stages: int = _require_pos_int(num_stages, "num_stages")
+    if isinstance(device, ConstraintIR):
+        from proofline.hardware.constraints import _host_device
+
+        device = _host_device(device)
     cap: ArchCapability = get_arch_capability(device)
     l2: float = float(getattr(device, "l2_bytes", 0.0) or 0)
     tmem: float = float(getattr(device, "tmem_per_sm_kb", 0.0) or 0)
     return _format_pipeline(
-        cap.pipeline_note,
+        _pipeline_template(cap),
         cap,
         stages=stages,
         attention=op_family.strip().lower() == "attention",

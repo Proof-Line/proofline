@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Mapping
+from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from proofline.compiler.lowering.patterns import (
+    Expression,
     _broadcast_kind,
-    _classify_gemm_node,
-    _classify_native_reduction_node,
-    _classify_pointwise_node,
     _is_view_or_meta_node,
     _match_decomposed_rmsnorm_cores,
     _node_tensor_meta,
+    describe,
+    expression,
 )
 
 if TYPE_CHECKING:
@@ -144,39 +145,78 @@ def _materialize(
     )
 
 
-def _partition_fx_graph(gm: Any) -> list[Descriptor]:
-    """Describe backend-supported expressions once, then lower the chosen partition."""
+@dataclass(frozen=True, slots=True)
+class KernelProgram:
+    """Ordered semantic region, executable values and operation bindings in the same ID space."""
 
-    from proofline.semantics import capture_fx
+    region: Region
+    nodes: list[Any]
+    operations: Mapping[Any, Expression]
+    parameters: frozenset[Any]
 
-    modules: dict[str, Any] = dict(gm.named_modules())
-    nodes: list[Node] = list(gm.graph.nodes)
-    compute: list[Node] = [
-        n for n in nodes if n.op not in ("placeholder", "get_attr", "output")
-    ]
-    rms: dict[Node, Descriptor] = {
-        r["out_node"]: r for r in _match_decomposed_rmsnorm_cores(compute)
-    }
-
-    def describe(node: Node) -> Descriptor | None:
-        return (
-            _classify_gemm_node(node, modules)
-            or rms.get(node)
-            or _classify_native_reduction_node(node, modules)
-            or _classify_pointwise_node(node, modules)
+    @classmethod
+    def bind(
+        cls,
+        region: Region,
+        nodes: list[Any],
+        modules: Mapping[str, Any],
+        parameters: frozenset[Any] = frozenset(),
+    ) -> KernelProgram:
+        return cls(
+            region, nodes, {n: expression(n, modules) for n in nodes}, parameters
         )
 
-    return partition_nodes(capture_fx(gm), nodes, describe)
+    def operand_width(
+        self, consumer: Any, value: Any, weight: float, activation: float
+    ) -> float:
+        """Resolve by actual tensor lineage, not by whether this input is the RHS."""
+        from proofline._native.semantic_graph import element_bytes
+
+        if value is None:  # Bound module parameter instead of an explicit SSA input.
+            return weight
+        port: tuple[str, str, str] | None = getattr(consumer, "operand_ports", {}).get(
+            value
+        )
+        if port is not None:
+            return element_bytes(*port, weight, activation)
+        return weight if value in self.parameters else activation
+
+    @classmethod
+    def capture(cls, gm: Any) -> KernelProgram:
+        from proofline.semantics import capture_fx
+
+        region: Region = capture_fx(gm)
+        nodes: list[Any] = list(gm.graph.nodes)
+        paths: set[str] = {
+            name for name, _ in gm.named_parameters(remove_duplicate=False)
+        }
+        # State aliases (transpose, reshape, etc.) preserve their storage lineage.
+        slots: set[int] = {
+            region.at(i).storage
+            for i, node in enumerate(nodes)
+            if node.op == "get_attr" and node.target in paths
+        }
+        parameters: frozenset[Any] = frozenset(
+            node
+            for i, node in enumerate(nodes)
+            if slots and region.at(i).storage in slots
+        )
+        return cls.bind(region, nodes, dict(gm.named_modules()), parameters)
 
 
-def partition_nodes(
-    region: Region,
-    nodes: list[Any],
-    describe: Callable[[Any], Descriptor | None],
-) -> list[Descriptor]:
+def _partition_fx_graph(gm: Any) -> list[Descriptor]:
+    return partition_program(KernelProgram.capture(gm))
+
+
+def partition_program(program: KernelProgram) -> list[Descriptor]:
     """Bind the same native capabilities for lifted semantic and live FX values."""
     from proofline._native.fx_partition import Capability, Role, partition
 
+    nodes: list[Any] = program.nodes
+    rms: dict[Any, Descriptor] = {
+        r["out_node"]: r
+        for r in _match_decomposed_rmsnorm_cores(nodes, program.operations)
+    }
     ids: dict[Any, int] = {node: i for i, node in enumerate(nodes)}
     descriptors: dict[Node, Descriptor] = {}
     edges: dict[Node, list[tuple[Node, str]]] = {}
@@ -184,7 +224,9 @@ def partition_nodes(
     for ordinal, node in enumerate(nodes):
         if node.op in ("placeholder", "get_attr", "output"):
             continue
-        desc: Descriptor | None = describe(node)
+        desc: Descriptor | None = rms.get(node) or describe(
+            node, program.operations[node]
+        )
         if desc is None:
             capabilities.append(Capability(ordinal, Role.REFERENCE))
             continue
@@ -227,5 +269,5 @@ def partition_nodes(
                 )
                 continue
         capabilities.append(Capability(ordinal, Role.REFERENCE))
-    groups: list[Group] = partition(region, capabilities)
+    groups: list[Group] = partition(program.region, capabilities)
     return [_materialize(g, nodes, descriptors, edges) for g in groups]

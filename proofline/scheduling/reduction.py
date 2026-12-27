@@ -12,8 +12,9 @@ from proofline.hardware.arch_specs import (
     ArchCapability,
     get_arch_capability,
 )
-from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.constraints import ConstraintIR, _host_device
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Rows, activation_bytes, activation_spelling
 from proofline.scheduling.defaults import (
     INHERIT,
     Default,
@@ -25,10 +26,10 @@ from proofline.scheduling.non_gemm_common import (
     _assert_finite_json,
     _cached_plan,
     _require_str,
-    _resolve_gpu,
     _safe_float,
     _sm_load_balance_eff,
     _validate_device_numbers,
+    schedule_target,
 )
 from proofline.scheduling.nongemm_policy import (
     Reduction,
@@ -148,15 +149,14 @@ def solve_fused_reduction_schedule(
     )
 
     spelling: str = str(defaults.dtype(dtype))
-    dev: GPU = _resolve_gpu(device, defaults, spelling)
-    return _solve_fused_reduction_schedule_impl(
+    ir: ConstraintIR = schedule_target(device, defaults, spelling)
+    spelling = activation_spelling(ir, spelling)
+    report: dict[str, Any] = _solve_fused_reduction_schedule_impl(
         resolve_policy(defaults.policy("reduction", policy), Reduction),
         operation,
-        n_rows,
-        h_dim,
-        kind,
+        Rows(n_rows, h_dim, kind),
         spelling,
-        dev,
+        ir,
         top_k_i,
         max_regs_i,
         tgt_str,
@@ -164,6 +164,9 @@ def solve_fused_reduction_schedule(
         _trial,
         workspace_budget(max_workspace_bytes),
     )
+    # Equivalent constraint revisions may have distinct presentation names.
+    report["device"] = ir.profile.name
+    return report
 
 
 def resolve_reduction_trial(
@@ -264,11 +267,9 @@ def _wide_projection(
 def _solve_fused_reduction_schedule_impl(
     policy: Reduction,
     operation: RowOperation,
-    n_rows: int,
-    h_dim: int,
-    kind: str,
+    shape: Rows,
     spelling: str,
-    dev: GPU,
+    ir: ConstraintIR,
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
@@ -276,11 +277,12 @@ def _solve_fused_reduction_schedule_impl(
     trial: _Trial = _OPEN,
     max_workspace_bytes: int | None = None,
 ) -> dict[str, Any]:
+    n_rows, h_dim, kind = shape.num_rows, shape.hidden_dim, shape.op_kind
+    dev: GPU = _host_device(ir)
     cap: ArchCapability = get_arch_capability(dev)
-    ir: ConstraintIR = dev.constraint_ir()
     limits: occupancy.Limits = ir.limits
     dk: str = ir.canonical_format(spelling)
-    b_elem: float = _safe_float(ir.profile.storage_bytes(dk), "b_elem")
+    b_elem: float = _safe_float(activation_bytes(ir, dk), "b_elem")
     n_sm, _f_tc, f_fp32, f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 
     is_scalar_out: bool = operation.pattern == "scalar_loss"

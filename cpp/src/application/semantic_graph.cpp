@@ -68,10 +68,21 @@ flatten_rows(const TensorValue& value) {
         const auto& op = view.op;
         if (view.attributes.contains("contiguous"))
             contiguous = flag(view.attributes, "contiguous");
-        else if (op == "transpose" || op == "permute" || op == "movedim" || op == "expand"
-                 || op == "expand_as" || op == "unfold" || op == "as_strided"
-                 || op == "_reshape_alias" || op == "trace_view" || op == "slice"
-                 || op == "getitem" || op == "narrow" || op == "select")
+        else if (
+            op == "transpose"
+            || op == "permute"
+            || op == "movedim"
+            || op == "expand"
+            || op == "expand_as"
+            || op == "unfold"
+            || op == "as_strided"
+            || op == "_reshape_alias"
+            || op == "trace_view"
+            || op == "slice"
+            || op == "getitem"
+            || op == "narrow"
+            || op == "select"
+        )
             contiguous = false;
     }
     return contiguous;
@@ -101,9 +112,21 @@ contraction(
         && site.op != "feed_forward") {
         const bool bias = site.op == "addmm" || site.op == "baddbmm";
         const bool linear = site.op == "linear";
-        const auto i = position(site, site.op == "baddbmm" ? "batch1" : bias ? "mat1" : "input", bias ? 1 : 0);
-        const auto j = position(site, linear ? "weight" : site.op == "baddbmm" ? "batch2" :
-                                site.op == "matmul" ? "other" : "mat2", bias ? 2 : 1);
+        const auto i = position(
+            site,
+            site.op == "baddbmm" ? "batch1"
+            : bias               ? "mat1"
+                                 : "input",
+            bias ? 1 : 0
+        );
+        const auto j = position(
+            site,
+            linear                 ? "weight"
+            : site.op == "baddbmm" ? "batch2"
+            : site.op == "matmul"  ? "other"
+                                   : "mat2",
+            bias ? 2 : 1
+        );
         if (i >= operands.size() || j >= operands.size())
             return {};
         const auto& a = operands[i];
@@ -115,8 +138,8 @@ contraction(
         if (!k || !n)
             return {};
         const double m = (linear || b.shape.size() == 2) && flatten_rows(a) ? a.elements / k
-                         : a.shape.size() > 1          ? a.shape[a.shape.size() - 2]
-                                                       : 1.;
+                         : a.shape.size() > 1 ? a.shape[a.shape.size() - 2]
+                                              : 1.;
         if (!m)
             return {};
         return graph::GemmDesc{
@@ -182,17 +205,13 @@ restore_trace(
     const Attributes& attrs,
     double scale,
     double weight_scale,
-    double parameter_reads
+    double parameter_reads,
+    bool specialize_gradients
 ) {
     if (!attrs.contains("trace.W_fwd"))
         return;
     costs.work = observed(attrs, "trace.W_fwd");
-    costs.dx = observed(attrs, "trace.W_bwd_dx", costs.dx);
-    costs.dw = observed(attrs, "trace.W_bwd_dw", costs.dw);
     costs.steps = observed(attrs, "trace.tau_fwd", costs.steps);
-    costs.gradient_steps = observed(attrs, "trace.tau_bwd", costs.gradient_steps);
-    costs.gradient_input = flag(attrs, "trace.requires_grad_in", costs.gradient_input);
-    costs.gradient_parameter = flag(attrs, "trace.requires_grad_param", costs.gradient_parameter);
     // A trace records traffic at its original arithmetic width. The
     // resident parameter count is not the number of reads at this site.
     const StorageScale storage{weight_scale, scale};
@@ -202,16 +221,25 @@ restore_trace(
     const bool ordered = !std::holds_alternative<std::monostate>(costs.contraction);
     if (option(attrs, "operand_scope") == "dependencies" && attrs.contains("trace.Q_fwd"))
         costs.traffic = storage.bytes(observed(attrs, "trace.Q_fwd"), parameter_reads);
+    if (!ordered)
+        costs.tiled_traffic = storage.bytes(observed(attrs, "trace.Q_hk_fwd"), parameter_reads);
+    // Adjoint traffic and arithmetic bind together to one gradient mask.
+    // A changed input signature must use the freshly projected adjoints.
+    if (specialize_gradients)
+        return;
+    costs.dx = observed(attrs, "trace.W_bwd_dx", costs.dx);
+    costs.dw = observed(attrs, "trace.W_bwd_dw", costs.dw);
+    costs.gradient_steps = observed(attrs, "trace.tau_bwd", costs.gradient_steps);
+    costs.gradient_input = flag(attrs, "trace.requires_grad_in", costs.gradient_input);
+    costs.gradient_parameter = flag(attrs, "trace.requires_grad_param", costs.gradient_parameter);
     const double gradients = costs.gradient_parameter ? parameter_reads : 0.;
     if (attrs.contains("trace.Q_bwd_store"))
         costs.store_traffic = storage.bytes(observed(attrs, "trace.Q_bwd_store"), gradients);
     if (attrs.contains("trace.Q_bwd_remat"))
         costs.remat_traffic =
             storage.bytes(observed(attrs, "trace.Q_bwd_remat"), gradients + parameter_reads);
-    if (!ordered) {
-        costs.tiled_traffic = storage.bytes(observed(attrs, "trace.Q_hk_fwd"), parameter_reads);
+    if (!ordered)
         costs.tiled_backward = storage.bytes(observed(attrs, "trace.Q_hk_bwd"), gradients);
-    }
     costs.saved_bytes = observed(attrs, "trace.act_save_bytes", costs.saved_bytes / scale) * scale;
     costs.recompute_work = observed(attrs, "trace.remat_flops", costs.recompute_work);
 }
@@ -225,6 +253,7 @@ struct Program::Data {
     Attributes trace;
     InputTypes inferred_inputs;
     std::map<std::string, bool, std::less<>> traced_inputs;
+    std::map<std::string, std::size_t, std::less<>> input_indices;
 };
 
 Program::Program(const semantics::Program& program, LinkRequest link) {
@@ -257,11 +286,17 @@ Program::Program(const semantics::Program& program, LinkRequest link) {
             if (!scope.empty()) {
                 data->trace = program.attributes;
                 for (const auto& term : fn.terms)
-                    if (term.op == "argument" && term.attributes.contains("requires_grad"))
+                    if (term.op == "argument" && term.attributes.contains("requires_grad")) {
                         data->traced_inputs.emplace(
                             option(term, "name"),
                             flag(term.attributes, "requires_grad")
                         );
+                        if (term.attributes.contains("input_index"))
+                            data->input_indices.emplace(
+                                option(term, "name"),
+                                std::stoull(term.attributes.at("input_index"))
+                            );
+                    }
             }
             if (scope == "prefix") {
                 data->error = option(fn.attributes, "trace.error");
@@ -338,7 +373,9 @@ Program::project(
     Graph result;
     result.invocation = evaluate(dimensions);
     const auto& invocation = result.invocation;
-    if (input_gradients.size() > 1 && input_gradients.size() != invocation.inputs.size())
+    const bool indexed = data_->trace.contains("trace.input_count");
+    const double arity = observed(data_->trace, "trace.input_count", invocation.inputs.size());
+    if (input_gradients.size() > 1 && input_gradients.size() != arity)
         throw std::invalid_argument("input_requires_grad must cover every semantic tensor input");
     const auto bytes = [&](const TensorValue& item) {
         return item.elements * element_bytes(item, weights, activations);
@@ -361,10 +398,23 @@ Program::project(
         const auto& input = invocation.inputs[i];
         boundary.inputs += bytes(input);
         const auto observed_grad = data_->traced_inputs.find(input.name);
-        const bool grad =
-            !input_gradients.empty() ? input_gradients[input_gradients.size() == 1 ? 0 : i]
-            : observed_grad != data_->traced_inputs.end() ? observed_grad->second
-                                                          : !boundary.trainable_parameters;
+        bool grad = observed_grad != data_->traced_inputs.end() ? observed_grad->second
+                                                                : !boundary.trainable_parameters;
+        if (!input_gradients.empty()) {
+            // Trace arguments appear in first-use order and can include
+            // constants not present at the original call boundary.
+            const auto arg = data_->input_indices.find(input.name);
+            if (indexed && arg == data_->input_indices.end())
+                grad = false;
+            else if (input_gradients.size() == 1)
+                grad = input_gradients.front();
+            else if (indexed) {
+                if (arg->second >= arity)
+                    throw std::invalid_argument("invalid trace input index");
+                grad = input_gradients.at(arg->second);
+            } else
+                grad = input_gradients[i];
+        }
         result.input_gradients.push_back(grad && differentiable(input));
         if (result.input_gradients.back()) {
             active.insert(input.storage);
@@ -387,6 +437,8 @@ Program::project(
         std::vector<bool> gradients;
         double input_bytes = 0., gradient_bytes = 0.;
         costs.gradient_input = costs.gradient_parameter = false;
+        const auto detached = option(site.attributes, "trace.detached_ports");
+        const bool enabled = flag(site.attributes, "trace.grad_enabled", true);
         for (const auto& input : site.inputs) {
             const double n = bytes(input);
             if (input.kind != "parameter") {
@@ -395,7 +447,10 @@ Program::project(
             } else if (input.role == "unquantized_weight")
                 costs.traffic +=
                     site.work.weight_reads * (element_bytes(input, weights, activations) - weights);
-            const bool grad = active.contains(input.storage) && differentiable(input);
+            const bool blocked =
+                gradients.size() < detached.size() && detached[gradients.size()] == 'd';
+            const bool grad =
+                enabled && !blocked && active.contains(input.storage) && differentiable(input);
             gradients.push_back(grad);
             if (!grad)
                 continue;
@@ -427,7 +482,8 @@ Program::project(
             site.attributes,
             scale,
             weights / observed_weight,
-            site.work.weight_reads * observed_weight
+            site.work.weight_reads * observed_weight,
+            !input_gradients.empty()
         );
         const bool carries =
             (costs.gradient_input || costs.gradient_parameter) && differentiable(site.output);
@@ -460,6 +516,15 @@ Program::project(
             boundary.parameters =
                 weights / observed_weight * observed(data_->trace, "trace.param_bytes");
         restore("trace.output_bytes", boundary.outputs, invocation.outputs);
+        if (data_->trace.contains("trace.trainable_param_bytes"))
+            boundary.trainable_parameters =
+                weights / observed_weight * observed(data_->trace, "trace.trainable_param_bytes");
+        if (input_gradients.empty()) {
+            if (data_->trace.contains("trace.diff_input_bytes"))
+                boundary.diff_inputs = scale * observed(data_->trace, "trace.diff_input_bytes");
+            if (data_->trace.contains("trace.diff_output_bytes"))
+                boundary.diff_outputs = scale * observed(data_->trace, "trace.diff_output_bytes");
+        }
     }
     // A view-only entry exposes existing storage rather than reading or
     // writing it. Keep its ports for callers but charge zero boundary I/O.

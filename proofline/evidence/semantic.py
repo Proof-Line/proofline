@@ -125,6 +125,15 @@ class _Prediction:
     time_us: float
     canonical: Report | None = None
 
+    def floors(self) -> tuple[float, float]:
+        if self.canonical is None:
+            raise ValueError(
+                "A forward tensor projection is required for canonical attribution"
+            )
+        return self.report["T_stage_l2_recurrent_us"], self.canonical[
+            "T_canonical_stage_us"
+        ]
+
     def compare(self, scope: str, observation: Report) -> Report:
         observed: float | None = observation["observed_us"]
         gap: float | None = observed - self.time_us if observed is not None else None
@@ -138,6 +147,27 @@ class _Prediction:
             if observed is not None and self.time_us > 0
             else None,
         }
+
+
+def live_input(
+    model: Any, inputs: Any, target: BoundTarget, dtype: Any
+) -> SemanticInput:
+    """Capture one path for all static comparisons without running a profiler."""
+    from proofline.graph.semantic import graph_input
+
+    return graph_input(
+        model, inputs, gpu=target.gpu, dtype=dtype, input_requires_grad=False
+    )
+
+
+def selector_input(
+    selector: str, input_spec: str, target: BoundTarget, dtype: str
+) -> SemanticInput:
+    from proofline.host.models import _instantiate_model, parse_input_spec
+
+    _, model = _instantiate_model(selector, meta_init=True)
+    inputs: Any = parse_input_spec(input_spec, default_dtype=dtype)
+    return live_input(model, inputs, target, dtype)
 
 
 def _predict(
@@ -187,20 +217,50 @@ def _predict(
         return _Prediction(
             report,
             "T_microarch_us",
-            float(report["T_microarch_us_raw"] if "T_microarch_us_raw" in report else report["T_microarch_us"]),
+            float(
+                report["T_microarch_us_raw"]
+                if "T_microarch_us_raw" in report
+                else report["T_microarch_us"]
+            ),
         )
 
+    return tensor_prediction(
+        subject,
+        target,
+        dtype=workload["dtype"],
+        batch_size=workload["batch_size"],
+        prompt_len=workload["prompt_len"],
+        context_len=context_len,
+        eval_mode=eval_mode,
+        canonical=canonical,
+    )
+
+
+def tensor_prediction(
+    subject: SemanticInput,
+    target: BoundTarget,
+    *,
+    dtype: str,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    eval_mode: bool = True,
+    canonical: bool = False,
+) -> _Prediction:
+    """One typed stage projection for attribution, paired trials and live profiling."""
+    from proofline.graph.semantic import read_dag
     from proofline.graph.stage_checks import check_dag
     from proofline.graph.trace import require_complete_report
 
-    dag = subject.dag(
-        workload["dtype"],
-        batch_size=workload["batch_size"],
-        prompt_len=workload["prompt_len"],
-        context_len=workload["context_len"],
+    dag = read_dag(
+        subject,
+        dtype,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        context_len=context_len,
         training=not eval_mode,
     )
-    _, report = check_dag(dag, target.gpu, dtype=workload["dtype"])
+    _, report = check_dag(dag, target.gpu, dtype=dtype)
     require_complete_report(report)
     report.pop("rec", None)
     report.update(
@@ -257,10 +317,7 @@ def _trace_gap(
         )
     floors: tuple[float, float] | None = None
     if prediction.canonical is not None and status in ("matched", "user_associated"):
-        floors = (
-            prediction.report["T_stage_l2_recurrent_us"],
-            prediction.canonical["T_canonical_stage_us"],
-        )
+        floors = prediction.floors()
     report, wall = _attribute(
         sample,
         policy,

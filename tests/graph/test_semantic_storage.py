@@ -80,7 +80,9 @@ def test_fractional_width_and_repeated_operands(
         assert c.Q_fwd == 2 * x + state
         report: dict[str, Any] = report_from_dag(dag, target.gpu, dtype="ice4")
         assert report["repeated_param_MB"] * 1e6 == pytest.approx(state)
-        assert report["Q_fused_MB"] * 1e6 == pytest.approx(traffic)
+        # The two ports of w @ w read one storage range across the
+        # fused boundary. Ordered eager and graph reads remain distinct.
+        assert report["Q_fused_MB"] * 1e6 == pytest.approx(traffic - state)
         assert report["Q_unfused_MB"] * 1e6 == pytest.approx(traffic)
         assert report["Q_min_io_MB"] * 1e6 == pytest.approx(state + 2 * x)
         plan: CompiledDAG = compile_dag(dag)
@@ -186,7 +188,12 @@ def test_lookup_uses_integer_token_ids_and_selected_rows() -> None:
         report: dict[str, Any] = engine.check(
             image, dtype=dtype, prompt_len=rows
         ).payload()
+        # The ReLU epilogue keeps the embedding result on chip. Both
+        # operations still contribute their full unfused read/write traffic.
         assert report["Q_fused_MB"] * 1e6 == pytest.approx(
+            rows * (8 + 3 * weight + 3 * activation)
+        )
+        assert report["Q_unfused_MB"] * 1e6 == pytest.approx(
             rows * (8 + 3 * weight + 9 * activation)
         )
         serving: dict[str, Any] = engine.fit(

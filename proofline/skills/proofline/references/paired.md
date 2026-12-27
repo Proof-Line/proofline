@@ -1,8 +1,15 @@
 # Replay one workload on a saved machine
 
-Use two JSON files to answer several questions without re-importing the
-model, loading weights or resolving the original device preset. Start in
-an empty directory. Save this projection as `layer.py`:
+A direct call and a replay use the same evaluator. Choose what to capture:
+
+- **One execution:** check a factory on example inputs or save the
+  sampled path via `proofline skill python`. This fixes the branch and shapes.
+- **Definitions:** compile Python files to preserve other branches, then
+  bind a shape each time you ask a question. Use this for editable source.
+- **One operation:** supply dimensions to `schedule` or select a call in a
+  larger program. Both forms ask for a tile for that operation.
+
+Start in an empty directory. Save this projection as `layer.py`:
 
 ```python
 import torch
@@ -40,7 +47,24 @@ The check and solve should agree on 4,194,304 FLOPs: compare
 `W_GFLOP * 1e9` with `rows[0].metrics.demand_compute`. The schedule's
 `region.dimensions` should have M=256, N=64 and K=128. Compare
 `semantic_revision`, `binding_revision` and `constraint_revision` across
-reports. Different engines can use different latency models.
+reports. A graph bound and the cost of a selected implementation can differ.
+
+## Ask the same question directly
+
+On the original host with PyTorch installed, check the factory. For
+scheduling, pass the matrix geometry directly instead of selecting site 0:
+
+```sh
+proofline check layer.py:Projection --input 256,128 --dtype bf16 --constraints gpu.json --json
+proofline schedule gemm --m 256 --k 128 --n 64 --batch 1 --dtype bf16 --gpu h100 --json
+```
+
+With the same H100 profile, compare `constraint_revision`, `W_GFLOP` and
+`Q_fused_MB` on the checks, and `problem` and `best_schedule` on the
+schedules. A trace and source definitions can describe the same work with
+different semantic revisions. A shape alone carries no model identity.
+
+## Change one fact
 
 - For a model argument use `--from ir FILE`; for an operation selected
   from the graph use `--ir FILE`. Repeat `--input` for named tensors,

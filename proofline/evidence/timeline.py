@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import attribution, evidence
@@ -44,9 +45,7 @@ class _Samples:
         return total
 
 
-def _project(
-    events: Iterable[EventFields], policy: TimelinePolicy
-) -> _Samples:
+def _project(events: Iterable[EventFields], policy: TimelinePolicy) -> _Samples:
     """Translate event categories to opaque labels and a selected-activity bit."""
     windows: list[_Interval] = []
     labels: dict[str, int] = {}
@@ -86,36 +85,9 @@ def _project(
     return _Samples(samples, windows, tuple(labels), sizes)
 
 
-def model_floors(
-    model: nn.Module,
-    example_input: Any,
-    device: GPU,
-    dtype: Any,
-) -> tuple[float, float]:
-    from proofline.compiler.canonical import canonical_report
-    from proofline.graph.meter import analyze
-    from proofline.graph.trace import require_complete_report
-
-    staged: dict[str, Any] = analyze(
-        model, example_input, device, quiet=True, dtype=dtype
-    )
-    require_complete_report(staged)
-    canonical: dict[str, Any] = canonical_report(
-        model,
-        example_input,
-        gpu=device,
-        dtype=dtype,
-        phase="forward",
-    )
-    require_complete_report(canonical)
-    return float(staged["T_stage_l2_recurrent_us"]), float(
-        canonical["T_canonical_stage_us"]
-    )
-
-
 def attribute_from_profiler_trace(
-    trace_json_path: str | os.PathLike[str],
-    model: nn.Module | SemanticInput | None = None,
+    trace_json_path: str | os.PathLike[str] | dict[str, Any],
+    model: nn.Module | SemanticInput | Mapping[str, Any] | Path | None = None,
     example_input: Any = None,
     gpu: GPU | ConstraintIR | str | None = None,
     *,
@@ -134,28 +106,49 @@ def attribute_from_profiler_trace(
         if model is not None:
             raise ValueError("Supply the semantic program as model or semantic, once")
         model = semantic
-    if isinstance(model, SemanticInput):
-        from proofline.evidence.semantic import analyze_gap
-
-        return analyze_gap(
-            model, gpu, trace=trace_json_path,
-            dtype=precision, batch_size=batch_size, prompt_len=prompt_len,
-            context_len=context_len, gen_len=gen_len, quant=quant, n_steps_in_trace=n_steps_in_trace,
-        )
     with physical(gpu) as target:
+        if isinstance(model, (SemanticInput, Mapping, Path)) or (
+            model is not None and example_input is not None
+        ):
+            from proofline.evidence.semantic import analyze_gap, live_input
+
+            subject: SemanticInput = live_input(model, example_input, target, precision)
+            return analyze_gap(
+                subject,
+                target.gpu,
+                trace=trace_json_path,
+                dtype=precision,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                context_len=context_len,
+                gen_len=gen_len,
+                quant=quant,
+                n_steps_in_trace=n_steps_in_trace,
+            )
+        # A standalone trace is an observation without model assumptions.
         sample, policy, _ = _read_trace(trace_json_path)
-        floors: tuple[float, float] | None = None
-        if model is not None and example_input is not None:
-            floors = model_floors(model, example_input, target.gpu, precision)
-        report, _ = _attribute(sample, policy, trace_json_path, target.gpu, n_steps_in_trace, floors)
+        report, _ = _attribute(
+            sample,
+            policy,
+            "<inline>" if isinstance(trace_json_path, dict) else trace_json_path,
+            target.gpu,
+            n_steps_in_trace,
+            None,
+        )
         return report
 
 
-def _read_trace(trace_json_path: str | os.PathLike[str] | dict[str, Any]) -> tuple[_Samples, TimelinePolicy, dict[str, Any]]:
+def _read_trace(
+    trace_json_path: str | os.PathLike[str] | dict[str, Any],
+) -> tuple[_Samples, TimelinePolicy, dict[str, Any]]:
     policy: TimelinePolicy = timeline_policy()
     metadata: dict[str, Any] = {}
     if isinstance(trace_json_path, dict):
-        return _project(inline_events(trace_json_path, metadata), policy), policy, metadata
+        return (
+            _project(inline_events(trace_json_path, metadata), policy),
+            policy,
+            metadata,
+        )
     events: Iterable[EventFields] = read_events(
         trace_json_path,
         projection_min_bytes=policy.projection_min_bytes,
@@ -200,11 +193,17 @@ def _attribute(
             "exclusive_us_per_step": round(copies.exclusive_us, 3),
         },
         "modeled_canonical_floor_unclamped_us": round(floors[1], 3) if floors else None,
-        "model_exceeds_measurement_discrepancy_us": round(gap.excess, 3) if gap else None,
+        "model_exceeds_measurement_discrepancy_us": round(gap.excess, 3)
+        if gap
+        else None,
         "buckets_us": {
-            "1_host_launch_and_sync_bubble_us": round(bubble, 3) if bubble is not None else None,
+            "1_host_launch_and_sync_bubble_us": round(bubble, 3)
+            if bubble is not None
+            else None,
             "1_intra_gpu_span_idle_us": round(result.idle_us, 3),
-            "2_unfused_spill_and_graph_redundancy_us": round(gap.redundancy, 3) if gap else None,
+            "2_unfused_spill_and_graph_redundancy_us": round(gap.redundancy, 3)
+            if gap
+            else None,
             "3_kernel_microefficiency_gap_us": round(gap.residual, 3) if gap else None,
             "4_canonical_model_floor_us": round(gap.floor, 3) if gap else None,
         },

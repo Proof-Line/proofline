@@ -19,7 +19,7 @@ model configuration; a remote Hub lookup requires `--online`.
 
 1. The top-level result and `launch_configs` describe the primary offer
    (`--gpu` or `--constraints`). Identify alternatives in `economics` by
-   `device`, `num_gpus`, price and, for saved images, `constraint_revision`.
+   `device`, `num_gpus`, price and `constraint_revision`.
    Re-run with the winning offer as primary to obtain its launch settings.
 2. Require both `fits_vram` and `meets_slo`. For memory pressure, inspect
    `vram_weights_GiB`, `kv_per_seq_MiB` and `max_kv_batch_per_replica`.
@@ -39,14 +39,21 @@ substitute the actual model path and match the modeled precision.
 ```sh
 proofline source compile --from llm llama3-8b -o build/model.json
 proofline constraints --gpu h100 -o build/h100.json
+proofline fit llama3-8b --gpu 2xh100 --hourly-usd 2.80 \
+  --prompt-len 128 --context-len 512 --gen-len 64 --quant bf16 --json
 proofline fit --from ir build/model.json --constraints build/h100.json \
-  --num-gpus 2 --hourly-usd 2.80 --compare-gpus h200 \
-  --compare-constraints 4xbuild/h100.json=2.40 --json
+  --num-gpus 2 --hourly-usd 2.80 \
+  --prompt-len 128 --context-len 512 --gen-len 64 --quant bf16 --json
 ```
 
-A Constraint IR describes one device. Set the fleet count and per-device
-hourly price on each offer. An omitted price on a detached image means
-unknown, encoded as zero. Repeat `--compare-constraints [Nx]FILE[=USD]` for
+Both calls price the same two-device offer at $5.60 per hour. Compare
+`semantic_revision`, `constraint_revision`, `kv_per_seq_MiB` and
+`best_usd_per_1m_output_tokens`. Price and count belong to the offer;
+the physical image pins one device. An omitted price on a detached image
+means unknown, encoded as zero.
+
+To compare offers add `--compare-gpus h200 --compare-constraints
+4xbuild/h100.json=2.40`. Repeat `--compare-constraints [Nx]FILE[=USD]` for
 more offers. Use `--model-ref` to point launch commands at deployed weights.
 
 For a program compiled from Python, pass the saved image with `--from ir`

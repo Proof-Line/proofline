@@ -6,17 +6,17 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import program as kernel
-from proofline._native.resource_study import Goal, ResourceStudy, StudyStage
+from proofline._native.resource_study import Goal, StudyStage
 from proofline.config import ConfigError, settings
 from proofline.config.defaults import check_capacity
 from proofline.config.documents import table
 
-from .bindings import Axis, Samples, Table, axis, contexts, identifier
+from .bindings import Axis, Samples, Table, axis, identifier
 from .expression import Expression, Source, symbolic_expression
 from .schema import program_schema
 
 if TYPE_CHECKING:
-    from proofline._native.semantic_cost import Projection
+    from proofline._native.semantic_cost import Projection, ResourceProgram
 
 Formulas: TypeAlias = list[tuple[str, Expression]]
 
@@ -115,26 +115,24 @@ def _stages(data: Any) -> list[StudyStage]:
     return stages
 
 
-def link(
-    data: Table, samples: Samples | None = None, projection: Projection | None = None
-) -> ResourceStudy:
-    """Append caller stages to the compiled fragment; the linker resolves all names together."""
+def lower(
+    data: Table, samples: Samples, projection: Projection | None
+) -> ResourceProgram:
+    """Normalize user formulas and axes into an unbound native resource program."""
+    from proofline._native.semantic_cost import ResourceProgram
+
     _keys(data, program_schema()["properties"], "program")
     title: str = data.get("name", projection.name if projection else "program")
     if not isinstance(title, str) or not title.strip():
         raise ConfigError("program.name: expected a nonempty string")
     defaults: Table = settings("solver")
-    if samples is None:
-        samples = contexts(data)
     inputs: Table = table(data.get("inputs", {}), "inputs")
     axes: list[tuple[str, Axis]] = []
     for key, values in inputs.items():
         identifier(key, "inputs")
-        if key in samples.machine_fields or key in samples.case_fields:
-            raise ConfigError(f"inputs.{key}: already supplied by the device or case")
         axes.append((key, axis(key, values)))
     rates: Table = (
-        defaults["resources"] if samples.machines and projection is None else {}
+        defaults["resources"] if samples.offers and projection is None else {}
     )
     goals: Table = table(data.get("objectives", defaults["objectives"]), "objectives")
     if not goals:
@@ -146,25 +144,8 @@ def link(
                 f"objectives.{key}: choose a known variable or metric and 'min' or 'max'"
             )
         objectives.append((key, Goal.MAX if sense == "max" else Goal.MIN))
-    capacities: list[kernel.Capacity] = projection.resources if projection else []
-    stages: list[StudyStage] = projection.stages if projection else []
-    metrics: Formulas = projection.metrics if projection else []
-    constraints: Formulas = projection.constraints if projection else []
-    capacities.extend(_capacities(table(data.get("resources", rates), "resources")))
-    if projection is None or "stages" in data:
-        stages.extend(_stages(data.get("stages")))
-    metrics.extend(
-        _formulas(
-            table(data.get("metrics", {}), "metrics"), "metrics", assignments=True
-        )
-    )
-    constraints.extend(
-        _formulas(table(data.get("constraints", {}), "constraints"), "constraints")
-    )
-    return ResourceStudy(
+    return ResourceProgram(
         name=title,
-        machine_fields=samples.machine_fields,
-        machines=samples.machines,
         case_fields=samples.case_fields,
         cases=samples.cases,
         inputs=axes,
@@ -172,9 +153,15 @@ def link(
             table(data.get("let", {}), "let"), "let", assignments=True
         ),
         requirements=_formulas(table(data.get("require", {}), "require"), "require"),
-        resources=capacities,
-        stages=stages,
-        metrics=metrics,
-        constraints=constraints,
+        resources=_capacities(table(data.get("resources", rates), "resources")),
+        stages=_stages(data.get("stages"))
+        if projection is None or "stages" in data
+        else [],
+        metrics=_formulas(
+            table(data.get("metrics", {}), "metrics"), "metrics", assignments=True
+        ),
+        constraints=_formulas(
+            table(data.get("constraints", {}), "constraints"), "constraints"
+        ),
         objectives=objectives,
     )

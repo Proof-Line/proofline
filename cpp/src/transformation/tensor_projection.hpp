@@ -18,7 +18,8 @@ namespace proofline::transformation::tensor_ir::detail {
     const semantics::Function& function,
     const rewrites::RewritePolicy& policy,
     const machine::Target* target,
-    std::string_view dtype = {}
+    std::string_view dtype = {},
+    rewrites::ChainQuery* chains = nullptr
 );
 void project(const semantics::Modules&, const semantics::Function&, Function&);
 

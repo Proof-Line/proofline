@@ -88,6 +88,63 @@ different configured defaults. For a cached decoder invocation, using
 bind the semantic arguments on the model first. [Compose an extra transfer
 stage](program.md#price-a-saved-invocation) after the generated `ir_done` join.
 
+## Keep existing calls, reuse the observation
+
+The original Python calls, CLI selectors and MCP requests are frontends to
+the [same execution paths](architecture.md#one-execution-path-per-question).
+You can keep supplying a factory, preset, in-memory module or explicit
+operator dimensions. Saving JSON is useful for handoff, not a prerequisite
+for running the engines.
+
+For example, sample a real module on the authoring machine. Each of the
+following analyses uses the same invocation, including the branch that
+Python took and the state it used.
+
+```python
+import json
+from pathlib import Path
+import torch
+import proofline as pl
+
+layer = torch.nn.Linear(32, 64, bias=False).eval()
+engine = pl.Engine("h100", "fp32")
+captured = engine.capture(layer, (8, 32))
+observed = captured.semantic
+assert captured.analyze() == engine.analyze(observed)
+assert captured.sweep(["h100", "v100"])[0] == captured.analyze()
+Path("observed.json").write_text(json.dumps(observed.document))
+Path("machine.json").write_text(json.dumps(engine.constraints.to_dict()))
+```
+
+On another worker, open those files with just the installed package:
+
+```python
+from pathlib import Path
+import proofline as pl
+
+model = pl.SemanticInput(Path("observed.json"))
+engine = pl.Engine(Path("machine.json"), "fp32")
+stages = engine.analyze(model)
+metrics = engine.solve(model)["rows"][0]["metrics"]
+assert metrics["ir_flops"] == 2 * 8 * 32 * 64
+assert round(stages["Q_unfused_MB"] * 1e6) == metrics["ir_traffic_bytes"]
+```
+
+A captured path records fixed shapes. For a family of inputs, start from
+symbolic definitions and specialize B/T/S on each request. When asking only
+about one kernel, its operator descriptor is itself a semantic input. For
+example, `engine.schedule(family="gemm", m=8, k=32, n=64, batch=1)` and
+`engine.schedule(model, region=0)` use the same search. Match operand
+roles, layout, epilogue, arithmetic and policy as well as dimensions when
+comparing their winners. See [the executable example](../tests/journeys/test_converged_execution.py).
+
+For source editing, the relevant program is the lexical definition, which
+includes unobserved branches. A [live source plan](source-export.md)
+exposes `.semantic_input` for that definition and `.source_plan` for the
+shared compiler result. Its materializer binds the result to the original
+weights and installs guards. The source and measured path intentionally
+have distinct scopes.
+
 ## Choose a query
 
 CLI positional models use `--from ir FILE`; region tools use `--ir FILE`.

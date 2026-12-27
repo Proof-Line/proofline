@@ -6,11 +6,12 @@ analytical, whereas parity and approximation errors use sampled CPU inputs.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import replace
 from functools import reduce
 from time import perf_counter
 from types import ModuleType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard, TypeVar
 
 if TYPE_CHECKING:
     from torch import Tensor
@@ -47,9 +48,9 @@ from proofline.discovery.monoid_policy import (
     MonoidPolicy,
     flag_value,
     seed_value,
-    target_options,
 )
-from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
+from proofline.discovery.target import Target, reduction_target
+from proofline.hardware.devices import GPU, dtype_bytes
 
 __all__ = [
     "discover_online_algorithm", "verify_monoid_z3", "solve_remat_min_cut",
@@ -62,14 +63,17 @@ _PRODUCT = "product_monoid"
 _CENTER = "polynomial_centering_shift"
 
 
-def _walk(node):
+_Term = TypeVar("_Term", Unary, Binary, Reduce)
+
+
+def _walk(node: IRNode) -> Iterator[IRNode]:
     yield node
     for child in vars(node).values():
         if isinstance(child, IRNode):
             yield from _walk(child)
 
 
-def _is(node, cls, op):
+def _is(node: IRNode, cls: type[_Term], op: str) -> TypeGuard[_Term]:
     return isinstance(node, cls) and node.op == op
 
 
@@ -103,19 +107,6 @@ def _positive(x, name):
     return value
 
 
-def _device(gpu, dtype):
-    if isinstance(gpu, str):
-        gpu, count = parse_device_spec(gpu)
-        if count != 1:
-            raise ValueError("Expected a single GPU")
-    if not isinstance(gpu, GPU) or not isinstance(dtype, str):
-        raise ValueError("Expected a GPU and a dtype name")
-    dtype_bytes(dtype)
-    _positive(gpu.BW, "BW")
-    _positive(gpu.F, "F")
-    return gpu
-
-
 def _root(expr):
     node = parse_index_expr(expr) if isinstance(expr, str) else expr
     if not isinstance(node, IRNode):
@@ -137,7 +128,9 @@ def _base(root, axis, family, branches, states, epi, identity, merge):
                 epilogue_ir=epi.to_dict(), requires_second_pass_read=axis in free_indices(epi))
 
 
-def _center(root, sums, dims):
+def _center(
+    root: IRNode, sums: Sequence[Reduce], dims: Mapping[str,int],
+) -> dict[str,Any] | None:
     for red in sums:
         body, axis = red.body, red.axis
         if _is(body, Unary, "square"):
@@ -168,7 +161,7 @@ def _center(root, sums, dims):
         epi = substitute(root, replacements)
         if axis in bound_axes(epi):
             continue
-        branch = dict(score_ir=x.to_dict(), mask_ir=None, offset_ir=None,
+        branch: dict[str, Any] = dict(score_ir=x.to_dict(), mask_ir=None, offset_ir=None,
                       count_ir=denom.to_dict(), accumulators=[], epilogue_extra=None)
         return _base(root, axis, _CENTER, [branch], [n, mu, m2], epi, [0, 0, 0],
                      "n=n1+n2; delta=mu2-mu1; mu=mu1+delta*(n2/n); "
@@ -431,88 +424,92 @@ def _rate(gpu, dtype):
 
 
 def solve_remat_min_cut(monoid_spec: dict[str, Any], hbm_report: dict[str, Any],
-                        dim_sizes: dict[str, int], gpu: str | GPU | None = None, *,
+                        dim_sizes: dict[str, int], gpu: Target = None, *,
                         dtype: str | None = None) -> dict[str, Any]:
     """Evaluate configured checkpoint boundaries under an ideal bandwidth/compute roofline."""
-    gpu, dtype = target_options(gpu, dtype)
-    device = _device(gpu, dtype)
-    if not all(isinstance(d, dict) for d in (monoid_spec, hbm_report, dim_sizes)):
-        raise ValueError("Expected mappings for the specification, traffic and dimensions")
-    dims = {a: strict_int(s, str(a), min_val=1) for a, s in dim_sizes.items()}
-    axis = monoid_spec.get("reduction_axis")
-    if axis not in dims or not monoid_spec.get("branches"):
-        raise ValueError("Missing reduction axis or branches")
-    from proofline._native import monoids, scans
+    with reduction_target(gpu, dtype) as (bound, dtype):
+        device: GPU = bound.gpu
+        if not all(isinstance(d, dict) for d in (monoid_spec, hbm_report, dim_sizes)):
+            raise ValueError("Expected mappings for the specification, traffic and dimensions")
+        dims = {a: strict_int(s, str(a), min_val=1) for a, s in dim_sizes.items()}
+        axis = monoid_spec.get("reduction_axis")
+        if axis not in dims or not monoid_spec.get("branches"):
+            raise ValueError("Missing reduction axis or branches")
+        from proofline._native import monoids, scans
 
-    policy: MonoidPolicy = POLICIES["policy"]
-    branches: list[monoids.Branch] = []
-    branch: dict[str, Any]
-    for branch in monoid_spec["branches"]:
-        score: IRNode = ir_from_dict(branch["score_ir"])
-        rows: int = _volume(free_indices(score) - {axis}, dims)
-        accumulators: int = sum(_volume(a["indices"], dims) for a in branch["accumulators"])
-        branches.append(monoids.Branch(rows, accumulators, _flops(score, dims)))
+        policy: MonoidPolicy = POLICIES["policy"]
+        branches: list[monoids.Branch] = []
+        branch: dict[str, Any]
+        for branch in monoid_spec["branches"]:
+            score: IRNode = ir_from_dict(branch["score_ir"])
+            rows: int = _volume(free_indices(score) - {axis}, dims)
+            accumulators: int = sum(_volume(a["indices"], dims) for a in branch["accumulators"])
+            branches.append(monoids.Branch(rows, accumulators, _flops(score, dims)))
 
-    # Centered state stores count, mean and moment; other laws have one shift per row.
-    row_planes: int = 3 if monoid_spec["family"] == _CENTER else 1
-    reduction: monoids.Reduction = monoids.Reduction(
-        length=dims[axis],
-        input_bytes=_positive(hbm_report.get("input_bytes"), "input_bytes"),
-        output_bytes=_positive(hbm_report.get("output_bytes"), "output_bytes"),
-        materialized_bytes=sum(t["bytes"] for t in hbm_report.get("materialized_intermediates", [])),
-        element_bytes=dtype_bytes(dtype),
-        summary_bytes_per_row=row_planes * policy.state_bytes,
-        accumulator_bytes=policy.state_bytes,
-        work_per_cell=policy.work_per_cell,
-        work_per_accumulation=policy.work_per_accumulation,
-    )
-    boundaries: list[monoids.Boundary] = [
-        monoids.Boundary(
-            input_moves=b.input_moves, output_moves=b.output_moves,
-            intermediate_moves=b.moves if b.save == "intermediates" else 0,
-            summary_moves=b.moves if b.save == "summary" else 0,
-            work_passes=b.work_passes, replay_passes=b.replay_passes,
+        # Centered state stores count, mean and moment; other laws have one shift per row.
+        row_planes: int = 3 if monoid_spec["family"] == _CENTER else 1
+        reduction: monoids.Reduction = monoids.Reduction(
+            length=dims[axis],
+            input_bytes=_positive(hbm_report.get("input_bytes"), "input_bytes"),
+            output_bytes=_positive(hbm_report.get("output_bytes"), "output_bytes"),
+            materialized_bytes=sum(t["bytes"] for t in hbm_report.get("materialized_intermediates", [])),
+            element_bytes=dtype_bytes(dtype),
+            summary_bytes_per_row=row_planes * policy.state_bytes,
+            accumulator_bytes=policy.state_bytes,
+            work_per_cell=policy.work_per_cell,
+            work_per_accumulation=policy.work_per_accumulation,
         )
-        for b in policy.cuts.values()
-    ]
-    decision: scans.CheckpointPlan = scans.choose_checkpoint(
-        reduction, branches, boundaries, _rate(device, dtype), device.BW,
-        tuple(policy.cuts).index("intermediates_full"),
-    )
-    cuts: list[dict[str, Any]] = []
-    for (label, boundary), cost in zip(policy.cuts.items(), decision.cuts, strict=True):
-        saved: list[str] = [] if boundary.save == "none" else [boundary.save, "output"]
-        traffic: float = cost.traffic
-        cuts.append(dict(name=label, save_set=label, saved_tensors=saved,
-                         hbm_bytes_fwd_plus_bwd=int(traffic) if traffic % 1 == 0 else traffic,
-                         recompute_flops=int(cost.replay_work), t_mem_us=cost.memory_seconds * 1e6,
-                         t_comp_us=cost.compute_seconds * 1e6, total_cost_us=cost.seconds * 1e6))
-    best: dict[str, Any] = cuts[decision.winner]
-    return sanitize_json({
-        "recommended_save_set": best["name"],
-        "saved_tensors": best["saved_tensors"],
-        "cuts": cuts,
-        "hbm_saved_vs_full_x": decision.traffic_ratio,
-        "cost_speedup_vs_full_x": decision.time_ratio,
-    })
+        boundaries: list[monoids.Boundary] = [
+            monoids.Boundary(
+                input_moves=b.input_moves, output_moves=b.output_moves,
+                intermediate_moves=b.moves if b.save == "intermediates" else 0,
+                summary_moves=b.moves if b.save == "summary" else 0,
+                work_passes=b.work_passes, replay_passes=b.replay_passes,
+            )
+            for b in policy.cuts.values()
+        ]
+        decision: scans.CheckpointPlan = scans.choose_checkpoint(
+            reduction, branches, boundaries, _rate(device, dtype), device.BW,
+            tuple(policy.cuts).index("intermediates_full"),
+        )
+        cuts: list[dict[str, Any]] = []
+        for (label, boundary), cost in zip(policy.cuts.items(), decision.cuts, strict=True):
+            saved: list[str] = [] if boundary.save == "none" else [boundary.save, "output"]
+            traffic: float = cost.traffic
+            cuts.append(dict(name=label, save_set=label, saved_tensors=saved,
+                             hbm_bytes_fwd_plus_bwd=int(traffic) if traffic % 1 == 0 else traffic,
+                             recompute_flops=int(cost.replay_work), t_mem_us=cost.memory_seconds * 1e6,
+                             t_comp_us=cost.compute_seconds * 1e6, total_cost_us=cost.seconds * 1e6))
+        best: dict[str, Any] = cuts[decision.winner]
+        return sanitize_json({
+            "recommended_save_set": best["name"],
+            "saved_tensors": best["saved_tensors"],
+            "cuts": cuts,
+            "hbm_saved_vs_full_x": decision.traffic_ratio,
+            "cost_speedup_vs_full_x": decision.time_ratio,
+        })
 
 
-def _sample(torch, root, dims, axis, scale, seed, spec=None):
+def _sample(
+    torch: ModuleType, root: IRNode, dims: Mapping[str,int], axis: str,
+    scale: float, seed: int, spec: dict[str,Any] | None = None,
+) -> tuple[IRNode,dict[str,int],dict[str,Tensor]]:
     policy: MonoidPolicy = POLICIES["policy"]
     small = {a: min(policy.sample_extent, s) for a, s in dims.items()}
     if small[axis] % policy.sample_tile == 0 and small[axis] > policy.sample_tile:
         small[axis] -= 1
     generator = torch.Generator(device="cpu").manual_seed(seed)
-    shapes, integers = {}, set()
+    shapes: dict[str, tuple[int,...]] = {}
+    integers: set[str] = set()
     for node in _walk(root):
         if isinstance(node, Var):
             shapes[node.name] = tuple(small[a] for a in node.indices)
         elif isinstance(node, Gather):
-            shape = [small[a] for a in node.indices]
-            shape.insert(node.axis, small[axis])
-            shapes.setdefault(node.name, tuple(shape))
+            extent = [small[a] for a in node.indices]
+            extent.insert(node.axis, small[axis])
+            shapes.setdefault(node.name, tuple(extent))
             integers.update(collect_vars(node.gather_idx))
-    inputs = {}
+    inputs: dict[str, Tensor] = {}
     for name, shape in shapes.items():
         if name in integers:
             tensor = torch.randint(small[axis], shape, generator=generator, device="cpu")
@@ -554,7 +551,9 @@ def _metrics(torch, actual, expected):
     return maximum, relative, bool((delta <= POLICIES["policy"].parity_tolerance*expected.abs().clamp_min(1)).all())
 
 
-def _tile_eval(node, axis, start, length, inputs, dims):
+def _tile_eval(
+    node: IRNode, axis: str, start: int, length: int, inputs: Mapping[str,Tensor], dims: Mapping[str,int],
+) -> Tensor:
     # Preserve absolute index coordinates for comparisons in partial tiles.
     tile = dict(inputs)
     for v in _walk(node):
@@ -660,7 +659,9 @@ def _merge_branches(
                 env[name] = env[name]*_align(first, rows, axes) + partial*_align(second, rows, axes)
 
 
-def _verify_cpu(root, spec, dims, scale, seed):
+def _verify_cpu(
+    root: IRNode, spec: dict[str,Any], dims: Mapping[str,int], scale: float, seed: int,
+) -> dict[str, bool | str | float | None]:
     tile: int = POLICIES["policy"].sample_tile
     result: dict[str, bool | str | float | None] = dict(verified=False, max_abs_diff=None, rms_rel_err=None, tile_size=tile, n_tiles=0)
     try:
@@ -690,7 +691,10 @@ def _kernel(root, axis):
     return None
 
 
-def _features(torch, red, phi, value, row, inputs, small, dims):
+def _features(
+    torch: ModuleType, red: Reduce, phi: Unary, value: IRNode, row: str,
+    inputs: Mapping[str,Tensor], small: Mapping[str,int], dims: Mapping[str,int],
+) -> Iterator[tuple[int, Tensor, int]]:
     """Contract polynomial tensor powers before the outer product, when separable."""
     score, axis = phi.arg, red.axis
     if not _is(score, Reduce, "sum") or not _is(score.body, Binary, "mul"):
@@ -723,10 +727,13 @@ def _features(torch, red, phi, value, row, inputs, small, dims):
         yield degree, _align(out, (row,)+cols, order(red)), width*_volume(cols, dims)
 
 
-def _approx_cpu(torch, root, axis, dims, device, dtype, scale, seed):
+def _approx_cpu(
+    torch: ModuleType, root: IRNode, axis: str, dims: Mapping[str,int], device: GPU,
+    dtype: str, scale: float, seed: int,
+) -> tuple[list[dict[str,Any]],dict[str,int]]:
     root, small, inputs = _sample(torch, root, dims, axis, scale, seed)
     reference = eval_loop_ir_cpu(root, inputs, small)
-    candidates = []
+    candidates: list[dict[str, Any]] = []
     baseline = max(1, _flops(root, dims))
     rate = _rate(device, dtype)
     used = set(inputs)
@@ -757,7 +764,7 @@ def _approx_cpu(torch, root, axis, dims, device, dtype, scale, seed):
         row = other[-1] if other else None
         if phi.op in policy.polynomials:
             features = list(_features(torch, red, phi, weight, row, inputs, small, dims)) if row else []
-            if features:
+            if features and row:
                 residual = max(0, baseline-_flops(red, dims))
                 for p, out, width in features:
                     record("polynomial_feature_map", residual+2*(dims[row]+dims[axis])*width,
@@ -807,108 +814,114 @@ def discover_approximate_fallback(ir, reduction_axis, dim_sizes, gpu=None, *,
     """Sample end-to-end errors. Rank by estimated compute time, not CPU timing."""
     if max_rel_error is Default.CONFIGURED:
         max_rel_error = POLICIES["policy"].max_rel_error
-    gpu, dtype = target_options(gpu, dtype)
-    if input_scale is None:
-        input_scale = settings("discover")["input_scale"]
-    root, device = _root(ir), _device(gpu, dtype)
-    find_hbm_bottleneck_tensors(root, dim_sizes, device, dtype=dtype)
-    if not isinstance(reduction_axis, str) or reduction_axis not in bound_axes(root):
-        raise ValueError("Expected a bound reduction axis")
-    scale = _positive(input_scale, "input_scale")
-    seed = seed_value(seed)
-    tol = None if max_rel_error is None else _positive(max_rel_error, "max_rel_error")
-    bridge, candidates, small, notes = None, [], {}, []
-    try:
-        from proofline.discovery.accuracy_pareto import analyze_operator_pareto
-        bridge = analyze_operator_pareto("gemm", device, max_rel_error=tol)
-    except (ImportError, ValueError, TypeError, RuntimeError) as exc:
-        notes.append(str(exc))
-    try:
-        import torch
-        candidates, small = _approx_cpu(torch, root, reduction_axis, dim_sizes, device,
-                                        dtype, scale, seed)
-    except (ImportError, RuntimeError, ValueError, ArithmeticError) as exc:
-        notes.append(str(exc))
-    feasible = [c for c in candidates if tol is None or
-                (c["measured_rms_rel_err"] is not None and c["measured_rms_rel_err"] <= tol)]
-    return sanitize_json(dict(kind="approximate_discovery", reduction_axis=reduction_axis,
-                              max_rel_error=tol, candidates=candidates, feasible=feasible,
-                              recommended=min(feasible, key=lambda c: c["estimated_time_us"], default=None),
-                              sample_dims=small, precision_bridge=bridge, notes=notes))
+    with reduction_target(gpu, dtype) as (bound, dtype):
+        device: GPU = bound.gpu
+        if input_scale is None:
+            input_scale = settings("discover")["input_scale"]
+        root = _root(ir)
+        find_hbm_bottleneck_tensors(root, dim_sizes, bound, dtype=dtype)
+        if not isinstance(reduction_axis, str) or reduction_axis not in bound_axes(root):
+            raise ValueError("Expected a bound reduction axis")
+        scale = _positive(input_scale, "input_scale")
+        seed = seed_value(seed)
+        tol = None if max_rel_error is None else _positive(max_rel_error, "max_rel_error")
+        bridge: dict[str, Any] | None = None
+        candidates: list[dict[str, Any]] = []
+        small: dict[str, int] = {}
+        notes: list[str] = []
+        try:
+            from proofline.discovery.accuracy_pareto import analyze_operator_pareto
+            bridge = analyze_operator_pareto("gemm", bound, max_rel_error=tol)
+        except (ImportError, ValueError, TypeError, RuntimeError) as exc:
+            notes.append(str(exc))
+        try:
+            import torch
+            candidates, small = _approx_cpu(torch, root, reduction_axis, dim_sizes, device,
+                                            dtype, scale, seed)
+        except (ImportError, RuntimeError, ValueError, ArithmeticError) as exc:
+            notes.append(str(exc))
+        feasible = [c for c in candidates if tol is None or
+                    (c["measured_rms_rel_err"] is not None and c["measured_rms_rel_err"] <= tol)]
+        return sanitize_json(dict(kind="approximate_discovery", constraint_revision=bound.revision, reduction_axis=reduction_axis,
+                                  max_rel_error=tol, candidates=candidates, feasible=feasible,
+                                  recommended=min(feasible, key=lambda c: c["estimated_time_us"], default=None),
+                                  sample_dims=small, precision_bridge=bridge, notes=notes))
 
 
 def discover_online_algorithm(expr_or_ir, dim_sizes, gpu=None, *, dtype=None,
                               max_rel_error=None, input_scale=None, verify_z3=Default.CONFIGURED,
                               verify_cpu=Default.CONFIGURED, seed=Default.CONFIGURED) -> dict[str, Any]:
     """Discover a structural reduction law and report its validation separately."""
-    gpu, dtype = target_options(gpu, dtype)
-    if input_scale is None:
-        input_scale = settings("discover")["input_scale"]
-    root, device = _root(expr_or_ir), _device(gpu, dtype)
-    scale = _positive(input_scale, "input_scale")
-    seed = seed_value(seed)
-    verify_z3 = flag_value(verify_z3, "verify_z3")
-    verify_cpu = flag_value(verify_cpu, "verify_cpu")
-    tol = None if max_rel_error is None else _positive(max_rel_error, "max_rel_error")
-    hbm = find_hbm_bottleneck_tensors(root, dim_sizes, device, dtype=dtype)
-    sums = list(dict.fromkeys(v for v in _walk(root) if _is(v, Reduce, "sum")))
-    spec = _center(root, sums, dim_sizes) or _exponential(root, sums)
-    axis = spec["reduction_axis"] if spec else next((v.axis for v in _walk(root)
-                                                     if isinstance(v, Reduce)), None)
-    reason = witness = proof = cut = stability = parity = approx = None
-    naive = hbm["naive_hbm_bytes"]
-    streamed = naive
-    if spec:
-        from proofline.evidence._fp_bounds import infer_fp_error_bound
-        # The shared-node analysis omits single-consumer reduction outputs.
-        # An unfused producer still writes them once and the next stage reads
-        # them once. Count each distinct producer only once.
-        seen = {item["hash"] for item in hbm["materialized_intermediates"]}
-        extra = 0
-        for branch in spec["branches"]:
-            score = ir_from_dict(branch["score_ir"])
-            if bound_axes(score) and node_hash(score) not in seen:
-                extra += 2*dtype_bytes(dtype)*_volume(order(score), dim_sizes)
-                seen.add(node_hash(score))
-        naive += extra
-        hbm["unfused_producer_traffic_bytes"] = extra
-        hbm["naive_hbm_bytes"] = naive
-        hbm["hbm_gap_x"] = naive/hbm["ideal_streamed_hbm_bytes"]
-        streamed = hbm["ideal_streamed_hbm_bytes"]
-        if spec["requires_second_pass_read"]:
-            streamed += hbm["input_bytes"]
-        proof = verify_monoid_z3(spec) if verify_z3 else None
-        parity = _verify_cpu(root, spec, dim_sizes, scale, seed) if verify_cpu else None
-        cut = solve_remat_min_cut(spec, hbm, dim_sizes, device, dtype=dtype)
-        stability = infer_fp_error_bound("reduction" if spec["family"] == _CENTER else "lse_reduce",
-                                         dtype=dtype, reduction_len=dim_sizes[axis], input_bound=scale)
-    else:
-        reason = "NO_SUPPORTED_REDUCTION_LAW"
-        for red in sums:
-            match = next((v for v in _walk(red.body) if isinstance(v, Unary)
-                          and v.op in NONLINEAR_OPS and bound_axes(v.arg)
-                          and red.axis in free_indices(v.arg)), None)
-            if match:
-                axis = red.axis
-                reason = f"NON_HOMOMORPHIC_KERNEL_INSIDE_REDUCTION:{match.op}"
-                witness = _witness(match.op)
-                break
-    if axis and (not spec or tol is not None):
-        approx = discover_approximate_fallback(root, axis, dim_sizes, device, dtype=dtype,
-                                               max_rel_error=tol if tol is not None else POLICIES["policy"].max_rel_error,
-                                               input_scale=scale, seed=seed)
-    return sanitize_json(dict(
-        kind="monoid_discovery", device=device.name, arch=device.arch, dtype=dtype,
-        expr=expr_or_ir if isinstance(expr_or_ir, str) else format_ir(expr_or_ir),
-        exact_monoid_found=bool(spec), monoid_family=spec["family"] if spec else None,
-        reduction_axis=axis, state_tuple=spec["state_vars"] if spec else [],
-        merge_rule=spec["merge_rule"] if spec else None,
-        epilogue_expr=format_ir(ir_from_dict(spec["epilogue_ir"])) if spec else None,
-        monoid_spec=spec, hbm_report=hbm, naive_hbm_bytes=naive,
-        streamed_hbm_bytes=streamed, hbm_reduction_x=naive/streamed,
-        falsification_reason=reason, falsification_witness=witness, z3_proof=proof,
-        remat_min_cut=cut, fp_stability=stability, cpu_parity=parity,
-        approximate_discovery=approx))
+    with reduction_target(gpu, dtype) as (bound, dtype):
+        device: GPU = bound.gpu
+        if input_scale is None:
+            input_scale = settings("discover")["input_scale"]
+        root = _root(expr_or_ir)
+        scale = _positive(input_scale, "input_scale")
+        seed = seed_value(seed)
+        verify_z3 = flag_value(verify_z3, "verify_z3")
+        verify_cpu = flag_value(verify_cpu, "verify_cpu")
+        tol = None if max_rel_error is None else _positive(max_rel_error, "max_rel_error")
+        hbm = find_hbm_bottleneck_tensors(root, dim_sizes, bound, dtype=dtype)
+        sums = list(dict.fromkeys(v for v in _walk(root) if _is(v, Reduce, "sum")))
+        spec = _center(root, sums, dim_sizes) or _exponential(root, sums)
+        axis = spec["reduction_axis"] if spec else next((v.axis for v in _walk(root)
+                                                         if isinstance(v, Reduce)), None)
+        reason = witness = proof = cut = stability = parity = approx = None
+        naive = hbm["naive_hbm_bytes"]
+        streamed = naive
+        if spec:
+            from proofline.evidence._fp_bounds import infer_fp_error_bound
+            # The shared-node analysis omits single-consumer reduction outputs.
+            # An unfused producer still writes them once and the next stage reads
+            # them once. Count each distinct producer only once.
+            seen = {item["hash"] for item in hbm["materialized_intermediates"]}
+            extra = 0
+            for branch in spec["branches"]:
+                score = ir_from_dict(branch["score_ir"])
+                if bound_axes(score) and node_hash(score) not in seen:
+                    extra += 2*dtype_bytes(dtype)*_volume(order(score), dim_sizes)
+                    seen.add(node_hash(score))
+            naive += extra
+            hbm["unfused_producer_traffic_bytes"] = extra
+            hbm["naive_hbm_bytes"] = naive
+            hbm["hbm_gap_x"] = naive/hbm["ideal_streamed_hbm_bytes"]
+            streamed = hbm["ideal_streamed_hbm_bytes"]
+            if spec["requires_second_pass_read"]:
+                streamed += hbm["input_bytes"]
+            proof = verify_monoid_z3(spec) if verify_z3 else None
+            parity = _verify_cpu(root, spec, dim_sizes, scale, seed) if verify_cpu else None
+            cut = solve_remat_min_cut(spec, hbm, dim_sizes, bound, dtype=dtype)
+            stability = infer_fp_error_bound("reduction" if spec["family"] == _CENTER else "lse_reduce",
+                                             dtype=dtype, reduction_len=dim_sizes[axis], input_bound=scale)
+        else:
+            reason = "NO_SUPPORTED_REDUCTION_LAW"
+            for red in sums:
+                match = next((v for v in _walk(red.body) if isinstance(v, Unary)
+                              and v.op in NONLINEAR_OPS and bound_axes(v.arg)
+                              and red.axis in free_indices(v.arg)), None)
+                if match:
+                    axis = red.axis
+                    reason = f"NON_HOMOMORPHIC_KERNEL_INSIDE_REDUCTION:{match.op}"
+                    witness = _witness(match.op)
+                    break
+        if axis and (not spec or tol is not None):
+            approx = discover_approximate_fallback(root, axis, dim_sizes, bound, dtype=dtype,
+                                                   max_rel_error=tol if tol is not None else POLICIES["policy"].max_rel_error,
+                                                   input_scale=scale, seed=seed)
+        return sanitize_json(dict(
+            kind="monoid_discovery", device=device.name, arch=device.arch, dtype=dtype,
+            constraint_revision=bound.revision,
+            expr=expr_or_ir if isinstance(expr_or_ir, str) else format_ir(expr_or_ir),
+            exact_monoid_found=bool(spec), monoid_family=spec["family"] if spec else None,
+            reduction_axis=axis, state_tuple=spec["state_vars"] if spec else [],
+            merge_rule=spec["merge_rule"] if spec else None,
+            epilogue_expr=format_ir(ir_from_dict(spec["epilogue_ir"])) if spec else None,
+            monoid_spec=spec, hbm_report=hbm, naive_hbm_bytes=naive,
+            streamed_hbm_bytes=streamed, hbm_reduction_x=naive/streamed,
+            falsification_reason=reason, falsification_witness=witness, z3_proof=proof,
+            remat_min_cut=cut, fp_stability=stability, cpu_parity=parity,
+            approximate_discovery=approx))
 
 
 def format_monoid_report(report: dict[str, Any]) -> str:

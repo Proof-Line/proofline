@@ -66,12 +66,14 @@ public:
         std::span<const Traits> traits,
         const RewritePolicy& policy,
         const ProductStudy* study = nullptr,
-        std::string_view dtype = {}
+        std::string_view dtype = {},
+        ChainQuery* chains = nullptr
     )
         : region_(region),
           policy_(policy),
           study_(study),
-          dtype_(dtype) {
+          dtype_(dtype),
+          chains_(chains) {
         if (traits.size() != region.operations().size())
             throw std::invalid_argument("provide one rewrite trait per region operation");
         std::size_t index = 0, epoch = 0;
@@ -101,7 +103,10 @@ public:
         if (fold(false, policy_).apply)
             fold_pairs();
         substitute_values();
-        if (admit(Rule::Reassociate, policy_).apply)
+        // A guarded source plan also needs the rejection reason and its
+        // original slot order. Admission still controls materialization.
+        if (admit(Rule::Reassociate, policy_).apply
+            || (chains_ && chains_->objective == ChainObjective::Work))
             reassociate();
         if (admit(Rule::Pack, policy_).apply)
             projections();
@@ -113,6 +118,7 @@ private:
     const RewritePolicy& policy_;
     const ProductStudy* study_;
     std::string_view dtype_;
+    ChainQuery* chains_;
     std::unordered_map<Id, Value> values_;
     std::unordered_set<Id> protected_;
     RewritePlan plan_;
@@ -295,7 +301,8 @@ private:
                                        edit.operands,
                                        tree.dimensions,
                                        compiler::detail::source_steps(products, tree, slots),
-                                       dtype_
+                                       dtype_,
+                                       chains_
                                    )
                                  : choose_product(tree, policy_);
             if (!choice.verdict.apply)
@@ -376,8 +383,9 @@ plan_rewrites(
     std::span<const Traits> traits,
     const RewritePolicy& policy,
     const ProductStudy& study,
-    std::string_view dtype
+    std::string_view dtype,
+    ChainQuery* chains
 ) {
-    return Planner(region, traits, policy, &study, dtype).solve();
+    return Planner(region, traits, policy, &study, dtype, chains).solve();
 }
 } // namespace proofline::transformation::rewrites

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import effective_settings
 from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
+from proofline.host.ir import physical
 
 if TYPE_CHECKING:
     import torch
@@ -21,11 +23,205 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class RuntimeCall:
-    model: torch.nn.Module
-    inputs: tuple[torch.Tensor, ...]
+    """An executable capability and its optional static definition.
+
+    Keep the caller's full input graph (aliases, kwargs and lazy views) intact;
+    only the measurement protocol can freeze it for a particular runtime.
+    """
+
+    model: Callable[..., Any]
+    inputs: Any
     label: str
     input_spec: str
     evidence: dict[str, Any]
+    subject: SemanticInput | None = None
+
+    @classmethod
+    def live(
+        cls,
+        model: Callable[..., Any],
+        inputs: Any,
+        label: str,
+        *,
+        subject: SemanticInput | None = None,
+    ) -> RuntimeCall:
+        return cls(model, inputs, label, "", {"materialization": "live"}, subject)
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimePair:
+    """One common call contract for a measured A/B study. No implicit model execution."""
+
+    baseline: RuntimeCall
+    candidate: RuntimeCall
+    backend: str | None
+    device: BoundTarget | None
+    requested_dtype: Any
+    dtype: Any
+    eval_mode: bool
+    seed: int
+    batch_size: int = 1
+    prompt_len: int = 1
+    context_len: int | None = None
+
+    @property
+    def inputs(self) -> Any:
+        return self.baseline.inputs
+
+    def execute(
+        self, protocol: Callable[..., dict[str, Any]], **options: Any
+    ) -> dict[str, Any]:
+        # A plain measurement has an actual execution device only. It must not
+        # run an extra forward, especially for stateful and opaque callables.
+        report: dict[str, Any] = protocol(self, **options)
+        if self.device is None:
+            return report
+        axes: dict[str, Any] = {
+            "batch_size": self.batch_size,
+            "prompt_len": self.prompt_len,
+            "context_len": self.context_len,
+        }
+        for key, call in (("baseline", self.baseline), ("candidate", self.candidate)):
+            subject: SemanticInput | None = call.subject
+            evidence: dict[str, Any] = {
+                **call.evidence,
+                "label": call.label,
+                "dtype": self.dtype,
+                "requested_dtype": self.requested_dtype,
+                "seed": self.seed,
+                **axes,
+                "context_len": self.context_len or self.prompt_len,
+                "eval_mode": self.eval_mode,
+                "constraint_revision": self.device.revision,
+            }
+            if subject is not None:
+                observation = subject._observation
+                if observation is not None and "inputs" not in evidence:
+                    ports = observation.notes.get("semantic_interface", {}).get(
+                        "inputs", ()
+                    )
+                    evidence["inputs"] = [
+                        {"shape": list(port["shape"]), "dtype": port["dtype"]}
+                        for port in ports
+                    ]
+                evidence.update(self.device.identity(subject))
+                evidence["workload_revision"] = subject.workload_revision(
+                    **axes, dtype=self.dtype, eval_mode=self.eval_mode
+                )
+                evidence.update(
+                    _prediction(
+                        subject,
+                        self.device,
+                        self.requested_dtype,
+                        axes,
+                        self.eval_mode,
+                    )
+                )
+            if "workload_identity" in report:
+                for digest in ("input_shape_digest", "input_layout_digest"):
+                    evidence[digest] = report["workload_identity"][digest]
+            report[key] = evidence
+        report.update(
+            execution_scope="live_host",
+            constraint_revision=self.device.revision,
+            prediction_device=self.device.gpu.name,
+            seed=self.seed,
+        )
+        return report
+
+
+def execute_pair(
+    protocol: Callable[..., dict[str, Any]],
+    baseline: Any,
+    candidate: Any,
+    inputs: Any,
+    *,
+    target: str | GPU | DeviceSelection | ConstraintIR | BoundTarget | None,
+    backend: str | None,
+    dtype: Any,
+    eval_mode: bool,
+    seed: int,
+    label_baseline: str = "baseline",
+    label_candidate: str = "candidate",
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    **options: Any,
+) -> dict[str, Any]:
+    """Normalize once, then run the same isolated measurement on both call forms."""
+
+    # Exact types avoid consulting a caller-defined __class__ while binding.
+    def bind(model: Any, label: str) -> RuntimeCall:
+        return (
+            model
+            if type(model) is RuntimeCall
+            else RuntimeCall.live(model, inputs, label)
+        )
+
+    ref: RuntimeCall = bind(baseline, label_baseline)
+    trial: RuntimeCall = bind(candidate, label_candidate)
+    scope = nullcontext() if target is None else physical(target)
+    with scope as device:
+        if device is not None:
+            if device.count != 1:
+                raise ValueError("A paired benchmark predicts one device at a time")
+            if not isinstance(dtype, str):
+                dtype = str(dtype).removeprefix("torch.")
+            reuse: bool = (
+                ref.subject is None
+                and trial.subject is None
+                and ref.model is trial.model
+                and ref.inputs is trial.inputs
+            )
+            ref = _project_live(ref, device, dtype, eval_mode)
+            trial = (
+                replace(ref, label=trial.label)
+                if reuse
+                else _project_live(trial, device, dtype, eval_mode)
+            )
+        pair: RuntimePair = RuntimePair(
+            baseline=ref,
+            candidate=trial,
+            backend=backend,
+            device=device,
+            requested_dtype=dtype,
+            dtype=runtime_dtype(dtype) if device is not None else dtype,
+            eval_mode=eval_mode,
+            seed=seed,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
+        )
+        return pair.execute(protocol, **options)
+
+
+def _project_live(
+    call: RuntimeCall, device: BoundTarget, dtype: str, eval_mode: bool
+) -> RuntimeCall:
+    """Attach the sampled path only when the caller requests a modeled study."""
+    if call.subject is not None:
+        return call
+    import torch
+
+    from proofline.host.frontends import capture_input
+
+    if not isinstance(call.model, torch.nn.Module):
+        return replace(
+            call,
+            evidence={
+                **call.evidence,
+                "prediction_error": "A live callable has no module trace",
+            },
+        )
+    try:
+        subject: SemanticInput = capture_input(
+            call.model, call.inputs, dtype=dtype, gpu=device.gpu, eval_mode=eval_mode
+        )
+    except (ValueError, TypeError, RuntimeError) as exc:
+        return replace(call, evidence={**call.evidence, "prediction_error": str(exc)})
+    return replace(
+        call, subject=subject, evidence={**call.evidence, "linkage": subject.options}
+    )
 
 
 def runtime_dtype(dtype: str) -> str:
@@ -334,16 +530,22 @@ def materialize(
     }
     if probes is not None:
         evidence["site_probes"] = probes
-    return RuntimeCall(model, inputs, subject.name, spec, evidence)
+    return RuntimeCall(model, inputs, subject.name, spec, evidence, subject)
 
 
 def _prediction(
-    subject: SemanticInput, device: BoundTarget, dtype: str, axes: dict[str, Any]
+    subject: SemanticInput,
+    device: BoundTarget,
+    dtype: str,
+    axes: dict[str, Any],
+    eval_mode: bool,
 ) -> dict[str, Any]:
-    from proofline.graph.stage_checks import check_dag
+    from proofline.evidence.semantic import tensor_prediction
 
     try:
-        _, report = check_dag(subject.dag(dtype, **axes), device.gpu, dtype=dtype)
+        report: dict[str, Any] = tensor_prediction(
+            subject, device, dtype=dtype, **axes, eval_mode=eval_mode
+        ).report
     except (ValueError, TypeError, RuntimeError) as exc:
         # A checked checkout can execute richer control flow than the static projection.
         return {"prediction_error": str(exc)}
@@ -364,10 +566,10 @@ def _prediction(
 
 def _pair(
     operation: str,
-    baseline: SemanticInput | Path | Mapping[str, Any],
-    candidate: SemanticInput | Path | Mapping[str, Any],
+    baseline: RuntimeCall | SemanticInput | Path | Mapping[str, Any],
+    candidate: RuntimeCall | SemanticInput | Path | Mapping[str, Any],
     *,
-    target: str | GPU | DeviceSelection | ConstraintIR | None = None,
+    target: str | GPU | DeviceSelection | ConstraintIR | BoundTarget | None = None,
     project_root: str | Path | None = None,
     candidate_root: str | Path | None = None,
     factory: str | None = None,
@@ -382,25 +584,24 @@ def _pair(
     eval_mode: bool = True,
     **options: Any,
 ) -> dict[str, Any]:
-    from proofline.host.ir import SemanticInput, physical
+    from proofline.host.ir import SemanticInput
 
     cfg: dict[str, Any] = effective_settings(operation)
     dtype = dtype or cfg["dtype"]
     seed = cfg["seed"] if seed is None else seed
-    subjects: tuple[SemanticInput, SemanticInput] = (
-        _bind_inputs(SemanticInput.coerce(baseline), input_spec),
-        _bind_inputs(
-            SemanticInput.coerce(candidate, entry=candidate_entry), input_spec
-        ),
-    )
     axes: dict[str, Any] = {
         "batch_size": batch_size,
         "prompt_len": prompt_len,
         "context_len": context_len,
     }
-    with physical(target) as device:
-        if device.count != 1:
-            raise ValueError("A paired benchmark predicts one device at a time")
+    runtime_only: bool = (
+        target is None
+        and isinstance(baseline, RuntimeCall)
+        and isinstance(candidate, RuntimeCall)
+        and baseline.subject is None
+        and candidate.subject is None
+    )
+    with nullcontext() if runtime_only else physical(target) as device:
         invocation: dict[str, Any] = {
             **axes,
             "dtype": dtype,
@@ -408,74 +609,56 @@ def _pair(
             "input_spec": input_spec,
             "probe_sites": operation == "locate_error",
         }
-        ref: RuntimeCall = materialize(
-            subjects[0], project_root=project_root, factory=factory, **invocation
+        ref: RuntimeCall = (
+            baseline
+            if isinstance(baseline, RuntimeCall)
+            else materialize(
+                SemanticInput.coerce(baseline),
+                project_root=project_root,
+                factory=factory,
+                **invocation,
+            )
         )
-        trial: RuntimeCall = materialize(
-            subjects[1],
-            project_root=candidate_root or project_root,
-            factory=candidate_factory,
-            shared_inputs=ref.inputs,
-            **invocation,
+        trial: RuntimeCall = (
+            candidate
+            if isinstance(candidate, RuntimeCall)
+            else materialize(
+                SemanticInput.coerce(candidate, entry=candidate_entry),
+                project_root=candidate_root or project_root,
+                factory=candidate_factory,
+                shared_inputs=ref.inputs,
+                **invocation,
+            )
         )
-        actual: str = runtime_dtype(dtype)
-        report: dict[str, Any]
+        run: Callable[..., dict[str, Any]]
         if operation == "bench":
             from proofline.experiments.bench import benchmark_pair
 
-            report = benchmark_pair(
-                ref.model,
-                trial.model,
-                ref.inputs,
-                seed=seed,
-                dtype=actual,
-                eval_mode=eval_mode,
-                label_baseline=ref.label,
-                label_candidate=trial.label,
-                **options,
-            )
+            run = benchmark_pair
+            if "label_baseline" in options:
+                ref = replace(ref, label=options.pop("label_baseline"))
+            if "label_candidate" in options:
+                trial = replace(trial, label=options.pop("label_candidate"))
         else:
             from proofline.experiments.error_locator import locate_operator_error
 
-            report = locate_operator_error(
-                ref.model,
-                trial.model,
-                ref.inputs,
-                seed=seed,
-                dtype=actual,
-                eval_mode=eval_mode,
-                **options,
-            )
-        for key, subject, call in zip(
-            ("baseline", "candidate"), subjects, (ref, trial), strict=True
-        ):
-            identity: dict[str, Any] = device.identity(subject)
-            identity["workload_revision"] = subject.workload_revision(
-                **axes, dtype=actual, eval_mode=eval_mode
-            )
-            if "workload_identity" in report:
-                for digest in ("input_shape_digest", "input_layout_digest"):
-                    identity[digest] = report["workload_identity"][digest]
-            report[key] = {
-                **call.evidence,
-                **identity,
-                "eval_mode": eval_mode,
-                **_prediction(
-                    subject, device, dtype, {**axes, "training": not eval_mode}
-                ),
-            }
-        report.update(
-            execution_scope="live_host",
-            constraint_revision=device.revision,
-            prediction_device=device.gpu.name,
+            run = locate_operator_error
+        return run(
+            ref,
+            trial,
+            ref.inputs,
+            target=device,
+            dtype=dtype,
             seed=seed,
+            eval_mode=eval_mode,
+            **axes,
+            **options,
         )
-        return report
 
 
 def benchmark_ir(
-    baseline: SemanticInput | Path | Mapping[str, Any],
-    candidate: SemanticInput | Path | Mapping[str, Any],
+    baseline: RuntimeCall | SemanticInput | Path | Mapping[str, Any],
+    candidate: RuntimeCall | SemanticInput | Path | Mapping[str, Any],
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Run interleaved timing on real tensors. Target constraints scope only the predictions."""
@@ -483,8 +666,8 @@ def benchmark_ir(
 
 
 def locate_error_ir(
-    baseline: SemanticInput | Path | Mapping[str, Any],
-    candidate: SemanticInput | Path | Mapping[str, Any],
+    baseline: RuntimeCall | SemanticInput | Path | Mapping[str, Any],
+    candidate: RuntimeCall | SemanticInput | Path | Mapping[str, Any],
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Probe numerical divergence on the host using one shared generated input."""

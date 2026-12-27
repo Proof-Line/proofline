@@ -5,14 +5,17 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, TypeVar
+from typing import Any, TypeAlias, TypeVar
 
-from proofline._native import deployment, encoding, inference
+from proofline._native import deployment, encoding, inference, serving_ir
 from proofline._native.model_shape import ModelShape
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, current_config, settings
-from proofline.hardware.devices import GPU, parse_device_spec
-from proofline.serving.models import LLMConfig, native_shape
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
+from proofline.host.ir import physical
+from proofline.serving.ir import ModelInput, decoder_config, prepared_model
+from proofline.serving.models import LLMConfig
 from proofline.serving.quantization import (
     LLMQuantSpec,
     _coerce_quant_spec,
@@ -169,6 +172,7 @@ def _routing(mode: str) -> inference.Routing:
 class _Geometry:
     """One native architecture and the invariant projection shared by all reports."""
 
+    config: LLMConfig
     model: inference.Architecture
     mechanism: str
     groups: float
@@ -182,13 +186,16 @@ class _Geometry:
 
 
 @lru_cache(maxsize=256)
-def _geometry(cfg: LLMConfig, matrices: int) -> _Geometry:
+def _geometry(subject: serving_ir.Model) -> _Geometry:
     # Bind the shape once. A precision sweep can reference the same head and
     # attention metadata many times across both deployment and generation.
-    shape: ModelShape = native_shape(cfg, matrices)
+    shape: ModelShape | None = subject.shape
+    if shape is None:
+        raise ValueError("Generation requires a decoder semantic entry")
     model: inference.Architecture = shape.architecture()
     mixer: inference.Mixer = model.mixer
     return _Geometry(
+        decoder_config(subject),
         model,
         "MLA" if shape.is_mla() else ("Sliding+GQA" if mixer.window else "GQA/MHA"),
         shape.gqa_group_size(),
@@ -202,13 +209,12 @@ def _geometry(cfg: LLMConfig, matrices: int) -> _Geometry:
     )
 
 
-def architecture(cfg: LLMConfig) -> inference.Architecture:
-    # The matrix count can be overridden in the active model-format catalog.
-    return _geometry(cfg, cfg.mlp_matrix_count).model
+def architecture(cfg: ModelInput) -> inference.Architecture:
+    return _geometry(prepared_model(cfg)).model
 
 
 def _layer_param_breakdown(
-    cfg: LLMConfig, n_tokens: int, moe_mode: str
+    cfg: ModelInput, n_tokens: int, moe_mode: str
 ) -> tuple[int, float, int, int]:
     usage: inference.Layer = inference.layer(
         architecture(cfg), max(1, n_tokens), _routing(moe_mode)
@@ -240,14 +246,32 @@ class _Target:
     unpack_cost: float
 
 
-def _compile_targets() -> Callable[[GPU, LLMQuantSpec], _Target]:
+def _compile_targets() -> Callable[
+    [GPU, LLMQuantSpec, serving_ir.Model | None, int, float, float], _Target
+]:
     # Carry name resolution, packing and throughput together. The closure belongs
     # to the current catalog snapshot, not to the lifetime of the Python process.
     @lru_cache(maxsize=256)
-    def lower(device: GPU, spec: LLMQuantSpec) -> _Target:
+    def lower(
+        device: GPU,
+        spec: LLMQuantSpec,
+        model: serving_ir.Model | None,
+        count: int,
+        tariff: float,
+        reserve_gib: float,
+    ) -> _Target:
         spec = spec.for_device(device)
-        offer: deployment.Offer = native_encoding(spec).offer(
-            device.resource_profile(), 1, device.hourly_usd, 0.0
+        constraints: ConstraintIR = device.constraint_ir()
+        raw: encoding.Encoding = native_encoding(spec)
+        # Native binding supplies the same table hints, aliases and sparse
+        # capability as solver and fit. Labels follow the actual bound layout.
+        bound: encoding.Encoding = (
+            raw.bound(constraints)
+            if model is None
+            else model.encoding(constraints, raw)
+        )
+        offer: deployment.Offer = bound.offer(
+            constraints.profile, count, tariff, reserve_gib
         )
         precision: inference.Precision = offer.precision
         return _Target(
@@ -257,8 +281,8 @@ def _compile_targets() -> Callable[[GPU, LLMQuantSpec], _Target]:
             spec.key,
             spec.label,
             spec.effective_kv_dtype,
-            spec.lm_head_dtype or spec.key,
-            spec.embed_dtype or spec.key,
+            spec.lm_head_dtype or bound.head_format or spec.key,
+            spec.embed_dtype or bound.embed_format or spec.key,
             precision.weight_bytes,
             precision.activation_bytes,
             precision.kv_bytes,
@@ -266,19 +290,41 @@ def _compile_targets() -> Callable[[GPU, LLMQuantSpec], _Target]:
             precision.embed_bytes
             if precision.embed_bytes > 0.0
             else precision.weight_bytes,
-            spec.software_dequant(device),
+            bound.software(constraints.profile),
             spec.policy.unpack_cost,
         )
 
     return lower
 
 
-def lower_target(device: GPU, spec: LLMQuantSpec) -> _Target:
-    return current_config().memoize(_compile_targets)(device, spec)
+def lower_target(
+    device: GPU,
+    spec: LLMQuantSpec,
+    cfg: ModelInput | None = None,
+    *,
+    num_gpus: int = 1,
+    hourly_usd: float | None = None,
+    reserve_gib: float = 0.0,
+) -> _Target:
+    """Bind one precision and fleet quote with the selected machine's layouts."""
+    model: serving_ir.Model | None = None if cfg is None else prepared_model(cfg)
+    # A tensor has no decoder table exceptions. Its full graph belongs to
+    # the study, never to the machine's precision cache.
+    decoder: serving_ir.Model | None = (
+        model if model is not None and model.kind != "tensor" else None
+    )
+    return current_config().memoize(_compile_targets)(
+        device,
+        spec,
+        decoder,
+        num_gpus,
+        device.hourly_usd if hourly_usd is None else hourly_usd,
+        reserve_gib,
+    )
 
 
 def make_plan(
-    cfg: LLMConfig,
+    cfg: ModelInput,
     target: _Target,
     prompt: int,
     generated: int,
@@ -327,8 +373,8 @@ def live_prompt(
 
 
 def analyze_llm_generation(
-    cfg: LLMConfig,
-    gpu: GPU | str | None = None,
+    cfg: ModelInput,
+    gpu: GPU | ConstraintIR | str | None = None,
     *,
     prompt_len: int | None = None,
     gen_len: int | None = None,
@@ -349,7 +395,7 @@ def analyze_llm_generation(
     return _generate(
         cfg,
         gpu,
-        (_coerce_quant_spec(quant),),
+        (quant,),
         prompt_len,
         gen_len,
         batch_size,
@@ -360,10 +406,41 @@ def analyze_llm_generation(
     )[0]
 
 
+_Choices: TypeAlias = tuple[LLMQuantSpec | str | None, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Sweep:
+    targets: tuple[_Target, ...]
+    baseline: int
+    costs: inference.Coefficients
+
+
+def _sweeps() -> Callable[[serving_ir.Model, GPU, _Choices], _Sweep]:
+    # Binding a precision population is independent of request lengths.
+    # Cache only resolved devices: a profile path can change between calls.
+    @lru_cache(maxsize=128)
+    def bind(model: serving_ir.Model, device: GPU, choices: _Choices) -> _Sweep:
+        with physical(device):
+            targets: tuple[_Target, ...] = tuple(
+                lower_target(device, _coerce_quant_spec(spec), model)
+                for spec in (quantization_formats() if choices is None else choices)
+            )
+            costs: inference.Coefficients = serving_policy().coefficients(
+                gated=model.gated
+            )
+        baseline: int = next(
+            (i for i, target in enumerate(targets) if target.fmt == "bf16"), 0
+        )
+        return _Sweep(targets, baseline, costs)
+
+    return bind
+
+
 def _generate(
-    cfg: LLMConfig,
-    gpu: GPU | str | None,
-    choices: Sequence[LLMQuantSpec | str],
+    cfg: ModelInput,
+    gpu: GPU | ConstraintIR | str | None,
+    choices: Sequence[LLMQuantSpec | str | None] | None,
     prompt_len: int | None,
     gen_len: int | None,
     batch_size: int | None,
@@ -374,31 +451,31 @@ def _generate(
     context_len: int | None = None,
     compare: bool = False,
 ) -> list[dict[str, Any]]:
-    if not choices:
+    if choices is not None and not choices:
         return []
-    device: GPU = (
-        parse_device_spec(gpu)[0] if isinstance(gpu, str) else gpu or default_device()
-    )
+    subject: serving_ir.Model = prepared_model(cfg)
+    geometry: _Geometry = _geometry(subject)
+    model: inference.Architecture = geometry.model
+    decoder: LLMConfig = geometry.config
     convention: Mapping[str, Any] = settings("serving")
     prompt_len = convention["prompt_len"] if prompt_len is None else prompt_len
     gen_len = convention["gen_len"] if gen_len is None else gen_len
     batch_size = convention["batch_size"] if batch_size is None else batch_size
-    geometry: _Geometry = _geometry(cfg, cfg.mlp_matrix_count)
-    model: inference.Architecture = geometry.model
     policy: ServingPolicy = serving_policy()
     batch: int = max(1, int(batch_size))
     images: int = max(0, int(num_images))
-    prompt: int = max(1, int(prompt_len) + images * max(0, cfg.vision_tokens_per_image))
+    prompt: int = max(
+        1, int(prompt_len) + images * max(0, decoder.vision_tokens_per_image)
+    )
     generated: int = max(0, int(gen_len))
     context, cached, hit_rate = live_prompt(
         prompt, context_len, prefix_cache_hit_rate, policy
     )
-    targets: list[_Target] = [
-        lower_target(device, _coerce_quant_spec(spec).for_model(cfg, device))
-        for spec in choices
-    ]
-    baseline: int = next(
-        (i for i, target in enumerate(targets) if target.fmt == "bf16"), 0
+    device: GPU = DeviceSelection.resolve(
+        gpu if gpu is not None else default_device()
+    ).gpu
+    sweep: _Sweep = current_config().memoize(_sweeps)(
+        subject, device, None if choices is None else tuple(choices)
     )
     request: inference.Request = inference.Request(
         context,
@@ -409,16 +486,16 @@ def _generate(
     )
     results: list[encoding.Generation] = encoding.compare(
         model,
-        policy.coefficients(gated=model.ff.matrices == 3),
+        sweep.costs,
         request,
         batch,
-        [target.offer for target in targets],
-        baseline,
+        [target.offer for target in sweep.targets],
+        sweep.baseline,
     )
     rows: list[dict[str, Any]] = []
-    for target, result in zip(targets, results, strict=True):
+    for target, result in zip(sweep.targets, results, strict=True):
         row: dict[str, Any] = _generation_report(
-            cfg,
+            decoder,
             device,
             target,
             policy,
@@ -544,8 +621,8 @@ def _generation_report(
 
 
 def llm_quantization_sweep(
-    cfg: LLMConfig,
-    gpu: GPU | None = None,
+    cfg: ModelInput,
+    gpu: GPU | ConstraintIR | str | None = None,
     *,
     prompt_len: int | None = None,
     gen_len: int | None = None,
@@ -554,13 +631,10 @@ def llm_quantization_sweep(
     context_len: int | None = None,
 ) -> list[dict[str, Any]]:
     """Compare the active precision sweep with BF16 or the first selected format."""
-    choices: Sequence[LLMQuantSpec | str] = (
-        quantization_formats() if formats is None else formats
-    )
     return _generate(
         cfg,
         gpu,
-        choices,
+        formats,
         prompt_len,
         gen_len,
         batch_size,

@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from proofline._native import microarch as native
 from proofline._native import silicon
@@ -28,11 +28,20 @@ from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.l1_contracts import ScheduleSpec
 from proofline.graph.output_mapping import remap_outputs
 from proofline.graph.phase import Phase
-from proofline.graph.trace import require_complete_dag
+from proofline.graph.queries import target_batches
+from proofline.graph.semantic import graph_input, read_dag
+from proofline.graph.trace import (
+    CompleteTrace,
+    PartialTrace,
+    TraceResult,
+    require_complete_dag,
+)
 from proofline.hardware.arch_specs import native_architecture
-from proofline.hardware.devices import GPU, _dtype_key, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU, _dtype_key
 from proofline.hardware.memory_tier import CacheRegime
 from proofline.hardware.microarch_policy import MicroarchPolicy, Mix, current_policy
+from proofline.host.ir import SemanticInput, physical
 
 if TYPE_CHECKING:
     import torch
@@ -43,7 +52,9 @@ _GIB: float = float(1024**3)
 
 def spill_bandwidth_bps(device: GPU) -> float:
     """Host link or, for unified RAM, backing storage bandwidth [B/s]."""
-    return device.resource_profile().spill_bandwidth(current_policy().unified_spill_gbs * 1e9)
+    return device.resource_profile().spill_bandwidth(
+        current_policy().unified_spill_gbs * 1e9
+    )
 
 
 def _compile_policy() -> silicon.Policy:
@@ -52,7 +63,9 @@ def _compile_policy() -> silicon.Policy:
 
 def _raw_unit_flops(node: OpNode, policy: MicroarchPolicy | None = None) -> Mix:
     compiled: silicon.Policy = (
-        current_config().memoize(_compile_policy) if policy is None else silicon.Policy(policy)
+        current_config().memoize(_compile_policy)
+        if policy is None
+        else silicon.Policy(policy)
     )
     return compiled.classify(node)
 
@@ -111,7 +124,7 @@ class CompiledMicroarch:
 
     def evaluate(
         self,
-        device: GPU,
+        device: GPU | ConstraintIR,
         phase: str = "fwd",
         dtype: str | None = None,
         kv_cache_gb: float = 0.0,
@@ -119,13 +132,33 @@ class CompiledMicroarch:
         cache_regime: CacheRegime = "cold",
         schedule: ScheduleSpec | None = None,
     ) -> dict[str, Any]:
+        if isinstance(device, ConstraintIR):
+            with physical(device) as target:
+                return self._evaluate(
+                    target.gpu,
+                    phase,
+                    dtype,
+                    kv_cache_gb,
+                    cache_regime=cache_regime,
+                    schedule=schedule,
+                )
         if self._config is current_config():
             return self._evaluate(
-                device, phase, dtype, kv_cache_gb, cache_regime=cache_regime, schedule=schedule
+                device,
+                phase,
+                dtype,
+                kv_cache_gb,
+                cache_regime=cache_regime,
+                schedule=schedule,
             )
         with use_config(self._config):
             return self._evaluate(
-                device, phase, dtype, kv_cache_gb, cache_regime=cache_regime, schedule=schedule
+                device,
+                phase,
+                dtype,
+                kv_cache_gb,
+                cache_regime=cache_regime,
+                schedule=schedule,
             )
 
     def _evaluate(
@@ -149,7 +182,11 @@ class CompiledMicroarch:
             float(kv_cache_gb) * _GIB,
         )
         sched_cost: native.Estimate | None = None
-        if schedule is not None and hasattr(compiled_policy, "evaluate_schedule") and hasattr(native, "ScheduleConfig"):
+        if (
+            schedule is not None
+            and hasattr(compiled_policy, "evaluate_schedule")
+            and hasattr(native, "ScheduleConfig")
+        ):
             t_m, t_n, t_k = schedule.default_tile or (0, 0, 0)
             smem_req = max(schedule.smem_per_cta_bytes.values(), default=0)
             cfg = native.ScheduleConfig(
@@ -185,15 +222,24 @@ class CompiledMicroarch:
 
     def sweep(
         self,
-        devices: Sequence[GPU],
+        devices: Sequence[GPU | ConstraintIR],
         phase: str = "fwd",
         dtype: str | None = None,
         kv_cache_gb: float = 0.0,
     ) -> list[dict[str, Any]]:
         """Evaluate a fixed cost snapshot across multiple resource profiles in one batch."""
+        if any(isinstance(device, ConstraintIR) for device in devices):
+            return [
+                self.evaluate(device, phase, dtype, kv_cache_gb) for device in devices
+            ]
         with use_config(self._config):
             dt: str = _dtype_key(dtype if dtype is not None else self.graph.dtype)
-            return _compare([(self, device) for device in devices], phase, dt, kv_cache_gb)
+            return _compare(
+                [(self, device) for device in cast(Sequence[GPU], devices)],
+                phase,
+                dt,
+                kv_cache_gb,
+            )
 
     def _report(
         self,
@@ -209,7 +255,9 @@ class CompiledMicroarch:
         cost: native.Estimate = result.cost
         sync_us: float = cost.serial_us + cost.sync_us
         usable_vram_bytes: float = result.usable_bytes
-        uncond_cold: float = float(getattr(cost, "uncond_cold_floor_us", result.floor_us))
+        uncond_cold: float = float(
+            getattr(cost, "uncond_cold_floor_us", result.floor_us)
+        )
         uncond_warm: float = float(getattr(cost, "uncond_warm_floor_us", uncond_cold))
         uncond_floor: float = uncond_warm if cache_regime == "warm" else uncond_cold
         alu_sfu_farkas: float = float(
@@ -218,12 +266,20 @@ class CompiledMicroarch:
         ktier_cold: float = float(getattr(cost, "ktier_cold_us", cost.memory_us))
         ktier_warm: float = float(getattr(cost, "ktier_warm_us", cost.l2_us))
         sched_est: native.Estimate = sched_cost if sched_cost is not None else cost
-        sched_floor: float = float(getattr(sched_est, "sched_floor_us", result.floor_us))
+        sched_floor: float = float(
+            getattr(sched_est, "sched_floor_us", result.floor_us)
+        )
         floor: float = uncond_floor
         if cache_regime == "warm":
             walls = [
                 ("tensor_core", float(getattr(cost, "mixed_tc_us", cost.tensor_us))),
-                ("sfu" if alu_sfu_farkas > float(getattr(cost, "mixed_alu_us", cost.alu_us)) + 1e-12 else "alu", alu_sfu_farkas),
+                (
+                    "sfu"
+                    if alu_sfu_farkas
+                    > float(getattr(cost, "mixed_alu_us", cost.alu_us)) + 1e-12
+                    else "alu",
+                    alu_sfu_farkas,
+                ),
                 ("memory", ktier_warm),
                 ("serial", cost.serial_us),
                 ("pcie_offload", cost.spill_us),
@@ -249,7 +305,9 @@ class CompiledMicroarch:
             "T_schedule_floor_us": sched_floor,
             "T_sched_wave_us": sched_est.wave_us,
             "T_abs_roofline_us": result.absolute_seconds * 1e6,
-            "T_three_unit_us": max(float(getattr(cost, "mixed_tc_us", cost.tensor_us)), alu_sfu_farkas),
+            "T_three_unit_us": max(
+                float(getattr(cost, "mixed_tc_us", cost.tensor_us)), alu_sfu_farkas
+            ),
             "T_alu_sfu_farkas_us": alu_sfu_farkas,
             "T_wave_compute_us": sched_est.wave_us,
             "T_tc_us": cost.tensor_us,
@@ -270,11 +328,15 @@ class CompiledMicroarch:
             "required_mem_gb": cost.required / _GIB,
             "fits_in_vram": cost.spill == 0,
             "spill_gb": cost.spill / _GIB,
-            "spill_transfers": 1 if Phase.parse(phase) is Phase.FORWARD else result.spill_transfers,
+            "spill_transfers": 1
+            if Phase.parse(phase) is Phase.FORWARD
+            else result.spill_transfers,
             "min_chips_no_offload": int(cost.chips),
             "dominant_wall": dom_wall,
             "wave_efficiency": sched_est.wave_efficiency,
-            "mxu_ws_efficiency": float(getattr(cost, "mxu_ws_efficiency", cost.wave_efficiency)),
+            "mxu_ws_efficiency": float(
+                getattr(cost, "mxu_ws_efficiency", cost.wave_efficiency)
+            ),
             "schedule_feasible": bool(getattr(sched_est, "schedule_feasible", True)),
             "sm_count": max(1, int(device.sm_count)),
             "onchip_sm_kb": result.on_chip_bytes / 1024.0,
@@ -308,8 +370,8 @@ def compile_microarch(dag: ComputeDAG) -> CompiledMicroarch:
 
 
 def evaluate_microarch_dag(
-    dag: ComputeDAG,
-    device: GPU,
+    dag: ComputeDAG | SemanticInput,
+    device: GPU | ConstraintIR,
     phase: str = "fwd",
     dtype: str | None = None,
     kv_cache_gb: float = 0.0,
@@ -318,9 +380,17 @@ def evaluate_microarch_dag(
     schedule: ScheduleSpec | None = None,
 ) -> dict[str, Any]:
     """Evaluate once. For repeated hardware or phase sweeps, use compile_microarch."""
-    return compile_microarch(dag).evaluate(
-        device, phase, dtype, kv_cache_gb, cache_regime=cache_regime, schedule=schedule
-    )
+    with physical(device) as target:
+        if isinstance(dag, SemanticInput):
+            dag = read_dag(dag, dtype or settings("analysis")["dtype"])
+        return compile_microarch(dag).evaluate(
+            target.gpu,
+            phase,
+            dtype,
+            kv_cache_gb,
+            cache_regime=cache_regime,
+            schedule=schedule,
+        )
 
 
 def _advice(
@@ -351,7 +421,9 @@ def _advice(
             "pad/increase batch or hidden dim to fill full SM waves."
         )
     if cost.sfu_us >= policy.sfu_advice * t_microarch_floor_us and cost.sfu_us > 0.0:
-        advice.append("SFU-bound (exp/rsqrt/softmax/gelu); fuse or approximate activations.")
+        advice.append(
+            "SFU-bound (exp/rsqrt/softmax/gelu); fuse or approximate activations."
+        )
     if cost.grid_syncs > 0:
         advice.append(
             f"{cost.grid_syncs} stage(s) exceed cluster DSM ({cost.cluster_capacity / 1024:.0f} KB) "
@@ -375,9 +447,9 @@ def _advice(
 
 
 def microarch_report(
-    model_or_dag: torch.nn.Module | ComputeDAG,
+    model_or_dag: torch.nn.Module | ComputeDAG | TraceResult | SemanticInput,
     sample_input: Any = None,
-    gpu: GPU | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     dtype: str | None = None,
     phase: str = "fwd",
     kv_cache_gb: float = 0.0,
@@ -386,60 +458,54 @@ def microarch_report(
     schedule: ScheduleSpec | None = None,
 ) -> dict[str, Any]:
     """Compute microarchitecture-aware latency report (unconditional + schedule-conditioned)."""
-    dev: GPU = gpu or parse_device_spec(settings("analysis")["gpu"])[0]
-    dtype = dtype or settings("analysis")["dtype"]
-    if isinstance(model_or_dag, ComputeDAG):
-        dag = model_or_dag
-    else:
-        if sample_input is None:
-            raise ValueError("sample_input is required when passing a torch.nn.Module")
-        from proofline.graph.autodiff_bounds import dag_from_torch_module
-
-        dag = dag_from_torch_module(model_or_dag, sample_input, dtype=dtype, gpu=dev)
-    return evaluate_microarch_dag(
-        dag,
-        dev,
-        phase=phase,
-        dtype=dtype,
-        kv_cache_gb=kv_cache_gb,
-        cache_regime=cache_regime,
-        schedule=schedule,
-    )
+    if sample_input is None and not isinstance(
+        model_or_dag, (ComputeDAG, CompleteTrace, PartialTrace, SemanticInput)
+    ):
+        raise ValueError("sample_input is required when passing a torch.nn.Module")
+    with physical(gpu) as target:
+        dtype = dtype or settings("analysis")["dtype"]
+        subject: SemanticInput = graph_input(
+            model_or_dag, sample_input, dtype=dtype, gpu=target.gpu
+        )
+        return evaluate_microarch_dag(
+            read_dag(subject, dtype),
+            target.gpu,
+            phase=phase,
+            dtype=dtype,
+            kv_cache_gb=kv_cache_gb,
+            cache_regime=cache_regime,
+            schedule=schedule,
+        )
 
 
 def compare_hardware(
-    model: torch.nn.Module,
+    model: torch.nn.Module | ComputeDAG | TraceResult | SemanticInput,
     sample_input: Any,
-    gpus: Sequence[str | GPU] | None = None,
+    gpus: Sequence[str | GPU | ConstraintIR] | None = None,
     dtype: str | None = None,
     phase: str = "fwd",
     kv_cache_gb: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Compare microarchitecture-aware lower bounds across multiple hardware targets."""
-    from proofline.graph.autodiff_bounds import dag_from_torch_module
-
     dtype = dtype or settings("analysis")["dtype"]
-    specs: Sequence[str | GPU] = gpus if gpus is not None else current_policy().comparison
-    gpu_list: list[GPU] = []
-    for spec in specs:
-        try:
-            dev, count = parse_device_spec(spec)
-        except KeyError as exc:
-            raise ValueError(f"Unknown GPU preset {spec!r}") from exc
-        if count != 1:
-            raise ValueError(f"compare_hardware expects individual devices, received {spec!r}")
-        gpu_list.append(dev)
-
-    # Tracing is a host operation; the tiled-traffic bound can depend on the
-    # device used for capture. Preserve one plan per target in request order.
-    batch: list[tuple[CompiledMicroarch, GPU]] = [
-        (
-            compile_microarch(dag_from_torch_module(model, sample_input, dtype=dtype, gpu=dev)),
-            dev,
-        )
-        for dev in gpu_list
-    ]
-    return _compare(batch, phase, _dtype_key(dtype), kv_cache_gb)
+    specs: Sequence[str | GPU | ConstraintIR] = (
+        gpus if gpus is not None else current_policy().comparison
+    )
+    # Capture a stateful module exactly once. Project the same path under
+    # each target's private format catalog, retaining order and duplicates.
+    results: list[dict[str, Any]] = [{}] * len(specs)
+    subject: SemanticInput | None = None
+    for config, batch in target_batches(specs, "compare_hardware").items():
+        with use_config(config):
+            if subject is None:
+                subject = graph_input(model, sample_input, dtype=dtype, gpu=batch[0][1])
+            plan: CompiledMicroarch = compile_microarch(read_dag(subject, dtype))
+            rows = _compare(
+                [(plan, gpu) for _, gpu in batch], phase, _dtype_key(dtype), kv_cache_gb
+            )
+            for (index, _), row in zip(batch, rows, strict=True):
+                results[index] = row
+    return results
 
 
 def _compare(
@@ -454,7 +520,9 @@ def _compare(
     results: list[silicon.Result] = (
         current_config()
         .memoize(_compile_policy)
-        .compare(requests, _PHASES[Phase.parse(phase)], dtype, float(kv_cache_gb) * _GIB)
+        .compare(
+            requests, _PHASES[Phase.parse(phase)], dtype, float(kv_cache_gb) * _GIB
+        )
     )
     return [
         plan._report(device, phase, dtype, result)

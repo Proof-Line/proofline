@@ -156,11 +156,10 @@ public:
                 schedule_.captured_parameters = *bytes / *width;
         }
         const auto outputs = invoke(linked.roots.front(), {}, {}, {});
-        // An observed identity can have no kernel records at all; the
-        // sampled path returns the caller's storage unchanged.
+        // Prefix diagnostics, side-effect-only modules and identity paths
+        // can all carry an observation without a produced tensor.
         const auto* entry = modules_.function(linked.roots.front());
-        if (outputs.empty() && (!entry || !entry->terms.empty()
-                               || option(entry->attributes, "trace.scope") != "sample"))
+        if (outputs.empty() && (!entry || option(entry->attributes, "trace.scope") != "sample"))
             fail("expected a tensor output");
         for (const auto& output : outputs) {
             consume(output);
@@ -366,6 +365,8 @@ private:
         item.term = term.id;
         item.function = fn.symbol;
         item.receiver = receiver.empty() ? "" : receiver.substr(0,receiver.size()-1);
+        if (!option(term, "trace.receiver").empty())
+            item.receiver = option(term, "trace.receiver");
         item.op = term.op;
         const auto cls = classify_operator(term.op);
         item.kind = cls == OperatorClass::Product ? "gemm" : cls == OperatorClass::Attention ? "sdpa" :
@@ -457,11 +458,15 @@ private:
     ) {
         const auto& op = term.op;
         const Text name = option(term, "name");
-        for (const auto& constraint : result.constraints)
-            measure(workload::substitute(constraint, bindings), true);
         // Retaining ports is a presentation choice. A sampled execution
         // provides the same work to compact serving sweeps and site queries.
         const bool observed = term.attributes.contains("trace.W_fwd");
+        // Checked execution establishes concrete broadcasting and GQA facts.
+        // Re-inferring from the canonical positional schema can disagree with
+        // a custom dispatch overload or omit its grouped axes.
+        if (!observed)
+            for (const auto& constraint : result.constraints)
+                measure(workload::substitute(constraint, bindings), true);
         if (!result.type.shape && !observed) {
             // Python indexing passes slice descriptors built from scalar
             // bounds. The getitem, not its index tuple, owns the view.
@@ -571,7 +576,10 @@ private:
         }
 
         const auto info = resolve_operator(op);
-        const bool copy = one_of(
+        const bool factory = one_of(op, {"zeros", "ones", "full", "empty",
+            "zeros_like", "ones_like", "full_like", "empty_like",
+            "new_zeros", "new_ones", "new_full", "new_empty"});
+        const bool copy = factory || one_of(
             op,
             {"contiguous",
              "clone",
@@ -703,12 +711,26 @@ private:
 
         ++schedule_.stages;
         schedule_.invocations += visits;
+        // A custom callback can specify an opaque transfer (compressed
+        // buffers, side outputs, workspace) independent of tensor extents.
+        const bool custom = observed && one_of(option(term, "trace.is_custom_op"), {"1", "True", "true"});
+        const auto fixed_read = custom ? number(option(term, "trace.declared_read_bytes")) : std::nullopt;
+        const auto fixed_write = custom ? number(option(term, "trace.declared_write_bytes")) : std::nullopt;
+        const bool opaque = observed && (option(term, "operand_scope") == "dependencies"
+            || (custom && !term.attributes.contains("trace.declared_read_bytes")
+                && !term.attributes.contains("trace.declared_write_bytes")));
+        const auto fixed_total = opaque ? number(option(term, "trace.Q_fwd")) : std::nullopt;
+        if (fixed_total || fixed_read || fixed_write)
+            charge(measure("1"), &TensorDemand::fixed_traffic_bytes,
+                visits * fixed_total.value_or(fixed_read.value_or(0.) + fixed_write.value_or(0.)));
         for (const Id id : term.inputs) {
             const auto input = values.find(id);
             if (input == values.end())
                 continue; // Scalar and shape arguments do not cross a tensor port.
             const Value& value = input->second;
             consume(value);
+            if (fixed_total || fixed_read || (factory && !observed))
+                continue;
             fixed_traffic(value, visits);
             if (value.activation)
                 charge(value.elements,&TensorWork::activation_traffic,visits);
@@ -717,11 +739,13 @@ private:
             else
                 charge(op == "embedding" ? size : value.elements,&TensorWork::weight_reads,visits);
         }
-        charge(size,&TensorWork::activation_traffic,visits);
+        if (!fixed_total && !fixed_write)
+            charge(size,&TensorWork::activation_traffic,visits);
         const bool alias = term.alias && term.effect == Effect::Write && values.contains(*term.alias);
         values[term.id] = alias ? values.at(*term.alias).view(size) : allocate(size, fixed);
-        fixed_traffic(values.at(term.id), visits);
-        if (observed) {
+        if (!fixed_total && !fixed_write)
+            fixed_traffic(values.at(term.id), visits);
+        if (observed && !fixed_total && !fixed_write) {
             // A trace can project only the primary output into downstream
             // math while the original kernel still writes side results.
             // These allocations die after the kernel unless explicitly used.

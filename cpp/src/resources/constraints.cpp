@@ -2,9 +2,13 @@
 #include "constraint_fields.hpp"
 #include "fingerprint.hpp"
 #include "proofline/resources/catalog.hpp"
+#include "proofline/resources/residual.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <locale>
+#include <sstream>
 #include <type_traits>
 
 namespace proofline::resources {
@@ -174,6 +178,111 @@ struct ConstraintIR::Data {
         revision = tag.label("constraints-v1:");
     }
 };
+
+ConstraintIR
+residual(const ConstraintIR& base, const Residual& share) {
+    for (double fraction :
+         {share.tensor, share.scalar, share.special, share.memory, share.cache, share.host})
+        if (!(fraction >= 0. && fraction <= 1.))
+            throw std::invalid_argument("Residual fractions must be in [0, 1]");
+    for (double amount : {share.occupied_bytes, share.minimum_bytes, share.fallback_host_bandwidth})
+        if (!(amount >= 0. && std::isfinite(amount)))
+            throw std::invalid_argument(
+                "Residual resource quantities must be finite and nonnegative"
+            );
+
+    const auto& profile = base.profile();
+    Device device = profile.device();
+    auto rates = profile.rates();
+    // Scale resolved channels rather than evaluating a potentially unrelated
+    // policy on the replay worker. Sparse/dense ratios and storage survive.
+    const auto compute_share = [&](const std::string& spelling) {
+        const auto& key = canonical(base.aliases(), spelling);
+        const auto it = base.layouts().find(key);
+        if (key == "fp32"
+            || key == "fp64"
+            || (it != base.layouts().end()
+                && !it->second.packed
+                && key != "tf32"
+                && (it->second.trace_dtype == "fp32" || it->second.trace_dtype == "fp64")))
+            return share.scalar;
+        return share.tensor;
+    };
+    for (auto& [key, rate] : rates) {
+        const double scale = compute_share(key);
+        rate.dense *= scale;
+        rate.sparse *= scale;
+    }
+    for (auto& [key, value] : device.overrides)
+        value *= compute_share(key);
+    for (auto& [key, value] : device.channels)
+        if (key == "F" || key == "F_fp8" || key == "F_int8" || key == "F_fp4" || key == "F_tf32")
+            value *= share.tensor;
+    // Materialize a missing channel only when its fallback would inherit a
+    // different load. Idle projections keep the original physical identity.
+    if (device.channels.contains("F_fp32"))
+        device.channels["F_fp32"] *= share.scalar;
+    else if (share.scalar != share.tensor)
+        device.channels["F_fp32"] = profile.peak_flops("fp32") * share.scalar;
+    if (device.channels.contains("F_sfu") || share.special != share.scalar)
+        device.channels["F_sfu"] =
+            profile.sfu_flops(base.architecture().sfu_fp32_ratio) * share.special;
+
+    const auto remaining = [&](double bytes) {
+        return std::min(bytes, std::max(share.minimum_bytes, bytes - share.occupied_bytes));
+    };
+    device.vram_bytes = remaining(device.vram_bytes);
+    if (device.available_bytes)
+        device.available_bytes = remaining(*device.available_bytes);
+    std::ostringstream name;
+    name.imbue(std::locale::classic());
+    name
+        << device.name
+        << "-residual("
+        << std::fixed
+        << std::setprecision(1)
+        << device.vram_bytes / 0x1p30
+        << "GB)";
+    device.name = name.str();
+    device.bandwidth *= share.memory;
+    if (share.host != 1.)
+        device.host_bandwidth =
+            (device.host_bandwidth > 0. ? device.host_bandwidth : share.fallback_host_bandwidth)
+            * share.host;
+    if (share.evict_cache) {
+        device.cache_capacity = 0.;
+        device.cache_bandwidth = device.bandwidth;
+        // Zero capacity denotes unbounded storage in the tier contract.
+        // Remove the unavailable cache level rather than setting it to zero.
+        std::erase_if(device.memory_tiers, [](const MemoryTier& tier) {
+            return tier.tier_class == TierClass::SharedCache;
+        });
+    } else if (device.cache_bandwidth > 0. || share.cache != share.memory) {
+        device.cache_bandwidth =
+            (device.cache_bandwidth > 0. ? device.cache_bandwidth : profile.bandwidth())
+            * share.cache;
+    }
+    for (auto& tier : device.memory_tiers) {
+        if (tier.tier_class == TierClass::SharedCache)
+            tier.bandwidth_bps *= share.cache;
+        if (tier.tier_class == TierClass::HostInterconnect)
+            tier.bandwidth_bps *= share.host;
+        if (tier.tier_class == TierClass::MainMemory) {
+            tier.bandwidth_bps *= share.memory;
+            if (share.occupied_bytes > 0.
+                && tier.capacity_per_domain_bytes > 0.
+                && std::isfinite(tier.capacity_per_domain_bytes))
+                tier.capacity_per_domain_bytes =
+                    remaining(tier.capacity_per_domain_bytes * tier.num_domains) / tier.num_domains;
+        }
+    }
+    return ConstraintIR(
+        ResourceProfile::from_rates(std::move(device), std::move(rates)),
+        base.architecture(),
+        base.aliases(),
+        base.layouts()
+    );
+}
 
 ConstraintIR::ConstraintIR(ResourceProfile profile)
     : data_(std::make_shared<Data>(std::move(profile), std::nullopt, builtin_formats().aliases)) {}

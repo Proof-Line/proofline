@@ -7,8 +7,9 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
-from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Product, product_storage
 from proofline.scheduling.defaults import (
     INHERIT,
     Default,
@@ -66,10 +67,7 @@ def prove_schedule_z3(
         options = replace(options, modes=modes)
     if min_occupancy_pct is INHERIT:
         min_occupancy_pct = options.proof_min_occupancy_pct
-    m_i: int = defaults.count("m", m)
-    n_i: int = defaults.count("n", n)
-    k_i: int = defaults.count("k", k)
-    b_i: int = defaults.count("batch", batch)
+    product: Product = defaults.product(m, n, k, batch)
     max_regs_i: int = defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread")
     max_workspace_bytes = workspace_budget(max_workspace_bytes)
     if target_us is not None and (
@@ -87,16 +85,12 @@ def prove_schedule_z3(
     ):
         raise ValueError(f"min_occupancy_pct must be finite and >= 0, got {min_occupancy_pct!r}")
 
-    cap: ConstraintIR = (
-        device if isinstance(device, ConstraintIR) else compile_constraints(defaults.device(device))
-    )
-    dtype = defaults.dtype(dtype)
-    dk: str = cap.canonical_format(str(dtype))
+    cap: ConstraintIR = defaults.target(device)
+    spelling, widths = product_storage(cap, str(defaults.dtype(dtype)), resolve_widths(operand_widths))
+    dk: str = cap.canonical_format(spelling)
     b_elem: float = cap.profile.storage_bytes(dk)
-    w_flops: float = 2.0 * float(b_i * m_i * n_i * k_i)
-    widths: tuple[float, float, float] | None = resolve_widths(operand_widths)
-    left, right, output = widths or (b_elem, b_elem, b_elem)
-    q_comp: float = b_i * (m_i * k_i * left + k_i * n_i * right + m_i * n_i * output)
+    w_flops: float = float(product.flops)
+    q_comp: float = product.compulsory_bytes(widths or (b_elem, b_elem, b_elem))
     compute_dtype: str = "fp32" if backend == "cuda" else dk
     compute_unit: str = "fp32_fma" if backend == "cuda" else "tensor_core"
     f_tc: float = max(cap.profile.peak_flops(compute_dtype), 1.0)
@@ -106,9 +100,9 @@ def prove_schedule_z3(
     roof_mem_us: float = (q_comp / bw) * 1e6
     walls: tuple[float, float, float] = roof_comp_us, roof_mem_us, tau_g_us
 
-    planner: GemmPlanner = prepare_gemm_planner(cap, dtype, options)
+    planner: GemmPlanner = prepare_gemm_planner(cap, spelling, options)
     domain: GemmDomain = planner.certificate(
-        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, backend,
+        product.m, product.n, product.k, product.batch, max_regs_i, float(min_occupancy_pct), walls, target_us, backend,
         max_workspace_bytes, widths,
     )
     report: dict[str, Any] = {

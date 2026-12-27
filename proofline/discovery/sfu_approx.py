@@ -34,7 +34,10 @@ import math
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from proofline.host.ir import BoundTarget
 
 
 def _sigmoid(x: float) -> float:
@@ -834,7 +837,9 @@ def _synthesize_estrin_poly(
         return center, scale, coeffs
 
     def candidate(degree: int, knot: float | None) -> ApproxPlan:
-        c2, s2, cp2 = 0.0, 1.0, ()
+        c2: float = 0.0
+        s2: float = 1.0
+        cp2: tuple[float, ...] = ()
         if knot is None:
             c1, s1, cp1 = fit(lo, hi, degree, 180 if sym == "none" else 160)
         else:
@@ -1211,6 +1216,7 @@ def synthesize_scalar_approx(
     best_by_family: dict[str, dict[str, Any]] = {}
 
     for fam in dict.fromkeys(families):
+        p: ApproxPlan | None
         if fam == "estrin_poly":
             p = _synthesize_estrin_poly(name, ref, dom, sym, clamp, max_abs_err, max_degree, cert_grid_n)
         elif fam == "pade_1div":
@@ -1254,6 +1260,18 @@ def synthesize_scalar_approx(
     }
 
 
+@dataclass(frozen=True, slots=True)
+class _ScalarProgram:
+    function: str | Callable[[float], float]
+    domain: tuple[float, float] | None
+    max_abs_err: float
+    n_elements: int
+    ops_per_elem: int
+    bytes_per_elem: int
+    families: Sequence[str]
+    max_degree: int
+
+
 def compare_scalar_approx_on_gpu(
     fn: str | Callable[[float], float],
     gpu: Any = "rtx5090_measured",
@@ -1272,94 +1290,22 @@ def compare_scalar_approx_on_gpu(
     costs one SFU slot here, without the fast-math multiplier. Actual lowering
     may require more instructions. Baseline errors are illustrative assumptions.
     """
-    from proofline.hardware.devices import GPU, parse_device_spec
+    from proofline.discovery.target import study_target
 
-    for key, value, minimum in (
-        ("n_elements", n_elements, 1), ("ops_per_elem", ops_per_elem, 1),
-        ("bytes_per_elem", bytes_per_elem, 0),
-    ):
-        if type(value) is not int or value < minimum:
-            raise ValueError(f"{key} must be an integer >= {minimum}")
-    dev: GPU = gpu if isinstance(gpu, GPU) else parse_device_spec(str(gpu))[0]
-    synth = synthesize_scalar_approx(
-        fn, domain=domain, max_abs_err=max_abs_err, families=families, max_degree=max_degree
-    )
-    fn_name = synth["function"]
-    f_alu = max(float(dev.peak_flops("fp32")), 1.0)
-    f_sfu = max(float(dev.sfu_flops()), 1.0)
-    bw = max(float(dev.BW), 1.0)
-    n_el, k_ops = n_elements, ops_per_elem
-    # 1 read + 1 write of bytes_per_elem
-    hbm_bytes = float(n_el * 2 * bytes_per_elem)
-    t_mem_us = (hbm_bytes / bw) * 1e6
-
-    libm_fma, libm_sfu, fast_fma, fast_sfu = _BASELINE_COSTS.get(fn_name, (4, 2, 2, 1))
-    sfu_fast_mult = max(1.0, float(getattr(dev, "sfu_approx_multiplier", 1.5)))
-
-    def _row(
-        label: str,
-        fma_ops: int,
-        sfu_ops: int,
-        *,
-        sfu_mult: float = 1.0,
-        max_err: float = 0.0,
-        provenance: str = "ASSUMED_BASELINE_ERROR",
-        dep_depth: int = 0,
-    ) -> dict[str, Any]:
-        # Each FP32 FMA performs 2 FLOPs on the FP32 ALU.
-        t_alu_us = (float(n_el * k_ops * fma_ops * 2) / f_alu) * 1e6
-        t_sfu_us = (float(n_el * k_ops * sfu_ops) / (f_sfu * sfu_mult)) * 1e6
-        t_tot_us = max(t_alu_us, t_sfu_us, t_mem_us)
-        binding = (
-            "memory"
-            if t_mem_us >= max(t_alu_us, t_sfu_us)
-            else ("sfu" if t_sfu_us >= t_alu_us else "alu_fma")
-        )
-        return {
-            "method": label,
-            "fma_ops": fma_ops,
-            "sfu_ops": sfu_ops,
-            "dep_depth": dep_depth,
-            "max_abs_err": max_err,
-            "meets_eps": max_err <= max_abs_err,
-            "provenance": provenance,
-            "t_alu_us": t_alu_us,
-            "t_sfu_us": t_sfu_us,
-            "t_mem_us": t_mem_us,
-            "t_total_us": t_tot_us,
-            "binding": binding,
-        }
-
-    base_libm = _row("baseline_libm", libm_fma, libm_sfu, sfu_mult=1.0, max_err=1e-7)
-    base_fast = _row(
-        "fast_exp2_sfu", fast_fma, fast_sfu, sfu_mult=sfu_fast_mult, max_err=2e-6
-    )
-    rows: list[dict[str, Any]] = [base_libm, base_fast]
-    for plan_dict in synth["plans"]:
-        rows.append(
-            _row(
-                str(plan_dict["family"]),
-                int(plan_dict["fma_ops"]),
-                int(plan_dict["sfu_ops"]),
-                # div_rn has no fast-math throughput credit.
-                max_err=float(plan_dict["max_abs_err"]),
-                provenance=str(plan_dict["provenance"]),
-                dep_depth=int(plan_dict["dep_depth"]),
-            )
-        )
-
-    for r in rows:
-        r["speedup_vs_libm"] = round(base_libm["t_total_us"] / r["t_total_us"], 4)
-        r["speedup_vs_fast_sfu"] = round(base_fast["t_total_us"] / r["t_total_us"], 4)
-
-    admissible = [r for r in rows if r["meets_eps"]]
-    rec_row = min(admissible, key=lambda r: (r["t_total_us"], r["max_abs_err"])) if admissible else None
-    rec_speedup_fast = (
-        round(base_fast["t_total_us"] / rec_row["t_total_us"], 4)
-        if rec_row is not None and rec_row["t_total_us"] < base_fast["t_total_us"]
-        else 1.0
-    )
-
+    program = _ScalarProgram(fn,domain,max_abs_err,n_elements,ops_per_elem,bytes_per_elem,families,max_degree)
+    with study_target(gpu) as target:
+        result = _compare_scalar(program,target,has_fast_exp2=True,parallel_dividers=1,
+                                latency_sensitive=False,div_rn_sfu_weight=1.,rank_digits=None)
+        arch: str = target.gpu.arch
+    # Keep the original GPU result vocabulary and its illustrative
+    # baselines. All scoring and selection belongs to the common study.
+    rows: list[dict[str,Any]] = result["rows"]
+    for row in rows:
+        row["speedup_vs_fast_sfu"] = row.pop("speedup_vs_reference")
+        row.pop("effective_sfu_slots")
+    base_libm, base_fast = rows[:2]
+    base_libm["dep_depth"] = base_fast["dep_depth"] = 0
+    rec_row = result["recommended_method"]
     estrin_row = next((r for r in rows if r["method"] == "estrin_poly"), None)
     pf_row = next((r for r in rows if r["method"] == "partial_fraction_varpro"), None)
     notes: list[str] = []
@@ -1384,24 +1330,11 @@ def compare_scalar_approx_on_gpu(
             "The model assumes independent dividers and omits instruction lowering overhead."
         )
 
-    return {
-        "kind": "scalar_approx_gpu_comparison",
-        "cost_model": "idealized_roofline",
-        "function": fn_name,
-        "device": dev.name,
-        "arch": dev.arch,
-        "alu_to_sfu_ratio": round(f_alu / f_sfu, 2),
-        "n_elements": n_el,
-        "ops_per_elem": k_ops,
-        "bytes_per_elem": int(bytes_per_elem),
-        "target_max_abs_err": float(max_abs_err),
-        "admissible_methods": [r["method"] for r in admissible],
-        "recommended_method": rec_row["method"] if rec_row is not None else None,
-        "recommended_speedup_vs_fast_sfu": rec_speedup_fast,
-        "rows": rows,
-        "regime_note": " ".join(notes),
-        "synthesis": synth,
-    }
+    for key in ("vendor","accelerator_class","has_fast_exp2","parallel_dividers","latency_sensitive","reference_baseline"):
+        result.pop(key)
+    result.update(kind="scalar_approx_gpu_comparison", arch=arch, regime_note=" ".join(notes),
+                  recommended_speedup_vs_fast_sfu=result.pop("recommended_speedup_vs_reference"))
+    return result
 
 
 def _accelerator_class(vendor: str) -> str:
@@ -1448,9 +1381,29 @@ def compare_scalar_approx_on_accelerator(
     is an iterative sequence (~2.3x slower than `ex2.approx` on calibrated SM75 silicon);
     `div_rn_sfu_weight` defaults to 2.3 on `cuda_gpu` and 1.0 elsewhere unless overridden.
     """
-    from proofline.hardware.arch_specs import get_arch_capability
-    from proofline.hardware.devices import GPU, parse_device_spec
+    from proofline.discovery.target import study_target
 
+    program = _ScalarProgram(fn,domain,max_abs_err,n_elements,ops_per_elem,bytes_per_elem,families,max_degree)
+    with study_target(device) as target:
+        return _compare_scalar(program,target,has_fast_exp2=has_fast_exp2,parallel_dividers=parallel_dividers,
+                               latency_sensitive=latency_sensitive, div_rn_sfu_weight=div_rn_sfu_weight,
+                               rank_digits=9)
+
+
+def _compare_scalar(
+    program: _ScalarProgram, target: BoundTarget, *,
+    has_fast_exp2: bool | None, parallel_dividers: int,
+    latency_sensitive: bool, div_rn_sfu_weight: float | None,
+    rank_digits: int | None,
+) -> dict[str,Any]:
+    from proofline.hardware.arch_specs import get_arch_capability
+    from proofline.hardware.devices import GPU
+
+    dev: GPU = target.gpu
+    n_elements: int = program.n_elements
+    ops_per_elem: int = program.ops_per_elem
+    bytes_per_elem: int = program.bytes_per_elem
+    max_abs_err: float = program.max_abs_err
     for key, value, minimum in (
         ("n_elements", n_elements, 1),
         ("ops_per_elem", ops_per_elem, 1),
@@ -1466,7 +1419,6 @@ def compare_scalar_approx_on_accelerator(
         or float(div_rn_sfu_weight) <= 0.0
     ):
         raise ValueError("div_rn_sfu_weight must be a positive finite number")
-    dev: GPU = device if isinstance(device, GPU) else parse_device_spec(str(device))[0]
     cap = get_arch_capability(dev)
     accel_class = _accelerator_class(cap.vendor)
     fast_exp2_available = bool(cap.approximate_exp) if has_fast_exp2 is None else bool(has_fast_exp2)
@@ -1477,7 +1429,7 @@ def compare_scalar_approx_on_accelerator(
     )
 
     synth = synthesize_scalar_approx(
-        fn, domain=domain, max_abs_err=max_abs_err, families=families, max_degree=max_degree
+        program.function, domain=program.domain, max_abs_err=max_abs_err, families=program.families, max_degree=program.max_degree
     )
     fn_name = synth["function"]
     f_alu = max(float(dev.peak_flops("fp32")), 1.0)
@@ -1566,7 +1518,7 @@ def compare_scalar_approx_on_accelerator(
 
     def _rank_row(r: dict[str, Any]) -> tuple[float, int, float]:
         # When latency_sensitive, break near-tied throughput walls by shorter serial depth.
-        t_key = round(r["t_total_us"], 9)
+        t_key = round(r["t_total_us"], rank_digits) if rank_digits is not None else r["t_total_us"]
         depth_key = int(r["dep_depth"]) if latency_sensitive else 0
         return (t_key, depth_key, float(r["max_abs_err"]))
 
@@ -1599,6 +1551,7 @@ def compare_scalar_approx_on_accelerator(
 
     return {
         "kind": "scalar_approx_accelerator_comparison",
+        **target.identity(),
         "cost_model": "idealized_roofline",
         "function": fn_name,
         "device": dev.name,

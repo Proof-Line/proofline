@@ -13,11 +13,11 @@ from proofline._native import hardware
 from proofline.config import Catalog, effective_settings, settings
 from proofline.evidence._shapes import _prod
 from proofline.evidence.triton_launch import launch_parameters
-from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
+from proofline.hardware.devices import GPU
 
 if TYPE_CHECKING:
     from proofline.engine.expression import Expression
-    from proofline.evidence.inspection import Inspection
+    from proofline.evidence.inspection import Inspection, TritonInvocation
     from proofline.hardware.constraints import ConstraintIR
     from proofline.host.ir import SemanticInput
 
@@ -108,39 +108,42 @@ def lint_triton_kernel(
     max_dim: int | None = None,
 ) -> dict[str, Any]:
     """Static pre-GPU Roofline, SM-wave, SMEM-tile, coalescing, and optional Z3 symbolic safety audit for a `@triton.jit` kernel."""
-    from proofline.hardware.constraints import ConstraintIR
+    from proofline.evidence.inspection import TritonInvocation, inspection
 
     if gpu is not None and constraints is not None:
         raise ValueError("Supply either gpu or constraints, not both")
-    if constraints is not None or isinstance(gpu, ConstraintIR) or ir is not None or region is not None:
-        from proofline.evidence.inspection import inspection
-
-        defaults = effective_settings("lint_triton")
-        with inspection(constraints or gpu or defaults["gpu"], ir, region, dtype, defaults["dtype"], batch_size, prompt_len, context_len) as scope:
-            return _lint_triton(kernel_obj, grid=grid, block_sizes=block_sizes, tensor_bytes_read=tensor_bytes_read,
-                tensor_bytes_written=tensor_bytes_written, dtype=scope.dtype, gpu=scope.target.gpu,
-                verify_symbolic=verify_symbolic, max_dim=max_dim, scope=scope)
-    return _lint_triton(kernel_obj, grid=grid, block_sizes=block_sizes, tensor_bytes_read=tensor_bytes_read,
-        tensor_bytes_written=tensor_bytes_written, dtype=dtype, gpu=gpu, verify_symbolic=verify_symbolic, max_dim=max_dim)
+    defaults: Mapping[str, Any] = effective_settings("lint_triton")
+    with inspection(
+        constraints or gpu or defaults["gpu"],
+        ir,
+        region,
+        dtype,
+        defaults["dtype"],
+        batch_size,
+        prompt_len,
+        context_len,
+    ) as scope:
+        call: TritonInvocation = TritonInvocation.resolve(kernel_obj, grid, block_sizes)
+        return _lint_triton(
+            call,
+            scope=scope,
+            tensor_bytes_read=tensor_bytes_read,
+            tensor_bytes_written=tensor_bytes_written,
+            verify_symbolic=verify_symbolic,
+            max_dim=max_dim,
+        )
 
 
 def _lint_triton(
-    kernel_obj: Any,
+    call: TritonInvocation,
     *,
-    grid: int | tuple[int, ...] | None = None,
-    block_sizes: dict[str, int] | None = None,
+    scope: Inspection,
     tensor_bytes_read: float | None = None,
     tensor_bytes_written: float | None = None,
-    dtype: str | None = None,
-    gpu: GPU | str | None = None,
     verify_symbolic: bool = True,
     max_dim: int | None = None,
-    scope: Inspection | None = None,
 ) -> dict[str, Any]:
-    """Static pre-GPU Roofline, SM-wave, SMEM-tile, coalescing, and optional Z3 symbolic safety audit for a `@triton.jit` kernel."""
-    from proofline.evidence.ptx.triton_lowering import _extract_triton_ast_unwrapped
-
-    grid, block_sizes = launch_parameters(grid, block_sizes)
+    """Cost the parsed kernel and its concrete launch on one pinned target."""
     if max_dim is None:
         max_dim = settings("verify_ptx")["max_dim"]
     if not isinstance(verify_symbolic, bool):
@@ -148,17 +151,9 @@ def _lint_triton(
     if isinstance(max_dim, bool) or not isinstance(max_dim, int) or max_dim <= 0:
         raise ValueError(f"max_dim must be a positive integer, got {max_dim!r}")
 
-    defaults: Mapping[str, Any] = effective_settings("lint_triton")
-    if dtype is None:
-        dtype = defaults["dtype"]
-    device: GPU = parse_device_spec(gpu if gpu is not None else defaults["gpu"])[0]
-
-    # Always resolve source strictly from the unwrapped kernel `jf`, never an outer wrapper's `_src`! (#72 #6)
-    jf, meta_defaults, fn_def, parsed_fn_name = _extract_triton_ast_unwrapped(kernel_obj)
-
-    meta = dict(meta_defaults)
-    if block_sizes:
-        meta.update({str(k): int(v) for k, v in block_sizes.items()})
+    device: GPU = scope.target.gpu
+    dtype: str = scope.dtype
+    grid, meta, fn_def = call.grid, call.meta, call.function
 
     # Count static AST ops inside kernel body
     n_loads = 0
@@ -216,7 +211,7 @@ def _lint_triton(
     bn: int = int(meta.get("BLOCK_N", meta.get("BLOCK_SIZE_N", model.block_n)))
     bk: int = int(meta.get("BLOCK_K", meta.get("BLOCK_SIZE_K", model.block_k)))
     num_stages: int = int(meta.get("num_stages", model.stages))
-    b_dt: float = float(dtype_bytes(dtype))
+    b_dt: float = scope.target.constraints.profile.storage_bytes(dtype)
     args: tuple[float, ...] = (
         bm,
         bn,
@@ -267,24 +262,27 @@ def _lint_triton(
             }
         )
     smem_limit: float = float(device.smem_per_sm_kb)
-    extras: dict[str, Any] = {}
-    if scope is not None:
-        extras = scope.report()
-        constraints = scope.target.constraints
-        # The cost model describes a single CTA, not the entire SM.
-        cta: float = constraints.limits.smem_per_cta / 1024.
-        if cta > 0:
-            smem_limit = min(smem_limit, cta) if smem_limit > 0 else cta
-        extras["smem_per_sm_kb"] = device.smem_per_sm_kb
-        extras["smem_per_cta_kb"] = cta
-        coverage = scope.tiles(bm, bn, n_programs, n_dots)
-        if coverage is not None:
-            extras["tile_coverage"] = coverage
-            if not coverage["covers_output"]:
-                warnings.append({"code":"TRITON-REGION-GRID","severity":"medium",
-                    "message":f"Grid has {n_programs} programs; the selected region requires {coverage['required_programs']} assuming one output tile per program. Check the mapping for persistent kernels."})
+    extras = scope.report()
+    constraints = scope.target.constraints
+    # The cost model describes a single CTA, not the entire SM.
+    cta: float = constraints.limits.smem_per_cta / 1024.0
+    if cta > 0:
+        smem_limit = min(smem_limit, cta) if smem_limit > 0 else cta
+    extras["smem_per_sm_kb"] = device.smem_per_sm_kb
+    extras["smem_per_cta_kb"] = cta
+    coverage = scope.tiles(bm, bn, n_programs, n_dots)
+    if coverage is not None:
+        extras["tile_coverage"] = coverage
+        if not coverage["covers_output"]:
+            warnings.append(
+                {
+                    "code": "TRITON-REGION-GRID",
+                    "severity": "medium",
+                    "message": f"Grid has {n_programs} programs; the selected region requires {coverage['required_programs']} assuming one output tile per program. Check the mapping for persistent kernels.",
+                }
+            )
     if est_smem_kb > smem_limit:
-        level: str = "per-CTA" if scope is not None else "per-SM"
+        level: str = "per-CTA"
         warnings.append(
             {
                 "code": "TRITON-SMEM",
@@ -318,11 +316,7 @@ def _lint_triton(
             }
         )
 
-    kernel_name = (
-        parsed_fn_name
-        or getattr(jf, "__name__", None)
-        or getattr(kernel_obj, "__name__", "triton_kernel")
-    )
+    kernel_name: str = call.name
     symbolic_findings: list[dict[str, Any]] = []
     if not verify_symbolic:
         symbolic_status = "disabled"

@@ -13,10 +13,13 @@ if TYPE_CHECKING:
 
     from proofline.graph.meta_inputs import TensorInputs
     from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU
+    from proofline.hardware.devices import GPU, DeviceSelection
+    from proofline.host.compilation import CompilationRequest
+    from proofline.host.ir import SemanticInput
 
     from .capture import Captured
     from .compilation import Compilation, Options
+    from .lexical import Image
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,12 +68,26 @@ class SourcePlan:
     def plan_id(self) -> str:
         return str(self._plan.manifest["plan_id"])
 
-    @classmethod
-    def prepare(cls, unit: Captured, options: Options) -> SourcePlan:
-        """Plan an already captured program against a resolved target and policy."""
-        from .compilation import prepare
+    @property
+    def semantic_input(self) -> SemanticInput:
+        """The lexical program and shape bindings, independent of live state."""
+        return self._plan.subject
 
-        return cls(unit, prepare(unit, options), options.target.gpu)
+    @property
+    def source_plan(self) -> dict[str, Any]:
+        """Return the paired compiler decisions before binding live state."""
+        from copy import deepcopy
+
+        return deepcopy(self._plan.study)
+
+    @classmethod
+    def prepare(
+        cls, unit: Captured, options: Options, *, source_ir: Image | None = None
+    ) -> SourcePlan:
+        """Plan an already captured program against a resolved target and policy."""
+        from .compilation import bind_capture
+
+        return bind_capture(unit, options, source_ir=source_ir).execute()
 
     def explain(self) -> dict[str, Any]:
         """Return a detached, JSON-ready explanation with stable decision identities."""
@@ -151,38 +168,54 @@ def plan_source(
     atol: float | None = None,
     rtol: float | None = None,
     rewrite_policy: str | None = None,
+    chain_objective: str | None = None,
     objective: str | None = None,
     memory_budget_mb: float | None = None,
+    source_ir: Image | None = None,
 ) -> SourcePlan:
     """Prepare a plan for a trusted Python model without writing artifacts."""
+    return bind_source(
+        target,
+        example_inputs,
+        gpu=gpu,
+        dtype=dtype,
+        source_ir=source_ir,
+        backend=backend,
+        mode=mode,
+        semantics=semantics,
+        dynamic=dynamic,
+        specialize=specialize,
+        profile=profile,
+        atol=atol,
+        rtol=rtol,
+        rewrite_policy=rewrite_policy,
+        chain_objective=chain_objective,
+        objective=objective,
+        memory_budget_mb=memory_budget_mb,
+    ).execute()
+
+
+def bind_source(
+    target: str | nn.Module,
+    example_inputs: object,
+    *,
+    gpu: str | GPU | DeviceSelection | ConstraintIR | None,
+    dtype: str | None = None,
+    source_ir: Image | None = None,
+    **policy: Any,
+) -> CompilationRequest[SourcePlan]:
+    """Freeze the hardware and signature before running arbitrary user code."""
     from proofline.config import use_config
     from proofline.hardware.constraints import host_configuration
     from proofline.host.invocation import ModelCall
 
     from .capture import capture
-    from .compilation import Options
+    from .compilation import Options, bind_capture
 
     with use_config(host_configuration(gpu)):
-        # A constructor may itself change files or configuration. Resolve the
-        # workload and device before running arbitrary model code.
         call: ModelCall = ModelCall.resolve(target, example_inputs, dtype)
-        options: Options = Options.resolve(
-            gpu=gpu,
-            dtype=call.dtype,
-            backend=backend,
-            mode=mode,
-            semantics=semantics,
-            dynamic=dynamic,
-            specialize=specialize,
-            profile=profile,
-            atol=atol,
-            rtol=rtol,
-            rewrite_policy=rewrite_policy,
-            objective=objective,
-            memory_budget_mb=memory_budget_mb,
-        )
-        unit: Captured = capture(call)
-        return SourcePlan.prepare(unit, options)
+        options: Options = Options.resolve(gpu=gpu, dtype=call.dtype, **policy)
+        return bind_capture(capture(call), options, source_ir=source_ir)
 
 
 def export_source(
@@ -202,8 +235,10 @@ def export_source(
     atol: float | None = None,
     rtol: float | None = None,
     rewrite_policy: str | None = None,
+    chain_objective: str | None = None,
     objective: str | None = None,
     memory_budget_mb: float | None = None,
+    source_ir: Image | None = None,
 ) -> SourceExport:
     """Compile a trusted module, factory selector or @recipe into source and/or a diff.
 
@@ -229,8 +264,10 @@ def export_source(
         atol=atol,
         rtol=rtol,
         rewrite_policy=rewrite_policy,
+        chain_objective=chain_objective,
         objective=objective,
         memory_budget_mb=memory_budget_mb,
+        source_ir=source_ir,
     ).export(output, patch=patch)
 
 
@@ -247,8 +284,10 @@ def compile(
     specialize: str | None = None,
     profile: Mapping[str, Any] | None = None,
     rewrite_policy: str | None = None,
+    chain_objective: str | None = None,
     objective: str | None = None,
     memory_budget_mb: float | None = None,
+    source_ir: Image | None = None,
 ) -> nn.Module:
     """Apply the same regional rewrites to a live, source-backed PyTorch model.
 
@@ -268,6 +307,8 @@ def compile(
         specialize=specialize,
         profile=profile,
         rewrite_policy=rewrite_policy,
+        chain_objective=chain_objective,
         objective=objective,
         memory_budget_mb=memory_budget_mb,
+        source_ir=source_ir,
     ).compile()

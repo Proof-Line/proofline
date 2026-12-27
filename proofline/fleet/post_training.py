@@ -8,11 +8,11 @@ from typing import TYPE_CHECKING, Any
 from proofline._native import inference
 from proofline._native import post_training as native
 from proofline.config import settings
+from proofline.fleet.batch import decoder_subject, has_decoder, stage_check
 from proofline.fleet.training_policy import (
     Adapter,
     adapter,
     bind_plan_target,
-    plan_devices,
     plan_dtype,
 )
 from proofline.hardware.devices import GPU
@@ -22,6 +22,8 @@ from proofline.host.ir import SemanticInput
 if TYPE_CHECKING:
     from torch import nn
 
+    from proofline._native import graph, stages
+    from proofline.fleet.system import SystemIR
     from proofline.graph.ir import ComputeDAG
     from proofline.hardware.constraints import ConstraintIR
 
@@ -64,6 +66,8 @@ def _activation_bytes(dtype: str) -> float:
 def _linear_widths(dag: ComputeDAG) -> int:
     # Each matrix owns one pair of adapters, even when several calls read
     # the same storage or read it through different transpose views.
+    if dag.notes.get("linear_widths"):
+        return int(dag.notes["linear_widths"])
     matrices: dict[int, int] = {}
     for node in dag.nodes:
         if node.kind != "gemm":
@@ -79,10 +83,10 @@ def _linear_widths(dag: ComputeDAG) -> int:
     return sum(matrices.values())
 
 
-@bind_plan_target
+@bind_plan_target()
 def analyze_lora_training(
     cfg_or_model: Any,
-    gpu: GPU | str | ConstraintIR | None = None,
+    gpu: GPU | str | ConstraintIR | SystemIR | None = None,
     *,
     example_input: Any = None,
     dtype: str | None = None,
@@ -103,10 +107,13 @@ def analyze_lora_training(
     `bf16`=2 B) and never require gradient or AdamW optimizer states; only the low-rank `(A, B)` adapters
     carry FP32 master weights + AdamW `(m, v)` states (16 B/trainable param).
     """
+    from proofline.graph.semantic import read_dag, saved_graph
+    from proofline.host.frontends import capture_input
     from proofline.serving.generation import architecture
     from proofline.serving.models import LLMConfig
 
-    device: GPU = plan_devices(gpu)[0]
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     if dtype is None:
         dtype = plan_dtype()
     if base_quant is None:
@@ -138,85 +145,64 @@ def analyze_lora_training(
     g_acc = max(1, int(grad_accum_steps))
     usable_vram_b = device.usable_vram_bytes(reserve_gib=vram_reserve_gib)
 
-    subject: SemanticInput | None = cfg_or_model if isinstance(cfg_or_model, SemanticInput) else None
-    reads: float | None = None
-    if isinstance(cfg_or_model, SemanticInput) and cfg_or_model.graph.is_decoder:
-        cfg_or_model = cfg_or_model.decoder()
-    base: inference.Architecture | native.Module
-    if isinstance(cfg_or_model, LLMConfig):
-        name: str = cfg_or_model.name
-        base = architecture(cfg_or_model)
+    if isinstance(cfg_or_model, (LLMConfig, str)):
+        subject: SemanticInput = decoder_subject(cfg_or_model)
     else:
-        from proofline.graph.bounds import evaluate_dag_bounds
-
-        dag: ComputeDAG
-        parameters: int
-        widths: int
-        traffic: float
-        if isinstance(cfg_or_model, SemanticInput):
-            name = cfg_or_model.name
-            dag = cfg_or_model.dag(
-                dtype, batch_size=b_sz, prompt_len=s_len, context_len=context_len, training=True
-            )
-            parameters = int(dag.notes["param_elements"])
-            widths = _linear_widths(dag)
-            reads = sum(node.attrs["weight_reads"] for node in dag.nodes)
-            # Charge each actual weight access at base_quant; activation
-            # traffic stays at the training precision of the projected DAG.
-            traffic = sum(node.Q_fwd - node.attrs["param_bytes"] for node in dag.nodes)
-            b_sz = int(dag.notes["batch_size"])
-            if requested_batch is not None and b_sz != requested_batch:
-                raise ValueError(f"{name} fixes the input batch at {b_sz}; use a symbolic B axis")
-            if not dag.notes.get("dynamic_prompt"):
-                s_len = 1
+        saved: SemanticInput | None = saved_graph(cfg_or_model)
+        if saved is not None:
+            subject = saved
+        elif example_input is not None:
+            subject = capture_input(cfg_or_model, example_input, gpu=device, dtype=dtype)
         else:
-            if example_input is None:
-                raise ValueError("analyze_lora_training requires example_input when passing a torch.nn.Module")
-            from torch import nn
-
-            from proofline.graph.autodiff_bounds import dag_from_torch_module
-
-            name = cfg_or_model.__class__.__name__
-            dag = dag_from_torch_module(cfg_or_model, example_input, dtype=dtype, gpu=device)
-            parameters = sum(p.numel() for p in cfg_or_model.parameters())
-            widths = sum(
-                mod.in_features + mod.out_features
-                for mod in cfg_or_model.modules() if isinstance(mod, nn.Linear)
-            )
-        bounds: dict[str, Any] = evaluate_dag_bounds(dag, device, phase="forward")
-        if reads is None:
-            traffic = bounds["Q_min_io_MB"] * 1e6
-        base = native.Module(
-            parameters, widths,
-            bounds["W_tot_GFLOP"] * 1e9,
-            traffic,
-            sum(nd.act_save_bytes for nd in dag.nodes),
-            int(bounds["S_crit_tot"]),
-        )
+            raise ValueError("analyze_lora_training requires example_input when passing a torch.nn.Module")
 
     update: native.Adapter = native.Adapter(
         r_lora, max(1, int(target_modules)), g_acc, b_base, b_act, activation_checkpointing
     )
     machine: native.Device = _device(device, dtype, usable_vram_b)
+    name: str = subject.name
+    metrics: dict[str, Any] = {}
     result: native.AdapterEstimate
-    if reads is not None:
-        assert isinstance(base, native.Module)
-        result = native.lora_module(base, reads, _policy(policy), update, machine, b_sz, s_len)
-    elif isinstance(base, inference.Architecture) and (
-        cfg_or_model.unquantized_embeddings or cfg_or_model.unquantized_lm_head
-    ):
+    if has_decoder(subject):
         from proofline.serving.generation import lower_target
         from proofline.serving.quantization import LLMQuantSpec
 
-        precision: inference.Precision = lower_target(
-            device, LLMQuantSpec(base_quant).for_model(cfg_or_model, device)
-        ).precision
-        result = native.lora_decoder(base, precision, _policy(policy), update, machine, b_sz, s_len)
+        precision: inference.Precision = lower_target(device, LLMQuantSpec(base_quant), subject).precision
+        result = native.lora_decoder(
+            architecture(subject), precision, _policy(policy), update, machine, b_sz, s_len
+        )
     else:
-        result = native.lora(base, _policy(policy), update, machine, b_sz, s_len)
+        from proofline.graph.bounds import compile_dag
+
+        dag: ComputeDAG = read_dag(
+            subject, dtype, batch_size=b_sz, prompt_len=s_len, context_len=context_len, training=True
+        )
+        sample_batch: int = int(dag.notes["batch_size"])
+        if subject.frontend == "trace":
+            # A trace prices the sampled module. The legacy LoRA query also
+            # carries a nominal token count for its throughput denominator.
+            metrics["sample_batch_size"] = sample_batch
+        else:
+            b_sz = sample_batch
+            if requested_batch is not None and b_sz != requested_batch:
+                raise ValueError(f"{name} fixes the input batch at {b_sz}; use a symbolic B axis")
+            if not dag.notes.get("dynamic_prompt"):
+                s_len = 1
+        reads: float = sum(node.attrs["weight_reads"] for node in dag.nodes)
+        # Each actual weight access is charged at the base precision.
+        # The projected DAG already carries physical activation widths.
+        activation_traffic: float = sum(node.Q_fwd - node.attrs["param_bytes"] for node in dag.nodes)
+        bounds: graph.Estimate = compile_dag(dag).estimate(device, "forward")
+        module: native.Module = native.Module(
+            int(dag.notes["param_elements"]), _linear_widths(dag),
+            bounds.work, activation_traffic,
+            sum(nd.act_save_bytes for nd in dag.nodes), int(bounds.steps),
+        )
+        result = native.lora_module(module, reads, _policy(policy), update, machine, b_sz, s_len)
+        metrics.update(weight_reads=reads, frozen_base_bytes=result.frozen_bytes)
     return {
-        **(subject.identity(device.constraint_ir()) if subject is not None else {}),
-        **({"weight_reads": reads, "frozen_base_bytes": result.frozen_bytes} if reads is not None else {}),
+        **subject.identity(device.constraint_ir()),
+        **metrics,
         "model": name,
         "device": device.name,
         "mode": "QLoRA" if result.quantized else "LoRA",
@@ -242,10 +228,10 @@ def analyze_lora_training(
     }
 
 
-@bind_plan_target
+@bind_plan_target("grpo", ranks="num_gpus")
 def analyze_grpo_step(
     cfg: Any,
-    gpu: GPU | str | ConstraintIR | None = None,
+    gpu: GPU | str | ConstraintIR | SystemIR | None = None,
     *,
     num_gpus: int | None = None,
     prompt_len: int | None = None,
@@ -271,14 +257,11 @@ def analyze_grpo_step(
     )
     from proofline.serving.quantization import _coerce_quant_spec
 
-    subject: SemanticInput | None = cfg if isinstance(cfg, SemanticInput) else None
-    if subject is not None:
-        cfg = subject.decoder()
+    subject: SemanticInput = decoder_subject(cfg)
     policy: Adapter = adapter()
-    base_gpu: GPU
-    parsed_n: int
-    base_gpu, parsed_n = plan_devices(gpu, fallback=policy.grpo_gpu)
-    n_gpu: int = parsed_n if num_gpus is None else max(1, int(num_gpus))
+    assert isinstance(gpu, GPU)
+    base_gpu: GPU = gpu
+    n_gpu: int = 1 if num_gpus is None else max(1, int(num_gpus))
     if prompt_len is None:
         prompt_len = settings("plan_grpo")["prompt_len"]
     if gen_len is None:
@@ -301,7 +284,7 @@ def analyze_grpo_step(
     def replica(precision: str) -> _Target:
         # Aggregate the resolved machine. Rebuilding the GPU from the host
         # dataclass would discard measured rates and detached format aliases.
-        target: _Target = lower_target(base_gpu, _coerce_quant_spec(precision).for_model(cfg, base_gpu))
+        target: _Target = lower_target(base_gpu, _coerce_quant_spec(precision), subject)
         machine: inference.Machine = target.machine
         return replace(target, machine=inference.Machine(
             machine.tensor_rate * n_gpu, machine.scalar_rate * n_gpu,
@@ -312,7 +295,7 @@ def analyze_grpo_step(
     p_batch = max(1, int(prompts_per_batch))
     hit: float = min(serving_policy().prefix_hit_cap, (g_sz - 1) / g_sz)
     rollout: inference.Plan = make_plan(
-        cfg,
+        subject,
         replica(quant_rollout),
         max(1, int(prompt_len)),
         max(0, int(gen_len)),
@@ -367,8 +350,8 @@ def analyze_grpo_step(
         advice.append("Step fits within VRAM and has balanced rollout/training phases.")
 
     return {
-        **(subject.identity(base_gpu.constraint_ir()) if subject is not None else {}),
-        "model": cfg.name,
+        **subject.identity(base_gpu.constraint_ir()),
+        "model": subject.name,
         "device": base_gpu.name,
         "num_gpus": n_gpu,
         "prompts_per_batch": p_batch,
@@ -392,11 +375,11 @@ def analyze_grpo_step(
     }
 
 
-@bind_plan_target
+@bind_plan_target()
 def analyze_diffusion_generation(
     model: nn.Module | SemanticInput,
     example_input: Any = None,
-    gpu: GPU | str | ConstraintIR | None = None,
+    gpu: GPU | str | ConstraintIR | SystemIR | None = None,
     *,
     num_steps: int | None = None,
     cfg_scale: float | None = None,
@@ -408,7 +391,8 @@ def analyze_diffusion_generation(
     vae_input: Any = None,
 ) -> dict[str, Any]:
     """Model multi-step Diffusion / Video (DiT / Flux / Wan) generation latency floor on zero-VRAM meta tensors."""
-    device: GPU = plan_devices(gpu)[0]
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     if num_steps is None:
         num_steps = settings("plan_diffusion")["steps"]
     if cfg_scale is None:
@@ -417,44 +401,44 @@ def analyze_diffusion_generation(
         dtype = plan_dtype()
 
     steps = max(1, int(num_steps))
-    def stage(subject: nn.Module | SemanticInput, sample: Any) -> dict[str, Any]:
-        if isinstance(subject, SemanticInput):
-            from proofline.graph.stage_checks import check_dag
 
-            dag: ComputeDAG = subject.dag(
-                dtype, batch_size=batch_size or 1, prompt_len=seq_len or 1, context_len=context_len
-            )
-            return check_dag(dag, device, dtype=dtype)[1]
-        from proofline.graph.meter import analyze as meter_analyze
-        from proofline.graph.trace import require_complete_report
+    def stage(subject: SemanticInput) -> stages.Estimate:
+        dag: ComputeDAG = read_dag(
+            subject, dtype, batch_size=batch_size or 1, prompt_len=seq_len or 1, context_len=context_len
+        )
+        return stage_check(dag, device, dtype).estimate
 
-        report: dict[str, Any] = meter_analyze(subject, sample, device, dtype=dtype)
-        require_complete_report(report)
-        return report
+    from proofline.graph.semantic import graph_input, read_dag, saved_graph
 
-    rep_step: dict[str, Any] = stage(model, example_input)
+    subject: SemanticInput = graph_input(model, example_input, gpu=device, dtype=dtype)
+    step: stages.Estimate = stage(subject)
     decoder_us: float = 0.0
-    if vae_model is not None and (vae_input is not None or isinstance(vae_model, SemanticInput)):
-        decoder_us = float(stage(vae_model, vae_input)["T_stage_fwd_us"])
+    if vae_model is not None:
+        vae: SemanticInput | None = (
+            graph_input(vae_model, vae_input, gpu=device, dtype=dtype)
+            if vae_input is not None else saved_graph(vae_model)
+        )
+        if vae is not None:
+            decoder_us = stage(vae).forward * 1e6
     projection: native.GenerationEstimate = native.diffusion(
         native.Diffusion(
-            rep_step["T_stage_fwd_us"],
-            rep_step["T_abs_floor_fwd_us"],
+            step.forward * 1e6,
+            step.floor * 1e6,
             decoder_us,
-            rep_step["W_GFLOP"],
-            rep_step["Q_fused_MB"],
+            step.work / 1e9,
+            step.fused_bytes / 1e6,
         ),
         steps,
         float(cfg_scale),
     )
     return {
-        **(model.identity(device.constraint_ir()) if isinstance(model, SemanticInput) else {}),
-        "model": model.name if isinstance(model, SemanticInput) else model.__class__.__name__,
+        **subject.identity(device.constraint_ir()),
+        "model": subject.name,
         "device": device.name,
         "dtype": dtype,
         "num_steps": steps,
         "cfg_multiplier": projection.multiplier,
-        "step_binding": rep_step["binding"],
+        "step_binding": step.binding,
         "T_per_step_stage_ms": round(projection.step_ms, 3),
         "T_denoise_stage_ms": round(projection.denoise_ms, 3),
         "T_denoise_abs_ms": round(projection.floor_ms, 3),

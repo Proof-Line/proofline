@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline._compat import preserve_record_paths
 from proofline.config import effective_settings
-from proofline.host.analysis import Report, _parse_gpu_spec
+from proofline.host.analysis import Report
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -97,63 +96,20 @@ class ServingPlan:
 
 def fit(request: FitRequest) -> ServingPlan:
     from proofline._native import deployment, launch_plan, serving_ir
-    from proofline._utils import strict_float, strict_int
-    from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU, DeviceSelection
-    from proofline.host.ir import SemanticInput
     from proofline.presentation.launch import render_launch
     from proofline.serving.deployment import Offer, Study, prepare_study
     from proofline.serving.economics import report, sweep_report
-    from proofline.serving.ir import FitTarget, resolve_serving_model
+    from proofline.serving.ir import serving_input
     from proofline.serving.launch import plan_launch
     from proofline.serving.quantization import LLMQuantSpec
 
-    subject: SemanticInput | None = None
-    cfg: serving_ir.Model
-    if isinstance(request.target, (SemanticInput, Path, Mapping)):
-        subject = SemanticInput.coerce(
-            request.target,
-            entry=request.entry or None,
-            inputs=request.inputs,
-            members=request.members,
-            bindings=request.bindings,
-        )
-        cfg = subject.model
-    else:
-        cfg = resolve_serving_model(
-            request.target,
-            online=request.online,
-            entry=request.entry,
-            inputs=request.inputs,
-            members=request.members,
-            bindings=request.bindings,
-        )
-    gpu: GPU
-    count: int
-    target: str | GPU | DeviceSelection | ConstraintIR | FitTarget = request.gpu
-    if isinstance(target, ConstraintIR):
-        target = FitTarget(target)
-    if isinstance(target, FitTarget):
-        gpu, count = DeviceSelection.resolve(target.constraints).gpu, target.devices
-    elif isinstance(target, GPU):
-        gpu, count = target, 1
-    else:
-        gpu, count = _parse_gpu_spec(target)
-    if request.num_gpus is not None:
-        explicit: int = strict_int(request.num_gpus, "num_gpus", min_val=1)
-        if count > 1 and count != explicit:
-            raise ValueError(
-                f"num_gpus={explicit} conflicts with fleet of {count} devices"
-            )
-        count = explicit
-    price: float = (
-        strict_float(request.hourly_usd, "hourly_usd", min_val=0)
-        if request.hourly_usd is not None
-        else (
-            (target.hourly_usd or 0.0)
-            if isinstance(target, FitTarget)
-            else gpu.hourly_usd
-        )
+    subject: SemanticInput | serving_ir.Model = serving_input(
+        request.target,
+        online=request.online,
+        entry=request.entry,
+        inputs=request.inputs,
+        members=request.members,
+        bindings=request.bindings,
     )
     policy: Report = effective_settings("fit")
     compare: Sequence[str | GPU | FitTarget | ConstraintIR] = (
@@ -162,7 +118,7 @@ def fit(request: FitRequest) -> ServingPlan:
         else request.compare_gpus
     )
     study: Study = prepare_study(
-        cfg,
+        subject,
         prompt_len=request.prompt_len,
         context_len=request.context_len,
         gen_len=request.gen_len,
@@ -176,58 +132,21 @@ def fit(request: FitRequest) -> ServingPlan:
         lm_head_dtype=request.lm_head_dtype,
         embed_dtype=request.embed_dtype,
     )
-    primary: Offer = study.offer(gpu, primary_quant, num_gpus=count, hourly_usd=price)
-    formats: list[Offer] = study.precisions(gpu, count, request.sweep, hourly_usd=price)
+    cfg: serving_ir.Model = study.cfg
+    with study.machine(
+        request.gpu, num_gpus=request.num_gpus, hourly_usd=request.hourly_usd
+    ) as machine:
+        gpu: GPU = machine.gpu
+        count: int = machine.count
+        primary: Offer = study.quote(machine, primary_quant)
+        formats: list[Offer] = study.quote_sweep(machine, request.sweep)
     offers: list[Offer] = [study.offer(device, primary_quant) for device in compare]
     result: deployment.Recommendation = study.request.fit(
         primary.request,
         [offer.request for offer in formats],
         [offer.request for offer in offers],
     )
-    explicit_ir: bool = (
-        isinstance(target, FitTarget)
-        or not isinstance(request.target, str)
-        or any(isinstance(item, (ConstraintIR, FitTarget)) for item in compare)
-    )
-
-    # A serving sweep varies placement and precision over one request.
-    # A fixed tensor program may require a batch larger than one even for
-    # the reference probe. Preserve that input when comparing with solve.
-    identity: dict[str, str] = {}
-    if subject is not None:
-        identity = {
-            "semantic_revision": subject.revision,
-            "binding_revision": subject.binding_revision,
-            "workload_revision": subject.workload_revision(
-                batch_size=study.request.probe_batch
-                if isinstance(study.request, deployment.TensorStudy)
-                else 1,
-                prompt_len=study.request.new_tokens,
-                context_len=study.scenario.prompt,
-                **(
-                    {"gen_len": study.scenario.generated}
-                    if cfg.kind != "tensor" or study.scenario.generated
-                    else {}
-                ),
-            ),
-        }
-
-    def describe(offer: Offer, outcome: deployment.Outcome) -> Report:
-        row: Report = report(study, offer, outcome)
-        if request.context_len is not None:
-            row.update(prompt_len=request.prompt_len, context_len=request.context_len)
-            if cfg.kind != "tensor":
-                row["prefix_cached_tokens"] = request.context_len - request.prompt_len
-        if explicit_ir:
-            row.update(
-                semantic_kind=cfg.kind, constraint_revision=offer.constraint_revision
-            )
-            row.update(identity)
-            if cfg.kind != "tensor":
-                row["geometry"] = cfg.geometry
-        return row
-
-    slo: Report = describe(primary, result.primary)
+    slo: Report = report(study, primary, result.primary)
     sweep: list[Report]
     scope: str
     sweep, scope = sweep_report(study, formats, result.sweep, count)
@@ -257,7 +176,7 @@ def fit(request: FitRequest) -> ServingPlan:
                 cfg,
                 gpu,
                 count,
-                primary.canonical_format if explicit_ir else request.quant,
+                primary.canonical_format,
                 study.scenario.generated,
                 launch_spec,
                 slo,
@@ -265,7 +184,7 @@ def fit(request: FitRequest) -> ServingPlan:
                 reference,
             )
     economics: list[Report] | None = (
-        [describe(offers[row.offer], row.outcome) for row in result.economics]
+        [report(study, offers[row.offer], row.outcome) for row in result.economics]
         if offers
         else None
     )

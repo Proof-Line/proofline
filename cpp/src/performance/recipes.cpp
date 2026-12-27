@@ -1,4 +1,5 @@
 #include "proofline/performance/recipes.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -60,7 +61,12 @@ link_stage(RecipeStage& stage, std::vector<std::string> names) {
 }
 
 double
-lookup_var(std::span<const std::string> names, Inputs frame, std::string_view key, double fallback) {
+lookup_var(
+    std::span<const std::string> names,
+    Inputs frame,
+    std::string_view key,
+    double fallback
+) {
     for (std::size_t idx = 0; idx < names.size() && idx < frame.size(); ++idx) {
         if (names[idx] == key) {
             return frame[idx];
@@ -75,6 +81,7 @@ tiled_io(
     std::span<const std::string> names,
     Inputs frame,
     double traffic,
+    double weight,
     graph::Contraction& out_contraction
 ) {
     const double element = frame[0], fast = frame[1];
@@ -87,6 +94,8 @@ tiled_io(
         const double k = k_f.evaluate(frame);
         const double batch = b_f.evaluate(frame);
         const double b_elem = std::max(element, 1e-12);
+        const bool a_param = lookup_var(names, frame, "a_parameter", 0.) != 0.;
+        const bool b_param = lookup_var(names, frame, "b_parameter", 1.) != 0.;
         const bool aliased = lookup_var(names, frame, "aliased_ab", 0.0) != 0.0;
         const bool materialized = lookup_var(names, frame, "output_materialized", 1.0) != 0.0;
         const graph::GemmDesc desc{
@@ -94,15 +103,15 @@ tiled_io(
             .n = n,
             .k = k,
             .batch = batch,
-            .b_a = b_elem,
-            .b_b = b_elem,
-            .b_c = b_elem,
+            .b_a = lookup_var(names, frame, "b_a", a_param ? weight : b_elem),
+            .b_b = lookup_var(names, frame, "b_b", b_param ? weight : b_elem),
+            .b_c = lookup_var(names, frame, "b_c", b_elem),
             .aliased_ab = aliased,
             .output_materialized = materialized,
             .g_a = false,
             .g_b = false,
-            .a_param_fraction = 0.0,
-            .b_param_fraction = 1.0,
+            .a_param_fraction = double(a_param),
+            .b_param_fraction = double(b_param),
         };
         out_contraction = desc;
         return std::max(traffic, graph::gemm_hk_exact(desc, fast, 1.0, false, false));
@@ -158,6 +167,7 @@ cost(
     const RecipeStage& stage,
     std::span<const std::string> names,
     Frame& frame,
+    double weight,
     std::size_t iteration
 ) {
     const std::size_t base = frame.size();
@@ -167,7 +177,7 @@ cost(
     frame.push_back(c.work);
     c.traffic = stage.traffic.evaluate(frame);
     frame.push_back(c.traffic);
-    c.tiled_traffic = tiled_io(stage.tiled, names, frame, c.traffic, c.contraction);
+    c.tiled_traffic = tiled_io(stage.tiled, names, frame, c.traffic, weight, c.contraction);
     frame.push_back(c.tiled_traffic);
 
     const auto eval = [&](const std::optional<Formula>& f, double fallback = 0.) {
@@ -201,13 +211,12 @@ cost(
                 ? std::max(c.store_traffic, graph::gemm_io_exact(*g, frame[1], 1.0, false, true))
                 : 0.0;
     } else if (const auto* a = std::get_if<graph::SdpaDesc>(&c.contraction)) {
-        c.tiled_backward =
-            (a->g_q || a->g_k || a->g_v)
-                ? std::max(
-                      c.store_traffic,
-                      graph::sdpa_io_bwd_exact(*a, frame[1], 1.0, false, false)
-                  )
-                : 0.0;
+        c.tiled_backward = (a->g_q || a->g_k || a->g_v)
+                               ? std::max(
+                                     c.store_traffic,
+                                     graph::sdpa_io_bwd_exact(*a, frame[1], 1.0, false, false)
+                                 )
+                               : 0.0;
     } else {
         c.tiled_backward = 0.0;
     }
@@ -235,9 +244,19 @@ OperatorRecipe::OperatorRecipe(
     std::vector<Assignment> assignments,
     std::vector<RecipeStage> stages
 )
+    : OperatorRecipe(std::move(name), std::move(assignments), std::move(stages), false) {}
+
+OperatorRecipe::OperatorRecipe(
+    std::string name,
+    std::vector<Assignment> assignments,
+    std::vector<RecipeStage> stages,
+    bool bind_weight_width
+)
     : name_(std::move(name)),
       names_{"element_bytes", "fast_bytes", "sdpa_backward_ratio"},
       stages_(std::move(stages)) {
+    if (bind_weight_width)
+        names_.emplace_back("weight_bytes");
     for (auto& [key, expr] : assignments) {
         if (key.empty()
             || key == "i"
@@ -264,8 +283,16 @@ OperatorRecipe::OperatorRecipe(
 
 Frame
 OperatorRecipe::variables(const RecipeInputs& inputs) const {
+    return frame(inputs, inputs.element_bytes);
+}
+
+Frame
+OperatorRecipe::frame(const RecipeInputs& inputs, double weight_width) const {
     Frame frame{inputs.element_bytes, inputs.fast_bytes, inputs.sdpa_backward_ratio};
     frame.reserve(names_.size() + 4);
+    const auto columns = names_.size() - assignments_.size();
+    if (columns > frame.size())
+        frame.push_back(weight_width);
     std::size_t used = 0;
     for (const Formula& expr : assignments_) {
         const std::string& key = names_[frame.size()];
@@ -279,7 +306,7 @@ OperatorRecipe::variables(const RecipeInputs& inputs) const {
     if (used != inputs.overrides.size()) {
         std::vector<std::string> unknown;
         for (const auto& entry : inputs.overrides)
-            if (std::find(names_.begin() + 3, names_.end(), entry.first) == names_.end())
+            if (std::find(names_.begin() + columns, names_.end(), entry.first) == names_.end())
                 unknown.push_back(entry.first);
         std::sort(unknown.begin(), unknown.end());
         std::string message = name_ + ": unknown parameter(s): [";
@@ -294,9 +321,32 @@ OperatorRecipe::variables(const RecipeInputs& inputs) const {
 }
 
 RecipeGraph
+OperatorRecipe::project(
+    const resources::ConstraintIR& target,
+    std::string_view format,
+    double sdpa_backward_ratio,
+    Overrides overrides
+) const {
+    const std::string key = target.canonical_format(format);
+    const auto& device = target.profile().device();
+    return evaluate(
+        {target.layouts().at(key).activation_bytes,
+         std::max(device.cache_capacity, device.sm_sram_bytes),
+         sdpa_backward_ratio,
+         std::move(overrides)},
+        target.profile().storage_bytes(key)
+    );
+}
+
+RecipeGraph
 OperatorRecipe::instantiate(const RecipeInputs& inputs) const {
+    return evaluate(inputs, inputs.element_bytes);
+}
+
+RecipeGraph
+OperatorRecipe::evaluate(const RecipeInputs& inputs, double weight_width) const {
     RecipeGraph result;
-    result.variables = variables(inputs);
+    result.variables = frame(inputs, weight_width);
     std::vector<std::vector<graph::Id>> tails(stages_.size());
     for (std::size_t i = 0; i < stages_.size(); ++i) {
         const RecipeStage& stage = stages_[i];
@@ -322,7 +372,7 @@ OperatorRecipe::instantiate(const RecipeInputs& inputs) const {
         for (std::size_t j = 0; j < static_cast<std::size_t>(count); ++j) {
             const graph::Id id = static_cast<graph::Id>(result.nodes.size());
             result.nodes.push_back(
-                {id, cost(stage, names_, result.variables, j), std::move(parents)}
+                {id, cost(stage, names_, result.variables, weight_width, j), std::move(parents)}
             );
             result.origins.emplace_back(i, j);
             parents = {id};

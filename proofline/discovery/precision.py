@@ -16,7 +16,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from proofline._native import precision as _native
 from proofline.config import settings
@@ -28,7 +28,12 @@ from proofline.discovery.precision_policy import (
     resolve_format,
 )
 from proofline.graph.ir import ComputeDAG
-from proofline.graph.trace import require_complete_dag
+from proofline.graph.trace import (
+    CompleteTrace,
+    PartialTrace,
+    TraceResult,
+    require_complete_dag,
+)
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.host.ir import SemanticInput, physical
@@ -124,6 +129,12 @@ def _evaluate_formats(
 
 
 def _subject(model: Any, sample_input: Any) -> SemanticInput | None:
+    if isinstance(model, (ComputeDAG, CompleteTrace, PartialTrace)):
+        from proofline.host.frontends import trace_input
+
+        if sample_input is not None:
+            raise ValueError("An observed trace already contains its invocation")
+        return trace_input(model)
     if isinstance(model, (SemanticInput, Path, Mapping)):
         if sample_input is not None:
             raise ValueError("Bind tensor shapes with SemanticInput(..., inputs=...) instead of live samples")
@@ -132,7 +143,7 @@ def _subject(model: Any, sample_input: Any) -> SemanticInput | None:
 
 
 def precision_sweep(
-    model: torch.nn.Module | SemanticInput | Path | Mapping[str, Any],
+    model: torch.nn.Module | ComputeDAG | TraceResult | SemanticInput | Path | Mapping[str, Any],
     sample_input: Any = None,
     gpu: GPU | str | ConstraintIR | None = None,
     formats: Sequence[PrecisionSpec | str] | None = None,
@@ -146,17 +157,19 @@ def precision_sweep(
     with physical(settings("analysis")["gpu"] if gpu is None else gpu) as target:
         if target.count != 1:
             raise ValueError("precision_sweep requires a single GPU")
-        if semantic is not None:
-            dag: ComputeDAG = semantic.dag("fp32", batch_size=batch_size, prompt_len=prompt_len, context_len=context_len)
-        else:
-            from proofline.graph.autodiff_bounds import dag_from_torch_module
+        if semantic is None:
+            from proofline.host.frontends import capture_input
 
-            dag = dag_from_torch_module(model, sample_input, dtype="fp32", gpu=target.gpu)
+            semantic = capture_input(
+                cast("torch.nn.Module", model), sample_input, dtype="fp32", gpu=target.gpu
+            )
+        dag: ComputeDAG = semantic.dag(
+            "fp32", batch_size=batch_size, prompt_len=prompt_len, context_len=context_len
+        )
         results: list[dict[str, Any]] = _sweep(dag, target.gpu, formats)
-        if semantic is not None or isinstance(gpu, ConstraintIR):
-            identity: dict[str, str] = target.identity(semantic)
-            for row in results:
-                row.update(identity)
+        identity: dict[str, str] = target.identity(semantic)
+        for row in results:
+            row.update(identity)
         return results
 
 
@@ -185,7 +198,7 @@ def _sweep(
 
 
 def precision_pareto_sweep(
-    model: torch.nn.Module | SemanticInput | Path | Mapping[str, Any],
+    model: torch.nn.Module | ComputeDAG | TraceResult | SemanticInput | Path | Mapping[str, Any],
     sample_input: Any = None,
     gpu: str | GPU | ConstraintIR | None = None,
     *,
@@ -212,15 +225,10 @@ def precision_pareto_sweep(
         include_cast_boundary_cost=include_cast_boundary_cost,
         seed=seed,
     )
-    semantic: SemanticInput | None = _subject(model, sample_input)
-    if semantic is not None:
-        from proofline.discovery.precision_ir import pareto_ir
-
-        return pareto_ir(
-            semantic, settings("pareto")["gpu"] if gpu is None else gpu,
-            batch_size=batch_size, prompt_len=prompt_len, context_len=context_len, **options,
-        )
-    return solve_mixed_precision_pareto(model, sample_input, gpu=gpu, **options)
+    return solve_mixed_precision_pareto(
+        model, sample_input, gpu=gpu, batch_size=batch_size, prompt_len=prompt_len,
+        context_len=context_len, **options
+    )
 
 
 def print_precision_sweep(results: Sequence[dict[str, Any]], title: str | None = None) -> None:

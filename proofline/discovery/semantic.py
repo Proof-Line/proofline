@@ -11,14 +11,13 @@ from typing import TYPE_CHECKING, Any
 
 from proofline._utils import strict_bool, strict_int
 from proofline.config import effective_settings
+from proofline.discovery.target import Target, reduction_target, study_target
 from proofline.hardware.formats import NumericFormat, dtype_bytes, format_spec
-from proofline.host.ir import SemanticInput, physical
+from proofline.host.ir import BoundTarget, SemanticInput
 from proofline.host.regions import Site, all_sites, select_site
 
 if TYPE_CHECKING:
     from proofline._native.semantic_search import Contraction, Projection
-    from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU
 
 Report = dict[str, Any]
 
@@ -26,7 +25,7 @@ Report = dict[str, Any]
 def _discover_monoid(
     expression: str,
     dims: dict[str, int],
-    gpu: GPU,
+    gpu: Target,
     *,
     dtype: str,
     max_rel_error: float | None,
@@ -75,7 +74,7 @@ def _discover_monoid(
 def _search(
     projection: Projection,
     action: str,
-    gpu: GPU,
+    device: BoundTarget,
     dtype: str,
     *,
     eval_mode: bool | None = None,
@@ -85,7 +84,7 @@ def _search(
     verify_z3: bool | None = None,
     emit_code: bool = False,
 ) -> Report:
-    from proofline.discovery.egraph import _discover
+    from proofline.discovery.egraph import evaluate_expression
 
     terms: list[tuple[str, tuple[int, ...], str, tuple[int, ...], bool]] = projection.terms
     labels: dict[str, str] = projection.labels
@@ -113,7 +112,7 @@ def _search(
         result: Report = solve(
             contraction.equation,
             contraction.dimensions,
-            gpu,
+            device,
             dtype=dtype,
             atomic_dims=atomic_dims,
             verify_z3=verify_z3,
@@ -139,15 +138,14 @@ def _search(
             scope="Contraction only; operand preparation and any bias epilogue are external.",
         )
     else:
-        result = _discover(
-            "",
+        result = evaluate_expression(
+            projection,
+            device,
             symbols,
-            gpu,
             dtype,
             eval_mode,
             verify_numeric,
             max_rel_error_budget,
-            projection=projection,
         )
     result.update(site_ids=projection.sites, boundary_site_ids=sorted(projection.boundaries))
     return result
@@ -184,7 +182,7 @@ def _reduction_shape(site: Site) -> tuple[int, int]:
     return math.prod(shape) // width, width
 
 
-def _reduce(site: Site, action: str, gpu: GPU, dtype: str, options: Report) -> Report:
+def _reduce(site: Site, action: str, gpu: Target, dtype: str, options: Report) -> Report:
     from proofline.discovery.monoid_policy import POLICIES, MonoidPolicy
     from proofline.discovery.recurrence import analyze_semiring_and_recurrence
 
@@ -234,7 +232,7 @@ def _reduce(site: Site, action: str, gpu: GPU, dtype: str, options: Report) -> R
 
 def discover_ir(
     subject: SemanticInput | Path | Mapping[str, Any],
-    target: str | GPU | ConstraintIR,
+    target: Target,
     *,
     action: str = "egraph",
     region: str | int | None = None,
@@ -246,7 +244,6 @@ def discover_ir(
 ) -> Report:
     """Discover alternatives for one linked root; never reconstruct a source expression."""
     from proofline._native.semantic_search import Space
-    from proofline.evidence.formats import ALIASES
     from proofline.graph.semantic import dimensions
 
     semantic: SemanticInput = SemanticInput.coerce(subject)
@@ -261,16 +258,14 @@ def discover_ir(
         prompt_len=strict_int(prompt_len, "prompt_len", min_val=1),
         context_len=None if context_len is None else strict_int(context_len, "context_len", min_val=1),
     )
-    with physical(target) as device:
-        if device.count != 1:
-            raise ValueError("Discovery requires a single-GPU target")
+    with study_target(target) as device:
         dt: str = effective_settings("discover")["dtype"] if dtype is None else dtype
         sites: list[Site] = all_sites(semantic, **axes)
         if action in ("egraph", "expr", "einsum"):
             space: Space = Space(semantic.graph, dimensions(**axes))
             roots: set[int] = set(space.candidates(action == "einsum", region is None))
             chosen: Site = select_site([s for s in sites if s["id"] in roots], region, family=action)
-            result: Report = _search(space.project(chosen["id"]), action, device.gpu, dt, **options)
+            result: Report = _search(space.project(chosen["id"]), action, device, dt, **options)
         elif action in ("monoid", "semiring"):
             if action == "semiring" and options:
                 raise ValueError(
@@ -279,10 +274,9 @@ def discover_ir(
             chosen = select_site([s for s in sites if s["op"] in _REDUCTIONS], region, family=action)
             layout: NumericFormat | None = format_spec(dt)
             canonical: str = layout.name if layout is not None else dt
-            surrogate: bool = layout is not None and canonical not in ALIASES
-            arithmetic: str = layout.trace_dtype if layout is not None and surrogate else canonical
-            result = _reduce(chosen, action, device.gpu, arithmetic, options)
-            if layout is not None and surrogate:
+            with reduction_target(device, dt) as (_, arithmetic):
+                result = _reduce(chosen, action, device, arithmetic, options)
+            if layout is not None and canonical != arithmetic:
                 result.update(
                     dtype=layout.name,
                     arithmetic_dtype=arithmetic,

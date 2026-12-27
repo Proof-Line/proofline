@@ -283,9 +283,8 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _module(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.cli import _instantiate_model
     from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
-    from proofline.discovery.precision_ir import pareto_ir
+    from proofline.discovery.target import study_target
 
     policy: dict[str, Any] = effective_settings("pareto")
 
@@ -311,13 +310,17 @@ def _module(args: dict[str, Any]) -> dict[str, Any]:
             if subject is None:
                 raise ValueError(f"{name} is measured for live modules")
             options[name] = args[name]
-    if subject is not None:
-        if "input_shape" in args:
+    with study_target(gpu_o,"pareto") as device:
+        model: Any = subject
+        sample: Any = None
+        if subject is None:
+            from proofline.host.models import _instantiate_model
+
+            _, model = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+            sample = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
+        elif "input_shape" in args:
             raise ValueError("Bind a semantic image with inputs instead of input_shape")
-        return pareto_ir(subject, gpu_o, **axes, **options)
-    _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
-    ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
-    return solve_mixed_precision_pareto(mod, ex_in, gpu_o, **options)
+        return solve_mixed_precision_pareto(model, sample, device, **axes, **options)
 
 
 _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {

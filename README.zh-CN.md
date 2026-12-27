@@ -85,6 +85,8 @@ assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic
 print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
 ```
 
+原有调用方式也使用[同一套引擎](docs/architecture.md#one-execution-path-per-question)。对于运行中的 PyTorch 模型，执行一次 `captured = engine.capture(layer, inputs)`，就能用 `captured.semantic` 对同一条计算路径做分析、优化和跨设备比较，也可以[保存后交给另一台机器回放](docs/dual-ir.md#keep-existing-calls-reuse-the-observation)。
+
 也可以单独询问矩阵乘法：`32 × 32 × 32` 分块、4 个线程束（warp）能容纳几级流水线？[调度查询](docs/scheduling.md)同时给出这个分块的资源边界和整个候选域的首选方案。将 `--constraints build/target.json` 换成 `--gpu h100` 即可对比原始设备。
 
 ```bash

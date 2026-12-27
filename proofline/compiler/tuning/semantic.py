@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline._utils import strict_int
+from proofline.compiler.tuning.search import operator_target, project_spec
+from proofline.config import effective_settings
 from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget
+from proofline.host.operators import Operator, kernel_dtype, product_storage
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -17,10 +22,83 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, slots=True)
-class Operator:
-    spec: Mapping[str, Any]
-    dtype: str | None
+class TuningQuery:
+    """One operator and physical snapshot for initial search and all later edits.
+
+    The source is attribution for session serialization only. Candidate
+    admission, mutation and neighborhood search use the specialized operator.
+    """
+
+    operation: Operator
+    target: BoundTarget
+    controls: Mapping[str, Any]
+    dtype: str
     identity: dict[str, Any]
+    subject: SemanticInput | None = None
+
+    @property
+    def mode(self) -> str:
+        return str(self.controls["mode"]).strip().lower()
+
+    @property
+    def spec(self) -> dict[str, Any]:
+        """Flatten this projection for callers and signed worker checkpoints."""
+        return {**self.controls, **self.operation.dimensions}
+
+    @classmethod
+    def project(
+        cls,
+        spec: Mapping[str, Any],
+        target: BoundTarget,
+        dtype: str,
+        *,
+        site: dict[str, Any] | None = None,
+        subject: SemanticInput | None = None,
+        attribution: dict[str, Any] | None = None,
+    ) -> TuningQuery:
+        operator, controls = project_spec(spec, site=site)
+        canonical: str = target.constraints.canonical_format(
+            dtype.removeprefix("torch.")
+        )
+        precision: str = canonical
+        if operator.family in ("gemm", "fused_mlp"):
+            widths: Any = controls.get("operand_widths")
+            precision, storage = product_storage(
+                target.constraints,
+                canonical,
+                tuple(widths) if widths is not None else None,
+            )
+            if storage is not None:
+                controls["operand_widths"] = list(storage)
+        elif str(controls["mode"]).strip().lower() == "family":
+            precision = kernel_dtype(operator.family, target.constraints, canonical)
+            if operator.family == "moe" and precision != canonical:
+                controls.setdefault("weight_dtype", canonical)
+        return cls(
+            operator,
+            target,
+            controls,
+            precision,
+            attribution or target.identity(),
+            subject,
+        )
+
+
+@contextmanager
+def tuning_query(
+    spec: Mapping[str, Any] | SemanticInput | Path,
+    gpu: str | GPU | ConstraintIR | None,
+    dtype: str | None,
+    region: str | int | None,
+    family: str | None,
+    batch_size: int,
+    prompt_len: int,
+    context_len: int | None,
+) -> Iterator[TuningQuery]:
+    with operator_target(gpu) as target:
+        yield bind_operator(
+            spec, target, dtype, region, family, batch_size, prompt_len, context_len
+        )
 
 
 def semantic_input(
@@ -37,7 +115,7 @@ def semantic_input(
 
 def bind_operator(
     spec: Mapping[str, Any] | SemanticInput | Path,
-    device: GPU,
+    target: BoundTarget,
     dtype: str | None,
     region: str | int | None,
     family: str | None,
@@ -46,7 +124,7 @@ def bind_operator(
     context_len: int | None,
     *,
     legacy_geometry: bool = False,
-) -> Operator:
+) -> TuningQuery:
     subject: SemanticInput | None = semantic_input(spec)
     if subject is None:
         if (
@@ -59,9 +137,12 @@ def bind_operator(
             )
         if not isinstance(spec, Mapping):
             raise TypeError("Expected an operator specification or Semantic IR")
-        return Operator(spec, dtype, {})
+        precision: str = (
+            effective_settings("autoopt")["dtype"] if dtype is None else dtype
+        )
+        return TuningQuery.project(spec, target, precision)
 
-    from proofline.host.kernels import kernel_dtype, site_dtype, site_widths
+    from proofline.host.kernels import site_dtype, site_widths
     from proofline.host.regions import kernel_regions, scaffold_dimensions, select_site
 
     workload: dict[str, Any] = {
@@ -87,21 +168,20 @@ def bind_operator(
         "family": site["family"],
         **dimensions,
     }
-    target: ConstraintIR = device.constraint_ir()
-    canonical: str = site_dtype(site, target, dtype, "autoopt")
+    canonical: str = site_dtype(site, target.constraints, dtype, "autoopt")
     widths: tuple[float, float, float] | None = None
     if not legacy_geometry and site["family"] in ("gemm", "fused_mlp"):
-        widths = site_widths(site, target, canonical)
+        widths = site_widths(site, target.constraints, canonical)
         if widths is not None:
             projected["operand_widths"] = list(widths)
-    launch_dtype: str = kernel_dtype(
-        site["family"], target, canonical, operand_widths=widths
-    )
-    return Operator(
+    return TuningQuery.project(
         projected,
-        launch_dtype,
-        {
-            **subject.identity(target),
+        target,
+        canonical,
+        site=site,
+        subject=subject,
+        attribution={
+            **subject.identity(target.constraints),
             "workload_revision": subject.workload_revision(
                 **workload,
                 dtype=canonical,
@@ -120,7 +200,10 @@ def bind_operator(
 def identity(state: Mapping[str, Any]) -> dict[str, Any]:
     """The same immutable experiment identity accompanies proposals and results."""
     if "semantic_revision" not in state:
-        return {}
+        # Shape-only workers have a physical revision but no source location.
+        # Derive it without changing their previously issued trial keys.
+        revision: str | None = state.get("constraint_ir", {}).get("revision")
+        return {"constraint_revision": revision} if revision else {}
     return {
         key: state[key]
         for key in (
@@ -139,21 +222,19 @@ def identity(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
-def validate_replay(state: Mapping[str, Any]) -> None:
+def validate_replay(state: Mapping[str, Any], target: BoundTarget) -> None:
     """Check the pinned images and bindings against the trial's physical workload."""
     if "semantic_ir" not in state and "semantic_revision" not in state:
         return
-    from proofline.compiler.tuning.search import _resolve_gpu_from_state
     from proofline.host.ir import SemanticInput
 
     try:
         subject = SemanticInput(state["semantic_ir"], **state["semantic_options"])
         if subject.revision != state["semantic_revision"]:
             raise ValueError("AutoOpt semantic revision differs from saved image")
-        device: GPU = _resolve_gpu_from_state(state)
-        projected: Operator = bind_operator(
+        projected: TuningQuery = bind_operator(
             subject,
-            device,
+            target,
             state.get("workload_dtype", state["dtype"]),
             state["region"],
             state["spec"]["family"],
@@ -170,10 +251,14 @@ def validate_replay(state: Mapping[str, Any]) -> None:
                 "region_id",
             ):
                 expected.pop(field)
-        if projected.dtype != device.constraint_ir().canonical_format(state["dtype"]):
+        if projected.dtype != target.constraints.canonical_format(state["dtype"]):
             raise ValueError("AutoOpt precision differs from saved experiment")
+        expected_spec: dict[str, Any] = projected.spec
+        if "binding_revision" not in state:
+            # Widths were implicit in the original direct GEMM domain.
+            expected_spec.pop("operand_widths", None)
         if expected != identity(state) or not all(
-            state["spec"].get(key) == value for key, value in projected.spec.items()
+            state["spec"].get(key) == value for key, value in expected_spec.items()
         ):
             raise ValueError("AutoOpt region or target differs from saved experiment")
     except (KeyError, TypeError) as exc:

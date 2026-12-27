@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 
 namespace proofline::planning::deployment {
 void
@@ -49,6 +50,12 @@ Encoding::offer(
     double hourly_usd,
     double reserve_gib
 ) const {
+    if (!devices)
+        throw std::invalid_argument("deployment requires at least one device");
+    if (!(hourly_usd >= 0 && std::isfinite(hourly_usd * devices)))
+        throw std::invalid_argument("expected a finite nonnegative hourly_usd for this fleet");
+    if (!(reserve_gib >= 0 && std::isfinite(reserve_gib)))
+        throw std::invalid_argument("expected a finite nonnegative reserve_gib");
     const auto& device = profile.device();
     const double weight = weight_bytes(profile.storage_bytes(format));
     const auto cache = effective_cache(profile.supports("supports_bf16"));
@@ -82,12 +89,16 @@ target_offer(
     double reserve_gib,
     const DecoderIR* decoder
 ) {
-    if (!devices)
-        throw std::invalid_argument("deployment requires at least one device");
-    if (!(hourly_usd >= 0 && std::isfinite(hourly_usd * devices)))
-        throw std::invalid_argument("expected a finite nonnegative hourly_usd for this fleet");
-    if (!(reserve_gib >= 0 && std::isfinite(reserve_gib)))
-        throw std::invalid_argument("expected a finite nonnegative reserve_gib");
+    return resolve_encoding(target, std::move(encoding), decoder)
+        .offer(target.profile(), devices, hourly_usd, reserve_gib);
+}
+
+Encoding
+resolve_encoding(
+    const resources::ConstraintIR& target,
+    Encoding encoding,
+    const DecoderIR* decoder
+) {
     const auto& profile = target.profile();
     encoding.bind_layout(target);
     encoding.sparse = encoding.sparse && encoding.sparse_capable;
@@ -118,7 +129,7 @@ target_offer(
             check_storage(*name);
         }
     }
-    return encoding.offer(profile, devices, hourly_usd, reserve_gib);
+    return encoding;
 }
 
 std::vector<Generation>

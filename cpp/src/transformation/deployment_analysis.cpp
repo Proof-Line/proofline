@@ -209,7 +209,27 @@ struct Analysis::Facts {
     std::optional<Reachable> live;
     std::unordered_map<std::string, semantics::Computation> unscheduled;
     GraphPlans standalone;
+    rewrites::ChainObjective objective{rewrites::ChainObjective::Target};
 };
+
+rewrites::ChainObjective
+Analysis::chain_objective() const {
+    return facts_->objective;
+}
+
+Analysis::Analysis(
+    const semantics::Program& original,
+    const semantics::Linkage& facts,
+    const tensor_ir::Module& module,
+    const rewrites::RewritePolicy& numerics,
+    const Settings& options,
+    const machine::Target* machine,
+    GraphPlans* output,
+    rewrites::ChainObjective objective
+)
+    : Analysis(original, facts, module, numerics, options, machine, output) {
+    facts_->objective = objective;
+}
 
 Analysis::Analysis(
     const semantics::Program& original,

@@ -21,9 +21,14 @@ from proofline.discovery.accuracy_pareto import (
     _allocate_layers,
     _normalize_operator_spec,
     _validate_budgets,
-    analyze_operator_pareto,
+    evaluate_operator,
 )
-from proofline.discovery.layer_probe import CalibratedLayer, Option
+from proofline.discovery.layer_probe import (
+    CalibratedLayer,
+    Observation,
+    Option,
+    Samples,
+)
 from proofline.discovery.precision_policy import (
     COSTS,
     AccuracyRecipe,
@@ -32,10 +37,11 @@ from proofline.discovery.precision_policy import (
     recipes,
     search_policy,
 )
-from proofline.hardware.constraints import ConstraintIR
+from proofline.discovery.target import Target, study_target
 from proofline.hardware.devices import GPU
-from proofline.host.ir import SemanticInput, physical
-from proofline.host.regions import all_sites, region_dimensions, select_site
+from proofline.host.ir import BoundTarget, SemanticInput
+from proofline.host.operators import Operator
+from proofline.host.regions import all_sites, select_site
 
 Record = dict[str, Any]
 
@@ -79,12 +85,15 @@ def _dimensions(site: Record, family: str) -> Record:
         c_in: int = shapes[0][1]
         _, channels, kh, kw = shapes[1]
         if kh != kw or not channels or c_in % channels:
-            raise ValueError(f"{site['name']}: Conv2d precision recipes require a square grouped kernel")
+            raise ValueError(
+                f"{site['name']}: Conv2d precision recipes require a square grouped kernel"
+            )
         return dict(
             batch=batch, c_in=c_in, c_out=c_out, h=h, w=w, kernel_size=kh, groups=c_in // channels
         )
     kind: str = "reduction" if family in ("rmsnorm", "layernorm", "softmax") else family
-    dims: Record | None = region_dimensions(site, kind)
+    operator: Operator | None = Operator.from_site(site, kind)
+    dims: Mapping[str, Any] | None = None if operator is None else operator.dimensions
     if (
         dims is None
         and kind == "reduction"
@@ -111,12 +120,15 @@ def _dimensions(site: Record, family: str) -> Record:
     if dims is None:
         raise ValueError(f"{site['name']}: cannot project {family} dimensions from linked operands")
     if family == "attention" and dims.get("v_head_dim", dims["head_dim"]) != dims["head_dim"]:
-        raise ValueError(f"{site['name']}: attention accuracy recipes require equal K and V head widths")
+        raise ValueError(
+            f"{site['name']}: attention accuracy recipes require equal K and V head widths"
+        )
     spec: Record = {key: dims[key] for key in COSTS[family].shape if key in dims}
     if family == "attention" and dims["causal"]:
         spec["causal_alignment"] = dims["causal_alignment"]
         limits: list[int] = [
-            int(site["attributes"].get(key, 0)) for key in ("sliding_window", "sparse_attn_kv_budget")
+            int(site["attributes"].get(key, 0))
+            for key in ("sliding_window", "sparse_attn_kv_budget")
         ]
         if max(limits) > 0:
             spec["window_size"] = min(limit for limit in limits if limit > 0)
@@ -126,7 +138,11 @@ def _dimensions(site: Record, family: str) -> Record:
 
 
 def _operator(
-    sites: list[Record], gpu: GPU, family: str | None, region: str | int | None, options: Record
+    sites: list[Record],
+    target: BoundTarget,
+    family: str | None,
+    region: str | int | None,
+    options: Record,
 ) -> Record:
     if family is not None and family not in COSTS:
         raise ValueError(f"Unknown precision cost {family!r}")
@@ -149,9 +165,12 @@ def _operator(
     for key in list(options):
         if key in _GEOMETRY:
             if key not in dims or dims[key] != options[key]:
-                raise ValueError(f"{key}={options[key]} conflicts with the geometry of {chosen['name']}")
+                raise ValueError(
+                    f"{key}={options[key]} conflicts with the geometry of {chosen['name']}"
+                )
             del options[key]
-    result: Record = analyze_operator_pareto(family or inferred, gpu, **options, **dims)
+    operator: Operator = Operator(family or inferred, dims, chosen)
+    result: Record = evaluate_operator(operator, target, **options)
     result.update(region=chosen["name"], site_id=chosen["id"], visits=chosen["visits"])
     return result
 
@@ -240,6 +259,7 @@ def _module(
     sites: list[Record],
     gpu: GPU,
     *,
+    samples: Samples | None = None,
     max_rel_error: float | None = None,
     min_sqnr_db: float | None = None,
     error_budgets: Sequence[float] | None = None,
@@ -257,7 +277,7 @@ def _module(
         strict_bool(verify_end_to_end_cpu, "verify_end_to_end_cpu")
     if auto_tighten is not None:
         strict_bool(auto_tighten, "auto_tighten")
-    if verify_end_to_end_cpu or auto_tighten:
+    if samples is None and (verify_end_to_end_cpu or auto_tighten):
         raise ValueError(
             "CPU calibration and automatic tightening need live weights and samples; use pareto module with a model factory"
         )
@@ -272,7 +292,9 @@ def _module(
     )
     defaults: Mapping[str, Any] = settings("pareto")
     bound: float = strict_float(
-        defaults["input_bound"] if input_bound is None else input_bound, "input_bound", exclusive_min=0.0
+        defaults["input_bound"] if input_bound is None else input_bound,
+        "input_bound",
+        exclusive_min=0.0,
     )
     ratio: float = strict_float(
         defaults["outlier_ratio"] if outlier_ratio is None else outlier_ratio,
@@ -286,12 +308,16 @@ def _module(
     )
     choices: tuple[AccuracyRecipe, ...] = recipes("layer")
     groups, edges = _groups(sites)
+    verify: bool = samples is not None and (
+        search.verify_end_to_end_cpu if verify_end_to_end_cpu is None else verify_end_to_end_cpu
+    )
+    tighten: bool = search.auto_tighten if auto_tighten is None else auto_tighten
 
     # Repeated transformer layers share shape and policy, not state. Price
     # a shape once within this query and keep independent assignment slots.
     @cache
     def price(
-        family: str, dimensions: tuple[tuple[str, Any], ...]
+        family: str, dimensions: tuple[tuple[str, Any], ...], peak: float, crest: float
     ) -> tuple[list[Record], list[RecipeError]]:
         cost: Cost = COSTS[family]
         shape, reduction, _, _ = _normalize_operator_spec(cost, dict(dimensions))
@@ -299,17 +325,29 @@ def _module(
             choices,
             cost,
             reduction_len=reduction,
-            input_bound=bound,
-            outlier_ratio=ratio,
+            input_bound=peak,
+            outlier_ratio=crest,
             condition_number=cond,
         )
 
     layers: list[CalibratedLayer] = []
     for calls in groups:
-        name: str = calls[0].site["name"]
         count: int = sum(c.visits for c in calls)
+        observations: dict[str, Observation] = {}
+        if samples is not None:
+            for call in calls:
+                obs: Observation = samples.by_site[call.site["id"]]
+                observations[obs.name] = obs
+        name: str = next(iter(observations), calls[0].site["name"])
+        if samples is not None:
+            samples.aliases[name] = tuple(observations)
+        peak: float = max((o.bound for o in observations.values()), default=bound)
+        crest: float = max((o.outlier_ratio for o in observations.values()), default=ratio)
+        sensitivity: float = (
+            sum(o.sensitivity for o in observations.values()) if observations else float(count)
+        )
         size: int = sum(c.visits * math.prod(c.site["output_shape"]) for c in calls)
-        prices = [price(c.family, tuple(c.dims.items())) for c in calls]
+        prices = [price(c.family, tuple(c.dims.items()), peak, crest) for c in calls]
         options: list[Option] = []
         baseline: float = 0.0
         for i, recipe in enumerate(choices):
@@ -321,11 +359,26 @@ def _module(
             errors: list[float | None] = [estimates[i].rms for _, estimates in prices]
             if any(error is None for error in errors):
                 continue
-            # The additive sensitivity surrogate charges every execution, even
-            # when a single weight must share one recipe across calls.
-            error_sum: float = sum(
-                c.visits * float(err) for c, err in zip(calls, errors, strict=True) if err is not None
-            )
+            # A perturbation observes all invocations of a shared module at
+            # once. Analytical sensitivities instead count each invocation.
+            if observations:
+                measured: list[tuple[float, float | None]] = [
+                    (o.sensitivity, o.measure(recipe)) for o in observations.values()
+                ]
+                if any(err is None for _, err in measured):
+                    continue
+                error_sum: float = sum(weight * err for weight, err in measured if err is not None)
+                # A disconnected branch may have zero output sensitivity.
+                # Preserve local error even when its budget contribution is zero.
+                rms: float = (
+                    error_sum / sensitivity if sensitivity
+                    else sum(err for _, err in measured if err is not None) / len(measured)
+                )
+            else:
+                error_sum = sum(
+                    c.visits * err for c, err in zip(calls, errors, strict=True) if err is not None
+                )
+                rms = error_sum / count
             worst: int = max(range(len(calls)), key=times.__getitem__)
             options.append(
                 Option(
@@ -333,9 +386,9 @@ def _module(
                     label=recipe.label,
                     t_total_us=sum(times),
                     binding=prices[worst][0][i]["binding"],
-                    layer_rms_rel_err=error_sum / count,
+                    layer_rms_rel_err=rms,
                     weighted_err=error_sum,
-                    sqnr_db=_sqnr_db_from_rel_err(error_sum / count),
+                    sqnr_db=_sqnr_db_from_rel_err(rms),
                     act_bytes=recipe.act_bytes,
                 )
             )
@@ -346,27 +399,34 @@ def _module(
             kind=calls[0].family,
             shape_spec=calls[0].dims,
             call_count=count,
-            input_bound=bound,
-            outlier_ratio=ratio,
+            input_bound=round(peak, 4),
+            outlier_ratio=crest,
             condition_number=cond,
-            sensitivity=count,
+            sensitivity=round(sensitivity, 4),
             fp32_us=baseline,
             n_safe_recipes=len(options),
             site_ids=[c.site["id"] for c in calls],
         )
-        layers.append(CalibratedLayer(name, count, size, float(count), summary, options))
+        layers.append(CalibratedLayer(name, count, size, round(sensitivity, 4), summary, options))
     result: Record = _allocate_layers(
         gpu,
         layers,
         choices,
         budgets,
         requested,
-        provenance="DERIVED_STATISTICAL+ROOFLINE_MCKP",
+        provenance=("MEASURED_CPU_REF" if samples is not None else "DERIVED_STATISTICAL")
+        + "+ROOFLINE_MCKP",
+        verify=samples.verify if samples is not None and verify else None,
+        auto_tighten=tighten,
         include_cast_boundary_cost=casts,
         edges=edges,
     )
     result.update(
-        error_scope="Analytical projection costs and additive RMS surrogate; unit sensitivity per call, no measured end-to-end error.",
+        error_scope=(
+            "CPU layer measurements with modeled projection costs."
+            if samples is not None
+            else "Analytical projection costs and additive RMS surrogate; unit sensitivity per call, no measured end-to-end error."
+        ),
         cast_edges=len(edges),
         n_sites=len(sites),
         n_projection_sites=sum(len(group) for group in groups),
@@ -376,7 +436,7 @@ def _module(
 
 def pareto_ir(
     subject: SemanticInput | Path | Mapping[str, Any],
-    target: str | GPU | ConstraintIR,
+    target: Target,
     *,
     action: Literal["module", "operator"] | None = None,
     op_family: str | None = None,
@@ -387,28 +447,50 @@ def pareto_ir(
     **options: Any,
 ) -> Record:
     """Search the precision frontier for a linked operation or its shared projections."""
-    semantic: SemanticInput = SemanticInput.coerce(subject)
+    with study_target(target, "pareto") as device:
+        return evaluate_program(
+            SemanticInput.coerce(subject),
+            device,
+            action=action,
+            op_family=op_family,
+            region=region,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
+            **options,
+        )
+
+
+def evaluate_program(
+    semantic: SemanticInput,
+    device: BoundTarget,
+    *,
+    action: Literal["module", "operator"] | None = None,
+    op_family: str | None = None,
+    region: str | int | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    **options: Any,
+) -> Record:
     if action is None:
         action = "operator" if region is not None or op_family is not None else "module"
-    with physical(target) as device:
-        if device.count != 1:
-            raise ValueError("Precision planning requires one device")
-        axes: Record = {
-            "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-            "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-            "context_len": None
-            if context_len is None
-            else strict_int(context_len, "context_len", min_val=1),
-        }
-        sites: list[Record] = all_sites(semantic, **axes)
-        if action == "operator":
-            result: Record = _operator(sites, device.gpu, op_family, region, options)
-            axes["region"] = result["site_id"]
-        elif action == "module":
-            if region is not None or op_family is not None:
-                raise ValueError("Region selection applies to operator precision search")
-            result = _module(sites, device.gpu, **options)
-        else:
-            raise ValueError(f"Unknown precision action: {action}")
-        result.update(device.identity(semantic), workload_revision=semantic.workload_revision(**axes))
-        return result
+    axes: Record = {
+        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
+        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
+        "context_len": None
+        if context_len is None
+        else strict_int(context_len, "context_len", min_val=1),
+    }
+    sites: list[Record] = all_sites(semantic, **axes)
+    if action == "operator":
+        result: Record = _operator(sites, device, op_family, region, options)
+        axes["region"] = result["site_id"]
+    elif action == "module":
+        if region is not None or op_family is not None:
+            raise ValueError("Region selection applies to operator precision search")
+        result = _module(sites, device.gpu, **options)
+    else:
+        raise ValueError(f"Unknown precision action: {action}")
+    result.update(device.identity(semantic), workload_revision=semantic.workload_revision(**axes))
+    return result

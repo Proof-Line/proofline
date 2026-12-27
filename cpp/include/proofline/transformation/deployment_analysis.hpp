@@ -126,6 +126,18 @@ struct Analysis {
         GraphPlans* output = nullptr
     );
 
+    Analysis(
+        const semantics::Program&,
+        const semantics::Linkage&,
+        const tensor_ir::Module&,
+        const rewrites::RewritePolicy&,
+        const Settings&,
+        const machine::Target*,
+        GraphPlans* output,
+        rewrites::ChainObjective
+    );
+
+    [[nodiscard]] rewrites::ChainObjective chain_objective() const;
     [[nodiscard]] graph_fusion::Options options(std::string_view symbol = {}) const;
     [[nodiscard]] const semantics::Modules& modules() const;
     // A concrete call must bind constructor expressions from the definition,

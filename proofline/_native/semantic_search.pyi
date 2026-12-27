@@ -1,8 +1,9 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 from proofline._native.dispatch import LaunchPolicy, LaunchTarget
 from proofline._native.equality import Discovery, ErrorBudget, SearchPolicy
 from proofline._native.semantic_graph import Program
+from proofline.discovery.tensor_expression import EClassMeta, ENode
 
 class Contraction:
     equation: str
@@ -11,6 +12,7 @@ class Contraction:
     bias_epilogue: bool
 
 class Projection:
+    def __init__(self, terms: Sequence[ENode], metadata: Sequence[EClassMeta], root: int, /) -> None: ...
     sites: list[int]
     boundaries: set[int]
     labels: dict[str, str]

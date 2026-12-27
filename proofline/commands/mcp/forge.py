@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any
 from proofline.commands.kernel_inputs import (
     kernel_fields,
     mcp_kernel_input,
-    run_forge,
     site_options,
 )
 from proofline.commands.mcp.arguments import (
@@ -34,6 +33,7 @@ from proofline.commands.mcp.schema import (
     _s,
 )
 from proofline.config import effective_settings
+from proofline.host.kernels import forge_ir
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -242,7 +242,7 @@ def _query(args: dict[str, Any], target: GPU | ConstraintIR, **params: Any) -> d
         if "dtype" in args:
             params["dtype"] = _req_nonempty_str(args, "dtype")
         params = site_options(params, set(args))
-    return run_forge(subject, target, args["action"], **workload, **params)
+    return forge_ir(subject, target, args["action"], **workload, **params)
 
 
 def _launch(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
@@ -352,7 +352,7 @@ def _fx_codegen(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, A
     from proofline.cli import _instantiate_model
 
     policy: dict[str, Any] = effective_settings("forge")
-    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.compiler.fx_triton_codegen import LiveModule
 
     subject, workload = mcp_kernel_input(args, whole=True)
     options: dict[str, Any] = {
@@ -366,12 +366,12 @@ def _fx_codegen(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, A
     if subject is None:
         _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
         ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
-        rep_fx = lower_fx_module_to_triton(mod, ex_in, target, **options)
+        options["live"] = LiveModule(mod, ex_in)
     else:
         if "input_shape" in args:
             raise ValueError("Use inputs to bind a semantic target instead of input_shape")
-        rep_fx = run_forge(subject, target, "fx_codegen", **workload, **site_options(options, set(args)))
-    return rep_fx
+        options = site_options(options, set(args))
+    return forge_ir(subject, target, "fx_codegen", **workload, **options)
 
 
 _ACTIONS: dict[str, Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]]] = {

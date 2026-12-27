@@ -7,10 +7,11 @@ from dataclasses import replace
 from typing import Any
 
 from proofline._native import deployment, inference
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 from proofline.serving.deployment import Offer, Study, prepare_study
 from proofline.serving.generation import PREFILL_ONLY
-from proofline.serving.models import LLMConfig
+from proofline.serving.ir import FitTarget, ModelInput
 from proofline.serving.quantization import LLMQuantSpec
 
 
@@ -143,11 +144,23 @@ def report(study: Study, offer: Offer, result: deployment.Outcome) -> dict[str, 
         if not work["stages"]:
             facts["throughput_status"] = "no_device_work"
     else:
-        facts = {"max_kv_batch_per_replica": result.max_batch}
+        facts = {
+            "max_kv_batch_per_replica": result.max_batch,
+            "geometry": study.cfg.geometry,
+        }
+    if study.explicit_context:
+        facts["context_len"] = scenario.prompt
+        if not isinstance(study.request, deployment.TensorStudy):
+            facts["prefix_cached_tokens"] = scenario.prompt - study.request.new_tokens
     return {
+        **dict(study.identity),
+        "semantic_kind": study.cfg.kind,
+        "constraint_revision": offer.constraint_revision,
         "model": study.model,
         "device": offer.device,
-        "prompt_len": scenario.prompt,
+        "prompt_len": study.request.new_tokens
+        if study.explicit_context
+        else scenario.prompt,
         "gen_len": generated,
         "prefix_cache_hit_rate": scenario.prefix_hit,
         "ttft_slo_ms": scenario.ttft_ms,
@@ -183,8 +196,8 @@ def sweep_report(
 
 
 def analyze_serving_slo(
-    cfg: LLMConfig,
-    gpu: GPU | str | None = None,
+    cfg: ModelInput,
+    gpu: GPU | str | FitTarget | ConstraintIR | None = None,
     *,
     num_gpus: int = 1,
     prompt_len: int | None = None,
@@ -217,8 +230,8 @@ def analyze_serving_slo(
 
 
 def compare_serving_economics(
-    cfg: LLMConfig,
-    device_specs: Sequence[str | GPU],
+    cfg: ModelInput,
+    device_specs: Sequence[str | GPU | FitTarget | ConstraintIR],
     *,
     prompt_len: int | None = None,
     gen_len: int | None = None,

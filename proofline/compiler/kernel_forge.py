@@ -35,7 +35,7 @@ from proofline.compiler.forge.common import (
     _REDUCTION_KINDS,
     _maxnreg,
     _requested_registers,
-    _resolve_gpu,
+    forge_target,
 )
 from proofline.compiler.forge.cuda import _render_cuda_cute_scaffold, gemm_backend
 from proofline.compiler.forge.launches import DEVICE_BACKENDS as DEVICE_BACKENDS
@@ -55,8 +55,14 @@ from proofline.compiler.forge.specialized import (
 )
 from proofline.config import effective_settings
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.constraints import ConstraintIR, _host_device
 from proofline.hardware.devices import GPU
+from proofline.host.operators import (
+    Operator,
+    activation_spelling,
+    family_operator,
+    product_storage,
+)
 from proofline.scheduling.defaults import workspace_budget
 
 
@@ -113,29 +119,68 @@ def synthesize_kernel_scaffold(
     case the result has code but no launch plan. Prices refer to the base
     schedule or, for a re-solved row trial, its admitted physical geometry.
     """
+    supplied: dict[str, Any] = {
+        "m": m, "n": n, "k": k, "batch": batch, "epilogue_ops": epilogue_ops,
+        "num_q_heads": num_q_heads, "q_len": q_len, "kv_len": kv_len, "head_dim": head_dim,
+        "causal": causal, "causal_alignment": causal_alignment, "op_kind": op_kind,
+        "num_rows": num_rows, "hidden_dim": hidden_dim, "recurrent_steps": recurrent_steps,
+        "num_experts": num_experts, "total_tokens": total_tokens, "top_k_experts": top_k_experts,
+        "ffn_dim": ffn_dim, "skew_factor": skew_factor, "gated_mlp": gated_mlp,
+    }
+    if num_kv_heads is not _Heads.DEFAULT:
+        supplied["num_kv_heads"] = num_kv_heads
+    operator: Operator = family_operator(family, supplied, effective_settings("forge"))
+    return scaffold_operator(
+        operator, forge_target(gpu), dtype=dtype, backend=backend,
+        include_launch_wrapper=include_launch_wrapper, static_shapes=static_shapes,
+        max_regs_per_thread=max_regs_per_thread, max_workspace_bytes=max_workspace_bytes,
+        config_overrides=config_overrides, operand_widths=operand_widths,
+        weight_dtype=weight_dtype, routing_counts=routing_counts,
+        hbl_tile_hint=hbl_tile_hint,
+    )
+
+
+def unplaced(
+    operator: Operator, target: ConstraintIR, dtype: str, backend: str | None, reason: str,
+) -> dict[str, Any]:
+    return {
+        "kind": "kernel_forge_scaffold", "status": "unplaced",
+        "device": target.profile.name, "arch": target.arch, "constraint_revision": target.revision(),
+        "family": operator.family, "backend": backend or effective_settings("forge")["backend"],
+        "dtype": dtype, "problem": dict(operator.dimensions), "reason": reason,
+        "n_candidates_evaluated": 0, "n_feasible": 0, "rejection_histogram": {"semantic_layout": 1},
+        "estimate_scope": None, "schedule_summary": {}, "launch_plan": None,
+        "static_audit": {"ast_syntax_valid": None, "smem_within_cta_cap": None}, "code": None,
+    }
+
+
+def scaffold_operator(
+    operator: Operator,
+    target: ConstraintIR,
+    *,
+    dtype: str | None = None,
+    backend: str | None = None,
+    include_launch_wrapper: bool = True,
+    static_shapes: bool = True,
+    max_regs_per_thread: int | None = None,
+    max_workspace_bytes: int | None = None,
+    config_overrides: Mapping[str, Any] | None = None,
+    operand_widths: Sequence[float] | None = None,
+    weight_dtype: str | None = None,
+    routing_counts: Sequence[int] | None = None,
+    skew_factor: float | None = None,
+    hbl_tile_hint: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Implement one fully bound operation on the pinned physical target."""
+    family: str = operator.family
+    shape: Mapping[str, Any] = operator.dimensions
     options: dict[str, Any] = effective_settings("forge")
     dtype = options["dtype"] if dtype is None else dtype
     backend = options["backend"] if backend is None else backend
+    if skew_factor is None:
+        skew_factor = shape.get("skew_factor", options["skew"])
     requested: int | None = _requested_registers("forge", max_regs_per_thread)
     max_regs_per_thread = options["max_regs"] if max_regs_per_thread is None else max_regs_per_thread
-    m = options["m"] if m is None else m
-    n = options["n"] if n is None else n
-    k = options["k"] if k is None else k
-    batch = options["batch"] if batch is None else batch
-    num_q_heads = options["heads"] if num_q_heads is None else num_q_heads
-    num_kv_heads = options["kv_heads"] if num_kv_heads is _Heads.DEFAULT else num_kv_heads
-    q_len = options["q_len"] if q_len is None else q_len
-    kv_len = options["kv_len"] if kv_len is None else kv_len
-    head_dim = options["head_dim"] if head_dim is None else head_dim
-    op_kind = options["op_kind"] if op_kind is None else op_kind
-    num_rows = options["rows"] if num_rows is None else num_rows
-    hidden_dim = options["hidden"] if hidden_dim is None else hidden_dim
-    recurrent_steps = options["steps"] if recurrent_steps is None else recurrent_steps
-    num_experts = options["experts"] if num_experts is None else num_experts
-    total_tokens = options["tokens"] if total_tokens is None else total_tokens
-    top_k_experts = options["top_k_experts"] if top_k_experts is None else top_k_experts
-    ffn_dim = options["ffn"] if ffn_dim is None else ffn_dim
-    skew_factor = options["skew"] if skew_factor is None else skew_factor
     if family not in _FAMILIES:
         raise ValueError(f"family must be one of {_FAMILIES}, got {family!r}")
     if backend not in _BACKENDS:
@@ -144,8 +189,21 @@ def synthesize_kernel_scaffold(
     _strict_bool(static_shapes, "static_shapes")
     max_regs = _strict_int(max_regs_per_thread, "max_regs_per_thread", min_val=1, max_val=255)
     max_workspace_bytes = workspace_budget(max_workspace_bytes)
-    dev: GPU = _resolve_gpu(gpu)
-    target: ConstraintIR = dev.constraint_ir()
+    workload: str = target.canonical_format(str(dtype).removeprefix("torch."))
+    if family in ("gemm", "fused_mlp"):
+        from proofline.scheduling.gemm_domain import resolve_widths
+
+        dtype, operand_widths = product_storage(target, str(dtype), resolve_widths(operand_widths))
+    else:
+        dtype = activation_spelling(target, str(dtype))
+        if family == "moe":
+            weight_dtype = workload if weight_dtype is None else target.canonical_format(weight_dtype)
+            if backend == "triton" and weight_dtype != target.canonical_format(dtype):
+                return unplaced(
+                    operator, target, dtype, backend,
+                    "The grouped Triton starter requires one pointer type for weights and activations",
+                )
+    dev: GPU = _host_device(target)
     cap = get_arch_capability(dev)
     ep_ops: tuple[str, ...] = ()
     sched: dict[str, Any]
@@ -155,11 +213,11 @@ def synthesize_kernel_scaffold(
         from proofline.scheduling.gemm_domain import ordered_epilogue
         from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
-        ep_ops = ordered_epilogue(epilogue_ops) or (("silu",) if family == "fused_mlp" else ())
-        m_i = _strict_int(m, "m", min_val=1)
-        n_i = _strict_int(n, "n", min_val=1)
-        k_i = _strict_int(k, "k", min_val=1)
-        b_i = _strict_int(batch, "batch", min_val=1)
+        ep_ops = ordered_epilogue(shape.get("epilogue_ops", ())) or (("silu",) if family == "fused_mlp" else ())
+        m_i = _strict_int(shape["m"], "m", min_val=1)
+        n_i = _strict_int(shape["n"], "n", min_val=1)
+        k_i = _strict_int(shape["k"], "k", min_val=1)
+        b_i = _strict_int(shape["batch"], "batch", min_val=1)
         # Both starters own regular data-parallel tiles. Only Triton emits a two-stage split.
         # A nonlinear epilogue must observe the complete reduction.
         triton: bool = backend == "triton"
@@ -201,19 +259,16 @@ def synthesize_kernel_scaffold(
             )["best_schedule"]
     elif family == "attention":
         sched = plan_attention_tiles(
-            target, dtype, {
-                "batch": batch, "num_q_heads": num_q_heads, "num_kv_heads": num_kv_heads,
-                "q_len": q_len, "kv_len": kv_len, "head_dim": head_dim, "causal": causal,
-                "causal_alignment": causal_alignment,
-            }, max_regs, backend,
+            target, dtype, shape, max_regs, backend,
             max_workspace_bytes=max_workspace_bytes,
         )
     elif family == "reduction":
         from proofline.scheduling.non_gemm_solvers import solve_fused_reduction_schedule
+        op_kind: str = shape["op_kind"]
         if op_kind not in _REDUCTION_KINDS:
             raise ValueError(f"op_kind must be one of {_REDUCTION_KINDS}, got {op_kind!r}")
-        nr = _strict_int(num_rows, "num_rows", min_val=1)
-        hd = _strict_int(hidden_dim, "hidden_dim", min_val=1)
+        nr = _strict_int(shape["num_rows"], "num_rows", min_val=1)
+        hd = _strict_int(shape["hidden_dim"], "hidden_dim", min_val=1)
         sched = solve_fused_reduction_schedule(
             op_kind=op_kind, num_rows=nr, hidden_dim=hd, dtype=dtype, device=target,
             max_regs_per_thread=max_regs, lowering="triton" if backend == "triton" else "any",
@@ -224,26 +279,26 @@ def synthesize_kernel_scaffold(
             solve_moe_grouped_gemm_schedule,
         )
         sched = solve_moe_grouped_gemm_schedule(
-            num_experts=_strict_int(num_experts, "num_experts", min_val=1),
-            total_tokens=_strict_int(total_tokens, "total_tokens", min_val=1),
-            top_k_experts=_strict_int(top_k_experts, "top_k_experts", min_val=1),
-            hidden_dim=_strict_int(hidden_dim, "hidden_dim", min_val=1),
-            ffn_dim=_strict_int(ffn_dim, "ffn_dim", min_val=1),
+            num_experts=_strict_int(shape["num_experts"], "num_experts", min_val=1),
+            total_tokens=_strict_int(shape["total_tokens"], "total_tokens", min_val=1),
+            top_k_experts=_strict_int(shape["top_k_experts"], "top_k_experts", min_val=1),
+            hidden_dim=_strict_int(shape["hidden_dim"], "hidden_dim", min_val=1),
+            ffn_dim=_strict_int(shape["ffn_dim"], "ffn_dim", min_val=1),
             skew_factor=_strict_float(skew_factor, "skew_factor", min_val=1.0),
             routing_counts=routing_counts,
             backend="triton" if backend == "triton" else "model",
             dtype=dtype,
             weight_dtype=weight_dtype,
-            gated_mlp=gated_mlp,
+            gated_mlp=shape.get("gated_mlp", True),
             device=target,
             max_regs_per_thread=max_regs,
         )
         if backend == "triton":
             sched["best_schedule"] = sched["strategy_comparison"]["persistent_grouped_gemm"]
     else:  # recurrent_megakernel
-        nr = _strict_int(num_rows, "num_rows", min_val=1)
-        hd = _strict_int(hidden_dim, "hidden_dim", min_val=1)
-        st = _strict_int(recurrent_steps, "recurrent_steps", min_val=2, max_val=256)
+        nr = _strict_int(shape["num_rows"], "num_rows", min_val=1)
+        hd = _strict_int(shape["hidden_dim"], "hidden_dim", min_val=1)
+        st = _strict_int(shape["recurrent_steps"], "recurrent_steps", min_val=2, max_val=256)
         from proofline.scheduling.non_gemm_solvers import solve_fused_reduction_schedule
 
         # The recurrence carries state across RMSNorm iterations. Its loop
@@ -456,7 +511,7 @@ def synthesize_kernel_scaffold(
         )
         report["launch_plan"] = plan_launch_strategy(
             step_us if family == "recurrent_megakernel" else time_us / n_chain,
-            dev,
+            target,
             num_kernels_in_chain=n_chain,
             static_shapes=static_shapes,
             homogeneous_batch_launches=family == "moe",

@@ -486,12 +486,23 @@ chain_predicate(
     const Target* target,
     const std::string& site,
     const rewrites::RewritePolicy& policy,
-    bool left
+    bool left,
+    rewrites::ChainObjective objective
 ) {
     using products::Predicate;
     using products::Rule;
     const bool hardware = target && target->peak_flops > 0 && target->bandwidth > 0;
+    const bool work_first = prefer_work(objective, target);
+    // Unknown shapes admit an algebraic comparison when each product has
+    // affine work in MACs. Nonlinear custom formulas still use the native
+    // evaluator on linked shapes; an unpriced shape keeps the original.
+    const auto fallback = [&]() {
+        return policy.contraction.nonnegative_degree("macs").value_or(2) <= 1 ? Rule::Improve
+                                                                              : Rule::Original;
+    };
     if (!chain_has_profile(target, site)) {
+        if (work_first)
+            return Predicate{fallback()};
         if (hardware)
             return Predicate{Rule::Original};
         if (target && (target->objective == Objective::Memory || target->memory_budget))
@@ -510,6 +521,8 @@ chain_predicate(
             return std::nullopt;
         else
             (void)forced(request, site, hardware);
+    } else if (work_first) {
+        predicate.fallback = fallback();
     } else {
         const auto generic = [&](const Samples& samples) -> std::optional<double> {
             const auto row = samples.find(site);
@@ -545,8 +558,10 @@ chain_predicate(
             keys.insert(it->first.substr(prefix.size()));
     };
     collect(target->choices);
-    collect(target->measurements);
-    collect(target->peak_measurements);
+    if (!work_first) {
+        collect(target->measurements);
+        collect(target->peak_measurements);
+    }
     for (const auto& key : keys) {
         const auto shape = parse_shape(key);
         if (!shape)
@@ -558,7 +573,12 @@ chain_predicate(
 }
 
 std::string
-render_chain_predicate(const products::Predicate& decision, bool left) {
+render_chain_predicate(
+    const products::Predicate& decision,
+    bool left,
+    const rewrites::RewritePolicy& policy,
+    rewrites::ChainObjective objective
+) {
     using products::Rule;
     // The interval solver takes the earliest split on ties. A work pin
     // therefore differs from an ordinary strict improvement on a tie.
@@ -572,8 +592,31 @@ render_chain_predicate(const products::Predicate& decision, bool left) {
         predicate = "True";
         break;
     case Rule::Improve:
-        predicate = left ? "batch and m * n * (k + p) > k * p * (m + n)"
-                         : "batch and m * n * (k + p) < k * p * (m + n)";
+        if (objective == rewrites::ChainObjective::Work) {
+            // The final write and the two constant terms cancel. Emit only
+            // numeric coefficients from the tape, never user expression text.
+            const double coeff = policy.contraction.evaluate(std::array{1., 1., 0.})
+                                 - policy.contraction.evaluate(std::array{0., 1., 0.});
+            std::ostringstream comparison;
+            comparison.imbue(std::locale::classic());
+            comparison
+                << std::setprecision(17)
+                << "batch and m * n * ("
+                << coeff
+                << " * (k + p) + "
+                << policy.write_cost
+                << ")"
+                << (left ? " > " : " < ")
+                << "k * p * ("
+                << coeff
+                << " * (m + n) + "
+                << policy.write_cost
+                << ")";
+            predicate = comparison.str();
+        } else {
+            predicate = left ? "batch and m * n * (k + p) > k * p * (m + n)"
+                             : "batch and m * n * (k + p) < k * p * (m + n)";
+        }
         break;
     case Rule::Work:
         predicate = work;

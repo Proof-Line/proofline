@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any
 
 import torch
 
 from proofline._native import graph as _native_graph
-from proofline._native.graph import gemm_io as _hong_kung_gemm_io
-from proofline._native.graph import sdpa_io as _hong_kung_sdpa_io
 
 from . import aten as torch_meter
 from .ir import OpNode
@@ -18,256 +15,6 @@ from .operator_policy import work
 
 if TYPE_CHECKING:
     from proofline.graph.autodiff_bounds import _DAGTraceMeter
-
-
-def _sdpa_active_counts(
-    n_q: float, n_k: float, causal: bool, bottom_right: bool = False
-) -> tuple[float, float, float]:
-    fn = getattr(_native_graph, "sdpa_active_counts", None)
-    if fn is not None:
-        return fn(n_q, n_k, causal, bottom_right)
-    if n_q <= 0.0 or n_k <= 0.0:
-        return (0.0, 0.0, 0.0)
-    if not causal:
-        return (n_q * n_k, n_q, n_k)
-    if not bottom_right:
-        if n_q <= n_k:
-            return (0.5 * n_q * (n_q + 1.0), n_q, n_q)
-        return (n_k * n_q - 0.5 * n_k * (n_k - 1.0), n_q, n_k)
-    if n_q <= n_k:
-        return (n_q * n_k - 0.5 * n_q * (n_q - 1.0), n_q, n_k)
-    return (0.5 * n_k * (n_k + 1.0), n_k, n_k)
-
-
-def _sdpa_f_seg_py(L: float, d_out: float, d_eff_sq: float) -> float:
-    if L <= 0.0 or d_out <= 0.0 or d_eff_sq <= 0.0 or not math.isfinite(L):
-        return 0.0
-
-    def eval_u(u: float) -> float:
-        r = max(0.0, L - u)
-        return (d_out * r * r) / (4.0 * d_eff_sq) + min(d_out * u, 0.5 * r * math.sqrt(max(0.0, u)))
-
-    u_sw = min(L, max(0.0, L + 2.0 * d_out * d_out - 2.0 * d_out * math.sqrt(L + d_out * d_out)))
-    best = max(eval_u(0.0), eval_u(u_sw), eval_u(L))
-    if u_sw < L / 3.0:
-        l_32 = L * math.sqrt(L)
-        kappa = (d_out * math.sqrt(L)) / (4.0 * d_eff_sq)
-
-        def h(y: float) -> float:
-            om = 1.0 - y * y
-            return l_32 * (kappa * om * om + 0.5 * om * y)
-
-        def hp(y: float) -> float:
-            y2 = y * y
-            return l_32 * (-4.0 * kappa * y * (1.0 - y2) + 0.5 * (1.0 - 3.0 * y2))
-
-        lo = math.sqrt(max(0.0, u_sw / L))
-        hi = 1.0 / math.sqrt(3.0)
-        if hp(lo) > 0.0:
-            for _ in range(48):
-                mid = 0.5 * (lo + hi)
-                if hp(mid) > 0.0:
-                    lo = mid
-                else:
-                    hi = mid
-            best = max(best, h(lo) + max(0.0, hp(lo)) * (hi - lo))
-    return best
-
-
-def _gemm_hk_exact_compat(
-    m: float,
-    n: float,
-    k: float,
-    batch: float,
-    b_a: float,
-    b_b: float,
-    b_c: float,
-    fast_bytes: float,
-    *,
-    aliased_ab: bool = False,
-    output_materialized: bool = True,
-    g_a: bool = False,
-    g_b: bool = False,
-    a_param_fraction: float = 0.0,
-    b_param_fraction: float = 0.0,
-    backward: bool = False,
-) -> float:
-    desc_cls = getattr(_native_graph, "GemmDesc", None)
-    fn = getattr(_native_graph, "gemm_hk_exact", None)
-    if desc_cls is not None and fn is not None:
-        desc = desc_cls(
-            m=float(m),
-            n=float(n),
-            k=float(k),
-            batch=float(batch),
-            b_a=float(b_a),
-            b_b=float(b_b),
-            b_c=float(b_c),
-            aliased_ab=bool(aliased_ab),
-            output_materialized=bool(output_materialized),
-            g_a=bool(g_a),
-            g_b=bool(g_b),
-            a_param_fraction=float(a_param_fraction),
-            b_param_fraction=float(b_param_fraction),
-        )
-        return float(fn(desc, float(fast_bytes), 1.0, False, bool(backward)))
-    if m <= 0.0 or n <= 0.0 or k <= 0.0 or batch <= 0.0 or fast_bytes <= 0.0:
-        return 0.0
-    mult = (1.0 if (g_a or g_b) else 0.0) if (backward and aliased_ab) else (
-        (float(g_a) + float(g_b)) if backward else 1.0
-    )
-    if mult <= 0.0:
-        return 0.0
-    w_mul = mult * batch * m * n * k
-    b_prod = math.sqrt(max(b_a, 1e-12) * max(b_b, 1e-12) * max(b_c, 1e-12))
-    if aliased_ab and not backward:
-        f_max = (2.0 * math.sqrt(2.0) * (fast_bytes ** 1.5)) / (min(b_a, b_b) * math.sqrt(b_c))
-    else:
-        f_max = (fast_bytes ** 1.5) / b_prod
-    return max(0.0, 2.0 * fast_bytes * (math.ceil(w_mul / f_max) - 1.0)) if f_max > 0.0 else 0.0
-
-
-def _sdpa_compulsory_bwd(
-    batch: float,
-    h_q: float,
-    h_kv: float,
-    n_q: float,
-    n_k: float,
-    d_q: float,
-    d_v: float,
-    b_q: float,
-    b_k: float,
-    b_v: float,
-    b_o: float,
-    causal: bool,
-    bottom_right: bool,
-    g_q: bool,
-    g_k: bool,
-    g_v: bool,
-    *,
-    allow_saved_p: bool,
-) -> float:
-    if not (g_q or g_k or g_v):
-        return 0.0
-    pairs_ph, n_q_eff, n_k_eff = _sdpa_active_counts(n_q, n_k, causal, bottom_right)
-    q_writes = batch * (
-        (h_q * n_q * d_q * b_q if g_q else 0.0)
-        + (h_kv * n_k * d_q * b_k if g_k else 0.0)
-        + (h_kv * n_k * d_v * b_v if g_v else 0.0)
-    )
-    need_v = 1.0 if (g_q or g_k) else 0.0
-    q_read_remat = batch * (
-        h_q * n_q_eff * (d_q * b_q + d_v * b_o)
-        + h_kv * n_k_eff * (d_q * b_k + need_v * d_v * b_v)
-    )
-    if not allow_saved_p:
-        return q_writes + q_read_remat
-    b_min = min(b_q, b_k, b_v, b_o)
-    n_pairs = batch * h_q * pairs_ph
-    q_read_saved = n_pairs * b_min + batch * (
-        h_q * n_q_eff * (d_v * b_o + (d_q * b_q if g_k else 0.0))
-        + h_kv * n_k_eff * (need_v * d_v * b_v + (d_q * b_k if g_q else 0.0))
-    )
-    return q_writes + min(q_read_remat, q_read_saved)
-
-
-def _sdpa_io_exact_compat(
-    batch: float,
-    h_q: float,
-    h_kv: float,
-    n_q: float,
-    n_k: float,
-    d_q: float,
-    d_v: float,
-    b_q: float,
-    b_k: float,
-    b_v: float,
-    b_o: float,
-    fast_bytes: float,
-    *,
-    causal: bool = False,
-    bottom_right: bool = False,
-    g_q: bool = True,
-    g_k: bool = True,
-    g_v: bool = True,
-    backward: bool = False,
-    allow_saved_p: bool = False,
-) -> float:
-    desc_cls = getattr(_native_graph, "SdpaDesc", None)
-    fn_fwd = getattr(_native_graph, "sdpa_io_fwd_exact", None)
-    fn_bwd = getattr(_native_graph, "sdpa_io_bwd_exact", None)
-    if desc_cls is not None and fn_fwd is not None and fn_bwd is not None:
-        desc = desc_cls(
-            batch=float(batch),
-            h_q=float(h_q),
-            h_kv=float(h_kv),
-            n_q=float(n_q),
-            n_k=float(n_k),
-            d_q=float(d_q),
-            d_v=float(d_v),
-            b_q=float(b_q),
-            b_k=float(b_k),
-            b_v=float(b_v),
-            b_o=float(b_o),
-            causal=bool(causal),
-            bottom_right=bool(bottom_right),
-            g_q=bool(g_q),
-            g_k=bool(g_k),
-            g_v=bool(g_v),
-            allow_saved_p=bool(allow_saved_p),
-        )
-        if backward:
-            return float(fn_bwd(desc, float(fast_bytes), 1.0, False, bool(allow_saved_p)))
-        return float(fn_fwd(desc, float(fast_bytes), 1.0, False))
-
-    pairs_ph, n_q_eff, n_k_eff = _sdpa_active_counts(n_q, n_k, causal, bottom_right)
-    if not backward:
-        q_comp = batch * (
-            h_q * (n_q_eff * d_q * b_q + n_q * d_v * b_o)
-            + h_kv * n_k_eff * (d_q * b_k + d_v * b_v)
-        )
-        if fast_bytes <= 0.0:
-            return q_comp
-        b = min(b_q, b_k, b_v, b_o)
-        m_w = fast_bytes / max(b, 1e-12)
-        d_eff_sq = (d_q + d_v) ** 2 if d_v <= d_q else 4.0 * d_q * d_v
-        w_val = batch * h_q * pairs_ph * d_v
-        best = 0.0
-        for s in (m_w, 2.0 * m_w):
-            f_seg = _sdpa_f_seg_py(m_w + s, d_v, d_eff_sq)
-            if f_seg > 0.0:
-                best = max(best, b * s * (math.ceil(w_val / f_seg) - 1.0))
-        return max(q_comp, best)
-
-    if not (g_q or g_k or g_v):
-        return 0.0
-    q_comp = _sdpa_compulsory_bwd(
-        batch, h_q, h_kv, n_q, n_k, d_q, d_v, b_q, b_k, b_v, b_o,
-        causal, bottom_right, g_q, g_k, g_v, allow_saved_p=allow_saved_p,
-    )
-    if fast_bytes <= 0.0:
-        return q_comp
-    b = min(b_q, b_k, b_v, b_o)
-    m_w = fast_bytes / max(b, 1e-12)
-    d_out = (d_v if g_v else 0.0) + (float(g_q) + float(g_k)) * d_q
-    d_q_bwd = (1.0 + float(g_q)) * d_q + d_v
-    d_k_bwd = (1.0 + float(g_k)) * d_q + (float(g_q or g_k) + float(g_v)) * d_v
-    d_dv_sq = (d_q + d_v) ** 2 if d_v <= d_q else 4.0 * d_q * d_v
-    if g_q and g_k and g_v:
-        d_eff_sq = min(d_q_bwd * d_k_bwd, (2.0 * d_q + d_v) ** 2 + d_dv_sq)
-    elif (g_q != g_k) and g_v:
-        d_eff_sq = min(d_q_bwd * d_k_bwd, (2.0 * d_q + d_v) * (d_q + d_v) + d_dv_sq)
-    elif g_q or g_k:
-        d_eff_sq = d_q_bwd * d_k_bwd
-    else:
-        d_eff_sq = d_dv_sq
-    w_out = batch * h_q * pairs_ph * d_out
-    best = 0.0
-    for s in (m_w, 2.0 * m_w):
-        f_seg = _sdpa_f_seg_py(m_w + s, d_out, d_eff_sq)
-        if f_seg > 0.0:
-            best = max(best, b * s * (math.ceil(w_out / f_seg) - 1.0))
-    return max(q_comp, best)
 
 
 def _attention(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
@@ -294,11 +41,12 @@ def _attention(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
     b_k = float(kt.element_size())
     b_v = float(vt.element_size())
     b_o = float(ot.element_size())
-    attn_mask_t = kwargs.get("attn_mask", kwargs.get("attn_bias"))
-    if attn_mask_t is None and len(args) > 3 and torch.is_tensor(args[3]):
-        attn_mask_t = args[3]
-    has_attn_mask = attn_mask_t is not None
-    attn_mask_bytes = torch_meter._tensor_nbytes(attn_mask_t) if torch.is_tensor(attn_mask_t) else 0
+    mask: object = kwargs.get("attn_mask", kwargs.get("attn_bias"))
+    if mask is None and len(args) > 3 and torch.is_tensor(args[3]):
+        mask = args[3]
+    has_attn_mask: bool = mask is not None
+    attn_mask_t: torch.Tensor | None = mask if isinstance(mask, torch.Tensor) else None
+    attn_mask_bytes: int = torch_meter._tensor_nbytes(attn_mask_t) if attn_mask_t is not None else 0
     is_causal = bool(kwargs.get("is_causal", False))
     if not is_causal:
         for a_pos in (5, 4, 6):
@@ -312,12 +60,12 @@ def _attention(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
                 dropout_p = float(args[a_pos])
                 break
     scale_val = kwargs.get("scale", None)
-    attn_mask_is_float = bool(torch.is_tensor(attn_mask_t) and attn_mask_t.is_floating_point())
-    attn_mask_is_bool = bool(torch.is_tensor(attn_mask_t) and attn_mask_t.dtype == torch.bool)
+    attn_mask_is_float: bool = bool(attn_mask_t is not None and attn_mask_t.is_floating_point())
+    attn_mask_is_bool: bool = bool(attn_mask_t is not None and attn_mask_t.dtype == torch.bool)
     attn_mask_cg = bool(
         eff_grad_active
         and attn_mask_is_float
-        and torch.is_tensor(attn_mask_t)
+        and attn_mask_t is not None
         and trace._tensor_carries_grad.get(id(attn_mask_t), False)
     )
     g_q = bool(op_cg_eff[0]) if len(op_cg_eff) >= 1 else False
@@ -346,7 +94,7 @@ def _attention(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
             "attn_mask_is_bool": attn_mask_is_bool,
             "attn_mask_carries_grad": attn_mask_cg,
             "attn_mask_shape": tuple(int(s) for s in attn_mask_t.shape)
-            if torch.is_tensor(attn_mask_t)
+            if attn_mask_t is not None
             else (),
             "q_carries_grad": g_q,
             "k_carries_grad": g_k,
@@ -372,36 +120,17 @@ def _attention(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
     node.requires_grad_in = any_qkv_grad
     node.W_bwd_dx = trace._sdpa_backward_ratio * node.W_fwd if any_qkv_grad else 0.0
     node.W_bwd_dw = 0.0
-    node.Q_hk_fwd = max(
-        node.Q_fwd,
-        _sdpa_io_exact_compat(
-            bsz_sdpa, h_q, eff_h_kv, n_q, n_kv, d_qk, d_v, b_q, b_k, b_v, b_o,
-            trace.sm_sram_bytes,
-            causal=is_causal,
-            bottom_right=False,
-            backward=False,
-        ),
+    # The observed attention and analytical recipes use the same contraction
+    # descriptor. P can be retained for the store variant only.
+    desc: _native_graph.SdpaDesc = _native_graph.SdpaDesc(
+        bsz_sdpa, h_q, eff_h_kv, n_q, n_kv, d_qk, d_v, b_q, b_k, b_v, b_o,
+        causal=is_causal, g_q=g_q, g_k=g_k, g_v=g_v,
     )
+    node.Q_hk_fwd = max(node.Q_fwd, _native_graph.sdpa_io_fwd_exact(desc, trace.sm_sram_bytes))
     if any_qkv_grad:
-        node.Q_bwd_remat = _sdpa_compulsory_bwd(
-            bsz_sdpa, h_q, eff_h_kv, n_q, n_kv, d_qk, d_v, b_q, b_k, b_v, b_o,
-            is_causal, False, g_q, g_k, g_v, allow_saved_p=False,
-        )
-        node.Q_bwd_store = _sdpa_compulsory_bwd(
-            bsz_sdpa, h_q, eff_h_kv, n_q, n_kv, d_qk, d_v, b_q, b_k, b_v, b_o,
-            is_causal, False, g_q, g_k, g_v, allow_saved_p=True,
-        )
-        node.Q_hk_bwd = _sdpa_io_exact_compat(
-            bsz_sdpa, h_q, eff_h_kv, n_q, n_kv, d_qk, d_v, b_q, b_k, b_v, b_o,
-            trace.sm_sram_bytes,
-            causal=is_causal,
-            bottom_right=False,
-            g_q=g_q,
-            g_k=g_k,
-            g_v=g_v,
-            backward=True,
-            allow_saved_p=False,
-        )
+        node.Q_bwd_remat = _native_graph.sdpa_compulsory_bwd(desc)
+        node.Q_bwd_store = _native_graph.sdpa_compulsory_bwd(desc, allow_saved_p=True)
+        node.Q_hk_bwd = _native_graph.sdpa_io_bwd_exact(desc, trace.sm_sram_bytes)
         node.tau_bwd = 1.0
     else:
         node.Q_bwd_remat = 0.0
@@ -623,19 +352,12 @@ def _contraction(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
     node_attrs["g_a"] = g_a
     node_attrs["g_b"] = g_b
 
-    node.Q_hk_fwd = max(
-        node.Q_fwd,
-        _gemm_hk_exact_compat(
-            m, n, k, batch, b_a, b_b, b_c, trace.sm_sram_bytes,
-            aliased_ab=aliased_ab,
-            output_materialized=True,
-            g_a=g_a,
-            g_b=g_b,
-            a_param_fraction=a_param_frac,
-            b_param_fraction=b_param_frac,
-            backward=False,
-        ),
+    desc: _native_graph.GemmDesc = _native_graph.GemmDesc(
+        m, n, k, batch, b_a, b_b, b_c,
+        aliased_ab=aliased_ab, g_a=g_a, g_b=g_b,
+        a_param_fraction=a_param_frac, b_param_fraction=b_param_frac,
     )
+    node.Q_hk_fwd = max(node.Q_fwd, _native_graph.gemm_hk_exact(desc, trace.sm_sram_bytes))
 
     has_any_bwd = bool(g_a or g_b or bias_grad_b > 0.0)
     if not has_any_bwd:
@@ -655,16 +377,7 @@ def _contraction(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
         else:
             q_remat = q_c + (q_a if g_a else 0.0) + (q_b if g_b else 0.0) + bias_grad_b
             q_store = q_remat + (q_b if g_a else 0.0) + (q_a if g_b else 0.0)
-        hk_bwd = _gemm_hk_exact_compat(
-            m, n, k, batch, b_a, b_b, b_c, trace.sm_sram_bytes,
-            aliased_ab=aliased_ab,
-            output_materialized=True,
-            g_a=g_a,
-            g_b=g_b,
-            a_param_fraction=a_param_frac,
-            b_param_fraction=b_param_frac,
-            backward=True,
-        )
+        hk_bwd: float = _native_graph.gemm_hk_exact(desc, trace.sm_sram_bytes, backward=True)
         node.Q_bwd_remat = q_remat
         node.Q_bwd_store = q_store
         node.Q_hk_bwd = max(q_store, hk_bwd)

@@ -51,10 +51,17 @@ Model::study_with_tokens(
 ) const {
     if (const auto* d = decoder())
         return deployment::Study{
-            d->shape.architecture(), costs, scenario, std::move(policy), new_tokens
+            d->shape.architecture(),
+            costs,
+            scenario,
+            std::move(policy),
+            new_tokens
         };
     return deployment::TensorStudy{
-        std::get<performance::TensorProgram>(body_), scenario, std::move(policy), new_tokens
+        std::get<performance::TensorProgram>(body_),
+        scenario,
+        std::move(policy),
+        new_tokens
     };
 }
 
@@ -84,33 +91,35 @@ Model::fit(
     std::span<const Target> comparisons
 ) const {
     using namespace deployment;
-    const auto bind = [&](const Target& target, Encoding encoding) {
-        return offer(
-            target.constraints,
-            std::move(encoding),
-            target.devices,
-            target.hourly_usd,
-            builtin_reserve_gib()
-        );
-    };
-    const auto quoted = [&](const Target& target) {
-        return bind(target, builtin_encoding(target.constraints, format));
-    };
-    const Offer selected = quoted(primary);
-    std::vector<Offer> formats, others;
-    for (const Encoding& encoding : builtin_sweep())
-        formats.push_back(bind(primary, encoding));
+    std::vector<Offer> others;
+    others.reserve(comparisons.size());
     for (const Target& other : comparisons)
-        others.push_back(quoted(other));
-    const DecoderIR* d = decoder();
-    const auto costs = d ? builtin_costs(d->shape) : inference::Coefficients{};
-    Recommendation plan = std::visit(
-        [&](const auto& query) { return query.fit(selected, formats, others); },
-        study(costs, scenario, builtin_policy())
-    );
-    std::optional<LaunchPlan> launch;
-    if (d)
-        launch = builtin_launch(d->shape, primary.constraints.profile(), scenario, selected, plan);
-    return {std::move(plan), std::move(launch), primary.constraints.revision(), kind()};
+        others.push_back(offer(
+            other.constraints,
+            builtin_encoding(other.constraints, format),
+            other.devices,
+            other.hourly_usd,
+            builtin_reserve_gib()
+        ));
+    const auto& machine = primary.constraints;
+    if (const DecoderIR* d = decoder()) {
+        auto result =
+            fit_decoder(machine, *d, primary.devices, format, primary.hourly_usd, scenario, others);
+        return {
+            std::move(result.recommendation),
+            std::move(result.launch),
+            machine.revision(),
+            kind()
+        };
+    }
+    const auto offers =
+        builtin_offers(machine, nullptr, primary.devices, format, primary.hourly_usd);
+    const auto query = study({}, scenario, builtin_policy());
+    return {
+        std::get<TensorStudy>(query).fit(offers.primary, offers.sweep, others),
+        std::nullopt,
+        machine.revision(),
+        kind()
+    };
 }
 } // namespace proofline::application::serving

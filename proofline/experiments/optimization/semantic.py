@@ -9,9 +9,11 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from proofline.compiler.optimization_input import OptimizationInput
 from proofline.experiments.optimization.memory import _estimate_dag_peak_mem_mb
 from proofline.experiments.optimization.runtime import _strict_int
 from proofline.graph.ir import ComputeDAG
+from proofline.graph.semantic import read_dag
 from proofline.graph.stage_checks import check_dag
 from proofline.graph.trace import require_complete_report
 from proofline.hardware.devices import GPU, _dtype_key
@@ -58,7 +60,7 @@ class Invocation:
     ) -> dict[str, Any]:
         """Compare call boundaries, including cached inputs and the actual logits extent."""
         from proofline.graph.semantic import dimensions
-        from proofline.hardware.formats import NumericFormat, format_spec
+        from proofline.hardware.formats import NumericFormat, format_spec, trace_format
 
         if ports is None:
             # A reload needs only the public ports. Ranking reuses the already
@@ -77,7 +79,7 @@ class Invocation:
             return [
                 {
                     "shape": list(value["shape"]),
-                    "dtype": _dtype_key(value.get("dtype") or default),
+                    "dtype": trace_format(value["dtype"]) if value.get("dtype") else _dtype_key(default),
                 }
                 for value in values
             ]
@@ -98,7 +100,7 @@ class Invocation:
         dtype: str,
         eval_mode: bool,
     ) -> dict[str, Any]:
-        dag: ComputeDAG = subject.dag(dtype, training=not eval_mode, **self.options())
+        dag: ComputeDAG = read_dag(subject, dtype, training=not eval_mode, **self.options())
         _, report = check_dag(dag, gpu, dtype=dtype, include_dequant=True)
         require_complete_report(report)
         report.update(
@@ -118,24 +120,26 @@ class Invocation:
 
     def plan(
         self,
-        subject: SemanticInput,
+        source: OptimizationInput,
         gpu: GPU,
         dtype: str,
         eval_mode: bool,
         *,
+        include_source_plan: bool = False,
         memory_budget_mb: float | None = None,
         max_regs_per_thread: int | None = None,
     ) -> dict[str, Any]:
-        from proofline.compiler.semantic import optimize_ir
+        from proofline.experiments.autoloop import optimize_module
 
         options: dict[str, Any] = self.options()
         if max_regs_per_thread is not None:
             options["max_regs_per_thread"] = max_regs_per_thread
         if not eval_mode and memory_budget_mb is not None:
             options["memory_budget_mb"] = memory_budget_mb
-        return optimize_ir(
-            subject,
-            target=gpu.constraint_ir(),
+        return optimize_module(
+            source,
+            gpu=gpu.constraint_ir(),
+            include_source_plan=include_source_plan,
             dtype=dtype,
             depth="kernel",
             eval_mode=eval_mode,
@@ -267,7 +271,7 @@ def external_pair(
         "dtype": dtype,
     }
     inputs: list[Any] = [
-        item["shape"] for item in baseline["workload_identity"]["inputs"]
+        item["shape"] for item in baseline.get("semantic_interface", baseline["workload_identity"])["inputs"]
     ]
     for side in ("baseline", "candidate"):
         run: Any = report.get(side)

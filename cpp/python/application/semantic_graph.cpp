@@ -1,6 +1,7 @@
 #include "proofline/application/semantic_graph.hpp"
 #include "application/source_exchange.hpp"
 #include "application/source_options.hpp"
+#include "performance/contraction.hpp"
 
 #include <array>
 #include <pybind11/stl.h>
@@ -131,47 +132,6 @@ report(const TensorInvocation& data, Layout layout = {}) {
 }
 
 py::dict
-attributes(const graph::Contraction& contraction) {
-    if (const auto* g = std::get_if<graph::GemmDesc>(&contraction))
-        return py::dict(
-            "m"_a = g->m,
-            "n"_a = g->n,
-            "k"_a = g->k,
-            "batch"_a = g->batch,
-            "b_a"_a = g->b_a,
-            "b_b"_a = g->b_b,
-            "b_c"_a = g->b_c,
-            "g_a"_a = g->g_a,
-            "g_b"_a = g->g_b,
-            "aliased_ab"_a = g->aliased_ab,
-            "a_param_fraction"_a = g->a_param_fraction,
-            "b_param_fraction"_a = g->b_param_fraction
-        );
-    if (const auto* a = std::get_if<graph::SdpaDesc>(&contraction))
-        return py::dict(
-            "batch"_a = a->batch,
-            "h_q"_a = a->h_q,
-            "h_kv"_a = a->h_kv,
-            "b_heads"_a = a->batch * a->h_q,
-            "n_q"_a = a->n_q,
-            "n_kv"_a = a->n_k,
-            "d_qk"_a = a->d_q,
-            "d_head"_a = a->d_q,
-            "d_v"_a = a->d_v,
-            "b_q"_a = a->b_q,
-            "b_k"_a = a->b_k,
-            "b_v"_a = a->b_v,
-            "b_o"_a = a->b_o,
-            "is_causal"_a = a->causal,
-            "bottom_right"_a = a->bottom_right,
-            "q_carries_grad"_a = a->g_q,
-            "k_carries_grad"_a = a->g_k,
-            "v_carries_grad"_a = a->g_v
-        );
-    return {};
-}
-
-py::dict
 project(
     const Program& model,
     const Dimensions& dimensions,
@@ -199,7 +159,14 @@ project(
           "mutated_external_node_ids",
           "eval_mode",
           "enable_grad",
-          "input_grad_policy"}) {
+          "input_grad_policy",
+          "input_count",
+          "input_gradient_flags",
+          "state_manifest",
+          "batch_size",
+          "n_view_ops",
+          "model_outputs",
+          "semantic_interface"}) {
         const auto it = model.trace().find(std::string("trace.") + key);
         if (it != model.trace().end())
             trace[key] = it->second;
@@ -250,7 +217,7 @@ project(
                 "tau_bwd"_a = c.gradient_steps,
                 "requires_grad_in"_a = c.gradient_input,
                 "requires_grad_param"_a = c.gradient_parameter,
-                "attrs"_a = attributes(c.contraction)
+                "attrs"_a = contraction_attributes(c.contraction)
             )
         );
     }
@@ -296,6 +263,16 @@ bind_semantic_graph(py::module_& module) {
             py::gil_scoped_release release;
             return Program(program, args.request.link);
         }))
+        .def_static(
+            "from_trace",
+            [](py::object trace) {
+                // Enter the same source dialect as a saved observation, without
+                // allocating Python document rows or a serialized image first.
+                auto program = source::read_trace(std::move(trace));
+                py::gil_scoped_release release;
+                return Program(program);
+            }
+        )
         .def_property_readonly("name", &Program::name)
         .def_property_readonly(
             "inferred_inputs",

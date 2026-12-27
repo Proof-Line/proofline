@@ -724,6 +724,12 @@ Options::Options(const py::dict& args, const app::Image* image)
         request.link.members = input_types(args["members"], true);
     if (args.contains("bindings"))
         bind_dimensions(request, args["bindings"]);
+    if (args.contains("rewrite_policy"))
+        request.policy = option<transformation::rewrites::RewritePolicy>(args, "rewrite_policy");
+    const auto chain = option<std::string>(args, "chain_objective", "target");
+    if (chain != "target" && chain != "work")
+        throw std::invalid_argument("Expected chain_objective='target' or 'work'");
+    products.objective = chain == "work" ? app::ChainObjective::Work : app::ChainObjective::Target;
     const std::string numerics = option<std::string>(args, "semantics", "exact");
     if (numerics == "algebraic")
         request.policy.numerics = Numerics::Algebraic;

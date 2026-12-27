@@ -1,5 +1,6 @@
 #include "constraint_wire.hpp"
 #include "instruction.hpp"
+#include "proofline/resources/residual.hpp"
 #include "residency.hpp"
 
 namespace proofline::bindings {
@@ -73,6 +74,45 @@ bind_constraints(py::module_& module) {
         "ConstraintIR",
         "Immutable physical environment for compilation."
     )
+        .def(
+            "residual",
+            [](const ConstraintIR& base,
+               double tensor,
+               double scalar,
+               double special,
+               double memory,
+               double cache,
+               double host,
+               double occupied_bytes,
+               double minimum_bytes,
+               double fallback_host_bandwidth,
+               bool evict_cache) {
+                return residual(
+                    base,
+                    {tensor,
+                     scalar,
+                     special,
+                     memory,
+                     cache,
+                     host,
+                     occupied_bytes,
+                     minimum_bytes,
+                     fallback_host_bandwidth,
+                     evict_cache}
+                );
+            },
+            py::kw_only(),
+            py::arg("tensor"),
+            py::arg("scalar"),
+            py::arg("special"),
+            py::arg("memory"),
+            py::arg("cache"),
+            py::arg("host"),
+            py::arg("occupied_bytes"),
+            py::arg("minimum_bytes"),
+            py::arg("fallback_host_bandwidth"),
+            py::arg("evict_cache")
+        )
         .def_property_readonly("profile", &ConstraintIR::profile)
         .def_property_readonly(
             "architecture",

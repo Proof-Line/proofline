@@ -21,6 +21,9 @@ main() {
     assert(first.cache_hits[1] == 8 && first.max_reuse == 2);
     assert(first.unique_parameters == 24 && first.external_inputs.at(7) == 24);
     assert(first.traffic[0] == 24 && first.traffic[1] == 40 && first.peak_activations == 24);
+    const StageBreakdown detailed = stage_breakdown(views, outputs);
+    assert(detailed.parameter_reads == std::vector<ByteCount>({16, 16}));
+    assert(detailed.traffic == first.traffic && detailed.cache_hits == first.cache_hits);
     const std::array strided{
         StageRead{0, 4, OperandRead{7, 32, {}, true, {}, 42}},
         StageRead{0, 10, {}},

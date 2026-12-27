@@ -34,7 +34,12 @@ from proofline.commands.mcp.schema import (
     _ns,
     _s,
 )
-from proofline.config import effective_settings, use_config
+from proofline.commands.optimization import (
+    _baseline_spec_source_sha256,
+    evaluate_trial,
+    prepare_baseline,
+)
+from proofline.config import effective_settings
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -294,16 +299,12 @@ def _baseline(args: dict[str, Any], dtype: str) -> tuple[str, Any, Any, Workload
     if args.keys() & axes.keys():
         raise ValueError("Workload axes require a semantic baseline")
 
-    from proofline.cli import _instantiate_model, parse_input_spec
-
-    base_spec: str = _req_nonempty_str(args, "baseline")
-    inp: Any = parse_input_spec(_req_nonempty_str(args, "input_spec"), default_dtype=dtype)
-    label, model = _instantiate_model(base_spec, meta_init=True)
-    return label, model, inp, axes
+    return (*prepare_baseline(
+        _req_nonempty_str(args, "baseline"), _req_nonempty_str(args, "input_spec"), dtype,
+    ), axes)
 
 
 def _session_init(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
-    from proofline.commands.verbs.autoloop import _baseline_spec_source_sha256
     from proofline.experiments.autoloop import OptimizationSession
 
     policy: dict[str, Any] = effective_settings("autoloop")
@@ -471,13 +472,7 @@ def _diagnose(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any
 
 
 def _session_eval(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.verbs.autoloop import _baseline_spec_source_sha256
-    from proofline.commands.verbs.random_state import (
-        _isolated_rng_context_for_autoloop,
-        _seed_all_rngs_for_init,
-    )
     from proofline.experiments.autoloop import OptimizationSession
-    from proofline.hardware.constraints import host_configuration
 
     policy: dict[str, Any] = effective_settings("autoloop")
     # session_eval
@@ -519,70 +514,32 @@ def _session_eval(args: dict[str, Any]) -> dict[str, Any]:
     req_dtype = _req_nonempty_str(args, "dtype") if "dtype" in args else None
     req_em = _req_strict_bool(args, "eval_mode", True) if "eval_mode" in args else None
     sess: OptimizationSession = OptimizationSession.load(sp)
-    target: GPU = sess._gpu(override)
-    sess_dtype = str(sess.state["config"]["dtype"])
-    sess_eval_mode = bool(sess.state["config"]["eval_mode"])
-    if req_em is not None and req_em is not sess_eval_mode:
-        raise ValueError(
-            f"session_eval eval_mode={req_em!r} conflicts with session eval_mode={sess_eval_mode!r}"
-        )
-    with use_config(host_configuration(target)):
-        if req_dtype is not None:
-            env: ConstraintIR = target.constraint_ir()
-            if env.canonical_format(req_dtype) != env.canonical_format(sess_dtype):
-                raise ValueError(f"session_eval dtype {req_dtype!r} conflicts with session dtype {sess_dtype!r}")
-        cmod: Any
-        bmod: Any
-        inp: Any
-        if trial is not None:
-            baseline: SemanticInput | None = sess.semantic_baseline
-            if baseline is None:
-                raise ValueError("Semantic candidate requires an IR session")
-            fields: dict[str, Any] = baseline.options
-            fields.update({key: args[key] for key in fields if key in args})
-            cmod = trial.bind(**fields)
-            bmod = inp = None
-        else:
-            from proofline.cli import _instantiate_model, parse_input_spec
-
-            with _isolated_rng_context_for_autoloop(seed_raw):
-                inp = parse_input_spec(inp_s, default_dtype=sess_dtype)
-                _seed_all_rngs_for_init(seed_raw)
-                _lb, bmod = _instantiate_model(base_spec, meta_init=False)
-                sess_base_lbl: str = str(sess.state["baseline"].get("label") or "")
-                if sess_base_lbl and _lb != sess_base_lbl:
-                    raise ValueError(
-                        f"session_eval baseline {_lb!r} conflicts with persisted session baseline {sess_base_lbl!r}"
-                    )
-                _seed_all_rngs_for_init(seed_raw)
-                _lc, cmod = _instantiate_model(cand_spec, meta_init=False)
-        return sess.evaluate_candidate(
-            cid,
-            cmod,
-            baseline_model=bmod,
-            example_input=inp,
-            project_root=_opt_nonempty_str(args, "project_root"),
-            candidate_root=_opt_nonempty_str(args, "candidate_root"),
-            factory=_opt_nonempty_str(args, "factory"),
-            candidate_factory=_opt_nonempty_str(args, "candidate_factory"),
-            plan_only=_req_strict_bool(args, "plan_only", False),
-            backend=backend_v,
-            warmup=warmup_v,
-            iters=iters_v,
-            flush_l2=flush_l2_v,
-            allow_shared_gpu=allow_shared_v,
-            check_parity=check_parity_v,
-            seed=seed_raw,
-            ptx_source=ptx_s,
-            ptxas_log=ptxas_s,
-            ncu_csv=ncu_v,
-            sass_dump=sass_v,
-            inductor_cache=ind_c,
-            notes=notes_val,
-            force_skip_prune=skip_prune_v,
-            gpu_override=target,
-            baseline_source_sha256=None if trial is not None else _baseline_spec_source_sha256(base_spec),
-        )
+    return evaluate_trial(
+        sess, cid, trial if trial is not None else cand_spec,
+        baseline=base_spec if trial is None else None,
+        input_spec=inp_s if trial is None else None,
+        linkage=set(args),
+        gpu_override=override, dtype=req_dtype, eval_mode=req_em,
+        project_root=_opt_nonempty_str(args, "project_root"),
+        candidate_root=_opt_nonempty_str(args, "candidate_root"),
+        factory=_opt_nonempty_str(args, "factory"),
+        candidate_factory=_opt_nonempty_str(args, "candidate_factory"),
+        plan_only=_req_strict_bool(args, "plan_only", False),
+        backend=backend_v,
+        warmup=warmup_v,
+        iters=iters_v,
+        flush_l2=flush_l2_v,
+        allow_shared_gpu=allow_shared_v,
+        check_parity=check_parity_v,
+        seed=seed_raw,
+        ptx_source=ptx_s,
+        ptxas_log=ptxas_s,
+        ncu_csv=ncu_v,
+        sass_dump=sass_v,
+        inductor_cache=ind_c,
+        notes=notes_val,
+        force_skip_prune=skip_prune_v,
+    )
 
 
 def _fresh(

@@ -1,5 +1,7 @@
+from collections.abc import Sequence
+
+from . import constraints as _constraints
 from . import (
-    constraints,
     encoding,
     inference,
     program,
@@ -31,7 +33,7 @@ class Projection:
     def constraints(self) -> list[program.Formula]: ...
     def fields(
         self,
-        target: constraints.ConstraintIR,
+        target: _constraints.ConstraintIR,
         count: int,
         price: float,
         fmt: encoding.Encoding,
@@ -41,5 +43,45 @@ class Projection:
     ) -> dict[str, float]: ...
 
 def machine_fields(
-    target: constraints.ConstraintIR, count: int, price: float, format: str, /
+    target: _constraints.ConstraintIR, count: int, price: float, format: str, /
 ) -> dict[str, float]: ...
+
+class Pricing:
+    def __init__(
+        self,
+        encoding: encoding.Encoding,
+        costs: inference.Coefficients,
+        routing: inference.Routing,
+        /,
+    ) -> None: ...
+
+class Offer:
+    def __init__(
+        self,
+        target: _constraints.ConstraintIR,
+        count: int,
+        price: float,
+        label: str,
+        precision: str | Pricing,
+        /,
+    ) -> None: ...
+
+class ResourceProgram:
+    def __init__(
+        self,
+        name: str,
+        case_fields: Sequence[str],
+        cases: Sequence[resource_study.NamedAxis],
+        inputs: Sequence[resource_study.NamedAxis],
+        definitions: Sequence[program.Formula],
+        requirements: Sequence[program.Formula],
+        resources: Sequence[program.Capacity],
+        stages: Sequence[resource_study.StudyStage],
+        metrics: Sequence[program.Formula],
+        constraints: Sequence[program.Formula],
+        objectives: Sequence[tuple[str, resource_study.Goal]],
+    ) -> None: ...
+
+def link(
+    body: ResourceProgram, offers: Sequence[Offer], projection: Projection | None, /
+) -> resource_study.ResourceStudy: ...

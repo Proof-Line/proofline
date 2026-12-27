@@ -205,3 +205,59 @@ def test_gguf_inline_advice_uses_saved_packing_after_source_removal(
     assert checked["prescriptions"] == advice["prescriptions"]
     assert advice["roofline_floor_ms"] == round(checked["TTFT_floor_s"] * 1000, 3)
     assert advice["workload_revision"] == checked["workload_revision"]
+
+
+def test_direct_file_and_replay_share_one_typed_projection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from proofline.compiler.advice import gguf as advisor
+    from proofline.graph import onnx
+    from proofline.host.interchange import interchange_input
+    from proofline.serving import gguf
+
+    target = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {"formats": {"w4a16": {"storage_bytes": 0.75, "aliases": ["compact"]}}}
+        },
+    )
+    model = tmp_path / "network.onnx"
+    model.write_bytes(_DYNAMIC)
+    subject = interchange_input(model)
+    typed = subject._interchange
+    assert isinstance(typed, onnx.OnnxGraph)
+    direct = onnx.analyze_onnx_file(model, target, dtype="compact", batch_override=3)
+    model.unlink()
+    replay = onnx.analyze_onnx_file(subject, target, dtype="compact", batch_override=3)
+    assert typed is subject._interchange
+    assert direct["Q_min_MB_raw"] == replay["Q_min_MB_raw"]
+    specialized = subject.bind(bindings={"B": 32})
+    assert specialized._interchange is not typed
+    assert onnx.inspect_onnx_file(specialized)["inputs"]["x"] == [32, 512]
+    assert onnx.inspect_onnx_file(subject)["inputs"]["x"] == [1, 512]
+
+    scans: list[Path] = []
+    scan = gguf.scan_gguf_file
+
+    def track(path: Path) -> tuple[Any, Any, Any]:
+        scans.append(Path(path))
+        return scan(path)
+
+    monkeypatch.setattr(gguf, "scan_gguf_file", track)
+    packed = tmp_path / "weights.gguf"
+    packed.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    direct_advice = advisor.advise_gguf_graph(packed, target, prompt_len=8, gen_len=16)
+    assert scans == [packed]
+    saved = interchange_input(packed)
+    packed.unlink()
+    assert scans == [packed, packed]
+    replay_advice = advisor.advise_gguf_graph(saved, target, prompt_len=8, gen_len=16)
+    assert direct_advice == replay_advice
+    assert (
+        gguf.analyze_gguf_generation(saved, target, kv_dtype="q4_0")["kv_bytes_per_elem"] == 18 / 32
+    )
+    header = gguf.inspect_gguf_header(saved)
+    assert header["path"] == str(packed)
+    header["d_model"] = 0
+    assert gguf.analyze_gguf_generation(saved, target)["model_info"]["d_model"] > 0
+    assert scans == [packed, packed]

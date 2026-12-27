@@ -221,6 +221,9 @@ def required_batches(search: Search, blocks: int, attention: bool) -> list[int]:
 def evaluate(
     target: Target, workload: Training | Generation, strategy: Strategy
 ) -> Estimate: ...
+def minimum_hbm_bytes(
+    target: Target, workload: Training, estimate: Estimate, minimum_io: float
+) -> float: ...
 def evaluate_generation(
     target: Target, workload: Generation, strategy: Strategy, precision: inference.Precision
 ) -> Estimate: ...

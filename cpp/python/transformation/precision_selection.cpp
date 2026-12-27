@@ -21,7 +21,7 @@ select(const std::vector<Rating>& input, const std::vector<double>& budgets) {
     return select_recipes(recipes, budgets);
 }
 
-PrecisionSession
+LinkedPrecisionSession
 start(
     const std::vector<Layer>& input,
     std::size_t recipe_count,
@@ -42,18 +42,18 @@ start(
         for (const Recipe& row : rows)
             layer.options.push_back(std::make_from_tuple<CalibratedRecipe>(row));
     }
-    std::vector<PrecisionEdge> edges;
+    std::optional<std::vector<PrecisionEdge>> edges;
     if (boundaries) {
-        edges.reserve(boundaries->size());
+        edges.emplace().reserve(boundaries->size());
         for (const auto& boundary : *boundaries)
-            edges.push_back(std::make_from_tuple<PrecisionEdge>(boundary));
+            edges->push_back(std::make_from_tuple<PrecisionEdge>(boundary));
     }
-    return PrecisionSession(
+    return LinkedPrecisionSession(
         std::move(layers),
         recipe_count,
         budgets,
         {buckets, bandwidth, cast_traffic_ratio, verify, tighten},
-        boundaries ? PrecisionSession::Edges{edges} : std::nullopt
+        std::move(edges)
     );
 }
 } // namespace
@@ -90,11 +90,11 @@ bind_precision_selection(py::module_& m) {
     py::class_<PrecisionTrial>(m, "PrecisionTrial")
         .def_readonly("id", &PrecisionTrial::id)
         .def_readonly("assignment", &PrecisionTrial::assignment);
-    py::class_<PrecisionSession>(m, "PrecisionSession")
-        .def("pending", &PrecisionSession::pending)
-        .def("observe", &PrecisionSession::observe, py::arg("trial"), py::arg("rms"))
-        .def_property_readonly("uniforms", &PrecisionSession::uniforms)
-        .def_property_readonly("allocations", &PrecisionSession::allocations);
+    py::class_<LinkedPrecisionSession>(m, "PrecisionSession")
+        .def("pending", &LinkedPrecisionSession::pending)
+        .def("observe", &LinkedPrecisionSession::observe, py::arg("trial"), py::arg("rms"))
+        .def_property_readonly("uniforms", &LinkedPrecisionSession::uniforms)
+        .def_property_readonly("allocations", &LinkedPrecisionSession::allocations);
     m.def(
         "start",
         &start,

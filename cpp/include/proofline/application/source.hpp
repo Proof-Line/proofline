@@ -89,6 +89,9 @@ struct Study {
     transformation::deploy::WorkloadPlans plans;
 };
 
+using transformation::rewrites::ChainObjective;
+using transformation::rewrites::ChainQuery;
+
 // A prepared revision borrows the ordered syntax trees. Keep both sides
 // of a deployment comparison, sharing the image and each distinct linkage.
 // Publication and conversion to caller-owned reports are per invocation.
@@ -111,11 +114,20 @@ public:
     [[nodiscard]] const Study& query(const Request&);
 
 private:
+    friend class AssessedRevision;
+    template <class Row>
+    const Study& lookup(const Request&, std::list<Row>&, ChainObjective);
+
     struct Answer {
         Request request;
         Study study;
 
         [[nodiscard]] bool supplies_link(const Request&) const;
+
+        [[nodiscard]] ChainQuery*
+        products() {
+            return nullptr;
+        }
     };
 
     std::span<const semantics::python::SourceFile> units_;
@@ -124,6 +136,38 @@ private:
     Image initial_;
     std::list<Answer> answers_;
     bool reused_query_{};
+};
+
+// Existing clients allocate Revision and destroy its Answer nodes inline.
+// Keep the extended answer type in a separate owner; both use one lookup.
+class AssessedRevision final : private Revision {
+public:
+    using Revision::reused_query;
+    using Revision::Revision;
+    [[nodiscard]] bool reuses_link(const Request&) const;
+
+    // Both views belong to the same entry and last until the next query.
+    struct Result {
+        const Study& study;
+        const ChainQuery& products;
+    };
+
+    [[nodiscard]] Result query(const Request&, ChainObjective);
+
+private:
+    struct Entry : Revision::Answer {
+        explicit Entry(const Request& value)
+            : Answer{value} {}
+
+        ChainQuery chains;
+
+        [[nodiscard]] ChainQuery*
+        products() {
+            return &chains;
+        }
+    };
+
+    std::list<Entry> entries_;
 };
 
 [[nodiscard]] Image compile(
@@ -146,5 +190,18 @@ private:
 );
 [[nodiscard]] Study
 study(Image image, const Request& request, std::span<const semantics::python::SourceFile> units);
+
+// Caller-owned sidecar: changing the objective is a query change, not a
+// new semantic image. Omit the sidecar through the original study overloads.
+[[nodiscard]] Study assess(Image, const Request&, ChainQuery*);
+[[nodiscard]] Study assess(
+    std::span<const semantics::python::SourceFile>,
+    std::vector<semantics::SourceMap>,
+    const Request&,
+    semantics::python::Exports,
+    ChainQuery*
+);
+[[nodiscard]] Study
+assess(Image, const Request&, std::span<const semantics::python::SourceFile>, ChainQuery*);
 
 } // namespace proofline::application::source

@@ -24,13 +24,15 @@ def description() -> dict[str, Any]:
     policy: dict[str, Any] = _policy()
     inline: dict[str, Any] = effective_settings("check")
     return {
-        "description": "Rank optimization actions and savings for a Semantic IR, PyTorch model or .gguf.",
+        "description": "Rank actions for a Semantic IR, PyTorch selector, decoder prompt or .gguf.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 **fields(),
                 **workload_fields("check", policy),
-                "input_spec": _ns("Required for PyTorch module targets (e.g. '1,256,512')"),
+                "input_spec": _ns(
+                    "PyTorch call signature; overrides a recipe's input (e.g. '1,256,512')"
+                ),
                 "gpu": _ns(default=policy["gpu"]),
                 "constraints": CONSTRAINTS,
                 "dtype": _ns(default=policy["dtype"]),
@@ -41,7 +43,6 @@ def description() -> dict[str, Any]:
             "then": {
                 "if": {"properties": {"target": {"pattern": r"\.[gG][gG][uU][fF]\s*$"}}},
                 "then": {"properties": {"include_backward": {"const": False}}},
-                "else": {"required": ["input_spec"]},
             },
             "else": {"properties": {key: _ns(default=inline[key]) for key in ("gpu", "dtype")}},
             **EXCLUSIVE_TARGET,
@@ -64,12 +65,6 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         policy,
         section="check",
     )
-    if (
-        isinstance(request.target, str)
-        and not request.target.lower().endswith(".gguf")
-        and not request.input_spec
-    ):
-        raise ValueError("'input_spec' is required for PyTorch advise targets")
     result: CheckResult = check(request)
     if result.advice is None:
         raise ValueError(

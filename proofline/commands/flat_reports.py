@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TextIO
 
 from proofline.commands.summaries import (
@@ -12,22 +13,35 @@ from proofline.commands.summaries import (
 )
 
 if TYPE_CHECKING:
+    from torch import nn
+
+    from proofline.graph.ir import ComputeDAG
     from proofline.graph.meta_inputs import TensorInputs
     from proofline.hardware.devices import GPU
+    from proofline.host.ir import SemanticInput
 
 
 Models = dict[str, Any]
 Report = dict[str, Any]
 
 
-def _microarch(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
-    from proofline.hardware.microarch import microarch_report
+@dataclass(frozen=True, slots=True)
+class _LiveCall:
+    """A fixed observation and the live capability for new shapes or timing."""
+
+    model: nn.Module
+    inputs: TensorInputs
+    subject: SemanticInput
+
+
+def _microarch(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> Report:
+    from proofline.hardware.microarch import evaluate_microarch_dag
 
     target_phase = "fwd" if a.phase in ("forward", "both") else "train"
     u_out = {}
     for mname, mod in models.items():
-        rep = microarch_report(
-            mod, input_spec, gpu=gpu, dtype=a.dtype, phase=target_phase, kv_cache_gb=a.kv_cache_gb
+        rep = evaluate_microarch_dag(
+            mod, gpu, dtype=a.dtype, phase=target_phase, kv_cache_gb=a.kv_cache_gb
         )
         u_out[mname] = rep
         if not a.json:
@@ -53,40 +67,49 @@ def _microarch(a: argparse.Namespace, models: Models, input_spec: TensorInputs, 
     return u_out
 
 
-def _formal(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
-    from proofline.graph import autodiff_bounds, formal_prover
+def _formal(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> Report:
+    from proofline.graph import formal_prover
+    from proofline.host.analysis import certificate_payload
 
     target_phase = "forward" if a.phase == "forward" else "train_store"
     z_out: dict[str, Any] = {}
-    for mname, mod in models.items():
-        dag = autodiff_bounds.dag_from_torch_module(mod, input_spec, dtype=a.dtype, gpu=gpu)
+    for mname, dag in models.items():
         z_entry: dict[str, Any] = {}
         if a.formal_z3:
             cert = formal_prover.prove_lower_bound_z3(dag, gpu, phase=target_phase)
-            z_entry["z3"] = cert
+            z_entry["z3"] = certificate_payload(cert)
             if not a.json:
                 print(
                     "[Z3] %-16s T_abs=%.2fus binding=%s proven=%s core=%s"
-                    % (mname, cert["T_abs_floor_us"], cert["binding"], cert["proven"], cert["unsat_core"])
+                    % (
+                        mname,
+                        cert["T_abs_floor_us"],
+                        cert["binding"],
+                        cert["proven"],
+                        cert["unsat_core"],
+                    )
                 )
         if a.emit_lean:
             out_p = a.emit_lean if len(models) == 1 else f"{a.emit_lean}.{mname}.lean"
-            lres = formal_prover.emit_lean4_certificate(dag, gpu, out_p, phase=target_phase, verify=True)
+            lres = formal_prover.emit_lean4_certificate(
+                dag, gpu, out_p, phase=target_phase, verify=True
+            )
             z_entry["lean"] = lres
             if not a.json:
                 print(
-                    "[Lean4] %-14s certified=%dns exit=%s" % (mname, lres["certified_ns"], lres["exit_code"])
+                    "[Lean4] %-14s certified=%dns exit=%s"
+                    % (mname, lres["certified_ns"], lres["exit_code"])
                 )
         z_out[mname] = z_entry
     return z_out
 
 
-def _precision_sweep(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _precision_sweep(a: argparse.Namespace, models: dict[str, SemanticInput], gpu: GPU) -> Report:
     from proofline.discovery.precision import precision_sweep, print_precision_sweep
 
     p_out = {}
     for mname, mod in models.items():
-        res_sw = precision_sweep(mod, input_spec, gpu)
+        res_sw = precision_sweep(mod, gpu=gpu)
         p_out[mname] = res_sw
         if not a.json:
             print_precision_sweep(
@@ -95,15 +118,14 @@ def _precision_sweep(a: argparse.Namespace, models: Models, input_spec: TensorIn
     return p_out
 
 
-def _rewrite_opt(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
-    from proofline.graph import autodiff_bounds, formal_prover
+def _rewrite_opt(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> Report:
+    from proofline.graph import formal_prover
 
     target_phase = "fwd" if a.phase == "forward" else "train"
     r_out = {}
-    for mname, mod in models.items():
-        dag = autodiff_bounds.dag_from_torch_module(mod, input_spec, dtype=a.dtype, gpu=gpu)
+    for mname, dag in models.items():
         rcert = formal_prover.prove_rewrite_family_z3(dag, gpu, phase=target_phase)
-        r_out[mname] = rcert
+        r_out[mname] = {**rcert, "certificate": asdict(rcert["certificate"])}
         if not a.json:
             print(
                 "\n[RewriteOpt] %-14s T_base=%.2fus -> T_rewrite=%.2fus (%.2fx) proven=%s groups=%d"
@@ -124,13 +146,13 @@ def _rewrite_opt(a: argparse.Namespace, models: Models, input_spec: TensorInputs
     return r_out
 
 
-def _canonical(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _canonical(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> Report:
     from proofline.compiler.canonical import canonical_report
 
     target_phase = "forward" if a.phase in ("forward", "both") else "train"
     c_out = {}
     for mname, mod in models.items():
-        crep = canonical_report(mod, input_spec, gpu=gpu, dtype=a.dtype, phase=target_phase)
+        crep = canonical_report(mod, None, gpu=gpu, dtype=a.dtype, phase=target_phase)
         c_clean = {k: v for k, v in crep.items() if k != "canonical_dag"}
         if not a.json:
             print(
@@ -151,8 +173,10 @@ def _canonical(a: argparse.Namespace, models: Models, input_spec: TensorInputs, 
         if a.formal_z3:
             from proofline.graph import formal_prover
 
-            cz3 = formal_prover.prove_canonical_bound_z3(crep["canonical_dag"], gpu, phase=target_phase)
-            c_clean["z3"] = cz3
+            cz3 = formal_prover.prove_canonical_bound_z3(
+                crep["canonical_dag"], gpu, phase=target_phase
+            )
+            c_clean["z3"] = {k: v for k, v in cz3.items() if k != "canonical_dag"}
             if not a.json:
                 print(
                     "  [Canonical Z3] T_abs*=%.2fus proven=%s core=%s"
@@ -161,7 +185,11 @@ def _canonical(a: argparse.Namespace, models: Models, input_spec: TensorInputs, 
         if a.emit_canonical_lean:
             from proofline.graph import formal_prover
 
-            out_p = a.emit_canonical_lean if len(models) == 1 else f"{a.emit_canonical_lean}.{mname}.lean"
+            out_p = (
+                a.emit_canonical_lean
+                if len(models) == 1
+                else f"{a.emit_canonical_lean}.{mname}.lean"
+            )
             clres = formal_prover.emit_canonical_lean4_certificate(
                 crep["canonical_dag"], gpu, out_p, phase=target_phase, verify=True
             )
@@ -180,29 +208,39 @@ def _canonical(a: argparse.Namespace, models: Models, input_spec: TensorInputs, 
     return c_out
 
 
-def _advise(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _advise(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> Report:
     from proofline.compiler.advisor import advise_torch_graph, print_graph_advice
 
     a_out = {}
     inc_bwd = bool(a.backward)
     for mname, mod in models.items():
-        adv_rep = advise_torch_graph(mod, input_spec, gpu=gpu, dtype=a.dtype, include_backward=inc_bwd)
+        adv_rep = advise_torch_graph(
+            mod, gpu=gpu, dtype=a.dtype, include_backward=inc_bwd, eval_mode=True
+        )
         a_out[mname] = adv_rep
         if not a.json:
             print_graph_advice(adv_rep)
     return a_out
 
 
-def _recurrent_rollout(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _recurrent_rollout(a: argparse.Namespace, calls: dict[str, _LiveCall], gpu: GPU) -> Report:
     from proofline.evidence.recurrent_and_gap import analyze_recurrent_rollout
 
     rr_out = {}
-    for mname, mod in models.items():
-        rrep = analyze_recurrent_rollout(mod, input_spec, gpu=gpu, dtype=a.dtype)
+    for mname, call in calls.items():
+        rrep = analyze_recurrent_rollout(
+            call.model,
+            call.inputs,
+            gpu=gpu,
+            dtype=a.dtype,
+            initial_observation=call.subject,
+        )
         rr_out[mname] = rrep
         if not rrep["ok"]:
             if not a.json:
-                print(f"\n[Recurrent Rollout & Planning] {mname} | batch-1 trace failed: {rrep['error']}")
+                print(
+                    f"\n[Recurrent Rollout & Planning] {mname} | batch-1 trace failed: {rrep['error']}"
+                )
             continue
         if not a.json:
             print(
@@ -222,14 +260,12 @@ def _recurrent_rollout(a: argparse.Namespace, models: Models, input_spec: Tensor
     return rr_out
 
 
-def _from_trace(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _from_trace(a: argparse.Namespace, models: dict[str, SemanticInput], gpu: GPU) -> Report:
     from proofline.evidence.recurrent_and_gap import attribute_from_profiler_trace
 
     tr_out = {}
     for mname, mod in models.items():
-        trep = attribute_from_profiler_trace(
-            a.from_trace, model=mod, example_input=input_spec, gpu=gpu, dtype=a.dtype
-        )
+        trep = attribute_from_profiler_trace(a.from_trace, model=mod, gpu=gpu, dtype=a.dtype)
         tr_out[mname] = trep
         if not a.json:
             print(f"\n[Offline Trace Attribution] {mname}:")
@@ -237,12 +273,14 @@ def _from_trace(a: argparse.Namespace, models: Models, input_spec: TensorInputs,
     return tr_out
 
 
-def _profile_gap(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _profile_gap(a: argparse.Namespace, calls: dict[str, _LiveCall], gpu: GPU) -> Report:
     from proofline.evidence.recurrent_and_gap import profile_live_gap
 
     gp_out = {}
-    for mname, mod in models.items():
-        grep = profile_live_gap(mod, input_spec, gpu=gpu, dtype=a.dtype)
+    for mname, call in calls.items():
+        grep = profile_live_gap(
+            call.model, call.inputs, gpu=gpu, dtype=a.dtype, semantic=call.subject
+        )
         gp_out[mname] = grep
         if not a.json:
             print(f"\n[Live Gap Attribution] {mname}:")
@@ -250,14 +288,15 @@ def _profile_gap(a: argparse.Namespace, models: Models, input_spec: TensorInputs
     return gp_out
 
 
-def _train_saturate(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _train_saturate(a: argparse.Namespace, calls: dict[str, _LiveCall], gpu: GPU) -> Report:
     from proofline.fleet.training_and_concurrency import analyze_training_saturation
 
     ts_out = {}
-    for mname, mod in models.items():
+    for mname, call in calls.items():
         srep = analyze_training_saturation(
-            mod,
-            input_spec,
+            call.model,
+            call.inputs,
+            initial_observation=call.subject,
             gpu=gpu,
             dtype=a.dtype,
             grad_accum_steps=max(1, a.grad_accum),
@@ -270,7 +309,7 @@ def _train_saturate(a: argparse.Namespace, models: Models, input_spec: TensorInp
     return ts_out
 
 
-def _pack_jobs(a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU) -> Report:
+def _pack_jobs(a: argparse.Namespace, models: dict[str, SemanticInput], gpu: GPU) -> Report:
     from proofline.fleet.training_and_concurrency import (
         analyze_concurrent_workloads,
         workload_from_module,
@@ -279,7 +318,7 @@ def _pack_jobs(a: argparse.Namespace, models: Models, input_spec: TensorInputs, 
     t_phase = "forward" if a.phase == "forward" else "train"
     wls = []
     for mname, mod in models.items():
-        w = workload_from_module(mod, input_spec, gpu=gpu, name=mname, dtype=a.dtype, phase=t_phase)
+        w = workload_from_module(mod, gpu=gpu, name=mname, dtype=a.dtype, phase=t_phase)
         wls.extend([w] * (a.pack_jobs if len(models) == 1 else 1))
     mp_c = analyze_concurrent_workloads(wls, gpu=gpu, mode="multiprocess")
     pk_c = analyze_concurrent_workloads(wls, gpu=gpu, mode="shared_process_packed")
@@ -291,8 +330,35 @@ def _pack_jobs(a: argparse.Namespace, models: Models, input_spec: TensorInputs, 
 def run_model_analyses(
     a: argparse.Namespace, models: Models, input_spec: TensorInputs, gpu: GPU, json_out: TextIO
 ) -> None:
-    from proofline.graph.meter import compare_models, print_compare
+    from proofline.graph.queries import compare_models, print_compare
+    from proofline.graph.semantic import read_dag
+    from proofline.host.frontends import capture_input
 
+    # A model can branch or mutate on its next call. Every static section
+    # consumes this observation; only measurements and batch sweeps need
+    # a live module to execute or observe another specialization.
+    subjects: dict[str, SemanticInput] = {
+        name: capture_input(
+            model,
+            input_spec,
+            dtype=a.dtype,
+            gpu=gpu,
+            input_requires_grad=a.backward,
+            enable_grad=True if a.backward else None,
+        )
+        for name, model in models.items()
+    }
+    dags: dict[str, ComputeDAG] = {}
+    if (
+        a.microarch
+        or a.formal_z3
+        or a.emit_lean
+        or a.rewrite_opt
+        or a.canonical
+        or a.emit_canonical_lean
+        or a.advise
+    ):
+        dags = {name: read_dag(subject, a.dtype) for name, subject in subjects.items()}
     json_bundle: dict[str, Any] = {}
     all_failed = False
 
@@ -305,9 +371,14 @@ def run_model_analyses(
         gpu_keys = [k.strip() for k in a.compare_gpus.split(",") if k.strip()]
         target_phase = "fwd" if a.phase in ("forward", "both") else "train"
         comp_out = {}
-        for mname, mod in models.items():
+        for mname, mod in subjects.items():
             rows = compare_hardware(
-                mod, input_spec, gpus=gpu_keys, dtype=a.dtype, phase=target_phase, kv_cache_gb=a.kv_cache_gb
+                mod,
+                None,
+                gpus=gpu_keys,
+                dtype=a.dtype,
+                phase=target_phase,
+                kv_cache_gb=a.kv_cache_gb,
             )
             comp_out[mname] = rows
             if not a.json:
@@ -320,38 +391,44 @@ def run_model_analyses(
             json_bundle["compare_gpus"] = comp_out
     else:
         if a.json:
-            rows = compare_models(models, input_spec, gpu, use=a.use, dtype=a.dtype)
+            rows = compare_models(subjects, input_spec, gpu, use=a.use, dtype=a.dtype)
             json_bundle["compare"] = [
                 {k: v for k, v in r.items() if k not in ("rec", "stages")} for r in rows
             ]
         else:
-            rows = print_compare(models, input_spec, gpu, use=a.use, dtype=a.dtype, phase=a.phase)
+            rows = print_compare(subjects, input_spec, gpu, use=a.use, dtype=a.dtype, phase=a.phase)
         all_failed = bool(rows) and all(not r["ok"] for r in rows)
 
     if a.microarch:
-        json_bundle["microarch"] = _microarch(a, models, input_spec, gpu)
+        json_bundle["microarch"] = _microarch(a, dags, gpu)
     if a.formal_z3 or a.emit_lean:
-        json_bundle["formal"] = _formal(a, models, input_spec, gpu)
+        json_bundle["formal"] = _formal(a, dags, gpu)
     if a.precision_sweep:
-        json_bundle["precision_sweep"] = _precision_sweep(a, models, input_spec, gpu)
+        json_bundle["precision_sweep"] = _precision_sweep(a, subjects, gpu)
     if a.rewrite_opt:
-        json_bundle["rewrite_opt"] = _rewrite_opt(a, models, input_spec, gpu)
+        json_bundle["rewrite_opt"] = _rewrite_opt(a, dags, gpu)
     if a.canonical or a.emit_canonical_lean:
-        json_bundle["canonical"] = _canonical(a, models, input_spec, gpu)
+        json_bundle["canonical"] = _canonical(a, dags, gpu)
     if a.advise:
-        json_bundle["advise"] = _advise(a, models, input_spec, gpu)
+        json_bundle["advise"] = _advise(a, dags, gpu)
+    if a.recurrent_rollout or a.profile_gap or a.train_saturate:
+        calls: dict[str, _LiveCall] = {
+            name: _LiveCall(model, input_spec, subjects[name]) for name, model in models.items()
+        }
     if a.recurrent_rollout:
-        rollout: Report = _recurrent_rollout(a, models, input_spec, gpu)
+        rollout: Report = _recurrent_rollout(a, calls, gpu)
         json_bundle["recurrent_rollout"] = rollout
-        all_failed = all_failed or (bool(rollout) and all(not row["ok"] for row in rollout.values()))
+        all_failed = all_failed or (
+            bool(rollout) and all(not row["ok"] for row in rollout.values())
+        )
     if a.from_trace:
-        json_bundle["from_trace"] = _from_trace(a, models, input_spec, gpu)
+        json_bundle["from_trace"] = _from_trace(a, subjects, gpu)
     if a.profile_gap:
-        json_bundle["profile_gap"] = _profile_gap(a, models, input_spec, gpu)
+        json_bundle["profile_gap"] = _profile_gap(a, calls, gpu)
     if a.train_saturate:
-        json_bundle["train_saturate"] = _train_saturate(a, models, input_spec, gpu)
+        json_bundle["train_saturate"] = _train_saturate(a, calls, gpu)
     if a.pack_jobs > 0:
-        json_bundle["pack_jobs"] = _pack_jobs(a, models, input_spec, gpu)
+        json_bundle["pack_jobs"] = _pack_jobs(a, subjects, gpu)
 
     if a.json:
         print(json.dumps(json_bundle, indent=2, ensure_ascii=False, allow_nan=False), file=json_out)

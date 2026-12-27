@@ -72,10 +72,8 @@ def _sample(row: object, index: int, output_columns: int) -> Sample:
     )
 
 
-def _profile(
-    settings: Mapping[str, Any], example: tuple[int, ...], output_columns: int = 0
-) -> Profile:
-    extra: set[str] = set(settings) - {
+_DISPATCH_FIELDS: frozenset[str] = frozenset(
+    {
         "shapes",
         "dispatch_us",
         "setup_us",
@@ -83,6 +81,28 @@ def _profile(
         "max_variants",
         "hot_threshold",
     }
+)
+
+
+def dispatch_profile(profile: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Project the invocation distribution from a whole-program source profile.
+
+    Native measurements and explicit implementation pins have already been
+    consumed by the source planner. They are not per-launch shape scenarios.
+    """
+    if profile is None:
+        return None
+    return {
+        key: value
+        for key, value in profile.items()
+        if key == "sites" or key in _DISPATCH_FIELDS
+    }
+
+
+def _profile(
+    settings: Mapping[str, Any], example: tuple[int, ...], output_columns: int = 0
+) -> Profile:
+    extra: set[str] = set(settings) - _DISPATCH_FIELDS
     if extra:
         raise ValueError(f"Unknown specialization profile fields: {sorted(extra)}")
     samples: tuple[Sample, ...] = (

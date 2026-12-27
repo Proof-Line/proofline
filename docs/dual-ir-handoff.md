@@ -8,6 +8,25 @@ API, [commands](commands.md#replay-one-workload-across-commands) for CLI
 syntax, and [MCP guide](mcp.md) for inline requests. The installed command
 `proofline skill paired` exercises the same workflow outside a checkout.
 
+## Execution convergence after `282329c`
+
+The initial integration added paired input support to every engine. The
+subsequent change moved the original interfaces onto the same execution
+paths. Start with the [architecture map](architecture.md#one-execution-path-per-question)
+and [old-to-new usage](dual-ir.md#keep-existing-calls-reuse-the-observation).
+The former public names remain callable. Only the frontend knows whether
+the user supplied a selector, a live object or a saved definition.
+
+| Boundary | Evidence of shared execution |
+|---|---|
+| A stateful factory and a measured device file | [One observation, one pinned device](../tests/commands/test_query_snapshots.py) |
+| Sampled graph, source definitions, costs and gradient policy | [Fused vs ordered reads](../tests/graph/test_graph_convergence.py), [diagnostic prefixes and custom costs](../tests/journeys/test_observed_convergence.py) |
+| Decoder models and fleet layouts | [Generation and service projection](../tests/serving/test_projection.py), [training and cluster](../tests/fleet/test_execution_inputs.py) |
+| Legacy compiler and saved lexical source | [Rebinding and publishing edits](../tests/export/test_lexical_ir.py), [native chain decisions](../tests/source/test_chain_evidence.py) |
+| Canonicalization and optimization | [One observed path](../tests/compiler/test_canonical_replay.py), [restored sessions](../tests/experiments/test_optimization_input.py) |
+| Descriptors and linked calls | [Scheduling and Forge](../tests/commands/test_kernel_convergence.py), [operator trials](../tests/compiler/test_operator_ir.py), [search and precision](../tests/discovery/test_convergence.py) |
+| Runtime and hardware evidence | [Live observation and detached replay](../tests/evidence/test_execution_convergence.py), [machine views](../tests/hardware/test_paired_machine.py) |
+
 ## What changed at the integration boundary
 
 - [Engine](../proofline/sdk.py) pins the caller's configuration and physical

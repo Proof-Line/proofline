@@ -24,6 +24,16 @@ main() {
     assert(rows[0].estimate.floor == 2. && rows[2].maximum_throughput == .5);
     assert(rows[0].estimate.forward_eager == 2.125);
 
+    // Both policies project one immutable hierarchy. Changing the query's
+    // peer rules must not mutate the target or re-read a machine catalog.
+    const graph::Machine cold = performance::tiered_target(profile, "bf16");
+    const graph::Machine warm =
+        performance::tiered_target(profile, "bf16", resources::CacheRegime::Warm, false);
+    assert(!cold.hierarchy.empty() && cold.hierarchy == warm.hierarchy);
+    assert(cold.throughput == machine.throughput && cold.bandwidth == machine.bandwidth);
+    assert(cold.cache_regime == resources::CacheRegime::Cold && cold.allow_peer_bypass);
+    assert(warm.cache_regime == resources::CacheRegime::Warm && !warm.allow_peer_bypass);
+
     const graph::Plan empty({}, {});
     const auto zero = performance::analyze(empty, machine, graph::Phase::Forward, 1.01);
     assert(std::isinf(zero.stage_throughput) && zero.backward_to_forward_work == 0.);

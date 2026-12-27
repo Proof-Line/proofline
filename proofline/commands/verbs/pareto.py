@@ -184,6 +184,7 @@ def _cmd_pareto(argv: list[str]) -> None:
         solve_mixed_precision_pareto,
     )
     from proofline.discovery.precision_ir import pareto_ir
+    from proofline.discovery.target import study_target
 
     op: bool = a.pareto_action == "op"
     subject = ir_input(a) if op else ir_input(a, a.target, inputs=a.input)
@@ -222,16 +223,17 @@ def _cmd_pareto(argv: list[str]) -> None:
             options.update(
                 verify_end_to_end_cpu=a.verify_cpu, auto_tighten=a.auto_tighten, include_cast_boundary_cost=a.cast_cost,
             )
-            if subject is not None:
-                rep = pareto_ir(subject, target, **axes, **options)
-            else:
-                from proofline.host.models import _instantiate_model
+            with study_target(target,"pareto") as device:
+                model: Any = subject
+                sample: Any = None
+                if subject is None:
+                    from proofline.host.models import _instantiate_model
 
-                if not a.input or len(a.input) != 1:
-                    raise ValueError("A live module requires one --input with semicolon-separated shapes")
-                _lbl, mod = _instantiate_model(a.target, meta_init=False)
-                ex_in: Any = _materialize_fx_cli_inputs(a.input[0])
-                rep = solve_mixed_precision_pareto(mod, ex_in, target, **options)
+                    if not a.input or len(a.input) != 1:
+                        raise ValueError("A live module requires one --input with semicolon-separated shapes")
+                    _, model = _instantiate_model(a.target, meta_init=False)
+                    sample = _materialize_fx_cli_inputs(a.input[0])
+                rep = solve_mixed_precision_pareto(model, sample, device, **axes, **options)
 
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))

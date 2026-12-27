@@ -140,6 +140,7 @@ def _run(
     frontend: str,
     data: object,
     *,
+    parser: Callable[..., tuple[str, ast.Module, str, bytes]] | None = None,
     session: SourceSession | None = None,
     root: str | Path | None = None,
     stage: Stage = "compile",
@@ -149,6 +150,8 @@ def _run(
     members: Mapping[str, object] | Sequence[str] | None = None,
     bindings: Mapping[str, float | str] | Sequence[str] | None = None,
     semantics: str = "exact",
+    rewrite_policy: str | None = None,
+    chain_objective: Literal["target", "work"] = "target",
     backend: Backend = "auto",
     dispatch: Dispatch = "multiversion",
     instrument_dispatch: bool = False,
@@ -205,6 +208,15 @@ def _run(
         "text": text,
         "diagnostics": diagnostics,
     }
+    if stage == "optimize":
+        options["chain_objective"] = chain_objective
+        if rewrite_policy is not None or chain_objective == "work":
+            from proofline.compiler.rewrite_policy import resolve_rewrite_policy
+            from proofline.compiler.source_plans import native_policy
+
+            options["rewrite_policy"] = native_policy(
+                resolve_rewrite_policy(rewrite_policy), semantics
+            )
     if frontend == "python":
         paths: Sequence[str | Path] = (
             [data]
@@ -217,7 +229,9 @@ def _run(
         return build(
             [Path(path) for path in paths],
             options["root"],
-            _parse,
+            # A SourceSession keys its syntax cache on the actual frontend
+            # object. Resolve the default per call, including after reload.
+            _parse if parser is None else parser,
             options,
         )
     if frontend == "ir" and stage == "optimize":
@@ -237,6 +251,8 @@ def compile_files(
     members: Mapping[str, object] | None = None,
     bindings: Mapping[str, float | str] | None = None,
     semantics: str = "exact",
+    rewrite_policy: str | None = None,
+    chain_objective: Literal["target", "work"] = "target",
     backend: Backend = "auto",
     dispatch: Dispatch = "multiversion",
     instrument_dispatch: bool = False,
@@ -294,7 +310,10 @@ def compile_files(
     Auto multiversion can generate accelerated variants from the graph alone
     under the selected numerical contract (exact by default), preserving a
     portable path for CPU and gradient-enabled calls.
-    Training enables activation checkpoint planning.
+    Training enables activation checkpoint planning. A named rewrite_policy
+    selects the structural passes. Set chain_objective="work" to compare
+    contraction work plus write cost instead of predicted target latency.
+    Explicit variant choices and memory restrictions retain precedence.
     Use objective="memory" to minimize peak extra device storage, or supply
     memory_budget in bytes or as a size such as "4GiB". This covers extra
     persistent data, saved activations and workspace; shared model weights,
@@ -317,6 +336,8 @@ def compile_files(
             members=members,
             bindings=bindings,
             semantics=semantics,
+            rewrite_policy=rewrite_policy,
+            chain_objective=chain_objective,
             backend=backend,
             dispatch=dispatch,
             instrument_dispatch=instrument_dispatch,

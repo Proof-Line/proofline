@@ -8,7 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 from proofline._native import analysis
 from proofline._native import graph as kernel
+from proofline._native.constraints import ConstraintIR
 from proofline.config import Configuration, current_config, use_config
+from proofline.hardware.formats import _token
 
 from .ir import ComputeDAG
 from .phase import Phase
@@ -74,7 +76,7 @@ class CompiledDAG:
 
     def _machine(
         self,
-        device: GPU,
+        device: GPU | ConstraintIR,
         *,
         cache_regime: str = "cold",
         allow_peer_bypass: bool = True,
@@ -92,47 +94,38 @@ class CompiledDAG:
 
     def _project(
         self,
-        device: GPU,
+        device: GPU | ConstraintIR,
         *,
         cache_regime: str = "cold",
         allow_peer_bypass: bool = True,
     ) -> kernel.Machine:
-        from proofline.hardware.devices import GPU
-        from proofline.hardware.formats import _dtype_key
+        from proofline.hardware.devices import GPU, rate_channel, uses_gpu_rates
 
-        if type(device) is GPU:
-            profile = device.resource_profile()
-            throughput = profile.peak_flops(self._format_key or _dtype_key(self.dtype))
-            bandwidth = profile.bandwidth()
-            step_s = profile.graph_seconds()
-            dispatch_s = profile.eager_seconds()
-        else:
-            # Custom hardware adapters can implement the public rate protocol directly.
-            throughput = device.peak_flops(self._format_key or self.dtype)
-            bandwidth = device.BW
-            step_s = device.tau_graph
-            dispatch_s = device.eager_tau
-
-        tiers_fn = getattr(device, "memory_hierarchy", None)
-        if callable(tiers_fn):
-            tiers = tiers_fn()
-            try:
-                return kernel.Machine(
-                    throughput,
-                    bandwidth,
-                    step_s,
-                    dispatch_s,
-                    memory_tiers=tiers,
-                    cache_regime=cache_regime,
-                    allow_peer_bypass=allow_peer_bypass,
-                )
-            except TypeError:
-                pass
-        return kernel.Machine(throughput, bandwidth, step_s, dispatch_s)
+        # The semantic projection has already chosen the storage layout.
+        # Resolve rate aliases against the device, never another arm's catalog.
+        if isinstance(device, ConstraintIR) or (
+            uses_gpu_rates(device) and type(device).memory_hierarchy is GPU.memory_hierarchy
+        ):
+            return kernel.Machine.from_profile(
+                *rate_channel(device, self._format_key or self.dtype),
+                cache_regime,
+                allow_peer_bypass,
+            )
+        # External adapters supply an already specialized physical projection.
+        tiers = getattr(device, "memory_hierarchy", None)
+        return kernel.Machine(
+            device.peak_flops(self._format_key or self.dtype),
+            device.BW,
+            device.tau_graph,
+            device.eager_tau,
+            memory_tiers=tiers() if callable(tiers) else None,
+            cache_regime=cache_regime,
+            allow_peer_bypass=allow_peer_bypass,
+        )
 
     def estimate(
         self,
-        device: GPU,
+        device: GPU | ConstraintIR,
         phase: str | Phase = Phase.TRAIN_STORE,
         *,
         cache_regime: str = "cold",
@@ -150,12 +143,12 @@ class CompiledDAG:
     def estimate_for(self, engine: Engine, phase: Phase) -> analysis.Analysis:
         """Bind the compiled graph and its thresholds to a pinned native target."""
         return engine.analyze(
-            self._plan, self._format_key or self.dtype, _PHASES[phase], self._sram_ratio
+            self._plan, self._format_key or _token(self.dtype), _PHASES[phase], self._sram_ratio
         )
 
     def evaluate(
         self,
-        device: GPU,
+        device: GPU | ConstraintIR,
         phase: str | Phase = Phase.TRAIN_STORE,
         *,
         cache_regime: str = "cold",
@@ -174,7 +167,7 @@ class CompiledDAG:
 
     def sweep(
         self,
-        devices: Sequence[GPU],
+        devices: Sequence[GPU | ConstraintIR],
         phase: str | Phase = Phase.TRAIN_STORE,
         *,
         cache_regime: str = "cold",
@@ -198,7 +191,7 @@ class CompiledDAG:
 
     def evaluate_canonical(
         self,
-        device: GPU,
+        device: GPU | ConstraintIR,
         phase: str | Phase = Phase.FORWARD,
         *,
         cache_regime: str = "cold",
@@ -223,7 +216,7 @@ class CompiledDAG:
         tiers = getattr(row, "tiers", ())
         return {
             "model": self.name,
-            "device": device.name,
+            "device": device.profile.name if isinstance(device, ConstraintIR) else device.name,
             "dtype": self.dtype,
             "phase": "forward" if forward else "train",
             "cache_regime": cache_regime,
@@ -242,7 +235,7 @@ class CompiledDAG:
     def _report(
         self,
         result: analysis.Analysis,
-        device: GPU,
+        device: GPU | ConstraintIR,
         phase_label: str,
         *,
         cache_regime: str = "cold",
@@ -251,7 +244,7 @@ class CompiledDAG:
         tiers = getattr(row, "tiers", ())
         return {
             "name": self.name,
-            "device": device.name,
+            "device": device.profile.name if isinstance(device, ConstraintIR) else device.name,
             "dtype": self.dtype,
             "phase": phase_label,
             "cache_regime": cache_regime,
@@ -303,58 +296,33 @@ def compile_dag(dag: ComputeDAG | CompleteTrace) -> CompiledDAG:
         or graph.trainable_param_bytes > 0.0
         or graph.diff_output_bytes > 0.0
     )
-    grad_kw: dict[str, Any] = (
-        {
-            "diff_inputs": float(graph.diff_input_bytes),
-            "trainable_parameters": float(graph.trainable_param_bytes),
-            "diff_outputs": float(graph.diff_output_bytes),
-        }
-        if has_grad_boundary
-        else {}
-    )
+    projection: dict[str, Any] = {}
+    if has_grad_boundary:
+        projection.update(
+            diff_inputs=graph.diff_input_bytes,
+            trainable_parameters=graph.trainable_param_bytes,
+            diff_outputs=graph.diff_output_bytes,
+        )
+    if layout is not None and (layout.weight_scale != 1.0 or layout.activation_scale != 1.0):
+        projection.update(
+            weight_scale=layout.weight_scale,
+            activation_scale=layout.activation_scale,
+            parameter_reads=layout.parameter_reads(graph),
+        )
     try:
-        plan: kernel.Plan
-        if layout is None or layout.weight_scale == layout.activation_scale == 1.0:
-            try:
-                plan = kernel.Plan(
-                    graph.nodes,
-                    graph.input_bytes,
-                    graph.param_bytes,
-                    graph.output_bytes,
-                    **grad_kw,
-                )
-            except TypeError:
-                plan = kernel.Plan(
-                    graph.nodes,
-                    graph.input_bytes,
-                    graph.param_bytes,
-                    graph.output_bytes,
-                )
-        else:
-            try:
-                plan = kernel.Plan(
-                    graph.nodes,
-                    graph.input_bytes,
-                    graph.param_bytes,
-                    graph.output_bytes,
-                    layout.weight_scale,
-                    layout.activation_scale,
-                    layout.parameter_reads(graph),
-                    **grad_kw,
-                )
-            except TypeError:
-                plan = kernel.Plan(
-                    graph.nodes,
-                    graph.input_bytes,
-                    graph.param_bytes,
-                    graph.output_bytes,
-                    layout.weight_scale,
-                    layout.activation_scale,
-                    layout.parameter_reads(graph),
-                )
+        plan: kernel.Plan = kernel.Plan(
+            graph.nodes, graph.input_bytes, graph.param_bytes, graph.output_bytes, **projection
+        )
     except (ValueError, OverflowError) as exc:
         raise ValueError(f"Cannot compile graph {graph.name!r}: {exc}") from exc
     config: Configuration = current_config()
+    # A caller can edit a recipe DAG's dtype before freezing it. Honor the
+    # bound format only for the spelling that produced the projection.
+    key: str | None = None
+    if layout is not None:
+        key = layout.key
+    elif graph.notes.get("physical_dtype", dtype) == dtype:
+        key = graph.notes.get("dtype_key")
     return CompiledDAG(
         graph.name,
         dtype,
@@ -365,13 +333,13 @@ def compile_dag(dag: ComputeDAG | CompleteTrace) -> CompiledDAG:
         config,
         # Preserve the display dtype, but select rates by the original
         # storage key even if the device has renamed that tensor type.
-        layout.key if layout is not None else None,
+        key,
     )
 
 
 def evaluate_dag_bounds(
     dag: ComputeDAG,
-    device: GPU,
+    device: GPU | ConstraintIR,
     phase: str = "train_store",
     *,
     cache_regime: str = "cold",

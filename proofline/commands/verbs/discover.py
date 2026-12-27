@@ -22,7 +22,7 @@ from proofline.discovery.semantic import _discover_monoid, discover_ir
 from proofline.host.ir import SemanticInput, physical
 
 if TYPE_CHECKING:
-    from proofline.hardware.devices import GPU
+    from proofline.host.ir import BoundTarget
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -237,7 +237,7 @@ def _cmd_discover(argv: list[str]) -> None:
         with physical(a.constraints or a.gpu) as target:
             if target.count != 1:
                 raise ValueError("Multi-GPU spec is not supported by single-GPU discover")
-            rep = _original(a, target.gpu)
+            rep = _literal(a, target)
             if a.constraints is not None:
                 rep.update(target.identity())
     if a.json:
@@ -306,7 +306,7 @@ def _monoid_options(a: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
+def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
     from proofline.discovery.alg_discover import (
         analyze_semiring_and_recurrence,
         detect_recurrence_semiring_in_module,
@@ -319,13 +319,13 @@ def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
 
     if a.action == "monoid":
         return _discover_monoid(
-            a.expr, _parse_kv_dims(str(a.dims), "dims"), gpu_o, dtype=a.dtype, **_monoid_options(a)
+            a.expr, _parse_kv_dims(str(a.dims), "dims"), device, dtype=a.dtype, **_monoid_options(a)
         )
 
     if a.action == "egraph":
         rep = discover_egraph_rewrites(
             a.preset,
-            gpu_o,
+            device,
             dtype=a.dtype,
             eval_mode=a.eval_mode,
             verify_numeric=a.verify,
@@ -343,13 +343,13 @@ def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
         atoms: list[str] | None = a.atomic_dims
         if a.out:
             rep = synthesize_einsum_kernel(
-                a.equation, dim_map, gpu_o, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
+                a.equation, dim_map, device, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
             )
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["code"]))
         else:
             rep = solve_einsum_and_hbl_io(
-                a.equation, dim_map, gpu_o, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
+                a.equation, dim_map, device, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
             )
     elif a.action == "expr":
         tensors_obj: Any = json.loads(str(a.tensors))
@@ -358,7 +358,7 @@ def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
         rep = discover_egraph_from_expr(
             a.expression,
             tensors_obj,
-            gpu_o,
+            device,
             dtype=a.dtype,
             eval_mode=a.eval_mode,
             verify_numeric=a.verify,
@@ -369,7 +369,7 @@ def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
             raise ValueError("--out requires --emit-scaffold")
         rep = analyze_semiring_and_recurrence(
             a.kind,
-            gpu_o,
+            device,
             dtype=a.dtype,
             batch=a.batch,
             seq_len=a.seq_len,
@@ -388,9 +388,9 @@ def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
         ex_in: Any = _materialize_fx_cli_inputs(str(a.input))
         if a.action == "recurrence-fx":
             rep = detect_recurrence_semiring_in_module(
-                mod, ex_in, gpu_o, dtype=a.dtype, emit_scaffold=a.emit_scaffold
+                mod, ex_in, device, dtype=a.dtype, emit_scaffold=a.emit_scaffold
             )
         else:
-            _, rep = discover_fx_rewrites(mod, ex_in, gpu_o, dtype=a.dtype, verify_numeric=a.verify)
+            _, rep = discover_fx_rewrites(mod, ex_in, device, dtype=a.dtype, verify_numeric=a.verify)
 
     return rep

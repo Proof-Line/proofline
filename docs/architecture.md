@@ -45,6 +45,38 @@ generates an ordinary resource program. The query pins physical facts for
 the lifetime of a call; each arm of a comparison resolves its own vocabulary.
 The [SDK](../proofline/sdk.py), CLI and MCP adapt the same host operations.
 
+### One execution path per question
+
+A frontend resolves user syntax, selects defaults and acquires the required
+facts. **The execution rule depends on the query and the facts, not on who
+supplied them.** A full JSON document is an exchange format. In memory, a
+query can consume its typed projection directly.
+
+| Question | Where the frontends meet | What remains specific to the caller |
+|---|---|---|
+| Stage cost, bounds, advice and proofs | [One observed or linked graph](../proofline/graph/semantic.py), [stage pricing](../proofline/graph/stage_checks.py) | Static definitions can bind new symbolic extents. A trace describes its sampled path. |
+| Generation, deployment, fleet planning | [Linked model](../proofline/serving/ir.py), [native offer](../cpp/src/application/serving_ir.cpp) | A site adds topology and availability. Counts and tariffs describe a quote. |
+| Compilation and publication | [CompilationRequest](../proofline/host/compilation.py) runs the lexical planner once | A checkout can supply source preimages and live state for [specialization](../proofline/export/compilation.py). |
+| Kernel scheduling, synthesis and tuning | [Typed operator](../proofline/host/operators.py), [per-call demand](../proofline/host/kernels.py) | A linked site also carries provenance, views and repeated visits. An explicit shape can stand alone. |
+| Algebraic search and precision | [Expression projection](../cpp/src/transformation/semantic_search.cpp), [precision study](../proofline/discovery/precision_ir.py) | Calibration can attach measured sensitivities and verification results. |
+| Resource constraints | [ResourceProgram binding](../cpp/src/application/semantic_cost.cpp) | User stages extend generated work. Case-only studies may declare their own rates. |
+| Runtime comparison and tuning | [RuntimePair](../proofline/experiments/semantic.py), [optimization input](../proofline/compiler/optimization_input.py) | Real tensors, callables and measurements belong to a runtime. A device image supplies a prediction. |
+
+[Observation acquisition](../proofline/host/frontends.py) transfers a fresh
+trace into a semantic input. Previously exposed mutable graphs are copied
+at that boundary. In particular, a combined report on a stateful module
+[observes the same invocation once](../tests/commands/test_query_snapshots.py);
+hardware sweeps, canonicalization, proofs and ranking consume that result.
+A new input for a data-dependent branch is a new observation, and timing a
+workload still requires actual repetitions.
+
+A [physical binding](../proofline/host/ir.py) freezes the effective ISA,
+format vocabulary, rates and capacities before invoking user code. Each
+comparison arm has its own binding. A retained offer re-enters its format
+scope even in a worker with conflicting aliases. A cost file can add stages
+to an SDK study; it cannot reprice the already selected hardware by changing
+a catalog entry. See [the cross-frontend journeys](../tests/journeys/test_converged_execution.py).
+
 **What counts as a physical constraint?** A block can use at most the
 shared memory available to it. Two transfers sharing a link compete for
 one rate. An instruction requires a particular execution capability.
@@ -388,7 +420,7 @@ editable configuration for later use, prefer `proofline config show --json`.
 | `CompiledProgram` | Captures machines, expressions and policies; `solve` accepts fresh values or axes for the declared inputs. |
 | `CompiledDAG` | Compiles a graph snapshot once for reuse across rates and phases. Rebuild if a shape or graph assumption changes. |
 | `ConstraintIR` | One immutable physical environment. Reuse across models, workloads and policies. Recompile the device inputs to adopt changed facts. |
-| `Engine` | Configuration and selected machine for a study. An explicit selector resolves afresh; passing an IR pins its physical facts. |
+| `Engine` | Configuration and selected machine for a study. Resolve a selector once at construction; pass the compiled constraints to replay an existing machine. |
 | `CapturedProgram` | One source and path snapshot, bound to the live model. Recapture after a source or input-contract change. |
 | `SourcePlan` | Fixed decisions and generated code, live weights. Model instances own their buffers and optimizer state. |
 | `source::Image` | Owns typed definitions, source maps and extracted class text. Its wire form can be reopened or linked after the author files are gone. |

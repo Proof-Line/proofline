@@ -59,6 +59,10 @@ main() {
     const auto accumulated = recommend_fixed(t, locked, single);
     assert(accumulated.best && accumulated.best->strategy.microbatches == 5);
     assert(accumulated.best->local_batch == 3);
+    const auto& projection = std::get<ModuleCost>(accumulated.best->cost);
+    const double io = locked.profiles.front().module.traffic;
+    assert(minimum_hbm_bytes(t, locked, *accumulated.best, io) == projection.rank.traffic);
+    assert(minimum_hbm_bytes(t, locked, *accumulated.best, io / 2) < projection.rank.traffic);
     t.usable = 1;
     const Recommendation small = recommend(t, module, search);
     assert(!small.best && !small.fitting && small.least_bytes && *small.least_bytes > t.usable);

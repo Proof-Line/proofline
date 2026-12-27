@@ -279,7 +279,8 @@ plan(
     const rewrites::RewritePolicy& policy,
     const machine::Target* target,
     Function& result,
-    std::string_view dtype
+    std::string_view dtype,
+    rewrites::ChainQuery* chains
 ) {
     const Region region = snapshot(block, definitions);
     std::vector<rewrites::Traits> traits(region.operations().size());
@@ -301,13 +302,23 @@ plan(
         if (product(term, region, definitions))
             trait.kind = rewrites::OperationKind::Product;
     }
-    return rewrites::plan_rewrites(
+    const auto first = chains ? chains->functions.back().size() : 0;
+    auto edits = rewrites::plan_rewrites(
         region,
         traits,
         policy,
         {target, result.symbol, result.decisions, &result.product_orders},
-        dtype
+        dtype,
+        chains
     );
+    if (!chains)
+        return edits;
+    auto& assessments = chains->functions.back();
+    for (auto i = first; i < assessments.size(); ++i) {
+        auto& chain = assessments[i];
+        chain.location = definitions.at(chain.term).term.location;
+    }
+    return edits;
 }
 
 class Materializer {
@@ -478,7 +489,8 @@ detail::lower(
     const semantics::Function& function,
     const rewrites::RewritePolicy& policy,
     const machine::Target* target,
-    std::string_view dtype
+    std::string_view dtype,
+    rewrites::ChainQuery* chains
 ) {
     Function result{function.symbol, function.blocks, {}, function.outputs};
     Definitions definitions;
@@ -584,7 +596,7 @@ detail::lower(
     for (Block& block : result.blocks) {
         if (block.instructions.empty())
             continue;
-        materializer.apply(block, plan(block, definitions, policy, target, result, dtype));
+        materializer.apply(block, plan(block, definitions, policy, target, result, dtype, chains));
         schedule(block, definitions, device_body);
     }
     return result;

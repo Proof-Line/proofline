@@ -10,6 +10,63 @@ void
 bind_semantic_cost(py::module_& module) {
     using namespace application::semantic_cost;
     using resources::ConstraintIR;
+    using namespace performance;
+    using py::arg;
+    py::class_<Pricing>(module, "Pricing")
+        .def(
+            py::init<planning::deployment::Encoding, inference::Coefficients, inference::Routing>()
+        );
+    py::class_<Offer>(module, "Offer")
+        .def(
+            py::init([](const ConstraintIR& target,
+                        Count devices,
+                        double price,
+                        std::string label,
+                        std::variant<std::string, Pricing> precision) {
+                return Offer{{target, devices, price}, std::move(label), std::move(precision)};
+            })
+        );
+    py::class_<ResourceProgram>(module, "ResourceProgram")
+        .def(
+            py::init([](std::string name,
+                        StudyNames case_fields,
+                        StudyAxes cases,
+                        StudyAxes inputs,
+                        StudyFormulas definitions,
+                        StudyFormulas requirements,
+                        std::vector<program::Capacity> resources,
+                        std::vector<StudyStage> stages,
+                        StudyFormulas metrics,
+                        StudyFormulas constraints,
+                        std::vector<std::pair<std::string, Goal>> objectives) {
+                return ResourceProgram{
+                    std::move(name),
+                    {},
+                    {},
+                    std::move(case_fields),
+                    std::move(cases),
+                    std::move(inputs),
+                    std::move(definitions),
+                    std::move(requirements),
+                    std::move(resources),
+                    std::move(stages),
+                    std::move(metrics),
+                    std::move(constraints),
+                    std::move(objectives)
+                };
+            }),
+            arg("name"),
+            arg("case_fields"),
+            arg("cases"),
+            arg("inputs"),
+            arg("definitions"),
+            arg("requirements"),
+            arg("resources"),
+            arg("stages"),
+            arg("metrics"),
+            arg("constraints"),
+            arg("objectives")
+        );
     py::class_<Workload>(module, "Workload")
         .def(py::init<Count, Count, Count, std::optional<Count>>());
     py::class_<Projection>(module, "Projection")
@@ -46,6 +103,17 @@ bind_semantic_cost(py::module_& module) {
             },
             py::call_guard<py::gil_scoped_release>()
         );
+    module.def(
+        "link",
+        [](ResourceProgram program,
+           const std::vector<Offer>& offers,
+           const Projection* projection) {
+            return ResourceStudy(
+                application::semantic_cost::bind(std::move(program), offers, projection)
+            );
+        },
+        py::call_guard<py::gil_scoped_release>()
+    );
     module.def(
         "machine_fields",
         [](const ConstraintIR& ir, Count count, double price, const std::string& format) {

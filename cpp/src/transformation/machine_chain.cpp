@@ -16,6 +16,13 @@ using compiler::Index;
 using Steps = std::vector<Edge>;
 using Dimensions = std::span<const Dimension>;
 
+// Source adapters report an inadmissible order as a policy verdict; a
+// malformed internal plan instead violates the ordering contract.
+struct NonAdjacent final : std::invalid_argument {
+    NonAdjacent()
+        : std::invalid_argument("Product order must preserve adjacent operands") {}
+};
+
 // Half-open intervals in the original ordered operands. Uniform batches
 // use the ordinary shape cache. A heterogeneous chain needs the number
 // of broadcast matrices in every subproduct, including its inputs.
@@ -88,10 +95,12 @@ struct Geometry {
         double live = 0., peak = 0.;
         plan.written_elements = 0.;
         for (const auto& [left, right] : plan.steps) {
-            const auto [i, k] = spans.at(left);
-            const auto [next, j] = spans.at(right);
+            if (left >= spans.size() || right >= spans.size())
+                throw std::invalid_argument("product step uses a future slot");
+            const auto [i, k] = spans[left];
+            const auto [next, j] = spans[right];
             if (k != next)
-                throw std::invalid_argument("Product order must preserve adjacent operands");
+                throw NonAdjacent{};
             const Cost launch = product(i, k, j, price);
             cost = sequence(cost, launch);
             if (width) {
@@ -183,7 +192,8 @@ select_chain(
     std::span<const Edge> original,
     const ChainPlan& work_optimum,
     std::vector<compiler::ChainPlan>* capture = nullptr,
-    bool specialize_batch = true
+    bool specialize_batch = true,
+    bool work_only = false
 ) {
     const auto dimensions = shape.dims;
     if (dimensions.size() < 3)
@@ -243,7 +253,9 @@ select_chain(
     add("work", work_optimum.steps);
     std::optional<Index> tiled;
     const bool hardware = target.peak_flops > 0. && target.bandwidth > 0.;
-    if (hardware) {
+    // The structural query still reports the physical prices of both
+    // its witnesses. A third, time-optimal tree cannot win this query.
+    if (hardware && !work_only) {
         auto ordered = shape.order([&](auto... args) { return price(args...).us; });
         if (ordered == plans[0].steps)
             tiled = 0;
@@ -256,7 +268,7 @@ select_chain(
     }
     // Both models can prefer the original. For three operands there is
     // exactly one other tree, and paired observations can still select it.
-    if (dimensions.size() == 4 && plans.size() == 2 && !variants[1].legal) {
+    if (!work_only && dimensions.size() == 4 && plans.size() == 2 && !variants[1].legal) {
         if (original.front().first == 0)
             add("alternate", {{1, 2}, {0, 3}});
         else
@@ -389,24 +401,16 @@ plan_chain(
 }
 
 namespace {
-template <typename Prefix>
 rewrites::ProductChoice
-price_products(
-    const rewrites::ProductStudy& study,
-    const rewrites::RewritePolicy& policy,
-    std::span<const semantics::Id> members,
-    Dimensions dimensions,
+price_geometry(
+    const Geometry& shape,
     std::span<const Edge> original,
-    const Prefix& prefix,
-    std::span<const double> widths,
-    double activation_bytes
+    const rewrites::RewritePolicy& policy,
+    const rewrites::ProductStudy* study = nullptr,
+    std::span<const semantics::Id> members = {},
+    rewrites::ChainObjective objective = rewrites::ChainObjective::Target
 ) {
-    std::vector<Dimension> dims(dimensions.begin(), dimensions.end());
-    Geometry shape{dims};
-    shape.widths = widths;
-    shape.activation_bytes = activation_bytes;
-    if (!broadcast(shape, dims, prefix))
-        return {{false, "incompatible batch extents"}};
+    const auto dims = shape.dims;
     const auto work = [&](Dimension m, Dimension k, Dimension n, Dimension batch, auto...) {
         return compiler::detail::multiply_work(policy.contraction, m, k, n, batch);
     };
@@ -431,35 +435,73 @@ price_products(
         (void)evaluate(tree.plan);
     }
     auto choice = rewrites::choose_product(tree, policy);
-    if (study.target) {
+    if (study && study->target && rewrites::admit(rewrites::Rule::Reassociate, policy).apply) {
         const std::string site =
-            std::string(study.function) + ":" + std::to_string(members.front());
+            std::string(study->function) + ":" + std::to_string(members.front());
         const bool pressure =
-            study.target->objective == Objective::Memory || study.target->memory_budget;
+            study->target->objective == Objective::Memory || study->target->memory_budget;
+        const bool work_only =
+            prefer_work(objective, study->target) && !chain_has_profile(study->target, site);
         std::vector<ChainPlan> frontier;
         auto priced = select_chain(
-            *study.target,
+            *study->target,
             site,
             shape,
             original,
             tree.plan,
-            pressure && study.orders ? &frontier : nullptr
+            pressure && study->orders ? &frontier : nullptr,
+            true,
+            work_only
         );
-        if (priced.decision.requested || priced.decision.variants.front().score_us || pressure) {
-            choice.verdict.apply = priced.decision.selected != 0;
+        const bool pinned = priced.decision.requested || pressure;
+        if (pinned
+            || (objective == rewrites::ChainObjective::Target
+                && priced.decision.variants.front().score_us)) {
+            const bool changed = priced.decision.selected != 0;
+            choice.verdict = {changed, changed ? "selected by target" : "target keeps original"};
             choice.candidate = std::move(priced.plan);
             (void)evaluate(choice.candidate);
+            choice.candidate_score =
+                choice.candidate.work + policy.write_cost * choice.candidate.written_elements;
         } else {
             priced.decision.selected = choice.verdict.apply ? 1 : 0;
+            if (objective == rewrites::ChainObjective::Work) {
+                priced.decision.reason = "configured contraction work and write cost";
+                priced.decision.action.reset();
+                priced.decision.paired_log_sigma.reset();
+                priced.decision.effective_min_gain.reset();
+            }
         }
         if (!frontier.empty()) {
-            study.orders->push_back(
-                {{members.begin(), members.end()}, study.decisions.size(), std::move(frontier)}
+            study->orders->push_back(
+                {{members.begin(), members.end()}, study->decisions.size(), std::move(frontier)}
             );
         }
-        study.decisions.push_back(std::move(priced.decision));
+        study->decisions.push_back(std::move(priced.decision));
     }
     return choice;
+}
+
+template <typename Prefix>
+rewrites::ProductChoice
+price_products(
+    const rewrites::ProductStudy& study,
+    const rewrites::RewritePolicy& policy,
+    std::span<const semantics::Id> members,
+    Dimensions dimensions,
+    std::span<const Edge> original,
+    const Prefix& prefix,
+    std::span<const double> widths,
+    double activation_bytes,
+    rewrites::ChainObjective objective
+) {
+    std::vector<Dimension> dims(dimensions.begin(), dimensions.end());
+    Geometry shape{dims};
+    shape.widths = widths;
+    shape.activation_bytes = activation_bytes;
+    if (!broadcast(shape, dims, prefix))
+        return {{false, "incompatible batch extents"}};
+    return price_geometry(shape, original, policy, &study, members, objective);
 }
 } // namespace
 
@@ -472,7 +514,8 @@ price_source_chain(
     std::span<const semantics::Id> operands,
     Dimensions dimensions,
     std::span<const Edge> original,
-    std::string_view dtype
+    std::string_view dtype,
+    rewrites::ChainQuery* chains
 ) {
     std::vector<double> widths;
     double activation_bytes{};
@@ -487,7 +530,7 @@ price_source_chain(
             }
         }
     }
-    return price_products(
+    auto choice = price_products(
         study,
         policy,
         members,
@@ -498,8 +541,20 @@ price_source_chain(
             return std::span(axes).first(axes.size() - 2);
         },
         widths,
-        activation_bytes
+        activation_bytes,
+        chains ? chains->objective : rewrites::ChainObjective::Target
     );
+    if (chains) {
+        auto& item = chains->functions.back().emplace_back();
+        item.term = members.front();
+        item.operands.assign(operands.begin(), operands.end());
+        item.shapes.reserve(operands.size());
+        for (const auto operand : operands)
+            item.shapes.push_back(*region.at(operand).shape);
+        item.original.assign(original.begin(), original.end());
+        item.choice = choice;
+    }
+    return choice;
 }
 
 rewrites::ProductChoice
@@ -509,7 +564,8 @@ price_linked_chain(
     const products::Tree& tree,
     const products::ShapeKey& shapes,
     std::span<const double> widths,
-    double activation_bytes
+    double activation_bytes,
+    rewrites::ChainObjective objective
 ) {
     std::vector<Dimension> dims;
     dims.reserve(shapes.size() + 1);
@@ -532,8 +588,37 @@ price_linked_chain(
             return std::span(axes).first(axes.size() - 2);
         },
         widths,
-        activation_bytes
+        activation_bytes,
+        objective
     );
 }
 
 } // namespace proofline::transformation::machine
+
+namespace proofline::transformation::rewrites {
+ProductChoice
+plan_chain(
+    std::span<const compiler::Edge> shapes,
+    std::span<const compiler::Edge> original_steps,
+    const RewritePolicy& policy
+) {
+    if (shapes.size() < 3 || original_steps.size() != shapes.size() - 1)
+        return {{false, "a rewrite requires a complete product of three or more matrices"}};
+
+    // The host has already assigned slots. Feed that order to the same
+    // evaluator as linked source instead of rebuilding a product forest.
+    std::vector<compiler::Dimension> dims;
+    dims.reserve(shapes.size() + 1);
+    dims.push_back(shapes.front().first);
+    for (const auto& [rows, columns] : shapes) {
+        if (dims.back() != rows)
+            return {{false, "product step must combine adjacent conformable matrices"}};
+        dims.push_back(columns);
+    }
+    try {
+        return machine::price_geometry(machine::Geometry{dims}, original_steps, policy);
+    } catch (const machine::NonAdjacent&) {
+        return {{false, "product step must combine adjacent conformable matrices"}};
+    }
+}
+} // namespace proofline::transformation::rewrites

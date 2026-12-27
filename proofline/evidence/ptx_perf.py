@@ -179,7 +179,9 @@ from proofline.evidence.ptxas import (
     _resolve_device_for_arch,
     parse_ptxas_log,
 )
+from proofline.evidence.targets import artifact_device, pinned_catalog_device
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
 _WAIT_GROUP_RE = re.compile(r"wait_group\s+(\d+)")
@@ -541,29 +543,63 @@ def audit_ptx_performance(
     ptx_source: str | Path,
     *,
     arch: str | None = None,
-    device: GPU | None = None,
+    device: GPU | str | ConstraintIR | None = None,
     ptxas_log: str | Path | None = None,
     threads_per_cta: int | None = None,
     dynamic_smem_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Statically audit PTX instruction counts, per-block virtual-reg RAW chains, ISA match, and optional ptxas log."""
+    with artifact_device(device) as gpu:
+        return _audit_parsed_ptx(
+            parse_program(ptx_source),
+            arch=arch,
+            device=gpu,
+            ptxas_log=ptxas_log,
+            threads_per_cta=threads_per_cta,
+            dynamic_smem_bytes=dynamic_smem_bytes,
+        )
+
+
+def _audit_parsed_ptx(
+    parsed: dict[str, Any],
+    *,
+    arch: str | None,
+    device: GPU | None,
+    ptxas_log: str | Path | None,
+    threads_per_cta: int | None = None,
+    dynamic_smem_bytes: int | None = None,
+) -> dict[str, Any]:
+    """Cost the same parsed module that supplied the static verification results."""
     policy: AuditPolicy = PTX_AUDIT["default"]
-    parsed = parse_program(ptx_source)
     mod_target: str | None = parsed.get("target")
 
     # Separate module target resolution from explicit deployment target override (preserve mod `.target` `'a'` suffix unless explicit arch overrides)
-    explicit_target = arch if arch is not None else (device.arch if device is not None else None)
-    if device is not None and arch is None:
+    cap_dev: GPU | None
+    explicit_target = (
+        arch if arch is not None else (device.arch if device is not None else None)
+    )
+    if device is not None and (
+        arch is None
+        or (_canon_ptx_arch(arch) or "").removesuffix("a")
+        == _canon_ptx_arch(device.arch)
+    ):
         # A supplied device can have a private ISA or resource limits.
         # Its arch spelling must not send us back to a catalog preset.
         mod_arch = _canon_ptx_arch(mod_target)
-        same = mod_arch is not None and mod_arch.removesuffix("a") == _canon_ptx_arch(device.arch)
-        resolved_target_str: str | None = mod_target if same else device.arch
+        same = mod_arch is not None and mod_arch.removesuffix("a") == _canon_ptx_arch(
+            device.arch
+        )
+        resolved_target_str: str | None = arch or (mod_target if same else device.arch)
         cap_dev, arch_known = device, True
-        target_has_a_suffix = bool(resolved_target_str and resolved_target_str.endswith("a"))
+        target_has_a_suffix = bool(
+            resolved_target_str and resolved_target_str.endswith("a")
+        )
     else:
         resolved_target_str = arch if arch is not None else mod_target
-        cap_dev, arch_known, target_has_a_suffix = _resolve_device_for_arch(resolved_target_str)
+        cap_dev, arch_known, target_has_a_suffix = _resolve_device_for_arch(
+            resolved_target_str
+        )
+        cap_dev = pinned_catalog_device(cap_dev)
         if cap_dev is None and device is not None:
             cap_dev = device
             arch_known = True

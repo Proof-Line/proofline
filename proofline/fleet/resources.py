@@ -17,8 +17,7 @@ from proofline.fleet.system import SystemIR, load_environment, read_environment
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, DeviceSelection
 from proofline.host.ir import SemanticInput, physical
-from proofline.serving.ir import ServingInput, resolve_serving_model
-from proofline.serving.models import LLMConfig
+from proofline.serving.ir import ServingInput
 from proofline.serving.quantization import LLMQuantSpec, native_encoding
 
 if TYPE_CHECKING:
@@ -87,15 +86,6 @@ def bind_cluster(
 ) -> Iterator[ClusterInputs]:
     """Resolve the semantic closure once; use the same environment for prices and reports."""
 
-    subject: SemanticInput | None = None
-    prepared: serving_ir.Model
-    if isinstance(model, (Mapping, Path, SemanticInput)):
-        subject = SemanticInput.coerce(model)
-        prepared = subject.model
-    else:
-        prepared = resolve_serving_model(
-            model, online=False, entry="", inputs=None, members=None, bindings=None
-        )
     environment: SystemIR | ConstraintIR | str | GPU | DeviceSelection | None
     if isinstance(target, Mapping):
         environment = read_environment(target)
@@ -113,6 +103,20 @@ def bind_cluster(
         physical(selector, hourly_usd=hourly_usd) as machine,
         system.bind() if system is not None else nullcontext(),
     ):
+        # A prepared native model is already a linked projection. Every
+        # other frontend produces the same portable SemanticInput first.
+        from proofline.host.frontends import decoder_input
+
+        subject: SemanticInput | None = None
+        if isinstance(model, serving_ir.Model):
+            prepared: serving_ir.Model = model
+        else:
+            subject = (
+                SemanticInput.coerce(model)
+                if isinstance(model, (Mapping, Path, SemanticInput))
+                else decoder_input(model)
+            )
+            prepared = subject.model
         topo = (
             system.topology
             if system is not None and topology is None
@@ -128,15 +132,11 @@ def bind_cluster(
         )
         if jitter is not None:
             reliability = replace(reliability, rank_jitter_cv=jitter)
-        identity: dict[str, str] = {}
-        if isinstance(environment, (ConstraintIR, SystemIR)) or not isinstance(
-            model, (str, LLMConfig)
-        ):
-            identity.update(machine.identity(subject))
-            # The revision describes the effective system, including explicit
-            # overrides. Prices, checkpoint schedules and world size stay free.
-            effective: SystemIR = SystemIR(machine.constraints, topo, store, reliability)
-            identity.update(system_revision=effective.revision(), semantic_kind=prepared.kind)
+        # Identify the effective physical site, including overrides but
+        # excluding prices, checkpoint schedules and world size.
+        effective: SystemIR = SystemIR(machine.constraints, topo, store, reliability)
+        identity: dict[str, str] = machine.identity(subject)
+        identity.update(system_revision=effective.revision(), semantic_kind=prepared.kind)
         yield ClusterInputs(
             prepared,
             machine.gpu,

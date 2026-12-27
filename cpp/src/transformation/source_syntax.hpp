@@ -112,7 +112,9 @@ operands(const Node* n, const Term& t) {
         return {};
     const auto args = n->children("args"), keys = n->children("keywords");
     std::vector<const Node*> result;
-    if (t.inputs.size() == args.size() + keys.size() + 1)
+    const bool receiver = t.inputs.size() == args.size() + keys.size() + 1;
+    result.reserve(args.size() + keys.size() + receiver);
+    if (receiver)
         result.push_back(n->child("func")->child("value"));
     result.insert(result.end(), args.begin(), args.end());
     // The frontend binds named PyTorch operands in mathematical order.

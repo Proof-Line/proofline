@@ -1,3 +1,5 @@
+#include "tensor_expression.hpp"
+
 #include <proofline/application/semantic_graph.hpp>
 #include <proofline/transformation/semantic_search.hpp>
 
@@ -19,6 +21,14 @@ bind_semantic_search(py::module_& m) {
         .def_readonly("operands", &Contraction::operands)
         .def_readonly("bias_epilogue", &Contraction::bias_epilogue);
     py::class_<Projection>(m, "Projection")
+        .def(py::init([](py::sequence terms, py::sequence metadata, eq::Id root) {
+            Projection result;
+            result.expression = lower_expression(terms, metadata, root);
+            for (const eq::Value& v : result.expression.values)
+                if (!v.term.symbol.empty())
+                    result.labels.emplace(v.term.symbol, v.term.symbol);
+            return result;
+        }))
         .def_readonly("sites", &Projection::sites)
         .def_readonly("boundaries", &Projection::boundaries)
         .def_readonly("labels", &Projection::labels)

@@ -2,17 +2,16 @@
 
 from __future__ import annotations
 
-import ast
 import importlib
 import inspect
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 from hashlib import sha256
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from torch import nn
@@ -21,14 +20,17 @@ from proofline.graph.stage_checks import parse_dtype
 from proofline.host.invocation import ModelCall
 from proofline.host.models import _split_spec_and_call, instantiate_factory
 from proofline.host.project import ProjectModules
-from proofline.host.source import forwards, source_root
+from proofline.host.source import source_root
+
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
 
 
 class SourceUnavailable(ValueError):
     """The host can trace a live object but has no corresponding editable file."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, eq=False)
 class Captured:
     call: ModelCall
     model: nn.Module
@@ -41,6 +43,13 @@ class Captured:
     revisions: Mapping[Path, str]
     instantiate: Callable[[], nn.Module] | None = None
     framework_import: str | None = None
+
+    @cached_property
+    def definitions(self) -> SemanticInput:
+        """One immutable lexical image across retargeting and policy sweeps."""
+        from .lexical import compile_definitions
+
+        return compile_definitions(self)
 
 
 def _construct(
@@ -265,69 +274,3 @@ def _local_classes(model: nn.Module, entry: Path) -> dict[Path, dict[str, nn.Mod
             continue
         result.setdefault(path, {}).setdefault(owner.__qualname__, child)
     return result
-
-
-def region_samples(
-    unit: Captured, sources: Mapping[Path, bytes]
-) -> dict[nn.Module, tuple[torch.Tensor | None, ...]]:
-    """Propagate shape hints through plain submodule calls without executing forward.
-
-    The first observed signature is a specialization opportunity only. In other
-    branches and repeated invocations the emitted shape guard remains authoritative.
-    """
-    eligible: dict[int, Path] = {
-        id(child): path
-        for path, owners in unit.owners.items()
-        for child in owners.values()
-    }
-    hints: dict[nn.Module, tuple[torch.Tensor | None, ...]] = {
-        unit.model: unit.examples
-    }
-    if not unit.examples or len(eligible) < 2:
-        return hints
-    trees: dict[Path, dict[str, list[ast.FunctionDef]]] = {}
-    pending: list[nn.Module] = [unit.model]
-    while pending:
-        parent: nn.Module = pending.pop()
-        file: Path | None = eligible.get(id(parent))
-        if file is None:
-            continue
-        if file not in trees:
-            trees[file] = forwards(ast.parse(sources[file]))
-        methods: list[ast.FunctionDef] = trees[file].get(type(parent).__qualname__, [])
-        if len(methods) != 1:
-            continue
-        method: ast.FunctionDef = methods[0]
-        positional: list[ast.arg] = [*method.args.posonlyargs, *method.args.args]
-        if not positional:
-            continue
-        known: dict[str, torch.Tensor | None] = {
-            var.arg: value
-            for var, value in zip(
-                [*positional[1:], *method.args.kwonlyargs], hints[parent]
-            )
-        }
-        for call in ast.walk(method):
-            if not isinstance(call, ast.Call) or not isinstance(
-                call.func, ast.Attribute
-            ):
-                continue
-            receiver: ast.expr = call.func.value
-            if not isinstance(receiver, ast.Name) or receiver.id != positional[0].arg:
-                continue
-            child: nn.Module | None = parent._modules.get(call.func.attr)
-            if (
-                child is None
-                or id(child) not in eligible
-                or child in hints
-                or not call.args
-            ):
-                continue
-            values: tuple[torch.Tensor | None, ...] = tuple(
-                known.get(arg.id) if isinstance(arg, ast.Name) else None
-                for arg in call.args
-            )
-            if any(value is not None for value in values):
-                hints[child] = values
-                pending.append(child)
-    return hints

@@ -19,6 +19,20 @@ class LaunchAssessment(TypedDict):
     limiters: list[str]
 
 class ConstraintIR:
+    def residual(
+        self,
+        *,
+        tensor: float,
+        scalar: float,
+        special: float,
+        memory: float,
+        cache: float,
+        host: float,
+        occupied_bytes: float,
+        minimum_bytes: float,
+        fallback_host_bandwidth: float,
+        evict_cache: bool,
+    ) -> ConstraintIR: ...
     @property
     def profile(self) -> ResourceProfile: ...
     @property

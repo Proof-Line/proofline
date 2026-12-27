@@ -5,18 +5,22 @@ from __future__ import annotations
 import copy
 import subprocess
 import time
-from typing import Any
+from collections.abc import Mapping
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch
+    from torch import nn
 
 from proofline._native import attribution
 from proofline.config import settings
 from proofline.evidence.policy import LivePolicy, live_policy
-from proofline.evidence.timeline import model_floors
-from proofline.graph.custom_ops import materialize_meta_inputs
-from proofline.graph.meter import _parse_dtype
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.evidence.semantic import live_input, tensor_prediction
+from proofline.experiments.semantic import RuntimeCall, materialize
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget, SemanticInput, physical
 
 
 def _check_cuda_idle_gate(device_index: int = 0) -> tuple[bool, str]:
@@ -50,6 +54,8 @@ def _check_cuda_idle_gate(device_index: int = 0) -> tuple[bool, str]:
 
 
 def _clone_meta_to_live(val: Any, dev: torch.device, tdt: torch.dtype) -> Any:
+    import torch
+
     if torch.is_tensor(val):
         if val.device.type == "meta":
             if val.is_floating_point():
@@ -69,16 +75,70 @@ def _clone_meta_to_live(val: Any, dev: torch.device, tdt: torch.dtype) -> Any:
 
 
 def profile_live_gap(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | None = None,
+    model: nn.Module | SemanticInput | Path | Mapping[str, Any],
+    example_input: Any = None,
+    gpu: GPU | ConstraintIR | str | None = None,
     *,
     dtype: Any = None,
     backend: str | None = None,
     allow_shared_gpu: bool = False,
     iters: int | None = None,
+    semantic: SemanticInput | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    project_root: str | Path | None = None,
+    factory: str | None = None,
+    seed: int = 0,
 ) -> dict[str, Any]:
-    """Run an idle-gated live Eager vs CUDAGraph measurement and decompose into 4 Roofline buckets."""
+    """Profile real calls, optionally materialized from a bound semantic image."""
+    with physical(gpu) as target:
+        precision: Any = settings("analysis")["dtype"] if dtype is None else dtype
+        axes: dict[str, Any] = {
+            "batch_size": batch_size,
+            "prompt_len": prompt_len,
+            "context_len": context_len,
+        }
+        call: RuntimeCall
+        if isinstance(model, (SemanticInput, Mapping, Path)):
+            if semantic is not None:
+                raise ValueError("Supply the semantic image once")
+            subject: SemanticInput = SemanticInput.coerce(model)
+            if isinstance(example_input, Mapping):
+                subject = subject.bind(inputs=example_input)
+            elif example_input is not None and not isinstance(example_input, str):
+                subject = subject.bind(inputs=[",".join(map(str, example_input))])
+            call = materialize(
+                subject,
+                project_root=project_root,
+                factory=factory,
+                input_spec=example_input if isinstance(example_input, str) else None,
+                dtype=str(precision),
+                seed=seed,
+                **axes,
+            )
+        else:
+            call = RuntimeCall.live(
+                model, example_input, type(model).__qualname__, subject=semantic
+            )
+        return _profile(call, target, axes, precision, backend, allow_shared_gpu, iters)
+
+
+def _profile(
+    call: RuntimeCall,
+    target: BoundTarget,
+    axes: dict[str, Any],
+    dtype: Any,
+    backend: str | None,
+    allow_shared_gpu: bool,
+    iters: int | None,
+) -> dict[str, Any]:
+    import torch
+    from torch import nn
+
+    from proofline.graph.custom_ops import materialize_meta_inputs
+    from proofline.graph.meter import _parse_dtype
+
     dev_str: str = backend or (
         "cuda"
         if torch.cuda.is_available()
@@ -90,9 +150,8 @@ def profile_live_gap(
     )
     dev_obj: torch.device = torch.device(dev_str)
     dev_idx: int = int(dev_obj.index) if dev_obj.index is not None else 0
-    device: GPU = gpu or parse_device_spec(settings("analysis")["gpu"])[0]
+    device: GPU = target.gpu
     policy: LivePolicy = live_policy()
-    dtype = settings("analysis")["dtype"] if dtype is None else dtype
     iters = policy.iterations if iters is None else iters
 
     if dev_obj.type == "cuda" and not allow_shared_gpu:
@@ -102,9 +161,14 @@ def profile_live_gap(
         if not ok:
             return {"ok": False, "reason": msg}
 
-    t_stage_l2_us: float
-    t_canon_raw_us: float
-    t_stage_l2_us, t_canon_raw_us = model_floors(model, example_input, device, dtype)
+    model, example_input = call.model, call.inputs
+    if not isinstance(model, nn.Module):
+        raise TypeError("Live profiling requires a module with materialized weights")
+    subject: SemanticInput = call.subject or live_input(
+        model, example_input, target, dtype
+    )
+    prediction = tensor_prediction(subject, target, dtype=dtype, canonical=True, **axes)
+    t_stage_l2_us, t_canon_raw_us = prediction.floors()
 
     tdt: torch.dtype = _parse_dtype(dtype)
 
@@ -183,6 +247,14 @@ def profile_live_gap(
 
     return {
         "ok": True,
+        **target.identity(subject),
+        "workload_revision": subject.workload_revision(
+            **axes, dtype=prediction.report["dtype_key"], eval_mode=True
+        ),
+        "materialization": call.evidence["materialization"],
+        "execution_scope": "live_host",
+        "requested_dtype": str(dtype),
+        "runtime_dtype": str(tdt).removeprefix("torch."),
         "backend": str(dev_obj),
         "device_model": device.name,
         "cudagraph_captured": cudagraph_ok,

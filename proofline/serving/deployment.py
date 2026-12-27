@@ -6,52 +6,31 @@ framework objects or settings callbacks when comparing an offer population.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
-from proofline._native import deployment, encoding, inference, serving_ir
+from proofline._native import deployment, serving_ir
 from proofline.config import Configuration, current_config, settings, use_config
-from proofline.hardware.constraints import ConstraintIR, host_configuration
-from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU, DeviceSelection
+from proofline.host.ir import BoundTarget, SemanticInput, physical, workload_revision
 from proofline.serving.generation import (
     ServingPolicy,
     _routing,
-    architecture,
-    default_device,
+    _Target,
     live_prompt,
+    lower_target,
     serving_policy,
 )
-from proofline.serving.ir import FitTarget
-from proofline.serving.models import LLMConfig
+from proofline.serving.ir import FitTarget, ModelInput, prepared_model, serving_input
 from proofline.serving.quantization import (
     LLMQuantSpec,
     _coerce_quant_spec,
-    native_encoding,
     quantization_formats,
 )
-
-
-@dataclass(frozen=True, slots=True)
-class _Format:
-    encoding: encoding.Encoding
-    label: str
-    cache: str
-    canonical: str
-
-
-def _formats() -> Callable[[GPU, LLMQuantSpec], _Format]:
-    # The catalog snapshot owns format policy; the native model resolves
-    # table exceptions. Never cache a program or an offer by device name.
-    @lru_cache(maxsize=256)
-    def bind(device: GPU, spec: LLMQuantSpec) -> _Format:
-        choice: LLMQuantSpec = spec.for_device(device)
-        return _Format(
-            native_encoding(choice), choice.label, choice.effective_kv_dtype, choice.key
-        )
-
-    return bind
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +54,26 @@ class Study:
     request: deployment.Study | deployment.TensorStudy
     reserve_gib: float
     snapshot: Configuration = field(repr=False)
-    cfg: LLMConfig | serving_ir.Model | None = field(default=None, repr=False)
+    cfg: serving_ir.Model = field(repr=False)
+    identity: tuple[tuple[str, str], ...] = ()
+    explicit_context: bool = False
+
+    @contextmanager
+    def machine(
+        self,
+        gpu: GPU | DeviceSelection | str | FitTarget | ConstraintIR | None,
+        *,
+        num_gpus: int | None = None,
+        hourly_usd: float | None = None,
+    ) -> Iterator[BoundTarget]:
+        """Price one arm inside the caller's original catalog, including its sweep."""
+        with use_config(self.snapshot):
+            if gpu is None:
+                gpu = settings("fit")["gpu"]
+            if isinstance(gpu, FitTarget):
+                gpu = gpu.selection()
+            with physical(gpu, num_gpus=num_gpus, hourly_usd=hourly_usd) as machine:
+                yield machine
 
     def offer(
         self,
@@ -85,61 +83,43 @@ class Study:
         num_gpus: int = 1,
         hourly_usd: float | None = None,
     ) -> Offer:
-        with use_config(self.snapshot):
-            if isinstance(gpu, ConstraintIR):
-                gpu = FitTarget(gpu, num_gpus, hourly_usd)
-            if isinstance(gpu, FitTarget):
-                num_gpus = gpu.devices
-                hourly_usd = gpu.hourly_usd or 0.0
-                gpu = DeviceSelection.resolve(gpu.constraints).gpu
-            with use_config(host_configuration(gpu)):
-                return self._offer(gpu, quant, num_gpus, hourly_usd)
+        # Historically an implicit one leaves a fleet selector intact.
+        count: int | None = int(num_gpus) if int(num_gpus) > 1 else None
+        with self.machine(gpu, num_gpus=count, hourly_usd=hourly_usd) as machine:
+            return self.quote(machine, quant)
 
-    def _offer(
-        self,
-        gpu: GPU | str | None,
-        quant: LLMQuantSpec | str | None,
-        num_gpus: int,
-        hourly_usd: float | None,
-    ) -> Offer:
-        device: GPU
-        parsed: int
-        if gpu is None or quant is None:
-            defaults: Mapping[str, Any] = settings("fit")
-            gpu = defaults["gpu"] if gpu is None else gpu
-            quant = defaults["quant"] if quant is None else quant
-        device, parsed = (
-            parse_device_spec(gpu) if gpu is not None else (default_device(), 1)
+    def quote(self, machine: BoundTarget, quant: LLMQuantSpec | str | None) -> Offer:
+        spec: LLMQuantSpec = _coerce_quant_spec(
+            settings("fit")["quant"] if quant is None else quant
         )
-        count: int = int(num_gpus) if int(num_gpus) > 1 else parsed
-        spec: LLMQuantSpec = _coerce_quant_spec(quant)
-        if isinstance(self.cfg, LLMConfig):
-            spec = spec.for_model(self.cfg, device)
-        fmt: _Format = current_config().memoize(_formats)(device, spec)
-        tariff: float = device.hourly_usd if hourly_usd is None else float(hourly_usd)
-        request: deployment.Offer
-        revision: str = ""
-        if isinstance(self.cfg, serving_ir.Model):
-            constraints: ConstraintIR = device.constraint_ir()
-            request = self.cfg.offer(
-                constraints, fmt.encoding, count, tariff, self.reserve_gib
-            )
-            revision = constraints.revision()
-        else:
-            request = fmt.encoding.offer(
-                device.resource_profile(), count, tariff, self.reserve_gib
-            )
+        quote: _Target = lower_target(
+            machine.gpu,
+            spec,
+            self.cfg,
+            num_gpus=machine.count,
+            hourly_usd=machine.hourly_usd,
+            reserve_gib=self.reserve_gib,
+        )
         tensor: bool = isinstance(self.request, deployment.TensorStudy)
         return Offer(
-            device.name,
-            fmt.label.partition("/")[0] if tensor else fmt.label,
+            machine.gpu.name,
+            quote.label.partition("/")[0] if tensor else quote.label,
             spec.fmt,
-            "" if tensor else fmt.cache,
+            "" if tensor else quote.kv_dtype,
             spec.group_size,
-            request,
-            revision,
-            fmt.canonical,
+            quote.offer,
+            machine.revision,
+            quote.fmt,
         )
+
+    def quote_sweep(self, machine: BoundTarget, sweep: str | None) -> list[Offer]:
+        try:
+            specs: tuple[LLMQuantSpec, ...] = quantization_formats(sweep)
+        except KeyError as exc:
+            raise ValueError(
+                f"unknown catalogs.quantization_sweeps entry {exc}"
+            ) from exc
+        return [self.quote(machine, spec) for spec in specs]
 
     def precisions(
         self,
@@ -149,18 +129,12 @@ class Study:
         *,
         hourly_usd: float | None = None,
     ) -> list[Offer]:
-        with use_config(self.snapshot), use_config(host_configuration(gpu)):
-            try:
-                specs: tuple[LLMQuantSpec, ...] = quantization_formats(sweep)
-            except KeyError as exc:
-                raise ValueError(
-                    f"unknown catalogs.quantization_sweeps entry {exc}"
-                ) from exc
-            return [self._offer(gpu, spec, count, hourly_usd) for spec in specs]
+        with self.machine(gpu, num_gpus=count, hourly_usd=hourly_usd) as machine:
+            return self.quote_sweep(machine, sweep)
 
 
 def prepare_study(
-    cfg: LLMConfig | serving_ir.Model,
+    cfg: ModelInput,
     *,
     prompt_len: int | None,
     gen_len: int | None,
@@ -173,6 +147,54 @@ def prepare_study(
     allow_pd_disagg: bool | None = None,
     vram_reserve_gib: float | None = None,
 ) -> Study:
+    subject: SemanticInput | serving_ir.Model = serving_input(cfg)
+    model: serving_ir.Model = prepared_model(subject)
+    linkage: tuple[str, str] | None = (
+        (subject.revision, subject.binding_revision)
+        if isinstance(subject, SemanticInput)
+        else None
+    )
+    # Reuse a prepared decoder across rate cards. A tensor study may own
+    # a large graph and stays local to the query that requested it.
+    compile_study: Callable[..., Study] = (
+        _compile_study
+        if model.kind == "tensor"
+        else current_config().memoize(_decoder_studies)
+    )
+    return compile_study(
+        model,
+        linkage,
+        prompt_len,
+        gen_len,
+        ttft_slo_ms,
+        tpot_slo_ms,
+        prefix_cache_hit_rate,
+        context_len,
+        kv_pool_util,
+        chunked_prefill,
+        allow_pd_disagg,
+        vram_reserve_gib,
+    )
+
+
+def _decoder_studies() -> Callable[..., Study]:
+    return lru_cache(maxsize=128, typed=True)(_compile_study)
+
+
+def _compile_study(
+    model: serving_ir.Model,
+    linkage: tuple[str, str] | None,
+    prompt_len: int | None,
+    gen_len: int | None,
+    ttft_slo_ms: float | None,
+    tpot_slo_ms: float | None,
+    prefix_cache_hit_rate: float | None,
+    context_len: int | None,
+    kv_pool_util: float | None,
+    chunked_prefill: bool | None,
+    allow_pd_disagg: bool | None,
+    vram_reserve_gib: float | None,
+) -> Study:
     fit: Mapping[str, Any] = settings("fit")
     policy: ServingPolicy = serving_policy()
     prompt: int = max(1, int(fit["prompt_len"] if prompt_len is None else prompt_len))
@@ -184,7 +206,7 @@ def prepare_study(
         if prefix_cache_hit_rate is not None:
             raise ValueError("Supply either context_len or prefix_cache_hit_rate")
         new_tokens = prompt
-        if isinstance(cfg, serving_ir.Model) and cfg.kind == "tensor":
+        if model.kind == "tensor":
             from proofline._utils import strict_int
 
             # Independent query and key lengths may occur in either order.
@@ -222,21 +244,40 @@ def prepare_study(
         if allow_pd_disagg is None
         else allow_pd_disagg,
     )
-    request: deployment.Study | deployment.TensorStudy
-    if isinstance(cfg, serving_ir.Model):
-        request = cfg.study(
-            policy.coefficients(gated=cfg.gated), scenario, limits, new_tokens
-        )
-    else:
-        model: inference.Architecture = architecture(cfg)
-        request = deployment.Study(
-            model,
-            policy.coefficients(gated=model.ff.matrices == 3),
-            scenario,
-            limits,
-            new_tokens,
-        )
+    request: deployment.Study | deployment.TensorStudy = model.study(
+        policy.coefficients(gated=model.gated), scenario, limits, new_tokens
+    )
     reserve: float = (
         policy.vram_reserve_gib if vram_reserve_gib is None else float(vram_reserve_gib)
     )
-    return Study(cfg.name, scenario, request, reserve, current_config(), cfg)
+    # All placements price one reference workload. A fixed tensor program
+    # can require a larger probe than the decoder's single request.
+    identity: tuple[tuple[str, str], ...] = ()
+    if linkage is not None:
+        options: dict[str, Any] = {}
+        if not isinstance(request, deployment.TensorStudy) or scenario.generated:
+            options["gen_len"] = scenario.generated
+        revision: str = workload_revision(
+            *linkage,
+            batch_size=request.probe_batch
+            if isinstance(request, deployment.TensorStudy)
+            else 1,
+            prompt_len=request.new_tokens,
+            context_len=scenario.prompt,
+            **options,
+        )
+        identity = (
+            ("semantic_revision", linkage[0]),
+            ("binding_revision", linkage[1]),
+            ("workload_revision", revision),
+        )
+    return Study(
+        model.name,
+        scenario,
+        request,
+        reserve,
+        current_config(),
+        model,
+        identity,
+        context_len is not None,
+    )

@@ -17,8 +17,11 @@ if TYPE_CHECKING:
     from proofline._native.semantic_graph import Program
     from proofline._native.serving_ir import Model
     from proofline.graph.ir import ComputeDAG
+    from proofline.graph.onnx import OnnxGraph
+    from proofline.graph.trace import TraceResult
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
+    from proofline.serving.gguf import GGUFSnapshot
     from proofline.serving.models import LLMConfig
 
 LinkFacts: TypeAlias = Mapping[str, Any] | Sequence[str]
@@ -119,8 +122,14 @@ def _canonical_trace_storage(program: Document) -> None:
             ):
                 if field in attrs:
                     attrs[field] = number.sub(storage, attrs[field])
-            for field in sorted(attrs):
+            # Most attributes describe shapes and operator policy, often
+            # dozens per site. Only order fields which can introduce roots.
+            for field in sorted(
+                k for k in attrs if "root" in k or k == "trace.external_inputs"
+            ):
                 value: str = attrs[field]
+                if value in ("()", "[]", "{}"):
+                    continue
                 if field.endswith("_root_id") or field == "trace.input_root_sig":
                     attrs[field] = number.sub(storage, value, count=1)
                 elif field.endswith("_root_ids"):
@@ -158,7 +167,9 @@ class _Definitions:
     has_attention: bool
 
     @classmethod
-    def read(cls, image: Mapping[str, Any] | str | Path) -> _Definitions:
+    def read(
+        cls, image: Mapping[str, Any] | str | Path, *, owned: bool = False
+    ) -> _Definitions:
         path: Path | None = Path(image) if isinstance(image, (str, Path)) else None
         raw: object = read_json(path) if path is not None else image
         label: str = str(path) if path else "Semantic IR"
@@ -182,8 +193,14 @@ class _Definitions:
         try:
             # A program can travel with or without its source maps. Canonical
             # identity follows definitions across both representations.
-            definitions: Document = json.loads(_snapshot(program))
+            # A reader gives up its private parse tree once the wire bytes
+            # have been frozen. Only caller-owned dictionaries need a copy.
+            private: bool = isinstance(program, dict) and (owned or path is not None)
+            definitions: Document
             if bare:
+                definitions = (
+                    dict(program) if private else json.loads(_snapshot(program))
+                )
                 snapshot: Document = _bare_image(definitions)
             else:
                 snapshot = {
@@ -194,6 +211,12 @@ class _Definitions:
             # Keep launch references and file labels for presentation in both
             # wire forms. They describe where to find weights, not the work.
             encoded: bytes = _snapshot(snapshot)
+            if not bare:
+                # The full image is already a snapshot. Reuse those bytes
+                # instead of encoding a potentially large program twice.
+                definitions = (
+                    dict(program) if private else json.loads(encoded)["program"]
+                )
             has_attention: bool = False
             for row in _located_rows(definitions):
                 row.pop("location", None)
@@ -223,6 +246,22 @@ class _Definitions:
             raise ValueError(f"{label}: invalid semantic image: {exc}") from exc
 
 
+_UNBOUND: bytes = _snapshot({"entry": "", "inputs": {}, "members": {}, "bindings": {}})
+
+
+@dataclass(frozen=True)
+class _Observation:
+    """A taken path already in memory. Materialize source.v1 only for exchange."""
+
+    trace: ComputeDAG | TraceResult
+
+    @cached_property
+    def definitions(self) -> _Definitions:
+        from proofline.source import from_trace
+
+        return _Definitions.read(from_trace(self.trace), owned=True)
+
+
 @dataclass(frozen=True, init=False, eq=False)
 class SemanticInput:
     """An owned semantic image and one entry binding, independent of the target.
@@ -232,7 +271,7 @@ class SemanticInput:
     prepared native projections live as long as this object.
     """
 
-    _definitions: _Definitions
+    _source: _Definitions | _Observation
     _options: bytes
     entry: str
 
@@ -246,10 +285,10 @@ class SemanticInput:
     ) -> None:
         # Keep the immutable definitions, but never copy the previous binding's
         # cached native graph, decoder geometry or normalized linkage.
-        definitions: _Definitions
+        definitions: _Definitions | _Observation
         options: Document
         if isinstance(image, SemanticInput):
-            definitions = image._definitions
+            definitions = image._source
             options = image.options
         else:
             definitions = _Definitions.read(image)
@@ -263,9 +302,68 @@ class SemanticInput:
         ):
             if value is not None:
                 options[key] = _facts(value)
-        object.__setattr__(self, "_definitions", definitions)
+        object.__setattr__(self, "_source", definitions)
         object.__setattr__(self, "entry", options["entry"])
         object.__setattr__(self, "_options", _snapshot(options))
+
+    @classmethod
+    def _unbound(cls, source: _Definitions | _Observation) -> SemanticInput:
+        subject: SemanticInput = cls.__new__(cls)
+        object.__setattr__(subject, "_source", source)
+        object.__setattr__(subject, "_options", _UNBOUND)
+        object.__setattr__(subject, "entry", "")
+        return subject
+
+    @classmethod
+    def _from_trace(cls, trace: ComputeDAG | TraceResult) -> SemanticInput:
+        """Take ownership of an observation, including its partial-path diagnostics."""
+        return cls._unbound(_Observation(trace))
+
+    @classmethod
+    def _from_interchange(
+        cls, image: Document, projection: OnnxGraph | GGUFSnapshot
+    ) -> SemanticInput:
+        """Adopt both products of a file reader without parsing its own output."""
+        subject: SemanticInput = cls._unbound(_Definitions.read(image, owned=True))
+        object.__setattr__(subject, "_interchange", projection)
+        return subject
+
+    @cached_property
+    def _interchange(self) -> OnnxGraph | GGUFSnapshot:
+        from proofline.host.interchange import project_interchange
+
+        return project_interchange(self)
+
+    @property
+    def _definitions(self) -> _Definitions:
+        source: _Definitions | _Observation = self._source
+        return source if isinstance(source, _Definitions) else source.definitions
+
+    @property
+    def _trace(self) -> ComputeDAG | TraceResult | None:
+        # A rebind changes linkage: only the original signature can reuse the
+        # observed graph. Other signatures link the same saved definitions.
+        if isinstance(self._source, _Observation) and self._options == _UNBOUND:
+            return self._source.trace
+        return None
+
+    @cached_property
+    def _observation(self) -> ComputeDAG | None:
+        """Original ordered observation, shared read-only by its projections."""
+        if self.frontend != "trace" or self._options != _UNBOUND:
+            return None
+        from proofline.graph.trace import CompleteTrace, PartialTrace
+
+        trace: ComputeDAG | TraceResult | None = self._trace
+        if trace is None:
+            from proofline.graph.semantic import restore_observation
+
+            return restore_observation(self)
+        if isinstance(trace, CompleteTrace):
+            return trace.graph
+        if isinstance(trace, PartialTrace):
+            return trace.prefix
+        return trace
 
     @classmethod
     def coerce(
@@ -296,10 +394,14 @@ class SemanticInput:
     @property
     def frontend(self) -> str:
         """Source dialect, without rematerializing the program."""
-        return self._definitions.frontend
+        return (
+            "trace" if isinstance(self._source, _Observation) else self._source.frontend
+        )
 
     @property
     def is_decoder(self) -> bool:
+        if isinstance(self._source, _Observation):
+            return False
         return any(
             not self.entry or symbol == self.entry or symbol.endswith("." + self.entry)
             for symbol in self._definitions.decoders
@@ -431,6 +533,9 @@ class SemanticInput:
     def graph(self) -> Program:
         from proofline._native.semantic_graph import Program
 
+        trace: ComputeDAG | TraceResult | None = self._trace
+        if trace is not None:
+            return Program.from_trace(trace)
         return Program(self.document, self.options)
 
     def sites(
@@ -502,42 +607,49 @@ class BoundTarget:
 
 @contextmanager
 def physical(
-    target: str | GPU | DeviceSelection | ConstraintIR | None,
+    target: str | GPU | DeviceSelection | ConstraintIR | BoundTarget | None,
     *,
     num_gpus: int | None = None,
     hourly_usd: float | None = None,
 ) -> Iterator[BoundTarget]:
-    """Bind the physical snapshot and its formats for one query, restoring the caller on exit."""
+    """Bind the physical snapshot and its formats, including a retained offer."""
     from proofline._utils import strict_float, strict_int
     from proofline.config import settings, use_config
-    from proofline.hardware.constraints import (
-        ConstraintIR,
-        _host_device,
-        host_configuration,
-    )
+    from proofline.hardware.constraints import _host_device, host_configuration
     from proofline.hardware.devices import DeviceSelection
 
-    if target is None:
-        target = settings("analysis")["gpu"]
-    try:
-        selected: DeviceSelection = DeviceSelection.resolve(target)
-    except KeyError as exc:
-        raise ValueError(exc.args[0]) from exc
-    count: int = selected.count
+    if isinstance(target, BoundTarget):
+        # A caller may retain the quote after leaving its acquisition scope.
+        # Re-enter the vocabulary even when all other facts are unchanged.
+        offer: BoundTarget = target
+    else:
+        selector: str | GPU | DeviceSelection | ConstraintIR = (
+            settings("analysis")["gpu"] if target is None else target
+        )
+        try:
+            selected: DeviceSelection = DeviceSelection.resolve(selector).pinned()
+        except KeyError as exc:
+            raise ValueError(exc.args[0]) from exc
+        device: GPU = selected.gpu
+        ir: ConstraintIR = device.constraint_ir()
+        offer = BoundTarget(device, ir, selected.count, device.hourly_usd)
+
+    count: int = offer.count
     if num_gpus is not None:
         count = strict_int(num_gpus, "num_gpus", min_val=1)
-        if selected.count > 1 and count != selected.count:
+        if offer.count > 1 and count != offer.count:
             raise ValueError(
-                f"num_gpus={count} conflicts with fleet of {selected.count} devices"
+                f"num_gpus={count} conflicts with fleet of {offer.count} devices"
             )
-    price: float = 0.0 if isinstance(target, ConstraintIR) else selected.gpu.hourly_usd
+    price: float = offer.hourly_usd
     if hourly_usd is not None:
         price = strict_float(hourly_usd, "hourly_usd", min_val=0)
-    ir: ConstraintIR = selected.gpu.constraint_ir()
-    with use_config(host_configuration(selected)):
-        gpu: GPU = (
-            selected.gpu
-            if price == selected.gpu.hourly_usd
-            else _host_device(ir, hourly_usd=price)
+    if count != offer.count or price != offer.hourly_usd:
+        quoted: GPU = (
+            offer.gpu
+            if price == offer.hourly_usd
+            else _host_device(offer.constraints, hourly_usd=price)
         )
-        yield BoundTarget(gpu, ir, count, price)
+        offer = BoundTarget(quoted, offer.constraints, count, price)
+    with use_config(host_configuration(offer.constraints)):
+        yield offer

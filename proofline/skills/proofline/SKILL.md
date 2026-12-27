@@ -14,7 +14,7 @@ for the installed flags.
 
 | User wants | Start here |
 |---|---|
-| Run many engines from a saved model and machine | [paired](references/paired.md) |
+| Choose between a live call, saved program and operator shape | [paired](references/paired.md) |
 | Find a bottleneck or compare revisions | [check](references/check.md), [diff](references/diff.md) |
 | Supply a model, shapes, controls or shared settings | [inputs](references/inputs.md), [config](references/config.md) |
 | Inspect physical limits or freeze a target for compilation | [constraints](references/constraints.md) |

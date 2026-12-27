@@ -10,11 +10,13 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from math import prod
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from proofline.compiler.fx_triton_codegen import LiveModule
+    from proofline.compiler.lowering.partition import KernelProgram
     from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
     from proofline.host.ir import SemanticInput
 
 Record = dict[str, Any]
@@ -108,6 +110,7 @@ class _Value:
     kwargs: Record = field(default_factory=dict)
     is_view: bool = False
     source: str = ""
+    operand_ports: dict[_Value, tuple[str, str, str]] = field(default_factory=dict)
 
     @property
     def meta(self) -> Record:
@@ -115,7 +118,10 @@ class _Value:
 
     @property
     def all_input_nodes(self) -> list[_Value]:
-        return list(dict.fromkeys(x for x in self.args if isinstance(x, _Value)))
+        values: tuple[Any, ...] = self.args
+        if self.op == "output" and isinstance(values[0], tuple):
+            values = values[0]
+        return list(dict.fromkeys(x for x in values if isinstance(x, _Value)))
 
     def evaluate(self, env: Mapping[_Value, Any]) -> Any:
         import torch
@@ -309,6 +315,10 @@ def _operation(site: Record, operands: list[_Value]) -> _Value:
         args,
         kwargs,
         source=address,
+        operand_ports={
+            value: (port["kind"], port["role"], port["dtype"])
+            for port, value in zip(site["inputs"], operands, strict=True)
+        },
     )
 
 
@@ -466,116 +476,9 @@ def prepare_execution(
     return tape
 
 
-def _describe(node: _Value) -> Record | None:
-    """Map resolved operands to the launchers' tensor and scalar ABI."""
-    if node.is_view or not node.shape:
-        return None
-    op: str = node.target.removeprefix("F.")
-    args: tuple[Any, ...] = node.args
-    opts: Record = node.kwargs
-    common: Record = {"module_name": node.source}
-    if op in ("linear", "matmul", "addmm"):
-        if op == "addmm":
-            if any(v != 1 for v in opts.values()):
-                return None
-            bias, a, b = args
-        else:
-            a, b = args[:2]
-            bias = args[2] if len(args) > 2 else None
-        if not isinstance(a, _Value) or not isinstance(b, _Value):
-            return None
-        if len(a.shape) < 2 or len(b.shape) != 2:
-            return None
-        k, n = b.shape[::-1] if op == "linear" else b.shape
-        if a.shape[-1] != k or (bias is not None and bias.shape != (n,)):
-            return None
-        return dict(
-            common,
-            kind="f_linear" if op == "linear" else op,
-            node=node,
-            a_node=a,
-            b_kind="node",
-            b_target=None,
-            b_node=b,
-            transpose_b=op == "linear",
-            bias_kind="node" if bias else None,
-            bias_target=None,
-            bias_node=bias,
-            m=prod(a.shape[:-1]),
-            n=n,
-            k=k,
-            batch_shape=a.shape[:-1],
-            out_shape=node.shape,
-        )
-    if op in _NORMALIZE or op == "softmax":
-        if op == "softmax":
-            if opts.get("dim") not in (-1, len(node.shape) - 1):
-                return None
-        elif args[1] != node.shape[-1:]:
-            return None
-        w: _Value | None = args[2] if len(args) > 2 else None
-        bias = args[3] if len(args) > 3 else None
-        return dict(
-            common,
-            red_kind=op.replace("_", ""),
-            core_nodes=[node],
-            x_node=args[0],
-            out_node=node,
-            weight_kind="node" if w else None,
-            weight_target=None,
-            weight_node=w,
-            bias_kind="node" if bias else None,
-            bias_target=None,
-            bias_node=bias,
-            eps=float(opts.get("eps", 2**-23 if op == "rms_norm" else 1e-5)),
-            rows=prod(node.shape[:-1]),
-            hidden_dim=node.shape[-1],
-            shape=node.shape,
-            decomposed=False,
-        )
-    if op in ("add", "sub", "mul", "div", "maximum", "minimum") and not opts.get(
-        "rounding_mode"
-    ):
-        return dict(
-            common,
-            op=op,
-            kind="binary",
-            lhs=args[0],
-            rhs=args[1],
-            alpha=float(opts.get("alpha", 1)),
-        )
-    if op in (
-        "silu",
-        "gelu",
-        "relu",
-        "sigmoid",
-        "tanh",
-        "exp",
-        "log",
-        "sqrt",
-        "rsqrt",
-        "square",
-        "neg",
-        "abs",
-    ):
-        return dict(common, op=op, kind="unary", x=args[0], **opts)
-    if op == "pow" and isinstance(args[1], (int, float)):
-        return dict(common, op=op, kind="unary", x=args[0], exponent=float(args[1]))
-    if op == "clamp":
-        return dict(
-            common,
-            op=op,
-            kind="clamp",
-            x=args[0],
-            min_val=opts.get("min"),
-            max_val=opts.get("max"),
-        )
-    return None
-
-
-def _partition(tape: Execution) -> list[Record]:
+def _program(tape: Execution) -> KernelProgram:
     from proofline._native.region import Region
-    from proofline.compiler.lowering.partition import partition_nodes
+    from proofline.compiler.lowering.partition import KernelProgram
     from proofline.semantics.ir import Instruction
 
     ids: dict[_Value, int] = {node: i for i, node in enumerate(tape.nodes[:-1])}
@@ -594,7 +497,7 @@ def _partition(tape: Execution) -> list[Record]:
     exits: list[int] = (
         [ids[x] for x in outputs] if isinstance(outputs, tuple) else [ids[outputs]]
     )
-    return partition_nodes(Region(instructions, exits), tape.nodes, _describe)
+    return KernelProgram.bind(Region(instructions, exits), tape.nodes, {})
 
 
 def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
@@ -810,10 +713,11 @@ def lower_semantic_to_python(
 
 
 def lower_semantic_to_triton(
-    subject: SemanticInput,
-    target: ConstraintIR,
+    subject: SemanticInput | LiveModule,
+    target: ConstraintIR | str | GPU,
     *,
     dtype: str | None = None,
+    mixed_precision_plan: Mapping[str, Any] | None = None,
     max_rel_error: float | None = None,
     fuse_fp8_epilogue: bool = False,
     verify_cpu: bool = True,
@@ -822,61 +726,53 @@ def lower_semantic_to_triton(
     prompt_len: int = 1,
     context_len: int | None = None,
 ) -> Record:
-    """Lower a linked semantic entry using the live FX path's physical backend."""
-    from proofline._utils import strict_bool, strict_float
-    from proofline.compiler.fx_triton_codegen import _lower_partition
-    from proofline.compiler.lowering.precision import _extract_layer_precision_map
+    """Bind the frontend's capabilities, then lower the ordered entry once."""
+    from proofline.compiler.fx_triton_codegen import (
+        KernelInvocation,
+        LiveModule,
+        bind_live,
+        lower_program,
+    )
     from proofline.host.ir import physical
 
-    strict_bool(fuse_fp8_epilogue, "fuse_fp8_epilogue")
-    strict_bool(verify_cpu, "verify_cpu")
-    if max_rel_error is not None:
-        max_rel_error = strict_float(
-            max_rel_error, "max_rel_error", min_val=0.0, exclusive_min=True
-        )
-    with physical(target) as device:
+    with physical(target, num_gpus=1) as device:
         cap: ConstraintIR = device.constraints
-        tape: Execution = prepare_execution(
-            subject,
-            batch_size=batch_size,
-            prompt_len=prompt_len,
-            context_len=context_len,
-        )
-        base: str = _bind_types(tape, cap, dtype)
-        plan: Record | None = None
-        if max_rel_error is not None and any(
-            n.target in ("F.linear", "F.conv2d", "matmul", "addmm") for n in tape.nodes
-        ):
-            from proofline.discovery.precision_ir import pareto_ir
-
-            plan = pareto_ir(
+        entry: KernelInvocation
+        tape: Execution | None = None
+        if isinstance(subject, LiveModule):
+            entry = bind_live(subject, cap, dtype)
+        else:
+            axes: Record = {
+                "batch_size": batch_size,
+                "prompt_len": prompt_len,
+                "context_len": context_len,
+            }
+            tape = prepare_execution(subject, **axes)
+            base: str = _bind_types(tape, cap, dtype)
+            entry = KernelInvocation(
+                _program(tape),
+                base,
+                _signature(tape, subject, cap, base, **axes),
                 subject,
-                cap,
-                max_rel_error=max_rel_error,
-                batch_size=batch_size,
-                prompt_len=prompt_len,
-                context_len=context_len,
+                verify=lambda groups: _verify(tape, groups),
+                axes=axes,
             )
-        precision, summary = _extract_layer_precision_map(plan, max_rel_error)
-        if plan:
-            for layer in plan["layers"]:
-                if layer["layer"] in precision:
-                    for site in layer["site_ids"]:
-                        precision[f"site{site}"] = precision[layer["layer"]]
-        result: Record = _lower_partition(
-            tape.nodes,
-            _partition(tape),
+        result: Record = lower_program(
+            entry.program,
             cap,
-            base,
-            precision,
-            summary,
-            max_rel_error,
-            fuse_fp8_epilogue,
-            (lambda groups: _verify(tape, groups)) if verify_cpu else None,
+            entry.dtype,
+            precision_subject=entry.precision_subject,
+            samples=entry.samples,
+            axes=entry.axes,
+            mixed_precision_plan=mixed_precision_plan,
+            max_rel_error=max_rel_error,
+            fuse_fp8_epilogue=fuse_fp8_epilogue,
+            verify_cpu=verify_cpu,
+            verify=entry.verify,
         )
-        result.update(
-            _signature(tape, subject, cap, base, batch_size, prompt_len, context_len)
-        )
+        result.update(entry.identity)
+        if tape is None:
+            return result
         if package_semantics is not None:
             # Fused epilogues can change rounding relative to eager execution.
             # Keep candidate kernels available for inspection in exact packages.
@@ -884,7 +780,7 @@ def lower_semantic_to_triton(
                 result["summary"]["n_triton_kernels"]
             )
             result["runtime"] = "guarded_triton" if accelerated else "torch"
-            result["entry_code"] = _reference(tape, cap, base) + (
+            result["entry_code"] = _reference(tape, cap, entry.dtype) + (
                 _dispatch(tape) if accelerated else ""
             )
         parity: Record = result["cpu_semantic_parity"]

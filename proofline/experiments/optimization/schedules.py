@@ -19,8 +19,9 @@ from proofline.experiments.optimization.runtime import (
     as_mapping,
     option_values,
 )
-from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Product
 from proofline.scheduling.defaults import workspace_budget, workspace_domain
 from proofline.scheduling.gemm_domain import prepare_gemm_planner
 from proofline.scheduling.non_gemm_solvers import (
@@ -328,10 +329,12 @@ def _evaluate_triton_config(
     )
     nw = _strict_int(cfg.get("num_warps", tiles["num_warps"]), "num_warps", min_val=1)
     ns = _strict_int(cfg.get("num_stages", tiles["num_stages"]), "num_stages", min_val=1)
-    m_v = _strict_int(prob.get("M", dimensions["M"]), "problem.M", min_val=1)
-    n_v = _strict_int(prob.get("N", dimensions["N"]), "problem.N", min_val=1)
-    k_v = _strict_int(prob.get("K", dimensions["K"]), "problem.K", min_val=1)
-    batch_v = _strict_int(prob.get("batch", dimensions["batch"]), "problem.batch", min_val=1)
+    product: Product = Product(
+        m=_strict_int(prob.get("M", dimensions["M"]), "problem.M", min_val=1),
+        n=_strict_int(prob.get("N", dimensions["N"]), "problem.N", min_val=1),
+        k=_strict_int(prob.get("K", dimensions["K"]), "problem.K", min_val=1),
+        batch=_strict_int(prob.get("batch", dimensions["batch"]), "problem.batch", min_val=1),
+    )
     split_k = _strict_int(
         cfg.get("SPLIT_K", cfg.get("split_k", tiles["split_k"])), "split_k", min_val=1
     )
@@ -386,7 +389,7 @@ def _evaluate_triton_config(
     )
     planner = prepare_gemm_planner(target, dtype, pinned)
     request = GemmRequest(
-        m_v, n_v, k_v, batch_v, eff_reg_cap, 1, True, False, False, False, "triton",
+        product.m, product.n, product.k, product.batch, eff_reg_cap, 1, True, False, False, False, "triton",
         max_workspace_bytes,
     )
     window: dict[str, Any] = planner.inspect(request, bm, bn, bk, nw, mode, split_k)
@@ -437,16 +440,16 @@ def _evaluate_triton_config(
             "PRUNED_ZERO_RESIDENT_CTAS", f"0 resident CTAs/SM: {occ['limiters']}", "occupancy_zero"
         )
     # Wave-quantized effective latency estimate (compute vs HBM with tail-wave factor)
-    n_ctas = batch_v * math.ceil(m_v / bm) * math.ceil(n_v / bn) * split_k
+    n_ctas = product.batch * math.ceil(product.m / bm) * math.ceil(product.n / bn) * split_k
     sm_count = max(1, int(target.device_facts()["sms"]))
     cap_wave = max(1, sm_count * res_ctas)
     n_waves = math.ceil(n_ctas / cap_wave)
     wave_eff = float(n_ctas) / float(n_waves * cap_wave)
-    total_flops = 2.0 * float(batch_v) * m_v * n_v * k_v
+    total_flops: float = float(product.flops)
     # Split-K workspace partials are written by split-K CTAs AND read back by the reduction stage (>= 2x workspace traffic).
     b_elem: float = target.profile.storage_bytes(target.canonical_format(dtype))
     total_bytes: float = (
-        float(batch_v) * (m_v * k_v + k_v * n_v + m_v * n_v) * b_elem
+        product.compulsory_bytes((b_elem, b_elem, b_elem))
         + 2.0 * window["workspace_bytes"]
     )
     # Wave occupancy derates the hardware floor. Dispatch is paid once,
@@ -497,7 +500,7 @@ def _evaluate_schedule_candidate(
     cfg: Mapping[str, object] = as_mapping(cand.get("config"))
     dimensions: Mapping[str, Any] = settings("optimization_shapes")[kind]
     tiles: Mapping[str, Any] = settings("optimization_tiles")
-    target: ConstraintIR = compile_constraints(gpu)
+    target: ConstraintIR = gpu if isinstance(gpu, ConstraintIR) else gpu.constraint_ir()
     cand_max_regs = _strict_int(
         cfg.get("max_regs_per_thread", max_regs_per_thread),
         "max_regs_per_thread",
@@ -643,6 +646,7 @@ def _evaluate_schedule_candidate(
             ),
             v_head_dim=_optional_dim(raw_vhd_e, "v_head_dim"),
             causal=_strict_bool(prob.get("causal", dimensions["causal"]), "problem.causal"),
+            causal_alignment=str(cfg.get("causal_alignment", prob.get("causal_alignment", "bottom_right"))),
             dtype=dtype,
             kv_dtype=raw_kvd_e,
             device=target,

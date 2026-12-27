@@ -1,6 +1,7 @@
 #include <proofline/application/semantic_cost.hpp>
 #include <proofline/formula.hpp>
 
+#include <array>
 #include <cassert>
 #include <cmath>
 
@@ -55,16 +56,24 @@ transfer(const application::serving::Target& target) {
     fn.outputs = {3};
     const application::semantic_graph::Program graph(Program{.functions = {fn}});
     const c::Projection projection(graph, {2, 8});
-    auto program = projection.program(target, "bf16");
-    // All formats use the same stage DAG. A machine row binds independent
-    // weight and activation widths while preserving the custom link stage.
-    auto compact = projection.program(target, "w4a16");
-    assert(compact.machine_fields == program.machine_fields);
-    program.machines.push_back(std::move(compact.machines.front()));
+    performance::ResourceProgram program;
+    const std::array offers{c::Offer{target, "first", "bf16"}, c::Offer{target, "second", "w4a16"}};
+    program.objectives = {{"latency_s", performance::Goal::Minimize}};
     program.inputs.emplace_back("size", program::Axis{0., 1024.});
     program.resources.push_back({"out", expression::Formula(1024.).compile()});
-    program.stages.push_back({"send", {"ir_done"}, {{"out", expression::input("size").compile()}}});
-    const auto result = performance::ResourceStudy(std::move(program)).solve();
+    program.stages.push_back({"send", {}, {{"out", expression::input("size").compile()}}});
+    const auto transfer = performance::ResourceStudy(c::bind(program, offers)).solve();
+    assert(metric(transfer, "latency_s", 1) == 1.);
+    assert(transfer.scenario(2).device == "second");
+    // Bind exactly the same user program and machine grid, now after a
+    // semantic invocation. Physical rates are independent of the prefix.
+    program.stages.front().after.push_back("ir_done");
+    const auto result =
+        performance::ResourceStudy(c::bind(std::move(program), offers, &projection)).solve();
+    for (std::size_t row = 0; row < 4; ++row) {
+        assert(metric(result, "duration_send", row) == metric(transfer, "duration_send", row));
+        assert(metric(result, "element_bytes", row) == metric(transfer, "element_bytes", row));
+    }
     assert(result.points().feasible == 4);
     assert(metric(result, "ir_flops") == 2 * 8 * 16 * (2 * 32 + 1));
     assert(metric(result, "ir_resident_bytes") == 32 * 16 * 2);

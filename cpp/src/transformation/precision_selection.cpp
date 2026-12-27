@@ -116,6 +116,40 @@ PrecisionSession::PrecisionSession(
     PrecisionPolicy policy,
     Edges edges
 )
+    : PrecisionSession(
+          std::move(layers),
+          recipe_count,
+          budgets,
+          policy,
+          edges,
+          EdgeLifetime::Borrowed
+      ) {}
+
+LinkedPrecisionSession::LinkedPrecisionSession(
+    std::vector<PrecisionLayer> layers,
+    std::size_t recipe_count,
+    std::span<const double> budgets,
+    PrecisionPolicy policy,
+    std::optional<std::vector<PrecisionEdge>> edges
+)
+    : session_(
+          std::move(layers),
+          recipe_count,
+          budgets,
+          policy,
+          edges,
+          PrecisionSession::EdgeLifetime::Retained
+      ),
+      edges_(policy.verify ? std::move(edges) : std::nullopt) {}
+
+PrecisionSession::PrecisionSession(
+    std::vector<PrecisionLayer> layers,
+    std::size_t recipe_count,
+    std::span<const double> budgets,
+    PrecisionPolicy policy,
+    Edges edges,
+    EdgeLifetime lifetime
+)
     : layers_(std::move(layers)),
       policy_(policy),
       by_recipe_(recipe_count) {
@@ -126,7 +160,7 @@ PrecisionSession::PrecisionSession(
         throw std::invalid_argument("Invalid precision cast bandwidth or traffic ratio");
     }
     if (edges) {
-        if (policy.verify)
+        if (policy.verify && lifetime == EdgeLifetime::Borrowed)
             throw std::invalid_argument(
                 "Detached precision selection requires analytical evaluation"
             );
@@ -311,6 +345,11 @@ PrecisionSession::pending() const {
 
 void
 PrecisionSession::observe(std::size_t trial, std::optional<double> rms) {
+    record_trial(trial, rms, {});
+}
+
+void
+PrecisionSession::record_trial(std::size_t trial, std::optional<double> rms, Edges edges) {
     if (phase_ == Phase::Done || trial != trial_)
         throw std::invalid_argument("Observation does not match pending precision trial");
     const bool valid = rms && std::isfinite(*rms) && *rms >= 0;
@@ -325,7 +364,7 @@ PrecisionSession::observe(std::size_t trial, std::optional<double> rms) {
         if (phase_ == Phase::Mixed) {
             if (!passed && policy_.tighten && upgrade(plan))
                 return;
-            assess_mixed(passed);
+            assess_mixed(passed, edges);
             if (phase_ == Phase::ReplayUniform)
                 return;
         } else {
@@ -334,7 +373,7 @@ PrecisionSession::observe(std::size_t trial, std::optional<double> rms) {
         }
     }
     ++cursor_;
-    advance();
+    advance(edges);
 }
 
 const std::vector<UniformPrecision>&

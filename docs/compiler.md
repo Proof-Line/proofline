@@ -69,6 +69,11 @@ The analytical optimizer includes the compiler's `source_plan` even when
 emitting files. The graph plan and source plan serve distinct purposes:
 a favorable cost estimate leaves numerical parity unmeasured.
 
+A [callable source plan](source-export.md#reuse-a-saved-lexical-program)
+adds the live state necessary to guard a replacement. A captured path
+supplies observations for graph optimization and blueprints; the source
+plan uses the lexical program so untaken branches survive publication.
+
 ### Choose the artifact
 
 * **Executable tensor package:** `--emit-source DIR` without a checkout emits

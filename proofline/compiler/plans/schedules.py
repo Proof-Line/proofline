@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
-from collections.abc import Callable, Generator, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -27,27 +26,10 @@ from proofline.scheduling.policies import GemmBackend
 from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
 if TYPE_CHECKING:
-    from torch import nn
+    from proofline.compiler.optimization_input import OptimizationInput
 
 
 _DEPTH_RANK = {d: i for i, d in enumerate(VALID_DEPTHS)}
-
-
-@contextlib.contextmanager
-def _aligned_eval_mode(model: nn.Module | ComputeDAG, eval_mode: bool) -> Generator[None, None, None]:
-    """Temporarily set uniform eval/train mode and restore EVERY submodule's `.training` flag non-recursively (handles shared modules!)."""
-    if isinstance(model, ComputeDAG):
-        # The semantic projection already selected its execution scope.
-        yield
-        return
-    orig_modes = [(subm, bool(subm.training)) for subm in model.modules()]
-    try:
-        model.train(not eval_mode)
-        yield
-    finally:
-        # Assign `.training` directly per unique module so shared submodules (e.g. frozen BN) are never overwritten by another parent!
-        for subm, orig_tr in orig_modes:
-            subm.training = orig_tr
 
 
 @dataclass(frozen=True)
@@ -115,13 +97,15 @@ def _skipped_conv(node: OpNode) -> dict[str, Any]:
 
 
 def plan_schedules(
-    model: nn.Module | ComputeDAG,
-    example_input: Any,
+    source: OptimizationInput,
     raw_dag: ComputeDAG,
     device: GPU,
     *,
     dtype: str,
     eff_eval_mode: bool,
+    batch_size: int,
+    prompt_len: int,
+    context_len: int | None,
     include_backward: bool,
     max_regs_per_thread: int,
     memory_budget_mb: float | None,
@@ -151,18 +135,18 @@ def plan_schedules(
         state = selection.GraphWork.INVALID
     blueprint: CapturedBlueprint
     if collect:
-        with _aligned_eval_mode(model, eff_eval_mode):
-            bp_raw = plan_fusion_blueprint(
-                model,
-                example_input,
-                gpu=device,
-                dtype=dtype,
-                eval_mode=eff_eval_mode,
-                include_backward=include_backward,
-                recompute_policy=recompute_policy,
-                memory_budget_mb=memory_budget_mb,
-                max_regs_per_thread=max_regs_per_thread,
-            )
+        bp_raw = plan_fusion_blueprint(
+            source.subject,
+            gpu=device,
+            live_model=source.live_model,
+            dtype=dtype,
+            batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
+            eval_mode=eff_eval_mode,
+            include_backward=include_backward,
+            recompute_policy=recompute_policy,
+            memory_budget_mb=memory_budget_mb,
+            max_regs_per_thread=max_regs_per_thread,
+        )
         blueprint = capture_blueprint(
             bp_raw,
             backward=include_backward,

@@ -12,6 +12,13 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from proofline.commands.optimization import (
+    _baseline_spec_source_sha256 as _baseline_spec_source_sha256,
+)
+from proofline.commands.optimization import (
+    evaluate_trial,
+    prepare_baseline,
+)
 from proofline.commands.options import (
     CommandParser,
     add_ir_input,
@@ -33,10 +40,6 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_topk_int,
     _parse_cli_unit_float,
 )
-from proofline.commands.verbs.random_state import (
-    _isolated_rng_context_for_autoloop,
-    _seed_all_rngs_for_init,
-)
 from proofline.config import effective_settings, use_config
 from proofline.host.analysis import _parse_single_gpu_spec
 
@@ -47,41 +50,10 @@ if TYPE_CHECKING:
     from proofline.host.ir import SemanticInput
 
 
-def _baseline_spec_source_sha256(spec: str) -> str | None:
-    """Hash backing source file when a model spec points to `<path.py>:<symbol>` (including constructor kwargs with `:`)."""
-    import hashlib
-
-    from proofline.host.models import _split_spec_and_call
-    from proofline.host.targets import resolve_target
-
-    s: str = resolve_target(str(spec or "").strip(), None).spec
-    if not s:
-        return None
-    file_part: str
-    try:
-        file_part, _, _, _, _ = _split_spec_and_call(s)
-    except Exception:
-        if ":" not in s:
-            return None
-        file_part = s.split("(", 1)[0].rsplit(":", 1)[0].strip()
-    if file_part and os.path.isfile(file_part):
-        try:
-            with open(file_part, "rb") as _fh:
-                return hashlib.sha256(_fh.read()).hexdigest()[:24]
-        except OSError:
-            return None
-    return None
-
-
 def _resolve_autoloop_cli_gpu(spec: str) -> GPU:
     s: str = str(spec or "").strip()
     if not s:
         raise ValueError("--gpu must be a non-empty single-GPU preset or profile JSON path")
-    if s.lower().endswith(".json") and os.path.isfile(s):
-        from proofline.hardware.calibrate import load_profile
-
-        gpu_obj, _a0, _costs = load_profile(s)
-        return gpu_obj
     return _parse_single_gpu_spec(s, command="autoloop")
 
 
@@ -312,8 +284,6 @@ class _Axes(TypedDict, total=False):
 
 
 def _baseline(a: argparse.Namespace) -> tuple[str, Any, Any, _Axes]:
-    from proofline.host.models import _instantiate_model, parse_input_spec
-
     subject: SemanticInput | None = ir_input(a) if a.ir else None
     if subject is not None:
         return subject.name, subject, None, {
@@ -321,8 +291,8 @@ def _baseline(a: argparse.Namespace) -> tuple[str, Any, Any, _Axes]:
             "prompt_len": a.prompt_len or 1,
             "context_len": a.context_len,
         }
-    label, model = _instantiate_model(a.model if a.action == "diagnose" else a.baseline, meta_init=True)
-    return label, model, parse_input_spec(a.input, default_dtype=a.dtype), {}
+    selector: str = a.model if a.action == "diagnose" else a.baseline
+    return (*prepare_baseline(selector, a.input, a.dtype), {})
 
 
 def _start(a: argparse.Namespace, target: GPU | ConstraintIR) -> dict[str, Any]:
@@ -394,39 +364,13 @@ def _diagnose(a: argparse.Namespace, target: GPU | ConstraintIR) -> dict[str, An
 
 
 def _evaluate(a: argparse.Namespace, sess: OptimizationSession) -> dict[str, Any]:
-    from proofline.hardware.constraints import host_configuration
-    from proofline.host.models import _instantiate_model, parse_input_spec
-
-    cfg: dict[str, Any] = sess.state["config"]
-    override: GPU | ConstraintIR | None = a.constraints or (
-        _resolve_autoloop_cli_gpu(a.gpu) if a.gpu is not None else None
-    )
-    target: GPU = sess._gpu(override)
-    cmod: Any
-    bmod: Any
-    inp: Any
-    if a.ir:
-        from proofline.experiments.optimization.semantic import candidate_spec
-
-        candidate: dict[str, Any] = {"ir": a.ir}
-        candidate.update({k: getattr(a, k) for k in ("entry", "inputs", "members", "bindings") if getattr(a, k)})
-        cmod = candidate_spec(candidate, baseline=sess.semantic_baseline)["model"]
-        bmod = inp = None
-    else:
-        with use_config(host_configuration(target)), _isolated_rng_context_for_autoloop(a.seed):
-            inp = parse_input_spec(a.input, default_dtype=str(cfg["dtype"]))
-            _seed_all_rngs_for_init(a.seed)
-            _lb, bmod = _instantiate_model(a.baseline, meta_init=False)
-            sess_base_lbl: str = str(sess.state["baseline"].get("label") or "")
-            if sess_base_lbl and _lb != sess_base_lbl:
-                raise ValueError(f"eval baseline {_lb!r} conflicts with persisted session baseline {sess_base_lbl!r}")
-            _seed_all_rngs_for_init(a.seed)
-            _lc, cmod = _instantiate_model(a.candidate, meta_init=False)
-    return sess.evaluate_candidate(
-        a.id,
-        cmod,
-        baseline_model=bmod,
-        example_input=inp,
+    trial: SemanticInput | None = ir_input(a) if a.ir else None
+    return evaluate_trial(
+        sess, a.id, trial if trial is not None else a.candidate,
+        baseline=a.baseline,
+        input_spec=getattr(a, "input", None),
+        linkage={k for k in ("entry", "inputs", "members", "bindings") if getattr(a, k)},
+        gpu_override=a.constraints or (_resolve_autoloop_cli_gpu(a.gpu) if a.gpu else None),
         plan_only=a.plan_only,
         project_root=a.project_root,
         candidate_root=a.candidate_root,
@@ -446,8 +390,6 @@ def _evaluate(a: argparse.Namespace, sess: OptimizationSession) -> dict[str, Any
         inductor_cache=a.inductor_cache,
         notes=a.notes,
         force_skip_prune=bool(a.skip_prune),
-        gpu_override=target,
-        baseline_source_sha256=_baseline_spec_source_sha256(a.baseline) if a.baseline else None,
     )
 
 

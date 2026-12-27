@@ -9,8 +9,7 @@ from types import MappingProxyType
 from typing import Any
 
 from proofline._utils import strict_bool, strict_float, strict_int
-from proofline.config import Catalog, effective_settings
-from proofline.hardware.devices import GPU
+from proofline.config import Catalog
 
 NONLINEAR_OPS: frozenset[str] = frozenset(
     ["sin", "cos", "tanh", "sigmoid", "relu", "silu", "gelu", "abs", "sqrt"]
@@ -223,13 +222,3 @@ def _decode(name: str, data: Mapping[str, Any]) -> MonoidPolicy:
 
 
 POLICIES: Catalog[MonoidPolicy] = Catalog("monoids", _decode)
-
-
-def target_options(gpu: str | GPU | None, dtype: str | None) -> tuple[str | GPU, str]:
-    if gpu is None or dtype is None:
-        policy: Mapping[str, Any] = effective_settings("discover")
-        if gpu is None:
-            gpu = policy["gpu"]
-        if dtype is None:
-            dtype = policy["dtype"]
-    return gpu, dtype

@@ -141,13 +141,13 @@ def test_raw_trace_is_shared_and_incomplete_paths_cannot_be_ranked() -> None:
             return x.relu()
 
     model: Counted = Counted()
-    # One regular and one canonical trace. Neither metering nor microarchitecture
-    # should execute another forward, which could take a different control path.
+    # Canonicalization, metering and microarchitecture must observe the
+    # same forward. Another invocation could select a different control path.
     assert diagnose(model, (16, 16), gpu="h100", quiet=True)["ok"]
-    assert Counted.calls == 2
+    assert Counted.calls == 1
     Counted.calls = 0
     plan: dict[str, Any] = optimize_module(model, (16, 16), gpu="h100", depth="graph")
-    assert Counted.calls == 2
+    assert Counted.calls == 1
     assert plan["bounds_summary_us"]["dag_work_valid"]
     with pytest.raises(IncompleteTraceError):
         optimize_module(nn.Linear(32, 16), (16, 16), gpu="h100", depth="graph")

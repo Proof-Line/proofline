@@ -25,6 +25,31 @@ main() {
     assert(result.recommendation.sweep.size() == reference.recommendation.sweep.size());
     assert(result.recommendation.economics.at(0).offer == 1);
 
+    // Shape callers must retain the target's private vocabulary too.
+    auto aliases = target.aliases();
+    aliases["local4"] = "w4a16";
+    const Engine local(
+        resources::ConstraintIR(target.profile(), target.architecture(), aliases, target.layouts())
+    );
+    const auto via_shape = local.fit(
+        shape,
+        1,
+        "local4",
+        2.8,
+        d::builtin_scenario(),
+        std::array{d::builtin_offer("h200", "awq")}
+    );
+    const auto via_source = local.fit(program, 1, "local4", 2.8);
+    assert(
+        via_shape.recommendation.primary.weights_bytes
+        == reference.recommendation.primary.weights_bytes
+    );
+    assert(
+        via_shape.recommendation.primary.objective.tokens_per_second
+        == via_source.recommendation.primary.objective.tokens_per_second
+    );
+    assert(via_shape.recommendation.economics.size() == 1);
+
     // Explicit invocation lengths supersede a probabilistic hit-rate cap.
     auto cached = d::builtin_scenario();
     cached.prompt = 4096;

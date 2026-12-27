@@ -426,12 +426,12 @@ from proofline.graph.ir import OpNode as OpNode
 from proofline.graph.latency_bounds import phase_report as phase_report
 from proofline.graph.latency_bounds import print_phase_report as print_phase_report
 from proofline.graph.latency_bounds import trace_stages as trace_stages
-from proofline.graph.meter import analyze as analyze
-from proofline.graph.meter import compare_models as compare_models
-from proofline.graph.meter import print_compare as print_compare
-from proofline.graph.meter import report_from_dag as report_from_dag
-from proofline.graph.meter import reports_from_dag as reports_from_dag
 from proofline.graph.phase import Phase as Phase
+from proofline.graph.queries import analyze as analyze
+from proofline.graph.queries import compare_models as compare_models
+from proofline.graph.queries import print_compare as print_compare
+from proofline.graph.queries import report_from_dag as report_from_dag
+from proofline.graph.queries import reports_from_dag as reports_from_dag
 from proofline.graph.trace import CompleteTrace as CompleteTrace
 from proofline.graph.trace import IncompleteTraceError as IncompleteTraceError
 from proofline.graph.trace import PartialTrace as PartialTrace

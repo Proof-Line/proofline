@@ -14,8 +14,8 @@ from proofline.experiments.optimization.runtime import (
     _finite_pos,
     _session_gpu,
     _strict_int,
+    validate_dtype,
 )
-from proofline.experiments.optimization.runtime import validate_dtype
 from proofline.experiments.optimization.semantic import Invocation, restore
 from proofline.hardware.constraints import host_configuration
 from proofline.hardware.devices import GPU
@@ -155,7 +155,7 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
                     f"vs speedup_ci95_x_raw[{ci_i}]={crf}): {p}"
                 )
     wl = base.get("workload_identity")
-    if data["schema_version"] == _IR_SESSION_SCHEMA_VERSION:
+    if data["schema_version"] == _IR_SESSION_SCHEMA_VERSION or "semantic_ir" in base:
         try:
             subject = restore(base)
             request: Invocation = Invocation(**cfg["invocation"])
@@ -163,21 +163,24 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
                 expected: dict[str, str] = request.identity(subject, cfg["dtype"], cfg["eval_mode"])
                 if "workload_revision" in base and base["workload_revision"] != expected["workload_revision"]:
                     raise ValueError("baseline workload_revision mismatch")
-                current: dict[str, Any] = request.interface(subject, cfg["dtype"], cfg["eval_mode"])
+                current: dict[str, Any] = (
+                    {} if base.get("trace_error") else request.interface(subject, cfg["dtype"], cfg["eval_mode"])
+                )
                 if "workload_revision" not in base and isinstance(wl, dict):
                     # The original ABI synthesized all logits and omitted KV
                     # input ports. Reproject them from the authenticated image.
                     fields: tuple[str, ...] = ("schema", "invocation", "dtype_canonical", "eval_mode")
                     if all(wl.get(key) == current[key] for key in fields):
                         wl = base["workload_identity"] = current
-                if wl != current:
+                if base.get("semantic_interface", wl) != current:
                     raise ValueError("baseline semantic workload identity mismatch")
                 base.update(expected)
                 if best.get("is_baseline"):
                     best.update(expected)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"Corrupted OptimizationSession semantic binding: {p}: {exc}") from exc
-        return p, data, device
+        if data["schema_version"] == _IR_SESSION_SCHEMA_VERSION:
+            return p, data, device
     if not isinstance(wl, dict) or any(
         not isinstance(wl.get(k), str) or not str(wl.get(k)).strip()
         for k in ("input_shape_digest", "input_layout_digest", "baseline_class")

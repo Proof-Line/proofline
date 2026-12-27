@@ -8,7 +8,10 @@ import json
 import os
 import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from proofline.hardware.devices import GPU
 
 from proofline.commands.inspection import (
     add_region,
@@ -24,7 +27,6 @@ def resolve_ptx_arch(arch: str | None, *, command: str) -> str | None:
     """Keep raw SM targets precise; the PTX source can also declare its own target."""
     if arch is None or re.fullmatch(r"sm_?[0-9]+[a-z]?", arch.strip(), re.IGNORECASE):
         return arch
-    from proofline.hardware.devices import GPU
 
     gpu: GPU = _parse_single_gpu_spec(arch, command=command)
     return gpu.arch if gpu.arch.startswith("sm") else arch
@@ -34,11 +36,7 @@ def bind_ptx_arch(
     arch: str | None, binding: dict[str, Any], *, command: str
 ) -> str | None:
     """Retain the specific deployment profile when mapping a semantic site."""
-    if (
-        "ir" in binding
-        and arch
-        and not re.fullmatch(r"sm_?[0-9]+[a-z]?", arch.strip(), re.IGNORECASE)
-    ):
+    if arch and not re.fullmatch(r"sm_?[0-9]+[a-z]?", arch.strip(), re.IGNORECASE):
         binding["constraints"] = _parse_single_gpu_spec(
             arch, command=command
         ).constraint_ir()
@@ -46,7 +44,7 @@ def bind_ptx_arch(
     return resolve_ptx_arch(arch, command=command)
 
 
-def resolve_triton_gpu(arch: str | None, *, command: str) -> str | None:
+def resolve_triton_gpu(arch: str | None, *, command: str) -> str | GPU | None:
     """Triton verification needs a device rather than an instruction-set target."""
     if arch is None:
         return None
@@ -59,8 +57,11 @@ def resolve_triton_gpu(arch: str | None, *, command: str) -> str | None:
     )
     if spec is None:
         spec = key if key in GPU_PRESETS else arch
-    _parse_single_gpu_spec(spec, command=command)
-    return spec
+    # Preserve stable preset keys for extensions. A measured profile path
+    # must be consumed once, before importing or executing a user kernel.
+    return (
+        spec if spec in GPU_PRESETS else _parse_single_gpu_spec(spec, command=command)
+    )
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -251,7 +252,7 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
             )
         from proofline.evidence.triton_launch import parse_blocks, parse_grid
 
-        triton_gpu: str | None = resolve_triton_gpu(
+        triton_gpu: str | GPU | None = resolve_triton_gpu(
             a.gpu, command="proofline verify-ptx"
         )
         with (

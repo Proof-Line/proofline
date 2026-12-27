@@ -106,28 +106,6 @@ def analyze_cluster_collective(
     Captures NVL72 / XGMI / ICI scale-up domains, leaf rail locality, spine oversubscription,
     ECMP hash polarization, PFC congestion penalties, and concurrent multi-collective fabric sharing.
     """
-    if isinstance(topology, (SystemIR, ConstraintIR)):
-        from proofline.fleet.system import compile_system
-
-        system: SystemIR = topology if isinstance(topology, SystemIR) else compile_system(topology)
-        with system.bind():
-            row: dict[str, Any] = analyze_cluster_collective(
-                op,
-                msg_bytes,
-                n_ranks,
-                system.topology,
-                rank_stride=rank_stride,
-                skew_factor=skew_factor,
-                concurrent_fabric_share=concurrent_fabric_share,
-                congestion_load=congestion_load,
-                use_symmetric_mem=use_symmetric_mem,
-                hierarchical_overlap=hierarchical_overlap,
-            )
-        return {
-            **row,
-            "constraint_revision": system.device.revision(),
-            "system_revision": system.revision(),
-        }
     if congestion_load is None:
         congestion_load = settings("fleet")["collective_load"]
     if op not in _COLLECTIVE_OPS:
@@ -140,13 +118,16 @@ def analyze_cluster_collective(
         concurrent_fabric_share, "concurrent_fabric_share", exclusive_min=0.0, max_val=1.0
     )
     cong = _strict_float(congestion_load, "congestion_load", min_val=0.0, max_val=1.0)
-    topo = (
-        infer_cluster_topology(topology)
-        if isinstance(topology, GPU)
-        else infer_cluster_topology(None, topology)
-    )
+    identity: dict[str, str] = {}
+    if isinstance(topology, (SystemIR, ConstraintIR, GPU)):
+        from proofline.fleet.system import compile_system
 
-    result = network(topo).collective(
+        site: SystemIR = topology if isinstance(topology, SystemIR) else compile_system(topology)
+        fabric: kernel.Network = network(site.topology, site.wire)
+        identity.update(constraint_revision=site.device.revision(), system_revision=site.revision())
+    else:
+        fabric = network(infer_cluster_topology(None, topology))
+    result = fabric.collective(
         op, mbytes, ranks, stride, skew, fab_share, cong, use_symmetric_mem, hierarchical_overlap
     )
     t_su, t_leaf, t_spine, setup, transfer, vol_su, vol_leaf, vol_spine = result.links
@@ -154,6 +135,7 @@ def analyze_cluster_collective(
     t_total: float = result.duration_us
     eff_bw: float = total_vol / (t_total * 1000.0) if t_total > 0 else 0.0
     return {
+        **identity,
         "op": op,
         "n_ranks": ranks,
         "rank_stride": stride,

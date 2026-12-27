@@ -17,6 +17,7 @@ from proofline._native.profile import FormatPolicy, ResourceProfile
 from proofline.config import Catalog, current_config, settings
 
 if TYPE_CHECKING:
+    from proofline._native.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 _RATE_FIELDS = ("F", "F_fp32", "F_tf32", "F_fp8", "F_fp4", "F_int8", "F_sfu")
@@ -184,16 +185,56 @@ def validate_catalogs() -> None:
 
 
 @dataclass(frozen=True, slots=True)
-class _Rates:
+class _Clocks:
+    bandwidth: float
+    graph_seconds: float
+    dispatch_seconds: float
+
+    def step(self, graph: bool) -> float:
+        return self.graph_seconds if graph else self.dispatch_seconds
+
+
+@dataclass(frozen=True, slots=True)
+class _Rates(_Clocks):
     # Freeze references as one entry so concurrent lookups never see mixed profiles.
-    device: GPU
+    device: GPU | ConstraintIR
     profile: ResourceProfile
     dense: dict[str, float]
     sparse: dict[str, float]
+    aliases: dict[str, str]
+
+    @classmethod
+    def from_profile(
+        cls, device: GPU | ConstraintIR, profile: ResourceProfile,
+        target: ConstraintIR | None = None,
+    ) -> _Rates:
+        dense: dict[str, float]
+        sparse: dict[str, float]
+        dense, sparse = profile.rate_tables()
+        # A native caller may attach a vocabulary to an existing measurement.
+        # Those aliases need not be duplicated in the profile's rate table.
+        aliases: dict[str, str] = target.aliases if target is not None else {}
+        return cls(
+            profile.bandwidth(), profile.graph_seconds(), profile.dispatch_seconds(),
+            device, profile, dense, sparse, aliases,
+        )
+
+    def key(self, dtype: Any) -> str:
+        token: str = _token(dtype)
+        key: str = self.aliases.get(token, token)
+        if key not in self.dense and isinstance(dtype, str) and dtype in self.dense:
+            return dtype
+        return key
+
+    def peak(self, dtype: Any, sparse: bool = False) -> float:
+        table: dict[str, float] = self.sparse if sparse else self.dense
+        if isinstance(dtype, str) and dtype in table and dtype not in self.aliases:
+            return table[dtype]
+        key: str = self.key(dtype)
+        return table[key] if key in table else self.profile.peak_flops(key, sparse)
 
 
-def _compile_rates() -> Callable[[GPU], _Rates]:
-    """Pin one format policy per configuration; resolve each physical device once."""
+def _format_policy() -> FormatPolicy:
     from proofline._native import hardware
 
     policies: dict[str, list[hardware.RateRule]] = {
@@ -203,43 +244,62 @@ def _compile_rates() -> Callable[[GPU], _Rates]:
         ]
         for spec in FORMATS.values()
     }
-    policy: FormatPolicy = FormatPolicy(
+    return FormatPolicy(
         hardware.RatePlan(policies),
         {spec.name: (spec.storage_bytes, spec.sparse) for spec in FORMATS.values()},
         current_config().memoize(_format_aliases),
     )
 
+
+def _compile_rates() -> Callable[[GPU | ConstraintIR], _Rates]:
+    """Resolve one compact projection per device and physical vocabulary."""
+    from proofline._native.constraints import ConstraintIR
+
     @lru_cache(maxsize=256)
     def resolve(device: GPU, source: str) -> _Rates:
+        policy: FormatPolicy = current_config().memoize(_format_policy)
         channels: dict[str, float] = {
             k: getattr(device, k)
             for k in (*_RATE_FIELDS, *_FLAGS, *_MULTIPLIERS)
             if getattr(device, k) is not None
         }
         profile: ResourceProfile = policy.resolve(device, source, channels)
-        return _Rates(device, profile, *profile.rate_tables())
+        return _Rates.from_profile(device, profile)
+
+    # Pinned images do not consult the worker's format policy. Key by the
+    # actual profile too: physical equality can ignore labels and provenance.
+    pinned = lru_cache(maxsize=256)(_Rates.from_profile)
 
     # Avoid hashing a large device record at every occurrence of an operator.
     recent: _Rates | None = None
 
-    def lookup(device: GPU) -> _Rates:
+    def lookup(device: GPU | ConstraintIR) -> _Rates:
         nonlocal recent
         entry: _Rates | None = recent
         if entry is None or entry.device is not device:
-            entry = recent = resolve(device, getattr(device, "_resource_source", "supplied"))
+            if isinstance(device, ConstraintIR):
+                entry = pinned(device, device.profile, device)
+            else:
+                bound: ConstraintIR | None = getattr(device, "_bound_constraints", None)
+                if bound is not None:
+                    entry = pinned(device, bound.profile, bound)
+                else:
+                    entry = resolve(device, getattr(device, "_resource_source", "supplied"))
+            recent = entry
         return entry
 
     return lookup
 
 
-def resource_profile(device: GPU) -> ResourceProfile:
+def rates_for(device: GPU | ConstraintIR) -> _Rates:
+    """Shared clock and throughput projection for compact operator queries."""
+    return current_config().memoize(_compile_rates)(device)
+
+
+def resource_profile(device: GPU | ConstraintIR) -> ResourceProfile:
     """Snapshot effective rates and capacities under the current format policy."""
-    return current_config().memoize(_compile_rates)(device).profile
+    return rates_for(device).profile
 
 
-def peak_flops(device: GPU, dtype: Any, sparse_24: bool) -> float:
-    entry: _Rates = current_config().memoize(_compile_rates)(device)
-    rates: dict[str, float] = entry.sparse if sparse_24 else entry.dense
-    if isinstance(dtype, str) and dtype in rates:
-        return rates[dtype]
-    return entry.profile.peak_flops(_token(dtype), sparse_24)
+def peak_flops(device: GPU | ConstraintIR, dtype: Any, sparse_24: bool) -> float:
+    return rates_for(device).peak(dtype, sparse_24)

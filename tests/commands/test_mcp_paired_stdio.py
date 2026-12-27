@@ -111,6 +111,41 @@ def inspect(X, Y, BLOCK: tl.constexpr):
     }
 
 
+def _publish(tmp_path: Path, constraints: Record) -> dict[str, Record]:
+    # Publishing a patch additionally requires a matching live checkout.
+    root: Path = tmp_path / "checkout"
+    root.mkdir()
+    (root / ".git").mkdir()
+    source: Path = root / "layer.py"
+    source.write_text(
+        """import torch
+from torch import nn
+
+class Projection(nn.Module):
+    def forward(self, x, weight):
+        return torch.relu(x @ weight)
+""",
+        encoding="utf-8",
+    )
+    args: Record = {
+        "target": f"{source}:Projection",
+        "input_spec": "256,128:client32;128,64:client32",
+        "constraints": constraints,
+        "dtype": "client32",
+        "backend": "triton",
+        "semantics": "numerical",
+        "profile": {"shapes": [{"shape": [256, 128], "reference_us": 12, "kernel_us": 1}]},
+    }
+    return {
+        "compile:live": {**args, "emit_patch": str(tmp_path / "live.patch")},
+        "compile:bound": {
+            **args,
+            "source_ir": compile_files(source, root=root)["program"],
+            "emit_patch": str(tmp_path / "bound.patch"),
+        },
+    }
+
+
 def _client(tmp_path: Path, calls: dict[str, Record]) -> dict[str, Record]:
     messages: list[Record] = [
         {
@@ -128,7 +163,7 @@ def _client(tmp_path: Path, calls: dict[str, Record]) -> dict[str, Record]:
             {
                 "id": key,
                 "method": "tools/call",
-                "params": {"name": f"proofline_{key}", "arguments": args},
+                "params": {"name": f"proofline_{key.partition(':')[0]}", "arguments": args},
             }
             for key, args in calls.items()
         ],
@@ -156,7 +191,7 @@ def _client(tmp_path: Path, calls: dict[str, Record]) -> dict[str, Record]:
     for reply in replies[2:]:
         key: str = reply["id"]
         # Independent clients validate the declaration, not just the Python adapter.
-        schema: Record = schemas[key]
+        schema: Record = schemas[key.partition(":")[0]]
         jsonschema.validate(calls[key], schema)
         selector: str = {"diff": "gpu_a", "verify_ptx": "arch"}.get(key, "gpu")
         # A detached environment and a named device are exclusive sources.
@@ -181,7 +216,16 @@ def test_replay_inline_images_in_fresh_server(tmp_path: Path) -> None:
         },
     )
     calls: dict[str, Record] = _calls(tmp_path, machine.to_dict())
+    calls.update(_publish(tmp_path, machine.to_dict()))
     reports: dict[str, Record] = _client(tmp_path, calls)
+    live: Record = reports.pop("compile:live")
+    bound: Record = reports.pop("compile:bound")
+    assert live["constraint_revision"] == bound["constraint_revision"] == machine.revision()
+    assert live["semantic_revision"] == bound["semantic_revision"]
+    assert live["plan_id"] == bound["plan_id"]
+    assert live["patch_changed"] and bound["patch_changed"]
+    assert Path(live["patch"]).read_bytes() == Path(bound["patch"]).read_bytes()
+
     subject: pl.SemanticInput = pl.SemanticInput(
         calls["check"]["target"], entry="Projection", inputs=calls["check"]["inputs"]
     )

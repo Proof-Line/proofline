@@ -21,7 +21,8 @@ from proofline.commands.verbs.arguments import (
 )
 from proofline.config import effective_settings
 from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.host.kernels import schedule_ir, solve_schedule
+from proofline.host.kernels import schedule_ir
+from proofline.host.kernels import solve_schedule as solve_schedule
 from proofline.scheduling.policies import (
     GEMM_MODES,
     DotBackend,
@@ -319,10 +320,9 @@ def _cmd_schedule(argv: list[str]) -> None:
 
     subject = cli_subject(a)
     use_z3: bool = a.family == "gemm" and a.z3
-    rep: dict[str, Any] = (
-        solve_schedule(a.family, device=gpu, kwargs=params, use_z3=use_z3)
-        if subject is None
-        else schedule_ir(subject, gpu, a.family, use_z3=use_z3, **cli_kernel_options(a, params))
+    rep: dict[str, Any] = schedule_ir(
+        subject, gpu, a.family, use_z3=use_z3,
+        **(cli_kernel_options(a, params) if subject is not None else params),
     )
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))

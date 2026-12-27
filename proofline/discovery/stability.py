@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from proofline._native import equality
-from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.config import effective_settings, settings
@@ -17,14 +16,7 @@ from proofline.discovery.policies import (
     api_flag,
 )
 from proofline.evidence.formats import ALIASES, FORMATS
-from proofline.hardware.devices import GPU
 from proofline.hardware.formats import NumericFormat, format_spec
-
-
-def _resolve_gpu(gpu: str | GPU | None) -> GPU:
-    if gpu is None:
-        gpu = effective_settings("discover")["gpu"]
-    return _resolve_gpu_shared(gpu, single_only=True, caller="discover")
 
 
 def _norm_dtype(dtype: str | None) -> str:

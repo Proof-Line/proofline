@@ -1,4 +1,5 @@
 #include "proofline/planning/catalog.hpp"
+#include "proofline/planning/decoder_ir.hpp"
 #include "proofline/resources/catalog.hpp"
 #include "proofline/resources/constraints.hpp"
 
@@ -198,8 +199,14 @@ builtin_study(std::string_view model, Scenario scenario) {
 
 Offer
 builtin_offer(std::string_view device, std::string_view format, Count devices) {
-    const auto& target = resources::builtin_target(device);
-    return builtin_encoding(format).offer(target, devices, tariff(device), serving_reserve);
+    const auto target = resources::builtin_constraints(device);
+    return target_offer(
+        target,
+        builtin_encoding(target, format),
+        devices,
+        tariff(device),
+        serving_reserve
+    );
 }
 
 std::vector<Encoding>
@@ -229,9 +236,9 @@ builtin_fit(
     Scenario scenario,
     std::span<const Offer> comparisons
 ) {
-    return fit(
-        resources::builtin_target(device),
-        builtin_model(model),
+    return fit_decoder(
+        resources::builtin_constraints(device),
+        DecoderIR{builtin_model(model), std::string(model)},
         devices,
         format,
         tariff(device),
@@ -248,15 +255,57 @@ fit(const resources::ResourceProfile& target,
     double hourly_usd,
     Scenario scenario,
     std::span<const Offer> comparisons) {
+    return fit_decoder(
+        resources::ConstraintIR(target),
+        DecoderIR{shape},
+        devices,
+        format,
+        hourly_usd,
+        scenario,
+        comparisons
+    );
+}
+
+Offers
+builtin_offers(
+    const resources::ConstraintIR& target,
+    const DecoderIR* decoder,
+    Count devices,
+    std::string_view format,
+    double hourly_usd
+) {
+    const auto bind = [&](Encoding encoding) {
+        return target_offer(
+            target,
+            std::move(encoding),
+            devices,
+            hourly_usd,
+            serving_reserve,
+            decoder
+        );
+    };
+    Offers result{bind(builtin_encoding(target, format)), {}};
+    result.sweep.reserve(std::size(precision_sweep));
+    for (auto& encoding : builtin_sweep())
+        result.sweep.push_back(bind(std::move(encoding)));
+    return result;
+}
+
+Fit
+fit_decoder(
+    const resources::ConstraintIR& target,
+    const DecoderIR& decoder,
+    Count devices,
+    std::string_view format,
+    double hourly_usd,
+    Scenario scenario,
+    std::span<const Offer> comparisons
+) {
+    const auto& shape = decoder.shape;
     const Study study{shape.architecture(), builtin_costs(shape), scenario, builtin_policy()};
-    const Offer primary = builtin_encoding(format.empty() ? quant : format)
-                              .offer(target, devices, hourly_usd, serving_reserve);
-    std::vector<Offer> sweep;
-    for (const Encoding& encoding : builtin_sweep()) {
-        sweep.push_back(encoding.offer(target, devices, primary.hourly_usd, serving_reserve));
-    }
-    Recommendation plan = study.fit(primary, sweep, comparisons);
-    LaunchPlan sizing = builtin_launch(shape, target, scenario, primary, plan);
+    const auto offers = builtin_offers(target, &decoder, devices, format, hourly_usd);
+    Recommendation plan = study.fit(offers.primary, offers.sweep, comparisons);
+    LaunchPlan sizing = builtin_launch(shape, target.profile(), scenario, offers.primary, plan);
     return {std::move(plan), std::move(sizing)};
 }
 } // namespace proofline::planning::deployment

@@ -48,6 +48,12 @@ struct Encoding {
 
 // Physical layouts come exclusively from this target. The optional decoder
 // supplies unquantized output/input table hints below 16-bit weight precision.
+[[nodiscard]] Encoding resolve_encoding(
+    const resources::ConstraintIR& target,
+    Encoding encoding,
+    const DecoderIR* decoder = nullptr
+);
+
 [[nodiscard]] Offer target_offer(
     const resources::ConstraintIR& target,
     Encoding encoding,

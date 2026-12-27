@@ -6,6 +6,15 @@ from typing import TYPE_CHECKING, Any
 
 from proofline.config import effective_settings
 from proofline.host.ir import SemanticInput, physical
+from proofline.host.operators import (
+    SCAFFOLD_FIELDS,
+    Operator,
+    activation_bytes,
+    family_operator,
+)
+from proofline.host.operators import activation_dtype as activation_dtype
+from proofline.host.operators import kernel_dtype as kernel_dtype
+from proofline.host.operators import product_storage as product_storage
 from proofline.host.regions import (
     Site,
     all_sites,
@@ -16,6 +25,7 @@ from proofline.host.regions import (
 )
 
 if TYPE_CHECKING:
+    from proofline.compiler.fx_triton_codegen import LiveModule
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
@@ -112,47 +122,13 @@ def site_dtype(
     return target.canonical_format(value.removeprefix("torch."))
 
 
-def kernel_dtype(
-    family: str,
-    target: ConstraintIR,
-    dtype: str,
-    *,
-    operand_widths: tuple[float, float, float] | None = None,
-) -> str:
-    """Resolve the actual operand type of a weight-free kernel.
-
-    A W4A16 model projects FP16 activations for a row reduction or SDPA;
-    the packed storage format belongs to the matrix product's weight.
-    """
-    canonical: str = target.canonical_format(dtype.removeprefix("torch."))
-    if family in ("attention", "reduction", "recurrent_megakernel"):
-        return activation_dtype(target, canonical)
-    if operand_widths and operand_widths == (target.layouts[canonical]["activation_bytes"],) * 3:
-        return activation_dtype(target, canonical)
-    return canonical
-
-
-def activation_dtype(target: ConstraintIR, canonical: str) -> str:
-    """Map a combined format to its activation storage in the pinned catalog."""
-    layout: Site = target.layouts[canonical]
-    width: float = layout["activation_bytes"]
-    if not layout["packed"] or width == target.profile.storage_bytes(canonical):
-        return canonical
-    execution: str = layout["trace_dtype"]
-    if width == target.profile.storage_bytes(execution):
-        return execution
-    if width == 1:
-        return "fp8"
-    raise ValueError(f"{canonical} has no direct {width:g}-byte activation type")
-
-
 def site_widths(
     site: Site, target: ConstraintIR, dtype: str
 ) -> tuple[float, float, float] | None:
     """Storage widths in GEMM operand order, including a lifted weight on either side."""
     canonical: str = target.canonical_format(dtype)
     weight: float = target.profile.storage_bytes(canonical)
-    activation: float = target.layouts[canonical]["activation_bytes"]
+    activation: float = activation_bytes(target, canonical)
     from proofline._native.semantic_graph import element_bytes
 
     def width(port: Site) -> float:
@@ -169,26 +145,41 @@ def site_widths(
     return None if layout == (weight, weight, weight) else layout
 
 
-def _problem(site: Site, target: ConstraintIR, options: Site, section: str) -> Site:
-    # A CLI or MCP caller may supply a shape as an assertion. Rebinding the
-    # program itself is the only way to change the operation's geometry.
-    dimensions: Site = dict(site["dimensions"])
-    if site.get("epilogue_ops"):
-        dimensions["epilogue_ops"] = site["epilogue_ops"]
-    for name, value in dimensions.items():
-        supplied: Any = options.get(name)
-        if name == "epilogue_ops" and isinstance(supplied, tuple):
-            supplied = list(supplied)
-        if supplied is not None and (
-            supplied != value or isinstance(supplied, bool) != isinstance(value, bool)
-        ):
-            raise ValueError(
-                f"{site['name']}: {name}={supplied!r} conflicts with semantic {name}={value!r}"
-            )
-    dtype: str = site_dtype(site, target, options.get("dtype"), section)
-    if site["family"] in ("gemm", "fused_mlp"):
-        dimensions["operand_widths"] = site_widths(site, target, dtype)
-    return {**options, **dimensions, "dtype": dtype}
+def _operator(
+    subject: SemanticInput | None,
+    family: str | None,
+    region: str | int | None,
+    workload: Site,
+    options: Site,
+) -> Operator:
+    if subject is None:
+        if family is None:
+            raise ValueError("A shape descriptor requires an operator family")
+        return Operator.from_descriptor(family, options)
+    site: Site = select_site(
+        kernel_regions(subject, family, **workload), region, family=family
+    )
+    return _linked_operator(site)
+
+
+def _linked_operator(site: Site) -> Operator:
+    operator: Operator | None = Operator.from_site(site)
+    if operator is None:
+        raise ValueError(f"{site['name']} has no kernel projection")
+    return operator
+
+
+def _problem(
+    operator: Operator, target: ConstraintIR, options: Site, section: str
+) -> Site:
+    params: Site = operator.bind(options)
+    site: Site | None = operator.site
+    if site is not None:
+        dtype: str = site_dtype(site, target, options.get("dtype"), section)
+        params["dtype"] = options.get("dtype") or dtype
+        if operator.family in ("gemm", "fused_mlp"):
+            params["operand_widths"] = site_widths(site, target, dtype)
+    return params
 
 
 def _workload(
@@ -207,7 +198,7 @@ def _workload(
 
 
 def schedule_ir(
-    subject: SemanticInput,
+    subject: SemanticInput | None,
     target: ConstraintIR | GPU | str,
     family: str | None = None,
     *,
@@ -219,45 +210,39 @@ def schedule_ir(
     use_z3: bool = False,
     **options: Any,
 ) -> Site:
-    """Schedule one operation from a saved invocation, including its epilogue."""
-    subject = SemanticInput.coerce(subject)
+    """Schedule a linked operation or an explicitly shaped operator descriptor."""
+    if subject is not None:
+        subject = SemanticInput.coerce(subject)
     if family is not None and family not in ("attention", "gemm", "moe", "reduction"):
         raise ValueError(f"Unknown schedule family: {family!r}")
     workload: Site = _workload(batch_size, prompt_len, context_len, training)
     with physical(target, num_gpus=1) as bound:
-        sites: list[Site] = kernel_regions(subject, family, **workload)
-        site: Site = select_site(sites, region, family=family)
-        params: Site = _problem(site, bound.constraints, options, "schedule")
-        workload_dtype: str = params["dtype"]
-        params["dtype"] = kernel_dtype(
-            site["family"],
-            bound.constraints,
-            workload_dtype,
-            operand_widths=params.get("operand_widths"),
+        operator: Operator = _operator(subject, family, region, workload, options)
+        params: Site = _problem(operator, bound.constraints, options, "schedule")
+        identity: Site = {}
+        site: Site | None = operator.site
+        if site is not None and subject is not None:
+            workload_dtype: str = bound.constraints.canonical_format(params["dtype"])
+            if operator.family == "attention":
+                # A catalog's example latent rank cannot change a dense KV call.
+                params.setdefault("mla_kv_lora_rank", None)
+                if params["mla_kv_lora_rank"] and not operator.dimensions.get(
+                    "mla_kv_lora_rank"
+                ):
+                    raise ValueError("A dense SDPA call has no latent KV rank")
+            identity = {
+                **bound.identity(subject),
+                "region": _descriptor(site),
+                "workload_dtype": workload_dtype,
+                "workload_revision": subject.workload_revision(
+                    **workload, dtype=workload_dtype, region=site["id"]
+                ),
+            }
+        result: Site = solve_schedule(
+            operator.family, device=bound.constraints, kwargs=params, use_z3=use_z3
         )
-        if site["family"] == "moe":
-            params["dtype"] = activation_dtype(bound.constraints, workload_dtype)
-            if not params.get("weight_dtype") and params["dtype"] != workload_dtype:
-                params["weight_dtype"] = workload_dtype
-        if site["family"] == "attention":
-            # A catalog's example latent rank cannot change a dense KV call.
-            params.setdefault("mla_kv_lora_rank", None)
-            if params["mla_kv_lora_rank"] and not site["dimensions"].get(
-                "mla_kv_lora_rank"
-            ):
-                raise ValueError("A dense SDPA call has no latent KV rank")
-        report: Site = solve_schedule(
-            site["family"], device=bound.constraints, kwargs=params, use_z3=use_z3
-        )
-        return {
-            **report,
-            **bound.identity(subject),
-            "region": _descriptor(site),
-            "workload_dtype": workload_dtype,
-            "workload_revision": subject.workload_revision(
-                **workload, dtype=workload_dtype, region=site["id"]
-            ),
-        }
+        result.update(identity)
+        return result
 
 
 def scaffold_site(
@@ -268,60 +253,51 @@ def scaffold_site(
     Bulk callers already hold the same physical context for the entire graph.
     The public forge_ir entry point binds that context for individual requests.
     """
-    from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
+    return _scaffold(_linked_operator(site), target, options, subject)
 
-    params: Site = _problem(site, target, options, "forge")
-    identity: Site = {
-        **subject.identity(target),
-        "region": _descriptor(site),
-        "workload_dtype": params["dtype"],
-    }
-    try:
-        params["dtype"] = kernel_dtype(
-            site["family"],
-            target,
-            params["dtype"],
-            operand_widths=params.get("operand_widths"),
-        )
-        if site["family"] == "moe":
-            params["weight_dtype"] = params["dtype"]
-            params["dtype"] = activation_dtype(target, params["dtype"])
-            if (
-                params.get("backend") or effective_settings("forge")["backend"]
-            ) == "triton" and params["weight_dtype"] != params["dtype"]:
-                raise ValueError(
-                    "The grouped Triton starter requires one pointer type for weights and activations"
-                )
-        shape: Site = scaffold_dimensions(site)
-    except ValueError as exc:
-        return {
-            **identity,
-            "kind": "kernel_forge_scaffold",
-            "status": "unplaced",
-            "device": target.profile.name,
-            "arch": target.arch,
-            "family": site["family"],
-            "backend": params.get("backend") or effective_settings("forge")["backend"],
-            "dtype": params["dtype"],
-            "problem": site["dimensions"],
-            "reason": str(exc),
-            "n_candidates_evaluated": 0,
-            "n_feasible": 0,
-            "rejection_histogram": {"semantic_layout": 1},
-            "estimate_scope": None,
-            "schedule_summary": {},
-            "launch_plan": None,
-            "static_audit": {"ast_syntax_valid": None, "smem_within_cta_cap": None},
-            "code": None,
+
+def _scaffold(
+    operator: Operator,
+    target: ConstraintIR,
+    options: Site,
+    subject: SemanticInput | None,
+) -> Site:
+    from proofline.compiler.kernel_forge import scaffold_operator
+
+    params: Site = _problem(operator, target, options, "forge")
+    identity: Site = {}
+    site: Site | None = operator.site
+    if site is not None and subject is not None:
+        identity = {
+            **subject.identity(target),
+            "region": _descriptor(site),
+            "workload_dtype": target.canonical_format(params["dtype"]),
         }
-    for key in site["dimensions"]:
-        params.pop(key, None)
-    params.update(shape)
-    result: Site = synthesize_kernel_scaffold(site["family"], target, **params)
+        try:
+            shape: Site = scaffold_dimensions(site)
+        except ValueError as exc:
+            from proofline.compiler.kernel_forge import unplaced
+
+            return {
+                **unplaced(
+                    operator, target, params["dtype"], params.get("backend"), str(exc)
+                ),
+                **identity,
+            }
+        for key in site["dimensions"]:
+            params.pop(key, None)
+        params.update(shape)
+    operation: Operator = family_operator(
+        operator.family, params, effective_settings("forge"), site
+    )
+    controls: Site = {
+        key: value for key, value in params.items() if key not in SCAFFOLD_FIELDS
+    }
+    result: Site = scaffold_operator(operation, target, **controls)
     return {**result, **identity}
 
 
-def _chain(
+def _project_chain(
     subject: SemanticInput,
     target: ConstraintIR,
     action: str,
@@ -330,7 +306,6 @@ def _chain(
     options: Site,
 ) -> Site:
     from proofline._utils import strict_int
-    from proofline.compiler.kernel_forge import forge_iterate, plan_launch_strategy
     from proofline.graph.semantic import dimensions
     from proofline.serving.quantization import LLMQuantSpec, native_encoding
 
@@ -398,13 +373,7 @@ def _chain(
             if action == "launch"
             else floor_us
         )
-    report: Site = (
-        plan_launch_strategy(gpu=target, **options)
-        if action == "launch"
-        else forge_iterate(gpu=target, **options)
-    )
     return {
-        **report,
         **subject.identity(target),
         "workload_revision": subject.workload_revision(
             **workload,
@@ -425,10 +394,11 @@ def _chain(
 
 
 def forge_ir(
-    subject: SemanticInput,
+    subject: SemanticInput | None,
     target: ConstraintIR | GPU | str,
     action: str,
     *,
+    live: LiveModule | None = None,
     family: str | None = None,
     region: str | int | None = None,
     batch_size: int = 1,
@@ -437,32 +407,55 @@ def forge_ir(
     training: bool = False,
     **options: Any,
 ) -> Site:
-    """Synthesize, price or refine a saved invocation against one machine."""
-    subject = SemanticInput.coerce(subject)
+    """Synthesize, price or refine a linked or explicit kernel problem."""
+    if subject is not None:
+        subject = SemanticInput.coerce(subject)
+    if live is not None and (
+        subject is not None or action not in ("fx_codegen", "fx-codegen")
+    ):
+        raise ValueError("A live module supplies the whole fx_codegen entry")
     if family is not None and action != "scaffold":
         raise ValueError("family selects the scaffold operation")
     workload: Site = _workload(batch_size, prompt_len, context_len, training)
+    if action in ("fx_codegen", "fx-codegen"):
+        from proofline.compiler.semantic_codegen import lower_semantic_to_triton
+
+        if training:
+            raise ValueError("fx_codegen lowers an inference entry")
+        if region is not None:
+            raise ValueError(
+                "fx_codegen lowers a whole entry; use entry to choose the program"
+            )
+        entry: SemanticInput | LiveModule | None = live if live is not None else subject
+        if entry is None:
+            raise ValueError("fx_codegen requires an entry")
+        return lower_semantic_to_triton(entry, target, **workload, **options)
     with physical(target, num_gpus=1) as bound:
         if action == "scaffold":
-            sites: list[Site] = kernel_regions(subject, family, **workload)
-            site: Site = select_site(sites, region, family=family)
-            result: Site = scaffold_site(subject, bound.constraints, site, **options)
-            result["workload_revision"] = subject.workload_revision(
-                **workload, region=site["id"], dtype=result["workload_dtype"]
-            )
+            operator: Operator = _operator(subject, family, region, workload, options)
+            result: Site = _scaffold(operator, bound.constraints, options, subject)
+            if operator.site is not None and subject is not None:
+                result["workload_revision"] = subject.workload_revision(
+                    **workload,
+                    region=operator.site["id"],
+                    dtype=result["workload_dtype"],
+                )
             return result
         if action in ("launch", "iterate"):
-            return _chain(subject, bound.constraints, action, workload, region, options)
-        if action in ("fx_codegen", "fx-codegen"):
-            from proofline.compiler.semantic_codegen import lower_semantic_to_triton
-
-            if training:
-                raise ValueError("fx_codegen lowers an inference entry")
-            if region is not None:
-                raise ValueError(
-                    "fx_codegen lowers a whole entry; use entry to choose the program"
-                )
-            return lower_semantic_to_triton(
-                subject, bound.constraints, **workload, **options
+            from proofline.compiler.kernel_forge import (
+                forge_iterate,
+                plan_launch_strategy,
             )
+
+            identity: Site = (
+                _project_chain(
+                    subject, bound.constraints, action, workload, region, options
+                )
+                if subject is not None
+                else {}
+            )
+            execute = plan_launch_strategy if action == "launch" else forge_iterate
+            report: Site = execute(gpu=bound.constraints, **options)
+            report.update(identity)
+            return report
         raise ValueError(f"Unknown forge action: {action!r}")

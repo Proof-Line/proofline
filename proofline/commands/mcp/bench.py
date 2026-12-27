@@ -6,7 +6,7 @@ import math
 from typing import Any
 
 from proofline.commands.mcp.schema import _INT64_MAX, _b, _i, _n, _s
-from proofline.commands.runtime import pair_fields, pair_schema, wire_pair
+from proofline.commands.runtime import pair_fields, pair_schema, run_pair, wire_pair
 from proofline.config import effective_settings
 
 
@@ -43,17 +43,9 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    import torch
-
-    from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.experiments.bench import _isolated_rng_context, benchmark_pair
-
     policy: dict[str, Any] = effective_settings("bench")
 
     pair = wire_pair(args)
-    for req_k in () if pair is not None else ("baseline", "candidate", "input_spec"):
-        if not isinstance(args.get(req_k), str) or not str(args.get(req_k)).strip():
-            raise ValueError(f"proofline_bench requires non-empty string '{req_k}'")
     seed_raw = args.get("seed", policy["seed"])
     if (
         isinstance(seed_raw, bool)
@@ -92,60 +84,26 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("flush_l2_mb must be positive")
             if fk in ("rtol", "atol") and float(fv) < 0.0:
                 raise ValueError(f"{fk} must be >= 0")
-    if pair is not None:
-        from proofline.experiments.semantic import benchmark_ir
-
-        return benchmark_ir(
-            **pair,
-            dtype=dtype,
-            seed=seed_raw,
-            warmup=warmup_v,
-            iters=iters_v,
-            **{
-                k: args[k]
-                for k in (
-                    "backend",
-                    "eval_mode",
-                    "flush_l2_mb",
-                    "flush_l2",
-                    "allow_shared_gpu",
-                    "check_parity",
-                    "rtol",
-                    "atol",
-                    "max_regression_pct",
-                )
-                if k in args
-            },
-        )
-    # Isolate CPU + ALL initialized CUDA/MPS/Python/NumPy RNG across instantiation, input creation, AND benchmark!
-    # Both baseline and candidate receive an IDENTICAL full RNG stream (Python random + NumPy + Torch CPU + CUDA/MPS).
-    from proofline.commands.verbs.random_state import _seed_all_rngs_for_init
-
-    cpu_dev = torch.device("cpu")
-    with _isolated_rng_context(cpu_dev, 0, seed=None):
-        _seed_all_rngs_for_init(seed_raw)
-        lb, base_mod = _instantiate_model(args["baseline"], meta_init=False)
-        _seed_all_rngs_for_init(seed_raw)
-        lc, cand_mod = _instantiate_model(args["candidate"], meta_init=False)
-        _seed_all_rngs_for_init(seed_raw)
-        inp = parse_input_spec(args["input_spec"], default_dtype=dtype)
-        return benchmark_pair(
-            base_mod,
-            cand_mod,
-            inp,
-            dtype=dtype,
-            backend=args.get("backend"),
-            warmup=warmup_v,
-            iters=iters_v,
-            eval_mode=args.get("eval_mode", True),
-            flush_l2_mb=args.get("flush_l2_mb"),
-            flush_l2=args.get("flush_l2", True),
-            allow_shared_gpu=args.get("allow_shared_gpu", False),
-            check_parity=args.get("check_parity", True),
-            rtol=args.get("rtol"),
-            atol=args.get("atol"),
-            seed=seed_raw,
-            max_regression_pct=args.get("max_regression_pct"),
-            label_baseline=lb,
-            label_candidate=lc,
-        )
+    return run_pair(
+        "bench",
+        **pair,
+        dtype=dtype,
+        seed=seed_raw,
+        warmup=warmup_v,
+        iters=iters_v,
+        **{
+            k: args[k]
+            for k in (
+                "backend",
+                "eval_mode",
+                "flush_l2_mb",
+                "flush_l2",
+                "allow_shared_gpu",
+                "check_parity",
+                "rtol",
+                "atol",
+                "max_regression_pct",
+            )
+            if k in args
+        },
+    )

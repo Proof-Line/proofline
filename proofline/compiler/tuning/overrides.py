@@ -6,10 +6,9 @@ import ast
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
+from proofline.compiler.kernel_forge import scaffold_operator
 from proofline.compiler.tuning.search import _workspace_ceiling
-from proofline.config import effective_settings
-from proofline.hardware.devices import GPU
+from proofline.compiler.tuning.semantic import TuningQuery
 
 
 def _insert_python_constants(code: str, lines_to_add: Sequence[str]) -> str:
@@ -123,50 +122,36 @@ def _apply_override_code_reflectors(
     return code
 
 
-def _synthesize_scaffold_with_overrides(
-    family: str,
-    dev: GPU,
-    *,
-    dtype: str,
-    backend: str | None = None,
-    include_launch_wrapper: bool = True,
-    max_regs_per_thread: int | None = None,
-    config_overrides: Mapping[str, Any] | None = None,
-    fallback_dtype: str | None = None,
-    **shape_kw: Any,
+def scaffold(
+    query: TuningQuery, backend: str, *, dtype: str | None = None,
+    max_regs_per_thread: int | None = None, config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Call `synthesize_kernel_scaffold` with `config_overrides`, safe dtype fallback, and knob reflection."""
-    options: dict[str, Any] = effective_settings("forge")
-    backend = options["backend"] if backend is None else backend
-    if max_regs_per_thread is None and config_overrides:
-        max_regs_per_thread = config_overrides.get("max_regs_per_thread")
-    if config_overrides and "max_workspace_bytes" in config_overrides:
-        shape_kw["max_workspace_bytes"] = _workspace_ceiling(shape_kw, config_overrides)
+    """Project trial controls separately from the already bound operator."""
+    spec: Mapping[str, Any] = query.controls
+    return scaffold_operator(
+        query.operation, query.target.constraints, dtype=dtype or query.dtype, backend=backend,
+        max_regs_per_thread=max_regs_per_thread, config_overrides=config,
+        static_shapes=spec.get("static_shapes", True),
+        max_workspace_bytes=_workspace_ceiling(spec, config or {}),
+        operand_widths=spec.get("operand_widths"), weight_dtype=spec.get("weight_dtype"),
+        routing_counts=spec.get("routing_counts"),
+        hbl_tile_hint=spec.get("hbl_tile_hint"),
+    )
+
+
+def _synthesize_scaffold_with_overrides(
+    query: TuningQuery, *, dtype: str, backend: str, config_overrides: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Rebuild the same admitted operator with trial-specific controls."""
+    family: str = query.operation.family
+    max_regs_per_thread: int | None = config_overrides.get("max_regs_per_thread")
     try:
-        sc = synthesize_kernel_scaffold(
-            family,
-            dev,
-            dtype=dtype,
-            backend=backend,
-            include_launch_wrapper=include_launch_wrapper,
-            max_regs_per_thread=max_regs_per_thread,
-            config_overrides=config_overrides,
-            **shape_kw,
-        )
+        sc: dict[str, Any] = scaffold(query, backend, dtype=dtype, max_regs_per_thread=max_regs_per_thread, config=config_overrides)
     except ValueError:
-        fb = fallback_dtype if (fallback_dtype and fallback_dtype != dtype) else "bf16"
+        fb: str = query.dtype if query.dtype != dtype else "bf16"
         if fb == dtype:
             raise
-        sc = synthesize_kernel_scaffold(
-            family,
-            dev,
-            dtype=fb,
-            backend=backend,
-            include_launch_wrapper=include_launch_wrapper,
-            max_regs_per_thread=max_regs_per_thread,
-            config_overrides=config_overrides,
-            **shape_kw,
-        )
+        sc = scaffold(query, backend, dtype=fb, max_regs_per_thread=max_regs_per_thread, config=config_overrides)
     if sc["code"] is None:
         return sc
     sc = dict(sc)

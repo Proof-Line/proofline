@@ -259,6 +259,14 @@ def main() -> None:
             inputs={"x": [8, 16], "u": [16, 256], "d": [256, 16]},
         )
         checked: dict[str, Any] = study_ir.check(subject).payload()
+        # The historical graph API also accepts a materialized input. Its
+        # implementation must stay independent of framework imports.
+        staged: dict[str, Any] = proofline.analyze(
+            subject, None, study_ir.constraints, dtype="bf16"
+        )
+        replayed: dict[str, Any] = study_ir.analyze(subject)
+        assert staged["stages"] == replayed["stages"]
+        assert staged["Q_unfused_MB"] == checked["Q_unfused_MB"]
         solved: dict[str, Any] = study_ir.solve(subject)
         scheduled: dict[str, Any] = study_ir.schedule(subject, family="gemm", region=0)
         compiled: dict[str, Any] = study_ir.compile(subject)

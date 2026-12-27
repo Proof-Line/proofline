@@ -1,6 +1,7 @@
 from typing import Any
 
-from . import constraints, deployment, encoding, inference, model_shape
+from . import constraints, deployment, inference, model_shape
+from .encoding import Encoding as _Encoding
 
 class Model:
     def __init__(
@@ -32,10 +33,13 @@ class Model:
         new_tokens: int | None = None,
         /,
     ) -> deployment.Study | deployment.TensorStudy: ...
+    def encoding(
+        self, target: constraints.ConstraintIR, precision: _Encoding, /
+    ) -> _Encoding: ...
     def offer(
         self,
         target: constraints.ConstraintIR,
-        precision: encoding.Encoding,
+        precision: _Encoding,
         devices: int,
         hourly_usd: float,
         reserve_gib: float,

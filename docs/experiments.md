@@ -9,6 +9,36 @@ The original modules `proofline.bench`, `proofline.error_locator` and
 `proofline.autoloop` remain aliases of the corresponding `proofline.experiments`
 modules, including their module-level test hooks.
 
+## Live capabilities and portable predictions
+
+`benchmark_pair` and `locate_operator_error` take live callables and one input
+graph. `benchmark_ir` and `locate_error_ir` materialize calls from saved programs.
+Both paths produce the same [runtime pair](../proofline/experiments/semantic.py).
+The runtime owns weights, mutable state, shared tensor storage and the actual
+execution backend. The paired protocol resolves the backend and preserves
+aliases and input layouts while isolating trials. A measurement-only request
+never adds a predictive forward pass to a stateful callable.
+
+For a live selector, pass `--constraints` or `--gpu` to also model a target.
+Python callers can use `target=machine` on either live API. The prediction
+uses a semantic capture; plain callables with no inspectable module retain
+their live observations and an explicit `prediction_error`. CLI and MCP share
+one seeded factory loader, including the same RNG stream for both initializers.
+
+```sh
+proofline bench torch.nn:ReLU torch.nn:ReLU --input 3,16 --dtype fp32 \
+  --gpu h100 --backend cpu --json > pair.json
+proofline gap torch.nn:ReLU --input 3,16 --dtype fp32 --gpu h100 \
+  --benchmark pair.json
+```
+
+Here `cross_device` means the CPU median remains a CPU observation; the H100
+figure is a modeled prediction. `proofline_reconcile` accepts the same live
+`target` and `input_spec` or an inline image. For single-call profiling,
+`profile_live_gap` accepts a live module, an already captured `semantic=`
+attachment alongside its live module, or an executable saved program. Saved
+programs use the same materialization policy as paired measurement.
+
 ## Measure two saved programs
 
 `benchmark_ir` and `locate_error_ir` accept two `SemanticInput` objects, paths or
@@ -136,14 +166,29 @@ warmup, iterations and seed from `autoloop`. Local and externally recorded trial
 both take the current `autoloop.notes`; pass `notes=""` to clear the note for
 one trial. See [scoped options](../tests/experiments/test_scoped_options.py).
 
-New AutoLoop checkpoints retain the [resolved physical target](constraint-ir.md)
-and `constraint_revision` alongside the prior `gpu_profile`. Load the
-checkpoint to interpret a trial on a worker with different local format
-aliases or launch limits. Profile-only checkpoints still use the original
-reader. To reprice a proposal on a different physical revision, supply
-`baseline_model` and `example_input` to `session.prune` with `gpu_override`.
-Both sides are then evaluated on the new target, independently of the
-original residual calibration. The saved experiment keeps its identity.
+An AutoLoop checkpoint carries the [physical image](constraint-ir.md)
+and the baseline's semantic image, including a module's observed path.
+The runtime identity remains separate: module classes, input layouts,
+code and buffer digests identify the actual hosts for a live benchmark.
+A partial path preserves its diagnostic and can still be measured. A complete
+path can be repriced on a worker that has neither the original model nor
+PyTorch installed:
+
+```python
+from proofline import OptimizationSession, compile_constraints
+
+session = OptimizationSession.load("study.json")
+control = session.semantic_baseline
+offers = session.prune([control], gpu_override=compile_constraints("a100"),
+                       min_expected_speedup_x=0.9)
+assert offers["kept"][0]["workload_revision"] == offers["workload_revision"]
+```
+
+Repricing uses one target for both sides and leaves the original calibration
+and physical revision in the checkpoint. A caller supplying the original
+module and inputs still authenticates those against the session. For older
+profile-only checkpoints, supply `baseline_model` and `example_input` for
+a retargeted comparison. See the [detached replay tests](../tests/experiments/test_optimization_input.py).
 
 For a first CPU run use two implementations of the same operation. The resulting
 distribution shows the cost of the comparison and ordinary timing noise, rather
@@ -188,6 +233,15 @@ harnesses and receipts carry the program, binding, workload and constraint
 revisions. Keep the emitted `trial_key` for [worker retries](forge.md).
 The `harness` action returns `bench_harness_code`; `export` writes the
 parity-verified winner to `out`.
+
+A direct `--spec-json` descriptor and an `--ir` selection enter the same
+operator search. To reproduce a site's portfolio from its geometry alone,
+use the plan's `spec` with the same constraints, precision and search policy.
+In particular, keep `operand_widths` in left, right, output order for mixed
+matrix products (for example `[2, 0.75, 2]`). The [paired trial tests](../tests/compiler/test_operator_ir.py)
+compare the candidates, physical estimates and evidence edits. Use the
+original session for measurements: even identical shapes may refer to
+different call sites, and each worker key belongs to one session.
 
 For a packed model, `workload_dtype` records the requested layout and
 `dtype` the selected kernel precision. For example, a W4A16 attention

@@ -10,6 +10,7 @@ namespace proofline::bindings::source {
 // measurement table, can cross the GIL release as ordinary native values.
 struct Options {
     app::Request request;
+    app::ChainQuery products;
     std::string stage;
     bool text{}, diagnostics{}, library{};
     std::filesystem::path emit_source, emit_patch, project_root, root, output;

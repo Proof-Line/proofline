@@ -23,12 +23,10 @@ from proofline.commands.verbs.arguments import (
     _parse_kv_dims,
 )
 from proofline.config import effective_settings
-from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.host.documents import read_json
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU
     from proofline.host.ir import SemanticInput
 
 
@@ -268,8 +266,8 @@ def _cmd_autoopt(argv: list[str]) -> None:
             return {"mode": "egraph", "preset": a.preset}
         return {"mode": "semiring", "kind": a.kind}
 
-    def _target() -> GPU | ConstraintIR:
-        return a.constraints or _parse_single_gpu_spec(a.gpu, command="autoopt")
+    def _target() -> str | ConstraintIR:
+        return a.constraints or a.gpu
 
     if a.action == "plan":
         rep: dict[str, Any] = auto_optimize_operator(

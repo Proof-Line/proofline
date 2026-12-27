@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -54,7 +55,9 @@ def parse_inductor_code(source_or_path: str | Path) -> dict[str, Any]:
         m = _INDUCTOR_CALL_RE.search(line)
         if m:
             kname = m.group(1)
-            ktype = "extern" if kname.startswith("extern_kernels.") else kname.split("_")[1]
+            ktype = (
+                "extern" if kname.startswith("extern_kernels.") else kname.split("_")[1]
+            )
             kernels.append({"line": ln_no, "kernel": kname, "kind": ktype})
 
     intermediate_bytes = 0.0
@@ -111,7 +114,7 @@ def parse_inductor_code(source_or_path: str | Path) -> dict[str, Any]:
 
 
 def analyze_inductor_gap(
-    model: nn.Module | SemanticInput,
+    model: nn.Module | SemanticInput | Path | Mapping[str, Any],
     example_input: Any,
     inductor_source: str | Path,
     gpu: GPU | ConstraintIR | str | None = None,
@@ -123,21 +126,22 @@ def analyze_inductor_gap(
 ) -> dict[str, Any]:
     """Compare realized TorchInductor `output_code.py` kernels/spills against Proofline's canonical optimal `G*`."""
     precision: str = settings("analysis")["dtype"] if dtype is None else dtype
-    if isinstance(model, SemanticInput):
-        from proofline.evidence.semantic import analyze_gap
-
-        return analyze_gap(
-            model, gpu, dtype=precision, inductor_code=inductor_source,
-            batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
-        )
-
-    from proofline.compiler.canonical import canonical_report
+    from proofline.evidence.semantic import analyze_gap, live_input
 
     with physical(gpu) as target:
-        canonical: dict[str, Any] = canonical_report(
-            model, example_input, gpu=target.gpu, dtype=precision, phase="fwd"
+        subject: SemanticInput = live_input(model, example_input, target, precision)
+        result: dict[str, Any] = analyze_gap(
+            subject,
+            target.gpu,
+            dtype=precision,
+            inductor_code=inductor_source,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
         )
-        return _inductor_report(model.__class__.__name__, canonical, target.gpu, inductor_source)
+        if not isinstance(model, (SemanticInput, Mapping, Path)):
+            result["model"] = model.__class__.__name__
+        return result
 
 
 def _inductor_report(
@@ -162,7 +166,9 @@ def _inductor_report(
         launch_seconds=float(device.tau_graph),
         bytes_per_second=float(device.BW),
     )
-    t_canon_us = float(canon.get("T_canonical_abs_us", canon.get("T_canonical_stage_us", 0.0)))
+    t_canon_us = float(
+        canon.get("T_canonical_abs_us", canon.get("T_canonical_stage_us", 0.0))
+    )
 
     return {
         "model": name,

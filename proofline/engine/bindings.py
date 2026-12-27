@@ -4,19 +4,24 @@ from __future__ import annotations
 
 import keyword
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
-from proofline._native.resource_study import MachineSample
 from proofline.config import ConfigError, Configuration, current_config, use_config
 from proofline.config.documents import Rows, inherit_rows, read_table, table
 
 if TYPE_CHECKING:
+    from proofline._native.semantic_cost import Offer, Pricing
     from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU, DeviceSelection
     from proofline.hardware.formats import NumericFormat
     from proofline.host.ir import BoundTarget
+
+    from .semantic import Invocation
+
+    PhysicalTarget: TypeAlias = str | GPU | DeviceSelection | ConstraintIR
 
 Table: TypeAlias = Mapping[str, Any]
 ProgramSource: TypeAlias = Table | str | Path | None
@@ -95,54 +100,59 @@ def _selectors(name: str, values: Any) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Samples:
-    machine_fields: tuple[str, ...] = ()
-    machines: tuple[MachineSample, ...] = ()
+    """Ordered pinned offers crossed with correlated numeric case rows."""
+
+    offers: tuple[Offer, ...] = ()
+    revisions: tuple[tuple[str, str], ...] = ()
     case_fields: tuple[str, ...] = ()
     cases: tuple[tuple[str, Axis], ...] = ()
-    revisions: tuple[tuple[str, str], ...] = ()
 
 
-@dataclass(frozen=True, slots=True)
-class Environment:
-    """Bind the physical snapshot and machine-specific semantic demand together."""
-
-    constraints: ConstraintIR | None = None
-    num_gpus: int | None = None
-    hourly_usd: float | None = None
-    project: Callable[[BoundTarget, NumericFormat], dict[str, float]] | None = None
-
-    @property
-    def explicit(self) -> bool:
-        return any(
-            v is not None
-            for v in (self.constraints, self.num_gpus, self.hourly_usd, self.project)
-        )
-
-
-def _machines(data: Table, environment: Environment) -> Samples:
-    from proofline._native.semantic_cost import machine_fields
+def _machines(
+    data: Table,
+    device: PhysicalTarget | None,
+    num_gpus: int | None,
+    hourly_usd: float | None,
+    invocation: Invocation | None,
+) -> Samples:
+    from proofline._native.semantic_cost import Offer
     from proofline.hardware.formats import format_spec
     from proofline.host.ir import physical
 
+    # A study of correlated storage tiers can supply all physical facts in
+    # its cases. It must not depend on the machine catalog of a remote worker.
+    explicit: bool = (
+        (device is not None and not isinstance(device, str))
+        or num_gpus is not None
+        or hourly_usd is not None
+        or invocation is not None
+    )
+    if (
+        not explicit
+        and device is None
+        and "cases" in data
+        and "device" not in data
+        and "dtype" not in data
+    ):
+        return Samples()
     defaults: Table = current_config().settings("analysis")
-    devices: tuple[str, ...] = (
-        (environment.constraints.profile.name,)
-        if environment.constraints is not None
+    devices: tuple[PhysicalTarget, ...] = (
+        (device,)
+        if device is not None
         else _selectors("device", data.get("device", defaults["gpu"]))
     )
     dtypes: tuple[str, ...] = _selectors("dtype", data.get("dtype", defaults["dtype"]))
-    contexts: list[MachineSample] = []
-    fields: dict[str, float] = {}
+    offers: list[Offer] = []
     revisions: dict[str, str] = {}
-    name: str
-    for name in devices:
+    selector: PhysicalTarget
+    for selector in devices:
+        name: str = selector if isinstance(selector, str) else "pinned target"
         try:
-            with physical(
-                environment.constraints or name,
-                num_gpus=environment.num_gpus,
-                hourly_usd=environment.hourly_usd,
-            ) as target:
-                if environment.explicit:
+            target: BoundTarget
+            with physical(selector, num_gpus=num_gpus, hourly_usd=hourly_usd) as target:
+                if not isinstance(selector, str):
+                    name = target.constraints.profile.name
+                if explicit:
                     revisions[name] = target.revision
                 for dtype in dtypes:
                     precision: NumericFormat | None = format_spec(dtype)
@@ -150,28 +160,35 @@ def _machines(data: Table, environment: Environment) -> Samples:
                         raise ConfigError(
                             f"program.dtype: unknown numeric format {dtype!r}"
                         )
-                    fields = (
-                        environment.project(target, precision)
-                        if environment.project is not None
-                        else machine_fields(
+                    pricing: Pricing | str = (
+                        invocation.pricing(precision) if invocation else precision.name
+                    )
+                    offers.append(
+                        Offer(
                             target.constraints,
                             target.count,
                             target.hourly_usd,
-                            precision.name,
+                            name,
+                            pricing,
                         )
-                    )
-                    contexts.append(
-                        MachineSample(name, precision.name, tuple(fields.values()))
                     )
         except (KeyError, ValueError, OSError) as exc:
             raise ConfigError(f"program.device {name!r}: {exc}") from exc
-    return Samples(tuple(fields), tuple(contexts), revisions=tuple(revisions.items()))
+    return Samples(tuple(offers), tuple(revisions.items()))
 
 
-def contexts(data: Table, environment: Environment = Environment()) -> Samples:
+def contexts(
+    data: Table,
+    *,
+    device: PhysicalTarget | None = None,
+    num_gpus: int | None = None,
+    hourly_usd: float | None = None,
+    invocation: Invocation | None = None,
+) -> Samples:
     """Correlated values share a row. Independent sweeps use input axes instead."""
+    hardware: Samples = _machines(data, device, num_gpus, hourly_usd, invocation)
     if "cases" not in data:
-        return _machines(data, environment)
+        return hardware
 
     raw: Rows = table(data["cases"], "program.cases")
     if not raw:
@@ -185,17 +202,6 @@ def contexts(data: Table, environment: Environment = Environment()) -> Samples:
     for key in fields:
         identifier(key, "program.cases")
 
-    # A study may have no tensor hardware at all. In that case even a machine
-    # selected by the surrounding application is irrelevant to its formulas.
-    hardware: Samples = Samples()
-    if environment.explicit or "device" in data or "dtype" in data:
-        hardware = _machines(data, environment)
-        duplicates: set[str] = set(fields).intersection(hardware.machine_fields)
-        if duplicates:
-            raise ConfigError(
-                f"program.cases: device already supplies {sorted(duplicates)}"
-            )
-
     values: dict[str, Axis] = {}
     expected: set[str] = set(fields)
     row: Table
@@ -208,9 +214,8 @@ def contexts(data: Table, environment: Environment = Environment()) -> Samples:
             )
         values[name] = tuple(_number(row[k], f"{path}.{k}") for k in fields)
     return Samples(
-        hardware.machine_fields,
-        hardware.machines,
+        hardware.offers,
+        hardware.revisions,
         fields,
         tuple(values.items()),
-        hardware.revisions,
     )

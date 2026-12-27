@@ -64,13 +64,6 @@ if TYPE_CHECKING:
     from proofline.host.ir import SemanticInput
 
 
-def dag_from_torch_module(*args: Any, **kwargs: Any) -> ComputeDAG:
-    """Load the framework adapter on the live invocation path only."""
-    from proofline.graph.autodiff_bounds import dag_from_torch_module as capture
-
-    return capture(*args, **kwargs)
-
-
 def plan_fusion_blueprint(
     model: nn.Module | ComputeDAG | SemanticInput | Mapping[str, Any] | Path,
     example_input: Any = None,
@@ -89,13 +82,15 @@ def plan_fusion_blueprint(
     batch_size: int = 1,
     prompt_len: int = 1,
     context_len: int | None = None,
+    live_model: nn.Module | None = None,
 ) -> dict[str, Any]:
     """Generate a zero-GPU Roofline-guided Multi-Kernel Fusion Blueprint (Mermaid + SM Contracts + D2K Prompt).
 
     Pass a SemanticInput to supply entry, shapes and bindings, or pass an
     image or Path directly for a self-contained program. The free B, T, S
     axes follow batch_size, prompt_len and context_len. A ComputeDAG can
-    be partitioned directly when the caller already projected its operands.
+    be supplied by a caller that has already captured its operands. live_model
+    provides only the current parameter/buffer versions for cache invalidation.
 
     Handles:
       - Unfused & native Attention -> Online-Softmax FlashAttention / FlashDecoding (Split-KV + LSE Reduce + GQA)
@@ -152,41 +147,30 @@ def plan_fusion_blueprint(
     resolved_in_rg: bool | Sequence[bool] = (
         (include_backward or not eval_mode) if input_requires_grad is None else input_requires_grad
     )
-    subject: SemanticInput | None = None
-    live: nn.Module | None = None
+    subject: SemanticInput
     with physical(gpu) as bound:
         device: GPU = bound.gpu
         target: ConstraintIR = bound.constraints
         rates = _validate_device_and_params(
             device, dtype, max_regs_per_thread, max_halo_overhead_pct, max_halo_radius
         )
-        dag: ComputeDAG
+        from proofline.graph.semantic import graph_input, read_dag
+
         if isinstance(model, (SemanticInput, Mapping, Path)):
             if example_input is not None:
                 raise ValueError("Bind saved input shapes with SemanticInput(inputs=...)")
-            subject = SemanticInput.coerce(model)
-            dag = subject.dag(
-                dtype,
-                batch_size=batch_size,
-                prompt_len=prompt_len,
-                context_len=context_len,
-                training=not eval_mode,
-                input_requires_grad=resolved_in_rg,
-            )
-        elif isinstance(model, ComputeDAG):
-            dag = model
-        else:
-            live = model
-            layout: dict[str, Any] = target.layouts.get(target.canonical_format(str(dtype)), {})
-            dag = dag_from_torch_module(
-                model,
-                example_input,
-                dtype=layout.get("trace_dtype", dtype),
-                gpu=device,
-                input_requires_grad=resolved_in_rg,
-                eval_mode=eval_mode,
-                enable_grad=True if include_backward else None,
-            )
+        elif not isinstance(model, ComputeDAG):
+            live_model = model
+        subject = graph_input(
+            model, example_input, dtype=dtype, gpu=device,
+            input_requires_grad=resolved_in_rg, eval_mode=eval_mode,
+            enable_grad=True if include_backward else None,
+        )
+        dag: ComputeDAG = read_dag(
+            subject, dtype, batch_size=batch_size, prompt_len=prompt_len,
+            context_len=context_len, training=not eval_mode,
+            input_requires_grad=resolved_in_rg,
+        )
         b_elem, f_tc, f_alu, _f_sfu, bw, tau_g, _tau_e, l2_b, _smem_kb = rates
         if "physical_storage" in dag.notes:
             # Fusion tiles, saved outputs and attention scores store activations.
@@ -205,7 +189,7 @@ def plan_fusion_blueprint(
         warnings_list: list[str] = list(dag.notes.get("warnings") or ())
 
         problem: ForwardProblem = ForwardProblem(
-            model=live,
+            model=live_model,
             dag=dag,
             nodes=nodes,
             by_id=by_id,
@@ -232,7 +216,9 @@ def plan_fusion_blueprint(
             emit_tensorlean=emit_tensorlean,
         )
         report: dict[str, Any] = _partition(problem)
-        if subject is not None:
+        # Optimizer subqueries already carry the enclosing program identity.
+        # Avoid serializing a projected DAG to invent a second semantic root.
+        if not isinstance(model, ComputeDAG):
             from proofline.compiler.semantic import execution_revision
 
             report.update(subject.identity(target))

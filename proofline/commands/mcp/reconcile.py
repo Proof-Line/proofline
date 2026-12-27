@@ -105,7 +105,8 @@ def description() -> dict[str, Any]:
                     "target": ["input_spec"],
                     "input_spec": ["target"],
                 },
-                "not": {"anyOf": [{"required": [k]} for k in _WORKLOAD]},
+                "if": {"not": {"required": ["target"]}},
+                "then": {"not": {"anyOf": [{"required": [k]} for k in _WORKLOAD]}},
             },
             "additionalProperties": False,
         },
@@ -128,11 +129,37 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("Launch selectors require ncu_csv")
     selectors: dict[str, Any] = {k: args[k] for k in _SELECTORS if k in args}
     selectors["target_kernel_name"] = _opt_nonempty_str(args, "target_kernel_name")
-    if subject is not None:
+    if subject is not None and "input_spec" in args:
+        raise ValueError("Bind the semantic target using inputs")
+    with physical(target) as device:
+        if device.count != 1:
+            raise ValueError("proofline_reconcile requires one target device")
+        if subject is None:
+            model: str | None = _opt_nonempty_str(args, "target")
+            input_spec: str | None = _opt_nonempty_str(args, "input_spec")
+            if (model is None) != (input_spec is None):
+                raise ValueError(
+                    "target and input_spec must be provided together in proofline_reconcile"
+                )
+            if model is not None and input_spec is not None:
+                from proofline.evidence.semantic import selector_input
+
+                subject = selector_input(model, input_spec, device, dtype)
+        if subject is None:
+            if not artifacts or any(k in args for k in _WORKLOAD):
+                raise ValueError(
+                    "Supply hardware artifacts or an inline Semantic IR with evidence"
+                )
+            from proofline.evidence.hw_evidence import reconcile_hardware_evidence
+
+            report = reconcile_hardware_evidence(
+                device=device.gpu, **artifacts, **selectors
+            )
+            if "constraints" in args:
+                report["constraint_revision"] = device.revision
+            return report
         from proofline.evidence.semantic import analyze_gap
 
-        if "input_spec" in args:
-            raise ValueError("Bind the semantic target using inputs")
         options: dict[str, Any] = {k: args[k] for k in _WORKLOAD if k in args}
         for key in ("trace", "benchmark"):
             if key in args:
@@ -149,37 +176,5 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
                 options[key] = _req_nonempty_str(args, key)
         options["as_decoder"] = _req_strict_bool(args, "as_decoder", False)
         return analyze_gap(
-            subject, target, dtype=dtype, **options, **artifacts, **selectors
+            subject, device.gpu, dtype=dtype, **options, **artifacts, **selectors
         )
-
-    from proofline.evidence.hw_evidence import reconcile_hardware_evidence
-
-    if not artifacts or any(k in args for k in _WORKLOAD):
-        raise ValueError(
-            "Supply hardware artifacts or an inline Semantic IR with evidence"
-        )
-    model: str | None = _opt_nonempty_str(args, "target")
-    input_spec: str | None = _opt_nonempty_str(args, "input_spec")
-    if (model is None) != (input_spec is None):
-        raise ValueError(
-            "target and input_spec must be provided together in proofline_reconcile"
-        )
-    with physical(target) as device:
-        if device.count != 1:
-            raise ValueError("proofline_reconcile requires one target device")
-        plan: dict[str, Any] | None = None
-        if model is not None and input_spec is not None:
-            from proofline.compiler.optimizer import optimize_module
-            from proofline.host.models import _instantiate_model, parse_input_spec
-
-            inp = parse_input_spec(input_spec, default_dtype=dtype)
-            _, mod = _instantiate_model(model, meta_init=True)
-            plan = optimize_module(
-                mod, inp, gpu=device.gpu, dtype=dtype, depth="kernel"
-            )
-        report = reconcile_hardware_evidence(
-            plan, device=device.gpu, **artifacts, **selectors
-        )
-        if "constraints" in args:
-            report["constraint_revision"] = device.revision
-        return report

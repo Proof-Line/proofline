@@ -9,17 +9,13 @@ import sys
 from typing import Any
 
 from proofline.commands.options import CommandParser
-from proofline.commands.runtime import add_pair, cli_pair
+from proofline.commands.runtime import add_pair, cli_pair, run_pair
 from proofline.commands.verbs.arguments import (
     _parse_cli_backend_arg,
     _parse_cli_nonempty_raw_str,
     _parse_cli_nonempty_str,
     _parse_cli_nonneg_float,
     _parse_cli_seed_arg,
-)
-from proofline.commands.verbs.random_state import (
-    _isolated_rng_context_for_autoloop,
-    _seed_all_rngs_for_init,
 )
 
 
@@ -59,56 +55,21 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 def _cmd_locate_error(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
-    from proofline.experiments.error_locator import (
-        format_error_localization_report,
-        locate_operator_error,
-    )
-    from proofline.host.models import _instantiate_model, parse_input_spec
+    from proofline.experiments.error_locator import format_error_localization_report
 
-    pair = cli_pair(a)
-    rep: dict[str, Any]
-    if pair is not None:
-        from proofline.experiments.semantic import locate_error_ir
-
-        with (
-            contextlib.redirect_stdout(sys.stderr)
-            if a.json
-            else contextlib.nullcontext()
-        ):
-            rep = locate_error_ir(
-                **pair,
-                dtype=a.dtype,
-                backend=a.backend,
-                seed=a.seed,
-                eval_mode=not a.train,
-                rtol=a.rtol,
-                atol=a.atol,
-                ptx_source=a.ptx,
-            )
-    else:
-        with (
-            contextlib.redirect_stdout(sys.stderr)
-            if a.json
-            else contextlib.nullcontext()
-        ):
-            with _isolated_rng_context_for_autoloop(a.seed):
-                inp: Any = parse_input_spec(a.input, default_dtype=a.dtype)
-                _seed_all_rngs_for_init(a.seed)
-                _lb, bmod = _instantiate_model(a.baseline, meta_init=False)
-                _seed_all_rngs_for_init(a.seed)
-                _lc, cmod = _instantiate_model(a.candidate, meta_init=False)
-                rep = locate_operator_error(
-                    bmod,
-                    cmod,
-                    inp,
-                    dtype=a.dtype,
-                    backend=a.backend,
-                    rtol=a.rtol,
-                    atol=a.atol,
-                    eval_mode=not a.train,
-                    seed=a.seed,
-                    ptx_source=a.ptx,
-                )
+    pair: dict[str, Any] = cli_pair(a)
+    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+        rep = run_pair(
+            "locate_error",
+            **pair,
+            dtype=a.dtype,
+            backend=a.backend,
+            seed=a.seed,
+            eval_mode=not a.train,
+            rtol=a.rtol,
+            atol=a.atol,
+            ptx_source=a.ptx,
+        )
 
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))

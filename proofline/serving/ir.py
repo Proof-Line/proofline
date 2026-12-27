@@ -11,13 +11,16 @@ from typing import Any, TypeAlias
 from proofline._native import serving_ir
 from proofline._utils import strict_float, strict_int
 from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import DeviceSelection
 from proofline.host.documents import read_json
+from proofline.host.ir import SemanticInput
 from proofline.host.targets import resolve_target
 from proofline.serving.models import LLMConfig, native_shape, resolve_llm_config
 
 LinkFacts: TypeAlias = Mapping[str, Any] | Sequence[str]
 Image: TypeAlias = Mapping[str, Any] | Path
-ServingInput: TypeAlias = Image | serving_ir.Model | LLMConfig | str
+ServingInput: TypeAlias = Image | serving_ir.Model | SemanticInput | LLMConfig | str
+ModelInput: TypeAlias = LLMConfig | SemanticInput | serving_ir.Model
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +37,17 @@ class FitTarget:
         strict_int(self.devices, "devices", min_val=1)
         if self.hourly_usd is not None:
             strict_float(self.hourly_usd, "hourly_usd", min_val=0)
+
+    def selection(self) -> DeviceSelection:
+        """Retain the explicit count and tariff on the same physical snapshot."""
+        from proofline.hardware.constraints import _host_device
+
+        device: DeviceSelection = DeviceSelection.resolve(self.constraints)
+        return DeviceSelection(
+            _host_device(self.constraints, hourly_usd=self.hourly_usd or 0.0),
+            self.devices,
+            f"{self.devices}x{device.selector}",
+        )
 
 
 def _resolve(target: str | LLMConfig, online: bool) -> tuple[LLMConfig, str]:
@@ -90,9 +104,27 @@ def compile_serving_ir(
 
 
 @lru_cache(maxsize=256)
-def _prepare_decoder(cfg: LLMConfig, reference: str, matrices: int) -> serving_ir.Model:
-    # Cache only the immutable native projection, never caller-editable images.
-    return serving_ir.Model(_image(cfg, reference, matrices), {"stage": "link"})
+def _prepare_decoder(cfg: LLMConfig, reference: str, matrices: int) -> SemanticInput:
+    # Cache only immutable definitions, never a caller-editable document.
+    # Matrix count can differ across scopes even for the same LLMConfig.
+    return SemanticInput(_image(cfg, reference, matrices))
+
+
+def decoder_input(model: str | LLMConfig, *, online: bool = False) -> SemanticInput:
+    """Bind the model catalog at the frontend; later queries use only the image."""
+    cfg: LLMConfig
+    reference: str
+    cfg, reference = _resolve(model, online)
+    return _prepare_decoder(cfg, reference, cfg.mlp_matrix_count)
+
+
+def prepared_model(model: ModelInput) -> serving_ir.Model:
+    """The one projection consumed by generation, placement and launch sizing."""
+    if isinstance(model, serving_ir.Model):
+        return model
+    if isinstance(model, LLMConfig):
+        model = decoder_input(model)
+    return model.model
 
 
 def prepare_serving_ir(
@@ -130,6 +162,33 @@ def prepare_serving_ir(
         raise ValueError(f"{source}: {exc}") from exc
 
 
+def serving_input(
+    target: ServingInput,
+    *,
+    online: bool = False,
+    entry: str = "",
+    inputs: LinkFacts | None = None,
+    members: LinkFacts | None = None,
+    bindings: LinkFacts | None = None,
+) -> SemanticInput | serving_ir.Model:
+    """Accept an already-linked model without reconstructing its definitions."""
+    if isinstance(target, (Path, Mapping, SemanticInput)):
+        return SemanticInput.coerce(
+            target,
+            entry=entry or None,
+            inputs=inputs,
+            members=members,
+            bindings=bindings,
+        )
+    if entry or inputs or members or bindings:
+        raise ValueError(
+            "Supply entry, inputs, members and bindings with a saved Semantic IR"
+        )
+    if isinstance(target, serving_ir.Model):
+        return target
+    return decoder_input(target, online=online)
+
+
 def resolve_serving_model(
     target: ServingInput,
     *,
@@ -139,17 +198,13 @@ def resolve_serving_model(
     members: LinkFacts | None,
     bindings: LinkFacts | None,
 ) -> serving_ir.Model:
-    if isinstance(target, (Path, Mapping)):
-        return prepare_serving_ir(
-            target, entry=entry, inputs=inputs, members=members, bindings=bindings
+    return prepared_model(
+        serving_input(
+            target,
+            online=online,
+            entry=entry,
+            inputs=inputs,
+            members=members,
+            bindings=bindings,
         )
-    if entry or inputs or members or bindings:
-        raise ValueError(
-            "Supply entry, inputs, members and bindings with a saved Semantic IR"
-        )
-    if isinstance(target, serving_ir.Model):
-        return target
-    cfg: LLMConfig
-    reference: str
-    cfg, reference = _resolve(target, online)
-    return _prepare_decoder(cfg, reference, cfg.mlp_matrix_count)
+    )

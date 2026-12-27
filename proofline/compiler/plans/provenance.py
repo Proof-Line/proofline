@@ -3,18 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
-from proofline.compiler.plans.schedules import Schedules, _aligned_eval_mode
+from proofline.compiler.plans.schedules import Schedules
 from proofline.graph.ir import ComputeDAG
 from proofline.hardware.arch_specs import ArchCapability
 from proofline.hardware.devices import GPU
 from proofline.host.ir import SemanticInput
-
-if TYPE_CHECKING:
-    from torch import nn
-
 
 
 @dataclass(frozen=True)
@@ -24,8 +20,7 @@ class Evidence:
 
 
 def gather_evidence(
-    model: nn.Module | SemanticInput,
-    example_input: Any,
+    model: SemanticInput,
     raw_dag: ComputeDAG,
     device: GPU,
     cap: ArchCapability,
@@ -66,28 +61,17 @@ def gather_evidence(
     if inductor_code is not None:
         from proofline.presentation.ecosystem import analyze_inductor_gap
 
-        if isinstance(model, SemanticInput):
-            inductor_rep = analyze_inductor_gap(
-                model, None, inductor_code, gpu=device, dtype=dtype,
-                batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
-            )
-        else:
-            with _aligned_eval_mode(model, eff_eval_mode):
-                inductor_rep = analyze_inductor_gap(model, example_input, inductor_code, gpu=device, dtype=dtype)
-
+        inductor_rep = analyze_inductor_gap(
+            model, None, inductor_code, gpu=device, dtype=dtype,
+            batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
+        )
     if trace_json is not None:
         from proofline.evidence.recurrent_and_gap import attribute_from_profiler_trace
 
-        if isinstance(model, SemanticInput):
-            trace_rep = attribute_from_profiler_trace(
-                trace_json, semantic=model, gpu=device, dtype=dtype,
-                batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
-            )
-        else:
-            with _aligned_eval_mode(model, eff_eval_mode):
-                trace_rep = attribute_from_profiler_trace(
-                    trace_json, model=model, example_input=example_input, gpu=device, dtype=dtype
-                )
+        trace_rep = attribute_from_profiler_trace(
+            trace_json, semantic=model, gpu=device, dtype=dtype,
+            batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
+        )
 
     # Full prediction snapshot passed to hardware reconciliation (includes GEMM + non-GEMM schedules + device/arch!)
     hw_rec_rep: dict[str, Any] | None = None
@@ -122,7 +106,7 @@ def gather_evidence(
         # Python class. Retain a cross-device observation without promoting
         # its speedup to evidence for the modeled device.
         observation: dict[str, Any] = {}
-        if isinstance(model, SemanticInput):
+        if "semantic_revision" in workload_identity:
             from proofline.evidence.semantic import benchmark_observation
             from proofline.host.ir import physical
 

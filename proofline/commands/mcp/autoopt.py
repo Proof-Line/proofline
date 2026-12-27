@@ -12,13 +12,12 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
-from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
 from proofline.commands.mcp.schema import _OBJ, _act_branch, _b, _i, _n, _ns, _s
 from proofline.config import effective_settings
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU
     from proofline.host.ir import SemanticInput
 
 
@@ -242,7 +241,7 @@ def _selection(args: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _plan(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
+def _plan(args: dict[str, Any], target: str | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import auto_optimize_operator
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -270,7 +269,7 @@ def _plan(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     )
 
 
-def _init(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
+def _init(args: dict[str, Any], target: str | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -344,7 +343,7 @@ def _record(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _mutate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
+def _mutate(args: dict[str, Any], target: str | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import mutate_kernel_from_evidence
 
     policy: dict[str, Any] = effective_settings("autoopt")
@@ -401,14 +400,13 @@ def _status(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fresh(
-    operation: Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]],
+    operation: Callable[[dict[str, Any], str | ConstraintIR], dict[str, Any]],
 ) -> Callable[[dict[str, Any]], dict[str, Any]]:
     """Only new requests resolve a target. Sessions own their saved image."""
 
     def invoke_on_target(args: dict[str, Any]) -> dict[str, Any]:
         default: str = effective_settings("autoopt")["gpu"]
-        with device(args, default, "proofline_autoopt") as target:
-            return operation(args, target)
+        return operation(args, selector(args, default))
 
     return invoke_on_target
 

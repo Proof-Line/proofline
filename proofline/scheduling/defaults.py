@@ -8,7 +8,9 @@ from typing import Any
 
 from proofline._utils import require_pos_int, resolve_gpu, strict_int
 from proofline.config import effective_settings
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Product
 
 
 class Default(Enum):
@@ -38,6 +40,17 @@ def workspace_domain(
     }
 
 
+def kernel_target(
+    device: GPU | str | ConstraintIR, *, caller: str, type_error_on_other: bool = False
+) -> ConstraintIR:
+    """Resolve the caller's device once, before any implementation decision."""
+    if isinstance(device, ConstraintIR):
+        return device
+    return resolve_gpu(
+        device, single_only=True, caller=caller, type_error_on_other=type_error_on_other
+    ).constraint_ir()
+
+
 class ScheduleDefaults:
     """The command and Python interfaces share one overlay and device convention."""
 
@@ -56,12 +69,16 @@ class ScheduleDefaults:
     def policy(self, family: str, supplied: str | Default) -> str:
         return (self.values[f"{family}_policy"] or family) if supplied is INHERIT else supplied
 
-    def device(self, supplied: GPU | str | None) -> GPU:
-        return resolve_gpu(
-            self.values["gpu"] if supplied is None else supplied,
-            caller="schedule",
-            single_only=True,
-            type_error_on_other=True,
+    def product(
+        self, m: int | Default, n: int | Default, k: int | Default, batch: int | Default
+    ) -> Product:
+        return Product(
+            self.count("m", m), self.count("n", n), self.count("k", k), self.count("batch", batch)
+        )
+
+    def target(self, device: GPU | str | ConstraintIR | None) -> ConstraintIR:
+        return kernel_target(
+            self.values["gpu"] if device is None else device, caller="schedule", type_error_on_other=True
         )
 
     def dtype(self, supplied: Any) -> Any:

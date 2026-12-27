@@ -4,6 +4,33 @@ Use one [Semantic IR](architecture.md#model-environment-and-query) per model and
 one [Constraint IR](constraint-ir.md) per device. The result is a modeled
 estimate. For a comparison with recorded wall time, see [experiments](experiments.md).
 
+## One execution path
+
+A selector is an acquisition method. A decoder preset or recipe resolves to a
+decoder image, a PyTorch call to a sampled graph, and an ONNX or GGUF file to
+an operator graph or packing snapshot. The checker prices each of these
+against a pinned device, using the same operation as a saved image. The
+semantic, binding, workload and constraint revisions on the resulting check
+let clients compare two acquisitions directly.
+
+```bash
+proofline --model examples/quickstart_models.py:mlp_block --input 1,128,512 \
+  --gpu h100 --dtype bf16 --phase forward --microarch --canonical --advise --json
+```
+
+The classic multi-report CLI derives the baseline, canonical graph, advice,
+microarchitecture estimates and optional certificates from a single sampled
+forward. This matters when a model has side effects or selects a different path
+on its next call. Live profiling can still execute the actual module. Batch
+studies can observe additional shapes. A comparison that changes only the
+machine reuses its observation, including when a recipe and its resolved
+selector spell the same call differently.
+
+The original decoder-selector interface reserves backward advice and graph
+certificates for an explicit graph view. Use `--as-decoder` with a preset when
+requesting those options, or pass its saved image. Standalone
+`proofline_advise` can use a recipe's input signature directly.
+
 ## Decoder generation and prompt analysis
 
 ```bash
@@ -133,7 +160,12 @@ proofline source compile --from gguf model.gguf -o packed.json
 proofline check --from ir packed.json --constraints h100.json --advise --json
 ```
 
-The Python equivalent is `pl.compile_interchange_ir(path)`. ONNX images retain
+The Python equivalent is `pl.compile_interchange_ir(path)`. Reuse a
+`pl.SemanticInput(image)` across `pl.check_model` and the direct
+`pl.analyze_onnx_file`, `pl.analyze_gguf_generation` or `pl.advise_gguf_graph`
+API for the corresponding format. Each binding owns its parsed graph or
+packing, and `.bind(...)` evaluates the new linkage separately.
+ ONNX images retain
 the cost recipes for used operators, symbolic shapes and initializer metadata.
 The selected activation width can differ from the packed initializer
 width. GGUF images fix tensor packing, GGML block geometry and cache conventions

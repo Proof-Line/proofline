@@ -126,4 +126,10 @@ main() {
     const auto& body = result.optimized->functions.front();
     assert(body.blocks.front().instructions.size() == 3);
     assert(body.blocks.front().instructions.back().term.inputs == std::vector<Id>({1, 1}));
+    ChainQuery evidence{ChainObjective::Work};
+    const auto detailed = assess(result.image, request, &evidence);
+    assert(evidence.functions.size() == detailed.optimized->functions.size());
+    request.view = View::Link;
+    const auto linked = assess(result.image, request, &evidence);
+    assert(linked.linked && !linked.optimized && evidence.functions.empty());
 }

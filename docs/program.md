@@ -314,14 +314,34 @@ objectives, early exclusions and replay of the nondominated cases.
 
 ## Native application contract
 
-The [resource study](../cpp/include/proofline/performance/resource_study.hpp)
-is the performance context's native use case. Python resolves configuration,
-machine profiles and inherited case rows and translates formula syntax into
-symbolic instruction tapes. The study orders the definitions, stages and
-metrics, binds the tapes to those columns, links named objectives and crosses
-machine samples with the case rows. A document containing only cases has no
-machine requirement. Calling `solve` with named overrides replaces only the
-specified axes for that invocation.
+All three frontends (a cost document, a saved invocation, or both)
+link the same [native resource program](../cpp/include/proofline/performance/resource_study.hpp).
+The Python reader translates formulas and inherited case rows to typed
+values. It pins a `ConstraintIR` and resolves format policy per offer.
+The [native binder](../cpp/include/proofline/application/semantic_cost.hpp)
+prepends any generated stages and attaches physical columns, preserving
+the order of offers and duplicates. Each stage can therefore use the same
+per-device slots. A storage-only program may instead supply its physical
+facts entirely through correlated cases.
+
+For a C++ client with an unbound `performance::ResourceProgram body` and a
+range of `application::semantic_cost::Offer` values named `offers`:
+
+```cpp
+namespace cost = proofline::application::semantic_cost;
+using proofline::performance::ResourceStudy;
+
+const ResourceStudy raw(cost::bind(body, offers));
+const cost::Projection prefix(model, {4, 32, 512, 128});
+const ResourceStudy composed(cost::bind(body, offers, &prefix));
+```
+
+Here `model` is a decoder `application::serving::Model`. The two studies
+share the same program input and physical offers. A caller can add
+`ir_done` to a user stage's predecessors before binding the second study;
+see the [transfer example](../cpp/tests/application/semantic_cost.cpp).
+A bound study owns its rates and symbolic dependencies, so each call to
+`solve` can replace numeric axes independently.
 
 The [C++ example](../cpp/tests/performance/resource_study.cpp) builds a
 two-machine study with two correlated service levels. It uses first-use

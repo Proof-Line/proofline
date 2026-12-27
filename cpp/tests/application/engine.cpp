@@ -17,6 +17,21 @@ main() {
     assert(engine.target().revision() == resources::builtin_target("H100").revision());
     assert(!resources::builtin_targets().empty());
 
+    // The vocabulary belongs to the machine, not just its measured profile.
+    auto aliases = engine.constraints().aliases();
+    aliases["lab32"] = "fp32";
+    const Engine local(
+        resources::ConstraintIR(engine.target(), engine.constraints().architecture(), aliases)
+    );
+    const stages::Trace trace{.costs = {{2000000000., 400.}}, .kernels = 1};
+    for (const auto spelling : {"lab32", "torch.LAB32", "torch.float32"}) {
+        assert(local.analyze(graph, spelling).estimate.floor == result.estimate.floor);
+        assert(
+            local.check(trace, spelling).estimate.forward
+            == engine.check(trace, "fp32").estimate.forward
+        );
+    }
+
     semantics::Function projection{.symbol="linear",.parameters={"x"},.blocks={{0,0,"entry"}}};
     projection.terms = {
         {.id=0,.op="argument",.type={semantics::Shape{"B","16"}},.attributes={{"name","x"}}},

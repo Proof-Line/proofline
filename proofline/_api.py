@@ -309,7 +309,8 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "trace_dynamic_module_bounds",
     ),
     "compiler.megakernel": ("analyze_inter_kernel_boundaries",),
-    "graph.meter": (
+    "graph.meter": (),  # Preserve the historical pl.meter module shorthand.
+    "graph.queries": (
         "analyze",
         "compare_models",
         "print_compare",

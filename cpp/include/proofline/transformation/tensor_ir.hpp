@@ -108,4 +108,12 @@ optimize(const semantics::Program& program, const rewrites::RewritePolicy& polic
     std::string_view dtype
 );
 
+[[nodiscard]] Module optimize(
+    const semantics::Program& program,
+    const rewrites::RewritePolicy& policy,
+    const machine::Target* target,
+    std::string_view dtype,
+    rewrites::ChainQuery* chains
+);
+
 } // namespace proofline::transformation::tensor_ir

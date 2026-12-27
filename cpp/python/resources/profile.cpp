@@ -13,6 +13,68 @@ namespace py = pybind11;
 namespace {
 using namespace proofline::resources;
 
+MemoryHierarchy
+hierarchy(py::handle tiers) {
+    MemoryHierarchy result;
+    if (!tiers.is_none()) {
+        for (const py::handle row : tiers) {
+            MemoryTier& tier = result.tiers.emplace_back();
+            resources::detail::fields<MemoryTier>([&](const char* name, auto member) {
+                using Field = std::remove_cvref_t<decltype(tier.*member)>;
+                if constexpr (std::same_as<Field, TierClass>)
+                    tier.tier_class = tier_class(row.attr(name).cast<std::string>());
+                else
+                    tier.*member = row.attr(name).cast<Field>();
+            });
+        }
+    }
+    return result;
+}
+
+void
+bind_hierarchy(py::module_& module) {
+    module.def("default_unified_l1_smem_bytes", &default_unified_l1_smem_bytes);
+    py::class_<MemoryHierarchy>(module, "MemoryHierarchy")
+        .def(py::init(&hierarchy))
+        .def_static("from_cpu_cache", &MemoryHierarchy::from_cpu_cache)
+        .def("cumulative_capacities", &MemoryHierarchy::cumulative_capacities)
+        .def("tiers", [](const MemoryHierarchy& memory) {
+            py::list rows;
+            for (const auto& tier : memory.tiers) {
+                py::dict row;
+                resources::detail::fields<MemoryTier>([&](const char* name, auto member) {
+                    using Field = std::remove_cvref_t<decltype(tier.*member)>;
+                    if constexpr (std::same_as<Field, TierClass>)
+                        row[name] = tier_name(tier.tier_class);
+                    else
+                        row[name] = tier.*member;
+                });
+                rows.append(row);
+            }
+            return rows;
+        })
+        .def("interfaces", [](const MemoryHierarchy& memory, bool allow_peer_bypass) {
+            py::list rows;
+            for (const auto& port : memory.interfaces(allow_peer_bypass)) {
+                rows.append(py::make_tuple(
+                    port.tier_index,
+                    port.level_name,
+                    tier_name(port.tier_class),
+                    port.bandwidth_bps,
+                    port.capacity_below_domain,
+                    port.effective_domains,
+                    port.capacity_below_aggregate,
+                    port.domain_capacity_bytes,
+                    port.persists_below,
+                    port.latency_s,
+                    port.q_half_bytes,
+                    port.sub_ports_per_domain
+                ));
+            }
+            return rows;
+        });
+}
+
 // GPU is a legacy Python value. Convert its units once at the adapter;
 // the resource domain never needs Python object identity or pricing.
 Device
@@ -31,24 +93,14 @@ physical_device(py::handle gpu, const std::string& source, hardware::Channels ch
         text
     );
     const py::object tiers = py::getattr(gpu, "memory_tiers", py::none());
-    if (!tiers.is_none()) {
-        for (const py::handle row : tiers) {
-            MemoryTier& tier = device.memory_tiers.emplace_back();
-            resources::detail::fields<MemoryTier>([&](const char* name, auto member) {
-                using Field = std::remove_cvref_t<decltype(tier.*member)>;
-                if constexpr (std::same_as<Field, TierClass>)
-                    tier.tier_class = tier_class(row.attr(name).cast<std::string>());
-                else
-                    tier.*member = row.attr(name).cast<Field>();
-            });
-        }
-    }
+    device.memory_tiers = hierarchy(tiers).tiers;
     return device;
 }
 } // namespace
 
 void
 bind_profile(py::module_& module) {
+    bind_hierarchy(module);
     py::class_<ResourceProfile> resource(module, "ResourceProfile");
     module.def(
         "usable_vram_bytes",
@@ -95,6 +147,8 @@ bind_profile(py::module_& module) {
         .def_property_readonly("vendor", [](const ResourceProfile& p) { return p.device().vendor; })
         .def("revision", &ResourceProfile::revision)
         .def("bandwidth", &ResourceProfile::bandwidth)
+        .def("dispatch_seconds", [](const ResourceProfile& p) { return p.device().dispatch_seconds; })
+        .def("sm_onchip_bytes", &ResourceProfile::sm_onchip_bytes)
         .def("graph_seconds", &ResourceProfile::graph_seconds)
         .def("eager_seconds", &ResourceProfile::eager_seconds)
         .def("cache_capacity", &ResourceProfile::cache_capacity)

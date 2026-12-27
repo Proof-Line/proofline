@@ -6,8 +6,10 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import settings
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
-from proofline.serving.generation import default_device, serving_policy
+from proofline.host.ir import physical
+from proofline.serving.generation import serving_policy
 
 if TYPE_CHECKING:
     from torch import nn
@@ -18,7 +20,7 @@ if TYPE_CHECKING:
 def trace_dynamic_module_bounds(
     model: nn.Module,
     input_spec: Any,
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     dtype: Any = None,
     selectivity_ratios: Sequence[float] | None = None,
@@ -30,7 +32,6 @@ def trace_dynamic_module_bounds(
     """Trace a real PyTorch `nn.Module` containing `.item()`, `torch.nonzero`, `torch.where(cond)`,
     or boolean mask indexing `x[mask]` across parametric selectivity ratios on zero GPUs.
     """
-    device: GPU = gpu or default_device()
     dtype = settings("analysis")["dtype"] if dtype is None else dtype
     from proofline.graph.custom_ops import dynamic_trace_context
     from proofline.graph.meter import analyze
@@ -38,31 +39,33 @@ def trace_dynamic_module_bounds(
     profiles: list[dict[str, Any]] = []
     if selectivity_ratios is None:
         selectivity_ratios = serving_policy().trace_selectivity
-    for ratio in selectivity_ratios:
-        with dynamic_trace_context(nonzero_ratio=float(ratio)) as policy:
-            res: dict[str, Any] = analyze(
-                model,
-                input_spec,
-                device,
-                quiet=True,
-                dtype=dtype,
-                custom_ops=custom_ops,
-                custom_modules=custom_modules,
+    with physical(gpu) as target:
+        device: GPU = target.gpu
+        for ratio in selectivity_ratios:
+            with dynamic_trace_context(nonzero_ratio=float(ratio)) as policy:
+                res: dict[str, Any] = analyze(
+                    model,
+                    input_spec,
+                    device,
+                    quiet=True,
+                    dtype=dtype,
+                    custom_ops=custom_ops,
+                    custom_modules=custom_modules,
+                )
+            profiles.append(
+                {
+                    "nonzero_ratio": policy.nonzero_ratio,
+                    "scalar_default": policy.scalar_default,
+                    "ok": res["ok"],
+                    "error": res.get("error"),
+                    "T_stage_fwd_us": res["T_stage_fwd_us"],
+                    "T_abs_floor_fwd_us": res["T_abs_floor_fwd_us"],
+                    "W_GFLOP": res["W_GFLOP"],
+                    "Q_fused_MB": res["Q_fused_MB"],
+                    "n_stages": res["n_stages"],
+                    "dynamic_ops_used": res["dynamic_ops_used"],
+                }
             )
-        profiles.append(
-            {
-                "nonzero_ratio": policy.nonzero_ratio,
-                "scalar_default": policy.scalar_default,
-                "ok": res["ok"],
-                "error": res.get("error"),
-                "T_stage_fwd_us": res["T_stage_fwd_us"],
-                "T_abs_floor_fwd_us": res["T_abs_floor_fwd_us"],
-                "W_GFLOP": res["W_GFLOP"],
-                "Q_fused_MB": res["Q_fused_MB"],
-                "n_stages": res["n_stages"],
-                "dynamic_ops_used": res["dynamic_ops_used"],
-            }
-        )
     valid: list[dict[str, Any]] = [p for p in profiles if p["ok"]]
     return {
         "model": model.__class__.__name__,

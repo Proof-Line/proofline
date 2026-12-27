@@ -15,9 +15,9 @@ from typing import Any, ParamSpec, Protocol, TypeVar, runtime_checkable
 
 from proofline._utils import strict_int as _strict_int_shared
 from proofline.config import use_config
-from proofline.hardware.calibrate import load_profile
 from proofline.hardware.constraints import ConstraintIR, host_configuration
-from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
+from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
 
 
 def validate_dtype(dtype: str) -> None:
@@ -128,27 +128,16 @@ def _with_target_formats(action: Callable[_Args, _Result]) -> Callable[_Args, _R
 
 
 def _resolve_gpu_device(gpu: GPU | ConstraintIR | str | Path) -> GPU:
-    if isinstance(gpu, ConstraintIR):
-        return DeviceSelection.resolve(gpu).gpu
-    if isinstance(gpu, GPU):
-        return gpu
-    if isinstance(gpu, Path):
-        loaded, _a0, _costs = load_profile(str(gpu))
-        return loaded
-    if isinstance(gpu, str):
-        s = gpu.strip()
-        if not s:
-            raise ValueError("gpu specification must be a non-empty string, Path, or GPU instance")
-        if s.lower().endswith(".json") and Path(s).is_file():
-            loaded, _a0, _costs = load_profile(s)
-            return loaded
-        dev, n_gpu = parse_device_spec(s)
-        if n_gpu != 1:
-            raise ValueError(f"autoloop targets a single device (got {n_gpu}x in {gpu!r})")
-        return dev
-    raise TypeError(
-        f"gpu must be GPU, ConstraintIR, preset name, or profile JSON path, got {type(gpu).__name__}"
-    )
+    if not isinstance(gpu, (GPU, ConstraintIR, str, Path)):
+        raise TypeError(
+            f"gpu must be GPU, ConstraintIR, preset name, or profile JSON path, got {type(gpu).__name__}"
+        )
+    if isinstance(gpu, str) and not gpu.strip():
+        raise ValueError("gpu specification must be a non-empty string, Path, or GPU instance")
+    with physical(str(gpu) if isinstance(gpu, Path) else gpu) as bound:
+        if bound.count != 1:
+            raise ValueError(f"autoloop targets a single device (got {bound.count}x in {gpu!r})")
+        return bound.gpu
 
 
 def _serialize_gpu_profile(gpu_obj: GPU) -> dict[str, Any]:

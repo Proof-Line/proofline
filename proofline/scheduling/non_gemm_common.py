@@ -12,8 +12,8 @@ from typing import Any, Callable, ParamSpec, Protocol, Sequence, TypeGuard
 from proofline._native import nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline.config import current_config
-from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, DeviceSelection
+from proofline.hardware.constraints import ConstraintIR, _host_device
+from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import ScheduleDefaults
 
 
@@ -78,13 +78,18 @@ def _resolve_gpu(
     defaults: ScheduleDefaults | None = None,
     spelling: str | None = None,
 ) -> GPU:
-    if isinstance(device, ConstraintIR):
-        return DeviceSelection.resolve(device).gpu
+    return _host_device(schedule_target(device, defaults or ScheduleDefaults(), spelling))
+
+
+def schedule_target(
+    device: GPU | ConstraintIR | str | None, defaults: ScheduleDefaults, spelling: str | None
+) -> ConstraintIR:
+    ir: ConstraintIR = defaults.target(device)
     if isinstance(device, GPU) and spelling is not None:
-        # Legacy GPU subclasses may override individual rates or carry
-        # mutable metadata. Validate those inputs even on a plan cache hit.
-        _validate_device_numbers(device, device.constraint_ir().canonical_format(spelling))
-    return (defaults or ScheduleDefaults()).device(device)
+        # Legacy GPU subclasses may expose mutable overrides. Preserve their
+        # validation even on a hit in the immutable search cache.
+        _validate_device_numbers(device, ir.canonical_format(spelling))
+    return ir
 
 
 def _validate_device_numbers(

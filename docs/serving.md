@@ -1,11 +1,14 @@
 # Configurable model and serving analysis
 
-The [model front end](../proofline/serving/models.py) resolves a local file or
-directory, a named architecture, a Hub ID, or inline fields into an immutable
-`LLMConfig`. The [generation adapter](../proofline/serving/generation.py)
-combines it with precision, cache, workload and machine parameters. The C++23
-[inference kernel](../cpp/include/proofline/inference.hpp) receives numbers and a
-routing rule; it has no model-name dispatch or hardware catalog.
+A preset, local configuration, Hub ID or inline `LLMConfig` is a frontend
+for the same [decoder program](../proofline/serving/ir.py) that a worker
+can receive as a saved image. [Generation](../proofline/serving/generation.py),
+SLO planning, expert placement and launch sizing consume a prepared native
+model and a bound device. One [encoding](../cpp/src/planning/encoding.cpp)
+resolves physical layouts, unsupported sparse modes and the model's
+vocabulary-table hints. An explicit table precision takes precedence.
+The [inference kernel](../cpp/include/proofline/inference.hpp) receives
+that projection and the request, independent of how the inputs arrived.
 
 ## Fit two saved images
 
@@ -96,6 +99,29 @@ requests. Select an ordinary program's root with `entry=` and specialize
 `inputs=`, `members=` and `bindings=` as in [source link](source-ir.md).
 For separately compiled units, supply `proofline.source.from_ir([unit, library])`.
 [MCP](mcp.md) takes the same documents inline.
+
+A `SemanticInput` preserves definitions and binding identity as well as the
+native projection. For instance, these two entry points return the same SLO
+report, including the semantic, binding, workload and constraint revisions:
+
+```python
+import proofline as pl
+
+model = pl.SemanticInput(pl.compile_serving_ir("llama3-8b"))
+machine = pl.compile_constraints("h100")
+query = dict(prompt_len=7, context_len=4096, gen_len=16, quant="w4a16")
+plan = pl.Engine(machine).fit("llama3-8b", **query)
+assert plan.slo == pl.Engine(machine).fit(model, **query).slo
+assert plan.slo["prefix_cached_tokens"] == 4089
+assert pl.analyze_llm_generation(model, machine, **query)["prefix_cached_tokens"] == 4089
+```
+
+A prelinked native model alone retains geometry and accepts new machines
+and requests. Keep the semantic image too when matching source revisions.
+For C++ callers, `Engine::fit(ModelShape, ...)` and
+`Engine::fit(Program, ...)` both bind the engine's full constraint image.
+This includes [machine-local aliases](../cpp/tests/application/serving_ir.cpp)
+even for a bare shape.
 
 ```cpp
 #include <proofline/proofline.hpp>

@@ -11,8 +11,9 @@ from typing import Any
 from proofline._utils import require_pos_int
 from proofline.config import current_config
 from proofline.hardware.arch_specs import recommend_async_pipeline_note
-from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Product, product_storage
 from proofline.scheduling.certificate import prove_schedule_z3 as prove_schedule_z3
 from proofline.scheduling.defaults import (
     INHERIT,
@@ -46,10 +47,7 @@ from proofline.scheduling.spatial import solve_2d_tile_pareto as solve_2d_tile_p
 
 @dataclass(frozen=True)
 class _Query:
-    m: int
-    n: int
-    k: int
-    batch: int
+    product: Product
     dtype: str
     constraints: ConstraintIR
     policy: GemmPolicy
@@ -65,10 +63,10 @@ class _Query:
 
 def _search(q: _Query) -> Search:
     return enumerate_gemm(
-        q.m,
-        q.n,
-        q.k,
-        q.batch,
+        q.product.m,
+        q.product.n,
+        q.product.k,
+        q.product.batch,
         q.dtype,
         q.constraints,
         allow_split_k=q.split,
@@ -419,20 +417,15 @@ def solve_gemm_schedule(
     every mode that can execute this shape without temporary storage.
     """
     defaults: ScheduleDefaults = ScheduleDefaults()
-    dev: GPU | None = (
-        None if isinstance(device, ConstraintIR) else defaults.device(device)
-    )
-    constraints: ConstraintIR = (
-        device if isinstance(device, ConstraintIR) else compile_constraints(dev)
-    )
+    constraints: ConstraintIR = defaults.target(device)
     policy_key: str = defaults.policy("gemm", policy)
     probe: _Slice | None = _probe(inspect, inspect_mode, inspect_split_k)
+    spelling, widths = product_storage(
+        constraints, str(defaults.dtype(dtype)), resolve_widths(operand_widths)
+    )
     q: _Query = _Query(
-        defaults.count("m", m),
-        defaults.count("n", n),
-        defaults.count("k", k),
-        defaults.count("batch", batch),
-        str(defaults.dtype(dtype)),
+        defaults.product(m, n, k, batch),
+        spelling,
         constraints,
         resolve_policy(policy_key, GemmPolicy),
         defaults.count("top_k", top_k),
@@ -442,11 +435,18 @@ def solve_gemm_schedule(
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
         backend,
         workspace_budget(max_workspace_bytes),
-        resolve_widths(operand_widths),
+        widths,
     )
     ep_list: tuple[str, ...] = ordered_epilogue(epilogue_ops)
+    return _schedule_product(q, ep_list, str(target_name), policy_key, probe)
+
+
+def _schedule_product(
+    q: _Query, ep_list: tuple[str, ...], target_name: str, policy_key: str,
+    probe: _Slice | None,
+) -> Report:
     domain: Search = current_config().memoize(_search_cache)(q)
-    report: Report = _report(q, domain, ep_list, str(target_name), dev)
+    report: Report = _report(q, domain, ep_list, target_name)
     report["domain"] = _describe_domain(q, domain, policy_key, probe)
     if q.operand_widths is not None:
         left, right, output = q.operand_widths
@@ -460,13 +460,12 @@ def _report(
     domain: Search,
     ep_list: tuple[str, ...],
     target_name: str,
-    dev: GPU | None,
 ) -> Report:
     ref: Reference = domain.reference
     cap: ConstraintIR = q.constraints
     policy: GemmPolicy = q.policy
     dk: str = cap.canonical_format(q.dtype)
-    numerics: Report = current_config().memoize(_contract_cache)(cap, policy, dk, q.k)
+    numerics: Report = current_config().memoize(_contract_cache)(cap, policy, dk, q.product.k)
     best: Report | None = domain.rows[0] if domain.rows else None
     signed_delta_us: float = (
         ref.duration_us - best["_raw_est_us"] if best is not None else 0.0
@@ -497,9 +496,9 @@ def _report(
             f"{cap.arch}: {best['schedule_kind']}, {best['num_stages']}-stage, "
             f"{best['num_warps']} warps, {best['mma_instruction']}"
         )
-        if dev is not None and best["schedule_kind"] == "warp_specialized_persistent":
+        if best["schedule_kind"] == "warp_specialized_persistent":
             note += "; " + recommend_async_pipeline_note(
-                dev, best["num_stages"], op_family="gemm"
+                cap, best["num_stages"], op_family="gemm"
             )
     if domain.info["unavailable_reason"]:
         emitter: str = "CUDA" if q.backend == "cuda" else "Triton"
@@ -508,7 +507,7 @@ def _report(
 
     return {
         "target": target_name,
-        "problem": {"batch": q.batch, "M": q.m, "N": q.n, "K": q.k, "dtype": dk},
+        "problem": {"batch": q.product.batch, "M": q.product.m, "N": q.product.n, "K": q.product.k, "dtype": dk},
         "device": cap.profile.name,
         "constraint_revision": cap.revision(),
         "arch": cap.arch,

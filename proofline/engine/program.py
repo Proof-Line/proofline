@@ -7,12 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from proofline._native import semantic_cost
 from proofline._native.resource_study import ResourceStudy
 from proofline.config import ConfigError, Configuration, current_config, use_config
 
 from .bindings import (
     Axis,
-    Environment,
     Inputs,
     ProgramSource,
     Samples,
@@ -21,12 +21,14 @@ from .bindings import (
     contexts,
     read_program,
 )
-from .lowering import link
+from .lowering import lower
 
 if TYPE_CHECKING:
-    from proofline._native.semantic_cost import Projection
     from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU, DeviceSelection
     from proofline.host.ir import SemanticInput
+
+    from .semantic import Invocation
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +85,7 @@ def compile_program(
     program: ProgramSource | SemanticInput = None,
     *,
     config: Configuration | None = None,
-    device: str | None = None,
+    device: str | GPU | DeviceSelection | None = None,
     dtype: str | None = None,
     kv_dtype: str | None = None,
     lm_head_dtype: str | None = None,
@@ -127,20 +129,15 @@ def compile_program(
             data = {}
         else:
             data, snapshot = read_program(program, snapshot)
-        if device is not None:
-            data = {**data, "device": device}
         if dtype is not None:
             data = {**data, "dtype": dtype}
         with use_config(snapshot):
-            environment: Environment = Environment(constraints, num_gpus, hourly_usd)
-            identity: tuple[tuple[str, str], ...] = ()
-            projection: Projection | None = None
-            origins: tuple[tuple[str, str], ...] = ()
+            invocation: Invocation | None = None
             if semantic is not None:
                 from .semantic import Invocation
 
                 subject: SemanticInput = SemanticInput.coerce(semantic)
-                invocation: Invocation = Invocation.prepare(
+                invocation = Invocation.prepare(
                     subject,
                     batch_size,
                     prompt_len,
@@ -150,16 +147,10 @@ def compile_program(
                     lm_head_dtype=lm_head_dtype,
                     embed_dtype=embed_dtype,
                 )
-                projection = invocation.projection
                 # With an implicit entry the public name identifies the model,
                 # while the native graph's root names its forward method.
                 if not subject.entry and "name" not in data:
                     data = {**data, "name": subject.name}
-                identity = invocation.identity
-                origins = tuple(projection.origins.items())
-                environment = Environment(
-                    constraints, num_gpus, hourly_usd, invocation.fields
-                )
             elif any(
                 option is not None for option in (kv_dtype, lm_head_dtype, embed_dtype)
             ):
@@ -170,9 +161,22 @@ def compile_program(
                 raise ConfigError(
                     "Workload dimensions require a semantic image; use --set for program inputs"
                 )
-            samples: Samples = contexts(data, environment)
+            samples: Samples = contexts(
+                data,
+                device=constraints if constraints is not None else device,
+                num_gpus=num_gpus,
+                hourly_usd=hourly_usd,
+                invocation=invocation,
+            )
+            projection: semantic_cost.Projection | None = (
+                invocation.projection if invocation else None
+            )
+            body: semantic_cost.ResourceProgram = lower(data, samples, projection)
             return CompiledProgram(
-                link(data, samples, projection), samples.revisions, identity, origins
+                semantic_cost.link(body, samples.offers, projection),
+                samples.revisions,
+                invocation.identity if invocation else (),
+                tuple(projection.origins.items()) if projection else (),
             )
     except (ValueError, OverflowError) as exc:
         raise ConfigError(f"{origin}: {exc}") from exc
@@ -184,7 +188,7 @@ def solve(
     inputs: Inputs | None = None,
     config: Configuration | None = None,
     frontier_only: bool = False,
-    device: str | None = None,
+    device: str | GPU | DeviceSelection | None = None,
     dtype: str | None = None,
     kv_dtype: str | None = None,
     lm_head_dtype: str | None = None,

@@ -11,8 +11,9 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 from proofline._compat import publish_records
-from proofline._utils import resolve_gpu, strict_float, strict_int
-from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
+from proofline._utils import strict_float, strict_int
+from proofline.discovery.target import Target, reduction_target
+from proofline.hardware.devices import dtype_bytes
 
 __all__ = [
     "Const", "Var", "IndexVar", "Gather", "Unary", "Binary", "Compare",
@@ -221,6 +222,7 @@ def _order(n: IRNode) -> tuple[str, ...]:
     cached: tuple[str, ...] | None = getattr(n, "_axes", None)
     if cached is not None:
         return cached
+    axes: Iterable[str]
     if isinstance(n, Var):
         axes = n.indices
     elif isinstance(n, IndexVar):
@@ -346,7 +348,8 @@ def canonicalize_cse(node) -> tuple[IRNode, list[tuple[str, IRNode]]]:
     root = inline_lets(node)
     nodes, refs = _graph(root)
     names = set(collect_vars(root))
-    bindings, replacements = [], {}
+    bindings: list[tuple[str, IRNode]] = []
+    replacements: dict[str, IRNode] = {}
     for key, n in nodes.items():
         if refs[key] > 1 and not isinstance(n, (Const, Var, IndexVar)):
             name = f"_cse{len(bindings)}"
@@ -541,14 +544,14 @@ def _dimensions(axes: tuple[str, ...], dim_sizes: Mapping[str, int]) -> dict[str
 
 
 def find_hbm_bottleneck_tensors(
-    ir: IRNode, dim_sizes: Mapping[str, int], gpu: str | GPU | None = None, *, dtype: str | None = None,
+    ir: IRNode, dim_sizes: Mapping[str, int], gpu: Target = None, *, dtype: str | None = None,
 ) -> dict[str, Any]:
     """Estimate one write and one read per consumer for shared arrays."""
     return sweep_hbm_bottlenecks(ir, (dim_sizes,), gpu, dtype=dtype)[0]
 
 
 def sweep_hbm_bottlenecks(
-    ir: IRNode, shapes: Iterable[Mapping[str, int]], gpu: str | GPU | None = None, *, dtype: str | None = None,
+    ir: IRNode, shapes: Iterable[Mapping[str, int]], gpu: Target = None, *, dtype: str | None = None,
 ) -> list[dict[str, Any]]:
     """Lower one named-axis graph for all shape points, preserving input order.
 
@@ -556,15 +559,10 @@ def sweep_hbm_bottlenecks(
     assuming cache reuse between indirect indices.
     """
     from proofline._native import monoids
-    from proofline.discovery.monoid_policy import target_options
 
-    gpu, dtype = target_options(gpu, dtype)
-    if isinstance(gpu, str):
-        gpu, count = parse_device_spec(gpu)
-        if count != 1:
-            raise ValueError("Expected a single GPU")
-    capacity: float = resolve_gpu(gpu).sm_sram_bytes
-    width: float = dtype_bytes(dtype)
+    with reduction_target(gpu, dtype) as (target, format_key):
+        capacity: float = target.gpu.sm_sram_bytes
+        width: float = dtype_bytes(format_key)
     root: IRNode = inline_lets(ir)
     out: tuple[str, ...] = _order(root)
     axes: tuple[str, ...] = tuple(sorted(free_indices(ir) | bound_axes(ir)))
@@ -640,7 +638,7 @@ def eval_loop_ir_cpu(ir, inputs, dim_sizes) -> Any:
 
     sizes = _dimensions(tuple(free_indices(ir) | bound_axes(ir)), dim_sizes)
     root = inline_lets(ir)
-    cache = {}
+    cache: dict[tuple[IRNode, bool], torch.Tensor] = {}
     unary: dict[str, Callable[[torch.Tensor], torch.Tensor]] = {
         op: getattr(torch, op) for op in _UNARY - {"square", "silu", "gelu"}
     }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import saturation as native
@@ -15,10 +15,12 @@ from proofline.fleet.training_policy import (
     bind_plan_target,
     concurrency,
     default_packing_mode,
-    plan_devices,
 )
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
 
 _GIB: int = 1024**3
 _MIB: int = 1024**2
@@ -66,12 +68,6 @@ class ConcurrentWorkloadSpec:
         if self.semantic_revision:
             return f"{self.semantic_revision}/{self.binding_revision}/{self.weight_layout or self.dtype}"
         return self.name
-
-
-def default_device(gpu: GPU | ConstraintIR | None = None) -> GPU:
-    if gpu is not None:
-        return plan_devices(gpu)[0]
-    return parse_device_spec(settings("analysis")["gpu"])[0]
 
 
 def packing_options(mode: str | None, reserve: float | None) -> tuple[str, float]:
@@ -150,10 +146,10 @@ def plan_workloads(
     )
 
 
-@bind_plan_target
+@bind_plan_target("analysis")
 def analyze_concurrent_workloads(
     workloads: Sequence[ConcurrentWorkloadSpec],
-    gpu: GPU | ConstraintIR | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     *,
     mode: str | None = None,
     vram_reserve_gib: float | None = None,
@@ -166,7 +162,8 @@ def analyze_concurrent_workloads(
       - `"shared_process_packed"`: Single process (`vmap` / grouped multi-seed / continuous batching:
         1 CUDA context, coalesced kernel launches, shared static weights for same-model inference).
     """
-    device: GPU = default_device(gpu)
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
     plan: native.CoSchedule = plan_workloads(
         workloads, device, mode, vram_reserve_gib, cuda_context_mib_per_extra_proc
@@ -208,10 +205,10 @@ def format_bound(
     }
 
 
-@bind_plan_target
+@bind_plan_target("analysis")
 def sweep_optimal_job_packing(
     single_job: ConcurrentWorkloadSpec,
-    gpu: GPU | ConstraintIR | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     *,
     max_jobs: int | None = None,
     vram_reserve_gib: float | None = None,
@@ -219,7 +216,8 @@ def sweep_optimal_job_packing(
     """Sweep `P = 1 .. max_jobs` identical locked-hyperparameter jobs (e.g. multi-seed FP32 runs)
     comparing sequential queueing, multi-process co-scheduling, and single-process `vmap` packing.
     """
-    device: GPU = default_device(gpu)
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     if max_jobs is None:
         max_jobs = settings("fleet_api")["packing_max_jobs"]
     if vram_reserve_gib is None:

@@ -11,7 +11,6 @@ from proofline._native import equality
 from proofline._utils import strict_int as _strict_int
 from proofline.discovery.policies import COSTS
 
-
 if TYPE_CHECKING:
     from proofline._native.semantic_search import Projection
 
@@ -138,13 +137,17 @@ def parse_expression(
                 b_pref: tuple[int, ...] = bl if len(bl) >= len(br) else br
                 osh: tuple[int, ...] = b_pref + (sl[-2], sr[-1])
                 flags: tuple[tuple[str, bool], ...] = (
-                    (("allow_strassen", True),) if allow_strassen else ()
+                    (("allow_strassen", True),) if allow_strassen and not b_pref else ()
                 )
                 return append(
                     ENode("matmul", (l_id, r_id), flags), EClassMeta(osh, is_const=is_c)
                 )
             if isinstance(node.op, ast.Add):
                 if sl != sr:
+                    if sl == (sr[-1],):
+                        return append(ENode("bias_add", (r_id, l_id)), EClassMeta(sr, is_const=is_c))
+                    if sr == (sl[-1],):
+                        return append(ENode("bias_add", (l_id, r_id)), EClassMeta(sl, is_const=is_c))
                     raise ValueError(f"Incompatible add shapes {sl} + {sr}")
                 return append(ENode("add", (l_id, r_id)), EClassMeta(sl, is_const=is_c))
             if isinstance(node.op, ast.Mult):

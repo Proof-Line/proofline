@@ -9,15 +9,22 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
-
-from proofline.graph import meter as torch_meter
-from proofline.graph.custom_ops import materialize_meta_inputs
+from proofline.graph import queries as stage_queries
+from proofline.graph.ir import ComputeDAG
 from proofline.graph.phase import Phase
+from proofline.graph.semantic import graph_input, read_dag
 from proofline.graph.stages import default_gpu, native, stage_machine, stage_policy
 from proofline.graph.trace import require_complete_report
+from proofline.host.ir import SemanticInput, physical
+
+if TYPE_CHECKING:
+    import torch
+
+
+def _sample_dtype(example: Any) -> Any:
+    return getattr(example, "dtype", "fp32")
 
 
 def __getattr__(name: str) -> float:
@@ -36,28 +43,39 @@ def _resolve_machine(
     gpu: Any = None,
     dtype: Any = None,
     min_kernel: float | None = None,
-) -> tuple[native.Machine, torch.dtype, Any]:
-    dt: torch.dtype
-    if dtype is not None:
-        dt = torch_meter._parse_dtype(dtype)
-    elif torch.is_tensor(example_input) and example_input.is_floating_point():
-        dt = example_input.dtype
-    else:
-        dt = torch.float32
+) -> tuple[native.Machine, Any, Any]:
+    dt: Any = (
+        dtype
+        if dtype is not None
+        else (
+            _sample_dtype(example_input)
+            if hasattr(example_input, "is_floating_point")
+            and example_input.is_floating_point()
+            else "fp32"
+        )
+    )
 
     device: Any = gpu if gpu is not None else default_gpu()
     explicit: bool = peak_flops is not None and peak_bandwidth is not None
-    throughput: float = peak_flops if peak_flops is not None else device.peak_flops(dtype or dt)
+    throughput: float = (
+        peak_flops if peak_flops is not None else device.peak_flops(dtype or dt)
+    )
     bandwidth: float = peak_bandwidth if peak_bandwidth is not None else device.BW
-    cache_device: Any = device if gpu is not None or (peak_flops is None and peak_bandwidth is None) else None
-    step: float | None = min_kernel if explicit else getattr(device, "tau_graph", min_kernel)
+    cache_device: Any = (
+        device
+        if gpu is not None or (peak_flops is None and peak_bandwidth is None)
+        else None
+    )
+    step: float | None = (
+        min_kernel if explicit else getattr(device, "tau_graph", min_kernel)
+    )
     if explicit and step is None:
         step = default_gpu().tau_graph
     return stage_machine(cache_device, throughput, bandwidth, step), dt, device
 
 
 def trace_stages(
-    model: torch.nn.Module,
+    model: torch.nn.Module | SemanticInput | ComputeDAG,
     example_input: Any,
     *,
     dtype: Any = None,
@@ -65,12 +83,8 @@ def trace_stages(
     custom_modules: Any = None,
 ) -> list[tuple[float, float]]:
     """返回 [(W, Q), ...]，每个融合阶段的 (FLOPs, HBM 字节)。"""
-    dt: torch.dtype = (
-        torch_meter._parse_dtype(dtype)
-        if dtype is not None
-        else (example_input.dtype if torch.is_tensor(example_input) else torch.float32)
-    )
-    res: dict[str, Any] = torch_meter.analyze(
+    dt: Any = dtype if dtype is not None else _sample_dtype(example_input)
+    res: dict[str, Any] = stage_queries.analyze(
         model,
         example_input,
         default_gpu(),
@@ -84,7 +98,7 @@ def trace_stages(
 
 
 def theoretical_min(
-    model: torch.nn.Module,
+    model: torch.nn.Module | SemanticInput | ComputeDAG,
     example_input: Any,
     peak_flops: float | None = None,
     peak_bandwidth: float | None = None,
@@ -95,16 +109,30 @@ def theoretical_min(
 ) -> tuple[float, int]:
     """理论最短时延（秒）。phase: 'forward' | 'train'."""
     machine: native.Machine
-    dt: torch.dtype
+    dt: Any
     device: Any
-    machine, dt, device = _resolve_machine(
-        example_input, peak_flops, peak_bandwidth, gpu=gpu, dtype=dtype, min_kernel=min_kernel
-    )
     mode: Phase = Phase.parse(phase)
-    report: dict[str, Any] = torch_meter.analyze(model, example_input, device, dtype=dtype or dt)
+    with physical(gpu) as target:
+        machine, dt, device = _resolve_machine(
+            example_input,
+            peak_flops,
+            peak_bandwidth,
+            gpu=target.gpu if gpu is not None else None,
+            dtype=dtype,
+            min_kernel=min_kernel,
+        )
+        report: dict[str, Any] = stage_queries.analyze(
+            model,
+            example_input,
+            device,
+            dtype=dtype or dt,
+            eval_mode=mode is Phase.FORWARD,
+        )
     require_complete_report(report)
     costs: list[tuple[float, float]] = report["stages"]
-    estimate: native.Estimate = native.evaluate_phase(costs, machine, stage_policy(), 0, 0, 0)
+    estimate: native.Estimate = native.evaluate_phase(
+        costs, machine, stage_policy(), 0, 0, 0
+    )
     return (estimate.forward if mode is Phase.FORWARD else estimate.train), len(costs)
 
 
@@ -129,16 +157,20 @@ def no_fusion_min(
     )
 
 
-def count_ops(model: torch.nn.Module, example_input: Any) -> int:
+def count_ops(
+    model: torch.nn.Module | SemanticInput | ComputeDAG, example_input: Any
+) -> int:
     """数出真实运行的 aten 算子数量（含动态分支）。"""
-    dt: torch.dtype = example_input.dtype if torch.is_tensor(example_input) else torch.float32
-    res: dict[str, Any] = torch_meter.analyze(model, example_input, default_gpu(), dtype=dt, quiet=True)
+    dt: Any = _sample_dtype(example_input)
+    res: dict[str, Any] = stage_queries.analyze(
+        model, example_input, default_gpu(), dtype=dt, quiet=True
+    )
     require_complete_report(res)
     return int(res["n_kernels"])
 
 
 def phase_report(
-    model: torch.nn.Module,
+    model: torch.nn.Module | SemanticInput | ComputeDAG,
     example_input: Any,
     peak_flops: float | None = None,
     peak_bandwidth: float | None = None,
@@ -154,28 +186,37 @@ def phase_report(
       2) phase_report(model, x, gpu=default_gpu(), dtype="bf16")
     """
     machine: native.Machine
-    dt: torch.dtype
+    dt: Any
     device: Any
-    machine, dt, device = _resolve_machine(example_input, peak_flops, peak_bandwidth, gpu=gpu, dtype=dtype)
-    report: dict[str, Any] = torch_meter.analyze(
-        model,
-        example_input,
-        device,
-        dtype=dtype or dt,
-        custom_ops=custom_ops,
-        custom_modules=custom_modules,
-    )
-    require_complete_report(report)
-    costs: list[tuple[float, float]] = report["stages"]
-    inputs: tuple[Any, Any] = materialize_meta_inputs(example_input, dt)
-    in_out: float = 2.0 * sum(
-        t.numel() * (report["act_bytes_per_elem"] if t.is_floating_point() else t.element_size())
-        for t in torch_meter._iter_tensors(inputs)
-    )
-    param_bytes_dt: float = sum(
-        p.numel() * (report["weight_bytes_per_elem"] if p.is_floating_point() else p.element_size())
-        for p in model.parameters()
-    )
+    with physical(gpu) as target:
+        machine, dt, device = _resolve_machine(
+            example_input,
+            peak_flops,
+            peak_bandwidth,
+            gpu=target.gpu if gpu is not None else None,
+            dtype=dtype,
+        )
+        subject: SemanticInput = graph_input(
+            model,
+            example_input,
+            dtype=dtype or dt,
+            gpu=device,
+            custom_ops=custom_ops,
+            custom_modules=custom_modules,
+        )
+        dag: ComputeDAG = read_dag(subject, dtype or dt)
+        report: dict[str, Any] = stage_queries.report_from_dag(
+            dag, device, dtype=dtype or dt
+        )
+        require_complete_report(report)
+        costs: list[tuple[float, float]] = report["stages"]
+        in_out: float = 2.0 * dag.notes.get("external_input_bytes", dag.input_bytes)
+        param_bytes_dt: float = (
+            dag.notes.get(
+                "param_elements", dag.param_bytes / report["weight_bytes_per_elem"]
+            )
+            * report["weight_bytes_per_elem"]
+        )
     estimate: native.Estimate = native.evaluate_phase(
         costs,
         machine,
@@ -213,7 +254,9 @@ def phase_report(
 
 def print_phase_report(report: dict[str, Any]) -> None:
     print(
-        "显式模型下的理论最短时延（{}，追踪={}）".format(report.get("dtype", "fp32"), report.get("跟踪路径", "unified_dag"))
+        "显式模型下的理论最短时延（{}，追踪={}）".format(
+            report.get("dtype", "fp32"), report.get("跟踪路径", "unified_dag")
+        )
     )
     print("  前向推理      : %10.1f 微秒" % (report["理论最短_前向_秒"] * 1e6))
     print("  训练一步      : %10.1f 微秒" % (report["理论最短_训练一步_秒"] * 1e6))
@@ -241,7 +284,7 @@ def print_phase_report(report: dict[str, Any]) -> None:
 
 
 def exact_phase_report(
-    model: torch.nn.Module,
+    model: torch.nn.Module | SemanticInput | ComputeDAG,
     example_input: Any,
     gpu: Any = None,
     dtype: Any = None,
@@ -250,15 +293,27 @@ def exact_phase_report(
     prove_z3: bool = True,
 ) -> dict[str, Any]:
     """基于精确反向传播 DAG（dX 关键路径 vs dW 旁路、Hong-Kung SRAM I/O）与 Z3 形式化证明的严格下界报告。"""
-    from proofline.graph import autodiff_bounds, formal_prover
+    from proofline.graph import formal_prover
+    from proofline.graph.bounds import evaluate_dag_bounds
 
-    g = gpu or default_gpu()
-    dt: Any = dtype if dtype is not None else (
-        example_input.dtype if torch.is_tensor(example_input) else torch.float32
-    )
-    dag = autodiff_bounds.dag_from_torch_module(
-        model, example_input, dtype=dt, gpu=g, input_requires_grad=input_requires_grad
-    )
-    ev = autodiff_bounds.evaluate_dag_bounds(dag, g, phase=phase)
-    z3_cert = formal_prover.prove_lower_bound_z3(dag, g, phase=phase) if prove_z3 else None
-    return {"eval": ev, "z3": z3_cert, "dag": dag}
+    dt: Any = dtype if dtype is not None else _sample_dtype(example_input)
+    with physical(gpu) as target:
+        subject: SemanticInput = graph_input(
+            model,
+            example_input,
+            dtype=dt,
+            gpu=target.gpu,
+            input_requires_grad=input_requires_grad,
+        )
+        dag: ComputeDAG = subject.dag(
+            dt,
+            training=Phase.parse(phase) is not Phase.FORWARD,
+            input_requires_grad=input_requires_grad,
+        )
+        ev = evaluate_dag_bounds(dag, target.gpu, phase=phase)
+        z3_cert = (
+            formal_prover.prove_lower_bound_z3(dag, target.gpu, phase=phase)
+            if prove_z3
+            else None
+        )
+        return {"eval": ev, "z3": z3_cert, "dag": dag}

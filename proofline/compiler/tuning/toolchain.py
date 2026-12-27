@@ -10,15 +10,15 @@ from pathlib import Path
 from typing import Any
 
 from proofline.compiler.forge.policy import ptxas_timeout
-from proofline.compiler.tuning.search import _resolve_gpu
-from proofline.config import effective_settings
+from proofline.compiler.tuning.search import operator_target
 from proofline.hardware.arch_specs import get_arch_capability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
 
 def compile_and_extract_ptx_evidence(
     ptx_source: str,
-    gpu: str | GPU | None = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     *,
     timeout_s: float | None = None,
     threads_per_cta: int | None = None,
@@ -28,12 +28,16 @@ def compile_and_extract_ptx_evidence(
 
     Returns `{"available": False, "reason": "ptxas_not_found"}` cleanly when `ptxas` is not on PATH.
     """
-    options: dict[str, Any] = effective_settings("autoopt")
-    gpu = options["gpu"] if gpu is None else gpu
     if not isinstance(ptx_source, str) or not ptx_source.strip():
         raise ValueError("ptx_source must be a non-empty PTX source string")
     to_s: float = ptxas_timeout(timeout_s)
-    dev = _resolve_gpu(gpu)
+    with operator_target(gpu) as target:
+        return _compile_ptx(ptx_source, target.gpu, to_s, threads_per_cta, dynamic_smem_bytes)
+
+
+def _compile_ptx(
+    ptx_source: str, dev: GPU, to_s: float, threads_per_cta: int | None, dynamic_smem_bytes: int | None,
+) -> dict[str, Any]:
 
     ptxas_bin = shutil.which("ptxas")
     if not ptxas_bin:

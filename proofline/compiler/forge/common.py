@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline.config import current_config, effective_settings
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, DeviceSelection
+from proofline.hardware.devices import GPU
+from proofline.host.operators import SCAFFOLD_AXES
+from proofline.scheduling.defaults import kernel_target
 
-_FAMILIES = ("gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel")
+_FAMILIES = tuple(SCAFFOLD_AXES)
 
 
 _BACKENDS = ("triton", "cuda")
@@ -26,11 +27,10 @@ _LAUNCH_MODES = (
 _REDUCTION_KINDS = ("rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope")
 
 
-def _resolve_gpu(gpu: GPU | str | ConstraintIR | None) -> GPU:
-    if isinstance(gpu, ConstraintIR):
-        return DeviceSelection.resolve(gpu).gpu
-    selector: GPU | str = effective_settings("forge")["gpu"] if gpu is None else gpu
-    return _resolve_gpu_shared(selector, single_only=True, caller="kernel_forge")
+def forge_target(gpu: GPU | str | ConstraintIR | None) -> ConstraintIR:
+    return kernel_target(
+        effective_settings("forge")["gpu"] if gpu is None else gpu, caller="kernel_forge"
+    )
 
 
 def _next_pow2(n: int) -> int:

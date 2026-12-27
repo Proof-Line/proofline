@@ -10,7 +10,7 @@ namespace proofline::transformation::products {
 // Quote a tree that tensor SSA has already studied. The deployment
 // portfolio can select another point on the same memory frontier.
 [[nodiscard]] Quote
-quote(const tensor_ir::Function&, const tensor_ir::Edit&, const machine::Target*);
+quote(const tensor_ir::Function&, const tensor_ir::Edit&, const deploy::Analysis&);
 [[nodiscard]] Quote quote(const machine::Decision&, std::size_t variant, const machine::Target*);
 
 } // namespace proofline::transformation::products

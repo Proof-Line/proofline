@@ -8,8 +8,6 @@ from typing import TYPE_CHECKING, Any
 from proofline.commands.options import CommandParser, add_ir_input, ir_input
 
 if TYPE_CHECKING:
-    from proofline.hardware.constraints import ConstraintIR
-    from proofline.hardware.devices import GPU
     from proofline.host.ir import SemanticInput
 
 
@@ -181,29 +179,3 @@ def mcp_kernel_input(
     if options and subject is None:
         raise ValueError("Region and workload selectors require a Semantic IR")
     return subject, options
-
-
-def run_forge(
-    subject: SemanticInput | None,
-    target: GPU | ConstraintIR,
-    action: str,
-    **options: Any,
-) -> dict[str, Any]:
-    """Route validated options, preserving the direct solver for explicit problems."""
-    if subject is not None:
-        from proofline.host.kernels import forge_ir
-
-        return forge_ir(subject, target, action, **options)
-    from proofline.compiler.kernel_forge import (
-        forge_iterate,
-        plan_launch_strategy,
-        synthesize_kernel_scaffold,
-    )
-
-    if action == "scaffold":
-        return synthesize_kernel_scaffold(gpu=target, **options)
-    if action == "launch":
-        return plan_launch_strategy(gpu=target, **options)
-    if action == "iterate":
-        return forge_iterate(gpu=target, **options)
-    raise ValueError(f"Unknown forge action: {action!r}")

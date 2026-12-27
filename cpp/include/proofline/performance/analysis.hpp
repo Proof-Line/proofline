@@ -19,6 +19,14 @@ namespace proofline::performance {
 // differ between DAG bounds and a captured stage model.
 [[nodiscard]] graph::Machine
 dag_target(const resources::ResourceProfile& profile, std::string_view format);
+// A tiered query uses the same clocks, plus the physical cache hierarchy.
+// Cache residency is a query policy, not a change to the device profile.
+[[nodiscard]] graph::Machine tiered_target(
+    const resources::ResourceProfile& profile,
+    std::string_view format,
+    resources::CacheRegime regime = resources::CacheRegime::Cold,
+    bool allow_peer_bypass = true
+);
 [[nodiscard]] stages::Machine
 stage_target(const resources::ResourceProfile& profile, std::string_view format);
 

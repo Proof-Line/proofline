@@ -11,6 +11,16 @@
 namespace proofline {
 namespace {
 
+// A caller can attach aliases to a pre-measured profile without duplicating
+// its rates. Raw plans can also name an exact, profile-only measured channel.
+std::string
+rate_key(const resources::ConstraintIR& target, std::string_view format) {
+    std::string key = target.canonical_format(format);
+    if (key != format && !target.profile().rates().contains(key))
+        return std::string(format);
+    return key;
+}
+
 // One workload may cover both products and vector operations.
 // The logical output width constrains only the product's indexing domain.
 class LaunchInputs {
@@ -64,7 +74,12 @@ Engine::analyze(
     graph::Phase phase,
     double sram_ratio
 ) const {
-    return performance::analyze(plan, performance::dag_target(target(), format), phase, sram_ratio);
+    return performance::analyze(
+        plan,
+        performance::tiered_target(target(), rate_key(constraints_, format)),
+        phase,
+        sram_ratio
+    );
 }
 
 performance::Analysis
@@ -75,8 +90,7 @@ Engine::analyze(
     graph::Phase phase,
     double sram_ratio
 ) const {
-    const std::string key = constraints_.canonical_format(format);
-    return analyze(program.plan(constraints_, key, dimensions), key, phase, sram_ratio);
+    return analyze(program.plan(constraints_, format, dimensions), format, phase, sram_ratio);
 }
 
 performance::Analysis
@@ -101,7 +115,7 @@ Engine::check(
 ) const {
     return performance::check(
         trace,
-        performance::stage_target(target(), format),
+        performance::stage_target(target(), rate_key(constraints_, format)),
         policy,
         std::move(trace_error)
     );
@@ -381,9 +395,9 @@ Engine::fit(
     planning::deployment::Scenario scenario,
     std::span<const planning::deployment::Offer> comparisons
 ) const {
-    return planning::deployment::fit(
-        target(),
-        model,
+    return planning::deployment::fit_decoder(
+        constraints(),
+        planning::DecoderIR{model},
         devices,
         format,
         hourly_usd,

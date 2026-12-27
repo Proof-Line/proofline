@@ -143,7 +143,7 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.kernels import schedule_ir, solve_schedule
+    from proofline.host.kernels import schedule_ir
 
     policy: dict[str, Any] = effective_settings("schedule")
     family: str = _req_nonempty_str(args, "family")
@@ -191,14 +191,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         )
     with device(args, policy["gpu"], "proofline_schedule") as target:
         subject, workload = mcp_kernel_input(args)
-        if subject is not None:
-            return schedule_ir(
-                subject, target, family, use_z3=_req_strict_bool(args, "use_z3", False),
-                **workload, **site_options(kwargs, set(args)),
-            )
-        return solve_schedule(
-            family,
-            device=target,
-            kwargs=kwargs,
-            use_z3=_req_strict_bool(args, "use_z3", False),
+        return schedule_ir(
+            subject, target, family, use_z3=_req_strict_bool(args, "use_z3", False),
+            **workload, **(site_options(kwargs, set(args)) if subject is not None else kwargs),
         )

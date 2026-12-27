@@ -16,6 +16,7 @@ from proofline.commands.mcp.schema import _RECOMPUTE_ENUM, _b, _i, _n, _s
 from proofline.commands.mcp.semantic import fields, read
 
 if TYPE_CHECKING:
+    from proofline.export.api import SourcePlan
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
@@ -110,9 +111,16 @@ class GraphPlan:
     batch_size: int
     prompt_len: int
     context_len: int | None
+    prepared: SourcePlan | None = None
 
 
-def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> GraphPlan:
+def graph_plan(
+    args: dict[str, Any],
+    policy: dict[str, Any],
+    command: str,
+    *,
+    publication: dict[str, Any] | None = None,
+) -> GraphPlan:
     """Validate all policy dependencies before importing the user model."""
     subject = read(args)
     if subject is not None and "input_spec" in args:
@@ -146,18 +154,45 @@ def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> Gr
     max_regs: int = _req_strict_int(
         args, "max_regs_per_thread", policy["max_regs"], min_val=1, max_val=255
     )
-    with device(args, policy["gpu"], command) as gpu:
-        model: Any = subject
-        inputs: Any = None
-        if subject is None:
-            from proofline.cli import _instantiate_model, parse_input_spec
-            from proofline.graph.meter import _parse_dtype
+    prepared: SourcePlan | None = None
+    model: Any = subject
+    inputs: Any = None
+    gpu: GPU | ConstraintIR
+    if publication is not None:
+        from proofline.commands.mcp.physical import selector
+        from proofline.config import current_config
+        from proofline.export.api import plan_source
 
-            target: str = _req_nonempty_str(args, "target")
-            input_spec: str = _req_nonempty_str(args, "input_spec")
-            _parse_dtype(dtype)
-            inputs = parse_input_spec(input_spec, default_dtype=dtype)
-            _, model = _instantiate_model(target, meta_init=True)
+        # A combined request gets one factory call and one live state. Do
+        # not instantiate a second module to produce the analytic trace.
+        prepared = plan_source(
+            _req_nonempty_str(args, "target"),
+            _req_nonempty_str(args, "input_spec"),
+            gpu=selector(args, policy["gpu"]),
+            dtype=dtype
+            if "dtype" in args or current_config().has_override("optimize", "dtype")
+            else None,
+            memory_budget_mb=memory_budget_mb,
+            **publication,
+        )
+        model, inputs, gpu, dtype = (
+            prepared.model,
+            prepared.example_inputs,
+            prepared.device,
+            prepared.dtype,
+        )
+    else:
+        with device(args, policy["gpu"], command) as selected:
+            gpu = selected
+            if subject is None:
+                from proofline.cli import _instantiate_model, parse_input_spec
+                from proofline.graph.meter import _parse_dtype
+
+                target: str = _req_nonempty_str(args, "target")
+                input_spec: str = _req_nonempty_str(args, "input_spec")
+                _parse_dtype(dtype)
+                inputs = parse_input_spec(input_spec, default_dtype=dtype)
+                _, model = _instantiate_model(target, meta_init=True)
     return GraphPlan(
         model=model,
         inputs=inputs,
@@ -168,5 +203,6 @@ def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> Gr
         recompute_policy=recompute,
         memory_budget_mb=memory_budget_mb,
         max_regs_per_thread=max_regs,
+        prepared=prepared,
         **axes,
     )

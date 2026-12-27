@@ -11,7 +11,7 @@ from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
-from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
+from proofline.compiler.kernel_forge import scaffold_operator
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _decompose_family_features,
@@ -20,24 +20,22 @@ from proofline.compiler.tuning.features import (
     _normalize_core_features,
 )
 from proofline.compiler.tuning.harness import emit_operator_bench_harness
-from proofline.compiler.tuning.overrides import _synthesize_scaffold_with_overrides
+from proofline.compiler.tuning.overrides import (
+    _synthesize_scaffold_with_overrides,
+    scaffold,
+)
 from proofline.compiler.tuning.search import (
     _PARETO_SHAPE_KWARGS,
-    _SCAFFOLD_KWARGS,
-    AUTOOPT_MODES,
     _config_signature,
     _map_family_to_pareto,
     _register_budget,
-    _resolve_gpu,
-    _resolve_spec,
     _safe_stability_dtype,
     _step_down_reg_cliff,
     _workspace_fields,
     schedule_coordinates,
 )
-from proofline.compiler.tuning.semantic import Operator, bind_operator
-from proofline.config import effective_settings, use_config
-from proofline.discovery.accuracy_pareto import analyze_operator_pareto
+from proofline.compiler.tuning.semantic import TuningQuery, tuning_query
+from proofline.config import effective_settings
 from proofline.discovery.alg_discover import (
     analyze_semiring_and_recurrence,
     check_algebraic_stability,
@@ -50,8 +48,9 @@ from proofline.hardware.arch_specs import (
     _occupancy_limits,
     get_arch_capability,
 )
-from proofline.hardware.constraints import ConstraintIR, host_configuration
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.host.operators import Operator, family_operator
 
 if TYPE_CHECKING:
     from proofline.host.ir import SemanticInput
@@ -213,15 +212,18 @@ def _family_offer(
 
 
 def _external_gemm(
-    spec: Mapping[str, Any], dev: GPU, dtype: str, limit: int,
+    query: TuningQuery, limit: int,
 ) -> list[dict[str, Any]]:
     """An opaque packed layout can be scheduled, but only its owner can supply the kernel."""
     from proofline.compiler.forge.launches import plan_launch_strategy
     from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
+    spec: Mapping[str, Any] = query.spec
+    dev: GPU = query.target.gpu
+    dtype: str = query.dtype
     report: dict[str, Any] = solve_gemm_schedule(
         spec["m"], spec["n"], spec["k"], batch=spec["batch"],
-        dtype=dtype, device=dev.constraint_ir(), backend="model", top_k=limit,
+        dtype=dtype, device=query.target.constraints, backend="model", top_k=limit,
         epilogue_ops=spec.get("epilogue_ops", ()),
         operand_widths=spec.get("operand_widths"),
         max_workspace_bytes=spec.get("max_workspace_bytes"),
@@ -283,32 +285,27 @@ def auto_optimize_operator(
       - `egraph`: `{'mode': 'egraph', 'preset': 'mla_decode', ...}` OR `{'mode': 'egraph', 'expr': '...', 'tensors': {...}}`
       - `semiring`: `{'mode': 'semiring', 'kind': 'mamba2', 'seq_len': 4096, 'hidden_dim': 2048, 'state_dim': 64}`
     """
-    dev: GPU = _resolve_gpu(gpu)
-    with use_config(host_configuration(dev)):
-        operator: Operator = bind_operator(
-            spec, dev, dtype, region, family, batch_size, prompt_len, context_len
-        )
+    with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
         return _portfolio(
-            operator, dev, target_efficiency, max_candidates, verify_numeric,
+            query, target_efficiency, max_candidates, verify_numeric,
             max_rel_error, min_sqnr_db, input_bound, outlier_ratio,
         )
 
 
 def _portfolio(
-    operator: Operator, dev: GPU, target_efficiency: float | None,
-    max_candidates: int | None, verify_numeric: bool, max_rel_error: float | None,
-    min_sqnr_db: float | None, input_bound: float | None, outlier_ratio: float | None,
+    query: TuningQuery, target_efficiency: float | None = None,
+    max_candidates: int | None = None, verify_numeric: bool = True, max_rel_error: float | None = None,
+    min_sqnr_db: float | None = None, input_bound: float | None = None, outlier_ratio: float | None = None,
 ) -> dict[str, Any]:
     options: dict[str, Any] = effective_settings("autoopt")
-    dtype: str = operator.dtype or options["dtype"]
+    dev: GPU = query.target.gpu
+    dtype: str = query.dtype
     target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
     max_candidates = options["max_candidates"] if max_candidates is None else max_candidates
     input_bound = options["input_bound"] if input_bound is None else input_bound
     outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
-    spec_clean: dict[str, Any] = _resolve_spec(operator.spec)
-    mode = str(spec_clean["mode"]).strip().lower()
-    if mode not in AUTOOPT_MODES:
-        raise ValueError(f"spec['mode'] must be one of {AUTOOPT_MODES}, got {mode!r}")
+    mode: str = query.mode
+    spec_clean: Mapping[str, Any] = query.spec if mode == "family" else query.operation.dimensions
 
     cap = get_arch_capability(dev)
     tgt_eff = _strict_float(target_efficiency, "target_efficiency", min_val=0.1, max_val=1.0)
@@ -334,15 +331,11 @@ def _portfolio(
     harness_atol: float = options["atol"]
 
     if mode == "family":
-        fam = str(spec_clean["family"]).strip().lower()
-        shape_kw = {k: v for k, v in spec_clean.items() if k in _SCAFFOLD_KWARGS}
+        fam: str = query.operation.family
         # Solvers have independent launch domains. A tiny aperture may
         # admit a scalar strip but exclude even the first tensor dot.
         def solve(backend: str, ceiling: int | None = None) -> dict[str, Any]:
-            return synthesize_kernel_scaffold(
-                fam, dev, dtype=dtype, backend=backend, include_launch_wrapper=True,
-                max_regs_per_thread=ceiling, operand_widths=spec_clean.get("operand_widths"), **shape_kw,
-            )
+            return scaffold(query, backend, max_regs_per_thread=ceiling)
 
         triton: dict[str, Any] = solve("triton")
         cuda: dict[str, Any] = solve("cuda")
@@ -352,8 +345,8 @@ def _portfolio(
                 unplaced[candidate["backend"]] = candidate["reason"]
             elif not candidate.get("cuda", {}).get("requires_device_body"):
                 executable.append(candidate)
-        if not executable and operator.identity and fam == "gemm" and dev.constraint_ir().layouts[dtype]["packed"]:
-            candidates_raw.extend(_external_gemm(spec_clean, dev, dtype, max_cands))
+        if not executable and fam == "gemm" and query.target.constraints.layouts[dtype]["packed"]:
+            candidates_raw.extend(_external_gemm(query, max_cands))
         if not executable and not candidates_raw:
             raise ValueError(unplaced["triton"])
 
@@ -394,7 +387,7 @@ def _portfolio(
 
             # A fresh search can change the team itself. Use the union of
             # device grants; only fixed-team refinement uses a single ladder.
-            cap_regs: int = _step_down_reg_cliff(regs_t, dev.constraint_ir())
+            cap_regs: int = _step_down_reg_cliff(regs_t, query.target.constraints)
             capped: dict[str, Any] | None = (
                 solve(primary["backend"], cap_regs) if 0 < cap_regs < regs_t else None
             )
@@ -422,16 +415,17 @@ def _portfolio(
 
         # Phase A Error-Speedup Pareto integration when max_rel_error or min_sqnr_db is specified
         if max_rel_error is not None or min_sqnr_db is not None:
+            from proofline.discovery.accuracy_pareto import evaluate_operator
+
             pareto_fam = _map_family_to_pareto(fam, spec_clean)
             pareto_kw = {k: v for k, v in spec_clean.items() if k in _PARETO_SHAPE_KWARGS}
-            pareto_rep = analyze_operator_pareto(
-                pareto_fam,
-                dev,
+            pareto_rep = evaluate_operator(
+                Operator(pareto_fam, pareto_kw, query.operation.site),
+                query.target,
                 input_bound=in_bnd,
                 outlier_ratio=out_r,
                 max_rel_error=max_rel_error,
                 min_sqnr_db=min_sqnr_db,
-                **pareto_kw,
             )
             req = pareto_rep.get("requested_budget")
             eff_budget = float(req["max_rel_error"]) if (isinstance(req, Mapping) and req.get("max_rel_error") is not None) else (
@@ -504,14 +498,10 @@ def _portfolio(
                         hadamard_rotation=bool(rec.get("hadamard_rotation", False)),
                     )
                 sc_p = _synthesize_scaffold_with_overrides(
-                    fam,
-                    dev,
+                    query,
                     dtype=rec_dtype,
                     backend="triton",
-                    include_launch_wrapper=True,
                     config_overrides=rec_ov,
-                    fallback_dtype=dtype,
-                    **shape_kw,
                 )
                 if sc_p["launch_plan"] is None or sc_p.get("override_in_domain") is False:
                     continue
@@ -608,7 +598,7 @@ def _portfolio(
         if not eq or not isinstance(dim_sizes, Mapping):
             raise ValueError("einsum mode requires 'equation' and 'dim_sizes'")
         atoms = spec_clean.get("atomic_dims", ())
-        syn = synthesize_einsum_kernel(eq, dim_sizes, dev, dtype=dtype, atomic_dims=atoms, verify_z3=bool(spec_clean.get("verify_z3", False)))
+        syn = synthesize_einsum_kernel(eq, dim_sizes, query.target, dtype=dtype, atomic_dims=atoms, verify_z3=bool(spec_clean.get("verify_z3", False)))
         discovery = syn
         hbl = syn["hbl_multilevel_bound"]
         hbl_hint = syn["forge_tile_hint"]
@@ -673,7 +663,7 @@ def _portfolio(
             eg_rep = discover_egraph_from_expr(
                 str(spec_clean["expr"]),
                 spec_clean["tensors"],
-                dev,
+                query.target,
                 dtype=dtype,
                 eval_mode=bool(spec_clean.get("eval_mode", True)),
                 verify_numeric=verify_numeric,
@@ -681,7 +671,7 @@ def _portfolio(
         else:
             preset = str(spec_clean.get("preset", options["preset"]))
             eg_kw = {k: v for k, v in spec_clean.items() if k in ("eval_mode", "batch_tokens", "seq_len", "hidden_dim", "latent_dim", "rank", "kernel_size", "mean_to_std_ratio")}
-            eg_rep = discover_egraph_rewrites(preset, dev, dtype=dtype, verify_numeric=verify_numeric, **eg_kw)
+            eg_rep = discover_egraph_rewrites(preset, query.target, dtype=dtype, verify_numeric=verify_numeric, **eg_kw)
         discovery = eg_rep
         baseline_wall_us = float(eg_rep["baseline"]["wall_us"])
         model_floor_us = float(eg_rep["discovered"]["wall_us"])
@@ -739,7 +729,7 @@ def _portfolio(
     else:  # semiring
         s_kind = str(spec_clean["kind"])
         s_kw = {k: v for k, v in spec_clean.items() if k in ("batch", "seq_len", "hidden_dim", "state_dim", "op_kind")}
-        sem_rep = analyze_semiring_and_recurrence(s_kind, dev, dtype=dtype, emit_scaffold=True, **s_kw)
+        sem_rep = analyze_semiring_and_recurrence(s_kind, query.target, dtype=dtype, emit_scaffold=True, **s_kw)
         discovery = sem_rep
         if sem_rep["kind"] == "semiring_online_monoid":
             baseline_wall_us = float(sem_rep["naive_wall_us"])
@@ -781,13 +771,15 @@ def _portfolio(
             reg_nl = {r["regime"]: float(r["total_wall_us"]) for r in lp_nl["regimes"]}
             baseline_wall_us = reg_nl["eager_triton_python"]
             model_floor_us = float(lp_nl["recommended_wall_us"])
-            sc_nl = synthesize_kernel_scaffold(
+            recurrence: Operator = family_operator(
                 "recurrent_megakernel",
-                dev,
-                dtype=dtype,
-                recurrent_steps=min(256, max(2, int(spec_clean.get("seq_len", 8)))),
-                hidden_dim=int(spec_clean.get("hidden_dim", 512)),
+                {
+                    "recurrent_steps": min(256, max(2, int(spec_clean.get("seq_len", 8)))),
+                    "hidden_dim": int(spec_clean.get("hidden_dim", 512)),
+                },
+                effective_settings("forge"),
             )
+            sc_nl = scaffold_operator(recurrence, query.target.constraints, dtype=dtype)
             candidates_raw.append(
                 {
                     "candidate_id": "nonlinear_seq_eager",
@@ -865,26 +857,26 @@ def _portfolio(
     surviving, pruned = _select_portfolio(candidates_raw, dev, max_cands)
     pruned.extend(templates)
 
+    wire_spec: dict[str, Any] = query.spec
     harness = emit_operator_bench_harness(
-        spec_clean,
+        wire_spec,
         surviving,
         dtype=dtype,
         rtol=harness_rtol,
         atol=harness_atol,
-        identity=operator.identity,
+        identity=query.identity,
     )
     best_pred_us = float(surviving[0]["predicted_wall_us"]) if surviving else model_floor_us
 
     return {
         "kind": "operator_autoopt_plan",
-        **operator.identity,
-        "constraint_revision": dev.constraint_ir().revision(),
+        **query.identity,
         "mode": mode,
         "device": dev.name,
         "arch": cap.arch,
         "dtype": dtype,
         "target_efficiency": tgt_eff,
-        "spec": spec_clean,
+        "spec": wire_spec,
         "model_floor_us": round(model_floor_us, 4),
         "baseline_wall_us": round(baseline_wall_us, 4),
         "predicted_best_wall_us": round(best_pred_us, 4),

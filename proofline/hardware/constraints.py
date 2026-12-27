@@ -10,7 +10,6 @@ from typing import Any, TypeAlias
 
 from proofline._native.constraints import ConstraintIR, resolve
 from proofline._native.occupancy import Limits
-from proofline._native.profile import ResourceProfile
 from proofline.config import Configuration, current_config, use_config
 from proofline.config.documents import Source
 from proofline.hardware.arch_specs import (
@@ -19,14 +18,13 @@ from proofline.hardware.arch_specs import (
     _ResolvedArchitecture,
 )
 from proofline.hardware.devices import GPU, GPU_PRESETS, DeviceSelection
-from proofline.hardware.formats import FORMATS, _format_aliases, _token
-from proofline.hardware.memory_tier import MemoryTier
+from proofline.hardware.formats import FORMATS, _format_aliases
 from proofline.hardware.profiles import decode_memory_tiers, decode_profile
 from proofline.host.documents import read_json
 
 __all__ = ["ConstraintIR", "compile_constraints", "load_constraints"]
 
-_Lower: TypeAlias = Callable[[ResourceProfile, _ResolvedArchitecture], ConstraintIR]
+_Lower: TypeAlias = Callable[[GPU], ConstraintIR]
 
 
 def _compiler() -> _Lower:
@@ -36,20 +34,29 @@ def _compiler() -> _Lower:
         for spec in FORMATS.values()
     }
 
-    # Both inputs already have snapshot-scoped caches. Key by the actual
-    # resolved objects: a file may change under the same selector, and two
-    # otherwise identical GPU records can have different provenance.
+    # Cache only immutable parsed devices. Replacing a profile on disk must
+    # affect the next read, even when the path and display name stay the same.
     @lru_cache(maxsize=256)
-    def lower(profile: ResourceProfile, arch: _ResolvedArchitecture) -> ConstraintIR:
-        return resolve(profile, arch.native, arch.record, aliases, layouts)
+    def lower(device: GPU, source: str) -> ConstraintIR:
+        arch: _ResolvedArchitecture = _architecture(device)
+        return resolve(device.resource_profile(), arch.native, arch.record, aliases, layouts)
 
-    return lower
+    # A kernel search typically asks about the same target at every site.
+    # Keep one atomic pair rather than hashing all capacities for every query.
+    last: tuple[GPU, ConstraintIR] | None = None
+
+    def lookup(device: GPU) -> ConstraintIR:
+        nonlocal last
+        entry: tuple[GPU, ConstraintIR] | None = last
+        if entry is None or entry[0] is not device:
+            entry = last = (device, lower(device, getattr(device, "_resource_source", "supplied")))
+        return entry[1]
+
+    return lookup
 
 
 def _lower_device(device: GPU) -> ConstraintIR:
-    return current_config().memoize(_compiler)(
-        device.resource_profile(), _architecture(device)
-    )
+    return current_config().memoize(_compiler)(device)
 
 
 def _presets() -> dict[str, ConstraintIR]:
@@ -144,33 +151,6 @@ class _HostDevice(GPU):
 
     def constraint_ir(self) -> ConstraintIR:
         return self._bound_constraints or super().constraint_ir()
-
-    def resource_profile(self) -> ResourceProfile:
-        return (
-            self.constraint_ir().profile
-            if self._bound_constraints
-            else super().resource_profile()
-        )
-
-    def peak_flops(self, dtype: Any = None, sparse_24: bool = False) -> float:
-        return self.resource_profile().peak_flops(_token(dtype), sparse_24)
-
-    def sfu_flops(self) -> float:
-        ir: ConstraintIR = self.constraint_ir()
-        return ir.profile.sfu_flops(ir.architecture.sfu_fp32_ratio)
-
-    def memory_hierarchy(
-        self,
-        *,
-        include_host_spill: bool = True,
-        usable_fraction: float = 1.0,
-        unified_spill_bps: float = 7e9,
-    ) -> tuple[MemoryTier, ...]:
-        return decode_memory_tiers(
-            self.constraint_ir().memory_tiers(
-                include_host_spill, unified_spill_bps, usable_fraction
-            )
-        )
 
 
 def _host_device(ir: ConstraintIR, *, hourly_usd: float = 0.0) -> GPU:
@@ -281,6 +261,10 @@ def _host_architecture(ir: ConstraintIR) -> _ResolvedArchitecture:
 
 def _host_configurations() -> Callable[[ConstraintIR], Configuration]:
     parent: Configuration = current_config()
+    spellings: dict[str, str] = parent.memoize(_format_aliases)
+    aliases: dict[str, str] = {
+        key: name for key, name in spellings.items() if key != name
+    }
 
     @lru_cache(maxsize=32)
     def bind(ir: ConstraintIR) -> Configuration:
@@ -288,6 +272,18 @@ def _host_configurations() -> Callable[[ConstraintIR], Configuration]:
         # lowering. Restore the complete storage/activation convention under
         # which the physical image was built, retaining the caller's policies.
         rows: dict[str, dict[str, Any]] = ir.layouts
+        # A pinned view may be passed into another operation. Reuse the
+        # caller's snapshot only if its entire vocabulary agrees; comparing
+        # the active dtype would leak private aliases across a device sweep.
+        if aliases == ir.aliases and rows.keys() == FORMATS.keys() and all(
+            layout["trace_dtype"] == FORMATS[key].trace_dtype
+            and layout["packed"] == FORMATS[key].packed
+            and layout["sparse"] == FORMATS[key].sparse
+            and layout["activation_bytes"] == FORMATS[key].activation_bytes
+            and ir.profile.storage_bytes(key) == FORMATS[key].storage_bytes
+            for key, layout in rows.items()
+        ):
+            return parent
         for key, layout in rows.items():
             layout["storage_bytes"] = ir.profile.storage_bytes(key)
             layout["aliases"] = []

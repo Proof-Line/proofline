@@ -31,10 +31,10 @@ from proofline.discovery.monoid_policy import (
     MonoidPolicy,
     flag_value,
     seed_value,
-    target_options,
     tile_extent,
 )
-from proofline.discovery.monoid_synth import _align, _device, _tile_eval, _walk
+from proofline.discovery.monoid_synth import _align, _tile_eval, _walk
+from proofline.discovery.target import reduction_target
 
 __all__ = [
     "emit_monoid_triton_kernel", "verify_tiled_monoid_cpu", "format_monoid_emit_report",
@@ -602,8 +602,8 @@ def emit_monoid_triton_kernel(discovery_or_spec, gpu=None, *, dtype=None, block_
                                seed=Default.CONFIGURED, num_splits=None) -> dict[str, Any]:
     """Generate source without importing a device runtime or invoking a solver."""
     p = _decode(discovery_or_spec)
-    gpu, dtype = target_options(gpu, dtype)
-    device = _device(gpu, dtype)
+    with reduction_target(gpu, dtype) as (bound, dtype):
+        device = bound.gpu
     policy: MonoidPolicy = POLICIES["policy"]
     config: dict[str, int] = {}
     for key, value in (("block_r", block_r), ("block_out", block_out), ("num_warps", num_warps)):
@@ -629,6 +629,7 @@ def emit_monoid_triton_kernel(discovery_or_spec, gpu=None, *, dtype=None, block_
     parity = verify_tiled_monoid_cpu(discovery_or_spec, dims, seed=seed) if verify else None
     return sanitize_json(dict(
         kind="monoid_triton_emit", device=device.name, arch=device.arch, dtype=dtype,
+        constraint_revision=bound.revision,
         family=p.family, reduction_axis=p.axis, tile_config=config, split_axis_enabled=split,
         backward_remat_emitted=backward, ast_valid=True, code=code, cpu_tiled_parity=parity,
         provenance=dict(state_vars=list(p.names), out_indices=list(p.out),

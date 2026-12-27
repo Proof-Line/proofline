@@ -11,10 +11,12 @@ from typing import TYPE_CHECKING, Any
 
 from proofline.config import Catalog, settings
 from proofline.graph.phase import Phase
-from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
+from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.host.ir import BoundTarget, SemanticInput, physical
 
 if TYPE_CHECKING:
     from proofline.engine.expression import Expression
+    from proofline.hardware.constraints import ConstraintIR
 
 
 def _pb_read_varint(buf: memoryview, pos: int) -> tuple[int, int]:
@@ -218,9 +220,18 @@ def _pb_parse_node(buf: memoryview) -> dict[str, Any]:
     }
 
 
-def inspect_onnx_file(path: str | Path, *, batch_override: int = 1) -> dict[str, Any]:
+def inspect_onnx_file(
+    path: str | Path | SemanticInput | Mapping[str, Any], *, batch_override: int = 1
+) -> dict[str, Any]:
     """Parse an `.onnx` model file with pure stdlib protobuf decoding (zero `onnx` package required)."""
-    return read_onnx(path).summary(batch_override)
+    summary: dict[str, Any] = onnx_input(path).summary(batch_override)
+    if isinstance(path, SemanticInput):
+        from copy import deepcopy
+
+        # The inspection result is editable; its nodes must not mutate
+        # the bound graph retained by an existing semantic input.
+        summary["_nodes"] = deepcopy(summary["_nodes"])
+    return summary
 
 
 @dataclass(frozen=True)
@@ -271,6 +282,15 @@ class OnnxGraph:
         }
 
 
+def onnx_input(path: str | Path | SemanticInput | Mapping[str, Any]) -> OnnxGraph:
+    if isinstance(path, (SemanticInput, Mapping)):
+        projection = SemanticInput.coerce(path)._interchange
+        if not isinstance(projection, OnnxGraph):
+            raise ValueError("Expected ONNX Semantic IR")  # noqa: TRY004 - mismatched format tag
+        return projection
+    return read_onnx(path)
+
+
 def read_onnx(path: str | Path) -> OnnxGraph:
     """Preserve symbolic axes until a concrete query binds the graph."""
     raw = Path(path).read_bytes()
@@ -316,6 +336,11 @@ def read_onnx(path: str | Path) -> OnnxGraph:
         fields[5],
         fields[12],
         fields[13],
+        {
+            key: _OPERATORS[key]
+            for key in {"default", *(n["op_type"] for n in nodes)}
+            if key in _OPERATORS
+        },
     )
 
 
@@ -462,27 +487,43 @@ def _dimensions(
 
 
 def analyze_onnx_file(
-    path: str | Path,
-    gpu: GPU | str | None = None,
+    path: str | Path | SemanticInput | Mapping[str, Any],
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     batch_override: int = 1,
     phase: str = "forward",
 ) -> dict[str, Any]:
     """Trace an `.onnx` model into a `ComputeDAG` and compute Roofline + 5-wall microarch bounds (zero GPU)."""
+    graph: OnnxGraph = onnx_input(path)
     return analyze_onnx_graph(
-        read_onnx(path), gpu, dtype=dtype, batch_override=batch_override, phase=phase
+        graph, gpu, dtype=dtype, batch_override=batch_override, phase=phase
     )
 
 
 def analyze_onnx_graph(
     graph: OnnxGraph,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     batch_override: int = 1,
     phase: str = "forward",
 ) -> dict[str, Any]:
+    with physical(gpu) as target:
+        return price_onnx(
+            graph, target, dtype=dtype, batch_override=batch_override, phase=phase
+        )
+
+
+def price_onnx(
+    graph: OnnxGraph,
+    target: BoundTarget,
+    *,
+    dtype: str | None,
+    batch_override: int,
+    phase: str = "forward",
+) -> dict[str, Any]:
+    """Project a resolved ONNX program onto a pinned execution layout."""
     from proofline.graph.bounds import evaluate_dag_bounds
     from proofline.graph.ir import ComputeDAG, OpNode
     from proofline.hardware.formats import NumericFormat, format_spec
@@ -490,10 +531,7 @@ def analyze_onnx_graph(
 
     if dtype is None:
         dtype = settings("analysis")["dtype"]
-    device: GPU = parse_device_spec(
-        gpu if gpu is not None else settings("analysis")["gpu"]
-    )[0]
-
+    device: GPU = target.gpu
     info = graph.summary(batch_override)
     shapes: dict[str, tuple[tuple[int, ...], float]] = dict(info["_value_shapes"])
     inits = info["_initializers"]

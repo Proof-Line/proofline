@@ -13,6 +13,13 @@ can use a physical cost estimate for that call while its provider retains
 algorithm selection. An explicitly generated [Forge kernel](forge.md) or
 a fused source region has a separate launch contract.
 
+Explicit dimensions and saved calls converge on one [operator
+projection](../proofline/host/operators.py) and a pinned device image. For
+example, `solve_gemm_schedule(m=256, n=64, k=128, device=target)` supplies the
+same geometry as the saved projection below. A shape-only query needs no
+model; a linked query also carries the original site and workload identity.
+Keep the same dtype, backend, epilogue and policy when comparing winners.
+
 ## Schedule a saved call
 
 Compile the program and target once. The worker only needs these two JSON
@@ -68,7 +75,7 @@ instead retain its strided batch. The generated launcher flattens only a
 contiguous left input with a common matrix and a shared column bias, if any.
 Independent right-hand batches keep their batch axis.
 
-For a W4A16 matrix with 0.75 stored bytes per weight, the linked product
+For a W4A16 matrix with 0.75 stored bytes per weight, a right-weight product
 uses `operand_widths=[2, 0.75, 2]` in left, right, output order. The
 corresponding compulsory bytes are `2*M*K + 0.75*K*N + 2*M*N`. The search,
 inspection and Z3 certificate use that same storage contract. A two-stage
@@ -77,6 +84,14 @@ two activations changes this signature even if all dimensions are equal.
 An attention or row-normalization call uses dense activation precision;
 `workload_dtype` records the originating format. A model schedule for
 packed weights is separate from direct pointer support in a starter.
+
+A shape-only GEMM interprets a combined weight/activation dtype as a
+right-hand weight by default. Supply `operand_widths` explicitly in Python
+for a different layout. A linked product derives the widths from actual
+tensor roles. A custom format can set `activation_bytes` independently of
+`storage_bytes` even for unpacked tensors. Expert schedules likewise distinguish activation and weight
+formats. A grouped Triton starter requiring one pointer type reports a
+mixed-width request as unplaced; its analytical schedule remains available.
 
 ### Which causal triangle?
 

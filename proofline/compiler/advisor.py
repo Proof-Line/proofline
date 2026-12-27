@@ -24,6 +24,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from torch import nn
 
+    from proofline.hardware.constraints import ConstraintIR
+
 from proofline._native import advice as native
 from proofline._native import analysis, graph
 from proofline.compiler.advice.backward import advise_backward
@@ -35,20 +37,47 @@ from proofline.compiler.advice.prescriptions import (
 from proofline.compiler.canonical_passes import canonicalize_dag
 from proofline.compiler.plans.policy import Pipeline, current_policy
 from proofline.config import settings
-from proofline.graph.ir import ComputeDAG
 from proofline.graph.bounds import compile_dag
+from proofline.graph.ir import ComputeDAG
 from proofline.graph.phase import Phase
 from proofline.graph.stage_checks import check_dag, prepare
 from proofline.graph.stages import default_gpu
 from proofline.graph.trace import require_complete_dag
 from proofline.hardware.devices import GPU, GPU_PRESETS, parse_device_spec
 from proofline.hardware.formats import _dtype_key
+from proofline.host.ir import SemanticInput, physical
+
+
+def _advice_graph(
+    model: nn.Module | SemanticInput | ComputeDAG,
+    example_input: Any,
+    device: GPU,
+    dtype: Any,
+    *,
+    include_backward: bool = False,
+    eval_mode: bool = True,
+) -> ComputeDAG:
+    """Bind the model once; forward, canonical and adjoint plans share the same path."""
+    from proofline.graph.semantic import graph_input, read_dag
+
+    if isinstance(model, ComputeDAG):
+        return model
+    subject: SemanticInput = graph_input(
+        model,
+        example_input,
+        dtype=dtype,
+        gpu=device,
+        eval_mode=eval_mode,
+        input_requires_grad=include_backward,
+        enable_grad=True if include_backward else None,
+    )
+    return read_dag(subject, dtype)
 
 
 def advise_torch_graph(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | None = None,
+    model: nn.Module | SemanticInput | ComputeDAG,
+    example_input: Any = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: Any = None,
     eager_dispatch: bool = True,
@@ -70,34 +99,33 @@ def advise_torch_graph(
         raise ValueError(
             f"memory_budget_mb must be a finite number > 0 or None, got {memory_budget_mb!r}"
         )
-    device: GPU = gpu or default_gpu()
-    dtype = settings("analysis")["dtype"] if dtype is None else dtype
-    from proofline.graph.autodiff_bounds import dag_from_torch_module
-
-    raw_dag: ComputeDAG = dag_from_torch_module(
-        model, example_input, dtype=dtype, gpu=device
-    )
-    require_complete_dag(raw_dag)
-    checked: analysis.TraceCheck = prepare(raw_dag, dtype).check(device)
-    return advise_checked(
-        raw_dag,
-        checked,
-        model,
-        example_input,
-        device,
-        dtype,
-        eager_dispatch=eager_dispatch,
-        include_backward=include_backward,
-        eval_mode=eval_mode,
-        memory_budget_mb=memory_budget_mb,
-    )
+    with physical(gpu) as target:
+        dtype = settings("analysis")["dtype"] if dtype is None else dtype
+        dag: ComputeDAG = _advice_graph(
+            model,
+            example_input,
+            target.gpu,
+            dtype,
+            include_backward=include_backward,
+            eval_mode=eval_mode,
+        )
+        require_complete_dag(dag)
+        checked: analysis.TraceCheck = prepare(dag, dtype).check(target.gpu)
+        return advise_checked(
+            dag,
+            checked,
+            target.gpu,
+            dtype,
+            eager_dispatch=eager_dispatch,
+            include_backward=include_backward,
+            eval_mode=eval_mode,
+            memory_budget_mb=memory_budget_mb,
+        )
 
 
 def advise_checked(
     raw_dag: ComputeDAG,
     checked: analysis.TraceCheck,
-    model: nn.Module | ComputeDAG,
-    example_input: Any,
     device: GPU,
     dtype: Any,
     *,
@@ -111,15 +139,8 @@ def advise_checked(
     from proofline.scheduling.gemm_domain import prepare_gemm_planner
     from proofline.scheduling.layout_analyzer import analyze_dag_layouts
 
-    if isinstance(model, ComputeDAG):
-        canon_dag = canonicalize_dag(raw_dag, device)
-        canon_stats = canon_dag.notes.get("canonical_stats", {})
-    else:
-        from proofline.compiler.canonical import trace_canonical_dag
-
-        canon_dag, canon_stats = trace_canonical_dag(
-            model, example_input, dtype=dtype, gpu=device
-        )
+    canon_dag: ComputeDAG = canonicalize_dag(raw_dag, device, eval_mode=eval_mode)
+    canon_stats: dict[str, Any] = canon_dag.notes.get("canonical_stats", {})
     canonical: graph.Estimate = compile_dag(canon_dag).estimate(device, phase="forward")
     layout: dict[str, Any] = analyze_dag_layouts(raw_dag, device)
     pipeline: Pipeline = current_policy()
@@ -129,8 +150,7 @@ def advise_checked(
     joint_headroom_us: float = 0.0
     if include_backward:
         backward_summary, joint_headroom_us = advise_backward(
-            model,
-            example_input,
+            raw_dag,
             device,
             dtype,
             eval_mode,
@@ -259,24 +279,33 @@ def _resolve_gpu_arg(gpu: GPU | str | None) -> GPU:
 
 
 def diagnose(
-    model: nn.Module,
-    example_input: Any,
-    gpu: GPU | str | None = "auto",
+    model: nn.Module | SemanticInput | ComputeDAG,
+    example_input: Any = None,
+    gpu: GPU | str | ConstraintIR | None = "auto",
     *,
     dtype: Any = None,
     phase: str = "fwd",
     quiet: bool = False,
 ) -> dict[str, Any]:
     """One-call zero-GPU diagnosis combining roofline bounds, 5-wall microarch check, and top graph advice."""
-    from proofline.hardware.microarch import microarch_report
-
-    device = _resolve_gpu_arg(gpu)
-    dtype = settings("analysis")["dtype"] if dtype is None else dtype
-    from proofline.graph.autodiff_bounds import dag_from_torch_module
-
-    raw_dag: ComputeDAG = dag_from_torch_module(
-        model, example_input, dtype=dtype, gpu=device
+    selected: GPU | ConstraintIR = (
+        _resolve_gpu_arg(gpu) if gpu is None or isinstance(gpu, (GPU, str)) else gpu
     )
+    with physical(selected) as target:
+        dtype = settings("analysis")["dtype"] if dtype is None else dtype
+        dag: ComputeDAG = _advice_graph(model, example_input, target.gpu, dtype)
+        return _diagnose(dag, target.gpu, dtype, phase, quiet)
+
+
+def _diagnose(
+    raw_dag: ComputeDAG,
+    device: GPU,
+    dtype: Any,
+    phase: str,
+    quiet: bool,
+) -> dict[str, Any]:
+    from proofline.hardware.microarch import evaluate_microarch_dag
+
     checked, m_rep = check_dag(raw_dag, device, dtype=dtype)
     if not checked.complete:
         out_err = {
@@ -286,25 +315,22 @@ def diagnose(
             "roofline": m_rep,
         }
         if not quiet:
-            print(
-                f"[Proofline Diagnose] FAILED on {model.__class__.__name__}: {m_rep['error']}"
-            )
+            print(f"[Proofline Diagnose] FAILED on {raw_dag.name}: {m_rep['error']}")
         return out_err
 
     u_phase: str = Phase.parse(phase).value
-    u_rep = microarch_report(raw_dag, gpu=device, dtype=str(dtype), phase=u_phase)
+    u_rep = evaluate_microarch_dag(raw_dag, device, dtype=str(dtype), phase=u_phase)
     adv_rep: dict[str, Any] = advise_checked(
         raw_dag,
         checked,
-        model,
-        example_input,
         device,
         dtype,
+        eval_mode=True,
     )
 
     summary = {
         "ok": True,
-        "model": model.__class__.__name__,
+        "model": raw_dag.name,
         "device": device.name,
         "dtype": m_rep["dtype"],
         "T_stage_fwd_us": round(float(m_rep["T_stage_fwd_us"]), 3),
@@ -332,7 +358,5 @@ def diagnose(
             f"({'fit' if summary['fits_in_vram'] else 'OVERFLOW'})"
         )
         for p in summary["top_prescriptions"][:3]:
-            print(
-                f"  #{p['rank']} [{p['category']}] (-{p['saved_us']:.1f} us): {p['action']}"
-            )
+            print(f"  #{p['rank']} [{p['category']}] (-{p['saved_us']:.1f} us): {p['action']}")
     return summary

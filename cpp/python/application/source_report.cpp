@@ -593,13 +593,39 @@ deployment(const app::Study& result, const Locations& loc, const Options& option
 }
 
 py::dict
-optimization(const app::Study& result, const Locations& loc, const Options& options) {
+optimization(
+    const app::Study& result,
+    const Locations& loc,
+    const Options& options,
+    const app::ChainQuery& products
+) {
     const app::Request& request = options.request;
     using transformation::rewrites::Numerics;
     const auto numerics = request.policy.numerics;
     py::list functions;
     for (const auto& fn : result.optimized->functions) {
-        py::list edits, inlines, blocks, scopes, decisions;
+        py::list edits, inlines, blocks, scopes, decisions, chains;
+        for (const auto& item : products.functions.at(functions.size())) {
+            const auto& choice = item.choice;
+            chains.append(record(
+                "term"_a = item.term,
+                "location"_a = loc(item.location),
+                "operands"_a = item.operands,
+                "shapes"_a = item.shapes,
+                "original_steps"_a = item.original,
+                "steps"_a = choice.candidate.steps,
+                "apply"_a = choice.verdict.apply,
+                "reason"_a = choice.verdict.reason,
+                "costs"_a = record(
+                    "flops_before"_a = choice.original_work,
+                    "flops_after"_a = choice.candidate.work,
+                    "written_elements_before"_a = choice.original_elements,
+                    "written_elements_after"_a = choice.candidate.written_elements,
+                    "score_before"_a = choice.original_score,
+                    "score_after"_a = choice.candidate_score
+                )
+            ));
+        }
         for (const auto& item : fn.decisions)
             decisions.append(decision(item));
         for (const auto& scope : fn.scopes)
@@ -643,6 +669,7 @@ optimization(const app::Study& result, const Locations& loc, const Options& opti
             "edits"_a = edits,
             "inlines"_a = inlines,
             "decisions"_a = decisions,
+            "matrix_chains"_a = chains,
             "gpu_choices"_a = gpu_choices(result.graph_plans.at(fn.symbol))
         ));
     }
@@ -718,7 +745,7 @@ read_image(const py::dict& document) {
 }
 
 py::dict
-report(const app::Study& result, const Options& options) {
+report(const app::Study& result, const Options& options, const app::ChainQuery& products) {
     const app::Request& request = options.request;
     const ReportKeys keys;
     const app::Image& image = result.image;
@@ -766,7 +793,7 @@ report(const app::Study& result, const Options& options) {
     if (result.analysis)
         output["analysis"] = analysis(*result.analysis, request.dimensions);
     if (result.optimized)
-        output["optimization"] = optimization(result, loc, options);
+        output["optimization"] = optimization(result, loc, options, products);
     if (result.deployment)
         output["deployment"] = deployment(result, loc, options);
     else if (result.program_choice)

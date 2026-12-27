@@ -4,12 +4,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._utils import strict_bool, strict_float, strict_int
-from proofline.config import Catalog
+from proofline.config import Catalog, settings
 from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
+
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
+    from proofline.hardware.constraints import ConstraintIR
 
 
 @dataclass(frozen=True)
@@ -170,13 +175,25 @@ def _preset(name: str) -> InterconnectSpec:
 
 
 def infer_interconnect(
-    gpu: GPU, interconnect: InterconnectSpec | str | None = None
+    gpu: GPU | ConstraintIR | SystemIR | str,
+    interconnect: InterconnectSpec | str | None = None,
+    *,
+    world_size: int | None = None,
 ) -> InterconnectSpec:
     """Explicit requests take precedence over architecture and bandwidth rules."""
     if isinstance(interconnect, InterconnectSpec):
         return interconnect
     if interconnect is not None:
         return _preset(interconnect)
+    from proofline.fleet.system import SystemIR
+
+    if isinstance(gpu, SystemIR):
+        return gpu.interconnect(world_size if world_size is not None else settings("plan_parallel")["world_size"])
+    with physical(gpu) as target:
+        return _for_device(target.gpu)
+
+
+def _for_device(gpu: GPU) -> InterconnectSpec:
     rule: FabricRule | None = max(
         (r for r in _RULES.values() if r.matches(gpu)),
         key=lambda r: r.priority,

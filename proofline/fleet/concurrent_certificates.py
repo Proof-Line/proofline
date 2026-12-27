@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import saturation, training
 from proofline.fleet.packing import (
     ConcurrentWorkloadSpec,
-    default_device,
     packing_options,
     plan_workloads,
     tensor_demand,
@@ -22,11 +21,14 @@ from proofline.graph.lean_utils import write_and_verify_lean
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
 
-@bind_plan_target
+
+@bind_plan_target("analysis")
 def prove_concurrent_makespan_z3(
     workloads: Sequence[ConcurrentWorkloadSpec],
-    gpu: GPU | ConstraintIR | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     *,
     mode: str | None = None,
     vram_reserve_gib: float | None = None,
@@ -37,7 +39,8 @@ def prove_concurrent_makespan_z3(
     """
     import z3
 
-    device: GPU = default_device(gpu)
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
     plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
     bound: training.Bound = plan.bound
@@ -140,10 +143,10 @@ def prove_concurrent_makespan_z3(
     }
 
 
-@bind_plan_target
+@bind_plan_target("analysis")
 def emit_concurrent_lean4_certificate(
     workloads: Sequence[ConcurrentWorkloadSpec],
-    gpu: GPU | ConstraintIR | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     out_path: str = "ConcurrentCert.lean",
     *,
     mode: str | None = None,
@@ -151,7 +154,8 @@ def emit_concurrent_lean4_certificate(
     verify: bool = False,
 ) -> dict[str, Any]:
     """Emit a standalone Lean 4 (`import Std`) certificate for `P` concurrent workloads."""
-    device: GPU = default_device(gpu)
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
     plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
     bound: training.Bound = plan.bound

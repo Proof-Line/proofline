@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -104,7 +105,10 @@ def test_paired_recipe_replays_from_two_files(
     source: str
     prepare: str
     replay: str
-    source, prepare, replay = re.findall(r"```(?:python|sh)\n(.*?)```", page, re.DOTALL)
+    direct: str
+    source, prepare, replay, direct = re.findall(
+        r"```(?:python|sh)\n(.*?)```", page, re.DOTALL
+    )
     layer: Path = tmp_path / "layer.py"
     layer.write_text(source, encoding="utf-8")
 
@@ -116,7 +120,30 @@ def test_paired_recipe_replays_from_two_files(
 
     for command in prepare.splitlines():
         run(command)
+    live: dict[str, Any]
+    operator: dict[str, Any]
+    live, operator = [json.loads(run(cmd)) for cmd in direct.splitlines()]
+
+    python_page: str = _read(capsys, "python").split("## Capture one path", 1)[1]
+    capture: str
+    reopen: str
+    capture, reopen = re.findall(
+        r"```(?:python|sh)\n(.*?)```", python_page.split("## ", 1)[0], re.DOTALL
+    )
+    script: Path = tmp_path / "capture.py"
+    script.write_text(capture, encoding="utf-8")
+    runpy.run_path(str(script))
+    capsys.readouterr()
+
     layer.unlink()
+    observed: dict[str, Any] = json.loads(run(reopen))
+    for key in (
+        "semantic_revision",
+        "binding_revision",
+        "constraint_revision",
+        "T_stage_fwd_us",
+    ):
+        assert live[key] == observed[key]
     checked: dict[str, Any]
     solved: dict[str, Any]
     scheduled: dict[str, Any]
@@ -125,6 +152,10 @@ def test_paired_recipe_replays_from_two_files(
     ]
     for key in ("semantic_revision", "binding_revision", "constraint_revision"):
         assert checked[key] == solved[key] == scheduled[key]
+    for key in ("constraint_revision", "W_GFLOP", "Q_fused_MB"):
+        assert live[key] == checked[key]
+    for key in ("constraint_revision", "problem", "best_schedule"):
+        assert operator[key] == scheduled[key]
     assert checked["W_GFLOP"] * 1e9 == pytest.approx(2 * 256 * 128 * 64)
     assert solved["rows"][0]["metrics"]["demand_compute"] == 2 * 256 * 128 * 64
     assert scheduled["region"]["dimensions"] == {

@@ -65,6 +65,8 @@ def bind_view(
                 cg0 and (ot.is_floating_point() or ot.is_complex())
             )
             trace._tensor_trainable_param[oid] = tp0
+            if short == "detach" or not grad_active_v or in0_id in trace._detached_views:
+                trace._detached_views.add(oid)
 
             # Classify whether this view preserves the exact last-2 (row, col) axis mapping
             preserves_last2 = False

@@ -50,6 +50,23 @@ output file. Whole-entry lowering emits the state and input contract,
 and its CPU check uses seeded synthetic data when the source is detached.
 The report distinguishes that check from measurements on a real model.
 
+### What a live FX call contributes
+
+A live module supplies a traced graph, its state and sample tensors. A saved
+entry supplies an ordered tensor program and state slots. Both become the
+same [kernel program](../proofline/compiler/lowering/partition.py) before
+matching operations, assigning precision, finding fusion groups or choosing
+launches. A module attribute and an explicit weight tensor use the same dot
+geometry, but their launchers read the weight from different places.
+
+The live report identifies its FX graph by structure and records a separate
+binding revision for argument shapes, strides, dtypes and state signatures.
+Weights are runtime values: changing their contents can change observed
+parity or calibration while retaining the same graph identity. The saved
+report carries the linked program's original revision. Compare the resulting
+kernels by their dispatch geometry and workload, not by equating revisions
+from two different source dialects.
+
 ## Native launch application
 
 The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives

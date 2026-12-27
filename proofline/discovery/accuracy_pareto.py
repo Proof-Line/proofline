@@ -28,7 +28,6 @@ Epistemic provenance is strictly separated on every result:
 
 from __future__ import annotations
 
-import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
@@ -37,19 +36,21 @@ from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
-from proofline.config import effective_settings, settings
+from proofline.config import settings
 from proofline.discovery.accuracy_model import (
     RecipeError,
     _evaluate_latencies,
     _sqnr_db_from_rel_err,
     evaluate_recipe_errors,
 )
-from proofline.discovery.layer_probe import CalibratedLayer, Option, calibrate_layers
+from proofline.discovery.layer_probe import (
+    CalibratedLayer,
+    Option,
+    Samples,
+    capture_samples,
+)
 from proofline.discovery.precision_cpu import (
-    _compute_empirical_metrics_torch,
-    _extract_primary_tensor,
     _materialize_sample_input_cpu,
-    _run_module_with_layer_recipes_cpu,
     _simulate_operator_cpu,
 )
 from proofline.discovery.precision_policy import (
@@ -60,9 +61,10 @@ from proofline.discovery.precision_policy import (
     search_policy,
 )
 from proofline.discovery.precision_policy import recipes as _recipes
-from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, parse_device_spec
-from proofline.host.ir import physical
+from proofline.discovery.target import Target, study_target
+from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget
+from proofline.host.operators import Operator
 
 
 def __getattr__(name: str) -> Any:
@@ -71,22 +73,6 @@ def __getattr__(name: str) -> Any:
     if name == "DEFAULT_ERROR_BUDGETS":
         return search_policy().operator_budgets
     raise AttributeError(name)
-
-
-def _resolve_gpu(gpu: str | GPU | None) -> GPU:
-    if gpu is None:
-        gpu = effective_settings("pareto")["gpu"]
-    if isinstance(gpu, bool) or not isinstance(gpu, (str, GPU)):
-        raise ValueError(f"gpu must be a GPU instance or preset/profile string, got {type(gpu).__name__}: {gpu!r}")
-    if isinstance(gpu, str):
-        raw = gpu.strip()
-        m = re.match(r"^(\d+)\s*[xX*]\s*(.+)$", raw)
-        if m and int(m.group(1)) != 1:
-            raise ValueError(f"accuracy_pareto targets a single GPU, got multi-GPU/zero-GPU spec {gpu!r}")
-    dev, count = parse_device_spec(gpu)
-    if count != 1:
-        raise ValueError(f"accuracy_pareto targets a single GPU, got multi-GPU spec {gpu!r}")
-    return dev
 
 
 def _validate_budgets(
@@ -202,8 +188,8 @@ def _select_recipes_for_family(
 
 
 def analyze_operator_pareto(
-    op_family: str,
-    gpu: str | GPU | ConstraintIR | None = None,
+    op_family: str | Operator,
+    gpu: Target = None,
     *,
     input_bound: float | None = None,
     outlier_ratio: float | None = None,
@@ -225,35 +211,52 @@ def analyze_operator_pareto(
     Returns safe recipes, cliff-rejected recipes, the non-dominated Pareto frontier,
     and optimal recipe recommendations per error budget (ready to feed into `op_autoopt`).
     """
-    if isinstance(gpu, ConstraintIR):
-        with physical(gpu) as target:
-            result: dict[str, Any] = analyze_operator_pareto(
-                op_family, target.gpu,
-                input_bound=input_bound,
-                outlier_ratio=outlier_ratio,
-                condition_number=condition_number,
-                error_budgets=error_budgets,
-                max_rel_error=max_rel_error,
-                min_sqnr_db=min_sqnr_db,
-                error_mode=error_mode,
-                verify_cpu=verify_cpu,
-                sparsity_calibrated=sparsity_calibrated,
-                include_sparse=include_sparse,
-                include_low_rank=include_low_rank,
-                include_winograd=include_winograd,
-                seed=seed,
-                **shape_kwargs,
-            )
-            result.update(target.identity())
-            return result
-    if not isinstance(op_family, str):
-        raise ValueError(f"op_family must be a string in {tuple(COSTS)}, got {type(op_family).__name__}: {op_family!r}")
+    if not isinstance(op_family, (str, Operator)):
+        raise ValueError(f"op_family must be a string in {tuple(COSTS)}, got {op_family!r}")
+    op: Operator
+    if isinstance(op_family, Operator):
+        op = Operator(op_family.family, op_family.bind(shape_kwargs), op_family.site)
+    else:
+        op = Operator(op_family, shape_kwargs)
+    with study_target(gpu, "pareto") as target:
+        result = evaluate_operator(
+            op, target,
+            input_bound=input_bound, outlier_ratio=outlier_ratio, condition_number=condition_number,
+            error_budgets=error_budgets, max_rel_error=max_rel_error, min_sqnr_db=min_sqnr_db,
+            error_mode=error_mode, verify_cpu=verify_cpu, sparsity_calibrated=sparsity_calibrated,
+            include_sparse=include_sparse, include_low_rank=include_low_rank, include_winograd=include_winograd,
+            seed=seed,
+        )
+        return result
+
+
+def evaluate_operator(
+    operator: Operator,
+    target: BoundTarget,
+    *,
+    input_bound: float | None = None,
+    outlier_ratio: float | None = None,
+    condition_number: float | None = None,
+    error_budgets: Sequence[float] | None = None,
+    max_rel_error: float | None = None,
+    min_sqnr_db: float | None = None,
+    error_mode: str | None = None,
+    verify_cpu: bool | None = None,
+    sparsity_calibrated: bool | None = None,
+    include_sparse: bool | None = None,
+    include_low_rank: bool | None = None,
+    include_winograd: bool | None = None,
+    seed: int | None = None,
+) -> dict[str, Any]:
+    """The numerical policy and the device apply after operator selection."""
+    op_family: str = operator.family
+    shape_kwargs: Mapping[str, Any] = operator.dimensions
     variant: str = op_family.strip().lower()
     if variant not in COSTS:
         raise ValueError(f"op_family must be one of {tuple(COSTS)}, got {op_family!r}")
     cost: Cost = COSTS[variant]
     fam: str = cost.family
-    dev = _resolve_gpu(gpu)
+    dev: GPU = target.gpu
     search: Search = search_policy()
     defaults: Mapping[str, Any] = settings("pareto")
     if input_bound is None:
@@ -452,6 +455,7 @@ def analyze_operator_pareto(
 
     return _sanitize_json({
         "kind": "operator_accuracy_pareto",
+        **target.identity(),
         "op_family": variant,
         "device": dev.name,
         "arch": dev.arch,
@@ -481,9 +485,15 @@ def analyze_operator_pareto(
 
 def solve_mixed_precision_pareto(
     model: Any,
-    sample_input: Any,
-    gpu: str | GPU | ConstraintIR | None = None,
+    sample_input: Any = None,
+    gpu: Target = None,
     *,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    input_bound: float | None = None,
+    outlier_ratio: float | None = None,
+    condition_number: float | None = None,
     error_budgets: Sequence[float] | None = None,
     max_rel_error: float | None = None,
     min_sqnr_db: float | None = None,
@@ -503,73 +513,37 @@ def solve_mixed_precision_pareto(
     4. Optionally verifies the composed mixed-precision model end-to-end on CPU and tightens
        any super-additive layer coupling until `measured_rms_rel_err <= eps`.
     """
-    if isinstance(gpu, ConstraintIR):
-        with physical(gpu) as target:
-            result: dict[str, Any] = solve_mixed_precision_pareto(
-                model, sample_input, target.gpu,
-                error_budgets=error_budgets,
-                max_rel_error=max_rel_error,
-                min_sqnr_db=min_sqnr_db,
-                verify_end_to_end_cpu=verify_end_to_end_cpu,
-                auto_tighten=auto_tighten,
-                include_cast_boundary_cost=include_cast_boundary_cost,
-                seed=seed,
-            )
-            result.update(target.identity())
-            return result
-    dev = _resolve_gpu(gpu)
-    search: Search = search_policy()
-    verify_end_to_end_cpu = (
-        search.verify_end_to_end_cpu
-        if verify_end_to_end_cpu is None
-        else _strict_bool(verify_end_to_end_cpu, "verify_end_to_end_cpu")
-    )
-    auto_tighten = (
-        search.auto_tighten
-        if auto_tighten is None
-        else _strict_bool(auto_tighten, "auto_tighten")
-    )
-    include_cast_boundary_cost = (
-        search.include_cast_boundary_cost
-        if include_cast_boundary_cost is None
-        else _strict_bool(include_cast_boundary_cost, "include_cast_boundary_cost")
-    )
-    if seed is None:
-        seed = settings("pareto")["seed"]
-    seed_i = _strict_int(seed, "seed", min_val=0, max_val=(2**63 - 1))
+    from proofline.discovery.precision import _subject
+    from proofline.discovery.precision_ir import evaluate_program
+    from proofline.host.ir import SemanticInput
 
-    layer_recipes: tuple[AccuracyRecipe, ...] = _recipes("layer")
-    budgets, req_budget = _validate_budgets(
-        error_budgets,
-        max_rel_error,
-        min_sqnr_db,
-        default_budgets=search.layer_budgets,
+    options: dict[str, Any] = dict(
+        action="module", batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
+        input_bound=input_bound,outlier_ratio=outlier_ratio,condition_number=condition_number,
+        error_budgets=error_budgets,max_rel_error=max_rel_error,min_sqnr_db=min_sqnr_db,
+        verify_end_to_end_cpu=verify_end_to_end_cpu,auto_tighten=auto_tighten,
+        include_cast_boundary_cost=include_cast_boundary_cost, seed=seed,
     )
-    sample_input = _materialize_sample_input_cpu(sample_input, seed_i)
-
-    modes: list[tuple[Any, bool]] = [(module, module.training) for module in model.modules()]
-    try:
-        model.eval()
-        y_ref: Any
-        captured: list[CalibratedLayer]
-        y_ref, captured = calibrate_layers(model, sample_input, layer_recipes, dev, seed_i)
-        def verify(rmap: dict[str, AccuracyRecipe]) -> dict[str, Any]:
-            output: Any = _extract_primary_tensor(
-                _run_module_with_layer_recipes_cpu(model, sample_input, rmap)
-            )
-            return _compute_empirical_metrics_torch(y_ref, output)
-
-        return _allocate_layers(
-            dev, captured, layer_recipes, budgets, req_budget,
-            verify=verify if verify_end_to_end_cpu else None,
-            auto_tighten=auto_tighten,
-            include_cast_boundary_cost=include_cast_boundary_cost,
-            provenance="MEASURED_CPU_REF+ROOFLINE_MCKP",
+    with study_target(gpu, "pareto") as device:
+        subject: SemanticInput | None = _subject(model, sample_input)
+        if subject is not None:
+            return evaluate_program(subject, device, **options)
+        if any(value is not None for value in (input_bound, outlier_ratio, condition_number)):
+            raise ValueError("Live precision measurements derive the input range from actual samples")
+        seed_i: int = _strict_int(
+            settings("pareto")["seed"] if seed is None else seed,
+            "seed", min_val=0, max_val=2**63 - 1
         )
-    finally:
-        # A parent can be training while individual frozen children are in eval.
-        for module, training in modes:
-            module.training = training
+        sample: Any = _materialize_sample_input_cpu(sample_input, seed_i)
+        modes: list[tuple[Any,bool]] = [(module,module.training) for module in model.modules()]
+        try:
+            model.eval()
+            samples: Samples
+            subject, samples = capture_samples(model, sample, seed_i)
+            return evaluate_program(subject, device, samples=samples, **options)
+        finally:
+            for module, training in modes:
+                module.training = training
 
 
 def _allocate_layers(

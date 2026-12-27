@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from proofline._native import tuning
-from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.config import (
     Configuration,
@@ -18,42 +18,12 @@ from proofline.config import (
     use_config,
 )
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, DeviceSelection
+from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget, physical
+from proofline.host.operators import Operator, family_operator
 from proofline.scheduling.defaults import workspace_budget
 
 AUTOOPT_MODES: tuple[str, ...] = ("family", "einsum", "egraph", "semiring")
-
-
-_SCAFFOLD_KWARGS: frozenset[str] = frozenset(
-    {
-        "static_shapes",
-        "max_workspace_bytes",
-        "m",
-        "n",
-        "k",
-        "batch",
-        "epilogue_ops",
-        "num_q_heads",
-        "num_kv_heads",
-        "q_len",
-        "kv_len",
-        "head_dim",
-        "causal",
-        "causal_alignment",
-        "op_kind",
-        "num_rows",
-        "hidden_dim",
-        "recurrent_steps",
-        "num_experts",
-        "total_tokens",
-        "top_k_experts",
-        "routing_counts",
-        "gated_mlp",
-        "ffn_dim",
-        "skew_factor",
-        "hbl_tile_hint",
-    }
-)
 
 
 _PARETO_SHAPE_KWARGS: frozenset[str] = frozenset(
@@ -90,16 +60,20 @@ _STABILITY_SUPPORTED_DTYPES: frozenset[str] = frozenset(
 )
 
 
-def _resolve_gpu(gpu: str | GPU | ConstraintIR | None) -> GPU:
-    if isinstance(gpu, ConstraintIR):
-        return DeviceSelection.resolve(gpu).gpu
-    selector: str | GPU = effective_settings("autoopt")["gpu"] if gpu is None else gpu
-    return _resolve_gpu_shared(selector, single_only=True, caller="autoopt")
+@contextmanager
+def operator_target(gpu: str | GPU | ConstraintIR | None) -> Iterator[BoundTarget]:
+    selector: str | GPU | ConstraintIR = effective_settings("autoopt")["gpu"] if gpu is None else gpu
+    with physical(selector) as target:
+        if target.count != 1:
+            raise ValueError(
+                f"autoopt expects a single-GPU preset, got multi-GPU spec {gpu!r} (n_gpu={target.count})"
+            )
+        yield target
 
 
-def _resolve_gpu_from_state(state: Mapping[str, Any]) -> GPU:
+def saved_target(state: Mapping[str, Any]) -> str | GPU | ConstraintIR:
     if "constraint_ir" in state:
-        return _resolve_gpu(ConstraintIR.from_dict(state["constraint_ir"]))
+        return ConstraintIR.from_dict(state["constraint_ir"])
     gd = state.get("gpu_dict")
     if isinstance(gd, Mapping):
         valid_fields = {f.name for f in dataclasses.fields(GPU)}
@@ -108,46 +82,12 @@ def _resolve_gpu_from_state(state: Mapping[str, Any]) -> GPU:
     key: str | None = state.get("gpu_spec")
     if key is None:
         key = load_config(discover=False).effective_settings("autoopt")["gpu"]
-    return _resolve_gpu(key)
+    return key
 
 
-_GEMM: tuple[str, ...] = ("m", "n", "k", "batch")
-_SHAPE_KEYS: dict[str, tuple[str, ...]] = {
-    "gemm": _GEMM,
-    "fused_mlp": _GEMM,
-    "attention": (
-        "batch",
-        "num_q_heads",
-        "num_kv_heads",
-        "q_len",
-        "kv_len",
-        "head_dim",
-    ),
-    "moe": (
-        "num_experts",
-        "total_tokens",
-        "top_k_experts",
-        "hidden_dim",
-        "ffn_dim",
-        "skew_factor",
-    ),
-    "reduction": ("op_kind", "num_rows", "hidden_dim"),
-    "recurrent_megakernel": ("num_rows", "hidden_dim", "recurrent_steps"),
-}
-_FORGE_KEYS: dict[str, str] = {
-    "num_q_heads": "heads",
-    "num_kv_heads": "kv_heads",
-    "num_experts": "experts",
-    "total_tokens": "tokens",
-    "hidden_dim": "hidden",
-    "ffn_dim": "ffn",
-    "skew_factor": "skew",
-    "num_rows": "rows",
-    "recurrent_steps": "steps",
-}
-
-
-def _resolve_spec(spec: Mapping[str, Any], *, legacy: bool = False) -> dict[str, Any]:
+def project_spec(
+    spec: Mapping[str, Any], *, site: dict[str, Any] | None = None, legacy: bool = False,
+) -> tuple[Operator, dict[str, Any]]:
     """Pin workload dimensions before pricing and saving an experiment.
 
     Older sessions stored only explicitly supplied dimensions; recover those
@@ -159,6 +99,8 @@ def _resolve_spec(spec: Mapping[str, Any], *, legacy: bool = False) -> dict[str,
     defaults: dict[str, Any] = resolve("autoopt")
     result: dict[str, Any] = dict(spec)
     mode: str = str(result.setdefault("mode", defaults["mode"])).strip().lower()
+    if mode not in AUTOOPT_MODES:
+        raise ValueError(f"spec['mode'] must be one of {AUTOOPT_MODES}, got {mode!r}")
     if mode == "family":
         family: str = (
             str(result.setdefault("family", defaults["family"])).strip().lower()
@@ -169,13 +111,20 @@ def _resolve_spec(spec: Mapping[str, Any], *, legacy: bool = False) -> dict[str,
         if family == "moe" and counts is not None and not isinstance(counts, (str, bytes)):
             result["routing_counts"] = list(counts)
         shape: dict[str, Any] = resolve("forge")
-        for key in _SHAPE_KEYS.get(family, ()):
-            result.setdefault(key, shape[_FORGE_KEYS.get(key, key)])
+        op: Operator = family_operator(family, result, shape, site)
+        # Keep each dimension solely in the operator; remaining fields
+        # describe search controls and the public spelling of the request.
+        for key in op.dimensions:
+            result.pop(key, None)
+        if result.get("operand_widths") is not None:
+            result["operand_widths"] = list(result["operand_widths"])
+        return op, result
     elif mode == "egraph" and "expr" not in result:
         result.setdefault("preset", defaults["preset"])
     elif mode == "semiring":
         result.setdefault("kind", defaults["kind"])
-    return result
+    controls: dict[str, Any] = {"mode": result.pop("mode")}
+    return Operator(mode, result), controls
 
 
 _ROW_COORDINATES: tuple[str, ...] = (
@@ -364,7 +313,8 @@ def _step_down_reg_cliff(
 ) -> int:
     policy: Tuning = TUNING["default"]
     if target is None:
-        target = _resolve_gpu(None).constraint_ir()
+        with operator_target(None) as default:
+            target = default.constraints
     thresholds: tuple[int, ...] = policy.register_budgets(target, warps)
     return min(cur_regs, tuning.lower_registers(cur_regs, thresholds))
 

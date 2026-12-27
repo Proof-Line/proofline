@@ -6,6 +6,7 @@ audit is neither execution evidence nor proof of whole-region equivalence.
 
 from __future__ import annotations
 
+import ast
 import math
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -19,12 +20,54 @@ if TYPE_CHECKING:
     from proofline.host.ir import BoundTarget, SemanticInput
 
 
+@dataclass(frozen=True, slots=True)
+class TritonInvocation:
+    """One unwrapped kernel and launch, shared by lint and verification."""
+
+    name: str
+    function: ast.FunctionDef | None
+    grid: int | tuple[int, ...]
+    meta: dict[str, Any]
+    wrapper: Any
+    implementation: Any
+
+    @classmethod
+    def resolve(
+        cls,
+        kernel: Any,
+        grid: int | tuple[int, ...] | None,
+        blocks: dict[str, int] | None,
+    ) -> TritonInvocation:
+        from proofline.evidence.ptx.triton_lowering import _extract_triton_ast_unwrapped
+        from proofline.evidence.triton_launch import launch_parameters
+
+        launch, overrides = launch_parameters(grid, blocks)
+        # Only the unwrapped JIT definition provides authoritative source.
+        fn, defaults, node, symbol = _extract_triton_ast_unwrapped(kernel)
+        name: str = (
+            symbol
+            or getattr(fn, "__name__", None)
+            or getattr(kernel, "__name__", None)
+            or "triton_kernel"
+        )
+        return cls(name, node, launch, {**defaults, **overrides}, kernel, fn)
+
+    @property
+    def attached_ptx(self) -> str | None:
+        asm: Any = getattr(self.implementation, "asm", None) or getattr(
+            self.wrapper, "asm", None
+        )
+        text: Any = asm.get("ptx") if isinstance(asm, dict) else None
+        return text if isinstance(text, str) and text.strip() else None
+
+
 @dataclass(frozen=True)
 class Inspection:
     target: BoundTarget
     subject: SemanticInput | None
     site: dict[str, Any] | None
     dtype: str
+    arithmetic_dtype: str
     workload_revision: str | None
 
     def report(self) -> dict[str, Any]:
@@ -78,15 +121,15 @@ class Inspection:
     ) -> dict[str, Any]:
         """Price the full logical reduction separately from the code's local tile."""
         from proofline.evidence._fp_bounds import infer_fp_error_bound
-        from proofline.host.regions import region_dimensions
+        from proofline.host.operators import Operator
 
         if self.site is None:
             return {}
-        dims = region_dimensions(self.site, "gemm")
-        if dims is None or not dims["k"]:
+        product: Operator | None = Operator.from_site(self.site, "gemm")
+        if product is None or not product.dimensions["k"]:
             return {}
-        # A packed storage label is not an arithmetic operand type.
-        dtype: str = self.target.constraints.layouts[self.dtype]["trace_dtype"]
+        dims: dict[str, Any] = dict(product.dimensions)
+        dtype: str = self.arithmetic_dtype
         try:
             bound = infer_fp_error_bound(
                 "gemm",
@@ -111,11 +154,12 @@ class Inspection:
             return None
         shape: list[int] = self.site["output_shape"]
         if self.site["kind"] == "gemm" and dots and len(shape) >= 2:
-            from proofline.host.regions import region_dimensions
+            from proofline.host.operators import Operator
 
-            dims = region_dimensions(self.site, "gemm")
-            if dims is None:
+            product: Operator | None = Operator.from_site(self.site, "gemm")
+            if product is None:
                 return None
+            dims = product.dimensions
             required: int = (
                 dims["batch"]
                 * ((dims["m"] + bm - 1) // bm)
@@ -173,7 +217,15 @@ def inspection(
                 region = selected["id"]
         elif region is not None:
             raise ValueError("region requires a Semantic IR")
+        from proofline.evidence.formats import ALIASES
+
+        # A storage alias may collapse different operand encodings. Preserve
+        # FP8 E4M3/E5M2 and TF32 for the error analysis; use trace precision
+        # only for layouts that do not name an arithmetic format.
+        arithmetic: str | None = ALIASES.get(requested.lower().strip())
         precision: str = ir.canonical_format(requested)
+        if precision not in ir.layouts and arithmetic is not None:
+            precision = ir.canonical_format(arithmetic)
         if precision not in ir.layouts:
             raise ValueError(f"Unknown format {requested!r} in constraint image")
         revision: str | None = None
@@ -195,7 +247,10 @@ def inspection(
                 dtype=precision,
                 region=site["id"],
             )
-        yield Inspection(device, subject, site, precision, revision)
+        operand: str = (
+            arithmetic or ALIASES.get(precision) or ir.layouts[precision]["trace_dtype"]
+        )
+        yield Inspection(device, subject, site, precision, operand, revision)
 
 
 def ptx_resources(

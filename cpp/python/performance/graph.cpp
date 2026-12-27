@@ -1,4 +1,5 @@
 #include "graph_adapter.hpp"
+#include "proofline/performance/analysis.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -331,6 +332,21 @@ bind_graph(py::module_& m) {
         .def_readonly("seconds", &TierEstimate::seconds);
 
     py::class_<Machine>(m, "Machine")
+        .def_static(
+            "from_profile",
+            [](const resources::ResourceProfile& profile,
+               std::string_view format,
+               py::handle regime,
+               bool allow_peer_bypass) {
+                return performance::tiered_target(
+                    profile, format, parse_cache_regime(regime), allow_peer_bypass
+                );
+            },
+            py::arg("profile"),
+            py::arg("format"),
+            py::arg("cache_regime") = "cold",
+            py::arg("allow_peer_bypass") = true
+        )
         .def(
             py::init([](double throughput,
                         double bandwidth,
@@ -486,6 +502,12 @@ bind_graph(py::module_& m) {
         py::arg("p_eff") = 1.0,
         py::arg("warm_end") = false,
         py::arg("backward") = false
+    );
+    m.def(
+        "sdpa_compulsory_bwd",
+        &sdpa_compulsory_bwd,
+        py::arg("desc"),
+        py::arg("allow_saved_p") = false
     );
     m.def(
         "sdpa_io_fwd_exact",

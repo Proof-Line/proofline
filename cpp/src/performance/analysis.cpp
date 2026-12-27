@@ -54,6 +54,20 @@ dag_target(const resources::ResourceProfile& profile, std::string_view format) {
     };
 }
 
+graph::Machine
+tiered_target(
+    const resources::ResourceProfile& profile,
+    std::string_view format,
+    resources::CacheRegime regime,
+    bool allow_peer_bypass
+) {
+    graph::Machine machine = dag_target(profile, format);
+    machine.hierarchy = profile.memory_hierarchy();
+    machine.cache_regime = regime;
+    machine.allow_peer_bypass = allow_peer_bypass;
+    return machine;
+}
+
 stages::Machine
 stage_target(const resources::ResourceProfile& profile, std::string_view format) {
     const graph::Machine machine = dag_target(profile, format);

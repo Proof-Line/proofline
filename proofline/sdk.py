@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from proofline.config import Configuration, current_config, use_config
 
@@ -24,11 +24,12 @@ if TYPE_CHECKING:
     from proofline.export.capture import Captured
     from proofline.fleet.system import SystemIR
     from proofline.graph.bounds import CompiledDAG
+    from proofline.graph.ir import ComputeDAG
     from proofline.graph.trace import TraceResult
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
     from proofline.host.analysis import CheckResult, Comparison
-    from proofline.host.ir import SemanticInput
+    from proofline.host.ir import BoundTarget, SemanticInput
     from proofline.host.serving import ServingPlan
     from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
     from proofline.serving.models import LLMConfig
@@ -59,6 +60,16 @@ def _subject(
     return SemanticInput.coerce(model, **_linkage(options, input_spec))
 
 
+def _operator_spec(model: SavedModel, options: dict[str, Any]) -> SavedModel:
+    """Keep operator descriptors in the tuning frontend's own input language."""
+    facts: dict[str, Any] = _linkage(options)
+    if not facts:
+        return model
+    from proofline.host.ir import SemanticInput
+
+    return SemanticInput.coerce(model, **facts)
+
+
 def _scoped(report: dict[str, Any], device: GPU) -> dict[str, Any]:
     """The same display name can refer to two different calibrated devices."""
     constraints: ConstraintIR = device.constraint_ir()
@@ -86,6 +97,7 @@ class Engine:
         | GPU
         | DeviceSelection
         | ConstraintIR
+        | BoundTarget
         | SystemIR
         | FitTarget
         | Path
@@ -96,11 +108,14 @@ class Engine:
     ) -> None:
         from proofline.hardware.constraints import ConstraintIR, host_configuration
         from proofline.hardware.devices import GPU, DeviceSelection
+        from proofline.host.ir import BoundTarget
         from proofline.serving.ir import FitTarget
 
         snapshot: Configuration = current_config() if config is None else config
         if target is None:
             target = snapshot.settings("analysis")["gpu"]
+        if isinstance(target, BoundTarget):
+            target = FitTarget(target.constraints, target.count, target.hourly_usd)
         with use_config(snapshot):
             system: SystemIR | None = None
             # Keep fleet dependencies out of single-device studies. As with
@@ -122,20 +137,15 @@ class Engine:
                     system = target
                     target = system.device
             object.__setattr__(self, "system", system)
-            selection: DeviceSelection
-            if isinstance(target, FitTarget):
-                single: DeviceSelection = DeviceSelection.resolve(target.constraints)
-                from proofline.hardware.constraints import _host_device
-
-                selection = DeviceSelection(
-                    _host_device(
-                        target.constraints, hourly_usd=target.hourly_usd or 0.0
-                    ),
-                    target.devices,
-                    f"{target.devices}x{single.selector}",
-                )
-            else:
-                selection = DeviceSelection.resolve(target)
+            selection: DeviceSelection = (
+                target.selection()
+                if isinstance(target, FitTarget)
+                else DeviceSelection.resolve(target)
+            )
+            # A program can carry its own configuration layers. Bind a regular
+            # selector here, before those layers are read, just like a detached
+            # device. Keep its file digest and selector for publication.
+            selection = selection.pinned()
             # A detached primary owns its formats, not the other fleets in
             # a fit comparison. Resolve each offer in the caller's snapshot.
             object.__setattr__(self, "_fit_config", snapshot)
@@ -161,8 +171,7 @@ class Engine:
     @cached_property
     def constraints(self) -> ConstraintIR:
         """Physical facts shared by all compiler queries in this study."""
-        with use_config(self.config):
-            return self.device.constraint_ir()
+        return self.device.constraint_ir()
 
     @cached_property
     def native(self) -> NativeEngine:
@@ -184,7 +193,7 @@ class Engine:
         """
         from proofline.export.capture import SourceUnavailable
         from proofline.export.capture import capture as capture_source
-        from proofline.graph.autodiff_bounds import trace_torch_module
+        from proofline.host.frontends import capture_input
         from proofline.host.invocation import ModelCall
 
         with use_config(self.config):
@@ -206,32 +215,60 @@ class Engine:
                     raise
                 unit = None
                 instance = model
-            trace: TraceResult = trace_torch_module(
+            sample: SemanticInput = capture_input(
                 instance,
                 call.inputs,
-                call.dtype,
-                bound.device,
+                dtype=call.dtype,
+                gpu=bound.device,
                 eval_mode=not training,
             )
-            return CapturedProgram(bound, trace, training, unit)
+            return CapturedProgram(bound, training=training, _source=unit, semantic=sample)
 
     def analyze(
-        self, model: nn.Module, example_inputs: object, *, training: bool = False
+        self,
+        model: nn.Module | SavedModel | ComputeDAG | TraceResult,
+        example_inputs: object = None,
+        *,
+        training: bool = False,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        context_len: int | None = None,
     ) -> dict[str, Any]:
-        """Run the stage analysis on a live model, including source-free modules."""
-        from proofline.graph.meter import analyze
-        from proofline.host.invocation import ModelCall
+        """Analyze an invocation. B/T/S specialize symbolic, not observed, shapes."""
+        from proofline.graph.queries import report_from_dag
+        from proofline.graph.semantic import saved_graph
 
         with use_config(self.config):
-            call: ModelCall = ModelCall.resolve(
-                model, example_inputs, self.dtype, purpose="analysis"
-            )
-            report: dict[str, Any] = analyze(
-                model,
-                call.inputs,
+            subject: SemanticInput | None = saved_graph(model)
+            dtype: str | None = self.dtype
+            if subject is None:
+                from proofline.host.frontends import capture_input
+                from proofline.host.invocation import ModelCall
+
+                live: nn.Module = cast("nn.Module", model)
+                call: ModelCall = ModelCall.resolve(
+                    live, example_inputs, dtype, purpose="analysis"
+                )
+                dtype = call.dtype
+                subject = capture_input(
+                    live,
+                    call.inputs,
+                    dtype=dtype,
+                    gpu=self.device,
+                    eval_mode=not training,
+                )
+            elif example_inputs is not None:
+                raise ValueError(
+                    "Bind saved program inputs with SemanticInput.bind(inputs=...)"
+                )
+            report: dict[str, Any] = report_from_dag(
+                subject,
                 self.device,
-                dtype=call.dtype,
-                eval_mode=not training,
+                dtype=dtype,
+                training=training,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                context_len=context_len,
             )
             return _scoped(report, self.device)
 
@@ -332,7 +369,7 @@ class Engine:
 
     def plan(
         self,
-        model: Model,
+        model: Model | LLMConfig | nn.Module,
         *,
         mode: str | None = None,
         dtype: str | None = None,
@@ -398,30 +435,23 @@ class Engine:
     ) -> CompiledProgram:
         """Link a saved invocation and optional user cost stages for repeated solves."""
         from proofline.engine.program import compile_program
-        from proofline.host.ir import physical
 
-        with (
-            use_config(self._fit_config),
-            physical(
-                self._selection, num_gpus=num_gpus, hourly_usd=hourly_usd
-            ) as target,
-        ):
-            return compile_program(
-                program,
-                semantic=model,
-                config=self._fit_config,
-                constraints=target.constraints,
-                num_gpus=target.count,
-                hourly_usd=target.hourly_usd,
-                dtype=self.dtype if dtype is None else dtype,
-                kv_dtype=kv_dtype,
-                lm_head_dtype=lm_head_dtype,
-                embed_dtype=embed_dtype,
-                batch_size=batch_size,
-                prompt_len=prompt_len,
-                gen_len=gen_len,
-                context_len=context_len,
-            )
+        return compile_program(
+            program,
+            semantic=model,
+            config=self._fit_config,
+            device=self._selection,
+            num_gpus=num_gpus,
+            hourly_usd=hourly_usd,
+            dtype=self.dtype if dtype is None else dtype,
+            kv_dtype=kv_dtype,
+            lm_head_dtype=lm_head_dtype,
+            embed_dtype=embed_dtype,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            context_len=context_len,
+        )
 
     def solve(
         self,
@@ -446,11 +476,11 @@ class Engine:
         **options: Any,
     ) -> dict[str, Any]:
         """Plan an image, emit detached kernels, or publish edits against a checkout."""
-        from proofline.compiler.semantic import compile_ir
+        from proofline.host.compilation import compile_model
 
         with use_config(self._fit_config):
             subject: SemanticInput = _subject(model, options)
-            return compile_ir(
+            return compile_model(
                 subject,
                 self.constraints,
                 dtype=self.dtype if dtype is None else dtype,
@@ -502,7 +532,7 @@ class Engine:
 
     def schedule(
         self,
-        model: SavedModel,
+        model: SavedModel | None = None,
         *,
         family: str | None = None,
         region: str | int | None = None,
@@ -513,7 +543,9 @@ class Engine:
         from proofline.host.kernels import schedule_ir
 
         with use_config(self._fit_config):
-            subject: SemanticInput = _subject(model, options)
+            subject: SemanticInput | None = (
+                _subject(model, options) if model is not None else None
+            )
             return schedule_ir(
                 subject,
                 self.constraints,
@@ -525,7 +557,7 @@ class Engine:
 
     def forge(
         self,
-        model: SavedModel,
+        model: SavedModel | None = None,
         *,
         action: str = "scaffold",
         region: str | int | None = None,
@@ -536,7 +568,9 @@ class Engine:
         from proofline.host.kernels import forge_ir
 
         with use_config(self._fit_config):
-            subject: SemanticInput = _subject(model, options)
+            subject: SemanticInput | None = (
+                _subject(model, options) if model is not None else None
+            )
             return forge_ir(
                 subject,
                 self.constraints,
@@ -595,9 +629,8 @@ class Engine:
         from proofline.compiler.op_autoopt import auto_optimize_operator
 
         with use_config(self._fit_config):
-            subject: SemanticInput = _subject(model, options)
             return auto_optimize_operator(
-                subject,
+                _operator_spec(model, options),
                 gpu=self.constraints,
                 region=region,
                 dtype=self.dtype if dtype is None else dtype,
@@ -617,10 +650,9 @@ class Engine:
         from proofline.compiler.op_autoopt import OperatorOptSession
 
         with use_config(self._fit_config):
-            subject: SemanticInput = _subject(model, options)
             return OperatorOptSession.create(
                 state_path,
-                spec=subject,
+                spec=_operator_spec(model, options),
                 gpu=self.constraints,
                 region=region,
                 dtype=self.dtype if dtype is None else dtype,
@@ -907,14 +939,38 @@ class Engine:
             )
 
 
-@dataclass(frozen=True, eq=False)
+@dataclass(frozen=True, eq=False, init=False)
 class CapturedProgram:
     """Keep the live model with its host and use native snapshots for replay."""
 
+    __match_args__ = ("engine", "trace", "training", "_source")
+
     engine: Engine
-    trace: TraceResult = field(repr=False)
+    semantic: SemanticInput = field(repr=False)
     training: bool
     _source: Captured | None = field(repr=False)
+
+    def __init__(
+        self,
+        engine: Engine,
+        trace: TraceResult | None = None,
+        training: bool = False,
+        _source: Captured | None = None,
+        *,
+        semantic: SemanticInput | None = None,
+    ) -> None:
+        from proofline.host.frontends import trace_input
+
+        # dataclasses.replace supplies the existing semantic field, including
+        # when a legacy caller explicitly replaces the editable trace.
+        if trace is not None:
+            semantic = trace_input(trace)
+        if semantic is None or semantic._observation is None:
+            raise ValueError("A captured program requires an observed path")
+        object.__setattr__(self, "engine", engine)
+        object.__setattr__(self, "semantic", semantic)
+        object.__setattr__(self, "training", training)
+        object.__setattr__(self, "_source", _source)
 
     @property
     def has_source(self) -> bool:
@@ -922,30 +978,44 @@ class CapturedProgram:
         return self._source is not None
 
     @cached_property
-    def semantic(self) -> SemanticInput:
-        """Export the observed path for detached queries, without retracing Python."""
-        from proofline.host.ir import SemanticInput
-        from proofline.source import from_trace
+    def trace(self) -> TraceResult:
+        """Editable legacy view. Materialize it only for callers requesting it."""
+        from copy import deepcopy
 
+        from proofline.graph.trace import trace_result
+
+        observed: ComputeDAG | None = self.semantic._observation
+        assert observed is not None
+        return trace_result(deepcopy(observed))
+
+    @cached_property
+    def _projected(self) -> ComputeDAG:
+        from proofline.graph.semantic import read_dag
+        from proofline.graph.trace import require_complete_dag
+
+        observed: ComputeDAG | None = self.semantic._observation
+        assert observed is not None
+        require_complete_dag(observed)
         with use_config(self.engine.config):
-            return SemanticInput(from_trace(self.trace))
+            return read_dag(
+                self.semantic,
+                self.engine.dtype or observed.dtype,
+                training=self.training,
+            )
 
     @cached_property
     def region(self) -> Region:
         from proofline.semantics import capture_dag
 
-        region: Region = capture_dag(self.trace)
+        region: Region = capture_dag(self._projected)
         return region
 
     @cached_property
     def bounds(self) -> CompiledDAG:
         from proofline.graph.bounds import compile_dag
-        from proofline.graph.trace import IncompleteTraceError, PartialTrace
 
-        if isinstance(self.trace, PartialTrace):
-            raise IncompleteTraceError(self.trace.error)
         with use_config(self.engine.config):
-            return compile_dag(self.trace)
+            return compile_dag(self._projected)
 
     def estimate(self) -> Analysis:
         """Typed DAG estimate in SI units, using the original target profile."""
@@ -957,67 +1027,43 @@ class CapturedProgram:
 
     def analyze(self) -> dict[str, Any]:
         """Replay the stage summary, including partial-path diagnostics."""
-        from proofline.graph.meter import report_from_dag
-
-        with use_config(self.engine.config):
-            report: dict[str, Any] = report_from_dag(
-                self.trace, self.engine.device, dtype=self.engine.dtype
-            )
-            return _scoped(report, self.engine.device)
+        return self.engine.analyze(self.semantic, training=self.training)
 
     def sweep(self, targets: Sequence[str | ConstraintIR]) -> list[dict[str, Any]]:
         """Replay a trace on physical targets, preserving order and duplicates."""
-        from proofline.graph.meter import reports_from_dag
-        from proofline.hardware.formats import NumericFormat, format_spec
+        from proofline.graph.queries import reports_from_dag
 
-        # A native batch shares its trace's storage scales. A detached target
-        # may bind the same dtype spelling to another layout, even under the
-        # same device label. Reproject each layout once, retaining the trace.
+        # Match a pinned selector before resolving files: the caller may have
+        # replaced the original profile between capture and this sweep.
         dtype: str | None = self.engine.dtype
-        # Seed the group for ordinary devices from the caller's catalog.
-        # A detached capture can share the active precision with that group
-        # while changing unrelated aliases in the machine revision.
         caller: Configuration = self.engine._fit_config
         with use_config(caller):
-            original: NumericFormat | None = format_spec(dtype)
-        groups: dict[
-            NumericFormat | None, tuple[Configuration, list[tuple[int, GPU]]]
-        ] = {original: (caller, [])}
-        for index, name in enumerate(targets):
-            engine: Engine = (
-                self.engine
-                if name == self.engine.target and self.engine.config is caller
-                else Engine(name, dtype, caller)
+            devices: list[GPU] = [
+                self.engine.device
+                if name == self.engine.target and self.engine._selection.profile_sha256
+                else Engine(name, dtype, caller).device
+                for name in targets
+            ]
+            reports: list[dict[str, Any]] = reports_from_dag(
+                self.semantic, devices, dtype=dtype, training=self.training
             )
-            layout: NumericFormat | None = original
-            if engine.config is not caller:
-                with use_config(engine.config):
-                    layout = format_spec(dtype)
-            groups.setdefault(layout, (engine.config, []))[1].append(
-                (index, engine.device)
-            )
-        ordered: list[dict[str, Any]] = [{}] * len(targets)
-        for config, batch in groups.values():
-            if not batch:
-                continue
-            with use_config(config):
-                reports: list[dict[str, Any]] = reports_from_dag(
-                    self.trace, [device for _, device in batch], dtype=dtype
-                )
-                for (index, device), report in zip(batch, reports, strict=True):
-                    ordered[index] = _scoped(report, device)
-        return ordered
+            return [
+                _scoped(report, device)
+                for device, report in zip(devices, reports, strict=True)
+            ]
 
     def optimize(
         self,
         *,
         target: str | ConstraintIR | None = None,
+        source_ir: SavedModel | None = None,
         backend: str | None = None,
         semantics: str | None = None,
         specialize: str | None = None,
         dynamic: bool | None = None,
         profile: Mapping[str, Any] | None = None,
         objective: str | None = None,
+        chain_objective: str | None = None,
         memory_budget_mb: float | None = None,
         rewrite_policy: str | None = None,
         atol: float | None = None,
@@ -1051,12 +1097,13 @@ class CapturedProgram:
                 dynamic=dynamic,
                 profile=profile,
                 objective=objective,
+                chain_objective=chain_objective,
                 memory_budget_mb=memory_budget_mb,
                 rewrite_policy=rewrite_policy,
                 atol=atol,
                 rtol=rtol,
             )
-            return SourcePlan.prepare(self._source, options)
+            return SourcePlan.prepare(self._source, options, source_ir=source_ir)
 
 
 def capture(

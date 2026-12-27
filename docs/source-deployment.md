@@ -3,8 +3,9 @@
 `proofline source optimize` is the static entry point. Give it source files or a
 directory, a workload and an optimization objective. It can write an editable
 project, a Git patch, both, or just a decision report. The author’s project
-stays in place. The older [live compiler](source-export.md) and its command
-contract are separate.
+stays in place. The [live source frontend](source-export.md#reuse-a-saved-lexical-program)
+uses the same lexical program and physical planning query. It additionally
+binds live state and emits runtime guards for a callable or replay package.
 
 ## A complete edit
 

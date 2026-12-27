@@ -13,8 +13,10 @@ from proofline.hardware.arch_specs import (
     get_arch_capability,
     recommend_async_pipeline_note,
 )
-from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.constraints import ConstraintIR, _host_device
 from proofline.hardware.devices import GPU
+from proofline.host.operators import Attention as AttentionShape
+from proofline.host.operators import activation_bytes, activation_spelling
 from proofline.scheduling.attention_cost import (
     AttentionBatch,
     AttentionWork,
@@ -40,11 +42,11 @@ from proofline.scheduling.non_gemm_common import (
     _cached_plan,
     _require_bool,
     _require_str,
-    _resolve_gpu,
     _safe_float,
     _safe_fsum,
     _strip_private,
     _validate_device_numbers,
+    schedule_target,
 )
 from proofline.scheduling.nongemm_policy import Attention, explicit, resolve_policy
 from proofline.scheduling.policies import DotBackend
@@ -154,7 +156,6 @@ def solve_attention_schedule(
         hkv_i: int = 1
         d_qk: int = mla_rank_i + mla_rope_i
         d_v: int = mla_rank_i
-        mla_contract: str | None = "absorbed_latent_attention(excludes_up_down_projections)"
     else:
         mla_rank_i = None
         mla_rope_i = 0
@@ -163,7 +164,6 @@ def solve_attention_schedule(
             raise ValueError(f"num_q_heads ({hq_i}) must be divisible by num_kv_heads ({hkv_i})")
         d_qk = d_qk_in
         d_v = d_v_in
-        mla_contract = None
 
     page_blk_i: int | None = (
         _require_pos_int(paged_kv_block_size, "paged_kv_block_size")
@@ -172,64 +172,53 @@ def solve_attention_schedule(
     )
 
     spelling: str = str(defaults.dtype(dtype))
-    dev: GPU = _resolve_gpu(device, defaults, spelling)
-    return _solve_attention_schedule_impl(
+    ir: ConstraintIR = schedule_target(device, defaults, spelling)
+    spelling = activation_spelling(ir, spelling)
+    report: dict[str, Any] = _solve_attention_schedule_impl(
         resolve_policy(defaults.policy("attention", policy), Attention),
-        b_i,
-        hq_i,
-        ql_i,
-        kvl_i,
-        d_qk,
-        d_v,
-        hkv_i,
-        mla_rank_i,
-        mla_rope_i,
-        mla_contract,
+        AttentionShape(b_i, hq_i, hkv_i, ql_i, kvl_i, d_qk, d_v, causal_b, causal_alignment, mla_rank_i, mla_rope_i),
         page_blk_i,
-        causal_b,
-        causal_alignment,
         spelling,
         str(kv_dtype) if kv_dtype is not None else None,
-        dev,
+        ir,
         top_k_i,
         max_regs_i,
         workspace_budget(max_workspace_bytes),
         tgt_str,
         backend,
     )
+    # Equivalent constraint revisions may have distinct presentation names.
+    report["device"] = ir.profile.name
+    return report
 
 
 @_cached_plan
 def _solve_attention_schedule_impl(
     policy: Attention,
-    b_i: int,
-    hq_i: int,
-    ql_i: int,
-    kvl_i: int,
-    d_qk: int,
-    d_v: int,
-    hkv_i: int,
-    mla_rank_i: int | None,
-    mla_rope_i: int,
-    mla_contract: str | None,
+    shape: AttentionShape,
     page_blk_i: int | None,
-    causal_b: bool,
-    causal_alignment: str,
     spelling: str,
     kv_dtype: str | None,
-    dev: GPU,
+    ir: ConstraintIR,
     top_k_i: int,
     max_regs_i: int,
     max_workspace_bytes: int | None,
     tgt_str: str,
     backend: DotBackend,
 ) -> dict[str, Any]:
+    b_i, hq_i, hkv_i = shape.batch, shape.num_q_heads, shape.num_kv_heads
+    ql_i, kvl_i = shape.q_len, shape.kv_len
+    d_qk, d_v = shape.head_dim, shape.v_head_dim
+    causal_b, causal_alignment = shape.causal, shape.causal_alignment
+    mla_rank_i, mla_rope_i = shape.mla_kv_lora_rank, shape.mla_rope_dim
+    mla_contract: str | None = "absorbed_latent_attention(excludes_up_down_projections)" if mla_rank_i else None
+    dev: GPU = _host_device(ir)
     cap: ArchCapability = get_arch_capability(dev)
-    ir: ConstraintIR = dev.constraint_ir()
     limits: occupancy.Limits = ir.limits
     dk: str = ir.canonical_format(spelling)
     kv_dk: str = ir.canonical_format(kv_dtype) if kv_dtype is not None else dk
-    atom_k: int = ir.instruction(spelling)["atom"][2]
+    instruction: dict[str, Any] = ir.instruction(spelling)
+    atom_k: int = instruction["atom"][2]
     emitted: tuple[int, int] | None = None
     restriction: str = ""
     if backend == "triton":
@@ -243,8 +232,8 @@ def _solve_attention_schedule_impl(
         )
         minimum: int = max(atom_k, 32 if physical_bytes == 1 else 16)
         emitted = (1 << (max(minimum, d_qk) - 1).bit_length(), physical_bytes)
-    b_q: float = _safe_float(ir.profile.storage_bytes(dk), "b_q")
-    b_kv: float = _safe_float(ir.profile.storage_bytes(kv_dk), "b_kv")
+    b_q: float = _safe_float(activation_bytes(ir, dk), "b_q")
+    b_kv: float = _safe_float(activation_bytes(ir, kv_dk), "b_kv")
     if b_q < 1.0 or b_kv < 1.0:
         raise ValueError(
             f"Sub-byte packed attention dtype ({dk}/{kv_dk}) requires explicit dequant kernel modeling."
@@ -506,6 +495,10 @@ def _solve_attention_schedule_impl(
                 f"Mixed Q({dk})/KV({kv_dk}) precision requires on-the-fly KV dequantization before MMA (extra ALU/register overhead)."
             )
 
+    pipeline: str = recommend_async_pipeline_note(
+        ir, best["num_stages"] if best else 2, op_family="attention"
+    )
+    isa: str = instruction["instruction_family"]
     report: dict[str, Any] = {
         "target": tgt_str,
         "op_family": "attention",
@@ -545,9 +538,7 @@ def _solve_attention_schedule_impl(
             "T_abs_floor_us": round(t_lb_us, 3),
             "model_lower_bound_us": round(t_lb_us, 3),
         },
-        "pipeline_isa_note": recommend_async_pipeline_note(
-            dev, best["num_stages"] if best else 2, op_family="attention"
-        ) or ir.instruction(spelling)["instruction_family"],
+        "pipeline_isa_note": f"{isa}; {pipeline}" if pipeline and isa not in pipeline else pipeline or isa,
         "n_candidates_evaluated": attempted,
         "domain": domain,
         "n_feasible": n_feasible,

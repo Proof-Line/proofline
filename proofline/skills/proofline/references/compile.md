@@ -55,3 +55,18 @@ and supply state at execution. To edit the original implementation use
 `--project-root DIR` with the matching checkout and `--emit-source OUT`
 or `--emit-patch FILE`. Decoder dialect images supply kernel geometry;
 use the author's tensor source for editable Python.
+
+## Attach saved definitions to a live selector
+
+With the matching `layer.py` from `proofline skill paired`, run:
+
+```bash
+proofline compile layer.py:Projection --source-ir model.json --constraints gpu.json \
+  --input 256,128:bf16 --dtype bf16 --emit-patch layer.patch --json
+```
+
+`--source-ir` checks the definitions against the checkout and binds live
+state. Use `--from ir` instead when the image itself is the target.
+When comparing matrix-chain decisions, match `--chain-objective` as well:
+the selector defaults to `work`, the detached query to `target`.
+The one-product control can yield an empty patch: check `patch_changed` before applying it.

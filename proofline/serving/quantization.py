@@ -15,6 +15,8 @@ from proofline.hardware.devices import GPU
 from proofline.hardware.formats import NumericFormat, format_spec
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.serving.generation import _Target
     from proofline.serving.models import LLMConfig
 
 
@@ -86,29 +88,30 @@ class LLMQuantSpec:
             self.kv_dtype if self.kv_dtype is not None else self.policy.kv_dtype
         ).name
 
-    def for_model(
-        self, cfg: LLMConfig, gpu: GPU | None = None
-    ) -> LLMQuantSpec:
+    def for_model(self, cfg: LLMConfig, gpu: GPU | None = None) -> LLMQuantSpec:
         """Apply HF config unquantized lm_head / embed_tokens hints for sub-16-bit weights."""
-        if self.weight_bytes_per_elem() >= 2.0:
-            return self
-        base: str = (
-            _format(cfg.base_dtype).name
-            if cfg.base_dtype and format_spec(cfg.base_dtype) is not None
-            else ("fp16" if (gpu is not None and not gpu.supports_bf16) else "bf16")
-        )
-        if base == "bf16" and gpu is not None and not gpu.supports_bf16:
-            base = "fp16"
-        lm_head: str | None = (
-            base
-            if (self.lm_head_dtype is None and cfg.unquantized_lm_head)
-            else self.lm_head_dtype
-        )
-        embed: str | None = (
-            base
-            if (self.embed_dtype is None and cfg.unquantized_embeddings)
-            else self.embed_dtype
-        )
+        lm_head: str | None = self.lm_head_dtype
+        embed: str | None = self.embed_dtype
+        if gpu is not None:
+            from proofline.host.ir import physical
+            from proofline.serving.ir import prepared_model
+
+            with physical(gpu) as target:
+                bound: Encoding = prepared_model(cfg).encoding(
+                    target.constraints, native_encoding(self)
+                )
+            lm_head = lm_head or bound.head_format or None
+            embed = embed or bound.embed_format or None
+        elif self.weight_bytes_per_elem() < 2.0:
+            # A device-free policy query has no hardware capability flags.
+            base: NumericFormat | None = (
+                format_spec(cfg.base_dtype) if cfg.base_dtype else None
+            )
+            table: str = base.name if base is not None else "bf16"
+            if cfg.unquantized_lm_head and lm_head is None:
+                lm_head = table
+            if cfg.unquantized_embeddings and embed is None:
+                embed = table
         if lm_head == self.lm_head_dtype and embed == self.embed_dtype:
             return self
         return replace(self, lm_head_dtype=lm_head, embed_dtype=embed)
@@ -128,8 +131,15 @@ class LLMQuantSpec:
             tag += "+2:4"
         return f"{tag}/KV-{self.effective_kv_dtype.upper()}"
 
-    def software_dequant(self, gpu: GPU) -> bool:
-        return native_encoding(self).software(gpu.resource_profile())
+    def _target(self, gpu: GPU | ConstraintIR) -> _Target:
+        from proofline.host.ir import physical
+        from proofline.serving.generation import lower_target
+
+        with physical(gpu) as target:
+            return lower_target(target.gpu, self)
+
+    def software_dequant(self, gpu: GPU | ConstraintIR) -> bool:
+        return self._target(gpu).software
 
     def weight_bytes_per_elem(self) -> float:
         return native_encoding(self).weight_bytes(_format(self.fmt).storage_bytes)
@@ -150,8 +160,8 @@ class LLMQuantSpec:
     def kv_bytes_per_elem(self) -> float:
         return _format(self.effective_kv_dtype).storage_bytes
 
-    def tensor_core_flops(self, gpu: GPU) -> float:
-        return native_encoding(self).tensor_rate(gpu.resource_profile())
+    def tensor_core_flops(self, gpu: GPU | ConstraintIR) -> float:
+        return self._target(gpu).machine.tensor_rate
 
 
 def _encodings() -> Callable[[LLMQuantSpec], Encoding]:

@@ -250,3 +250,35 @@ pointwise operators. Grouped expert projections account for active banks
 and routed tokens. The module error model adds per-call RMS estimates at
 unit sensitivity. These are analytical estimates. Use a live module and
 samples for measured end-to-end calibration and automatic tightening.
+
+### Where live observations enter
+
+Live and saved mixed-precision queries use the same [allocator input
+projection](../proofline/discovery/precision_ir.py). During the reference
+CPU execution, the [layer probe](../proofline/discovery/layer_probe.py)
+records actual Linear, Conv2d and parameter-backed matrix products and
+links a semantic program for those calls. It preserves shared weights,
+the shape of each invocation and the incoming producer through
+shape-preserving unary operations. External inputs mark the other
+boundaries. Selection uses these edges for both analytical estimates and
+verified trials; consecutive registration order carries no cost by itself.
+
+The observed weights and activations remain in a separate calibration
+context. For a recipe, this context measures error and can replay the
+composed assignment on the original sample. A static projection instead
+supplies analytical errors to the same candidate-pricing and allocation
+loop. The live result's semantic identity refers to this projection of the
+observed path. A precision **format sweep**, by contrast, prices the entire
+captured forward trace and accepts a `ComputeDAG` or trace result directly.
+
+```python
+from proofline import compile_constraints, solve_mixed_precision_pareto
+
+device = compile_constraints("h100")
+# model and samples are user-provided CPU objects.
+measured = solve_mixed_precision_pareto(
+    model, samples, device, max_rel_error=0.01, verify_end_to_end_cpu=True
+)
+# saved is a bound SemanticInput.
+modeled = solve_mixed_precision_pareto(saved, gpu=device, max_rel_error=0.01)
+```

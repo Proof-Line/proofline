@@ -38,6 +38,60 @@ tool. Model selectors support project files, importable modules, literal
 constructor arguments and configured `@target` recipes. Loading a model
 executes trusted Python code, including its constructor.
 
+### Reuse a saved lexical program
+
+The selector frontend captures definitions from the original files, binds
+tensor shapes and state, and submits the same `SemanticInput` and
+`ConstraintIR` query as [the saved compiler](compiler.md#compile-two-saved-images).
+A live source plan adds implementation guards and publication capabilities.
+Its shape hints for nested calls come from native linkage. Reading the
+lexical program preserves branches that a single execution would miss.
+
+```bash
+proofline source compile examples/source_export.py -o build/branches.json
+proofline constraints --gpu h100 -o build/h100.json
+proofline compile examples/source_export.py:DynamicProjection \
+  --source-ir build/branches.json --constraints build/h100.json \
+  --input 256,16:fp32 --semantics algebraic --chain-objective work \
+  --emit-patch build/branches.patch
+```
+
+With a live selector, `--source-ir` matches the supplied definitions against
+the checkout; a bare program borrows current source locations. Passing new
+tensor examples or a different checkpoint specializes the corresponding
+argument and member shapes. Symbolic dimensions are rebound consistently;
+explicit placement annotations survive the change. In MCP,
+`proofline_compile` and `proofline_optimize` take a selector in `target`,
+the inline image in `source_ir` and an inline machine in `constraints`.
+For a fully detached query use the image itself as `target`.
+
+The selector default `--chain-objective work` preserves the established
+arithmetic and write-cost policy. The detached default `target` ranks by
+the machine's predicted cost. Both policies use the same native matrix
+chain decision (term, operands, association, costs and reason). Set the
+same objective to compare decisions. An explicit shape distribution
+requests a variant portfolio; the host emits its runtime guards.
+
+```python
+import proofline as pl
+from examples.source_export import DynamicProjection
+
+engine = pl.Engine("h100", dtype="fp32")
+plan = pl.plan_source(
+    DynamicProjection(), (256, 16), gpu=engine.constraints, dtype="fp32",
+    semantics="algebraic", source_ir="build/branches.json",
+)
+saved = engine.compile(
+    plan.semantic_input, semantics="algebraic",
+    chain_objective="work", rewrite_policy="default",
+)
+assert saved == plan.source_plan
+```
+
+The live manifest records semantic, binding, workload and constraint
+revisions. `plan.source_plan` is the underlying native study;
+`plan.explain()` also records whether the host could realize each edit.
+
 ### Route flags, optional arguments and loops
 
 The [routed activation](../examples/routed_activation.py) keeps a boolean

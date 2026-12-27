@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from proofline._native.semantic_cost import Projection, Workload
+from proofline._native.semantic_cost import Pricing, Projection, Workload
 from proofline._utils import strict_int
 from proofline.config import settings
 from proofline.serving.generation import _routing, serving_policy
@@ -14,7 +14,7 @@ from proofline.serving.quantization import LLMQuantSpec, native_encoding
 if TYPE_CHECKING:
     from proofline._native.serving_ir import Model
     from proofline.hardware.formats import NumericFormat
-    from proofline.host.ir import BoundTarget, SemanticInput
+    from proofline.host.ir import SemanticInput
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,12 +76,9 @@ class Invocation:
             ),
         )
 
-    def fields(self, target: BoundTarget, fmt: NumericFormat) -> dict[str, float]:
+    def pricing(self, fmt: NumericFormat) -> Pricing:
         """Resolve host policy in the offer's private format vocabulary."""
-        return self.projection.fields(
-            target.constraints,
-            target.count,
-            target.hourly_usd,
+        return Pricing(
             native_encoding(
                 LLMQuantSpec(
                     fmt.name,
