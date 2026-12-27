@@ -6,10 +6,13 @@ links each context to its C++ service manifest and public contracts.
 The [source export journey](source-export.md) exercises the boundaries. Terms follow [Evans](https://www.domainlanguage.com/ddd/reference/)
 and [Fowler](https://martinfowler.com/bliki/BoundedContext.html).
 
-**Mission.** Given a computation, an operating envelope and an objective,
-explain the limiting resource, choose a realizable improvement and show
-what supports that choice. Model authors, kernel engineers, operators and
-experimentalists ask different questions about the same workload.
+**Mission.** Answer a [query about a model in a physical environment](architecture.md#model-environment-and-query).
+The two IRs organize knowledge; the seven contexts assign decision authority.
+S owns the model's meaning. R owns physical supply and its revision.
+K describes implementation demand and launch feasibility; C prices work
+against that supply. T chooses a program and D chooses a system configuration.
+E identifies which observations support each claim. The caller supplies
+the question, including any tighter operating budget.
 
 ## 1. Bounded contexts: who can answer which question?
 

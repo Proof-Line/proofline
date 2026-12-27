@@ -4,6 +4,17 @@ Source compiler, 2026-12-26. This describes the native `proofline source`
 path. [Live model export](source-export.md) and [FX editing](compiler.md)
 have their own input and publication contracts.
 
+## What makes a plan physical?
+
+In the [two-IR design](architecture.md#model-environment-and-query), a
+physical plan is an answer derived from the model and the environment.
+For example, the model fixes which outputs must survive fusion. The target
+supplies a per-block memory limit. A proposed kernel supplies a footprint.
+The planner checks them together, then compares eligible alternatives under
+the requested objective. A source edit additionally needs a valid binding
+to the original invocation. With only structural facts, report work and
+traffic savings and leave target-specific timing open.
+
 ## What survives without a checkout?
 
 An application can retain the original definitions, query them on several

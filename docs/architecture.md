@@ -1,5 +1,138 @@
 # Proofline architecture
 
+**Which model are we studying? In what physical environment? What do we want to know?**
+
+Consider a matrix product. Its definition tells us which values to compute.
+It leaves the tile size, number of warps and pipeline depth open. A GPU
+gives those choices consequences: an extra stage consumes shared memory
+and may hide a load. The question determines whether we care about fit,
+minimum latency, or the smallest machine that can run a particular plan.
+
+## Model, environment and query
+
+| Input | Meaning | What stays stable when another input changes |
+|---|---|---|
+| Model · **Semantic IR** $S$ | Computation and observable behavior: values, operand order, state, effects, control flow and numerical contract. | Retargeting a product preserves its operands and required arithmetic. |
+| Environment · **Constraint IR** $\Phi$ | Physical resources and the rules governing their use: capabilities, capacities, allocation units, topology, sharing, rates and timing under stated conditions. | Asking for a different objective preserves the machine and its revision. |
+| **Query** $Q$ | What to return, for which workloads, with which choices, observations, requirements, objective and evidence standard. | Repeating a query on another machine preserves the meaning of success. |
+
+Write this as $A=Q(S,\Phi)$. These are architectural roles. A study binds
+the inputs it needs, from a single shape and target to a family of machines
+with a free bandwidth parameter. A query can return a number, a feasible
+region, a plan with its assumptions, or executable code.
+
+```text
+Model → Semantic IR S                  Environment → Constraint IR Φ
+  observable computation                 resources and physical limits
+            │                                          │
+            └───── candidate demand ↔ machine supply ──┘
+                                  │
+Query ── scope, choices, goal ────┤
+                                  ▼
+                       answer with its scope
+```
+
+**What counts as a physical constraint?** A block can use at most the
+shared memory available to it. Two transfers sharing a link compete for
+one rate. An instruction requires a particular execution capability.
+Each statement has a physical subject, a scope and a source. The formula
+`demand <= limit` alone leaves all three open.
+
+| Statement | Authority |
+|---|---|
+| The target allows 64 KiB of shared memory per block. | Environment: a physical limit in this example. |
+| This schedule allocates 48 KiB per block. | Implementation: demand derived from the tile, layout and buffering. |
+| Deploy only schedules using at most 32 KiB per block. | Query: a caller's additional requirement. |
+| Prefer the lowest predicted latency. | Query: a ranking rule for the surviving schedules. |
+
+The schedule fits the machine and misses the caller's budget. Report those
+two facts separately. Likewise, a calibrated sustained rate supports a
+prediction; an architectural ceiling can support a lower bound. Keep the
+rate's provenance and scope with the answer.
+
+## From a matrix product to a finite search
+
+Fix $S$: a BF16 GEMM with $(M,N,K)=(64,128,512)$ and a specified
+accumulation contract. For a tiled implementation let
+$\theta=(b_m,b_n,b_k,w,s)$ denote three tile dimensions, warps per block
+and pipeline stages. In a simple template each stage holds one tile of
+each input. Staging alone costs
+
+$$
+D(\theta)=2s b_k(b_m+b_n)\quad\text{bytes}.
+$$
+
+With positive integer parameters, $D(\theta)\le H_{\rm block}$ bounds
+all three tile dimensions and the stage count. The target's warp width
+and thread limit bound $w$. **This template now has a finite parameter
+space.** The claim depends on which parameters the template exposes and
+how physical limits bound them. A different decomposition such as
+[Stream-K](https://arxiv.org/abs/2301.03598) changes the family being searched.
+
+For a $128\times128$ tile with $b_k=32$, each stage needs 16 KiB.
+A 48 KiB allowance admits at most three stages by this test; a fourth
+requires at least 64 KiB. Padding, barriers and other allocations can
+tighten that limit. Check registers, instruction support and residency
+too. [CUTLASS's buffering example](https://docs.nvidia.com/cutlass/4.3.3/media/docs/cpp/efficient_gemm.html)
+illustrates why a larger allocation can pay off in overlap.
+
+For a declared candidate family $G$, the physical search domain is
+
+$$
+F_G(S,\Phi)=\{p\in G:\ p\text{ preserves }S
+\;\land\;p\text{ fits }\Phi\}.
+$$
+
+A latency query minimizes predicted time over members of $F_G$ that
+also satisfy its requirements. A fit query checks membership. An inverse
+query can leave $H_{\rm block}$ free and return the minimum capacity
+for a chosen schedule. A compiler must retain the implementation that
+witnesses the answer: the time of one tile and the footprint of another
+cannot jointly justify an emitted kernel.
+
+### Read a schedule report
+
+```sh
+proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu h100 --top-k 1 --json
+proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu a100 --top-k 1 --json
+```
+
+Compare `n_candidates_evaluated`, `n_feasible`, `rejection_histogram`
+and then `best_schedule`. Target capabilities can change enumeration
+itself. Resource checks remove candidates; policy ranks the survivors.
+The winner is scoped to the [search policy](scheduling.md), target and
+cost model. Actual kernel time requires [measurement](experiments.md).
+
+## Where the two IRs live
+
+The IRs describe two independent kinds of knowledge. The implementation
+uses several typed views of each:
+
+- [Semantic definitions](source-ir.md) preserve calls and effects.
+  [Tensor SSA](tensor-ir.md) exposes the computation for transformation.
+  Both views describe the model. A source location helps install a choice.
+- [Resource profiles and effective architectures](hardware.md) describe
+  supply and instruction eligibility. [GemmTarget](../cpp/include/proofline/kernels/gemm_search.hpp)
+  projects those facts for one precision. The same header separates
+  `GemmPolicy` (search and scoring), `GemmRequest` (this workload and
+  options) and `GemmConstraints` (acceptance criteria).
+- [Physical planning](physical-planning.md) relates each candidate's
+  demand to the environment. The [cost model](machine-plan.md) derives
+  estimates. The query selects a result and determines its scope.
+
+A binding identifies the resource instance, scope and revision against
+which demand is checked. Two transfers on the same link share capacity;
+two independent links with identical specifications can serve them in
+parallel. A scalar bandwidth alone loses this distinction. Likewise,
+per-block and per-SM storage have the same unit but different scopes.
+
+A new GPU changes resource facts. A different lowering changes demand.
+A tighter deadline changes the question. Keep these changes independent:
+reprice when the physical revision changes, retain the original definitions,
+and reuse compatible candidate facts when only the question changes.
+
+## Runtime and application boundaries
+
 Proofline is an in-process C++23 engine with a Python host. The
 [domain map](domain-map.md) assigns each decision to one of seven bounded
 contexts. The [SDK](../cpp/include/proofline/proofline.hpp) and the

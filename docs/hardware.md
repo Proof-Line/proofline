@@ -1,5 +1,12 @@
 # Hardware as data
 
+The [Constraint IR](architecture.md#model-environment-and-query) describes
+the physical environment. A device name selects a snapshot. Capacities
+and instruction support determine what can fit; rates and latencies feed
+performance models. A catalog can also carry a rental price or a search
+heuristic. Their owners are deployment and scheduling respectively, even
+when they share a file with a physical fact.
+
 The [configuration language](configuration.md) separates four questions:
 
 1. What can one device sustain? [Devices](../proofline/config/data/devices.json)
