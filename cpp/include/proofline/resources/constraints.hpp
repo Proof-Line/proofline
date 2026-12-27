@@ -51,6 +51,25 @@ public:
     // only when limits().supported is true.
     [[nodiscard]] occupancy::Result evaluate_launch(const occupancy::Request& request) const;
 
+    [[nodiscard]] occupancy::Capacity
+    capacity(occupancy::Count resident_ctas = 1) const {
+        return occupancy::capacity(limits(), resident_ctas);
+    }
+
+    [[nodiscard]] occupancy::Count
+    register_capacity(
+        occupancy::Count warps,
+        occupancy::Count resident_ctas = 1,
+        occupancy::Count max_quantized_registers = occupancy::unbounded_registers
+    ) const {
+        return occupancy::register_capacity(
+            limits(),
+            warps,
+            resident_ctas,
+            max_quantized_registers
+        );
+    }
+
     // Structural equality is authoritative. The revision is a portable label
     // for diagnostics, covering the environment rather than its provenance.
     [[nodiscard]] const std::string& revision() const noexcept;

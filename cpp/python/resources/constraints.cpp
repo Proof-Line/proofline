@@ -1,5 +1,6 @@
 #include "constraint_wire.hpp"
 #include "instruction.hpp"
+#include "residency.hpp"
 
 namespace proofline::bindings {
 namespace {
@@ -130,6 +131,27 @@ bind_constraints(py::module_& module) {
             "backing store has capacity_per_domain_bytes=None."
         )
         .def("canonical_format", &ConstraintIR::canonical_format)
+        .def(
+            "capacity",
+            &ConstraintIR::capacity,
+            py::arg("resident_ctas") = 1,
+            "Per-block ceilings on whole warps and requested shared bytes at this residency. "
+            "Zero warps means empty. With supported=False only the known limits apply."
+        )
+        .def(
+            "register_capacity",
+            [](const ConstraintIR& ir,
+               occupancy::Count warps,
+               occupancy::Count resident_ctas,
+               std::optional<occupancy::Count> cap) {
+                return register_ceiling(ir.limits(), warps, resident_ctas, cap);
+            },
+            py::arg("warps"),
+            py::arg("resident_ctas") = 1,
+            py::arg("max_quantized_registers") = py::none(),
+            "Maximum raw registers/thread, or zero when no such launch fits. "
+            "A caller cap limits quantized registers. None denotes an unknown register ceiling."
+        )
         .def(
             "instruction",
             [](const ConstraintIR& ir, std::string_view spelling) {

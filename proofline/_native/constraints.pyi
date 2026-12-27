@@ -1,7 +1,7 @@
 from typing import Any, TypedDict
 
 from proofline._native.capability import EffectiveArchitecture
-from proofline._native.occupancy import Limits
+from proofline._native.occupancy import Capacity, Limits
 from proofline._native.profile import ResourceProfile
 from proofline.hardware.arch_specs import ArchCapability
 
@@ -46,6 +46,13 @@ class ConstraintIR:
         usable_fraction: float = 1.0,
     ) -> list[dict[str, Any]]: ...
     def canonical_format(self, spelling: str, /) -> str: ...
+    def capacity(self, resident_ctas: int = 1) -> Capacity: ...
+    def register_capacity(
+        self,
+        warps: int,
+        resident_ctas: int = 1,
+        max_quantized_registers: int | None = None,
+    ) -> int | None: ...
     def instruction(self, spelling: str, /) -> dict[str, Any]: ...
     def evaluate_launch(
         self, threads: int, registers: int, shared_bytes: float

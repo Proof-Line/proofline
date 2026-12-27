@@ -54,6 +54,9 @@ main() {
     const ConstraintIR constrained(hopper.profile(), narrow, hopper.aliases());
     assert(constrained != hopper);
     assert(constrained.profile().revision() == hopper.profile().revision());
+    assert(constrained.capacity().shared_bytes == 16 * 1024);
+    assert(constrained.capacity(3).shared_bytes == 4736);
+    assert(constrained.register_capacity(4, 3) == 168);
     const auto fit = constrained.evaluate_launch({32, 128, 16 * 1024});
     assert(!fit.infeasible && fit.resident_ctas == 1 && fit.allocated_smem == 17 * 1024);
     const auto miss = constrained.evaluate_launch({32, 128, 16 * 1024 + 1});

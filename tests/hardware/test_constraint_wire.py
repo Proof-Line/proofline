@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from proofline._native import occupancy
 from proofline._native.constraints import ConstraintIR, builtin_constraints
 from proofline._native.profile import builtin_targets
 from proofline.config import load_config, use_config
@@ -73,6 +74,40 @@ def test_measure_allocation_under_partial_and_full_physical_models() -> None:
     )
     assert miss["feasible"] is False
     assert "thread_hw_limit" in miss["limiters"]
+    assert not tpu.capacity().supported
+    assert tpu.register_capacity(1) is None
+    assert tpu.register_capacity(1, max_quantized_registers=17) == 17
+    assert tpu.register_capacity(tpu.capacity().warps + 1) == 0
+
+
+def test_inverse_residency_for_a_saved_target() -> None:
+    ir: ConstraintIR = builtin_constraints("h100")
+    bounds: occupancy.Capacity = ir.capacity(resident_ctas=3)
+    assert bounds.supported and bounds.warps == 21
+    assert bounds.shared_bytes == 75 * 1024
+    assert ir.register_capacity(4, resident_ctas=3) == 168
+    assert occupancy.register_capacity(ir.limits, 4, 3, 167) == 160
+    assert ir.register_capacity(4, 3, 7) == 0
+    # A query limits allocated (quantized) registers. The silicon cap itself
+    # still allows 255, whose allocation rounds up to 256 registers/thread.
+    assert ir.register_capacity(4, max_quantized_registers=255) == 255
+    assert ir.register_capacity(4, max_quantized_registers=254) == 248
+    for delta_regs, delta_bytes, expected in ((0, 0, 3), (1, 0, 2), (0, 1, 2)):
+        usage: LaunchAssessment = ir.evaluate_launch(
+            threads=4 * ir.limits.warp_size,
+            registers=168 + delta_regs,
+            shared_bytes=bounds.shared_bytes + delta_bytes,
+        )
+        assert usage["resident_ctas"] == expected
+
+    with use_config({"catalogs": {"devices": {"h100": {"smem_per_sm_kb": 17}}}}):
+        limited: ConstraintIR = GPU_PRESETS["h100"].constraint_ir()
+        assert limited.capacity(3).shared_bytes == 4736
+        assert limited.capacity(18).warps == 0
+        assert ir.capacity(3).shared_bytes == bounds.shared_bytes
+    assert occupancy.capacity(limited.limits, 3).shared_bytes == 4736
+    with pytest.raises(ValueError, match="resident_ctas"):
+        ir.capacity(0)
 
 
 def test_custom_tiers_isa_and_rates_are_closed_over_the_original_environment() -> None:

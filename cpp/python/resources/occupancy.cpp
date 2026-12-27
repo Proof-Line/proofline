@@ -1,5 +1,6 @@
 #include "proofline/occupancy.hpp"
 #include "../../src/resources/constraint_fields.hpp"
+#include "residency.hpp"
 #include <pybind11/pybind11.h>
 
 namespace proofline::bindings {
@@ -44,6 +45,19 @@ bind_occupancy(py::module_& m) {
     resources::detail::fields<Limits>([&](const char* name, auto member) {
         limits.def_readonly(name, member);
     });
+    py::class_<Capacity>(m, "Capacity")
+        .def_readonly("warps", &Capacity::warps)
+        .def_readonly("shared_bytes", &Capacity::shared_bytes)
+        .def_readonly("supported", &Capacity::supported);
+    m.def("capacity", &capacity, py::arg("limits"), py::arg("resident_ctas") = 1);
+    m.def(
+        "register_capacity",
+        &register_ceiling,
+        py::arg("limits"),
+        py::arg("warps"),
+        py::arg("resident_ctas") = 1,
+        py::arg("max_quantized_registers") = py::none()
+    );
     m.def("allocated_registers", &allocated_registers);
     m.def("evaluate", [](const Limits& limits, Count registers, Count threads, double smem_bytes) {
         const Result r = evaluate(limits, {registers, threads, smem_bytes});
