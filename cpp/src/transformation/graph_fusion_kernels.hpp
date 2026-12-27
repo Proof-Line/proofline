@@ -15,6 +15,16 @@ void schedule_product(Kernel&, const Terms&, const Options&, bool prelude = fals
 // offer in the physical report even when its shape remains symbolic.
 [[nodiscard]] bool fit_candidate(Candidate&, const Terms&, const Options&);
 
+// Specialize a single already-composed physical alternative without
+// changing the shared launch cache or another use of the same product.
+void apply_product_trial(
+    const tensor_ir::Function&,
+    const Options&,
+    Choice&,
+    std::string_view key,
+    std::string_view trial
+);
+
 // Bind the normalized suffix and affine ports to an already chosen
 // activation domain. Named patterns and direct operators share this ABI.
 [[nodiscard]] bool bind_normalization(

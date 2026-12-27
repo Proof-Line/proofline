@@ -1,5 +1,7 @@
 #include "proofline/kernels/emission.hpp"
 
+#include "../../src/transformation/product_inventory.hpp"
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -43,6 +45,41 @@ make_program(
         kernel.program.push_back({parse_opcode(name), inputs, literal});
     return kernel;
 }
+
+py::list
+product_candidates(
+    const KernelProgram& program,
+    const resources::ConstraintIR& constraints,
+    const std::string& dtype,
+    std::size_t m,
+    std::size_t n,
+    std::size_t k,
+    std::size_t lhs_panels
+) {
+    using namespace py::literals;
+    const auto target = transformation::machine::from_constraints(constraints, dtype);
+    const transformation::LaunchSample shape{m, n, k};
+    const auto candidates =
+        transformation::triton_product_candidates(program, target, dtype, shape, lhs_panels);
+    py::list rows;
+    std::size_t rank{};
+    for (const auto& candidate : candidates) {
+        rows.append(
+            py::dict(
+                "bm"_a = candidate.bm,
+                "bn"_a = candidate.bn,
+                "bk"_a = candidate.bk,
+                "warps"_a = candidate.warps,
+                "stages"_a = candidate.stages,
+                "estimated_us"_a = candidate.estimated_us,
+                "scratch_bytes"_a = candidate.scratch_bytes,
+                "model_rank"_a = ++rank,
+                "trial"_a = candidate.trial(dtype, shape, lhs_panels)
+            )
+        );
+    }
+    return rows;
+}
 } // namespace
 
 void
@@ -84,6 +121,18 @@ bind_emission(py::module_& module) {
     module.def("parse_backend", &parse_backend);
     module.def("supports_autograd", &supports_autograd, py::arg("program"));
     module.def("kernel_preamble", &kernel_preamble);
+    module.def(
+        "triton_product_candidates",
+        &product_candidates,
+        py::arg("program"),
+        py::arg("target"),
+        py::arg("dtype"),
+        py::arg("m"),
+        py::arg("n"),
+        py::arg("k"),
+        py::kw_only(),
+        py::arg("lhs_panels") = 1
+    );
     module.def("emit_launcher", &emit_launcher);
     module.def(
         "emit_autograd_launcher",

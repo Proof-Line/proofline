@@ -1,5 +1,6 @@
 #include "proofline/transformation/deployment_analysis.hpp"
 #include "deployment_calls.hpp"
+#include "graph_fusion_kernels.hpp"
 #include "launch_cache.hpp"
 
 #include <algorithm>
@@ -234,18 +235,37 @@ Analysis::Analysis(
     graph_plans = &plans;
     const machine::Target unpriced;
     LaunchCache launches;
+    std::vector<std::pair<std::string_view, std::string_view>> trials;
+    if (target && !target->choices.empty())
+        for (auto it = target->choices.lower_bound("product:");
+             it != target->choices.end() && it->first.starts_with("product:");
+             ++it)
+            trials.emplace_back(it->first, it->second);
     for (const tensor_ir::Function& fn : optimized.functions) {
         facts_->procedures[fn.symbol].tensor = &fn;
         graph_fusion::Options query = this->options(fn.symbol);
         query.launches = &launches;
         auto& choices = plans.emplace(fn.symbol, graph_fusion::plan(fn, query)).first->second;
         for (graph_fusion::Choice& choice : choices) {
+            if (!trials.empty()) {
+                const std::string prefix = "product:" + choice.id + ":";
+                std::erase_if(trials, [&](const auto& trial) {
+                    if (!trial.first.starts_with(prefix))
+                        return false;
+                    graph_fusion::apply_product_trial(fn, query, choice, trial.first, trial.second);
+                    return true;
+                });
+            }
             if (!choice.alternatives.empty())
                 choice.decision =
                     graph_fusion::assess(choice, target ? *target : unpriced, choice.id);
             facts_->choices.emplace(choice.id, &choice);
         }
     }
+    if (!trials.empty())
+        throw std::invalid_argument(
+            "Unknown physical product site: " + std::string(trials.front().first)
+        );
 }
 
 graph_fusion::Options

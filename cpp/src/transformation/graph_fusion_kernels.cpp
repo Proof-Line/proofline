@@ -1,5 +1,7 @@
 #include "bound_types.hpp"
+#include "graph_fusion_composition.hpp"
 #include "graph_fusion_cost.hpp"
+#include "product_inventory.hpp"
 #include "projection_cost.hpp"
 #include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/value_kind.hpp"
@@ -111,6 +113,84 @@ fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) 
         }
     }
     return true;
+}
+
+void
+apply_product_trial(
+    const tensor_ir::Function& function,
+    const Options& options,
+    Choice& choice,
+    std::string_view key,
+    std::string_view trial
+) {
+    const auto invalid = [&](std::string_view reason) {
+        return std::invalid_argument(
+            std::string(key) + " = " + std::string(trial) + ": " + std::string(reason)
+        );
+    };
+    const Options local = options.for_dtype(choice.dtype);
+    if (!local.target || !local.target->constraints || local.backend != kernels::Backend::Triton)
+        throw invalid("expected a physical Triton target");
+    Terms terms;
+    for (const auto& block : function.compute_blocks())
+        for (const auto& instruction : block.instructions)
+            terms.emplace(instruction.term.id, &instruction.term);
+    for (Candidate& candidate : choice.alternatives) {
+        const auto prefix =
+            "product:" + choice.id + ":" + std::string(name(candidate.strategy)) + ":";
+        for (auto& launch : candidate.launches) {
+            if (key != prefix + std::to_string(launch.root))
+                continue;
+            Kernel& kernel = launch.kernel;
+            if (candidate.port_issue
+                || kernel.implementation != Implementation::Generated
+                || kernel.program.family != kernels::KernelFamily::Gemm)
+                throw invalid("expected an admitted generated GEMM");
+            LaunchSample shape = sample(kernel, terms);
+            if (!shape.m || !shape.n || !shape.k) {
+                BoundTypes bound(terms, kernel.members);
+                bool observed = false;
+                for (const auto& visit : local.visits) {
+                    if (!visit.count)
+                        continue;
+                    bound.specialize(visit);
+                    const LaunchSample next = sample(kernel, terms, &bound);
+                    if (observed && shape != next)
+                        throw invalid("multiple shapes share this product");
+                    observed = true;
+                    shape = next;
+                }
+            }
+            const auto dtype = kernel.effective_dtype(local.dtype);
+            const auto panels = launch.prelude ? launch.prelude->input_count : 1;
+            if (!install_product_trial(
+                    kernel.program,
+                    launch.domain,
+                    *local.target,
+                    dtype,
+                    shape,
+                    panels,
+                    trial
+                ))
+                throw invalid("trial outside this shape, operand panel count or physical domain");
+            launch.adjustment = "product_trial";
+
+            // Packed and materialized alternatives share the same logical
+            // product before composition, but have different producer costs.
+            // Requote only this one, preserving setup and receiver counts.
+            Choice quoted = choice;
+            quoted.alternatives = {candidate};
+            auto& priced = quoted.alternatives.front();
+            priced.cost = Pricing(terms, local).mixed(priced);
+            if (priced.pack)
+                price_projection_pack(terms, local, *priced.pack, quoted);
+            else
+                price_bound_shapes(terms, local, quoted);
+            candidate = std::move(priced);
+            return;
+        }
+    }
+    throw invalid("unknown physical strategy or launch root");
 }
 
 void

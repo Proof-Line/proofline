@@ -1,7 +1,9 @@
 from collections.abc import Sequence
 from enum import Enum
+from typing import Any
 
 from .codegen import Guard, KernelSpec
+from .constraints import ConstraintIR
 
 class Backend(Enum):
     TRITON = ...
@@ -33,6 +35,16 @@ class KernelArtifact:
 def parse_backend(name: str) -> Backend: ...
 def supports_autograd(program: KernelProgram) -> bool: ...
 def kernel_preamble(backend: Backend) -> str: ...
+def triton_product_candidates(
+    program: KernelProgram,
+    target: ConstraintIR,
+    dtype: str,
+    m: int,
+    n: int,
+    k: int,
+    *,
+    lhs_panels: int = 1,
+) -> list[dict[str, Any]]: ...
 def emit_launcher(program: KernelProgram, backend: Backend, name: str) -> str: ...
 def emit_autograd_launcher(
     program: KernelProgram, key: str, dynamic_epsilon: bool = False

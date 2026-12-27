@@ -1,5 +1,6 @@
 #include "proofline/transformation/launch_fit.hpp"
 #include "../../src/transformation/machine_tiles.hpp"
+#include "../../src/transformation/product_inventory.hpp"
 #include "vector_domain.hpp"
 
 #include <algorithm>
@@ -160,6 +161,99 @@ dispatch_optimum() {
 }
 
 void
+linear_inventory() {
+    // The quickstart transformer FFN has a contiguous [out, in] weight.
+    // Inventory must retain the production choice and each tile's raw
+    // cost, including structurally dominated stages when rates are open.
+    Target target =
+        transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
+    target.limits.smem_per_cta = 32 * 1024;
+    constexpr LaunchSample workload[] = {{32, 2048, 512}};
+    constexpr std::int64_t shape[] = {32, 512};
+    for (const bool priced : {true, false}) {
+        if (!priced)
+            target.bandwidth = 0.;
+        KernelProgram linear{KernelFamily::Gemm, 2, {{kernels::Op::Gelu, {0}}}, {}, true};
+        const auto inventory =
+            transformation::triton_product_candidates(linear, target, "fp32", workload[0]);
+        LaunchSpace space;
+        assert(fit_launch(
+                   linear,
+                   Backend::Triton,
+                   "fp32",
+                   "numerical",
+                   target,
+                   false,
+                   nullptr,
+                   workload,
+                   &space
+        )
+                   .empty());
+        assert(!inventory.empty() && inventory.size() == space.candidates);
+        const auto guard =
+            kernels::plan_kernel(linear, Backend::Triton, "fp32", "numerical", shape);
+        const auto& winner = inventory.front();
+        assert(winner.bm == std::size_t(guard.block) && winner.warps == std::size_t(guard.warps));
+        assert(
+            winner.bn == linear.matrix.columns
+            && winner.bk == linear.matrix.depth
+            && winner.stages == linear.matrix.stages
+        );
+        auto replay = linear;
+        const auto trial = winner.trial("fp32", workload[0], 1);
+        assert(
+            transformation::install_product_trial(
+                replay,
+                space,
+                target,
+                "fp32",
+                workload[0],
+                1,
+                trial
+            )
+        );
+        // Decode may call the same definition with only its final row.
+        // The entire dispatch table, not just the observed M, must match.
+        assert(replay == linear);
+        assert(!transformation::install_product_trial(
+            replay,
+            space,
+            target,
+            "fp32",
+            workload[0],
+            2,
+            trial
+        ));
+        assert(!transformation::install_product_trial(
+            replay,
+            space,
+            target,
+            "fp32",
+            {1, 2048, 512},
+            1,
+            trial
+        ));
+        const FixedProduct price(target, 32, 512, 2048, true);
+        double previous = 0.;
+        for (const auto& candidate : inventory) {
+            const auto tile = emitted_tile(
+                target,
+                candidate.bm,
+                candidate.bn,
+                candidate.bk,
+                candidate.stages,
+                candidate.warps,
+                PanelStorage::triton("fp32")
+            );
+            assert(tile && tile->scratch == candidate.scratch_bytes);
+            assert(candidate.estimated_us == price.score(*tile));
+            assert(previous <= candidate.estimated_us);
+            previous = candidate.estimated_us;
+        }
+    }
+}
+
+void
 row_storage() {
     Target target =
         transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
@@ -317,6 +411,7 @@ main() {
     pipeline();
     scalar_tiles();
     dispatch_optimum();
+    linear_inventory();
     test_vector_domain();
     row_storage();
     register_grants();

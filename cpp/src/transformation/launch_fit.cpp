@@ -3,6 +3,7 @@
 #include "launch_cache.hpp"
 
 #include "machine_tiles.hpp"
+#include "product_inventory.hpp"
 #include "proofline/kernels/kernel_catalog.hpp"
 #include "proofline/kernels/product_space.hpp"
 #include "vector_domain.hpp"
@@ -56,6 +57,24 @@ structural(const Tile& tile, const LaunchSample& shape, double partitions) {
 struct Score {
     double time{}, work{}, scratch{}, warps{};
     auto operator<=>(const Score&) const = default;
+};
+
+struct RankedTile {
+    Score score;
+    Tile tile;
+
+    [[nodiscard]] ProductCandidate
+    candidate() const {
+        return {
+            std::size_t(tile.m),
+            std::size_t(tile.n),
+            std::size_t(tile.k),
+            std::size_t(tile.warps),
+            std::size_t(tile.stages),
+            std::size_t(tile.scratch),
+            score.time
+        };
+    }
 };
 
 Score
@@ -148,20 +167,33 @@ public:
         }
     }
 
+    [[nodiscard]] bool
+    compact_pipelines() const {
+        return !priced;
+    }
+
+    [[nodiscard]] Score
+    single_shape_score(const Tile& tile) const {
+        return score(tile, requests_.front(), partitions_);
+    }
+
     bool
-    install(KernelProgram& program) {
+    install(KernelProgram& program, const Tile* observed = nullptr) {
         if (best_.empty())
             return false;
         // Exact observations have priority. Between them and in the tail,
         // use the actual row tile boundaries of the winning frame, including
         // launches for row counts that were never observed.
         std::map<Count, const Tile*> selections;
-        for (const auto& row : requests_) {
-            const auto choice = std::ranges::min_element(best_, {}, [&](const Tile& launch) {
-                return score(launch, row, partitions_);
-            });
-            selections[row.m ? row.m : Guard::max_elements] = &*choice;
-        }
+        if (observed)
+            selections[requests_.front().m] = observed;
+        else
+            for (const auto& row : requests_) {
+                const auto choice = std::ranges::min_element(best_, {}, [&](const Tile& launch) {
+                    return score(launch, row, partitions_);
+                });
+                selections[row.m ? row.m : Guard::max_elements] = &*choice;
+            }
         for (const auto& option : best_) {
             const auto edge = static_cast<Count>(option.m);
             if (selections.contains(edge))
@@ -197,6 +229,24 @@ public:
     }
 };
 
+// Separate sinks for production selection and an explicit inventory keep
+// the normal search free of tracing, allocation and per-frame branches.
+struct ProductInventory : ProductChoices {
+    using ProductChoices::ProductChoices;
+    std::vector<RankedTile> rows;
+
+    [[nodiscard]] static constexpr bool
+    compact_pipelines() {
+        return false;
+    }
+
+    void
+    consider(Count, Count, Count, const std::vector<Tile>& options) {
+        for (const Tile& launch : options)
+            rows.push_back({single_shape_score(launch), launch});
+    }
+};
+
 void
 cuda_products(
     const machine::Target& target,
@@ -227,7 +277,7 @@ triton_products(
     const occupancy::Limits& limits,
     std::string_view dtype,
     std::size_t lhs_panels,
-    ProductChoices& plans
+    auto& plans
 ) {
     // A direct tl.dot operates on power-of-two extents starting at 16.
     // A target's representative WGMMA atom is not the scalar launch ABI.
@@ -319,7 +369,7 @@ triton_products(
                     // the same issue rate at fixed geometry. A longer pipe
                     // can only raise scratch and reduce residency. Thus
                     // the entire s>=2 frame is dominated by its first point.
-                    if (!plans.priced) {
+                    if (plans.compact_pipelines()) {
                         plans.candidates += range.stages - 2;
                         range.stages = 2;
                     }
@@ -380,23 +430,14 @@ row_launch(
     return result;
 }
 
-std::string
-fit_launch(
-    KernelProgram& program,
+static std::string
+launch_issue(
+    const KernelProgram& program,
     Backend backend,
     std::string_view dtype,
     std::string_view semantics,
-    const machine::Target& target,
-    bool prelude,
-    std::string_view* adjustment,
-    std::span<const LaunchSample> workload,
-    LaunchSpace* domain,
-    std::size_t lhs_panels,
-    LaunchCache* cache,
-    bool training
+    const machine::Target& target
 ) {
-    if (!has_launch_limits(&target))
-        return {};
     Guard guard = kernels::kernel_requirements(program, backend, dtype, semantics);
     if (!guard.supported)
         return guard.reason;
@@ -414,6 +455,157 @@ fit_launch(
         } else if (!vendor.empty() && vendor != "unknown" && vendor != "generic")
             return "target uses portable implementation";
     }
+    return {};
+}
+
+std::string
+ProductCandidate::trial(
+    std::string_view dtype,
+    const LaunchSample& shape,
+    std::size_t lhs_panels
+) const {
+    using std::to_string;
+    return std::string(dtype)
+           + ":"
+           + to_string(shape.m)
+           + ","
+           + to_string(shape.n)
+           + ","
+           + to_string(shape.k)
+           + ":"
+           + to_string(lhs_panels)
+           + ":"
+           + to_string(bm)
+           + ","
+           + to_string(bn)
+           + ","
+           + to_string(bk)
+           + ","
+           + to_string(warps)
+           + ","
+           + to_string(stages);
+}
+
+std::vector<ProductCandidate>
+triton_product_candidates(
+    const KernelProgram& program,
+    const machine::Target& target,
+    std::string_view dtype,
+    const LaunchSample& shape,
+    std::size_t lhs_panels
+) {
+    kernels::check_program(program);
+    if (program.family != KernelFamily::Gemm)
+        throw std::invalid_argument("Expected a GEMM program");
+    if (!lhs_panels)
+        throw std::invalid_argument("A product needs at least one left operand panel");
+    const auto [m, n, k, weight] = shape;
+    if (!m
+        || !n
+        || !k
+        || m > Guard::max_elements / k
+        || k > Guard::max_elements / n
+        || m > Guard::max_elements / n)
+        throw std::invalid_argument("Expected positive M, N, K within the kernel indexing domain");
+    if (const auto issue = launch_issue(program, Backend::Triton, dtype, "numerical", target);
+        !issue.empty())
+        throw std::invalid_argument(issue);
+    const auto limits = launch_limits(target);
+    if (kernels::emitted_register_limit(limits, 1) < 0)
+        return {};
+    const LaunchSample workload[] = {{m, n, k}};
+    ProductInventory plans(target, dtype == "fp32", workload);
+    triton_products(limits, dtype, lhs_panels, plans);
+    auto& inventory = plans.rows;
+    // Both production minima retain the first encountered exact tie.
+    // Here a frame and a row each contribute one score, so stable order
+    // reproduces their nested minimum without a second selection policy.
+    std::ranges::stable_sort(inventory, {}, &RankedTile::score);
+    std::vector<ProductCandidate> result;
+    result.reserve(inventory.size());
+    for (const auto& row : inventory)
+        result.push_back(row.candidate());
+    return result;
+}
+
+static void
+bind_registers(
+    KernelProgram& program,
+    LaunchSpace& space,
+    const occupancy::Limits& limits,
+    std::span<const kernels::LaunchBucket> buckets
+) {
+    auto& table = space.register_limits_by_warps;
+    if (table.empty()) {
+        for (const auto& [bound, block, warps] : buckets) {
+            const int cap = static_cast<int>(kernels::emitted_register_limit(limits, warps));
+            if (cap != space.max_registers_per_thread
+                && std::ranges::find(table, std::pair{warps, cap}) == table.end())
+                table.emplace_back(warps, cap);
+        }
+    }
+    program.register_limit = space.max_registers_per_thread;
+    program.register_limits_by_warps = table;
+}
+
+bool
+install_product_trial(
+    KernelProgram& program,
+    LaunchSpace& space,
+    const machine::Target& target,
+    std::string_view dtype,
+    const LaunchSample& shape,
+    std::size_t lhs_panels,
+    std::string_view trial
+) {
+    if (!shape.m || !shape.n || !shape.k)
+        return false;
+    const auto limits = launch_limits(target);
+    const LaunchSample workload[] = {shape};
+    ProductInventory plans(target, dtype == "fp32", workload);
+    triton_products(limits, dtype, lhs_panels, plans);
+    const auto selected = std::ranges::find_if(plans.rows, [&](const RankedTile& row) {
+        return row.candidate().trial(dtype, shape, lhs_panels) == trial;
+    });
+    if (selected == plans.rows.end())
+        return false;
+    // Keep every feasible team of the requested frame in traversal order.
+    // The observed shape is pinned; unobserved M values (e.g. decode in
+    // the same function as prefill) use the ordinary structural minima.
+    const Tile& hit = selected->tile;
+    std::vector<Tile> options;
+    for (const auto& row : plans.rows) {
+        const auto& tile = row.tile;
+        if (tile.n == hit.n && tile.k == hit.k && tile.stages == hit.stages)
+            options.push_back(tile);
+    }
+    plans.ProductChoices::consider(Count(hit.n), Count(hit.k), Count(hit.stages), options);
+    if (!plans.install(program, &hit))
+        return false;
+    space.register_limits_by_warps.clear();
+    bind_registers(program, space, limits, program.matrix.buckets);
+    return true;
+}
+
+std::string
+fit_launch(
+    KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    const machine::Target& target,
+    bool prelude,
+    std::string_view* adjustment,
+    std::span<const LaunchSample> workload,
+    LaunchSpace* domain,
+    std::size_t lhs_panels,
+    LaunchCache* cache,
+    bool training
+) {
+    if (!has_launch_limits(&target))
+        return {};
+    if (auto issue = launch_issue(program, backend, dtype, semantics, target); !issue.empty())
+        return issue;
     const auto limits = launch_limits(target);
     const auto capacity = occupancy::capacity(limits);
     LaunchSpace derived{};
@@ -442,18 +634,8 @@ fit_launch(
     const auto finish = [&](std::string issue) {
         if (!issue.empty())
             return issue;
-        auto& table = space.register_limits_by_warps;
         const auto& buckets = product ? program.matrix.buckets : program.vector_buckets;
-        if (table.empty()) {
-            for (const auto& [bound, block, warps] : buckets) {
-                const int cap = static_cast<int>(kernels::emitted_register_limit(limits, warps));
-                if (cap != ceiling
-                    && std::ranges::find(table, std::pair{warps, cap}) == table.end())
-                    table.emplace_back(warps, cap);
-            }
-        }
-        program.register_limit = space.max_registers_per_thread;
-        program.register_limits_by_warps = table;
+        bind_registers(program, space, limits, buckets);
         if (!product && program.family != KernelFamily::Pointwise) {
             const auto capture = [&](std::size_t width, std::size_t rows) {
                 if (!width
