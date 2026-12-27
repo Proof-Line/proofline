@@ -224,6 +224,7 @@ def test_target_exclusivity_in_schemas_and_calls(
     patch: Path = tmp_path / "ambiguous.patch"
     requests: dict[str, Report] = {
         "compile": {"target": MODEL, "emit_patch": str(patch)},
+        "fit": {"target": "llama3-8b"},
         "optimize": {"target": MODEL, "input_spec": SHAPES},
         "forge": {"action": "launch", "kernel_est_us": 1},
         "schedule": {"family": "gemm"},

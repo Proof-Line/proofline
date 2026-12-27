@@ -48,6 +48,35 @@ def add_physical_target(
     )
 
 
+def add_semantic_bindings(cmd: argparse.ArgumentParser) -> None:
+    """Preserve the same native linkage syntax for source and deployment queries."""
+    cmd.add_argument("--entry", default="", help="Root model or function symbol")
+    cmd.add_argument(
+        "--input",
+        action="append",
+        dest="inputs",
+        metavar="[NAME=]SHAPE[:DTYPE][@DEVICE]",
+        help=(
+            "Bind a tensor input, e.g. x=B,S,512:bf16@cuda:0 or "
+            "lengths=B@cpu. The device describes execution, not the compile host"
+        ),
+    )
+    cmd.add_argument(
+        "--member",
+        action="append",
+        dest="members",
+        metavar="QUALNAME=SHAPE[:DTYPE][@DEVICE]",
+        help="Bind a tensor member, e.g. Layer.W=16,64:fp32@cuda:0 (repeatable)",
+    )
+    cmd.add_argument(
+        "--bind",
+        action="append",
+        dest="bindings",
+        metavar="NAME=VALUE",
+        help="Bind a dimension, e.g. B=8 (repeatable)",
+    )
+
+
 class CommandParser(argparse.ArgumentParser):
     """An option with setting='key' reads defaults.<section>.key if omitted."""
 

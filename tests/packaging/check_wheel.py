@@ -229,6 +229,54 @@ def main() -> None:
         assert target["constraint_revision"] == environment["revision"]
         assert target["bandwidth"] == h100.BW / 2
 
+        # The same two images also support serving queries, even without
+        # the source tree, configuration overlay, PyTorch or a GPU.
+        graph_fit: dict[str, Any] = run_cli(
+            work,
+            "fit",
+            "--from",
+            "ir",
+            "program.json",
+            "--constraints",
+            "env.json",
+            "--entry",
+            "Layer",
+            "--input",
+            "x=B,T,16;u=16,256;d=256,16",
+            "--prompt-len",
+            "8",
+            "--gen-len",
+            "0",
+        )
+        assert graph_fit["constraint_revision"] == environment["revision"]
+        assert graph_fit["tensor_work"]["tensor_flops"] == 2 * 2 * 8 * 16 * 256
+        image: dict[str, Any] = run_cli(
+            work,
+            "source",
+            "compile",
+            "--from",
+            "llm",
+            "llama3-8b",
+            "-o",
+            "decoder.json",
+        )
+        loaded = proofline.Engine(proofline.load_constraints(work / "env.json"))
+        by_image = loaded.fit(image, num_gpus=2, hourly_usd=1.40)
+        by_file = run_cli(
+            work,
+            "fit",
+            "--from",
+            "ir",
+            "decoder.json",
+            "--constraints",
+            "env.json",
+            "--num-gpus",
+            "2",
+            "--hourly-usd",
+            "1.40",
+        )
+        assert by_image.cli_payload() == by_file
+
         # A real serving report also exercises packaged HTML, CSS and JavaScript.
         html: Path = work / "report.html"
         report: dict[str, Any] = run_cli(

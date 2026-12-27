@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Any, get_args
 
-from proofline.commands.options import add_physical_target
+from proofline.commands.options import add_physical_target, add_semantic_bindings
 from proofline.host.documents import read_json, write_report
 from proofline.source import Backend, CostModel, Dispatch, Objective, _run
 
@@ -153,7 +153,7 @@ def _cmd_source(argv: list[str]) -> None:
     stages: dict[str, str] = {
         "index": "Resolve declarations, aliases, inheritance and skipped classes",
         "extract": "Extract static nn.Module subclasses and original locations",
-        "compile": "Build reusable semantic IR from syntax, a spec or observations",
+        "compile": "Build reusable semantic IR from syntax, a spec, an LLM or observations",
         "link": "Resolve function definitions and list their call sites",
         "analyze": "Evaluate symbolic shape constraints and per-site work",
         "optimize": "Optimize tensor IR and export Python projects or patches",
@@ -168,9 +168,10 @@ def _cmd_source(argv: list[str]) -> None:
         cmd.add_argument(
             "paths",
             nargs="+",
-            type=Path,
             help="Python files or directories"
             if stage in {"index", "extract"}
+            else "Python files, directories, JSON documents or an LLM selector (--from llm)"
+            if stage == "compile"
             else "Python files, directories or --from JSON documents",
         )
         cmd.add_argument("--root", type=Path, help="Import root for qualified symbols")
@@ -191,12 +192,20 @@ def _cmd_source(argv: list[str]) -> None:
         )
         if stage in {"index", "extract"}:
             continue
+        frontends: tuple[str, ...] = ("python", "ir", "spec", "trace")
+        if stage == "compile":
+            frontends += ("llm",)
+            cmd.add_argument(
+                "--online",
+                action="store_true",
+                help="Allow a Hub configuration lookup with --from llm",
+            )
         cmd.add_argument(
             "--from",
             dest="frontend",
-            choices=("python", "ir", "spec", "trace"),
+            choices=frontends,
             default="python",
-            help="Select Python sources, compiled units, a spec or a trace",
+            help="Select the input representation",
         )
         if stage == "compile":
             cmd.add_argument(
@@ -205,31 +214,7 @@ def _cmd_source(argv: list[str]) -> None:
                 help="Also export top-level helper functions",
             )
             continue
-        cmd.add_argument("--entry", default="", help="Root model or function symbol")
-        cmd.add_argument(
-            "--input",
-            action="append",
-            dest="inputs",
-            metavar="[NAME=]SHAPE[:DTYPE][@DEVICE]",
-            help=(
-                "Bind a tensor input, e.g. x=B,S,512:bf16@cuda:0 or "
-                "lengths=B@cpu. The device describes execution, not the compile host"
-            ),
-        )
-        cmd.add_argument(
-            "--member",
-            action="append",
-            dest="members",
-            metavar="QUALNAME=SHAPE[:DTYPE][@DEVICE]",
-            help="Bind a tensor member, e.g. Layer.W=16,64:fp32@cuda:0 (repeatable)",
-        )
-        cmd.add_argument(
-            "--bind",
-            action="append",
-            dest="bindings",
-            metavar="NAME=VALUE",
-            help="Bind a dimension, e.g. B=8 (repeatable)",
-        )
+        add_semantic_bindings(cmd)
         if stage == "optimize":
             _optimization_options(cmd)
     args: argparse.Namespace = parser.parse_args(argv)
@@ -238,18 +223,33 @@ def _cmd_source(argv: list[str]) -> None:
     data: object = options.pop("paths")
     as_json: bool = options.pop("json")
     options["text"] = not (as_json or args.output)
+    online: bool = options.pop("online", False)
     try:
+        if online and frontend != "llm":
+            parser.error("--online applies to --from llm")
         if options.get("profile") is not None:
             profile: object = read_json(args.profile)
             if not isinstance(profile, dict):
                 parser.error(f"{args.profile}: --profile expects a JSON object")
             options["profile"] = profile
-        if frontend != "python":
-            if frontend != "ir" and len(args.paths) != 1:
-                parser.error(f"--from {frontend} reads one JSON document")
-            documents: list[object] = [read_json(path) for path in args.paths]
-            data = documents[0] if len(documents) == 1 else documents
-        result: dict[str, Any] | str = _run(frontend, data, **options)
+        result: dict[str, Any] | str
+        if frontend == "llm":
+            from proofline.serving.ir import compile_serving_ir
+
+            if len(args.paths) != 1 or args.library or args.root:
+                parser.error(
+                    "--from llm expects one model selector; --library and --root apply to Python sources"
+                )
+            result = compile_serving_ir(args.paths[0], online=online)
+            if options["text"]:
+                result = _run("ir", result, **options)
+        else:
+            if frontend != "python":
+                if frontend != "ir" and len(args.paths) != 1:
+                    parser.error(f"--from {frontend} reads one JSON document")
+                documents: list[object] = [read_json(Path(path)) for path in args.paths]
+                data = documents[0] if len(documents) == 1 else documents
+            result = _run(frontend, data, **options)
         if isinstance(result, str):
             sys.stdout.write(result)
             return
