@@ -38,6 +38,47 @@ The client receives `result.content[0].text` as a JSON string on a successful ca
 
 This program requests only compute, so the latency is the work divided by the configured throughput. Add memory and dispatch demands explicitly when modeling those resources. To compare machines in one call, put `"device": ["rpc_device", "h100"]` alongside `inputs` and `stages`. An explicit device affects just this request. The next request inherits the active session defaults again.
 
+## Send a physical environment with a request
+
+`proofline_schedule` (all four families), `proofline_forge` (all four actions),
+`proofline_optimize` and `proofline_compile` accept an inline [Constraint IR](constraint-ir.md).
+Choose one target source:
+
+- `gpu` selects a preset or measured profile on the server.
+- `constraints` carries a complete JSON object from the client. The server
+  uses its rates, effective ISA, allocation limits and format aliases for this
+  call, even when the server's catalog uses the same names differently.
+- Omit both to use the configured default for that operation.
+
+For example, generate this JSON-RPC line on the client and send it after
+initialization. The client can also obtain the same object by parsing
+`proofline constraints --gpu h100 --json` once.
+
+```python
+import json
+import proofline as pl
+
+target = pl.compile_constraints("h100")
+arguments = {
+    "family": "gemm", "dtype": "fp32",
+    "m": 256, "n": 64, "k": 1024,
+    "inspect": [32, 32, 32, 4],
+    "constraints": target.to_dict(),
+}
+print(json.dumps({
+    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+    "params": {"name": "proofline_schedule", "arguments": arguments},
+}, allow_nan=False))
+```
+
+Compare the returned `constraint_revision` with `target.revision()` and
+inspect `domain.slice.stages` for the admissible pipeline depths. Reuse
+the object across queries; shape, backend, search policy and workload
+observations remain request inputs. The server validates the snapshot
+with the same reader as CLI `--constraints`. A path or JSON-encoded string
+in `constraints` produces a tool error. The [cross-frontend examples](../tests/commands/test_mcp_constraints.py)
+compare the reports and compiled patches under conflicting catalogs.
+
 ## Publish optimized source on the server
 
 With the checkout as the server's working directory, submit a trusted

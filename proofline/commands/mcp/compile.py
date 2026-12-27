@@ -10,6 +10,7 @@ from proofline.commands.mcp.arguments import (
     _req_strict_bool,
 )
 from proofline.commands.mcp.numbers import NumericFields
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
 from proofline.commands.mcp.schema import _b, _ns, _s
 from proofline.config import effective_settings
 from proofline.config.export import CHOICES
@@ -33,6 +34,7 @@ def description() -> dict[str, Any]:
                     default=policy["input"],
                 ),
                 "gpu": _ns(default=policy["gpu"]),
+                "constraints": CONSTRAINTS,
                 "dtype": _ns(default=policy["dtype"]),
                 "emit_source": _ns("Destination package directory"),
                 "emit_patch": _ns("Output file for a unified source diff"),
@@ -49,6 +51,7 @@ def description() -> dict[str, Any]:
                 **_NUMBERS.schema(policy),
             },
             "required": ["target"],
+            **EXCLUSIVE_TARGET,
             "anyOf": [{"required": ["emit_source"]}, {"required": ["emit_patch"]}],
             "additionalProperties": False,
         },
@@ -76,7 +79,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         _opt_nonempty_str(args, "input_spec") or policy["input"],
         output=output,
         patch=patch,
-        gpu=_req_nonempty_str(args, "gpu", policy["gpu"]),
+        gpu=selector(args, policy["gpu"]),
         dtype=_opt_nonempty_str(args, "dtype"),
         backend=policy["backend"],
         mode=policy["mode"],

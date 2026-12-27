@@ -10,6 +10,7 @@ from proofline.commands.mcp.arguments import (
     _req_strict_bool,
     _req_strict_int,
 )
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET
 from proofline.commands.mcp.planning import GraphPlan, graph_plan, properties
 from proofline.commands.mcp.schema import _BWD_GATE, _b, _i, _s
 from proofline.compiler.plans.policy import VALID_DEPTHS
@@ -40,6 +41,7 @@ def description() -> dict[str, Any]:
             "type": "object",
             "properties": {
                 **properties(policy),
+                "constraints": CONSTRAINTS,
                 "depth": _s(enum=list(VALID_DEPTHS), default=policy["depth"]),
                 "top_k": _i(1, 20, default=policy["top_k"]),
                 "emit_triton": _b(default=False),
@@ -56,6 +58,7 @@ def description() -> dict[str, Any]:
                 "target_kernel_name": _s("Optional kernel name to bind identity in NCU/SASS reconciliation"),
             },
             "required": ["target", "input_spec"],
+            **EXCLUSIVE_TARGET,
             **_BWD_GATE,
             "additionalProperties": False,
         },

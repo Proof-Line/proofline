@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.commands.mcp.arguments import (
     _materialize_fx_inputs,
@@ -14,6 +14,7 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
 from proofline.commands.mcp.schema import (
     _FORGE_FAM_ENUM,
     _LAUNCH_MODE_ENUM,
@@ -28,12 +29,17 @@ from proofline.commands.mcp.schema import (
 )
 from proofline.config import effective_settings
 
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
+
 
 def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("forge")
     properties: dict[str, Any] = {
         "action": _s(enum=list(_ACTIONS)),
         "gpu": _ns(default=policy["gpu"]),
+        "constraints": CONSTRAINTS,
         "kernel_est_us": _n(0.0),
         "kernel_floor_us": _n(gt=0.0),
         "measured_us": _n(gt=0.0),
@@ -99,6 +105,7 @@ def description() -> dict[str, Any]:
             "type": "object",
             "properties": properties,
             "required": ["action"],
+            **EXCLUSIVE_TARGET,
             "allOf": [
                 _act_branch(
                     "launch",
@@ -106,6 +113,7 @@ def description() -> dict[str, Any]:
                     [
                         "kernel_est_us",
                         "gpu",
+                        "constraints",
                         "num_kernels_in_chain",
                         "static_shapes",
                         "has_host_sync",
@@ -122,6 +130,7 @@ def description() -> dict[str, Any]:
                     [
                         "family",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "backend",
                         "include_launch_wrapper",
@@ -155,6 +164,7 @@ def description() -> dict[str, Any]:
                     [
                         "kernel_floor_us",
                         "gpu",
+                        "constraints",
                         "measured_us",
                         "current_launch_mode",
                         "num_kernels_in_chain",
@@ -179,6 +189,7 @@ def description() -> dict[str, Any]:
                         "target",
                         "input_shape",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "max_rel_error",
                         "fuse_fp8_epilogue",
@@ -193,17 +204,15 @@ def description() -> dict[str, Any]:
     }
 
 
-def _launch(args: dict[str, Any]) -> dict[str, Any]:
+def _launch(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.kernel_forge import plan_launch_strategy
-    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     if "kernel_est_us" not in args:
         raise ValueError("proofline_forge(launch) requires 'kernel_est_us'")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_forge")
     return plan_launch_strategy(
         _req_strict_float(args, "kernel_est_us", 0.0, min_val=0.0),
-        gpu_o,
+        target,
         num_kernels_in_chain=_req_strict_int(args, "num_kernels_in_chain", policy["kernels"], min_val=1),
         static_shapes=_req_strict_bool(args, "static_shapes", True),
         has_host_sync=_req_strict_bool(args, "has_host_sync", False),
@@ -218,16 +227,14 @@ def _launch(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
+def _scaffold(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
-    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     fam = _req_nonempty_str(args, "family")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_forge")
     return synthesize_kernel_scaffold(
         fam,
-        gpu_o,
+        target,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         backend=_req_nonempty_str(args, "backend", policy["backend"]),
         include_launch_wrapper=_req_strict_bool(args, "include_launch_wrapper", True),
@@ -257,14 +264,12 @@ def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _iterate(args: dict[str, Any]) -> dict[str, Any]:
+def _iterate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.compiler.kernel_forge import forge_iterate
-    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     if "kernel_floor_us" not in args:
         raise ValueError("proofline_forge(iterate) requires 'kernel_floor_us'")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_forge")
     for dict_k in ("error_report", "bench_report", "schedule_hint"):
         if dict_k in args and not isinstance(args[dict_k], dict):
             raise ValueError(f"{dict_k} must be an object if provided")
@@ -273,7 +278,7 @@ def _iterate(args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(f"{str_k} must be a non-empty string if provided")
     return forge_iterate(
         _req_strict_float(args, "kernel_floor_us", 1.0, min_val=0.0, exclusive_min=True),
-        gpu_o,
+        target,
         measured_us=_req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True)
         if "measured_us" in args
         else None,
@@ -295,16 +300,12 @@ def _iterate(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _fx_codegen(args: dict[str, Any]) -> dict[str, Any]:
+def _fx_codegen(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
 
-    gpu_o = _parse_single_gpu_spec(
-        _req_nonempty_str(args, "gpu", policy["fx_gpu"]), command="proofline_forge"
-    )
     out_path = _opt_nonempty_str(args, "out_path")
     out_abs: str | None = None
     if out_path is not None:
@@ -316,7 +317,7 @@ def _fx_codegen(args: dict[str, Any]) -> dict[str, Any]:
     rep_fx = lower_fx_module_to_triton(
         mod,
         ex_in,
-        gpu_o,
+        target,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True)
         if "max_rel_error" in args
@@ -334,7 +335,7 @@ def _fx_codegen(args: dict[str, Any]) -> dict[str, Any]:
     return rep_fx
 
 
-_ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+_ACTIONS: dict[str, Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]]] = {
     "launch": _launch,
     "scaffold": _scaffold,
     "iterate": _iterate,
@@ -343,4 +344,7 @@ _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    return _ACTIONS[_req_nonempty_str(args, "action")](args)
+    action: str = _req_nonempty_str(args, "action")
+    key: str = "fx_gpu" if action == "fx_codegen" else "gpu"
+    with device(args, effective_settings("forge")[key], "proofline_forge") as target:
+        return _ACTIONS[action](args, target)

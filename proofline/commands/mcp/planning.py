@@ -11,9 +11,11 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
+from proofline.commands.mcp.physical import device
 from proofline.commands.mcp.schema import _RECOMPUTE_ENUM, _b, _i, _n, _s
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -37,7 +39,7 @@ def properties(policy: dict[str, Any]) -> dict[str, Any]:
 class GraphPlan:
     model: Any
     inputs: Any
-    gpu: GPU
+    gpu: GPU | ConstraintIR
     dtype: str
     eval_mode: bool
     include_backward: bool
@@ -49,14 +51,11 @@ class GraphPlan:
 def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> GraphPlan:
     """Validate all policy dependencies before importing the user model."""
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.graph.meter import _parse_dtype
 
     target: str = _req_nonempty_str(args, "target")
     input_spec: str = _req_nonempty_str(args, "input_spec")
-    gpu_spec: str = _req_nonempty_str(args, "gpu", policy["gpu"])
     dtype: str = _req_nonempty_str(args, "dtype", policy["dtype"])
-    _parse_dtype(dtype)
     include_backward: bool = _req_strict_bool(args, "include_backward", False)
     eval_mode: bool = _req_strict_bool(args, "eval_mode", not include_backward)
     if not include_backward and ("recompute_policy" in args or "memory_budget_mb" in args):
@@ -70,10 +69,11 @@ def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> Gr
         else None
     )
     max_regs: int = _req_strict_int(args, "max_regs_per_thread", policy["max_regs"], min_val=1, max_val=255)
-    gpu: GPU = _parse_single_gpu_spec(gpu_spec, command=command)
-    inputs: Any = parse_input_spec(input_spec, default_dtype=dtype)
-    model: Any
-    _, model = _instantiate_model(target, meta_init=True)
+    with device(args, policy["gpu"], command) as gpu:
+        _parse_dtype(dtype)
+        inputs: Any = parse_input_spec(input_spec, default_dtype=dtype)
+        model: Any
+        _, model = _instantiate_model(target, meta_init=True)
     return GraphPlan(
         model=model,
         inputs=inputs,

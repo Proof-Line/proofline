@@ -10,9 +10,15 @@ from proofline.commands.mcp.arguments import (
     _req_strict_bool,
 )
 from proofline.commands.mcp.numbers import NumericFields
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
 from proofline.commands.mcp.schema import _b, _i, _ns, _s
 from proofline.config import effective_settings
-from proofline.scheduling.policies import GEMM_MODES, DotBackend, GemmBackend, RowLowering
+from proofline.scheduling.policies import (
+    GEMM_MODES,
+    DotBackend,
+    GemmBackend,
+    RowLowering,
+)
 
 _COMMON: NumericFields = NumericFields("schedule", "top_k", max_regs_per_thread="max_regs")
 _FAMILIES: dict[str, NumericFields] = {
@@ -47,6 +53,7 @@ def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("schedule")
     common: dict[str, Any] = {
         "gpu": _s(default=policy["gpu"]),
+        "constraints": CONSTRAINTS,
         "dtype": _s(default=policy["dtype"]),
         **_COMMON.schema(policy),
     }
@@ -65,6 +72,7 @@ def description() -> dict[str, Any]:
                 **extra_props,
             },
             "required": ["family"],
+            **EXCLUSIVE_TARGET,
             "additionalProperties": False,
         }
 
@@ -124,11 +132,9 @@ def description() -> dict[str, Any]:
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.commands.verbs.schedule import solve_schedule
-    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("schedule")
     family: str = _req_nonempty_str(args, "family")
-    gpu_spec: str = _req_nonempty_str(args, "gpu", policy["gpu"])
 
     if family not in _FAMILIES:
         raise ValueError(f"Unknown schedule family {family!r}")
@@ -168,9 +174,10 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
             lowering=_req_nonempty_str(args, "lowering", "any"),
             op_kind=_req_nonempty_str(args, "op_kind", policy["op"]),
         )
-    return solve_schedule(
-        family,
-        device=_parse_single_gpu_spec(gpu_spec, command="proofline_schedule"),
-        kwargs=kwargs,
-        use_z3=_req_strict_bool(args, "use_z3", False),
-    )
+    with device(args, policy["gpu"], "proofline_schedule") as target:
+        return solve_schedule(
+            family,
+            device=target,
+            kwargs=kwargs,
+            use_z3=_req_strict_bool(args, "use_z3", False),
+        )
