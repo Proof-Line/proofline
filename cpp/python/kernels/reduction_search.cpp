@@ -1,4 +1,5 @@
 #include "proofline/kernels/reduction_search.hpp"
+#include "proofline/kernels/codegen.hpp"
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -7,6 +8,14 @@ namespace py = pybind11;
 
 namespace {
 using namespace proofline::kernels;
+
+template <typename Count>
+std::vector<Count>
+axis(py::handle value) {
+    if (py::isinstance<py::str>(value) && value.cast<std::string>() == "derive")
+        return {};
+    return value.cast<std::vector<Count>>();
+}
 
 RowPattern
 pattern(const std::string& value) {
@@ -30,10 +39,14 @@ request(
     double element_bytes,
     double l2_bytes,
     occupancy::Count register_limit,
-    std::size_t top_k
+    std::size_t top_k,
+    const std::string& lowering,
+    const std::string& dtype
 ) {
     using Count = nongemm::Count;
     using Size = occupancy::Count;
+    if (lowering != "any" && lowering != "streaming")
+        throw py::value_error("unknown reduction lowering: " + lowering);
     return {
         element_bytes,
         machine,
@@ -45,9 +58,9 @@ request(
          operation.attr("alu_per_element").cast<double>(),
          operation.attr("parameter_vectors").cast<double>(),
          operation.attr("saved_vectors").cast<double>()},
-        {policy.attr("threads").cast<std::vector<Size>>(),
+        {axis<Size>(policy.attr("threads")),
          policy.attr("split_min_width").cast<Count>(),
-         policy.attr("splits").cast<std::vector<Count>>(),
+         axis<Count>(policy.attr("splits")),
          policy.attr("register_reserve").cast<Size>(),
          policy.attr("shared_reserve").cast<Size>(),
          policy.attr("online_reserve").cast<Size>(),
@@ -57,7 +70,10 @@ request(
          policy.attr("narrow_bandwidth_fraction").cast<double>(),
          policy.attr("bandwidth_floor_fraction").cast<double>(),
          policy.attr("cache_fraction").cast<double>(),
-         policy.attr("cache_traffic_fraction").cast<double>()}
+         policy.attr("cache_traffic_fraction").cast<double>(),
+         py::getattr(policy, "scratch_floor_bytes", py::int_(0)).cast<Count>()},
+        lowering == "streaming" ? RowLowering::streaming : RowLowering::any,
+        emitted_element_bytes(dtype)
     };
 }
 } // namespace
@@ -76,6 +92,7 @@ bind_reduction_search(py::module_& m) {
         .def_readonly("split", &Row::split)
         .def_readonly("chunk", &Row::chunk)
         .def_readonly("vector", &Row::vector_elements)
+        .def_property_readonly("iteration_elements", &Row::iteration_elements)
         .def_readonly("shared_bytes", &Row::shared_bytes)
         .def_readonly("registers", &Row::registers)
         .def_readonly("reread", &Row::reread)
@@ -89,6 +106,18 @@ bind_reduction_search(py::module_& m) {
             return occupancy::primary_limiter(limits, x.occupancy);
         });
     py::class_<Plan>(m, "Plan")
+        .def_property_readonly(
+            "domain",
+            [](const Plan& p) {
+                const ReductionDomain& d = p.domain;
+                py::dict result;
+                result["threads"] = d.threads;
+                result["splits"] = d.splits;
+                result["shared_bytes_per_cta"] = d.capacity.shared_bytes;
+                result["max_warps_per_cta"] = d.capacity.warps;
+                return result;
+            }
+        )
         .def_readonly("ranked", &Plan::ranked)
         .def_readonly("winners", &Plan::winners)
         .def_readonly("vector", &Plan::vector_elements)
@@ -105,7 +134,21 @@ bind_reduction_search(py::module_& m) {
             return std::pair{p.capacity.register_elements, p.capacity.shared_elements};
         });
     py::class_<ReductionRequest>(m, "Request")
-        .def(py::init(&request))
+        .def(
+            py::init(&request),
+            py::arg("machine"),
+            py::arg("limits"),
+            py::arg("operation"),
+            py::arg("policy"),
+            py::arg("element_bytes"),
+            py::arg("l2_bytes"),
+            py::arg("register_limit"),
+            py::arg("top_k"),
+            py::arg("lowering") = "any",
+            py::arg("dtype") = ""
+        )
+        .def_property_readonly("operand_bytes", &ReductionRequest::operand_bytes)
+        .def("partitions", &reduction_partitions, py::call_guard<py::gil_scoped_release>())
         .def(
             "search",
             [](const ReductionRequest& r, nongemm::Count rows, nongemm::Count width) {

@@ -39,4 +39,43 @@ main() {
         (void)schedule_reduction(request, 4, width);
         assert(false);
     } catch (const std::invalid_argument&) {}
+
+    // Three processors, one resident block each. A warp shuffle requires
+    // no user shared bytes; the block reservation consumes the entire SM.
+    request.operation = {RowPattern::normalized, 5, 1, 0};
+    request.policy.threads.clear();
+    request.policy.splits.clear();
+    request.policy.split_min_width = 1;
+    request.machine.processors = 3;
+    request.limits.max_threads = 32;
+    request.limits.smem_per_sm = 1024;
+    request.register_limit = 36;
+    request.top_k = 64;
+    const ReductionPlan narrow = schedule_reduction(request, 1, 64);
+    assert(narrow.domain.threads.size() == 1 && narrow.domain.threads.front() == 32);
+    assert(narrow.domain.capacity.shared_bytes == 0 && !narrow.winners[1]);
+    assert(narrow.domain.splits.size() == 3 && narrow.domain.splits.back() == 3);
+    // One register-resident row, two streaming widths, two scalar cuts.
+    assert(narrow.attempted == 5 && narrow.feasible == 5);
+    assert(narrow.capacity.register_elements == (36 - 28) * 32);
+    request.limits.smem_per_sm = 2048;
+    const ReductionPlan twice = schedule_reduction(request, 1, 64);
+    assert(twice.domain.splits.size() == 6 && twice.feasible == 8);
+    // Align cuts to the actual scalar instruction: aligning to the row's
+    // maximum 8-wide instruction would strand an empty fifth block.
+    const auto five = std::ranges::find(twice.ranked, 5, &ReductionSchedule::split);
+    assert(five != twice.ranked.end() && five->vector_elements == 1 && five->chunk == 13);
+    const ReductionGrid projected{1, 64, 64, 8, {{2, 32, 1, {1, 32, 1, 0, 1}, 2. / 3}}};
+    assert(schedule_reduction(request, projected).feasible == 1);
+    request.lowering = RowLowering::streaming;
+    assert(schedule_reduction(request, projected).feasible == 0);
+
+    // A one-byte traffic hypothesis leaves the BF16 pointer ABI intact.
+    request.element_bytes = 1.;
+    request.pointer_bytes = 2;
+    const ReductionPlan emitted = schedule_reduction(request, 2, 64);
+    assert(emitted.vector_elements == 8 && emitted.traffic == 5 * 64);
+    request.lowering = RowLowering::any;
+    const ReductionPlan analytical = schedule_reduction(request, 2, 64);
+    assert(analytical.vector_elements == 16 && analytical.traffic == emitted.traffic);
 }

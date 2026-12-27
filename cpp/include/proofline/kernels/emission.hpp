@@ -20,7 +20,7 @@ cuda_row_shared_bytes(KernelFamily family, std::size_t width) {
 }
 
 [[nodiscard]] constexpr std::size_t
-triton_row_shared_bytes(int warps) {
+triton_row_shared_bytes(occupancy::Count warps) {
     return warps > 1 ? sizeof(float) * warps : 0;
 }
 

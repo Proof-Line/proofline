@@ -5,6 +5,7 @@
 #include <map>
 #include <optional>
 #include <string_view>
+#include <utility>
 
 namespace proofline::kernels {
 
@@ -18,6 +19,8 @@ struct RowOperation {
 };
 
 struct ReductionPolicy {
+    // Empty axes ask the lowering to derive its team and partition geometry.
+    // Nonempty axes preserve the caller's order, including for exact cost ties.
     std::vector<occupancy::Count> threads;
     nongemm::Count split_min_width;
     std::vector<nongemm::Count> splits;
@@ -26,9 +29,15 @@ struct ReductionPolicy {
     nongemm::Count fast_vector_bytes;
     double narrow_bandwidth_fraction, bandwidth_floor_fraction, cache_fraction,
         cache_traffic_fraction;
+    nongemm::Count scratch_floor_bytes{};
 };
 
+// Query restriction for a concrete emitter. The streaming scaffold loops
+// over one vector tile at a time and owns a complete row in one CTA.
+enum class RowLowering { any, streaming };
+
 struct ReductionRequest {
+    // Calibrated bytes per element for traffic and analytical studies.
     double element_bytes;
     nongemm::Machine machine;
     occupancy::Limits limits;
@@ -37,6 +46,17 @@ struct ReductionRequest {
     std::size_t top_k;
     RowOperation operation;
     ReductionPolicy policy;
+    RowLowering lowering{RowLowering::any};
+    // A concrete streaming emitter may have a fixed pointer ABI even
+    // when the traffic model asks about compressed or padded elements.
+    nongemm::Count pointer_bytes{};
+
+    [[nodiscard]] double
+    operand_bytes() const noexcept {
+        return lowering == RowLowering::streaming && pointer_bytes
+                   ? static_cast<double>(pointer_bytes)
+                   : element_bytes;
+    }
 };
 
 // A host with arbitrary-precision shapes may project indivisible tasks before
@@ -45,6 +65,8 @@ struct ReductionRequest {
 struct ReductionShard {
     nongemm::Count split;
     std::optional<nongemm::Count> chunk;
+    // Derived split rows use exactly this load width to align their cuts.
+    // Explicit partitions and whole rows allow all its narrower variants.
     nongemm::Count vector;
     nongemm::WaveShape geometry;
     double parallel;
@@ -69,6 +91,17 @@ struct ReductionSchedule {
     occupancy::Result occupancy;
     bool reread, cache_hit;
     nongemm::Duration cost;
+
+    // Binary iteration extent for a streaming Triton program.
+    [[nodiscard]] nongemm::Count iteration_elements() const;
+};
+
+struct ReductionDomain {
+    occupancy::Capacity capacity{};
+    // Projections of the admitted domain, not a Cartesian product. A split
+    // is bounded by the residency of its particular team and vector width.
+    std::vector<occupancy::Count> threads;
+    std::vector<nongemm::Count> splits;
 };
 
 struct ReductionPlan {
@@ -81,7 +114,17 @@ struct ReductionPlan {
     std::vector<ReductionSchedule> ranked;
     // Winners in RowStrategy order, independent of display limit.
     std::array<std::optional<ReductionSchedule>, 4> winners;
+    ReductionDomain domain{};
 };
+
+// (Shard count, load width) before projecting indivisible wave populations.
+// Wide-integer hosts may saturate rows and width at UINT64_MAX here.
+[[nodiscard]] std::vector<std::pair<nongemm::Count, nongemm::Count>> reduction_partitions(
+    const ReductionRequest& request,
+    nongemm::Count rows,
+    nongemm::Count width,
+    nongemm::Count vector
+);
 
 [[nodiscard]] ReductionPlan
 schedule_reduction(const ReductionRequest& request, nongemm::Count rows, nongemm::Count width);

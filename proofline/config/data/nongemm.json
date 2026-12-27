@@ -42,9 +42,10 @@
   },
   "reduction": {
     "kind": "reduction",
-    "threads": [64, 128, 256, 512, 1024],
-    "split_min_width": 2048,
-    "splits": [1, 2, 4, 8],
+    "threads": "derive",
+    "split_min_width": 1,
+    "splits": "derive",
+    "scratch_floor_bytes": 0,
     "register_reserve": 28,
     "shared_reserve": 36,
     "online_reserve": 36,
@@ -64,6 +65,13 @@
     "warps": [4, 8],
     "async_stages": [2, 3, 4],
     "sync_stages": [1, 2]
+  },
+  "reduction_legacy": {
+    "extends": "reduction",
+    "split_min_width": 2048,
+    "scratch_floor_bytes": 8,
+    "threads": [64, 128, 256, 512, 1024],
+    "splits": [1, 2, 4, 8]
   },
   "rmsnorm": {
     "kind": "row",

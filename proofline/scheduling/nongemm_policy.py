@@ -75,6 +75,7 @@ class Reduction:
     bandwidth_floor_fraction: float
     cache_fraction: float
     cache_traffic_fraction: float
+    scratch_floor_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,9 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
     fields: dict[str, Any] = get_type_hints(schema)
     values: dict[str, Any] = {}
     row = {name: val for name, val in row.items() if name != "kind"}
+    if schema is Reduction:
+        # Older standalone policies predate the optional exchange floor.
+        row = {"scratch_floor_bytes": Reduction.scratch_floor_bytes, **row}
     if row.keys() != fields.keys():
         raise ValueError(f"Unexpected or missing nongemm.{key} fields: {sorted(row.keys() ^ fields.keys())}")
     name: str
@@ -125,7 +129,7 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
                 raise ValueError(f"{path} requires a nonempty axis of positive integers")
             values[name] = tuple(dict.fromkeys(value))
         elif fields[name] is int:
-            minimum: int = 0 if name.endswith(("_reserve", "_barrier_bytes", "_vectors")) else 1
+            minimum: int = 0 if name.endswith(("_reserve", "_barrier_bytes", "_vectors", "_floor_bytes")) else 1
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{path} requires an integer >= {minimum}")
             values[name] = value

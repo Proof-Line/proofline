@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <numeric>
 #include <stdexcept>
 
 namespace proofline::nongemm {
@@ -66,39 +65,43 @@ capacity(
         || !(bytes_per_element > 0)
         || !(scratch >= 0))
         throw std::invalid_argument("invalid row capacity inputs");
-    const auto largest = [](Size hi, const auto& admitted) {
-        Size lo = 0;
-        while (lo < hi) {
-            const Size mid = std::midpoint(hi, lo);
-            if (admitted(mid))
-                lo = mid;
-            else
-                hi = mid - 1;
-        }
-        return lo;
-    };
-    const Size per_thread = largest(register_limit - reserve, [&](Size n) {
-        return !occupancy::evaluate(limits, {reserve + n, threads, scratch}).infeasible;
-    });
+    // The row query budgets raw registers; the allocator independently
+    // quantizes whole warps, including the final partially populated one.
+    const Size registers =
+        std::min(register_limit, occupancy::register_capacity_for_threads(limits, threads));
+    const Size shared = occupancy::shared_capacity(limits);
+    if (!registers || scratch > limits.smem_per_cta)
+        return {};
+    // Fractional custom caps apply before rounding the allocation. In the
+    // one-byte gap above the integral ceiling, only scratch can fit.
+    if (scratch > shared && occupancy::evaluate(limits, {registers, threads, scratch}).infeasible)
+        return {};
+    const Size per_thread = std::max<Size>(0, registers - reserve);
     if (per_thread > maximum / threads)
         throw std::overflow_error("row register capacity exceeds 64-bit count");
-    const double available =
-        std::max(0., std::floor(limits.smem_per_cta) - scratch) / bytes_per_element;
-    if (available >= static_cast<double>(maximum))
+    // The shared path can always issue scalar loads. Scratch and staged
+    // data share one allocation, with integral bytes for the staged data.
+    if (shared_registers > registers || scratch >= shared)
+        return {per_thread * threads, 0};
+    double payload = std::floor(shared - scratch);
+    // Fractional custom CTA caps apply before SM rounding. At the single
+    // boundary byte, the rounded SM allocation decides which side wins.
+    if (scratch != std::floor(scratch)
+        && scratch + payload + 1 <= limits.smem_per_cta
+        && !occupancy::evaluate(limits, {shared_registers, threads, scratch + payload + 1})
+                .infeasible)
+        ++payload;
+    const double elements = payload / bytes_per_element;
+    if (elements >= static_cast<double>(maximum))
         throw std::overflow_error("row shared capacity exceeds 64-bit count");
-    // All legal vector widths include scalar loads. The minimum register
-    // request dominates the others for this capacity question.
-    const Size shared =
-        shared_registers > register_limit ? 0 : largest(static_cast<Size>(available), [&](Size n) {
-            return !occupancy::evaluate(
-                        limits,
-                        {shared_registers,
-                         threads,
-                         scratch + std::ceil(static_cast<double>(n) * bytes_per_element)}
-            )
-                        .infeasible;
-        });
-    return {per_thread * threads, shared};
+    Size staged = static_cast<Size>(elements);
+    // For non-binary storage prices the quotient and the forward product
+    // can round in opposite directions at an integral element boundary.
+    if (staged * bytes_per_element > payload)
+        --staged;
+    else if ((staged + 1) * bytes_per_element <= payload)
+        ++staged;
+    return {per_thread * threads, staged};
 }
 
 std::optional<LowerBound>

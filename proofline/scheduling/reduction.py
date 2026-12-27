@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Literal
 
 from proofline._native import nongemm, occupancy, reduction_search
 from proofline._utils import ceil_div as _ceil_div
@@ -29,7 +29,9 @@ from proofline.scheduling.nongemm_policy import (
     resolve_policy,
     resolve_row_operation,
 )
-from proofline.scheduling.nongemm_policy import row_operations as row_operations  # noqa: PLC0414
+from proofline.scheduling.nongemm_policy import (
+    row_operations as row_operations,  # noqa: PLC0414
+)
 
 
 def _persistent_reg_elems_per_thread(
@@ -78,7 +80,10 @@ def _compute_occupancy_verified_capacity_limits(
     max_shared: int = 0
     threads: int
     for threads in thread_opts:
-        scratch: int = (threads // warp_size) * 8
+        scratch: int = max(
+            policy.scratch_floor_bytes,
+            (threads // warp_size) * 8 if threads > warp_size else 0,
+        )
         regs, shared = nongemm.capacity(
             limits,
             threads,
@@ -104,8 +109,9 @@ def solve_fused_reduction_schedule(
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str | None = None,
+    lowering: Literal["any", "streaming"] = "any",
 ) -> dict[str, Any]:
-    """Solve persistent-register vs persistent-SMEM vs looped vs split-row schedules with sound data dependencies."""
+    """Solve row schedules; 'streaming' restricts to Forge's single-CTA loop."""
     defaults: ScheduleDefaults = ScheduleDefaults()
     op: str = defaults.values["op"] if op_kind is INHERIT else op_kind
     n_rows: int = defaults.count("rows", num_rows, "num_rows")
@@ -140,6 +146,7 @@ def solve_fused_reduction_schedule(
         top_k_i,
         max_regs_i,
         tgt_str,
+        lowering,
     )
 
 
@@ -152,9 +159,8 @@ def _wide_projection(
     width: int,
     element: int,
     sms: int,
-    policy: Reduction,
     paired: bool,
-) -> tuple[reduction_search.Plan, dict[int, int]]:
+) -> tuple[reduction_search.Plan, dict[tuple[int, int], int]]:
     """Preserve indivisible tasks for symbolic extents wider than native integers."""
     from proofline.scheduling.layout_analyzer import max_legal_vector_width
 
@@ -162,18 +168,19 @@ def _wide_projection(
     vector: int = max_legal_vector_width((rows, width), (width, 1), element)[
         "max_vec_elems"
     ]
-    chunks: dict[int, int] = {}
+    chunks: dict[tuple[int, int], int] = {}
     shards: list[tuple[int, int | None, int, nongemm.WaveShape, float]] = []
     split: int
-    for split in policy.splits:
-        if split > 1 and (rows >= sms or width < policy.split_min_width):
-            continue
+    load: int
+    for split, load in request.partitions(
+        min(rows, _U64_MAX), min(width, _U64_MAX), vector
+    ):
         chunk: int = _ceil_div(width, split)
         if split > 1:
             # At this scale an aligned shard is always smaller than the full row.
-            align: int = math.lcm(vector, 2) if paired else vector
+            align: int = math.lcm(load, 2) if paired else load
             chunk = _ceil_div(chunk, align) * align
-        chunks[split] = chunk
+        chunks[split, load] = chunk
         full: int = min(split, width // chunk)
         tail: int = width - full * chunk
         active: int = full + int(tail > 0 and full < split)
@@ -189,7 +196,7 @@ def _wide_projection(
             (
                 split,
                 chunk if chunk <= _U64_MAX else None,
-                vector,
+                load,
                 geometry,
                 max(1e-6, efficiency),
             )
@@ -209,17 +216,13 @@ def _solve_fused_reduction_schedule_impl(
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
+    lowering: Literal["any", "streaming"] = "any",
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()
     limits: occupancy.Limits = ir.limits
     dk: str = ir.canonical_format(spelling)
     b_elem: float = _safe_float(ir.profile.storage_bytes(dk), "b_elem")
-    b_elem_i: int = round(b_elem)
-    if b_elem < 1.0:
-        raise ValueError(
-            f"Sub-byte packed reduction dtype ({dk}) is not supported directly."
-        )
     n_sm, _f_tc, f_fp32, f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
 
     is_scalar_out: bool = operation.pattern == "scalar_loss"
@@ -235,15 +238,21 @@ def _solve_fused_reduction_schedule_impl(
         l2_b,
         min(max_regs_i, cap.max_regs_per_thread_hw),
         min(top_k_i, _U64_MAX),
+        lowering,
+        dk,
     )
+    operand_bytes: float = request.operand_bytes
+    if operand_bytes < 1.0:
+        raise ValueError(
+            f"Sub-byte packed reduction dtype ({dk}) is not supported directly."
+        )
+    b_elem_i: int = round(operand_bytes)
     plan: reduction_search.Plan
-    chunks: dict[int, int] = {}
+    chunks: dict[tuple[int, int], int] = {}
     if max(n_rows, h_dim) <= _U64_MAX:
         plan = request.search(n_rows, h_dim)
     else:
-        plan, chunks = _wide_projection(
-            request, n_rows, h_dim, b_elem_i, n_sm, policy, paired
-        )
+        plan, chunks = _wide_projection(request, n_rows, h_dim, b_elem_i, n_sm, paired)
     max_h_persistent_regs, max_h_persistent_smem = plan.capacity
     base_vec_elems: int = plan.vector
     base_vec_bytes: int = base_vec_elems * b_elem_i
@@ -267,8 +276,11 @@ def _solve_fused_reduction_schedule_impl(
         split_r: int = c.split
         regime: str = regime_keys[c.strategy]
         threads: int = c.threads
-        h_chunk: int = c.chunk or chunks[split_r]
         vector: int = c.vector
+        alignment: int = (
+            vector if split_r > 1 and policy.splits == "derive" else base_vec_elems
+        )
+        h_chunk: int = c.chunk or chunks[split_r, alignment]
         elems_per_thread: int = _ceil_div(h_chunk, threads * vector) * vector
         cta_count: int = n_rows * split_r
         waves, sm_wave_eff = _sm_load_balance_eff(cta_count, n_sm)
@@ -293,6 +305,11 @@ def _solve_fused_reduction_schedule_impl(
             "chunk_hidden_dim": h_chunk,
             "vector_load_bytes": vector * b_elem_i,
             "vector_elems": vector,
+            **(
+                {"iteration_elements": c.iteration_elements}
+                if lowering == "streaming"
+                else {}
+            ),
             "elems_per_thread": elems_per_thread,
             "resident_elems_per_thread": elems_per_thread
             if regime == "persistent_register"
@@ -336,10 +353,24 @@ def _solve_fused_reduction_schedule_impl(
         "device": dev.name,
         "constraint_revision": ir.revision(),
         "arch": cap.arch,
+        "domain": {
+            "lowering": lowering,
+            "derived": [
+                axis
+                for axis in ("threads", "splits")
+                if getattr(policy, axis) == "derive"
+            ],
+            **plan.domain,
+        },
         "problem": {
             "num_rows": n_rows,
             "hidden_dim": h_dim,
             "dtype": dk,
+            **(
+                {"operand_bytes": operand_bytes, "traffic_operand_bytes": b_elem}
+                if lowering == "streaming"
+                else {}
+            ),
             "max_legal_vector_bytes": base_vec_bytes,
             "max_legal_vector_elems": base_vec_elems,
             "rope_pairing_layout": "adjacent_pairs_2i_2i_plus_1" if paired else None,

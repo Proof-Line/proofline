@@ -17,6 +17,18 @@ namespace proofline::kernels {
     std::string_view operation = {},
     std::string_view dtype = {}
 );
+[[nodiscard]] ReductionRequest builtin_reduction(
+    const resources::ConstraintIR& constraints,
+    std::string_view operation,
+    std::string_view dtype,
+    nongemm::AxisPolicy policy
+);
+[[nodiscard]] ReductionRequest builtin_reduction(
+    const resources::ResourceProfile& target,
+    std::string_view operation,
+    std::string_view dtype,
+    nongemm::AxisPolicy policy
+);
 
 [[nodiscard]] ReductionPlan schedule_reduction(
     const resources::ConstraintIR& constraints,

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import Literal
 
 from proofline.scheduling.nongemm_policy import Reduction, RowOperation
 
@@ -11,6 +12,7 @@ class Schedule:
     split: int
     chunk: int | None
     vector: int
+    iteration_elements: int
     shared_bytes: float
     registers: int
     reread: bool
@@ -23,6 +25,7 @@ class Schedule:
     def limiter(self, limits: Limits, /) -> str: ...
 
 class Plan:
+    domain: dict[str, int | list[int]]
     ranked: Sequence[Schedule]
     winners: Sequence[Schedule | None]
     vector: int
@@ -38,6 +41,7 @@ class Plan:
     capacity: tuple[int, int]
 
 class Request:
+    operand_bytes: float
     def __init__(
         self,
         machine: Machine,
@@ -48,9 +52,14 @@ class Request:
         l2_bytes: float,
         register_limit: int,
         top_k: int,
+        lowering: Literal["any", "streaming"] = "any",
+        dtype: str = "",
         /,
     ) -> None: ...
     def search(self, rows: int, width: int, /) -> Plan: ...
+    def partitions(
+        self, rows: int, width: int, vector: int, /
+    ) -> Sequence[tuple[int, int]]: ...
     def projected(
         self,
         rows: int,

@@ -1,3 +1,4 @@
+#include <proofline/kernels/codegen.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
 #include <proofline/kernels/reduction_catalog.hpp>
 
@@ -51,8 +52,31 @@ builtin_reduction(
     std::string_view operation,
     std::string_view dtype
 ) {
+    return builtin_reduction(constraints, operation, dtype, nongemm::AxisPolicy::Catalog);
+}
+
+ReductionRequest
+builtin_reduction(
+    const resources::ResourceProfile& target,
+    std::string_view operation,
+    std::string_view dtype,
+    nongemm::AxisPolicy policy
+) {
+    return builtin_reduction(resources::ConstraintIR(target), operation, dtype, policy);
+}
+
+ReductionRequest
+builtin_reduction(
+    const resources::ConstraintIR& constraints,
+    std::string_view operation,
+    std::string_view dtype,
+    nongemm::AxisPolicy policy
+) {
     const KernelTarget hardware = builtin_kernel_target(constraints, dtype);
-    if (hardware.element_bytes < 1.)
+    const nongemm::Count pointer_bytes = emitted_element_bytes(
+        constraints.canonical_format(dtype.empty() ? builtin_kernel_dtype() : dtype)
+    );
+    if (hardware.element_bytes < 1. && !pointer_bytes)
         throw std::invalid_argument("Sub-byte packed reduction dtype is not supported directly");
     return {
         hardware.element_bytes,
@@ -62,7 +86,9 @@ builtin_reduction(
         std::min(default_limit, hardware.limits.max_registers_per_thread),
         default_top_k,
         lookup(operation.empty() ? default_operation : operation),
-        default_policy()
+        policy == nongemm::AxisPolicy::Legacy ? legacy_policy() : default_policy(),
+        RowLowering::any,
+        pointer_bytes
     };
 }
 
