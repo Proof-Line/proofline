@@ -392,6 +392,12 @@ class _Dispatch:
                     if x.is_cuda and torch.cuda.is_current_stream_capturing():
                         self._record("reference:capture")
                         return reference()
+                    if self.backend == "cuda" and self.max_width == self.max_elements:
+                        # The CUDA runtime is linked only into CUDA artifacts.
+                        fits: Callable[..., bool] = globals()["_cuda_row_fits"]
+                        if not fits(x, self._width(tuple(x.shape)), *tile):
+                            self._record("reference:shared_memory")
+                            return reference()
                     result: torch.Tensor = self.launcher(args, *tile)
                 execution: str = self.backend if x.is_cuda else "triton_interpreter"
                 grad_tag: str = (

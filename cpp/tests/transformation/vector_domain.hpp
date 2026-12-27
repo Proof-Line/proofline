@@ -25,7 +25,7 @@ test_vector_domain() {
     // A logical row can exceed both the single-CTA storage limit and
     // the historical one-pass width. Rebuild the demand at both sides
     // of each mode switch, including merged single-warp buckets.
-    constexpr std::size_t widths[] = {17, 33, 960, 1025, 8193, 128256};
+    constexpr std::size_t widths[] = {17, 33, 960, 1025, 8193, 16384, 24000, 30100, 128256};
     const auto verify = [&](Backend backend, int threads, int bytes, KernelFamily family) {
         limits.max_threads = threads;
         limits.smem_per_sm = limits.smem_reservation + bytes;
@@ -50,13 +50,15 @@ test_vector_domain() {
                 const Count scratch = 4 * (data + (warps == 1 ? 0 : warps));
                 const auto demand = kernels::row_resources(backend, family, width, block, warps);
                 assert(demand.streaming == stream);
-                assert(Count(demand.shared_bytes) == scratch && scratch <= 48 * 1024);
+                assert(Count(demand.shared_bytes) == scratch);
+                assert(scratch <= occupancy::capacity(limits).shared_bytes);
                 assert(Count(demand.chunks) == (width + block - 1) / block);
                 const std::size_t passes = cuda && family != KernelFamily::RmsNorm ? 3 : 2;
                 assert(demand.input_passes == (stream ? passes : 1));
                 if (cuda && stream)
                     assert(block == 32 * warps);
-                const auto grant = occupancy::register_capacity(limits, warps);
+                const auto grant =
+                    std::min<Count>(255, occupancy::register_capacity(limits, warps));
                 const auto live =
                     kernels::vector_domain::row_registers(kernel, backend, block, warps, stream);
                 const auto allocation = occupancy::evaluate(
@@ -71,7 +73,7 @@ test_vector_domain() {
     };
     for (Backend backend : {Backend::Cuda, Backend::Triton})
         for (const int threads : {32, 96, 352, 1024})
-            for (const int bytes : {0, 7, 144, 512, 4096, 65536})
+            for (const int bytes : {0, 7, 144, 512, 4096, 65536, 112 * 1024, 228 * 1024})
                 for (KernelFamily family :
                      {KernelFamily::Softmax, KernelFamily::LayerNorm, KernelFamily::RmsNorm})
                     verify(backend, threads, bytes, family);

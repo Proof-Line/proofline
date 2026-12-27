@@ -718,7 +718,7 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     prepare() {
         // Decide the entire region first. Even the final consumer can rule
         // out a schedule; a miss before launch must cost zero GPU work.
-        Strings launches, saved;
+        Strings launches, saved, optins;
         for (std::size_t n = 0; n < calls.size(); ++n) {
             const auto& call = calls[n];
             const auto i = to_string(n);
@@ -743,6 +743,16 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
                 tile = "block" + i + ", warps" + i;
                 py.line(tile + " = " + tile_table(call.site(), domain(call.x())));
             }
+            if (!runtime.triton
+                && call.site().guard.max_width
+                && !call.program.vector_buckets.empty()) {
+                const auto width = call.fixed_width ? to_string(*call.fixed_width)
+                                                    : kernels::emission::row_width_expression(
+                                                          call.program,
+                                                          domain(call.x()).shape
+                                                      );
+                optins.push_back("not _cuda_row_fits(x0, " + width + ", " + tile + ")");
+            }
             auto layout = call.strided ? ", layout" + i : "";
             if (call.live_order())
                 layout += ", out_strides" + i;
@@ -766,6 +776,9 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
         // generated schedule before executing even a library prefix.
         if (runtime.generated)
             compiled_backend();
+        // Check the whole region against the actual device before any
+        // launch, including a library producer preceding a large row.
+        fail_any(optins, "shared_memory");
         for (std::size_t n = 0; n < calls.size(); ++n) {
             py.line(launches[n]);
             complete(n, false);

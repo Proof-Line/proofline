@@ -363,19 +363,21 @@ row_launch(
         training
     );
     const auto limits = launch_limits(target);
-    Count resident{};
+    RowLaunch result{width, block, warps, resources, estimated, 0};
     if (limits.supported) {
-        const auto grant = occupancy::register_capacity(limits, warps);
+        const Count grant = kernels::vector_domain::row_register_grant(limits, warps);
+        result.register_grant = grant;
+        result.registers_for_residency = std::min(grant, estimated);
         if (grant > 0)
-            resident = occupancy::evaluate(
-                           limits,
-                           {std::min(grant, estimated),
-                            warps * limits.warp_size,
-                            double(resources.shared_bytes)}
+            result.resident_ctas = occupancy::evaluate(
+                                       limits,
+                                       {*result.registers_for_residency,
+                                        warps * limits.warp_size,
+                                        double(resources.shared_bytes)}
             )
-                           .resident_ctas;
+                                       .resident_ctas;
     }
-    return {width, block, warps, resources, estimated, resident};
+    return result;
 }
 
 std::string

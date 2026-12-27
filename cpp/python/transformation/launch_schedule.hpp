@@ -51,7 +51,9 @@ launch_schedule(
                 "streaming"_a = demand.streaming,
                 "input_passes"_a = demand.input_passes,
                 "shared_bytes"_a = demand.shared_bytes,
-                "estimated_registers_per_thread"_a = row.estimated_registers_per_thread
+                "estimated_registers_per_thread"_a = row.estimated_registers_per_thread,
+                "register_grant"_a = row.register_grant,
+                "registers_for_residency"_a = row.registers_for_residency
             );
             details["resident_ctas"] = row.resident_ctas ? py::cast(row.resident_ctas) : py::none();
             if (row.row_count) {

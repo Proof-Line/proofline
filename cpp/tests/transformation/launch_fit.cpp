@@ -163,11 +163,38 @@ void
 row_storage() {
     Target target =
         transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
+    KernelProgram row{KernelFamily::Softmax, 1, {}};
+    constexpr LaunchSample resident[] = {{4, 0, 16384}};
+    LaunchSpace space;
+    assert(fit_launch(
+               row,
+               Backend::Cuda,
+               "fp32",
+               "numerical",
+               target,
+               false,
+               nullptr,
+               resident,
+               &space
+    )
+               .empty());
+    const auto& wide_row = space.rows.front();
+    assert(!wide_row.resources.streaming && wide_row.resources.shared_bytes > 48 * 1024);
+    assert(wide_row.resources.shared_bytes == (16384 + wide_row.warps) * sizeof(float));
+    assert(wide_row.resources.shared_bytes <= space.max_shared_bytes);
+    assert(wide_row.register_grant == occupancy::register_capacity(target.limits, wide_row.warps));
+    assert(wide_row.registers_for_residency == wide_row.estimated_registers_per_thread);
+    const auto pressure = transformation::row_launch(row, Backend::Triton, target, 4096, 4096, 1);
+    assert(pressure.estimated_registers_per_thread > 255);
+    assert(pressure.register_grant == 255 && pressure.registers_for_residency == 255);
+    const auto open_row = transformation::row_launch(row, Backend::Triton, {}, 4096, 4096, 1);
+    assert(!open_row.register_grant && !open_row.registers_for_residency);
+
     target.limits.smem_per_cta = (37 + 2) * sizeof(float);
     target.limits.max_threads = 64;
-    KernelProgram row{KernelFamily::Softmax, 1, {}};
+    row = KernelProgram{KernelFamily::Softmax, 1, {}};
     constexpr LaunchSample workload[] = {{4, 0, 37}, {4, 0, 38}, {4, 0, 128257}};
-    LaunchSpace space;
+    space = {};
     assert(fit_launch(
                row,
                Backend::Cuda,

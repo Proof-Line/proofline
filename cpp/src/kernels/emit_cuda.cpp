@@ -360,12 +360,9 @@ reduction(
         region.setup += "    chunk: int = block if "
                         + width
                         + " > block else 0\n"
-                          "    resident: int = 0 if chunk or "
+                          "    scratch: int = _cuda_row_scratch("
                         + width
-                        + " <= 32 else "
-                        + width
-                        + "\n"
-                          "    scratch: int = 4 * (resident + (warps if warps > 1 else 0))\n";
+                        + ", block, warps)\n";
         region.arguments += ", tile=chunk, shared_bytes=scratch";
     } else if (!fixed_width)
         region.arguments += ", shared_bytes=width * 4";

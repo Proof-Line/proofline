@@ -82,6 +82,11 @@ row_pressure(const KernelProgram& program, bool training = false) {
 }
 
 [[nodiscard]] inline Count
+row_register_grant(const occupancy::Limits& limits, Count warps) {
+    return std::min(occupancy::register_capacity(limits, warps), cuda_register_ceiling);
+}
+
+[[nodiscard]] inline Count
 row_registers(
     const KernelProgram& program,
     Backend backend,
@@ -110,15 +115,22 @@ derive_rows(
     constexpr int lanes = 32;
     const bool cuda = backend == Backend::Cuda;
     const occupancy::Capacity capacity = occupancy::capacity(limits);
-    const Count storage =
-        cuda ? std::min<Count>(48 * 1024, capacity.shared_bytes) : capacity.shared_bytes;
-    const Count partials = std::max<Count>(1, storage / sizeof(float));
+    // The CUDA row payload and reduction partials are both dynamic.
+    // The driver opts this function into the admitted bytes at launch.
+    const Count storage = capacity.shared_bytes;
+    const Count words = std::min<Count>(Guard::max_elements, storage / Count(sizeof(float)));
+    const Count partials = std::max<Count>(1, words);
     const Count teams = std::min<Count>(capacity.warps, lanes);
     const int maximum = static_cast<int>(std::min(teams, partials));
     if (!maximum)
         return {};
     Domain result;
-    if (partials < teams || (cuda && storage < 48 * 1024))
+    if (partials < teams
+        || (cuda
+            && std::ranges::any_of(
+                observations,
+                [&](std::size_t width) { return width > 32 && Count(width) > words; }
+            )))
         result.adjustment = "smem";
     else if (limits.max_threads < lanes * lanes)
         result.adjustment = "thread_hw_limit";
@@ -153,8 +165,7 @@ derive_rows(
         edges.push_back(block);
     };
     for (int w = 1; w <= maximum; w = cuda ? w + 1 : w * 2) {
-        const Count grant =
-            std::min(occupancy::register_capacity(limits, w), cuda_register_ceiling);
+        const Count grant = row_register_grant(limits, w);
         if (grant < cuda_register_floor)
             continue;
         const int threads = lanes * w;
@@ -162,7 +173,7 @@ derive_rows(
             // One shuffle-only warp is always available, even when the
             // SM reservation consumes all storage. A larger team can
             // still stream if its first load would exceed the row budget.
-            const int resident = std::max(32, int(storage / sizeof(float)) - (w > 1 ? w : 0));
+            const int resident = std::max(lanes, int(words) - (w > 1 ? w : 0));
             add(threads, w, grant);
             if (resident > threads)
                 add(resident, w, grant);
@@ -179,7 +190,7 @@ derive_rows(
         return {};
     result.candidates = tiles.size();
     if (cuda)
-        for (Count edge = maximum * lanes * 2; edge <= storage / Count(sizeof(float)); edge *= 2)
+        for (Count edge = maximum * lanes * 2; edge <= words; edge *= 2)
             edges.push_back(edge);
     for (const std::size_t extent : observations)
         if (extent && extent <= Guard::max_elements)
@@ -235,13 +246,27 @@ derive_rows(
             const Count panel =
                 std::min<Count>({width, cuda ? threads : tile.block, state.inflight});
             const double delay = std::max(0., window / (state.resident * panel * inputs) - 1.);
-            const double work = serial * (arithmetic + delay * inputs) * demand.input_passes
-                                + passes * shuffle
-                                + 2 * state.spill * (1. + delay);
+            // A resident CUDA lane stores and reloads one shared value
+            // per pass. LayerNorm also reads the row to form its mean.
+            // In the streaming loop, each compensated sum instead adds
+            // three subtractions (delta and the two error terms). Only
+            // LayerNorm has two sums; Softmax's first reduction is max.
+            const bool centered = program.family == KernelFamily::LayerNorm;
+            const Count lane_ops = !cuda || width <= lanes ? 0
+                                   : demand.streaming      ? 3 * (1 + centered)
+                                                           : 2 * passes + centered;
+            const double work =
+                serial * ((arithmetic + delay * inputs) * demand.input_passes + lane_ops)
+                + passes * shuffle
+                + 2 * state.spill * (1. + delay);
             const Count waves = ceil_div(local, state.resident);
-            const Count issue = ceil_div(state.resident * tile.warps, partitions);
-            const Rank
-                score{double(waves) * issue * loops * work, state.spill, tile.warps, tile.block};
+            const Count active = state.resident * tile.warps;
+            const Count issue = ceil_div(active, partitions);
+            // CUDA's serial accumulation and shared reads form dependent
+            // chains. Other ready warps hide those stalls, just as on the
+            // pointwise path. Triton instead holds a vector per lane.
+            const double rounds = double(waves) * issue * loops / (cuda ? active : 1);
+            const Rank score{rounds * work, state.spill, tile.warps, tile.block};
             if (!block || score < best) {
                 best = score;
                 block = tile.block;

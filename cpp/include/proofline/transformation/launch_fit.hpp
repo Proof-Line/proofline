@@ -30,6 +30,7 @@ struct RowLaunch {
     occupancy::Count estimated_registers_per_thread, resident_ctas;
     std::size_t row_count{};
     double requested_bytes{};
+    std::optional<occupancy::Count> register_grant{}, registers_for_residency{};
 };
 
 // The forward kernel requests data inputs on each scan, and affine

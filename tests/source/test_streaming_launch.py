@@ -27,6 +27,8 @@ def _publish(
     dispatch: str = "static",
     *,
     training: bool = False,
+    target: ConstraintIR | None = None,
+    rows: int = 2,
 ) -> tuple[Path, Record]:
     source: Path = folder / "input" / "net.py"
     source.parent.mkdir(parents=True)
@@ -39,7 +41,7 @@ def _publish(
         encoding="utf-8",
     )
     model: Record = compile_files(source)
-    target: ConstraintIR = compile_constraints(
+    target = target or compile_constraints(
         "h100",
         config={
             "catalogs": {
@@ -54,7 +56,7 @@ def _publish(
         project_root=source.parent,
         entry="Gate",
         stage="optimize",
-        inputs={"x": [2, *suffix], "r": [2, *suffix], "w": suffix, "b": suffix},
+        inputs={"x": [rows, *suffix], "r": [rows, *suffix], "w": suffix, "b": suffix},
         backend=backend,
         dispatch=dispatch,
         training=training,
@@ -75,6 +77,183 @@ def _publish(
         a["launches"] for a in choice["alternatives"] if a["name"] == "fuse"
     )
     return output / "net.py", launch["schedule"]
+
+
+@pytest.mark.parametrize("limit", [24, 255])
+def test_cuda_resident_rows_use_the_target_shared_and_register_grants(
+    tmp_path: Path, limit: int
+) -> None:
+    target: ConstraintIR = compile_constraints(
+        "a10g",
+        config={
+            "catalogs": {"architectures": {"sm86": {"max_regs_per_thread_hw": limit}}}
+        },
+    )
+    _, schedule = _publish(
+        tmp_path, "torch.softmax(x+r, dim=-1)", [14336], "cuda", target=target
+    )
+    row: Record = schedule["row"]
+    assert row["register_grant"] == target.register_capacity(row["warps"])
+    assert row["registers_for_residency"] == min(
+        row["estimated_registers_per_thread"], row["register_grant"]
+    )
+    if limit == 24:
+        assert row["register_grant"] == 24 < row["estimated_registers_per_thread"]
+    assert row["input_passes"] == 1 and not row["streaming"]
+    assert 48 * 1024 < row["shared_bytes"] <= schedule["domain"]["max_shared_bytes"]
+
+
+def test_cuda_concurrency_can_favor_streaming_even_when_the_payload_fits(
+    tmp_path: Path,
+) -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100",
+        config={"catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 256}}}},
+    )
+    schedules: list[Record] = []
+    for rows in (4, 1024):
+        _, schedule = _publish(
+            tmp_path / str(rows),
+            "F.rms_norm(x + r, x.shape[-1:], w, 1e-5)",
+            [16384],
+            "cuda",
+            rows=rows,
+            target=target,
+        )
+        schedules.append(schedule)
+    resident, streamed = (schedule["row"] for schedule in schedules)
+    assert (
+        48 * 1024
+        < resident["shared_bytes"]
+        <= schedules[1]["domain"]["max_shared_bytes"]
+    )
+    assert resident["input_passes"] == 1 and streamed["input_passes"] == 2
+    assert streamed["resident_ctas"] > resident["resident_ctas"]
+    assert streamed["shared_bytes"] < resident["shared_bytes"]
+
+
+def _cuda_softmax(
+    tmp_path: Path, dispatch: str, target: ConstraintIR, width: int
+) -> tuple[Any, Any]:
+    torch: Any = pytest.importorskip("torch")
+    if dispatch == "live":
+        from proofline.compiler.specialization import Lowered, lower_regions
+
+        shape: tuple[int, int] = (2, width)
+        program: Lowered = lower_regions(
+            "import torch\n"
+            "class Gate(torch.nn.Module):\n"
+            "    def forward(self, x, r):\n"
+            "        return torch.softmax(x+r, dim=-1)\n",
+            "Gate",
+            torch.nn.Module(),
+            (torch.empty(shape), torch.empty(shape)),
+            target=target,
+            backend="cuda",
+            specialize="aot",
+            dynamic=True,
+            mode="inference",
+            semantics="numerical",
+            profile={"shapes": [{"shape": shape, "reference_us": 100, "kernel_us": 1}]},
+        )
+        (decision,) = program.decisions
+        assert decision["status"] == "applied"
+        file: Path = tmp_path / "live.py"
+        file.write_text(program.source, encoding="utf-8")
+        ((name, helper),) = program.helpers.items()
+        (tmp_path / name).write_text(helper, encoding="utf-8")
+        runtime_name: str = Path(name).stem
+    else:
+        file, _ = _publish(
+            tmp_path,
+            "torch.softmax(x+r, dim=-1)",
+            ["N"],
+            "cuda",
+            dispatch,
+            target=target,
+        )
+        runtime_name = "_proofline_gpu"
+    scope: Record = runpy.run_path(str(file))
+    model: Any = scope["Gate"]().eval()
+
+    def invoke(x: Any, r: Any) -> Any:
+        return model(x, r) if dispatch == "live" else model(x, r, None, None)
+
+    return invoke, scope[runtime_name]
+
+
+@pytest.mark.parametrize("dispatch", ["static", "multiversion", "live"])
+def test_cuda_resident_row_grows_the_same_function_across_warm_shapes(
+    tmp_path: Path, dispatch: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch: Any = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA driver launch required")
+    if (
+        torch.cuda.get_device_properties("cuda").shared_memory_per_block_optin
+        < 60 * 1024
+    ):
+        pytest.skip("requires a device offering 60 KiB of opt-in shared memory")
+    driver: Any = pytest.importorskip("cuda.bindings.driver")
+    model, _ = _cuda_softmax(tmp_path, dispatch, compile_constraints("a10g"), 14336)
+    launch: Any = driver.cuLaunchKernel
+    attribute: Any = (
+        driver.CUfunction_attribute.CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES
+    )
+    calls: list[tuple[int, int, int]] = []
+
+    def observe(function: Any, *args: Any) -> Any:
+        status, grant = driver.cuFuncGetAttribute(attribute, function)
+        assert status == 0
+        calls.append((int(function), args[6], grant))
+        return launch(function, *args)
+
+    # Observe the real driver boundary, including the prepared hot path.
+    # A fallback to PyTorch would be numerically correct but miss this check.
+    monkeypatch.setattr(driver, "cuLaunchKernel", observe)
+    with torch.inference_mode():
+        widths: tuple[int, ...] = (8192, 12289, 14336, 12321, 14336, 8192)
+        for index, width in enumerate(widths, start=1):
+            x, r = (torch.randn(2, width, device="cuda") for _ in range(2))
+            actual: Any = model(x, r)
+            torch.testing.assert_close(actual, torch.softmax(x + r, dim=-1))
+            assert len(calls) == index
+            _, shared, granted = calls[-1]
+            assert 4 * width <= shared <= 4 * (width + 32)
+            assert granted >= shared
+    assert len({fn for fn, _, _ in calls}) == 1
+    grants: list[int] = [grant for _, _, grant in calls]
+    assert grants == sorted(grants)
+
+
+@pytest.mark.parametrize("dispatch", ["static", "multiversion", "live"])
+def test_cuda_resident_row_on_a_smaller_device(tmp_path: Path, dispatch: str) -> None:
+    torch: Any = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.version.hip:
+        pytest.skip("CUDA driver launch required")
+    pytest.importorskip("cuda.bindings.driver")
+    width: int = 49152
+    limit: int = torch.cuda.get_device_properties("cuda").shared_memory_per_block_optin
+    if limit >= 4 * width:
+        pytest.skip("device already accommodates a 192 KiB payload")
+    model, runtime = _cuda_softmax(
+        tmp_path, dispatch, compile_constraints("h100"), width
+    )
+    with torch.inference_mode():
+        for size in (8192, width, 8192):
+            x, r = (torch.randn(2, size, device="cuda") for _ in range(2))
+            if dispatch == "static" and size == width:
+                with pytest.raises(
+                    RuntimeError, match=f"opt-in limit is {limit} bytes"
+                ):
+                    model(x, r)
+                continue
+            torch.testing.assert_close(model(x, r), torch.softmax(x + r, dim=-1))
+            (stats,) = runtime.proofline_dispatch_stats().values()
+            if size == width:
+                assert stats["last"] == "reference:shared_memory"
+            else:
+                assert stats["last"].startswith("cuda:")
 
 
 def test_open_target_and_bound_target_share_the_same_model(tmp_path: Path) -> None:

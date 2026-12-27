@@ -832,6 +832,12 @@ launches(std::ostream& out, const fusion::Candidate& candidate) {
                 << " shared=";
             allocation(out, row.resources.shared_bytes);
             out << " estimated_regs=" << row.estimated_registers_per_thread;
+            if (row.register_grant)
+                out
+                    << " register_grant="
+                    << *row.register_grant
+                    << " registers_for_residency="
+                    << *row.registers_for_residency;
             if (row.row_count) {
                 out << " requested=";
                 allocation(out, row.requested_bytes);
