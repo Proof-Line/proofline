@@ -172,6 +172,8 @@ inspect_window(
     const ProductWindow& window = slice.resources;
     return py::dict(
         "status"_a = slice.status,
+        "group_m"_a = slice.traversal.group ? py::cast(slice.traversal.group) : py::none(),
+        "est_l2_reuse_ratio"_a = slice.traversal.ratio,
         "padding"_a = slice.padding,
         "workspace_bytes"_a = slice.workspace_bytes,
         "max_split_k"_a = slice.max_split_k,

@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from enum import Enum, auto
+from functools import partial
 from typing import Any
 
 from proofline._utils import sanitize_json as _sanitize_json
@@ -161,15 +162,24 @@ def synthesize_kernel_scaffold(
             tuple(int(knobs[key]) for key in coordinates)
             if all(knobs.get(key) is not None for key in coordinates) else None
         )
-        sched = solve_gemm_schedule(
+        plan: partial[dict[str, Any]] = partial(
+            solve_gemm_schedule,
             m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, epilogue_ops=ep_ops,
             max_regs_per_thread=max_regs,
             backend=gemm_backend(backend, target, str(dtype)),
             allow_stream_k=False, allow_warp_spec=False,
             allow_split_k=triton and not ep_ops,
-            inspect=probe,
-            inspect_split_k=int(knobs.get("split_k") or knobs.get("SPLIT_K") or 1) if probe else None,
         )
+        split_edit: int | None = knobs.get("split_k") or knobs.get("SPLIT_K")
+        sched = plan(inspect=probe, inspect_split_k=int(split_edit or 1) if probe else None)
+        # A partial edit inherits the winner's other coordinates. Inspection
+        # reuses the cached native solution, including the selected split.
+        original: dict[str, Any] | None = sched["best_schedule"]
+        if original and any(knobs.get(key) is not None for key in coordinates):
+            effective_split: int = int(split_edit or original["split_k"])
+            if not probe or effective_split != int(split_edit or 1):
+                probe = tuple(int(knobs.get(key) or original[key]) for key in coordinates)
+                sched = plan(inspect=probe, inspect_split_k=effective_split)
         if sched["domain"]["backend"] == "cuda" and sched["best_schedule"] and not knobs:
             matrix_example = solve_gemm_schedule(
                 m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, top_k=1,
@@ -309,6 +319,10 @@ def synthesize_kernel_scaffold(
         report["config_overrides"] = dict(config_overrides)
         if family in ("gemm", "fused_mlp") and probe:
             inspected: dict[str, Any] = sched["domain"]["slice"]
+            if inspected["group_m"] and not (config_overrides.get("group_m") or config_overrides.get("GROUP_M")):
+                # The traversal belongs to the edited grid. Keep the
+                # user's own edits separate from this derived choice.
+                config_overrides = {**config_overrides, "group_m": inspected["group_m"]}
             stage: int = int(config_overrides.get("num_stages") or bs.get("num_stages", 2))
             report["override_in_domain"] = stage in inspected["stages"]
             if report["override_in_domain"]:

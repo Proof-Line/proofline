@@ -191,7 +191,8 @@ def _print_gemm_domain(domain: dict[str, Any]) -> None:
     print(
         f"  Slice [{window['source']}]: {window['schedule_kind']} "
         f"{window['BLOCK_M']}x{window['BLOCK_N']}x{window['BLOCK_K']}, "
-        f"{window['num_warps']} warps, split_k={window['split_k']} -> {window['status']}"
+        f"{window['num_warps']} warps, split_k={window['split_k']}, "
+        f"group_m={window['group_m']} -> {window['status']}"
     )
     print(
         f"    {window['stage_bytes']:g} B/stage, {window['exchange_bytes']:g} B exchange, "
@@ -295,7 +296,7 @@ def _cmd_schedule(argv: list[str]) -> None:
         if a.family == "gemm":
             print(
                 f"  - {c['schedule_kind']} {c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} "
-                f"warps={c['num_warps']} stages={c['num_stages']} split_k={c['split_k']} "
+                f"warps={c['num_warps']} stages={c['num_stages']} split_k={c['split_k']} group_m={c['group_m']} "
                 f"shared={c['shared_bytes']:g} B regs/thread={c['est_regs_per_thread']} "
                 f"est={c['est_effective_us']} us"
             )

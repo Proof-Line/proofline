@@ -178,6 +178,7 @@ SCHEDULE_COORDINATES: tuple[str, ...] = (
     "schedule_order",
     "gqa_packed_heads",
     "iteration_elements",
+    "group_m",
 )
 
 
@@ -192,7 +193,6 @@ _CONFIG_SIG_KEYS: tuple[str, ...] = (
     "launch_mode",
     "max_regs_per_thread",
     *SCHEDULE_COORDINATES,
-    "group_m",
     "persistent",
     "warp_specialized",
     "swizzle_xor",

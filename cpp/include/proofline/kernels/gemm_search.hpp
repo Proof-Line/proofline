@@ -109,6 +109,7 @@ struct GemmSlice {
     double workspace_bytes{};
     std::vector<GemmSize> stages;
     std::string_view status;
+    schedule::Reuse traversal{};
 };
 
 struct GemmPlan {

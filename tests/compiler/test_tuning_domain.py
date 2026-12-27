@@ -22,7 +22,9 @@ from proofline.scheduling.moe import solve_moe_grouped_gemm_schedule
 from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
 
-def test_query_budget_compiler_grant_and_pressure_survive_feedback(tmp_path: Path) -> None:
+def test_query_budget_compiler_grant_and_pressure_survive_feedback(
+    tmp_path: Path,
+) -> None:
     path: Path = tmp_path / "session.json"
     shape: dict[str, Any] = {"m": 512, "n": 512, "k": 512}
     with use_config({"defaults": {"forge": {"max_regs": 67}}}):
@@ -47,7 +49,10 @@ def test_query_budget_compiler_grant_and_pressure_survive_feedback(tmp_path: Pat
             )
             assert row["requested_max_regs"] == ceiling <= 67
             assert row["maxnreg"] == direct["maxnreg"]
-            assert row["regs_per_thread"] == direct["schedule_summary"]["est_regs_per_thread"]
+            assert (
+                row["regs_per_thread"]
+                == direct["schedule_summary"]["est_regs_per_thread"]
+            )
             assert row["code"] == direct["code"]
     assert seed["regs_per_thread"] < seed["maxnreg"] == 64
     with use_config({"defaults": {"forge": {"max_regs": 40}}}):
@@ -58,7 +63,9 @@ def test_query_budget_compiler_grant_and_pressure_survive_feedback(tmp_path: Pat
                     "trial_key": seed["trial_key"],
                     "measured_us": 100.0,
                     "parity_passed": False,
-                    "error_report": {"summary": {"primary_root_cause": "TF32_MANTISSA_TRUNCATION"}},
+                    "error_report": {
+                        "summary": {"primary_root_cause": "TF32_MANTISSA_TRUNCATION"}
+                    },
                 }
             ]
         )
@@ -67,13 +74,17 @@ def test_query_budget_compiler_grant_and_pressure_survive_feedback(tmp_path: Pat
             for row in resumed.state["candidates"].values()
             if row.get("parent_id") == seed["candidate_id"]
         )
-        assert child["config"]["max_regs_per_thread"] == child["requested_max_regs"] == 67
+        assert (
+            child["config"]["max_regs_per_thread"] == child["requested_max_regs"] == 67
+        )
         assert child["maxnreg"] == 64 and "maxnreg=64" in child["code"]
         assert child["regs_per_thread"] < child["maxnreg"]
         assert child["config"]["allow_tf32"] is False
 
 
-def test_legacy_sparse_spec_preserves_worker_keys_and_signatures(tmp_path: Path) -> None:
+def test_legacy_sparse_spec_preserves_worker_keys_and_signatures(
+    tmp_path: Path,
+) -> None:
     path: Path = tmp_path / "legacy.json"
     session: OperatorOptSession = OperatorOptSession.create(
         path, {"family": "gemm", "m": 64, "n": 256, "k": 512}, "h100"
@@ -85,7 +96,10 @@ def test_legacy_sparse_spec_preserves_worker_keys_and_signatures(tmp_path: Path)
     with use_config({"defaults": {"forge": {"batch": 4}}}):
         resumed: OperatorOptSession = OperatorOptSession.load(path)
         assert resumed.state["spec"]["batch"] == 1
-        assert resumed.next_batch(1, explore_neighbors=False)[0]["trial_key"] == trial["trial_key"]
+        assert (
+            resumed.next_batch(1, explore_neighbors=False)[0]["trial_key"]
+            == trial["trial_key"]
+        )
         observation: dict[str, Any] = {
             "trial_key": trial["trial_key"],
             "measured_us": 50.0,
@@ -181,9 +195,9 @@ def test_cuda_neighbors_and_wave_feedback_use_unsplit_teams() -> None:
         top_k=TUNING["default"].autotune_limit,
     )
     assert direct["top_candidates"]
-    assert [schedule_coordinates(row) for tag, row in proposals if tag.startswith("panel")] == [
-        schedule_coordinates(row) for row in direct["top_candidates"]
-    ]
+    assert [
+        schedule_coordinates(row) for tag, row in proposals if tag.startswith("panel")
+    ] == [schedule_coordinates(row) for row in direct["top_candidates"]]
     assert all(row.get("split_k", 1) == 1 for _, row in proposals)
     for backend, expected in (("cuda", 1), ("triton", 2)):
         result: dict[str, Any] = mutate_kernel_from_evidence(
@@ -195,3 +209,40 @@ def test_cuda_neighbors_and_wave_feedback_use_unsplit_teams() -> None:
             schedule_hint={"wave_efficiency": 0.2},
         )
         assert result["mutated_config"]["split_k"] == expected
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+def test_trial_and_partial_edit_keep_their_own_group_order(backend: str) -> None:
+    shape: dict[str, Any] = {"m": 3072, "n": 1536, "k": 128, "batch": 1}
+    seed: dict[str, Any] = {"backend": backend, "group_m": 1}
+    proposals: list[dict[str, Any]] = [
+        row
+        for _, row in _schedule_moves("gemm", seed, GPU_PRESETS["h100"], "bf16", shape)
+    ]
+    assert len({row["group_m"] for row in proposals}) > 1
+    leader: dict[str, Any] = proposals[0]
+    changed: dict[str, Any] = next(
+        row for row in proposals if row["group_m"] != leader["group_m"]
+    )
+    for edit in (
+        changed,
+        {"BLOCK_M": changed["BLOCK_M"], "BLOCK_N": changed["BLOCK_N"]},
+    ):
+        trial: dict[str, Any] = synthesize_kernel_scaffold(
+            "gemm",
+            "h100",
+            dtype="bf16",
+            backend=backend,
+            **shape,
+            config_overrides=edit,
+        )
+        point: dict[str, Any] = trial["domain"]["slice"]
+        assert point["group_m"] == changed["group_m"]
+        assert trial["config_overrides"] == edit
+        if backend == "cuda":
+            assert trial["cuda"]["group_m"] == point["group_m"]
+        else:
+            assert (
+                trial["narrowed_autotune_configs"][0]["GROUP_SIZE_M"]
+                == point["group_m"]
+            )

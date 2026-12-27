@@ -336,6 +336,7 @@ struct Family {
         const auto grid = schedule::gemm::grid(work, target.machine, domain, b);
         const auto r = reduction(b, k, grid);
         GemmSlice answer{};
+        answer.traversal = grid.reuse;
         answer.padding =
             q.backend == GemmBackend::Model ? audit_bank_layout(k, target, banks).padding : 0;
         answer.resources = window({m, n, k, answer.padding}, w, mode);
