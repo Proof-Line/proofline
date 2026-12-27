@@ -50,7 +50,7 @@ class GemmPolicy:
     specialized_tmem_registers: int
     fragment_k: int
     barrier_bytes: int
-    group_m: Axis
+    group_m: Domain
     sample_waves: int
     fallback_group_m: int
     l2_capacity_fraction: float

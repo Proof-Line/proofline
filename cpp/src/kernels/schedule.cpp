@@ -46,6 +46,26 @@ validate(const Machine& m) {
     );
 }
 
+// A wave advances by a fixed number of CTAs. Quotient and remainder
+// advance the column and group boundaries without per-wave division.
+struct Phase {
+    Count period, step, remainder, offset{};
+
+    Phase(Count period, Count width)
+        : period(period),
+          step(width / period),
+          remainder(width % period) {}
+
+    Count
+    advance() {
+        offset += remainder;
+        if (offset < period)
+            return step;
+        offset -= period;
+        return step + 1;
+    }
+};
+
 // Number of distinct M and N tiles touched by a contiguous grouped-order
 // launch interval [begin, end). At most two partial groups and a full middle.
 std::pair<Count, Count>
@@ -82,50 +102,160 @@ grouped_reuse(
     const Locality& locality
 ) {
     require(
-        tiles_m > 0 && tiles_n > 0 && sms > 0 && locality.waves > 0 && !locality.groups.empty(),
+        tiles_m > 0 && tiles_n > 0 && sms > 0 && locality.waves > 0,
         "grouped reuse requires a nonempty tile grid and sample domain"
     );
-    if (tiles_m == 1 && tiles_n == 1) {
+    if (tiles_m == 1 && tiles_n == 1)
         return {1, 0};
-    }
+
+    const bool derive = locality.groups.empty();
     if (l2_bytes <= 0) {
-        const auto group =
-            std::find(locality.groups.begin(), locality.groups.end(), locality.fallback_group);
-        const Count requested = group == locality.groups.end() ? locality.groups.front() : *group;
+        const Count requested =
+            derive || std::ranges::contains(locality.groups, locality.fallback_group)
+                ? std::max<Count>(1, locality.fallback_group)
+                : locality.groups.front();
         return {tiles_m > 1 && tiles_n > 1 ? std::min(requested, tiles_m) : 1, 0};
     }
     const Count tiles = multiply(tiles_m, tiles_n);
-    const Count sample = std::min(ceil_div(tiles, sms), locality.waves);
+    const Count observed = locality.waves >= ceil_div(tiles, sms) ? tiles : locality.waves * sms;
+    const Count full = observed / sms, tail = observed % sms;
     const double cap = l2_bytes * locality.capacity_fraction;
+    const double bytes = row_bytes + col_bytes;
+    const auto saving = [&](Count width, Count rows, Count cols) {
+        const double unique = rows * row_bytes + cols * col_bytes;
+        return std::max(0., width * bytes - unique) * (unique > cap ? cap / unique : 1.);
+    };
+    // Preserve binary64 accumulation order, including for explicit-grid replay.
+    double naive = 0.;
+    for (Count i = 0; i < full; ++i)
+        naive += sms * bytes;
+    naive = std::max(naive + tail * bytes, 1.);
+    const auto reuse = [&](double saved) { return std::min(locality.reuse_cap, saved / naive); };
+    const auto score = [&](double saved, Count group) {
+        const double bonus =
+            tiles > sms ? locality.group_bonus * std::min(group, locality.fallback_group) : 0.;
+        return reuse(saved) + bonus;
+    };
     Reuse best{};
-    double best_score = -1;
-    Count previous = 0;
-    for (const Count requested : locality.groups) {
-        require(requested > 0, "group size must be positive");
-        const Count group = std::min(requested, tiles_m);
-        if (group == previous) {
-            continue;
+    double best_score = -1.;
+    const auto evaluate = [&](Count group) {
+        double saved = 0.;
+        const Count span = group * tiles_n;
+        const Count regular = std::min(full, (tiles_m / group) * span / sms);
+        if (regular) {
+            Phase groups(span, sms), columns(group, sms);
+            for (Count i = 0; i < regular; ++i) {
+                const Count start = groups.offset;
+                const Count crossed = groups.advance();
+                const Count visited = columns.advance();
+                const Count rows = crossed ? std::min(group, span - start)
+                                                 + (crossed - 1) * group
+                                                 + std::min(group, groups.offset)
+                                           : std::min(group, sms);
+                const Count cols = std::min(tiles_n, visited + (columns.offset != 0));
+                saved += saving(sms, rows, cols);
+            }
         }
-        previous = group;
-        double naive = 0, saved = 0;
-        for (Count i = 0; i < sample; ++i) {
-            const Count begin = i * sms;
-            const Count end = begin + std::min(sms, tiles - begin);
+        // The clipped final group changes the column stride.
+        for (Count begin = regular * sms; begin < observed;) {
+            const Count end = begin + std::min(sms, observed - begin);
             const auto [rows, cols] = footprint(begin, end, tiles_m, tiles_n, group);
-            const double repeated = (end - begin) * (row_bytes + col_bytes);
-            const double unique = rows * row_bytes + cols * col_bytes;
-            naive += repeated;
-            saved += std::max(0.0, repeated - unique) * (unique > cap ? cap / unique : 1.0);
+            saved += saving(end - begin, rows, cols);
+            begin = end;
         }
-        const double ratio = std::min(locality.reuse_cap, saved / std::max(naive, 1.0));
-        const double score =
-            ratio
-            + (tiles > sms ? locality.group_bonus * std::min(group, locality.fallback_group) : 0);
-        if (score > best_score) {
-            best_score = score;
-            best = {group, ratio};
+        const double next = score(saved, group);
+        if (next > best_score || (derive && next == best_score && group < best.group)) {
+            best_score = next;
+            best = {group, reuse(saved)};
         }
+    };
+    if (!derive) {
+        Count previous = 0;
+        for (const Count requested : locality.groups) {
+            require(requested > 0, "group size must be positive");
+            const Count group = std::min(requested, tiles_m);
+            if (group != previous)
+                evaluate(group);
+            previous = group;
+        }
+        return best;
     }
+
+    if (tiles <= sms || tiles_m == 1) {
+        evaluate(1);
+        return best;
+    }
+
+    // A group of height h contributes at most h rows per column. Inside
+    // regular groups, w consecutive tiles visit >= min(h,w) distinct rows
+    // and >= min(N,ceil(w/h)) columns. A short last group can cut the row
+    // count. Bound its savings by the cheapest rectangle containing w tiles.
+    struct Rectangle {
+        Count rows;
+        double saved;
+    };
+
+    const auto rectangle = [&](Count width) {
+        Rectangle largest{1, 0.};
+        for (Count r = ceil_div(width, tiles_n); r <= tiles_m;) {
+            const Count c = ceil_div(width, r);
+            const double value = saving(width, r, c);
+            if (value > largest.saved)
+                largest = {r, value};
+            if (c == 1)
+                break;
+            r = (width - 1) / (c - 1) + 1; // first row count needing fewer columns
+        }
+        return largest;
+    };
+    // A perfectly packed wave is an optimistic bound. Its height is a
+    // useful first probe; only real traversals can become the incumbent.
+    const auto [seed, full_limit] = rectangle(sms);
+    const double tail_limit = tail ? rectangle(tail).saved : 0.;
+    evaluate(seed);
+    const auto ceiling = [&](Count lo, Count hi) {
+        const Count height = std::min(lo, sms);
+        // Every h in [lo,hi] covers at least floor(M/hi)*lo full-height
+        // rows. A final group shorter than height has at most height-1 rows.
+        const Count regular = std::max(tiles_m - height + 1, (tiles_m / hi) * lo) * tiles_n;
+        const auto bound = [&](Count width) {
+            const Count rows = std::max(ceil_div(width, tiles_n), std::min(width, height));
+            return saving(width, rows, std::min(tiles_n, ceil_div(width, hi)));
+        };
+        const Count prefix = std::min(full, regular / sms);
+        const double normal = std::min(full_limit, bound(sms));
+        double saved = 0.;
+        for (Count i = 0; i < prefix; ++i)
+            saved += normal;
+        for (Count i = prefix; i < full; ++i)
+            saved += full_limit;
+        if (tail)
+            saved += observed > regular ? tail_limit : std::min(tail_limit, bound(tail));
+        return score(saved, hi);
+    };
+    // Every height >= observed has the same sampled footprint. The bonus
+    // can still increase up to fallback_group. Keep the first height on ties.
+    Count upper = std::min(tiles_m, std::max(observed, locality.fallback_group));
+    // Height sms gives one column and sms rows per complete wave. Taller
+    // groups cannot reuse rows unless the final short group is seen.
+    if (tiles_m >= sms
+        && locality.fallback_group <= sms
+        && (tiles_m - sms + 1) * tiles_n >= observed)
+        upper = sms;
+    const auto search = [&](auto&& self, Count lo, Count hi) -> void {
+        const double limit = ceiling(lo, hi);
+        if (limit < best_score || (limit == best_score && lo >= best.group))
+            return;
+        if (lo == hi) {
+            if (lo != seed)
+                evaluate(lo);
+            return;
+        }
+        const Count mid = lo + (hi - lo) / 2;
+        self(self, lo, mid);
+        self(self, mid + 1, hi);
+    };
+    search(search, 1, upper);
     return best;
 }
 

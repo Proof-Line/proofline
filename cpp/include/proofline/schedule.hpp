@@ -28,6 +28,8 @@ struct Machine {
 };
 
 struct Locality {
+    // Empty derives the traversal over 1..tiles_m. Explicit heights retain
+    // caller order for ties. Group selection is local to one output grid.
     std::vector<Count> groups;
     Count waves;
     Count fallback_group;

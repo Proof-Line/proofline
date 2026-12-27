@@ -28,7 +28,7 @@
     "specialized_tmem_registers": 96,
     "fragment_k": 32,
     "barrier_bytes": 64,
-    "group_m": [1, 2, 4, 8, 16],
+    "group_m": "derive",
     "sample_waves": 64,
     "fallback_group_m": 8,
     "l2_capacity_fraction": 0.75,
@@ -52,6 +52,7 @@
   },
   "gemm_legacy": {
     "extends": "gemm",
+    "group_m": [1, 2, 4, 8, 16],
     "tiles": [
       [16, 16], [16, 32], [16, 64], [32, 32], [32, 64], [32, 128],
       [64, 32], [64, 64], [64, 128], [128, 64], [128, 128], [128, 256], [256, 128]

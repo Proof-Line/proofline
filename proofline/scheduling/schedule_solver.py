@@ -324,6 +324,11 @@ def _describe_domain(
         else "binary_doublings",
         "derived": [name for name, value in axes.items() if value == "derive"],
         "axes": axes,
+        "traversal": {
+            "scope": "per_output_grid",
+            "group_m": q.policy.group_m if q.policy.group_m == "derive" else list(q.policy.group_m),
+            "sample_waves": q.policy.sample_waves,
+        },
         "stage_axis": info["stage_axis"],
         "instruction_status": info["instruction_status"],
         "instruction_family": info["instruction_family"],

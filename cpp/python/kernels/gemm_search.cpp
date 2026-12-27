@@ -20,14 +20,6 @@ backend(std::string_view name) {
     throw std::invalid_argument("GEMM backend must be 'model', 'triton' or 'cuda'");
 }
 
-template <class Axis>
-Axis
-axis(py::handle policy, const char* name, bool& derived) {
-    py::object values = policy.attr(name);
-    derived = py::isinstance<py::str>(values) && values.cast<std::string>() == "derive";
-    return derived ? Axis{} : values.cast<Axis>();
-}
-
 GemmPolicy
 gemm_policy(py::handle p) {
     using Axis = GemmPolicy::Axis;

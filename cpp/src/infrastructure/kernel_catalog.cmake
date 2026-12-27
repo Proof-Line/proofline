@@ -76,6 +76,8 @@ foreach(suffix IN ITEMS defaults legacy)
     endif()
     string(APPEND code "${value}, ")
   endforeach()
+  # kernel_literal emits {} for a derived group height. Unlike launch axes
+  # this local choice needs no derive flag: explicit group lists are nonempty.
   foreach(key IN ITEMS group_m sample_waves fallback_group_m l2_capacity_fraction l2_reuse_cap group_bonus
       fragment_k base_registers specialized_registers producer_warps tmem_registers specialized_tmem_registers
       max_split_waves barrier_bytes bandwidth_floor l2_workspace_fraction sample_limit dominance_epsilon_us)
