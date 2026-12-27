@@ -15,7 +15,13 @@ from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.certificate import prove_schedule_z3 as prove_schedule_z3
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
-from proofline.scheduling.gemm_domain import Reference, Report, Search, enumerate_gemm
+from proofline.scheduling.gemm_domain import (
+    Reference,
+    Report,
+    Search,
+    enumerate_gemm,
+    ordered_epilogue,
+)
 from proofline.scheduling.gemm_domain import (
     _simulate_l2_swizzle_reuse as _simulate_l2_swizzle_reuse,
 )
@@ -326,7 +332,9 @@ def _describe_domain(
         "axes": axes,
         "traversal": {
             "scope": "per_output_grid",
-            "group_m": q.policy.group_m if q.policy.group_m == "derive" else list(q.policy.group_m),
+            "group_m": q.policy.group_m
+            if q.policy.group_m == "derive"
+            else list(q.policy.group_m),
             "sample_waves": q.policy.sample_waves,
         },
         "stage_axis": info["stage_axis"],
@@ -421,7 +429,7 @@ def solve_gemm_schedule(
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
         backend,
     )
-    ep_list: tuple[str, ...] = tuple(str(op) for op in epilogue_ops if str(op).strip())
+    ep_list: tuple[str, ...] = ordered_epilogue(epilogue_ops)
     domain: Search = current_config().memoize(_search_cache)(q)
     report: Report = _report(q, domain, ep_list, str(target_name), dev)
     report["domain"] = _describe_domain(q, domain, policy_key, probe)

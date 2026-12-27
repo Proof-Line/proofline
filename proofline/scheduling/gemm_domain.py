@@ -7,7 +7,7 @@ feasibility() API still exposes every row, including objective ties.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
@@ -26,6 +26,12 @@ if TYPE_CHECKING:
 
 Report = dict[str, Any]
 Strategy = tuple[str, int, int, int, float, float]
+
+
+def ordered_epilogue(operations: Sequence[str]) -> tuple[str, ...]:
+    """A single operation and a sequence use the same ordered reduction program."""
+    names: Sequence[str] = (operations,) if isinstance(operations, str) else operations
+    return tuple(name.strip() for name in names if name.strip())
 
 
 @dataclass(frozen=True)

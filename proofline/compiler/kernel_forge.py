@@ -139,12 +139,15 @@ def synthesize_kernel_scaffold(
     dev: GPU = _resolve_gpu(gpu)
     target: ConstraintIR = dev.constraint_ir()
     cap = get_arch_capability(dev)
-    ep_ops: list[str] = list(epilogue_ops) if epilogue_ops else (["silu"] if family == "fused_mlp" else [])
+    ep_ops: tuple[str, ...] = ()
     sched: dict[str, Any]
     matrix_example: dict[str, Any] | None = None
 
     if family in ("gemm", "fused_mlp"):
+        from proofline.scheduling.gemm_domain import ordered_epilogue
         from proofline.scheduling.schedule_solver import solve_gemm_schedule
+
+        ep_ops = ordered_epilogue(epilogue_ops) or (("silu",) if family == "fused_mlp" else ())
         m_i = _strict_int(m, "m", min_val=1)
         n_i = _strict_int(n, "n", min_val=1)
         k_i = _strict_int(k, "k", min_val=1)

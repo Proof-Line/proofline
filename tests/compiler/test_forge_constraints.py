@@ -129,6 +129,76 @@ def test_forced_odd_split_uses_its_own_workspace_and_masks_tail(tmp_path: Path) 
         torch.testing.assert_close(actual, a @ b, rtol=0, atol=0)
 
 
+def test_single_named_epilogue_is_one_operation() -> None:
+    report: dict[str, Any] = synthesize_kernel_scaffold("gemm", "a10g", epilogue_ops="bias")
+    assert "bias: torch.Tensor" in report["code"]
+    assert report["code"].count("acc = acc + bias[None, :]") == 1
+
+
+@pytest.mark.parametrize("split", [1, 3])
+def test_ordered_bias_belongs_to_the_complete_dot(tmp_path: Path, split: int) -> None:
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "gemm",
+        "a10g",
+        m=77,
+        n=137,
+        k=231,
+        batch=6,
+        dtype="bf16",
+        epilogue_ops=["relu", "bias", "relu", "bias"],
+        config_overrides={
+            "BLOCK_M": 32,
+            "BLOCK_N": 64,
+            "BLOCK_K": 32,
+            "num_warps": 4,
+            "num_stages": 2,
+            "split_k": split,
+            "persistent": split == 1,
+        },
+    )
+    code: str = report["code"]
+    kernel, launcher = code.split("def launch_proofline_gemm")
+    assert "bias: torch.Tensor" in launcher
+    if split == 1:
+        assert kernel.count("tl.load(bias_cols") == 1
+        assert kernel.count("acc = acc + bias[None, :]") == 2
+    else:
+        assert "bias_ptr" not in kernel
+        assert launcher.index("c.sum(dim=0)") < launcher.index("torch.relu(c)")
+        assert launcher.count("c = c + bias") == 2
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() or torch.version.hip or not torch.cuda.is_bf16_supported():
+        return
+    path: Path = tmp_path / "ordered.py"
+    path.write_text(code, encoding="utf-8")
+    launch = runpy.run_path(str(path))["launch_proofline_gemm"]
+    # Transposed inputs and disjoint broadcast axes give six output matrices.
+    a = (
+        (torch.arange(2 * 231 * 77, device="cuda") % 5 - 2)
+        .reshape(2, 1, 231, 77)
+        .transpose(-1, -2)
+        .bfloat16()
+    )
+    b = (
+        (torch.arange(3 * 137 * 231, device="cuda") % 7 - 3)
+        .reshape(1, 3, 137, 231)
+        .transpose(-1, -2)
+        .bfloat16()
+    )
+    # Slice after casting to retain non-unit column stride and nonzero offset.
+    bias = (torch.arange(6 * 137 * 2, device="cuda") % 11 - 5).float().reshape(2, 3, 137, 2)[..., 1]
+    for x, w, offset in (
+        (a[0, 0], b[0, 0], bias[0, 0]),
+        (a, b, bias),
+        (a, b, bias[:1, :, None, :]),
+    ):
+        actual = launch(x, w, offset)
+        column = offset.unsqueeze(-2) if offset.ndim == actual.ndim - 1 else offset
+        expected = ((x.float() @ w.float()).relu() + column).relu() + column
+        torch.testing.assert_close(actual, expected.bfloat16(), rtol=0, atol=0)
+
+
 def test_register_ceilings_reach_the_compiler_and_respect_its_abi() -> None:
     target: ConstraintIR = compile_constraints("a10g")
     ordinary: dict[str, Any] = synthesize_kernel_scaffold("gemm", target)

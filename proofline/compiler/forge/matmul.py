@@ -82,58 +82,70 @@ def _render_gemm_triton(
         for c in cfgs
     ]
 
+    # The output owner runs the whole ordered program. A Split-K partial
+    # only has a subset of K, so even a linear bias belongs after the sum.
+    operations: list[str] = [str(op).strip().lower() for op in epilogue]
+    has_bias: bool = "bias" in operations
+    bias_parameter: str = ", bias: torch.Tensor" if has_bias else ""
+    bias_setup: str = ""
+    bias_signature: str = ""
+    bias_args: str = ""
     ep_lines: list[str] = []
-    ep_set = [str(e).strip().lower() for e in epilogue]
-    if fast_math_sfu and not any(
-        e in ep_set for e in ("silu", "gelu", "sigmoid", "fp8_quant")
-    ):
-        ep_lines.append(
-            "    # Fast-math SFU mode enabled (tl.math.exp2 / tl.extra.cuda.libdevice.fast_dividef for fused transcendental epilogues)"
+    if has_bias:
+        bias_setup = (
+            "    # Broadcast a strided column bias [N], [..., N] or [..., 1, N].\n"
+            "    if bias.device != a.device or bias.ndim == 0 or bias.shape[-1] != N:\n"
+            "        raise ValueError('GEMM requires a bias with N columns on the input device')\n"
+            "    if bias.ndim == len(batch_shape) + 2 and bias.shape[-2] == 1:\n"
+            "        bias = bias.squeeze(-2)\n"
+            "    bias = bias.expand(*batch_shape, N).reshape(batch, N)\n"
         )
-    if "bias" in ep_set:
-        ep_lines.append(
-            "    # Fused bias add in registers (pass bias_ptr in extended wrapper)"
-        )
-    if "silu" in ep_set:
-        if fast_math_sfu:
-            ep_lines.append(
-                "    acc = acc * tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-acc * 1.4426950408889634))  # Fast-SFU SiLU epilogue (ex2.approx + fast_dividef)"
+        if split == 1:
+            bias_signature = "    bias_ptr, stride_bias_b, stride_bias_n,\n"
+            bias_args = "bias, bias.stride(0), bias.stride(1), "
+            ep_lines.extend(
+                (
+                    "    bias_cols = bias_ptr + pid_b * stride_bias_b + offs_n.to(tl.int64) * stride_bias_n",
+                    "    bias = tl.load(bias_cols, mask=offs_n < N, other=0.0).to(tl.float32)",
+                )
             )
-        else:
-            ep_lines.append(
-                "    acc = acc * tl.sigmoid(acc)  # Fused SiLU epilogue in registers"
-            )
-    if "relu" in ep_set:
-        ep_lines.append(
-            "    acc = tl.maximum(acc, 0.0)  # Fused ReLU epilogue in registers"
-        )
-    if "gelu" in ep_set:
-        if fast_math_sfu:
-            ep_lines.append(
-                "    acc = acc * tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-1.702 * acc * 1.4426950408889634))  # Fast-SFU GELU epilogue (ex2.approx + fast_dividef)"
-            )
-        else:
-            ep_lines.append(
-                "    acc = 0.5 * acc * (1.0 + tl.extra.cuda.libdevice.tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)))  # Fused tanh-GELU epilogue"
-            )
-    if "sigmoid" in ep_set:
-        if fast_math_sfu:
-            ep_lines.append(
-                "    acc = tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-acc * 1.4426950408889634))  # Fast-SFU Sigmoid epilogue (ex2.approx + fast_dividef)"
-            )
-        else:
-            ep_lines.append("    acc = tl.sigmoid(acc)  # Fused Sigmoid epilogue")
-    if "fp8_quant" in ep_set:
-        ep_lines.append(
-            "    row_amax = tl.maximum(tl.max(tl.abs(acc), axis=1, keep_dims=True), 1e-12)"
-        )
-        if fast_math_sfu:
-            ep_lines.append(
-                "    acc = tl.clamp(acc * tl.extra.cuda.libdevice.fast_dividef(448.0, row_amax), -448.0, 448.0)  # Fast-SFU blockwise FP8 E4M3 epilogue quant"
-            )
-        else:
-            ep_lines.append(
-                "    acc = tl.clamp(acc * (448.0 / row_amax), -448.0, 448.0)  # Fused blockwise FP8 E4M3 epilogue quant"
+
+    sigmoid: str = (
+        "tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-acc * 1.4426950408889634))"
+        if fast_math_sfu
+        else "tl.sigmoid(acc)"
+    )
+    gelu: str = (
+        "acc * tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-1.702 * acc * 1.4426950408889634))"
+        if fast_math_sfu
+        else "0.5 * acc * (1.0 + tl.extra.cuda.libdevice.tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)))"
+    )
+    scale: str = (
+        "tl.extra.cuda.libdevice.fast_dividef(448.0, row_amax)"
+        if fast_math_sfu
+        else "(448.0 / row_amax)"
+    )
+    lowering: dict[str, tuple[str, str]] = {
+        "bias": ("acc = acc + bias[None, :]", "c = c + bias[:, None, :].float()"),
+        "silu": (f"acc = acc * {sigmoid}", "c = torch.nn.functional.silu(c)"),
+        "relu": ("acc = tl.maximum(acc, 0.0)", "c = torch.relu(c)"),
+        "gelu": (
+            f"acc = {gelu}",
+            "c = torch.nn.functional.gelu(c, approximate='tanh')",
+        ),
+        "sigmoid": (f"acc = {sigmoid}", "c = torch.sigmoid(c)"),
+        "fp8_quant": (
+            (
+                "row_amax = tl.maximum(tl.max(tl.where(offs_n[None, :] < N, tl.abs(acc), 0.0), axis=1, keep_dims=True), 1e-12)\n"
+                f"    acc = tl.clamp(acc * {scale}, -448.0, 448.0)"
+            ),
+            "c = (c * (448.0 / c.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12))).clamp(-448.0, 448.0)",
+        ),
+    }
+    for op in operations:
+        if op not in lowering:
+            raise ValueError(
+                f"Triton GEMM epilogue requires one of {sorted(lowering)}, got {op!r}"
             )
 
     acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
@@ -164,23 +176,10 @@ def _render_gemm_triton(
         # overwritten on each trial; no atomics or reset hook is necessary.
         allocate = f"torch.empty(({split}, batch, M, N), device=a.device, dtype=torch.float32)"
         steps.append("    c = c.sum(dim=0)")
-        # Explicit Split-K edits may request a nonlinear epilogue. Apply
-        # it once to the complete dot, never independently to each partial.
-        if "silu" in ep_set:
-            steps.append("    c = torch.nn.functional.silu(c)")
-        if "relu" in ep_set:
-            steps.append("    c = torch.relu(c)")
-        if "gelu" in ep_set:
-            steps.append("    c = torch.nn.functional.gelu(c, approximate='tanh')")
-        if "sigmoid" in ep_set:
-            steps.append("    c = torch.sigmoid(c)")
-        if "fp8_quant" in ep_set:
-            steps.append(
-                "    c = (c * (448.0 / c.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12))).clamp(-448.0, 448.0)"
-            )
+        steps.extend("    " + lowering[op][1] for op in operations)
         steps.append("    return c.to(a.dtype).reshape(*batch_shape, M, N)")
-        ep_lines.clear()
     else:
+        ep_lines.extend("    " + lowering[op][0] for op in operations)
         allocate = "torch.empty((batch, M, N), device=a.device, dtype=a.dtype)"
         steps.append("    return c.reshape(*batch_shape, M, N)")
 
@@ -241,6 +240,7 @@ def _render_gemm_triton(
         "@triton.jit\n"
         "def proofline_gemm_kernel(\n"
         "    a_ptr, b_ptr, c_ptr,\n"
+        f"{bias_signature}"
         "    M, N, K, BATCH: tl.constexpr, stride_ab, stride_bb,\n"
         "    stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,\n"
         "    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
@@ -252,7 +252,7 @@ def _render_gemm_triton(
         "    num_pid_in_group = GROUP_M * num_pid_n\n"
         f"{assign}\n"
         + (indent(body, "    ") if persistent else body)
-        + "\ndef launch_proofline_gemm(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
+        + f"\ndef launch_proofline_gemm(a: torch.Tensor, b: torch.Tensor{bias_parameter}) -> torch.Tensor:\n"
         "    M, K = a.shape[-2:]\n"
         "    N = b.shape[-1]\n"
         "    if b.shape[-2] != K:\n"
@@ -261,10 +261,11 @@ def _render_gemm_triton(
         "    batch = math.prod(batch_shape)\n"
         "    a = a.expand(*batch_shape, M, K).reshape(batch, M, K)\n"
         "    b = b.expand(*batch_shape, K, N).reshape(batch, K, N)\n"
+        f"{bias_setup}"
         f"    c = {allocate}\n"
         f"    grid = lambda meta: ({work},)\n"
         "    proofline_gemm_kernel[grid](\n"
-        "        a, b, c, M, N, K, batch, a.stride(0), b.stride(0),\n"
+        f"        a, b, c, {bias_args}M, N, K, batch, a.stride(0), b.stride(0),\n"
         "        a.stride(1), a.stride(2), b.stride(1), b.stride(2), c.stride(-2), c.stride(-1),\n"
         f"{sfu_arg}"
         "    )\n" + "\n".join(steps) + "\n" + wrapper
