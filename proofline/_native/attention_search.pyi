@@ -80,6 +80,7 @@ class Search:
         launch: object,
         work: object,
         /,
+        max_workspace_bytes: int | None = None,
     ) -> None: ...
     def axes(
         self, batch: object, rows: Sequence[int], columns: Sequence[int], /

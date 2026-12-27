@@ -178,7 +178,7 @@ struct Family {
         const Count iters = ceil_div(q.k, k);
         const double split_bytes = double(q.batch) * q.m * q.n * sizeof(float);
         Count max_split = iters;
-        const double bound = target.workspace_bytes / split_bytes;
+        const double bound = domain.workspace_limit_bytes / split_bytes;
         if (bound < double(max_split))
             max_split = static_cast<Count>(bound);
         if (policy.max_split_waves && ceil_div(g.ctas, target.machine.sms) > policy.max_split_waves)
@@ -368,7 +368,7 @@ struct Family {
                 return "split_k";
             if (mode == Kind::split && !policy.derived.split_k && !contains(policy.split_k, split))
                 return "policy";
-            if (answer.workspace_bytes > target.workspace_bytes)
+            if (answer.workspace_bytes > domain.workspace_limit_bytes)
                 return "workspace";
             if (mode == Kind::split && split > r.max_split)
                 return "policy";

@@ -14,7 +14,13 @@ from proofline.hardware.arch_specs import (
 )
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
-from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
+from proofline.scheduling.defaults import (
+    INHERIT,
+    Default,
+    ScheduleDefaults,
+    workspace_budget,
+    workspace_domain,
+)
 from proofline.scheduling.non_gemm_common import (
     _assert_finite_json,
     _cached_plan,
@@ -116,6 +122,7 @@ def solve_fused_reduction_schedule(
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str | None = None,
     lowering: RowLowering = "any",
+    max_workspace_bytes: int | None = None,
     _trial: _Trial = _OPEN,
 ) -> dict[str, Any]:
     """Compare analytical strategies, a single-CTA loop or the executable Triton family."""
@@ -155,6 +162,7 @@ def solve_fused_reduction_schedule(
         tgt_str,
         lowering,
         _trial,
+        workspace_budget(max_workspace_bytes),
     )
 
 
@@ -168,6 +176,7 @@ def resolve_reduction_trial(
     max_regs_per_thread: int,
     coordinates: Mapping[str, Any],
     policy: str | Default = INHERIT,
+    max_workspace_bytes: int | None = None,
 ) -> dict[str, Any] | None:
     """Bind edits to the same physical domain, including unlisted vector variants."""
     fields: tuple[str, ...] = (
@@ -191,6 +200,7 @@ def resolve_reduction_trial(
         dtype=dtype,
         device=device,
         max_regs_per_thread=max_regs_per_thread,
+        max_workspace_bytes=max_workspace_bytes,
         lowering="triton",
         policy=policy,
         top_k=1,
@@ -264,6 +274,7 @@ def _solve_fused_reduction_schedule_impl(
     tgt_str: str,
     lowering: RowLowering = "any",
     trial: _Trial = _OPEN,
+    max_workspace_bytes: int | None = None,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()
@@ -277,6 +288,9 @@ def _solve_fused_reduction_schedule_impl(
     exponential: bool = operation.pattern == "exponential"
     machine: nongemm.Machine = nongemm.Machine(_f_tc, f_fp32, f_sfu, bw, tau_g_s, n_sm)
     workspace: float = ir.profile.usable_vram_bytes()
+    budget: dict[str, int | None] = workspace_domain(
+        workspace if workspace > 0 else None, max_workspace_bytes
+    )
     register_cap: int = min(max_regs_i, cap.max_regs_per_thread_hw)
     request: reduction_search.Request = reduction_search.Request(
         machine,
@@ -291,6 +305,7 @@ def _solve_fused_reduction_schedule_impl(
         dk,
         workspace,
         trial,
+        max_workspace_bytes,
     )
     operand_bytes: float = request.operand_bytes
     if operand_bytes < 1.0:
@@ -309,7 +324,6 @@ def _solve_fused_reduction_schedule_impl(
     base_vec_bytes: int = base_vec_elems * b_elem_i
     executable: bool = lowering != "any"
     partial_words: int = request.partial_words
-    workspace_capacity: int | None = int(workspace) if workspace > 0 else None
     regime_keys: tuple[str, ...] = (
         (
             "persistent_register",
@@ -376,7 +390,7 @@ def _solve_fused_reduction_schedule_impl(
                     "active_shards": active,
                     "tail_hidden_dim": h_dim - (active - 1) * h_chunk,
                     "partial_words": partial_words if split_r > 1 else 0,
-                    "workspace_capacity_bytes": workspace_capacity,
+                    **budget,
                     "merge_iteration_elements": c.merge_iteration_elements,
                     "merge_cta_count": (n_rows if is_scalar_out else cta_count)
                     if split_r > 1
@@ -461,13 +475,13 @@ def _solve_fused_reduction_schedule_impl(
                 if getattr(policy, axis) == "derive"
             ],
             **plan.domain,
+            **budget,
             **(
                 {
-                    "workspace_capacity_bytes": workspace_capacity,
                     "workspace_split_limit": request.workspace_split_limit(
                         min(n_rows, _U64_MAX)
                     )
-                    if workspace_capacity is not None
+                    if budget["workspace_limit_bytes"] is not None
                     else None,
                     "partial_words": partial_words,
                 }
@@ -488,7 +502,7 @@ def _solve_fused_reduction_schedule_impl(
                 {
                     "op_kind": kind,
                     "partial_words": partial_words,
-                    "workspace_capacity_bytes": workspace_capacity,
+                    **budget,
                 }
                 if lowering == "triton"
                 else {}

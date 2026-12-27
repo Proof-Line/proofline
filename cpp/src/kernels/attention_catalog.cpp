@@ -190,7 +190,8 @@ builtin_attention(
         output,
         minimum,
         {},
-        constraints.profile().usable_vram_bytes()
+        constraints.profile().usable_vram_bytes(),
+        p.max_workspace_bytes
     };
     const AttentionAxes axes =
         attention_axes(request, p.q_len, p.kv_len, p.num_q_heads / kv_heads, decode, rows, columns);

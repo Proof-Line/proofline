@@ -58,6 +58,7 @@ struct ReductionRequest {
     nongemm::Count pointer_bytes{};
     double workspace_capacity_bytes{}; // zero denotes an unspecified device capacity
     RowTrial trial{};
+    std::optional<double> max_workspace_bytes{}; // a zero query forbids partial buffers
 
     [[nodiscard]] double
     operand_bytes() const noexcept {

@@ -105,6 +105,44 @@ def test_workspace_bounds_generated_cuts_and_explains_forced_failures() -> None:
             assert forced["rejection_histogram"] == {"workspace_cap_exceeded": 4}
 
 
+def test_query_workspace_selects_partial_count_before_top_one() -> None:
+    target: ConstraintIR = _target()
+    query: dict[str, Any] = {
+        "device": target,
+        "op_kind": "rmsnorm",
+        "num_rows": 4,
+        "hidden_dim": 16384,
+        "dtype": "bf16",
+        "max_regs_per_thread": 67,
+    }
+    for limit, split in ((None, 10), (64, 4), (0, 1), (64, 4)):
+        study: dict[str, Any] = solve_fused_reduction_schedule(
+            **query, lowering="triton", top_k=1, max_workspace_bytes=limit
+        )
+        assert study["constraint_revision"] == target.revision()
+        assert (
+            study["domain"]["workspace_capacity_bytes"]
+            == target.profile.usable_vram_bytes()
+        )
+        assert study["domain"]["max_workspace_bytes"] == limit
+        assert study["best_schedule"]["split_row"] == split
+        if limit is not None:
+            assert study["domain"]["workspace_limit_bytes"] == limit
+            assert study["best_schedule"]["workspace_bytes"] == limit
+            assert study["domain"]["workspace_split_limit"] == limit // 16
+    edit: dict[str, int] = {"num_warps": 2, "split_row": 4}
+    assert (
+        resolve_reduction_trial(**query, coordinates=edit, max_workspace_bytes=63)
+        is None
+    )
+    report: dict[str, Any] = _forge(
+        "rmsnorm", max_workspace_bytes=64, config_overrides=edit
+    )
+    assert report["override_in_domain"]
+    assert report["schedule_summary"]["workspace_limit_bytes"] == 64
+    assert "batch = min(rows, 4)" in report["code"]
+
+
 def test_trial_rebinds_unlisted_vector_and_single_owner() -> None:
     target: ConstraintIR = _target()
     query: dict[str, Any] = {

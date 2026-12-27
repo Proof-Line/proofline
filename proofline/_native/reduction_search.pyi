@@ -59,6 +59,7 @@ class Request:
         dtype: str = "",
         workspace_capacity_bytes: float = 0.0,
         coordinates: tuple[int, int, int, int, int] = (0, 0, 0, 0, 0),
+        max_workspace_bytes: float | None = None,
         /,
     ) -> None: ...
     def workspace_split_limit(self, rows: int, /) -> int: ...

@@ -56,4 +56,10 @@ main() {
     const AttentionChoice& best = mla.plan.choices.front();
     assert(mla.shapes.at(best.allocation.population).split == 9);
     assert(best.timing.seconds < prior.plan.choices.front().timing.seconds);
+    p.top_k = 1;
+    p.max_workspace_bytes = 5 * p.num_q_heads * (*p.mla_kv_lora_rank + 1) * sizeof(float);
+    const AttentionSchedule limited = builtin_attention(pinned, p);
+    const AttentionChoice& winner = limited.plan.choices.front();
+    assert(limited.shapes.at(winner.allocation.population).split == 5);
+    assert(winner.timing.workspace_bytes == *p.max_workspace_bytes);
 }

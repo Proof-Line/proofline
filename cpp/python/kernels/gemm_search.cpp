@@ -20,6 +20,22 @@ backend(std::string_view name) {
     throw std::invalid_argument("GEMM backend must be 'model', 'triton' or 'cuda'");
 }
 
+GemmRequest
+domain_request(
+    Count m,
+    Count n,
+    Count k,
+    Count batch,
+    Count registers,
+    std::string_view name,
+    std::optional<double> max_workspace_bytes
+) {
+    GemmRequest request{m, n, k, batch, registers, 0};
+    request.backend = backend(name);
+    request.max_workspace_bytes = max_workspace_bytes;
+    return request;
+}
+
 GemmPolicy
 gemm_policy(py::handle p) {
     using Axis = GemmPolicy::Axis;
@@ -243,7 +259,8 @@ bind_gemm_search(py::module_& m) {
                         bool stream,
                         bool specialize,
                         bool exhaustive,
-                        std::string_view name) {
+                        std::string_view name,
+                        std::optional<double> max_workspace_bytes) {
                 return GemmRequest{
                     m,
                     n,
@@ -255,7 +272,8 @@ bind_gemm_search(py::module_& m) {
                     stream,
                     specialize,
                     exhaustive,
-                    backend(name)
+                    backend(name),
+                    max_workspace_bytes
                 };
             }),
             "m"_a,
@@ -268,7 +286,8 @@ bind_gemm_search(py::module_& m) {
             "stream"_a,
             "specialize"_a,
             "exhaustive"_a,
-            "backend"_a = "model"
+            "backend"_a = "model",
+            "max_workspace_bytes"_a = py::none()
         );
     py::class_<kernels::GemmDomain>(m, "GemmDomain")
         .def_readonly("witness", &kernels::GemmDomain::witness)
@@ -366,9 +385,10 @@ bind_gemm_search(py::module_& m) {
                double minimum_occupancy,
                const std::array<double, 3>& walls_us,
                std::optional<double> target_us,
-               std::string_view name) {
+               std::string_view name,
+               std::optional<double> max_workspace_bytes) {
                 return planner.certificate(
-                    {m, n, k, batch, registers, 0, true, true, true, true, backend(name)},
+                    domain_request(m, n, k, batch, registers, name, max_workspace_bytes),
                     {minimum_occupancy, std::ranges::max(walls_us), target_us},
                     walls_us
                 );
@@ -383,6 +403,7 @@ bind_gemm_search(py::module_& m) {
             "walls_us"_a,
             "target_us"_a,
             "backend"_a = "model",
+            "max_workspace_bytes"_a = py::none(),
             py::call_guard<py::gil_scoped_release>()
         )
         .def(
@@ -396,9 +417,10 @@ bind_gemm_search(py::module_& m) {
                double minimum_occupancy,
                double floor_us,
                std::optional<double> target_us,
-               std::string_view name) {
+               std::string_view name,
+               std::optional<double> max_workspace_bytes) {
                 return planner.feasibility(
-                    {m, n, k, batch, registers, 0, true, true, true, true, backend(name)},
+                    domain_request(m, n, k, batch, registers, name, max_workspace_bytes),
                     {minimum_occupancy, floor_us, target_us}
                 );
             },
@@ -411,6 +433,7 @@ bind_gemm_search(py::module_& m) {
             "floor_us"_a,
             "target_us"_a,
             "backend"_a = "model",
+            "max_workspace_bytes"_a = py::none(),
             py::call_guard<py::gil_scoped_release>()
         );
 }

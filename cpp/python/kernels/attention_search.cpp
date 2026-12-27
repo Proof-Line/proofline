@@ -170,7 +170,8 @@ bind_attention_search(py::module_& module) {
                         const occupancy::Limits& limits,
                         py::object policy,
                         py::object launch,
-                        py::object work) {
+                        py::object work,
+                        std::optional<double> max_workspace_bytes) {
                 const bool paged = work.attr("paged").cast<bool>();
                 std::optional<AttentionOperands> triton;
                 const py::object physical = launch.attr("triton");
@@ -214,8 +215,16 @@ bind_attention_search(py::module_& module) {
                     work.attr("floor").cast<double>(),
                     triton,
                     launch.attr("workspace_bytes").cast<double>(),
+                    max_workspace_bytes,
                 };
-            })
+            }),
+            py::arg("machine"),
+            py::arg("limits"),
+            py::arg("policy"),
+            py::arg("launch"),
+            py::arg("work"),
+            py::pos_only(),
+            py::arg("max_workspace_bytes") = py::none()
         )
         .def(
             "axes",

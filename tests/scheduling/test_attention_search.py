@@ -101,7 +101,13 @@ def test_workspace_inverts_the_causal_shard_staircase() -> None:
     # The first query block sees one panel; only the last row reaches
     # panel two. Two shards need 16 + 2 rows, not a dense 17 * 2.
     budget: int = (16 + 2) * (16 + 1) * 4
-    for available, upper in ((budget - 1, 1), (budget, 2)):
+    for available, offered, upper in (
+        (budget - 1, None, 1),
+        (budget, None, 2),
+        (budget + 1, budget - 1, 1),
+        (budget - 1, budget + 1, 1),
+        (budget + 1, budget, 2),
+    ):
         ir: ConstraintIR = compile_constraints(
             "h100",
             config={
@@ -116,12 +122,50 @@ def test_workspace_inverts_the_causal_shard_staircase() -> None:
                 q_len=queries,
                 kv_len=17,
                 causal=True,
+                max_workspace_bytes=offered,
             )
             window: dict[str, Any] = next(
                 w for w in report["domain"]["windows"] if w["Br"] == w["Bc"] == 16
             )
             assert window["max_split_kv"] == upper
             assert report["domain"]["workspace_capacity_bytes"] == available
+            assert report["domain"]["max_workspace_bytes"] == offered
+            limit: int = available if offered is None else min(available, offered)
+            assert report["domain"]["workspace_limit_bytes"] == limit
+
+
+def test_workspace_budget_ranks_admitted_shards_before_top_one() -> None:
+    target: ConstraintIR = compile_constraints("h100")
+    # Each shard writes one FP32 partial and one log-sum-exp per output head.
+    per_shard: int = 128 * (512 + 1) * 4
+    for budget, expected in ((None, 9), (5 * per_shard, 5), (5 * per_shard - 1, 4), (0, 1)):
+        report: dict[str, Any] = attention.solve_attention_schedule(
+            device=target,
+            num_q_heads=128,
+            mla_kv_lora_rank=512,
+            top_k=1,
+            max_workspace_bytes=budget,
+        )
+        assert report["constraint_revision"] == target.revision()
+        assert len(report["top_candidates"]) == 1
+        assert report["best_schedule"]["split_kv"] == expected
+        assert report["best_schedule"]["workspace_bytes"] == (expected * per_shard if expected > 1 else 0)
+        if budget is not None:
+            assert max(report["domain"]["splits"]) == expected
+
+
+def test_zero_workspace_only_admits_an_unsplit_explicit_schedule() -> None:
+    legacy: dict[str, Any] = attention.solve_attention_schedule(
+        device="h100", policy="attention_legacy", max_workspace_bytes=0
+    )
+    assert legacy["domain"]["splits"] == [1]
+    with use_config({"catalogs": {"nongemm": {"attention": {"decode_splits": [2, 3]}}}}):
+        empty: dict[str, Any] = attention.solve_attention_schedule(
+            device="h100", max_workspace_bytes=0
+        )
+        assert empty["best_schedule"] is None
+        assert empty["domain"]["splits"] == []
+        assert "workspace" in empty["alerts"][0]
 
 
 @pytest.mark.parametrize(("br", "bc"), [(256, 16), (16, 512), (64, 64)])

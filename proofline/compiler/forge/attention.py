@@ -11,6 +11,7 @@ from proofline.compiler.forge.common import _register_option
 from proofline.compiler.forge.launches import _emit_cuda_graph_wrapper
 from proofline.config import effective_settings
 from proofline.hardware.constraints import ConstraintIR
+from proofline.scheduling.causal_tiles import _causal_qblock_kv_counts
 from proofline.scheduling.defaults import INHERIT
 
 
@@ -21,6 +22,7 @@ def plan_attention_tiles(
     max_registers: int,
     backend: str,
     top_k: int | None = None,
+    max_workspace_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Bind the head layout once for both the starter and its tuning moves."""
     from proofline.scheduling.attention import solve_attention_schedule
@@ -52,6 +54,7 @@ def plan_attention_tiles(
         kv_dtype=None,
         device=target,
         max_regs_per_thread=max_registers,
+        max_workspace_bytes=max_workspace_bytes,
         top_k=top_k if top_k is not None else INHERIT,
         backend="triton" if backend == "triton" else "model",
     )
@@ -131,11 +134,21 @@ def _attention_resources(
             or stages > min(window["max_stages"], ceil_div(panels, split))
         ):
             return None
+        workspace: int = 0
+        if split > 1:
+            # Mutating either tile dimension changes the compact causal
+            # prefixes. Use this trial's masked rows, not the winner's.
+            rows: int = _causal_qblock_kv_counts(
+                problem["q_len"], problem["kv_len"], window["Br"], window["Bc"],
+                problem["causal"], split,
+            )["merge_active_rows_shards"]
+            workspace = rows * problem["batch"] * problem["num_q_heads"] * 4 * (problem["v_head_dim"] + 1)
         return {
             "shared_bytes": math.ceil(
                 window["fixed_shared_bytes"] + stages * window["stage_bytes"]
             ),
             "registers": window["registers"][window["warps"].index(warps)],
+            "workspace_bytes": workspace,
         }
     return None
 

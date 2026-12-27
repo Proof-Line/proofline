@@ -17,7 +17,7 @@ from proofline.config import current_config
 from proofline.hardware.arch_specs import _occupancy_report
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
-from proofline.scheduling.defaults import INHERIT, ScheduleDefaults
+from proofline.scheduling.defaults import INHERIT, ScheduleDefaults, workspace_domain
 from proofline.scheduling.layout_policy import LAYOUT
 from proofline.scheduling.policies import GemmBackend, GemmPolicy, resolve_policy
 
@@ -262,6 +262,7 @@ def enumerate_gemm(
     exhaustive_for_proof: bool,
     top_k: int = 0,
     backend: GemmBackend = "model",
+    max_workspace_bytes: int | None = None,
 ) -> Search:
     from proofline._native.gemm_search import GemmRequest
 
@@ -282,8 +283,10 @@ def enumerate_gemm(
         allow_warp_spec,
         exhaustive_for_proof,
         backend,
+        max_workspace_bytes,
     )
     result, bm, bn, witness, audits, info = planner.solve(request)
+    info.update(workspace_domain(info["workspace_capacity_bytes"], max_workspace_bytes))
     if backend == "cuda":
         atom = (1, 1, 1)
         mma = "fma.rn.f32"
@@ -326,6 +329,8 @@ def enumerate_gemm(
             del tile["num_warps"]
             size: float = tile["BLOCK_M"] * tile["BLOCK_N"] * 4 / 1024.0
             reason: str = f"TMEM accumulator ({size:.1f} KiB) > {constraints.arch} TMEM limit ({constraints.tensor_memory_bytes / 1024.0:.0f} KiB)"
+        elif bucket == "workspace_cap_exceeded":
+            reason = f"{kind} exceeds the {info['workspace_limit_bytes']} B workspace limit"
         else:
             occ: Report = _occupancy_report(
                 regs,

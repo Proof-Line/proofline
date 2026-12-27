@@ -91,6 +91,14 @@ main() {
     request.trial.chunk = 14;
     assert(schedule_reduction(request, 1, 64).feasible == 0);
     request.trial = {};
+    request.max_workspace_bytes = 16.;
+    assert(schedule_reduction(request, 1, 64).domain.splits.back() == 4);
+    assert(request.workspace_capacity_bytes == 20);
+    request.max_workspace_bytes = 0.;
+    assert(schedule_reduction(request, 1, 64).domain.splits.size() == 1);
+    request.workspace_capacity_bytes = 0.;
+    assert(request.workspace_split_limit(1) == 0);
+    request.max_workspace_bytes = 64.;
     request.workspace_capacity_bytes = 19;
     assert(request.workspace_split_limit(1) == 4);
     assert(schedule_reduction(request, 1, 64).domain.splits.back() == 4);

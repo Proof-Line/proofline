@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from proofline import ConstraintIR, compile_constraints, synthesize_kernel_scaffold
+from proofline.compiler.forge.attention import _attention_resources, plan_attention_tiles
 from proofline.scheduling.attention import solve_attention_schedule
 
 
@@ -88,6 +89,7 @@ def test_tuning_override_checks_its_own_shard_and_staging_budget() -> None:
     assert active["override_resources"] == {
         "shared_bytes": 2816 + 2 * 4096,
         "registers": 50,
+        "workspace_bytes": 8 * 3 * (64 + 1) * 4,
     }
     # Four panels split three ways have no three-panel shard. A manual
     # edit is still available, labelled separately from the solver's price.
@@ -111,6 +113,29 @@ def test_emitter_carries_the_register_cap_to_both_split_stages() -> None:
     assert report["schedule_summary"]["split_kv"] > 1
     assert report["maxnreg"] == 64
     assert report["code"].count("maxnreg=64") == 2
+
+
+def test_forge_workspace_ceiling_tracks_the_edited_causal_tile() -> None:
+    target: ConstraintIR = compile_constraints("h100")
+    shape: dict[str, int] = {
+        "batch": 1, "num_q_heads": 1, "num_kv_heads": 1, "q_len": 17, "kv_len": 17, "head_dim": 16,
+    }
+    edit: dict[str, int] = {
+        "Br": 16, "Bc": 16, "num_warps": 2, "num_stages": 1, "split_kv": 2, "gqa_packed_heads": 1,
+    }
+    # One full block with a single shard, then one row with two shards.
+    requested: int = (16 + 2) * 4 * (16 + 1)
+    for offered in (requested, requested - 1, 0):
+        plan: dict[str, Any] = plan_attention_tiles(
+            target, "bf16", shape, 255, "triton", top_k=1, max_workspace_bytes=offered
+        )
+        assert plan["domain"]["workspace_limit_bytes"] == offered
+        resources: dict[str, int] | None = _attention_resources(plan, edit)
+        if offered == requested:
+            assert resources and resources["workspace_bytes"] == requested
+        else:
+            assert resources is None
+            assert plan["best_schedule"]["workspace_bytes"] == 0
 
 
 @pytest.mark.parametrize(

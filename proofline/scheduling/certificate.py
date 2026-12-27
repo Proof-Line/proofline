@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Any
 
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
-from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
+from proofline.scheduling.defaults import (
+    INHERIT,
+    Default,
+    ScheduleDefaults,
+    workspace_budget,
+    workspace_domain,
+)
 from proofline.scheduling.gemm_domain import prepare_gemm_planner, triton_config
 from proofline.scheduling.policies import GemmBackend, GemmPolicy, resolve_policy
 
@@ -27,6 +33,7 @@ def prove_schedule_z3(
     backend: GemmBackend = "model",
     target_us: float | None = None,
     max_regs_per_thread: int | Default = INHERIT,
+    max_workspace_bytes: int | None = None,
     min_occupancy_pct: float | Default = INHERIT,
 ) -> dict[str, Any]:
     """Check GEMM latency feasibility over all hardware-legal points of the policy.
@@ -50,6 +57,7 @@ def prove_schedule_z3(
     k_i: int = defaults.count("k", k)
     b_i: int = defaults.count("batch", batch)
     max_regs_i: int = defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread")
+    max_workspace_bytes = workspace_budget(max_workspace_bytes)
     if target_us is not None and (
         isinstance(target_us, bool)
         or not isinstance(target_us, (int, float))
@@ -84,12 +92,14 @@ def prove_schedule_z3(
 
     planner: GemmPlanner = prepare_gemm_planner(cap, dtype, options)
     domain: GemmDomain = planner.certificate(
-        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, backend
+        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, backend,
+        max_workspace_bytes,
     )
     report: dict[str, Any] = {
         "constraint_revision": cap.revision(),
         "policy": policy_name,
         "backend": backend,
+        **workspace_domain(cap.profile.usable_vram_bytes() or None, max_workspace_bytes),
         "domain_reduction": "exact_predicate_partition",
         "n_domain_attempted": domain.attempted,
         "rejection_histogram": domain.histogram,

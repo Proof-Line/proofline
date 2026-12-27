@@ -57,6 +57,7 @@ from proofline.config import effective_settings
 from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.scheduling.defaults import workspace_budget
 
 
 class _Heads(Enum):
@@ -73,6 +74,7 @@ def synthesize_kernel_scaffold(
     include_launch_wrapper: bool = True,
     static_shapes: bool = True,
     max_regs_per_thread: int | None = None,
+    max_workspace_bytes: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
     # GEMM / fused_mlp params
     m: int | None = None,
@@ -137,6 +139,7 @@ def synthesize_kernel_scaffold(
     _strict_bool(include_launch_wrapper, "include_launch_wrapper")
     _strict_bool(static_shapes, "static_shapes")
     max_regs = _strict_int(max_regs_per_thread, "max_regs_per_thread", min_val=1, max_val=255)
+    max_workspace_bytes = workspace_budget(max_workspace_bytes)
     dev: GPU = _resolve_gpu(gpu)
     target: ConstraintIR = dev.constraint_ir()
     cap = get_arch_capability(dev)
@@ -166,16 +169,19 @@ def synthesize_kernel_scaffold(
             solve_gemm_schedule,
             m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, epilogue_ops=ep_ops,
             max_regs_per_thread=max_regs,
+            max_workspace_bytes=max_workspace_bytes,
             backend=gemm_backend(backend, target, str(dtype)),
             allow_stream_k=False, allow_warp_spec=False,
             allow_split_k=triton and not ep_ops,
         )
-        split_edit: int | None = knobs.get("split_k") or knobs.get("SPLIT_K")
+        split_edit: int | None = knobs.get("SPLIT_K") or knobs.get("split_k")
         sched = plan(inspect=probe, inspect_split_k=int(split_edit or 1) if probe else None)
         # A partial edit inherits the winner's other coordinates. Inspection
         # reuses the cached native solution, including the selected split.
         original: dict[str, Any] | None = sched["best_schedule"]
-        if original and any(knobs.get(key) is not None for key in coordinates):
+        if original and (split_edit is not None or any(
+            knobs.get(key) is not None for key in (*coordinates, "num_stages")
+        )):
             effective_split: int = int(split_edit or original["split_k"])
             if not probe or effective_split != int(split_edit or 1):
                 probe = tuple(int(knobs.get(key) or original[key]) for key in coordinates)
@@ -184,6 +190,7 @@ def synthesize_kernel_scaffold(
             matrix_example = solve_gemm_schedule(
                 m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, top_k=1,
                 max_regs_per_thread=max_regs, backend="model", allow_stream_k=False,
+                max_workspace_bytes=max_workspace_bytes,
                 allow_warp_spec=False, allow_split_k=False,
             )["best_schedule"]
     elif family == "attention":
@@ -192,6 +199,7 @@ def synthesize_kernel_scaffold(
                 "batch": batch, "num_q_heads": num_q_heads, "num_kv_heads": num_kv_heads,
                 "q_len": q_len, "kv_len": kv_len, "head_dim": head_dim, "causal": causal,
             }, max_regs, backend,
+            max_workspace_bytes=max_workspace_bytes,
         )
     elif family == "reduction":
         from proofline.scheduling.non_gemm_solvers import solve_fused_reduction_schedule
@@ -202,6 +210,7 @@ def synthesize_kernel_scaffold(
         sched = solve_fused_reduction_schedule(
             op_kind=op_kind, num_rows=nr, hidden_dim=hd, dtype=dtype, device=target,
             max_regs_per_thread=max_regs, lowering="triton" if backend == "triton" else "any",
+            max_workspace_bytes=max_workspace_bytes,
         )
     elif family == "moe":
         from proofline.scheduling.non_gemm_solvers import (
@@ -236,6 +245,7 @@ def synthesize_kernel_scaffold(
         sched = solve_fused_reduction_schedule(
             op_kind="rmsnorm", num_rows=nr, hidden_dim=hd, dtype=dtype, device=target,
             max_regs_per_thread=max_regs, lowering="streaming",
+            max_workspace_bytes=max_workspace_bytes,
         )
         sched["problem"] = {"num_rows": nr, "hidden_dim": hd, "recurrent_steps": st}
         if sched["best_schedule"]:
@@ -299,7 +309,12 @@ def synthesize_kernel_scaffold(
                 f"shared, {domain['physical']['shared_bytes_per_cta']} B available; "
                 f"{window['registers']} registers/thread requested, {window['register_limit']} available"
             )
-            if domain["backend"] != "model" and domain["unavailable_reason"]:
+            if window["status"] == "workspace":
+                detail = (
+                    f"{window['schedule_kind']} needs {window['workspace_bytes']:g} B "
+                    f"workspace, {domain['workspace_limit_bytes']} B available"
+                )
+            elif domain["backend"] != "model" and domain["unavailable_reason"]:
                 detail = domain["unavailable_reason"]
             reasons = f"{reasons}; {detail}" if reasons else detail
         elif family == "attention" and not reasons:
@@ -329,6 +344,7 @@ def synthesize_kernel_scaffold(
                 report["override_resources"] = {
                     "shared_bytes": max(inspected["exchange_bytes"], inspected["stage_bytes"] * stage),
                     "registers": inspected["registers"],
+                    "workspace_bytes": inspected["workspace_bytes"],
                 }
         fields: tuple[str, ...] = {
             "attention": ("Br", "Bc", "num_warps", "num_stages", "split_kv"),
@@ -348,7 +364,7 @@ def synthesize_kernel_scaffold(
 
             bs, admitted = _reduction_override(
                 sched["problem"], best or {}, config_overrides, warps,
-                target=target, max_regs=max_regs,
+                target=target, max_regs=max_regs, max_workspace_bytes=max_workspace_bytes,
             )
             report["override_in_domain"] = admitted
             if admitted:

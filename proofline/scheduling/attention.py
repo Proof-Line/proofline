@@ -24,7 +24,13 @@ from proofline.scheduling.attention_cost import (
 from proofline.scheduling.causal_tiles import (
     _exact_causal_active_pairs,
 )
-from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
+from proofline.scheduling.defaults import (
+    INHERIT,
+    Default,
+    ScheduleDefaults,
+    workspace_budget,
+    workspace_domain,
+)
 from proofline.scheduling.layout_analyzer import (
     analyze_smem_bank_conflicts,
 )
@@ -111,6 +117,7 @@ def solve_attention_schedule(
     paged_kv_block_size: int | None | Default = INHERIT,
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
+    max_workspace_bytes: int | None = None,
     target_name: str = "attention",
     backend: DotBackend = "model",
 ) -> dict[str, Any]:
@@ -183,6 +190,7 @@ def solve_attention_schedule(
         dev,
         top_k_i,
         max_regs_i,
+        workspace_budget(max_workspace_bytes),
         tgt_str,
         backend,
     )
@@ -208,6 +216,7 @@ def _solve_attention_schedule_impl(
     dev: GPU,
     top_k_i: int,
     max_regs_i: int,
+    max_workspace_bytes: int | None,
     tgt_str: str,
     backend: DotBackend,
 ) -> dict[str, Any]:
@@ -309,7 +318,7 @@ def _solve_attention_schedule_impl(
         latent=mla_rank_i is not None,
     )
     request: attention_search.Search = attention_search.Search(
-        machine, limits, policy, launch, work
+        machine, limits, policy, launch, work, max_workspace_bytes
     )
     br_opts, bc_opts, minimum_bytes = request.axes(batch, inputs["rows"], inputs["columns"])
     if restriction:
@@ -376,8 +385,10 @@ def _solve_attention_schedule_impl(
         max_regs_per_thread=max_regs_i,
         max_split_waves=policy.max_split_waves,
         minimum_unpadded_shared_bytes=minimum_bytes,
-        workspace_capacity_bytes=launch.workspace_bytes if launch.workspace_bytes > 0 else None,
         n_shapes=len(shapes),
+        **workspace_domain(
+            launch.workspace_bytes if launch.workspace_bytes > 0 else None, max_workspace_bytes
+        ),
     )
     if emitted:
         domain.update(
@@ -441,6 +452,8 @@ def _solve_attention_schedule_impl(
             alerts.append(
                 f"The selected warp teams exceed the {domain['max_warps_per_cta']}-warp CTA limit."
             )
+        elif inputs["splits"] and 1 not in inputs["splits"] and domain["workspace_limit_bytes"] == 0:
+            alerts.append("A zero-byte workspace requires the unsplit attention schedule (split_kv=1).")
         else:
             alerts.append(
                 f"The selected tiles exhaust the launch domain with {max_regs_i} registers/thread "

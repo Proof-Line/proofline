@@ -1,6 +1,7 @@
 #include "gemm_family.hpp"
 #include "gemm_selection.hpp"
 #include <proofline/kernels/bank_repair.hpp>
+#include <proofline/kernels/workspace.hpp>
 
 #include <cmath>
 #include <limits>
@@ -402,7 +403,7 @@ Family::enumerate(GemmPlan& plan, selection::Certificate* certificate) const {
                     continue;
                 if ((mode == Kind::split && r.max_split < 2)
                     || (mode == Kind::stream
-                        && (!r.stream_steps || r.stream_bytes > target.workspace_bytes)))
+                        && (!r.stream_steps || r.stream_bytes > domain.workspace_limit_bytes)))
                     continue;
                 for (Count w : mode == Kind::specialized ? grouped : ordinary) {
                     if (!derives_teams(mode) && !legal_team(block, mode, w))
@@ -662,6 +663,7 @@ GemmPlanner::domain(const GemmRequest& q) const {
         target_.tma && q.backend == GemmBackend::Model ? policy.barrier_bytes : 0;
     domain.bandwidth_floor = policy.bandwidth_floor;
     domain.workspace_fraction = policy.workspace_fraction;
+    domain.workspace_limit_bytes = workspace_limit(target_.workspace_bytes, q.max_workspace_bytes);
     domain.reject_limit = policy.reject_limit;
     domain.exhaustive = q.exhaustive;
     return domain;

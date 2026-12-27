@@ -45,7 +45,8 @@ request(
     const std::string& lowering,
     const std::string& dtype,
     double workspace_capacity_bytes,
-    const std::array<nongemm::Count, 5>& coordinates
+    const std::array<nongemm::Count, 5>& coordinates,
+    std::optional<double> max_workspace_bytes
 ) {
     using Count = nongemm::Count;
     using Size = occupancy::Count;
@@ -81,7 +82,8 @@ request(
                                 : RowLowering::any,
         emitted_element_bytes(dtype),
         workspace_capacity_bytes,
-        {coordinates[0], coordinates[1], coordinates[2], coordinates[3], coordinates[4]}
+        {coordinates[0], coordinates[1], coordinates[2], coordinates[3], coordinates[4]},
+        max_workspace_bytes
     };
 }
 } // namespace
@@ -157,7 +159,8 @@ bind_reduction_search(py::module_& m) {
             py::arg("lowering") = "any",
             py::arg("dtype") = "",
             py::arg("workspace_capacity_bytes") = 0.,
-            py::arg("coordinates") = std::array<nongemm::Count, 5>{}
+            py::arg("coordinates") = std::array<nongemm::Count, 5>{},
+            py::arg("max_workspace_bytes") = py::none()
         )
         .def_property_readonly("operand_bytes", &ReductionRequest::operand_bytes)
         .def_property_readonly("partial_words", &ReductionRequest::partial_words)

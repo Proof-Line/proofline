@@ -72,6 +72,21 @@ main() {
     assert(schedule->plan.attempted == 8 && schedule->plan.feasible == 4);
     assert(schedule->plan.choices.size() == 2);
 
+    // Unknown physical capacity and a caller offering zero bytes have
+    // distinct meanings, including for an explicitly replayed grid.
+    AttentionSearch budgeted = request;
+    budgeted.max_workspace_bytes = 0.;
+    const auto single = schedule_attention(budgeted, geometry, 1).value();
+    assert(single.shapes.size() == 1 && single.shapes.front().split == 1);
+    const std::array split_work{
+        attention_population(geometry.extent, {16, 16, 2, 8, 0., 0., true}).value()
+    };
+    assert(search_attention(budgeted, split_work, 1).feasible == 0);
+    budgeted.max_workspace_bytes = 16 * 2 * (16 + 1) * sizeof(float);
+    assert(search_attention(budgeted, split_work, 1).feasible == 2);
+    budgeted.workspace_bytes = *budgeted.max_workspace_bytes - 1.;
+    assert(schedule_attention(budgeted, geometry, 1)->shapes.size() == 1);
+
     // At 5000 B, Q + P + barrier costs 1280 B for Bc=16. The 1024 B
     // K/V panel fits three times. Four panels split into 1..4 shards
     // give useful depths 3,2,2,1. Bc=32 fits just one stage and has two

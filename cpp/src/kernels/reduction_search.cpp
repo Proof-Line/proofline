@@ -1,6 +1,7 @@
 #include "proofline/kernels/reduction_search.hpp"
 #include "proofline/decimal.hpp"
 #include "proofline/kernels/emission.hpp"
+#include "proofline/kernels/workspace.hpp"
 #include "proofline/layout.hpp"
 #include <algorithm>
 #include <bit>
@@ -699,9 +700,10 @@ Count
 ReductionRequest::workspace_split_limit(Count rows) const {
     if (!rows)
         throw std::invalid_argument("workspace requires positive rows");
-    if (!(workspace_capacity_bytes > 0))
-        return std::numeric_limits<Count>::max();
-    const double slots = std::floor(workspace_capacity_bytes / (partial_words() * sizeof(float)));
+    const double physical = workspace_capacity_bytes > 0 ? workspace_capacity_bytes
+                                                         : std::numeric_limits<double>::infinity();
+    const double available = workspace_limit(physical, max_workspace_bytes);
+    const double slots = std::floor(available / (partial_words() * sizeof(float)));
     if (slots >= 0x1p64)
         return std::numeric_limits<Count>::max();
     return static_cast<Count>(slots) / rows;

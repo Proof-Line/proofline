@@ -10,6 +10,7 @@ from proofline._utils import ceil_div, strict_int
 from proofline.compiler.forge.common import _next_pow2, _register_option
 from proofline.compiler.forge.launches import _emit_cuda_graph_wrapper
 from proofline.hardware.constraints import ConstraintIR
+from proofline.scheduling.defaults import workspace_domain
 
 
 def _reduction_override(
@@ -20,6 +21,7 @@ def _reduction_override(
     *,
     target: ConstraintIR,
     max_regs: int,
+    max_workspace_bytes: int | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Re-price an edit by intersecting the physical domain, not the shortlist."""
     from proofline.scheduling.reduction import resolve_reduction_trial
@@ -40,6 +42,7 @@ def _reduction_override(
         dtype=problem["dtype"],
         device=target,
         max_regs_per_thread=max_regs,
+        max_workspace_bytes=max_workspace_bytes,
         coordinates=coordinates,
     )
     if candidate is not None and overrides.get("regime") in (None, candidate["regime"]):
@@ -73,7 +76,9 @@ def _reduction_override(
         "vector_elems": vector,
         "partial_words": words,
         "workspace_bytes": rows * split * words * 4,
-        "workspace_capacity_bytes": problem.get("workspace_capacity_bytes"),
+        **workspace_domain(
+            problem.get("workspace_capacity_bytes"), max_workspace_bytes
+        ),
         "merge_iteration_elements": min(threads, _next_pow2(split)) if split > 1 else 0,
     }, False
 
@@ -328,7 +333,9 @@ def proofline_fused_reduction_kernel({params}, N, {eps}BLOCK_N: tl.constexpr):
     chunk: int = bs["chunk_hidden_dim"]
     merge_tile: int = bs["merge_iteration_elements"]
     words: int = bs["partial_words"]
-    capacity: int | None = bs.get("workspace_capacity_bytes")
+    capacity: int | None = bs.get(
+        "workspace_limit_bytes", bs.get("workspace_capacity_bytes")
+    )
     if words != len(fields):
         raise ValueError(f"{op} requires {len(fields)} partial words, got {words}")
     owner: str = """    pid = tl.program_id(0).to(tl.int64)
@@ -350,7 +357,7 @@ def proofline_fused_reduction_kernel({params}, N, {eps}BLOCK_N: tl.constexpr):
     # A launcher may receive a taller tensor than the study. Reuse its
     # partial buffer in row batches under the exact same workspace ceiling.
     batch: str = (
-        "rows" if not capacity else f"min(rows, {capacity // (split * words * 4)})"
+        "rows" if capacity is None else f"min(rows, {capacity // (split * words * 4)})"
     )
     local_jit, local_params, local_call = _tensor_arguments(local_inputs)
     merge_jit, merge_params, merge_call = _tensor_arguments(output_inputs)

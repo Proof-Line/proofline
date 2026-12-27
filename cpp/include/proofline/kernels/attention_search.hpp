@@ -90,7 +90,8 @@ struct AttentionSearch {
     // A dense Triton launch stages the padded head and the actual pointer
     // width. The logical widths above still govern in-bounds HBM traffic.
     std::optional<AttentionOperands> triton{};
-    double workspace_bytes{}; // positive iff usable memory was supplied
+    double workspace_bytes{};                    // positive iff usable memory was supplied
+    std::optional<double> max_workspace_bytes{}; // query; zero permits only a single shard
 
     [[nodiscard]] AttentionOperands
     staged() const noexcept {

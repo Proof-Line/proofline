@@ -10,7 +10,8 @@ proofline_service(kernels dispatch)
 proofline_service(kernels emission SOURCES src/kernels/emit_triton.cpp src/kernels/emit_triton_autograd.cpp
   src/kernels/emit_cuda.cpp src/kernels/emit_rotary.cpp src/kernels/emit_library.cpp)
 proofline_service(kernels gemm_search)
-proofline_service(kernels kernel_catalog NO_BINDING HEADERS include/proofline/kernels/axis_policy.hpp)
+proofline_service(kernels kernel_catalog NO_BINDING HEADERS
+  include/proofline/kernels/axis_policy.hpp include/proofline/kernels/workspace.hpp)
 proofline_service(kernels moe_catalog NO_BINDING)
 proofline_service(kernels moe_search)
 proofline_service(kernels portfolio)

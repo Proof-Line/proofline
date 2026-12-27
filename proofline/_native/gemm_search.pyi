@@ -31,6 +31,7 @@ class GemmRequest:
         specialize: bool,
         exhaustive: bool,
         backend: GemmBackend = "model",
+        max_workspace_bytes: int | None = None,
     ) -> None: ...
 
 class GemmDomain:
@@ -123,6 +124,7 @@ class GemmPlanner:
         walls_us: tuple[float, float, float],
         target_us: float | None,
         backend: GemmBackend = "model",
+        max_workspace_bytes: int | None = None,
     ) -> GemmDomain: ...
     def feasibility(
         self,
@@ -135,4 +137,5 @@ class GemmPlanner:
         floor_us: float,
         target_us: float | None,
         backend: GemmBackend = "model",
+        max_workspace_bytes: int | None = None,
     ) -> GemmDomain: ...

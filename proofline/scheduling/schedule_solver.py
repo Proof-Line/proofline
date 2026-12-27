@@ -14,7 +14,7 @@ from proofline.hardware.arch_specs import recommend_async_pipeline_note
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.certificate import prove_schedule_z3 as prove_schedule_z3
-from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
+from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults, workspace_budget
 from proofline.scheduling.gemm_domain import (
     Reference,
     Report,
@@ -52,6 +52,7 @@ class _Query:
     specialized: bool
     max_registers: int
     backend: GemmBackend
+    max_workspace_bytes: int | None
 
 
 def _search(q: _Query) -> Search:
@@ -70,6 +71,7 @@ def _search(q: _Query) -> Search:
         policy=q.policy,
         top_k=q.top_k,
         backend=q.backend,
+        max_workspace_bytes=q.max_workspace_bytes,
     )
 
 
@@ -324,6 +326,9 @@ def _describe_domain(
     return {
         "policy": key,
         "backend": q.backend,
+        "workspace_capacity_bytes": info["workspace_capacity_bytes"],
+        "max_workspace_bytes": q.max_workspace_bytes,
+        "workspace_limit_bytes": info["workspace_limit_bytes"],
         "source": "explicit_grid" if legacy else "derived",
         "geometry": "explicit_pairs"
         if axes["tiles"] != "derive"
@@ -358,6 +363,7 @@ def _describe_domain(
         },
         "query": {
             "max_regs_per_thread": q.max_registers,
+            "max_workspace_bytes": q.max_workspace_bytes,
             "max_split_waves": q.policy.max_split_waves,
             "modes": [name for name in q.policy.modes if modes[name]],
             "ranking": list(q.policy.ranking),
@@ -398,12 +404,15 @@ def solve_gemm_schedule(
     inspect_mode: str | None = None,
     inspect_split_k: int | None = None,
     max_regs_per_thread: int | Default = INHERIT,
+    max_workspace_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Rank the joint GEMM domain induced by shape, target, lowering and policy.
 
     Use backend="triton" for direct-pointer dot tiles or "cuda" for the FMA strip. Supply
     inspect=(BM, BN, BK, warps) to explain a particular family's pipeline
     depths in domain["slice"]; the ranking and certificate remain unchanged.
+    max_workspace_bytes bounds the split domain before ranking; zero permits
+    every mode that can execute this shape without temporary storage.
     """
     defaults: ScheduleDefaults = ScheduleDefaults()
     dev: GPU | None = (
@@ -428,6 +437,7 @@ def solve_gemm_schedule(
         bool(allow_warp_spec) and backend == "model",
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
         backend,
+        workspace_budget(max_workspace_bytes),
     )
     ep_list: tuple[str, ...] = ordered_epilogue(epilogue_ops)
     domain: Search = current_config().memoize(_search_cache)(q)

@@ -2,6 +2,7 @@
 #include "proofline/decimal.hpp"
 #include "proofline/kernels/codegen.hpp"
 #include "proofline/kernels/product_space.hpp"
+#include "proofline/kernels/workspace.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -33,6 +34,12 @@ stage(
     if (compute >= launch)
         return {compute, arithmetic};
     return {launch, "launch_latency"};
+}
+
+// One FP32 partial value vector and one FP32 log-sum-exp per active row.
+double
+partial_row_bytes(const AttentionSearch& request) {
+    return sizeof(float) * (request.value_width + 1.);
 }
 
 AttentionTiming
@@ -82,7 +89,7 @@ price(const AttentionSearch& request, const AttentionPopulation& work, bool warp
                       * (tile.aligned ? domain.aligned_factor : domain.unaligned_factor);
     const double queries = work.active_query_elements * request.query_bytes;
     const bool split = tile.split > 1;
-    const double workspace = work.merge_rows * (4. * request.value_width + 4.);
+    const double workspace = work.merge_rows * partial_row_bytes(request);
     const double uncached = work.merge_rows * request.query_width * request.query_bytes;
     const double q_load = !split ? queries
                           : queries <= domain.query_cache_fraction * request.l2_bytes
@@ -196,6 +203,7 @@ struct TileWindow {
 struct LaunchSpace {
     const AttentionSearch& request;
     occupancy::Capacity capacity;
+    double workspace;
     bool derived;
 
     struct Budget {
@@ -208,6 +216,10 @@ struct LaunchSpace {
     explicit LaunchSpace(const AttentionSearch& q)
         : request(q),
           capacity(occupancy::capacity(q.limits)),
+          workspace(workspace_limit(
+              q.workspace_bytes > 0. ? q.workspace_bytes : std::numeric_limits<double>::infinity(),
+              q.max_workspace_bytes
+          )),
           derived(
               q.triton
               || q.domain.derived_geometry
@@ -577,28 +589,32 @@ namespace {
 // parallelism, never the number of logical outputs in the workspace.
 double
 workspace_splits(
-    const AttentionSearch& request,
+    const LaunchSpace& space,
     const AttentionGrid& grid,
     const AttentionRow& group,
     Count columns,
     double upper
 ) {
-    if (upper <= 1. || !(request.workspace_bytes > 0.))
+    if (upper <= 1. || !std::isfinite(space.workspace))
         return upper;
     const double row_bytes =
-        (request.value_width + 1.) * sizeof(float) * grid.batch_kv_heads * grid.group_heads;
-    double budget = std::floor(request.workspace_bytes / row_bytes);
-    double rows = group.active_rows > 0. ? group.active_rows : grid.queries;
-    while (rows > 0.) {
-        const double fit = std::floor(budget / rows);
+        partial_row_bytes(space.request) * grid.batch_kv_heads * grid.group_heads;
+    double budget = std::floor(space.workspace / row_bytes);
+    const double rows = group.active_rows > 0. ? group.active_rows : grid.queries;
+    if (budget < rows)
+        return 1.; // A split must store at least one partial for every active row.
+    // Measure the saturated prefix from zero. Subtracting a single tile
+    // directly from an arbitrary-width Q can leave its binary64 value unchanged.
+    for (double covered = 0.; covered < rows; covered += group.rows) {
+        const double remaining = rows - covered;
+        const double fit = std::floor(budget / remaining);
         if (fit >= upper)
             return upper;
-        const double height = std::min<double>(group.rows, rows);
-        const double panels = std::ceil((grid.keys - (rows - height)) / columns);
+        const double height = std::min<double>(group.rows, remaining);
+        const double panels = std::ceil((grid.keys - rows + covered + height) / columns);
         if (!grid.causal || fit < panels)
             return std::max(1., fit); // No intermediate buffer for a single shard.
         budget -= height * panels;
-        rows -= height;
     }
     return upper;
 }
@@ -615,6 +631,7 @@ shapes(
         return {};
     const AttentionCount shortest =
         std::ranges::min_element(grid.rows, {}, &AttentionRow::rows)->rows;
+    const bool derived = space && space->derived;
     std::vector<AttentionShape> shapes;
     for (const AttentionRow& group : grid.rows) {
         const Count row = group.rows;
@@ -634,7 +651,7 @@ shapes(
             const Count column = grid.columns[i];
             if (!column)
                 throw std::invalid_argument("invalid attention tile width");
-            if (!space
+            if (!derived
                 && column > std::max(grid.oversize_floor, grid.keys * grid.oversize_multiple))
                 continue;
             double max_split = std::ceil(grid.keys / column);
@@ -643,8 +660,9 @@ shapes(
                 // shard. Cover the requested SM waves or exhaust the panels.
                 const double waves = std::max(1., std::ceil(grid.maximum_base_ctas / base));
                 max_split = std::min(max_split, waves);
-            }
-            if (space) {
+            } else if (!derived && base >= grid.maximum_base_ctas)
+                max_split = 1.;
+            if (derived) {
                 const AttentionLayout& layout = layouts[i];
                 const TileWindow window = space->window(
                     {row,
@@ -662,8 +680,9 @@ shapes(
                 // ceil(panels/split) >= s iff (s-1)*split < panels.
                 if (minimum > 1)
                     max_split = std::floor((max_split - 1.) / (minimum - 1));
-                max_split = workspace_splits(space->request, grid, group, column, max_split);
             }
+            if (space)
+                max_split = workspace_splits(*space, grid, group, column, max_split);
             if (grid.splits.empty()) {
                 const Count last = static_cast<Count>(bound(max_split));
                 for (Count split = 1; split <= last; ++split)
@@ -673,7 +692,7 @@ shapes(
             for (const Count split : grid.splits) {
                 if (!split)
                     throw std::invalid_argument("invalid attention split");
-                if (split > max_split || (!space && split > 1 && base >= grid.maximum_base_ctas))
+                if (split > max_split)
                     continue;
                 shapes.push_back({row, column, split, heads});
             }
@@ -697,7 +716,7 @@ attention_shapes(
     if (layouts.size() != grid.columns.size())
         throw std::invalid_argument("attention columns and layouts disagree");
     const LaunchSpace space(request);
-    return shapes(grid, space.derived ? &space : nullptr, layouts);
+    return shapes(grid, &space, layouts);
 }
 
 AttentionPlan
@@ -756,6 +775,10 @@ search_attention(
     for (std::size_t index = 0; index < populations.size(); ++index) {
         const AttentionPopulation& work = populations[index];
         const AttentionTile& tile = work.tile;
+        // The SDK also accepts externally counted populations that have
+        // not passed through the split generator.
+        if (work.merge_rows * partial_row_bytes(request) > space.workspace)
+            continue;
         if (!previous
             || tile.rows != previous->rows
             || tile.columns != previous->columns

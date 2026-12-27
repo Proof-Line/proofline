@@ -11,6 +11,36 @@ namespace {
 using namespace proofline::schedule;
 
 void
+verify_workspace(const GemmTarget& target) {
+    const GemmPlanner planner(target, builtin_gemm_policy(), builtin_bank_policy());
+    GemmRequest query{64, 128, 512, 1, 255, 1};
+    query.backend = GemmBackend::Triton;
+    constexpr double plane = 64 * 128 * sizeof(float);
+    for (const int splits : {3, 2, 1}) {
+        query.max_workspace_bytes = splits == 3 ? 3 * plane : splits == 2 ? 3 * plane - 1 : 0.;
+        const auto trial = planner.inspect(query, 16, 16, 16, 2, Kind::split, 3);
+        assert(trial.workspace_bytes == 3 * plane);
+        assert(trial.status == (splits == 3 ? "feasible" : "workspace"));
+        assert(trial.stages.empty() == (splits != 3));
+        const auto plan = planner.search(query);
+        assert(plan.domain.max_split_k == splits);
+        const auto full = planner.feasibility(query, {0., 0.});
+        assert(plan.ranking.attempted == full.enumeration.feasible);
+        assert(std::ranges::all_of(full.enumeration.candidates, [&](const Candidate& candidate) {
+            return candidate.workspace <= *query.max_workspace_bytes;
+        }));
+    }
+
+    // The same query can tighten, but never expand, the device budget.
+    GemmTarget small = target;
+    small.workspace_bytes = 3 * plane - 1;
+    query.max_workspace_bytes = 3 * plane;
+    const GemmPlanner limited(small, builtin_gemm_policy(), builtin_bank_policy());
+    assert(limited.search(query).domain.max_split_k == 2);
+    assert(planner.search(query).domain.max_split_k == 3);
+}
+
+void
 verify_search(const GemmTarget& target, GemmBackend backend, std::vector<Metric> ranking) {
     GemmPolicy policy = builtin_gemm_policy();
     policy.ranking = std::move(ranking);
@@ -197,6 +227,7 @@ main() {
     assert(GemmPlanner(target, policy, banks).search(q).ranking.attempted == 0);
     assert(planner.search(q).ranking.attempted == 8);
 
+    verify_workspace(target);
     verify_search(
         target,
         GemmBackend::Model,

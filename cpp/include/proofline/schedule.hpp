@@ -112,6 +112,9 @@ struct Domain {
     double workspace_fraction;
     std::size_t reject_limit;
     bool exhaustive;
+    // The allocator joins the machine and request once, before imposing
+    // per-protocol shard bounds or replaying explicitly supplied points.
+    double workspace_limit_bytes = std::numeric_limits<double>::infinity();
 };
 
 struct Gemm {

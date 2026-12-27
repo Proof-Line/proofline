@@ -465,7 +465,15 @@ score(
         return std::nullopt;
     }
     const auto allocation_state = launch(p, m, d, b, inner, s, g, iterations, occ, smem, tmem);
-    return price(p, m, d, g, tile, iterations, parts, allocation_state, WaveModel::Archived);
+    const Candidate candidate =
+        price(p, m, d, g, tile, iterations, parts, allocation_state, WaveModel::Archived);
+    // Explicit, archived experiments deliberately visit all requested
+    // strategies. Report an over-budget trial even if its CTA fits.
+    if (candidate.workspace > d.workspace_limit_bytes) {
+        reject(out, d, tile, regs, smem, "workspace_cap_exceeded");
+        return std::nullopt;
+    }
+    return candidate;
 }
 
 Launch

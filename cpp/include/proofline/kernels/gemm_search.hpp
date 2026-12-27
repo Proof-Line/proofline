@@ -79,6 +79,7 @@ struct GemmRequest {
     bool specialize = true;
     bool exhaustive = false;
     GemmBackend backend = GemmBackend::Model;
+    std::optional<double> max_workspace_bytes{};
 };
 
 struct BankAudit {

@@ -1,3 +1,4 @@
+#include <proofline/kernels/workspace.hpp>
 #include <proofline/proofline.hpp>
 
 #include <cmath>
@@ -37,6 +38,16 @@ main(int argc, char** argv) {
         || slice.stages.size() != 28
         || environment.limits().warp_size * occupancy::capacity(environment.limits()).warps != 1024)
         return 8;
+
+    kernels::GemmRequest capped = work;
+    capped.max_workspace_bytes = 3 * work.m * work.n * sizeof(float) - 1;
+    const kernels::GemmSlice split =
+        engine.gemm("fp32").inspect(capped, 32, 32, 32, 4, schedule::Kind::split, 3);
+    if (split.status != "workspace"
+        || split.max_split_k != 2
+        || kernels::workspace_limit(gemm.domain.workspace_bytes, capped.max_workspace_bytes)
+               != split.workspace_bytes - 1)
+        return 9;
 
     const kernels::LaunchPlan launch = kernels::builtin_launch(environment, {1., 5});
     const kernels::ReductionPlan rows = kernels::schedule_reduction(environment, 4, 16384);
