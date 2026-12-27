@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import runpy
+from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -32,6 +35,51 @@ DTYPES: dict[str, torch.dtype] = {
 }
 
 
+@dataclass(frozen=True)
+class Case:
+    backend: Backend
+    dtype: str
+    shape: tuple[int, int, int]
+    limits: dict[str, int] = field(default_factory=dict)
+    symbolic: bool = False
+
+
+BASE: tuple[Case, ...] = (
+    Case("triton", "fp32", (256, 64, 1024)),
+    Case("triton", "fp32", (256, 64, 1024), {"max_smem_per_cta_kb": 16}),
+    Case("triton", "fp32", (256, 64, 1024), {"max_smem_per_cta_kb": 8}),
+)
+# Contrast whole-warp ceilings, non-binary tiles, deep reductions and
+# backend register allocation. The driver witnesses the chosen geometry.
+DERIVED: tuple[Case, ...] = (
+    Case("triton", "fp16", (96, 128, 256)),
+    Case("triton", "fp16", (3, 128, 1024)),
+    Case(
+        "triton",
+        "fp16",
+        (73, 81, 197),
+        {"max_smem_per_cta_kb": 8, "max_threads_per_cta": 32},
+    ),
+    Case("triton", "fp32", (128, 80, 127), {"max_threads_per_cta": 64}),
+    Case("triton", "fp16", (32, 64, 65536)),
+    Case("cuda", "fp32", (264, 264, 1536), {"max_smem_per_cta_kb": 6}),
+    Case("cuda", "fp16", (265, 257, 513), {"max_smem_per_cta_kb": 6}),
+    Case("triton", "fp16", (257, 65, 521), {"max_regs_per_thread_hw": 40}),
+    Case(
+        "triton",
+        "fp16",
+        (128, 4096, 1024),
+        {
+            "max_regs_per_thread_hw": 64,
+            "max_smem_per_cta_kb": 32,
+            "max_threads_per_cta": 192,
+        },
+    ),
+    Case("triton", "fp16", (73, 65, 257), {"max_regs_per_cta_hw": 8192}, symbolic=True),
+    Case("cuda", "fp16", (73, 65, 257), {"max_regs_per_cta_hw": 8192}, symbolic=True),
+)
+
+
 def allocation(runtime: ModuleType, target: pl.ConstraintIR, route: str) -> Record:
     """Read the exact specialization used for this one-shape helper."""
     dynamic: int = 0
@@ -42,12 +90,14 @@ def allocation(runtime: ModuleType, target: pl.ConstraintIR, route: str) -> Reco
         (binary,) = kernel.device_caches[torch.cuda.current_device()][0].values()
         function = driver.CUfunction(binary.function)
         dynamic = binary.metadata.shared
-        threads: int = binary.metadata.num_warps * target.limits.warp_size
+        threads: int = binary.metadata.num_warps * binary.metadata.warp_size
+        stages: int = binary.metadata.num_stages
     else:
         # The scalar CUDA product allocates its two panels statically.
         (key,) = runtime._cuda_functions
         function = runtime._cuda_functions[key][1]
         threads = 8 * key[-1]
+        stages = 1
 
     def attribute(name: str) -> int:
         field: Any = getattr(driver.CUfunction_attribute, "CU_FUNC_ATTRIBUTE_" + name)
@@ -61,12 +111,19 @@ def allocation(runtime: ModuleType, target: pl.ConstraintIR, route: str) -> Reco
         target.evaluate_launch(threads, attribute("NUM_REGS"), static + dynamic)
     )
     usage.update(
+        pipeline_stages=stages,
+        max_function_threads=attribute("MAX_THREADS_PER_BLOCK"),
         static_bytes=static,
         dynamic_bytes=dynamic,
         local_bytes_per_thread=attribute("LOCAL_SIZE_BYTES"),
     )
-    if not usage["feasible"]:
+    if not usage["feasible"] or threads > usage["max_function_threads"]:
         raise AssertionError((route, target.revision(), usage))
+    assert usage["registers"] <= target.limits.max_registers_per_thread
+    assert (
+        usage["warps_per_cta"] * usage["allocated_registers_per_warp"]
+        <= target.limits.max_registers_per_cta
+    ), usage
     return usage
 
 
@@ -81,6 +138,8 @@ def replay(
     dtype: str,
     shape: tuple[int, int, int],
     destination: Path,
+    *,
+    symbolic: bool = False,
 ) -> Record:
     m, n, k = shape
     precision: torch.dtype = DTYPES[dtype]
@@ -97,6 +156,10 @@ def replay(
         device="cuda",
         dtype=precision,
     )
+    if k > 4096:
+        # Keep the long-reduction oracle on the same numerical scale as
+        # the ordinary cases, including products near ReLU's zero crossing.
+        x.div_(math.sqrt(k))
     report: Record = from_ir(
         model,
         stage="optimize",
@@ -110,8 +173,12 @@ def replay(
         instrument_dispatch=True,
         cuda_graphs=False,
         inputs={
-            name: {"shape": list(t.shape), "dtype": dtype, "device": str(t.device)}
-            for name, t in (("x", x), ("y", y))
+            name: {
+                "shape": axes if symbolic else list(t.shape),
+                "dtype": dtype,
+                "device": str(t.device),
+            }
+            for name, t, axes in (("x", x, ["M", "K"]), ("y", y, ["K", "N"]))
         },
         emit_source=destination,
     )
@@ -143,6 +210,17 @@ def replay(
             torch.testing.assert_close(
                 actual, rounded, atol=2e-4, rtol=max(torch.finfo(precision).eps, 2e-5)
             )
+    schedule: Record = fused["launches"][0]["schedule"]
+    resources: Record | None = None
+    if route.startswith(backend + ":"):
+        resources = allocation(runtime, target, route)
+        bucket: Record = next(b for b in schedule["buckets"] if b["limit"] >= m)
+        assert route.endswith(f":{bucket['block']}x{bucket['warps']}"), (
+            route,
+            schedule,
+        )
+        assert resources["warps_per_cta"] == bucket["warps"], (resources, schedule)
+        assert resources["pipeline_stages"] == schedule["stages"], (resources, schedule)
     return {
         "backend": backend,
         "dispatch": mode,
@@ -151,12 +229,13 @@ def replay(
         "mnk": shape,
         "constraint_revision": target.revision(),
         "block_limit_bytes": target.limits.smem_per_cta,
-        "schedule": fused["launches"][0]["schedule"],
+        "thread_limit": target.limits.max_threads,
+        "registers_per_thread_limit": target.limits.max_registers_per_thread,
+        "registers_per_cta_limit": target.limits.max_registers_per_cta,
+        "schedule": schedule,
         "modeled_scratch": fused["cost"]["scratch"],
         "calls": site["counts"],
-        "allocation": allocation(runtime, target, route)
-        if route.startswith(backend + ":")
-        else None,
+        "allocation": resources,
         "max_abs_vs_rounded": (actual - rounded).abs().max().item(),
         "relative_l2_vs_fp64": (
             (actual.double() - oracle).norm() / oracle.norm()
@@ -164,7 +243,7 @@ def replay(
     }
 
 
-def study(gpu: str, root: Path) -> Record:
+def study(gpu: str, root: Path, *, derived: bool = False) -> Record:
     selection: DeviceSelection = DeviceSelection.resolve(gpu)
     device: pl.ConstraintIR = pl.compile_constraints(selection)
     major, minor = torch.cuda.get_device_capability()
@@ -173,22 +252,20 @@ def study(gpu: str, root: Path) -> Record:
             f"Select a profile with allocation data for SM {major}.{minor}"
         )
 
-    def environment(limit_kib: int | None) -> pl.ConstraintIR:
-        catalog: Record = {device.arch: {"max_smem_per_cta_kb": limit_kib}}
+    @cache
+    def environment(**changes: int) -> pl.ConstraintIR:
         ir: pl.ConstraintIR = (
             device
-            if limit_kib is None
+            if not changes
             else pl.compile_constraints(
-                selection, config={"catalogs": {"architectures": catalog}}
+                selection,
+                config={"catalogs": {"architectures": {device.arch: changes}}},
             )
         )
         return pl.ConstraintIR.from_dict(
             json.loads(json.dumps(ir.to_dict(), allow_nan=False))
         )
 
-    targets: dict[int | None, pl.ConstraintIR] = {
-        cap: environment(cap) for cap in (None, 16, 8, 2)
-    }
     rows: list[Record] = []
     for index, product in enumerate(("x @ y", "x.T @ y", "x @ y.T")):
         source: Path = root / f"model-{index}"
@@ -201,18 +278,19 @@ def study(gpu: str, root: Path) -> Record:
         )
         model: Record = compile_files(path)
         if index == 0:
-            for limit in (None, 16, 8):
+            for case in BASE + (DERIVED if derived else ()):
                 rows.append(
                     replay(
                         source,
                         model,
-                        targets[limit],
-                        "triton",
-                        "static",
+                        environment(**case.limits),
+                        case.backend,
+                        "multiversion" if case.symbolic else "static",
                         product,
-                        "fp32",
-                        (256, 64, 1024),
+                        case.dtype,
+                        case.shape,
                         root / f"output-{len(rows)}",
+                        symbolic=case.symbolic,
                     )
                 )
         for backend, cap in TAIL_TARGETS:
@@ -224,7 +302,7 @@ def study(gpu: str, root: Path) -> Record:
                         replay(
                             source,
                             model,
-                            targets[cap],
+                            environment(max_smem_per_cta_kb=cap),
                             backend,
                             mode,
                             product,
@@ -249,8 +327,19 @@ if __name__ == "__main__":
     parser.add_argument(
         "--gpu", required=True, help="Local measured profile or matching preset"
     )
+    parser.add_argument(
+        "--derived",
+        action="store_true",
+        help="Also exercise narrow warp, register and shared memory limits",
+    )
     args: argparse.Namespace = parser.parse_args()
     scratch: Path = Path(".temp")
     scratch.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=scratch) as work:
-        print(json.dumps(study(args.gpu, Path(work)), indent=2, allow_nan=False))
+        print(
+            json.dumps(
+                study(args.gpu, Path(work), derived=args.derived),
+                indent=2,
+                allow_nan=False,
+            )
+        )
