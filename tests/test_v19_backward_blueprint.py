@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -21,8 +22,10 @@ def _reject_nonfinite(tok: str) -> None:
     raise ValueError(f"Non-finite JSON constant not allowed: {tok!r}")
 
 
-def _strict_json_loads(raw: str) -> object:
-    return json.loads(raw, parse_constant=_reject_nonfinite)
+def _strict_json_loads(raw: str) -> dict[str, Any]:
+    result: object = json.loads(raw, parse_constant=_reject_nonfinite)
+    assert isinstance(result, dict)
+    return result
 
 
 def _read_pyproject_version() -> str:
@@ -120,6 +123,7 @@ def test_version_validation_backcompat_and_mlp_joint_backward() -> None:
     assert tuple(int(x) for x in pkg_ver.split(".")[:2]) >= (1, 9)
     assert proofline.__version__ == pkg_ver
     r_init = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    assert r_init is not None
     assert r_init["result"]["serverInfo"]["version"] == pkg_ver
 
     for bad_pol in ("invalid", "", "STORE_ALL", None):
@@ -727,7 +731,7 @@ def test_round1_autodiff_remat_gemm_halo_and_roofline_regressions() -> None:
     class _LN2D(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.ln = nn.LayerNorm((8, 8))
+            self.ln = nn.LayerNorm(torch.Size([8, 8]))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.ln(x)

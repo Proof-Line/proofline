@@ -55,7 +55,10 @@ def test_branch_local_multiple_tensor_ssa_and_fallback() -> None:
 
 
 def test_rms_residual_does_not_duplicate_shared_activation() -> None:
-    owner: nn.Module = nn.Module()
+    class Norm(nn.Module):
+        eps: float
+
+    owner: Norm = Norm()
     owner.weight = nn.Parameter(torch.ones(64))
     owner.eps = 1e-6
     source: str = dedent("""\

@@ -239,9 +239,11 @@ def test_forge_cli_mcp_and_zero_numpy(tmp_path: Path) -> None:
         (103, {"action": "iterate", "kernel_floor_us": 5.0, "gpu": "h100", "measured_us": 25.0}),
     ):
         resp = handle_mcp_message({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "proofline_forge", "arguments": args}})
+        assert resp is not None
         assert resp["result"].get("isError") is not True, f"MCP forge {req_id} failed: {resp}"
 
     bad = handle_mcp_message({"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "proofline_forge", "arguments": {"action": "launch", "kernel_est_us": 1.5, "family": "gemm"}}})
+    assert bad is not None
     assert "error" in bad or bad["result"].get("isError") is True
 
     # Zero-NumPy core compatibility
