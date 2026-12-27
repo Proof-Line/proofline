@@ -1,8 +1,9 @@
-#include "graph_fusion_kernels.hpp"
 #include "bound_types.hpp"
+#include "graph_fusion_cost.hpp"
 #include "projection_cost.hpp"
 #include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/value_kind.hpp"
+#include "proofline/transformation/launch_fit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,48 @@
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
+bool
+fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) {
+    if (!options.target)
+        return true;
+    for (auto& launch : candidate.launches) {
+        Kernel& kernel = launch.kernel;
+        if (kernel.implementation != Implementation::Generated)
+            continue;
+        const auto dtype = kernel.effective_dtype(options.dtype);
+        const auto numerics = contract(options.numerics);
+        std::string issue = fit_launch(
+            kernel.program,
+            options.backend,
+            dtype,
+            numerics,
+            *options.target,
+            launch.prelude.has_value(),
+            &launch.adjustment
+        );
+        if (issue.empty()
+            && options.backend == kernels::Backend::Cuda
+            && !kernel.program.vector_buckets.empty()
+            && kernel.program.family != kernels::KernelFamily::Pointwise) {
+            // A smaller memory budget can narrow the admitted row domain.
+            const auto shape =
+                kernel_shape(operand_type(terms, kernel.inputs.front()), kernel.program);
+            if (shape) {
+                const auto guard =
+                    kernels::plan_kernel(kernel.program, options.backend, dtype, numerics, *shape);
+                if (!guard.supported)
+                    issue = guard.reason;
+            }
+        }
+        if (!issue.empty()) {
+            candidate.port_issue =
+                PortIssue{launch.root, PortIssue::Kind::Resource, std::move(issue)};
+            return false;
+        }
+    }
+    return true;
+}
+
 void
 schedule_product(Kernel& kernel, const Terms& terms, const Options& options, bool prelude) {
     kernels::KernelProgram& program = kernel.program;

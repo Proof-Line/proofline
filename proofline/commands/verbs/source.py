@@ -6,9 +6,10 @@ import argparse
 import json
 import sys
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, get_args
 
+from proofline.commands.options import add_physical_target
+from proofline.host.documents import read_json, write_report
 from proofline.source import Backend, CostModel, Dispatch, Objective, _run
 
 
@@ -68,12 +69,7 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
             "can emit portable accelerated variants without a hardware profile"
         ),
     )
-    target.add_argument(
-        "--gpu",
-        default="",
-        metavar="PRESET",
-        help="Price candidates against an optional built-in target, e.g. h100",
-    )
+    add_physical_target(target, default="")
     target.add_argument(
         "--dtype",
         default="",
@@ -146,27 +142,6 @@ def _optimization_options(cmd: argparse.ArgumentParser) -> None:
         "    --emit-source build/optimized --emit-patch build/model.patch \\\n"
         "    -o build/report.json"
     )
-
-
-def _read_json(path: Path) -> object:
-    try:
-        return json.loads(path.read_text(encoding="utf-8-sig"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"{path}:{exc.lineno}:{exc.colno}: {exc.msg}") from exc
-
-
-def _write_report(path: Path, content: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and not path.is_file():
-        # A pipe or device (e.g. /dev/stdout) is itself the destination.
-        path.write_text(content, encoding="utf-8", newline="\n")
-        return
-    # Replace the directory entry, so even a hard-linked report from a prior
-    # run leaves the other checkout's IR intact.
-    with TemporaryDirectory(dir=path.parent, prefix=".proofline-") as staging:
-        report: Path = Path(staging) / path.name
-        report.write_text(content, encoding="utf-8", newline="\n")
-        report.replace(path)
 
 
 def _cmd_source(argv: list[str]) -> None:
@@ -265,14 +240,14 @@ def _cmd_source(argv: list[str]) -> None:
     options["text"] = not (as_json or args.output)
     try:
         if options.get("profile") is not None:
-            profile: object = _read_json(args.profile)
+            profile: object = read_json(args.profile)
             if not isinstance(profile, dict):
                 parser.error(f"{args.profile}: --profile expects a JSON object")
             options["profile"] = profile
         if frontend != "python":
             if frontend != "ir" and len(args.paths) != 1:
                 parser.error(f"--from {frontend} reads one JSON document")
-            documents: list[object] = [_read_json(path) for path in args.paths]
+            documents: list[object] = [read_json(path) for path in args.paths]
             data = documents[0] if len(documents) == 1 else documents
         result: dict[str, Any] | str = _run(frontend, data, **options)
         if isinstance(result, str):
@@ -282,7 +257,7 @@ def _cmd_source(argv: list[str]) -> None:
             json.dumps(result, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
         )
         if args.output:
-            _write_report(args.output, content)
+            write_report(args.output, content)
         if as_json:
             sys.stdout.write(content)
     except SyntaxError as exc:

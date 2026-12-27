@@ -19,3 +19,19 @@ It can be used after removing the original overlay.
 Compare `constraint_revision` with the saved revision. The device supplies
 the allocation limits. The search policy, workload and optimization
 objective belong to the question. Keep modeled costs distinct from timings.
+
+To retarget a saved semantic program, use the same physical artifact:
+
+```sh
+proofline source compile model.py -o build/model.json
+proofline source optimize --from ir build/model.json --constraints build/target.json \
+  --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
+  --backend triton --semantics numerical --objective memory --diagnostics
+```
+
+Replace `Projection` and the inputs with the actual entry and workload.
+Add `--project-root DIR --emit-source OUT` to publish against matching
+sources. In JSON, inspect `optimization.target.constraint_revision`,
+`physical_overrides` and the alternatives' `launches[].schedule`.
+`--memory-budget` limits extra storage for this query. The physical
+environment supplies per-block shared memory and device capacity.

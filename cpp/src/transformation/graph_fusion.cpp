@@ -82,6 +82,8 @@ arithmetic_dtype(
 
 std::string
 PortIssue::reason() const {
+    if (kind == Kind::Resource)
+        return "Launch %" + std::to_string(operand) + ": " + detail;
     return "Operand %" + std::to_string(operand) + " " + detail;
 }
 
@@ -576,7 +578,8 @@ class Partition {
         const Pricing pricing(terms_, local);
         if (choice.alternatives.empty())
             choice.original = pricing.original(choice.members);
-        candidate.cost = pricing.mixed(candidate);
+        if (fit_candidate(candidate, terms_, local))
+            candidate.cost = pricing.mixed(candidate);
         // The fixed tile can exceed a profile's workgroup resources even
         // while the same matrix has a feasible library implementation.
         if (candidate.cost && !std::isfinite(candidate.cost->us))
@@ -980,7 +983,8 @@ plan(const tensor_ir::Function& function, const Options& query) {
             if (candidate.strategy == Strategy::LibraryEpilogue
                 || (candidate.strategy == Strategy::NamedLibrary && !candidate.launches.empty()))
                 candidate.library_call = true;
-            candidate.port_issue = workload_mismatch(terms, options, choice, candidate);
+            if (!candidate.port_issue)
+                candidate.port_issue = workload_mismatch(terms, options, choice, candidate);
             // In an untimed tie, an explicit backend is also a request to
             // emit its supported singleton. Time and storage evidence still
             // compare the actual alternatives on their common boundary.
@@ -990,7 +994,7 @@ plan(const tensor_ir::Function& function, const Options& query) {
                 candidate.structural_adjustment = 0.5;
         }
         const bool projection = choice.pattern && choice.pattern->kind == Pattern::Kind::Projection;
-        if (!options.visits.empty()
+        if ((!options.visits.empty() || (options.target && options.target->constraints))
             && (!choice.pattern || choice.pattern->kind != Pattern::Kind::Standard))
             price_bound_shapes(terms, options.for_dtype(choice.dtype), choice);
         if (!options.prefer_generated)

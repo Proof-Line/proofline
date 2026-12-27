@@ -9,6 +9,9 @@ enum class LaunchMode { Legacy, Dispatched, Direct, Prepared };
 // K is the logical reduction width of one panel, not the packed row pitch.
 struct FixedProduct {
     std::optional<std::size_t> k, n;
+    // Folding a strided operand can introduce extra transposed panel
+    // stores. Only pad them while they still fit the admitted launch.
+    unsigned padded_panels{2};
 };
 
 // Logical output axes, with each input's element strides aligned to them.

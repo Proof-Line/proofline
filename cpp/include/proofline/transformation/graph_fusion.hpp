@@ -49,6 +49,8 @@ struct Launch {
     // A tile-local program computes the left matrix directly into fast
     // storage. Its operands replace the first matrix in kernel.inputs.
     std::optional<kernels::KernelProgram> prelude{};
+    // Static name of the first resource that displaced the preferred launch.
+    std::string_view adjustment{};
 };
 
 enum class Strategy {
@@ -87,7 +89,7 @@ struct Pattern {
 enum class Topology { Fusion, Fanout, Tile, Pipeline };
 
 struct PortIssue {
-    enum class Kind { NonCuda, MixedDevices, Dtype, Layout, HostValue };
+    enum class Kind { NonCuda, MixedDevices, Dtype, Layout, HostValue, Resource };
     Id operand;
     Kind kind;
     std::string detail;

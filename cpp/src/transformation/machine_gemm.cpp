@@ -22,17 +22,22 @@ allocate(
     Count k,
     Count stages,
     std::span<const Count> warp_counts,
-    std::size_t shared_bytes = 0
+    std::optional<PanelStorage> storage = {},
+    std::string_view* issue_out = nullptr
 ) {
     const auto& limits = target.limits;
-    // The CUDA scalar tile widens before staging and pads its transposed
-    // panel. Off-chip traffic still uses the original dtype.
-    const double element = shared_bytes ? sizeof(float) : target.element_bytes;
-    const double scratch = shared_bytes ? shared_bytes : (double(m) + n) * k * stages * element;
+    const PanelStorage panel = storage.value_or(PanelStorage{target.element_bytes});
+    const double element = panel.element_bytes;
+    const double scratch =
+        panel.fixed_bytes ? panel.fixed_bytes : (double(m) + n) * k * stages * element;
     const double capacity = target.shared_bytes > 0 ? target.shared_bytes : limits.smem_per_sm;
     if ((capacity > 0 && scratch > capacity)
-        || (limits.smem_per_cta > 0 && scratch > limits.smem_per_cta))
+        || (limits.smem_per_cta > 0 && scratch > limits.smem_per_cta)) {
+        if (issue_out)
+            *issue_out = limits.smem_per_cta > 0 && scratch > limits.smem_per_cta ? "smem_cta_limit"
+                                                                                  : "smem";
         return {};
+    }
     const double area = double(m) * n;
     double issue = 1.;
     for (const auto& [bound, rate] : policy.issue_by_area) {
@@ -50,7 +55,7 @@ allocate(
         }
     }
     Tile tile{double(m), double(n), double(k), issue, scratch, 0., 0., double(stages)};
-    if (!limits.supported) {
+    if (!limits.supported && limits.warp_size == 0) {
         tile.resident = capacity > 0 ? std::floor(capacity / scratch) : 1.;
         tile.occupancy = 1.;
         return tile;
@@ -64,8 +69,20 @@ allocate(
             + static_cast<Count>(std::ceil(area / threads) + std::ceil(fragment / threads));
         const occupancy::Result allocation =
             occupancy::evaluate(limits, {registers, threads, scratch});
-        if (allocation.infeasible)
+        if (allocation.infeasible) {
+            if (issue_out)
+                *issue_out = occupancy::primary_limiter(limits, allocation);
             continue;
+        }
+        if (!limits.supported) {
+            // A partial profile can bound threads and storage while leaving
+            // occupancy and register residency open.
+            tile.resident = capacity > 0 ? std::floor(capacity / allocation.allocated_smem) : 1.;
+            tile.occupancy = 1.;
+            if (tile.resident > 0)
+                return tile;
+            continue;
+        }
         // A lower warp count can put more outstanding panels on one SM.
         const double resident = std::min<double>(
             allocation.resident_ctas,
@@ -77,8 +94,11 @@ allocate(
             tile.occupancy = active;
         }
     }
-    if (tile.resident == 0)
+    if (tile.resident == 0) {
+        if (issue_out && issue_out->empty())
+            *issue_out = "smem";
         return {};
+    }
     return tile;
 }
 
@@ -93,6 +113,31 @@ memory(Tiles& result, const Target& target, const kernels::GemmPolicy& policy) {
 }
 
 } // namespace
+
+std::string_view
+tile_issue(
+    const Target& target,
+    Count rows,
+    Count columns,
+    Count depth,
+    Count stages,
+    Count warps,
+    PanelStorage storage
+) {
+    std::string_view reason;
+    const auto tile = allocate(
+        target,
+        kernels::builtin_gemm_policy(),
+        rows,
+        columns,
+        depth,
+        stages,
+        {&warps, 1},
+        storage,
+        &reason
+    );
+    return tile ? std::string_view{} : reason;
+}
 
 Tiles
 tiles(const Target& target) {
@@ -521,7 +566,7 @@ tiled_gemm(
     bool scalar_alu,
     std::size_t columns,
     std::size_t depth,
-    std::size_t shared_bytes
+    std::optional<PanelStorage> storage
 ) {
     const auto& policy = kernels::builtin_gemm_policy();
     const Count warp_count = static_cast<Count>(warps);
@@ -535,7 +580,7 @@ tiled_gemm(
         panel,
         stages,
         {&warp_count, 1},
-        shared_bytes
+        storage
     );
     if (!tile)
         return {.us = std::numeric_limits<double>::infinity(), .peak_bytes = 0.};

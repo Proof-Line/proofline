@@ -1,6 +1,5 @@
 #include "proofline/transformation/machine_plan.hpp"
 
-#include "proofline/resources/architecture.hpp"
 #include "proofline/resources/catalog.hpp"
 #include "proofline/semantics/semantic_program.hpp"
 
@@ -52,7 +51,9 @@ struct FormatTargets::Cache {
     // Measured observations and pins stay on the original decision site.
     explicit Cache(const Target& source, std::string_view primary) {
         for (const auto& [format, rate] : source.formats) {
-            if (format == primary || !(rate.peak_flops > 0.))
+            // A missing price leaves execution time open. The selected
+            // machine's physical limits still apply after a local cast.
+            if (format == primary || (!(rate.peak_flops > 0.) && !source.constraints))
                 continue;
             quotes.emplace(
                 format,
@@ -85,7 +86,8 @@ struct FormatTargets::Cache {
                     .triton_wrapper_us = source.triton_wrapper_us,
                     .uncertainty_z = source.uncertainty_z,
                     .q_half_bytes = source.q_half_bytes,
-                    .eager = source.eager
+                    .eager = source.eager,
+                    .constraints = source.constraints
                 }
             );
         }
@@ -112,13 +114,31 @@ FormatTargets::resolve(std::string_view dtype) const {
 
 Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager) {
-    const auto& device = profile.device();
-    const auto arch = resources::builtin_architecture(profile);
-    const std::string format(semantics::element_name(dtype.empty() ? "fp32" : dtype));
-    const auto& aliases = resources::builtin_formats().aliases;
-    const auto alias = aliases.find(format);
-    const auto& canonical = alias == aliases.end() ? format : alias->second;
+    return from_constraints(resources::ConstraintIR(profile), dtype, eager);
+}
+
+Target
+launch_target(const resources::ConstraintIR& constraints, std::string_view dtype) {
+    const auto& profile = constraints.profile();
+    const auto format = semantics::element_name(dtype.empty() ? "fp32" : dtype);
     Target target;
+    target.constraints = constraints;
+    target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
+    target.limits = constraints.limits();
+    target.shared_bytes =
+        target.limits.smem_per_sm > 0 ? target.limits.smem_per_sm : profile.device().shared_bytes;
+    return target;
+}
+
+Target
+from_constraints(const resources::ConstraintIR& constraints, std::string_view dtype, bool eager) {
+    const auto& profile = constraints.profile();
+    const auto& device = profile.device();
+    const auto& arch = constraints.architecture();
+    const std::string_view spelling = dtype.empty() ? "fp32" : dtype;
+    const std::string canonical = constraints.canonical_format(spelling);
+    const std::string format(semantics::element_name(canonical));
+    Target target = launch_target(constraints, format);
     target.peak_flops = profile.peak_flops(format);
     target.bandwidth = profile.bandwidth();
     target.launch_us = (eager ? profile.eager_seconds() : profile.graph_seconds()) * 1e6;
@@ -128,14 +148,11 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
                                                              : profile.peak_flops("fp32");
     target.sfu_flops = profile.sfu_flops(arch.sfu_fp32_ratio);
     target.sms = static_cast<std::size_t>(std::max(1., device.sms));
-    target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
-    target.limits = arch.carveout.supported && device.register_file_bytes > 0 ? arch.limits(profile)
-                                                                              : arch.carveout;
-    target.shared_bytes =
-        target.limits.smem_per_sm > 0 ? target.limits.smem_per_sm : device.shared_bytes;
-    target.atom = arch.isa.lookup(format, canonical).atom;
+    // The ISA may distinguish two spellings with the same quote and width.
+    target.atom = constraints.instruction(spelling).atom;
     target.dram_seconds = arch.est_dram_latency_ns * 1e-9;
     target.memory_hierarchy = profile.memory_hierarchy(false);
+    target.explicit_hierarchy = !device.memory_tiers.empty();
     target.formats.emplace(format, Rate{target.peak_flops, target.element_bytes, target.atom});
     for (std::string_view other : accelerator_formats) {
         if (other == format)
@@ -146,11 +163,12 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
             Rate{
                 profile.peak_flops(other),
                 static_cast<std::size_t>(std::ceil(profile.storage_bytes(other))),
-                arch.isa.lookup(key, key).atom
+                constraints.instruction(key).atom
             }
         );
     }
     target.q_half_bytes = std::max(0., device.q_half_bytes);
+    target.ktier_model = target.q_half_bytes > 0.;
     target.eager = eager;
     return target;
 }

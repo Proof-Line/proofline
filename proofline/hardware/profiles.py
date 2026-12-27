@@ -559,3 +559,37 @@ def decode_profile(
     """Load a measurement or overlay it on a named device without mutating its catalog."""
     gpu, offset, costs, _, _ = decode_profile_extended(raw, source=source)
     return gpu, offset, costs
+
+
+def split_device_readings(
+    raw: dict[str, object],
+) -> tuple[GPU | None, dict[str, object]]:
+    """Separate an identified device from a mixed source-deployment profile.
+
+    Partial rate tables are local quotes. A calibration with an architecture
+    and complete device readings, or a named parent, also supplies hardware
+    limits. Consume its raw channels once, before applying query overrides.
+    """
+    if not raw.get("extends") and not (
+        raw.get("arch")
+        and raw.get("F") is not None
+        and raw.get("BW") is not None
+        and (raw.get("t") is not None or raw.get("tau_eager") is not None)
+    ):
+        return None, raw
+
+    from proofline.hardware.devices import GPU
+
+    fields_on_device: set[str] = {field.name for field in fields(GPU)}
+    fields_on_device.update(_META)
+    fields_on_device.add("extends")
+    readings: dict[str, object] = {
+        key: value for key, value in raw.items() if key in fields_on_device
+    }
+    device: GPU = decode_profile(readings, source="--profile")[0]
+    # Legacy source profiles also use these fields as placement hints
+    # and a host submission cost. Keep those query semantics.
+    fields_on_device.difference_update(("device", "backend", "tau_eager"))
+    return device, {
+        key: value for key, value in raw.items() if key not in fields_on_device
+    }

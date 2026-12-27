@@ -2,9 +2,7 @@
 
 #include "proofline/calibration.hpp"
 #include "proofline/compiler.hpp"
-#include "proofline/resources/capability.hpp"
-#include "proofline/resources/memory_tier.hpp"
-#include "proofline/resources/profile.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <array>
 #include <map>
@@ -66,6 +64,9 @@ struct Target {
     double q_half_bytes{};
     bool eager{false};
     std::map<std::string, Rate, std::less<>> formats{};
+    // The base physical environment survives local precision changes. The
+    // fields above are this query's projection, including measured overlays.
+    std::optional<resources::ConstraintIR> constraints{};
 
     bool operator==(const Target&) const = default;
 };
@@ -90,6 +91,11 @@ private:
 [[nodiscard]] resources::MemoryHierarchy resolved_hierarchy(const Target& target);
 [[nodiscard]] calibration::CalibratedProfile resolved_calibration(const Target& target);
 
+// An emission-only client needs the local allocation domain, but no price
+// book, memory hierarchy or quotes for additional arithmetic formats.
+[[nodiscard]] Target launch_target(const resources::ConstraintIR&, std::string_view dtype);
+[[nodiscard]] Target
+from_constraints(const resources::ConstraintIR&, std::string_view dtype, bool eager = false);
 [[nodiscard]] Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager = false);
 

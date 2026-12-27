@@ -103,12 +103,12 @@ elements(std::span<const std::int64_t> shape) {
 // Pricing follows the chosen arithmetic format, while a materialized mask
 // has a one-byte storage contract even in an otherwise FP32 region.
 std::size_t
-storage_width(const Term& term, const machine::Target& target) {
+storage_width(const Term& term, std::size_t element_bytes) {
     if (term.type.dtype == "bool"
         || term.type.dtype == "torch.bool"
         || semantics::is_comparison(term.op))
         return 1;
-    return target.element_bytes;
+    return element_bytes;
 }
 
 // Count scalar instructions in the mathematical expression. In particular
@@ -174,6 +174,14 @@ sfu_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
 
 } // namespace
 
+std::optional<double>
+Pricing::allocation(Id result, std::size_t element_bytes) const {
+    const auto count = size(result);
+    if (!count)
+        return {};
+    return *count * storage_width(*terms_.at(result), element_bytes);
+}
+
 // At a launch the last-use inputs still coexist with its newly allocated
 // destination. Count each allocation once, even for repeated operands.
 // A result without any internal use is a common output of this cut;
@@ -198,10 +206,10 @@ Pricing::peak(const std::vector<Stage>& schedule) const {
     for (const Stage& stage : schedule) {
         Allocation& out = buffers.at(stage.result);
         if (out.uses) {
-            const auto count = size(stage.result);
-            if (!count)
+            const auto bytes = allocation(stage.result, target_.element_bytes);
+            if (!bytes)
                 return {};
-            out.bytes = *count * storage_width(*terms_.at(stage.result), target_);
+            out.bytes = *bytes;
             live += out.bytes;
         }
         high = std::max(high, live + stage.workspace);
@@ -259,6 +267,7 @@ Pricing::product(const Term& term, std::optional<Tile> tile) const {
         return machine::gemm(target_, m, k, n);
     const auto& guard = tile->guard;
     const auto& matrix = tile->launch.kernel.program.matrix;
+    const auto dtype = tile->launch.kernel.effective_dtype(options_.dtype);
     const bool has_prelude = tile->launch.prelude.has_value();
     const bool cuda = options_.backend == kernels::Backend::Cuda;
     return machine::tiled_gemm(
@@ -269,11 +278,11 @@ Pricing::product(const Term& term, std::optional<Tile> tile) const {
         guard.block,
         guard.warps,
         cuda ? 1 : matrix.pipeline_stages(has_prelude),
-        cuda || tile->launch.kernel.effective_dtype(options_.dtype) == "fp32",
+        cuda || dtype == "fp32",
         matrix.tile_n(guard.block),
         matrix.tile_k(guard.block),
-        cuda ? kernels::cuda_gemm_shared_bytes(guard.block, tile->launch.kernel.program.transpose_b)
-             : 0
+        cuda ? machine::PanelStorage::cuda(guard.block, tile->launch.kernel.program.transpose_b)
+             : machine::PanelStorage::triton(dtype)
     );
 }
 
@@ -321,7 +330,7 @@ Pricing::original(std::span<const Id> members) const {
         const auto writes = size(id);
         if (!writes)
             return {};
-        double traffic = *writes * storage_width(term, hardware);
+        double traffic = *writes * storage_width(term, hardware.element_bytes);
         Set read;
         for (const Id arg : term.inputs) {
             const auto input = terms_.find(arg);
@@ -333,7 +342,7 @@ Pricing::original(std::span<const Id> members) const {
             const auto count = size(arg);
             if (!count)
                 return {};
-            traffic += *count * storage_width(operand, hardware);
+            traffic += *count * storage_width(operand, hardware.element_bytes);
         }
         total = machine::sequence(
             std::move(total),
@@ -415,13 +424,14 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
             prefix_sfu += special;
         }
     }
-    double traffic =
-        outputs.empty() ? *writes * storage_width(*terms_.at(launch.root), hardware) : 0.;
+    double traffic = outputs.empty()
+                         ? *writes * storage_width(*terms_.at(launch.root), hardware.element_bytes)
+                         : 0.;
     for (const Id output : outputs) {
         const auto count = size(output);
         if (!count)
             return {};
-        traffic += *count * storage_width(*terms_.at(output), hardware);
+        traffic += *count * storage_width(*terms_.at(output), hardware.element_bytes);
     }
     Set read;
     for (const Id id : kernel.inputs) {
@@ -430,12 +440,12 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         const auto count = size(id);
         if (!count)
             return {};
-        traffic += *count * storage_width(*terms_.at(id), hardware);
+        traffic += *count * storage_width(*terms_.at(id), hardware.element_bytes);
     }
     Cost cost{.work = work, .sfu_ops = sfu, .bytes = traffic, .launches = 1, .peak_bytes = 0.};
     if (!matrix) {
         if (kernel.program.family != KernelFamily::Pointwise)
-            cost.scratch = guard.block * sizeof(float);
+            cost.scratch = row_scratch(kernel.program, options_.backend, guard, *lhs);
         cost = machine::estimate(hardware, cost);
         if (machine::uses_ktier(hardware)
             && hardware.eager

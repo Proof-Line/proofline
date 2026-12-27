@@ -43,6 +43,16 @@ offline_placement() {
     assert(!selected.score_us);
     assert(selected.cost.bytes == 11 * 37 * 3 * sizeof(std::uint16_t));
 
+    // A native client binds the same semantic body to another machine.
+    // The projected target supplies the vendor even without a Python host.
+    source::Request retargeted = request;
+    const auto physical = resources::builtin_constraints("mi300x");
+    retargeted.target = transformation::machine::from_constraints(physical, "fp16");
+    const source::Study other = source::study(image, retargeted);
+    assert(other.settings.vendor == physical.architecture().vendor);
+    assert(other.settings.device_policy() == deploy::DevicePolicy::Vendor);
+    assert(other.graph_plans.at(fn.symbol).front().id == cut.id);
+
     // Legacy native callers specifying settings.dtype directly keep explicit
     // dtype semantics identical to the Python bindings.
     source::Request explicit_fp32 = request;

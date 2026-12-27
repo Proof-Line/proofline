@@ -175,8 +175,15 @@ tile_work(fusion::Options settings, int columns) {
     settings.target = &limited;
     const auto scarce = plan(body, {6}, settings);
     const auto& library_only = find(scarce, fusion::Strategy::LibraryGemm);
-    assert(library_only.alternatives.size() == 1);
-    assert(fusion::assess(library_only, limited, "narrow").variants.size() == 2);
+    // A rejected physical launch stays inspectable for diagnostics.
+    const auto decision = fusion::assess(library_only, limited, "narrow");
+    assert(std::ranges::count(decision.variants, true, &machine::Variant::legal) == 2);
+    for (const auto& candidate : library_only.alternatives)
+        if (candidate.strategy != fusion::Strategy::LibraryGemm)
+            assert(
+                candidate.port_issue
+                && candidate.port_issue->kind == fusion::PortIssue::Kind::Resource
+            );
     settings.backend = kernels::Backend::Cuda;
     for (const auto& choice : plan(body, {6}, settings))
         for (const auto& variant : choice.alternatives)
@@ -231,7 +238,13 @@ staging(fusion::Options settings) {
         device.shared_bytes = panels - 1;
         const auto constrained = plan(body, {6}, settings);
         const auto& reduced = find(constrained, fusion::Strategy::LibraryGemm);
-        assert(reduced.alternatives.size() == 1);
+        // A narrower panel remains an option; any quoted offer must be
+        // priced at its new shape instead of the original footprint.
+        for (const auto& candidate : reduced.alternatives)
+            assert(
+                candidate.port_issue
+                || (candidate.cost && candidate.cost->scratch <= device.shared_bytes)
+            );
     }
 }
 

@@ -1,5 +1,6 @@
 #include "dispatch_codegen.hpp"
 #include "dispatch_specialization.hpp"
+#include "machine_tiles.hpp"
 #include "proofline/semantics/source_map.hpp"
 #include "source_text.hpp"
 #include "weights.hpp"
@@ -168,6 +169,30 @@ class Emitter {
             );
 
         const kernels::Backend backend = ctx.settings.kernel_backend();
+        if (backend == kernels::Backend::Cuda
+            && call.program.family == KernelFamily::Gemm
+            && !call.maps.empty()
+            && ctx.target) {
+            // After stride folding either load can transpose in shared
+            // memory. The original tile fits with its logical RHS padding.
+            // Extra bank padding is optional; the workgroup bound is not.
+            unsigned& pads = call.product.padded_panels;
+            const int edge = call.tile.block;
+            while (pads > static_cast<unsigned>(call.program.transpose_b)
+                   && !machine::tile_issue(
+                           *ctx.target,
+                           edge,
+                           edge,
+                           edge,
+                           1,
+                           call.tile.warps,
+                           machine::PanelStorage::cuda(edge, true, pads == 2)
+                   )
+                           .empty())
+                --pads;
+            if (pads < 2)
+                folded(site.key + ".padding_limit=" + to_string(pads));
+        }
         if (call.fixed_width)
             folded(site.key + ".width=" + to_string(*call.fixed_width));
         if (call.product.k)

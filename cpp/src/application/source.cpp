@@ -288,8 +288,13 @@ evaluate(Study& result, const Request& request) {
         result.program_choice = choose_program(request);
     const machine::Target* target = local_target(result, request);
     deploy::Settings requested = request.settings;
-    if (!requested.dtype.empty())
+    if (requested.vendor.empty() && target && target->constraints)
+        requested.vendor = target->constraints->architecture().vendor;
+    if (!requested.dtype.empty()) {
         requested.explicit_dtype = true;
+        if (target && target->constraints)
+            requested.dtype = target->constraints->canonical_format(requested.dtype);
+    }
     result.settings = requested.for_program(*result.linked, request.link.members);
     result.optimized =
         transformation::tensor_ir::optimize(result.linked->program, request.policy, target);

@@ -11,6 +11,10 @@ using Terms = semantics::Definitions;
 // prelude changes the resources consumed by each reduction panel.
 void schedule_product(Kernel&, const Terms&, const Options&, bool prelude = false);
 
+// Bind every generated launch before pricing a candidate. Keep a rejected
+// offer in the physical report even when its shape remains symbolic.
+[[nodiscard]] bool fit_candidate(Candidate&, const Terms&, const Options&);
+
 // Bind the normalized suffix and affine ports to an already chosen
 // activation domain. Named patterns and direct operators share this ABI.
 [[nodiscard]] bool bind_normalization(

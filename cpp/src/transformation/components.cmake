@@ -37,6 +37,7 @@ proofline_service(transformation tensor_ir NO_BINDING
 proofline_service(transformation machine_plan NO_BINDING
   SOURCES src/transformation/machine_gemm.cpp src/transformation/machine_dispatch.cpp
           src/transformation/machine_chain.cpp src/transformation/machine_memory.cpp)
+proofline_service(transformation launch_fit NO_BINDING)
 proofline_service(transformation graph_fusion NO_BINDING
   SOURCES src/transformation/graph_fusion_kernels.cpp src/transformation/graph_fusion_binding.cpp
           src/transformation/graph_fusion_sequence.cpp

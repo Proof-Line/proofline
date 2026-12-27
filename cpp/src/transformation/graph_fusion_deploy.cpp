@@ -213,6 +213,30 @@ project(const Context& context, std::span<const Family> ssa, Projection view) {
     const bool emit_library = view != Projection::Named && settings.allows_library_regions();
     if (view == Projection::Regions && !emit_device && !emit_library)
         return result;
+    // A pin can refer to an implementation from a larger machine. Keep
+    // known but unavailable alternatives distinct from misspelled ones;
+    // an alternative without edits is ineligible for selection.
+    const auto retain_unavailable = [&](Family& family, const gpu::Choice& choice) {
+        if (family.alternatives.empty()
+            || !emit_device
+            || !context.target
+            || context.target->choices.empty())
+            return;
+        for (const auto& candidate : choice.alternatives) {
+            if (!candidate.port_issue
+                || candidate.port_issue->kind != gpu::PortIssue::Kind::Resource
+                || candidate.library_call)
+                continue;
+            const auto strategy =
+                choice.pattern && choice.pattern->kind == gpu::Pattern::Kind::Standard
+                    ? std::string_view(family.rule)
+                    : profile_strategy(family.rule, candidate.strategy);
+            auto declined = Alternative::realize(choice, candidate);
+            declined.name = std::string(settings.kernel_name()) + "." + std::string(strategy);
+            declined.reason = candidate.port_issue->reason();
+            family.alternatives.push_back(std::move(declined));
+        }
+    };
     std::map<std::string, std::unordered_map<Id, const Family*>> trees;
     for (const Family& family : ssa)
         if (family.product)
@@ -247,8 +271,10 @@ project(const Context& context, std::span<const Family> ssa, Projection view) {
                 continue;
             }
             if (choice.pattern && choice.pattern->kind == gpu::Pattern::Kind::Standard) {
-                if (auto named = bind_standard(binding, choice, library, emit_device))
+                if (auto named = bind_standard(binding, choice, library, emit_device)) {
+                    retain_unavailable(*named, choice);
                     result.push_back(std::move(*named));
+                }
                 continue;
             }
             if (choice.pattern && choice.pattern->kind == gpu::Pattern::Kind::Rotary) {
@@ -386,6 +412,7 @@ project(const Context& context, std::span<const Family> ssa, Projection view) {
                     family.alternatives.push_back(std::move(*alternative));
                 }
             }
+            retain_unavailable(family, choice);
             if (!family.alternatives.empty())
                 result.push_back(std::move(family));
         }

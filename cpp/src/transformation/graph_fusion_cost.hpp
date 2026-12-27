@@ -31,6 +31,22 @@ kernel_shape(const semantics::ValueType&, kernels::KernelFamily);
 [[nodiscard]] std::optional<kernels::LaunchShape>
 kernel_shape(const semantics::ValueType&, const kernels::KernelProgram&);
 
+// CUDA stages one FP32 row at its actual width and has dedicated partials.
+// The Triton reduction is a logical vector: model shared memory only for
+// inter-warp exchange. Final register use belongs to backend compilation.
+[[nodiscard]] inline std::size_t
+row_scratch(
+    const kernels::KernelProgram& program,
+    kernels::Backend backend,
+    const kernels::Guard& guard,
+    std::span<const std::int64_t> shape
+) {
+    if (backend == kernels::Backend::Triton)
+        return kernels::triton_row_shared_bytes(guard.warps);
+    const auto width = program.width().value_or(shape.empty() ? guard.max_width : shape.back());
+    return kernels::cuda_row_shared_bytes(program.family, width);
+}
+
 [[nodiscard]] inline std::optional<kernels::LaunchShape>
 kernel_shape(const semantics::Term& input, kernels::KernelFamily family) {
     return kernel_shape(input.type, family);
@@ -62,6 +78,7 @@ public:
         return bound_ ? bound_->type(id) : operand_type(terms_, id);
     }
 
+    [[nodiscard]] std::optional<double> allocation(Id result, std::size_t element_bytes) const;
     [[nodiscard]] std::optional<double> local_peak(std::span<const Id> in_execution_order) const;
     [[nodiscard]] std::optional<machine::Cost> original(std::span<const Id>) const;
     [[nodiscard]] std::optional<machine::Cost>

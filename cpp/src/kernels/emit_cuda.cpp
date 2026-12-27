@@ -354,6 +354,8 @@ gemm(const KernelProgram& kernel, const Addressing& addressing, FixedProduct pro
     const auto pitch = [](bool transpose_tile) -> std::string {
         return transpose_tile ? "TILE + " + std::to_string(cuda_gemm_bank_words) + "/TILE" : "TILE";
     };
+    const bool pad_b = transpose_b_tile && product.padded_panels > 0;
+    const bool pad_a = transpose_a_tile && product.padded_panels > static_cast<unsigned>(pad_b);
     const std::string a_load =
         transpose_a_tile
             ? "unsigned row = first + tx;\n            a[tx][y] = row < m && base + y < k"
@@ -392,10 +394,10 @@ gemm(const KernelProgram& kernel, const Addressing& addressing, FixedProduct pro
         signature(kernel, parameters)
             + constants
             + "\n    __shared__ float a[TILE]["
-            + pitch(transpose_a_tile)
+            + pitch(pad_a)
             + "];"
             + "\n    __shared__ float b[TILE]["
-            + pitch(transpose_b_tile)
+            + pitch(pad_b)
             + "];"
             + R"CUDA(
     unsigned tiles_n = (n + TILE - 1u) / TILE;

@@ -285,9 +285,11 @@ def _priced(
     )["deployment"]["decisions"]
 
 
-def test_price_the_expanded_method_and_bound_device_kernel(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("width", "shared_bytes"), [(8, 0), (1024, 16), (8192, 32)])
+def test_price_the_expanded_method_and_bound_device_kernel(
+    tmp_path: Path, width: int, shared_bytes: int
+) -> None:
     rows: int = 14
-    width: int = 8
     n: int = rows * width
     decisions: list[dict[str, Any]] = _priced(
         tmp_path,
@@ -331,7 +333,9 @@ class Layer(torch.nn.Module):
         assert cost["peak_bytes"] == statistics
         assert cost["saved_activation_bytes"] is None
         assert 0 < cost["us"] < base["us"]
-    assert costs["triton.rms_norm"]["scratch"] > 0
+    # One-warp rows use shuffles alone. Multi-warp rows exchange one
+    # FP32 partial per warp; the row itself stays in registers.
+    assert costs["triton.rms_norm"]["scratch"] == shared_bytes
 
 
 def test_training_prices_layer_statistics_and_attention_logsumexp(

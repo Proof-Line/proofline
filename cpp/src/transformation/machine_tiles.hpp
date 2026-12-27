@@ -1,5 +1,6 @@
 #pragma once
 
+#include "proofline/kernels/codegen.hpp"
 #include "proofline/transformation/machine_plan.hpp"
 
 namespace proofline::transformation::machine {
@@ -18,6 +19,35 @@ struct Tiles {
 };
 
 [[nodiscard]] Tiles tiles(const Target& target);
+
+// Off-chip prices can describe compressed storage. Generated panels still
+// contain the emitter's arithmetic operands. CUDA widens both to FP32 and
+// may add bank padding; Triton stages the input format directly.
+struct PanelStorage {
+    std::size_t element_bytes, fixed_bytes{};
+
+    [[nodiscard]] static PanelStorage
+    triton(std::string_view dtype) {
+        return {kernels::emitted_element_bytes(dtype)};
+    }
+
+    [[nodiscard]] static PanelStorage
+    cuda(std::size_t edge, bool transpose_b, bool transpose_a = false) {
+        return {sizeof(float), kernels::cuda_gemm_shared_bytes(edge, transpose_b, transpose_a)};
+    }
+};
+
+// Fast admission of an emitter tile using the same quantized allocation as
+// fixed-kernel pricing. A nonempty string names the limiting resource.
+[[nodiscard]] std::string_view tile_issue(
+    const Target& target,
+    occupancy::Count rows,
+    occupancy::Count columns,
+    occupancy::Count depth,
+    occupancy::Count stages,
+    occupancy::Count warps,
+    PanelStorage storage
+);
 
 [[nodiscard]] Cost gemm(
     const Target& target,
@@ -41,7 +71,7 @@ struct Tiles {
     bool scalar_alu,
     std::size_t columns = 0,
     std::size_t depth = 0,
-    std::size_t shared_bytes = 0
+    std::optional<PanelStorage> storage = {}
 );
 
 } // namespace proofline::transformation::machine

@@ -291,6 +291,28 @@ standard_patterns(const std::vector<transformation::tensor_ir::StandardPattern>&
     return rows;
 }
 
+void
+launch_geometry(py::dict& row, const fusion::Launch& launch) {
+    const auto buckets = launch_buckets(launch);
+    if (buckets.empty())
+        return;
+    const auto& matrix = launch.kernel.program.matrix;
+    py::list tiles;
+    for (const auto& [limit, block, warps] : buckets)
+        tiles.append(record("limit"_a = limit, "block"_a = block, "warps"_a = warps));
+    py::dict schedule = record("buckets"_a = tiles);
+    if (!launch.adjustment.empty())
+        schedule["adjustment"] = launch.adjustment;
+    if (matrix.stages) {
+        schedule["stages"] = matrix.stages;
+        if (matrix.columns)
+            schedule["columns"] = matrix.columns;
+        if (matrix.depth)
+            schedule["depth"] = matrix.depth;
+    }
+    row["schedule"] = std::move(schedule);
+}
+
 py::list
 gpu_choices(const std::vector<fusion::Choice>& plans) {
     py::list choices;
@@ -299,7 +321,7 @@ gpu_choices(const std::vector<fusion::Choice>& plans) {
         for (const auto& variant : plan.alternatives) {
             py::list launches;
             for (const auto& op : variant.launches) {
-                launches.append(record(
+                py::dict launch = record(
                     "root"_a = op.root,
                     "dtype"_a = op.kernel.effective_dtype(plan.dtype),
                     "implementation"_a =
@@ -311,7 +333,9 @@ gpu_choices(const std::vector<fusion::Choice>& plans) {
                     "epsilon"_a = op.kernel.live_epsilon,
                     "metadata"_a = op.kernel.metadata,
                     "tile_prelude"_a = op.prelude.has_value()
-                ));
+                );
+                launch_geometry(launch, op);
+                launches.append(std::move(launch));
             }
             py::dict row = record(
                 "name"_a = name(variant.strategy),
@@ -328,7 +352,10 @@ gpu_choices(const std::vector<fusion::Choice>& plans) {
                     "bias"_a = pack.bias
                 );
             }
-            if (variant.port_issue) {
+            if (variant.port_issue
+                && variant.port_issue->kind == fusion::PortIssue::Kind::Resource) {
+                row["resource_issue"] = variant.port_issue->reason();
+            } else if (variant.port_issue) {
                 row["port_issue"] = variant.port_issue->reason();
                 row["operand"] = variant.port_issue->operand;
             }

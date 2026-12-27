@@ -443,7 +443,7 @@ quote(
         if (!guard.supported)
             return Unsupported{};
         if (kernel->program.family != kernels::KernelFamily::Pointwise)
-            scratch = guard.block * sizeof(float);
+            scratch = row_scratch(kernel->program, options.backend, guard, *shape);
     }
     if (invocation.steps.size() != op.members.size()
         || (!op.absorbed_calls.empty() && !options.modules))

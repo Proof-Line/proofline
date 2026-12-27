@@ -1,9 +1,10 @@
 #include "application/source_options.hpp"
 #include "application/source_exchange.hpp"
 #include "proofline/foundation/decimal_parse.hpp"
-#include "proofline/resources/catalog.hpp"
+#include "proofline/resources/constraints.hpp"
 #include "proofline/semantics/placement.hpp"
 #include "proofline/transformation/deployment_format.hpp"
+#include "resources/tier_class.hpp"
 
 #include <pybind11/stl.h>
 #include <pybind11/stl/filesystem.h>
@@ -219,20 +220,6 @@ read_programs(app::Request& request, const py::dict& programs) {
     }
 }
 
-resources::TierClass
-parse_tier_class(const std::string& name) {
-    using resources::TierClass;
-    if (name == "on_chip_local")
-        return TierClass::OnChipLocal;
-    if (name == "shared_cache")
-        return TierClass::SharedCache;
-    if (name == "main_memory")
-        return TierClass::MainMemory;
-    if (name == "host_interconnect")
-        return TierClass::HostInterconnect;
-    throw std::invalid_argument("Unknown memory_tiers tier_class: " + name);
-}
-
 resources::MemoryHierarchy
 parse_memory_tiers(py::handle raw) {
     if (!py::isinstance<py::sequence>(raw) || py::isinstance<py::str>(raw))
@@ -248,7 +235,7 @@ parse_memory_tiers(py::handle raw) {
         tier.level_name = option<std::string>(row, "level_name");
         if (tier.level_name.empty())
             throw std::invalid_argument("Expected nonempty level_name in --profile memory_tiers");
-        tier.tier_class = parse_tier_class(option<std::string>(row, "tier_class", "main_memory"));
+        tier.tier_class = tier_class(option<std::string>(row, "tier_class", "main_memory"));
         if (!row.contains("capacity_per_domain_bytes")
             || row["capacity_per_domain_bytes"].is_none()) {
             tier.capacity_per_domain_bytes = std::numeric_limits<double>::infinity();
@@ -358,87 +345,41 @@ measurement(py::handle value, std::string_view key) {
 }
 
 void
-configure_target(
-    app::Request& request,
-    const py::dict& args,
-    const py::dict& profile,
-    const app::Image* image
-) {
+apply_profile(Options& options, const py::dict& profile, const std::string& dtype) {
     namespace machine = transformation::machine;
-    request.settings.checkpoint_early_stop = option<bool>(
-        profile,
-        "checkpoint_early_stop",
-        request.settings.backend != transformation::deploy::Backend::Inductor
-    );
-    request.gpu = option<std::string>(args, "gpu");
-    if (request.gpu.empty())
-        request.gpu = option<std::string>(profile, "gpu");
-    const auto cost_model =
-        option<std::string>(args, "cost_model", option<std::string>(profile, "cost_model", "auto"));
-    if (cost_model != "auto" && cost_model != "legacy" && cost_model != "ktier")
-        throw std::invalid_argument(
-            "Unknown cost_model '" + cost_model + "'; expected auto, legacy or ktier"
-        );
-    const auto objective = option<std::string>(
-        args,
-        "objective",
-        option<std::string>(profile, "objective", "latency")
-    );
-    const auto criterion = objective_of(objective);
-    const auto budget = memory_budget(args, profile);
-    if (request.gpu.empty()
-        && profile.empty()
-        && objective == "latency"
-        && !budget
-        && cost_model == "auto")
-        return;
-    // Only a rate lookup needs a concrete format before linkage. Portable
-    // queries infer it directly from the resolved arguments, including on
-    // a session reprice that reuses the linked image.
-    std::string dtype = request.settings.dtype;
-    if (dtype.empty()) {
-        if (image && image->program)
-            dtype = transformation::deploy::target_dtype(
-                semantics::entry_signature(*image->program, request.link),
-                {},
-                request.link.members
-            );
-        else
-            dtype =
-                transformation::deploy::target_dtype({}, request.link.inputs, request.link.members);
-    }
-    machine::Target& target = request.target.emplace();
-    if (!request.gpu.empty()) {
-        const auto& preset = resources::builtin_target(request.gpu);
-        request.settings.vendor = preset.device().vendor;
-        target = machine::from_profile(preset, dtype, option<bool>(profile, "eager"));
-    } else {
-        target = machine::nominal(dtype);
-        target.eager = option<bool>(profile, "eager");
-    }
-
+    app::Request& request = options.request;
+    machine::Target& target = *request.target;
+    const auto& constraints = target.constraints;
     const auto supplied = [&](const char* key) {
         return profile.contains(key) && !profile[key].is_none();
     };
-    const auto number =
+    const auto number = [&](const char* key, double fallback) {
+        return supplied(key) ? measurement(profile[key], key) : fallback;
+    };
+    const auto physical = [&](const char* key) {
+        if (constraints)
+            options.physical_overrides.emplace(key);
+        return measurement(profile[key], key);
+    };
+    const auto channel =
         [&](const char* key, double fallback, std::initializer_list<Channel> aliases = {}) {
             if (supplied(key))
-                return measurement(profile[key], key);
+                return physical(key);
             for (const Channel& alias : aliases)
                 if (supplied(alias.key))
-                    return measurement(profile[alias.key], alias.key) * alias.scale;
+                    return physical(alias.key) * alias.scale;
             return fallback;
         };
     // Machine records can serialize counts as JSON 48 or 48.0.
-    const auto count =
-        [&](const char* key, std::size_t fallback, std::initializer_list<Channel> aliases = {}) {
-            const double value = number(key, static_cast<double>(fallback), aliases);
-            if (value != std::floor(value)
-                || value >= std::ldexp(1., std::numeric_limits<std::size_t>::digits))
-                throw std::invalid_argument(std::string("Expected a whole --profile ") + key);
-            return static_cast<std::size_t>(value);
-        };
+    const auto count = [](const char* key, double value) {
+        if (value != std::floor(value)
+            || value >= std::ldexp(1., std::numeric_limits<std::size_t>::digits))
+            throw std::invalid_argument(std::string("Expected a whole --profile ") + key);
+        return static_cast<std::size_t>(value);
+    };
     request.settings.vendor = type_label(option(profile, "vendor", request.settings.vendor));
+    if (constraints && supplied("vendor"))
+        options.physical_overrides.emplace("vendor");
     // A profile may use "device" as a display label. Only a concrete
     // execution placement belongs here, independently of the chip vendor.
     for (const char* key : {"device_type", "backend", "device"}) {
@@ -465,8 +406,11 @@ configure_target(
             if (!supplied(key))
                 continue;
             const double value = measurement(profile[key], key);
-            if (value > 0.)
+            if (value > 0.) {
+                if (constraints)
+                    options.physical_overrides.emplace(key);
                 return value;
+            }
         }
         return fallback;
     };
@@ -475,24 +419,20 @@ configure_target(
         const std::string key = "F_" + format;
         if (supplied(key.c_str()) || supplied("F") || (format == "bf16" && supplied("F_fp16"))) {
             machine::Rate& record = quote(format);
-            record.peak_flops =
-                format == "bf16"
-                    ? positive_rate(record.peak_flops, {key.c_str(), "F_fp16", "F"})
-                    : positive_rate(record.peak_flops, {key.c_str(), "F"});
+            record.peak_flops = format == "bf16"
+                                    ? positive_rate(record.peak_flops, {key.c_str(), "F_fp16", "F"})
+                                    : positive_rate(record.peak_flops, {key.c_str(), "F"});
         }
     };
     overlay(dtype);
     for (const std::string_view format : machine::accelerator_formats)
         if (format != dtype)
             overlay(std::string(format));
-    target.scalar_flops =
-        supplied("scalar_flops")
-            ? measurement(profile["scalar_flops"], "scalar_flops")
-            : positive_rate(target.scalar_flops, {"F_fp32", "F"});
+    target.scalar_flops = supplied("scalar_flops")
+                              ? physical("scalar_flops")
+                              : positive_rate(target.scalar_flops, {"F_fp32", "F"});
     target.sfu_flops =
-        supplied("sfu_flops")
-            ? measurement(profile["sfu_flops"], "sfu_flops")
-            : positive_rate(target.sfu_flops, {"F_sfu"});
+        supplied("sfu_flops") ? physical("sfu_flops") : positive_rate(target.sfu_flops, {"F_sfu"});
     if (supplied("format_rates")) {
         // Both the editable mapping and serialized [format, rate] pairs
         // carry the same override table.
@@ -500,9 +440,16 @@ configure_target(
         for (const auto& [key, value] : rates) {
             if (value.is_none())
                 continue;
-            const std::string format(semantics::element_name(type_label(key)));
+            const auto spelling = type_label(key);
+            const std::string format(
+                semantics::element_name(
+                    constraints ? constraints->canonical_format(spelling) : spelling
+                )
+            );
             const double rate = measurement(value, "format_rates." + format);
             if (rate > 0.) {
+                if (constraints)
+                    options.physical_overrides.emplace("format_rates." + format);
                 quote(format).peak_flops = rate;
                 if (format == "fp32" && !supplied("scalar_flops") && !supplied("F_fp32"))
                     target.scalar_flops = rate;
@@ -511,34 +458,35 @@ configure_target(
     }
     // Top-level query overrides are specific to the requested or inferred
     // entry format. They cannot price a different format after a cast.
-    primary.peak_flops = number("peak_flops", primary.peak_flops);
-    primary.element_bytes = count("element_bytes", primary.element_bytes);
+    primary.peak_flops = channel("peak_flops", primary.peak_flops);
+    primary.element_bytes = count("element_bytes", channel("element_bytes", primary.element_bytes));
     target.peak_flops = primary.peak_flops;
     target.element_bytes = primary.element_bytes;
     request.settings.checkpoint_us = number("checkpoint_us", 0.);
-    target.bandwidth = number("bandwidth", target.bandwidth, {{"BW"}});
+    target.bandwidth = channel("bandwidth", target.bandwidth, {{"BW"}});
     target.launch_us =
-        target.eager ? number("launch_us", target.launch_us, {{"tau_eager", 1e6}})
-                     : number("launch_us", target.launch_us, {{"tau_graph", 1e6}, {"t", 1e6}});
-    target.host_launch_us = number("host_launch_us", target.host_launch_us, {{"tau_eager", 1e6}});
+        target.eager ? channel("launch_us", target.launch_us, {{"tau_eager", 1e6}})
+                     : channel("launch_us", target.launch_us, {{"tau_graph", 1e6}, {"t", 1e6}});
+    target.host_launch_us = channel("host_launch_us", target.host_launch_us, {{"tau_eager", 1e6}});
     if (supplied("graph_capture_us"))
         target.graph_capture_us = number("graph_capture_us", 0.);
-    target.cache_bytes = number("cache_bytes", target.cache_bytes, {{"sram_bytes"}});
+    target.cache_bytes = channel("cache_bytes", target.cache_bytes, {{"sram_bytes"}});
     target.cache_bandwidth =
-        number("cache_bandwidth", target.cache_bandwidth, {{"l2_bw_gbs", 1e9}});
-    target.shared_bytes =
-        number("shared_bytes", target.shared_bytes, {{"sm_sram_bytes"}, {"smem_per_sm_kb", 1024.}});
-    target.sms = count("sms", target.sms, {{"sm_count"}});
-    target.reuse = count("reuse", request.settings.frozen ? 1024 : 1);
+        channel("cache_bandwidth", target.cache_bandwidth, {{"l2_bw_gbs", 1e9}});
+    target.shared_bytes = channel(
+        "shared_bytes",
+        target.shared_bytes,
+        {{"sm_sram_bytes"}, {"smem_per_sm_kb", 1024.}}
+    );
+    target.sms = count("sms", channel("sms", target.sms, {{"sm_count"}}));
+    target.reuse = count("reuse", number("reuse", target.reuse));
     target.dispatch_us = number("dispatch_us", target.dispatch_us);
-    target.dram_seconds = number("dram_seconds", target.dram_seconds);
+    target.dram_seconds = channel("dram_seconds", target.dram_seconds);
     target.minimum_gain = number("minimum_gain", target.minimum_gain);
     if (target.minimum_gain > 1)
         throw std::invalid_argument("Expected --profile minimum_gain in [0,1]");
     target.measurements = option<decltype(target.measurements)>(profile, "measurements");
     target.choices = option<decltype(target.choices)>(profile, "choices");
-    target.objective = criterion;
-    target.memory_budget = budget;
     target.peak_measurements =
         option<decltype(target.peak_measurements)>(profile, "peak_measurements");
     read_programs(request, option<py::dict>(profile, "programs"));
@@ -552,10 +500,12 @@ configure_target(
         throw std::invalid_argument(
             "Unknown --profile cache_regime '" + regime_name + "'; expected warm or cold"
         );
-    target.q_half_bytes = number("q_half_bytes", target.q_half_bytes);
+    target.q_half_bytes = channel("q_half_bytes", target.q_half_bytes);
     target.triton_wrapper_us =
-        number("triton_wrapper_us", target.triton_wrapper_us, {{"tau_triton_py", 1e6}});
+        channel("triton_wrapper_us", target.triton_wrapper_us, {{"tau_triton_py", 1e6}});
     if (supplied("memory_tiers")) {
+        if (constraints)
+            options.physical_overrides.emplace("memory_tiers");
         target.memory_hierarchy = parse_memory_tiers(profile["memory_tiers"]);
         target.explicit_hierarchy = !target.memory_hierarchy.empty();
         // Hydrate scalar target fields when a custom K-tier hierarchy (e.g. CPU 3-level cache)
@@ -590,25 +540,8 @@ configure_target(
     if (cal_key != nullptr)
         target.calibration = parse_calibration(profile[cal_key]);
 
-    const bool has_explicit_z = supplied("uncertainty_z");
     const double default_z = target.calibration.has_value() ? 1.0 : 0.0;
     target.uncertainty_z = number("uncertainty_z", default_z);
-    if (cost_model == "legacy") {
-        target.ktier_model = false;
-        target.explicit_hierarchy = false;
-        target.calibration.reset();
-        if (!has_explicit_z)
-            target.uncertainty_z = 0.;
-    } else if (cost_model == "ktier") {
-        target.ktier_model = true;
-    } else if (
-        target.calibration.has_value()
-        || target.explicit_hierarchy
-        || (profile.contains("q_half_bytes") && target.q_half_bytes > 0.)
-        || (has_explicit_z && target.uncertainty_z > 0.)
-    ) {
-        target.ktier_model = true;
-    }
 
     // A lower shared-memory carveout also bounds one block's allocation.
     auto& limits = target.limits;
@@ -618,6 +551,139 @@ configure_target(
         target.shared_bytes = std::min(target.shared_bytes, limits.smem_per_sm);
         limits.smem_per_sm = target.shared_bytes;
         limits.smem_per_cta = std::min(limits.smem_per_cta, limits.smem_per_sm);
+    }
+}
+
+std::string
+target_format(
+    app::Request& request,
+    const std::optional<resources::ConstraintIR>& constraints,
+    const app::Image* image
+) {
+    // Resolve workload spellings on the binding, never in the saved
+    // definitions. A storage alias alone (e.g. uint8 for int8) cannot
+    // silently change the semantic type of an operand.
+    const auto normalize = [&](semantics::InputTypes& types) {
+        bool changed = false;
+        if (!constraints)
+            return changed;
+        for (auto& [name, type] : types) {
+            if (type.dtype.empty())
+                continue;
+            const std::string format = constraints->canonical_format(type.dtype);
+            if (format != semantics::element_name(type.dtype)
+                && std::ranges::contains(transformation::machine::accelerator_formats, format)) {
+                type.dtype = format;
+                changed = true;
+            }
+        }
+        return changed;
+    };
+    auto& link = request.link;
+    normalize(link.members);
+    if (image && image->program) {
+        // A shape-only request can inherit its dtype from a spec or trace.
+        // Preserve the signature's mapping from positional to named ports.
+        auto signature = semantics::entry_signature(*image->program, link);
+        if ((image->program->functions.size() == 1 || !link.entry.empty() || !link.inputs.empty())
+            && normalize(signature.inputs))
+            link.inputs = signature.inputs;
+        return transformation::deploy::target_dtype(
+            signature,
+            request.settings.dtype,
+            link.members
+        );
+    }
+    normalize(link.inputs);
+    return transformation::deploy::target_dtype(request.settings.dtype, link.inputs, link.members);
+}
+
+void
+configure_target(
+    Options& options,
+    const py::dict& args,
+    const py::dict& profile,
+    const app::Image* image
+) {
+    namespace machine = transformation::machine;
+    app::Request& request = options.request;
+    request.settings.checkpoint_early_stop = option<bool>(
+        profile,
+        "checkpoint_early_stop",
+        request.settings.backend != transformation::deploy::Backend::Inductor
+    );
+    options.target_label = option<std::string>(args, "gpu");
+    auto constraints = option<std::optional<resources::ConstraintIR>>(args, "constraints");
+    // Direct extension clients may still supply a built-in selector. The
+    // public frontend passes a resolved snapshot and a display label.
+    if (!constraints) {
+        if (options.target_label.empty())
+            options.target_label = option<std::string>(profile, "gpu");
+        if (!options.target_label.empty())
+            constraints = resources::builtin_constraints(options.target_label);
+    }
+    const auto cost_model =
+        option<std::string>(args, "cost_model", option<std::string>(profile, "cost_model", "auto"));
+    if (cost_model != "auto" && cost_model != "legacy" && cost_model != "ktier")
+        throw std::invalid_argument(
+            "Unknown cost_model '" + cost_model + "'; expected auto, legacy or ktier"
+        );
+    const auto objective = option<std::string>(
+        args,
+        "objective",
+        option<std::string>(profile, "objective", "latency")
+    );
+    const auto criterion = objective_of(objective);
+    const auto budget = memory_budget(args, profile);
+    if (!constraints
+        && profile.empty()
+        && objective == "latency"
+        && !budget
+        && cost_model == "auto")
+        return;
+    const std::string spelling = request.settings.dtype;
+    if (!spelling.empty())
+        request.settings.dtype = semantics::element_name(
+            constraints ? constraints->canonical_format(spelling) : spelling
+        );
+    const std::string dtype = target_format(request, constraints, image);
+    const bool eager = option<bool>(profile, "eager");
+    machine::Target& target = request.target.emplace();
+    if (constraints) {
+        if (options.target_label.empty()) {
+            const auto& device = constraints->profile().device();
+            constexpr std::string_view catalog = "catalog:";
+            options.target_label = device.source.starts_with(catalog)
+                                       ? device.source.substr(catalog.size())
+                                       : device.name;
+        }
+        request.settings.vendor = constraints->architecture().vendor;
+        target =
+            machine::from_constraints(*constraints, spelling.empty() ? dtype : spelling, eager);
+    } else {
+        target = machine::nominal(dtype);
+        target.eager = eager;
+    }
+
+    target.objective = criterion;
+    target.memory_budget = budget;
+    target.reuse = request.settings.frozen ? 1024 : 1;
+    if (!profile.empty())
+        apply_profile(options, profile, dtype);
+
+    const bool has_explicit_z =
+        profile.contains("uncertainty_z") && !profile["uncertainty_z"].is_none();
+    if (cost_model == "legacy") {
+        target.ktier_model = false;
+        target.explicit_hierarchy = false;
+        target.calibration.reset();
+        if (!has_explicit_z)
+            target.uncertainty_z = 0.;
+    } else {
+        // Calibration and explicit tiers already opt in via machine::uses_ktier.
+        target.ktier_model = cost_model == "ktier"
+                             || target.q_half_bytes > 0.
+                             || (has_explicit_z && target.uncertainty_z > 0.);
     }
 }
 
@@ -672,8 +738,7 @@ Options::Options(const py::dict& args, const app::Image* image)
     settings.dispatch = dispatch(option<std::string>(args, "dispatch", "multiversion"));
     settings.instrument_dispatch = option<bool>(args, "instrument_dispatch");
     settings.cuda_graphs = option<bool>(args, "cuda_graphs", settings.cuda_graphs);
-    settings.dtype =
-        args.contains("dtype") ? semantics::element_name(type_label(args["dtype"])) : "";
+    settings.dtype = args.contains("dtype") ? type_label(args["dtype"]) : "";
     settings.explicit_dtype = !settings.dtype.empty();
     settings.frozen = option<bool>(args, "frozen");
     const auto profile = option<py::dict>(args, "profile");
@@ -689,7 +754,7 @@ Options::Options(const py::dict& args, const app::Image* image)
         throw std::invalid_argument(
             "Choose --training or --inference/--frozen/--decode-steps for this deployment"
         );
-    configure_target(request, args, profile, image);
+    configure_target(*this, args, profile, image);
 }
 
 } // namespace proofline::bindings::source
