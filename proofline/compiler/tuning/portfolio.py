@@ -132,6 +132,79 @@ def _select_neighbors(
     return chosen
 
 
+def _family_offer(
+    scaffold: Mapping[str, Any],
+    spec: Mapping[str, Any],
+    dev: GPU,
+    budget: int,
+    *,
+    capped: bool = False,
+) -> dict[str, Any]:
+    """Bind the code, price, coordinates and resource demand of one solver result."""
+    family: str = scaffold["family"]
+    backend: str = scaffold["backend"]
+    dtype: str = scaffold["dtype"]
+    plan: Mapping[str, Any] = scaffold["launch_plan"]
+    schedule: Mapping[str, Any] = scaffold["schedule_summary"]
+    launch: str = plan["recommended_regime"]
+    wall: float = float(plan["recommended_wall_us"])
+    if capped:
+        strategy: str = "register_capped_high_occupancy"
+        label: str = f"regcap{budget}"
+    elif backend == "cuda":
+        # Keep published strategy identifiers for checkpoint compatibility.
+        # The CUDA record distinguishes the FMA implementation from tutorials.
+        regimes: dict[str, float] = {
+            r["regime"]: float(r["total_wall_us"]) for r in plan["regimes"] if r["feasible"]
+        }
+        graph: str = "cuda_graph_capture"
+        pdl: str = "pdl_cuda_graph_chain"
+        if graph in regimes:
+            launch = pdl if pdl in regimes and regimes[pdl] <= regimes[graph] else graph
+            wall = min(regimes[launch], wall * TUNING["default"].cuda_wall_ceiling)
+        label = "cute_pdl" if launch == pdl else "cute_graph"
+        strategy = f"cuda_{label}"
+    else:
+        strategy = "solver_optimal_triton"
+        label = launch
+
+    config: dict[str, Any] = {
+        "strategy": strategy,
+        "backend": backend,
+        "launch_mode": launch,
+        "max_regs_per_thread": budget,
+        **schedule_coordinates(schedule),
+        "fp32_accum": True,
+    }
+    if family != "reduction" and backend == "triton":
+        config["swizzle_xor"] = True
+    # Resource admission uses raw bytes. Rounding a legal 16 B exchange
+    # to two decimal places in KiB would charge it as 20.48 B.
+    offer: dict[str, Any] = {
+        "candidate_id": f"{family}_{backend}_{label}",
+        "strategy": strategy,
+        "backend": backend,
+        "launch_mode": launch,
+        "predicted_wall_us": round(wall, 4),
+        "smem_kb": schedule["shared_bytes"] / 1024,
+        "regs_per_thread": schedule["est_regs_per_thread"],
+        "stability": check_algebraic_stability("direct", _safe_stability_dtype(dtype)),
+        "ast_valid": bool(scaffold["static_audit"]["ast_syntax_valid"]),
+        "requested_max_regs": scaffold["requested_max_regs"],
+        "maxnreg": scaffold["maxnreg"],
+        "static_audit": scaffold["static_audit"],
+        "config": config,
+        "code": scaffold["code"],
+    }
+    if backend == "cuda":
+        offer["cuda"] = scaffold["cuda"]
+    _attach_physical_features(
+        offer,
+        *_decompose_family_features(family, spec, dev, dtype, schedule, plan, launch, wall, config),
+    )
+    return offer
+
+
 def auto_optimize_operator(
     spec: Mapping[str, Any],
     gpu: str | GPU | ConstraintIR | None = None,
@@ -195,6 +268,7 @@ def _portfolio(
     hbl_hint: dict[str, Any] | None = None
     candidates_raw: list[dict[str, Any]] = []
     templates: list[dict[str, Any]] = []
+    unplaced: dict[str, str] = {}
     model_floor_us = 1.0
     baseline_wall_us = 10.0
     accuracy_pareto_summary: dict[str, Any] | None = None
@@ -204,22 +278,36 @@ def _portfolio(
     if mode == "family":
         fam = str(spec_clean["family"]).strip().lower()
         shape_kw = {k: v for k, v in spec_clean.items() if k in _SCAFFOLD_KWARGS}
-        # Primary optimal scaffold
-        sc_opt = synthesize_kernel_scaffold(fam, dev, dtype=dtype, backend="triton", include_launch_wrapper=True, **shape_kw)
-        if sc_opt["launch_plan"] is None:
-            raise ValueError(sc_opt["reason"])
-        lp = sc_opt["launch_plan"]
-        reg_map = {r["regime"]: float(r["total_wall_us"]) for r in lp["regimes"]}
-        baseline_wall_us = reg_map["eager_triton_python"]
-        best_launch = str(lp["recommended_regime"])
+        # Solvers have independent launch domains. A tiny aperture may
+        # admit a scalar strip but exclude even the first tensor dot.
+        def solve(backend: str, ceiling: int | None = None) -> dict[str, Any]:
+            return synthesize_kernel_scaffold(
+                fam, dev, dtype=dtype, backend=backend, include_launch_wrapper=True,
+                max_regs_per_thread=ceiling, **shape_kw,
+            )
+
+        triton: dict[str, Any] = solve("triton")
+        cuda: dict[str, Any] = solve("cuda")
+        executable: list[dict[str, Any]] = []
+        for candidate in (triton, cuda):
+            if candidate["launch_plan"] is None:
+                unplaced[candidate["backend"]] = candidate["reason"]
+            elif not candidate.get("cuda", {}).get("requires_device_body"):
+                executable.append(candidate)
+        if not executable:
+            raise ValueError(unplaced["triton"])
+
+        # Keep the original eager comparison when both implementations fit.
+        primary: dict[str, Any] = executable[0]
+        lp: dict[str, Any] = primary["launch_plan"]
+        bs: dict[str, Any] = primary["schedule_summary"]
+        baseline_wall_us = next(
+            float(r["total_wall_us"]) for r in lp["regimes"] if r["regime"] == "eager_triton_python"
+        )
+        best_launch: str = lp["recommended_regime"]
         model_floor_us = float(lp["recommended_wall_us"])
-        bs = sc_opt["schedule_summary"]
-        # Admission consumes the exact byte demand. Two decimal places in
-        # the human-facing KiB report turn a legal 16 B exchange into 20.48 B.
-        smem_kb: float = bs["shared_bytes"] / 1024
-        regs_t = int(bs.get("est_regs_per_thread", 64))
+        regs_t: int = bs["est_regs_per_thread"]
         budget: int = _register_budget({})
-        tile_layout: dict[str, bool] = {} if fam == "reduction" else {"swizzle_xor": True}
 
         # Candidate 0: Eager baseline reference
         base_cfg = {"strategy": "baseline_eager", "backend": "pytorch_eager", "launch_mode": "eager_triton_python", "fp32_accum": True}
@@ -243,138 +331,30 @@ def _portfolio(
         )
         candidates_raw.append(c_eager)
 
-        # Candidate 1: Default solver-optimal Triton + recommended launch wrapper
-        opt_cfg = {
-            "strategy": "solver_optimal_triton",
-            "backend": "triton",
-            "launch_mode": best_launch,
-            "max_regs_per_thread": budget,
-            **schedule_coordinates(bs),
-            **tile_layout,
-            "fp32_accum": True,
-        }
-        c_opt = {
-            "candidate_id": f"{fam}_triton_{best_launch}",
-            "strategy": "solver_optimal_triton",
-            "backend": "triton",
-            "launch_mode": best_launch,
-            "predicted_wall_us": round(model_floor_us, 4),
-            "smem_kb": smem_kb,
-            "regs_per_thread": regs_t,
-            "stability": check_algebraic_stability("direct", stab_dtype),
-            "ast_valid": bool(sc_opt["static_audit"]["ast_syntax_valid"]),
-            "requested_max_regs": sc_opt["requested_max_regs"],
-            "maxnreg": sc_opt["maxnreg"],
-            "static_audit": sc_opt["static_audit"],
-            "config": opt_cfg,
-            "code": sc_opt["code"],
-        }
-        _attach_physical_features(
-            c_opt,
-            *_decompose_family_features(fam, spec_clean, dev, dtype, bs, lp, best_launch, model_floor_us, opt_cfg),
-        )
-        candidates_raw.append(c_opt)
-
-        # This second search can change the team itself. Use the union of
+        # A fresh search can change the team itself. Use the union of
         # device grants; only fixed-team refinement uses a single ladder.
         cap_regs: int = _step_down_reg_cliff(regs_t, dev.constraint_ir())
-        sc_rc = (
-            synthesize_kernel_scaffold(
-                fam, dev, dtype=dtype, backend="triton", include_launch_wrapper=True,
-                max_regs_per_thread=cap_regs, **shape_kw
-            )
-            if 0 < cap_regs < regs_t else None
+        capped: dict[str, Any] | None = (
+            solve(primary["backend"], cap_regs) if 0 < cap_regs < regs_t else None
         )
-        if sc_rc is not None and sc_rc["launch_plan"] is not None:
-            bs_rc = sc_rc["schedule_summary"]
-            rc_launch = str(sc_rc["launch_plan"]["recommended_regime"])
-            rc_wall = float(sc_rc["launch_plan"]["recommended_wall_us"])
-            rc_cfg = {
-                "strategy": "register_capped_high_occupancy",
-                "backend": "triton",
-                "launch_mode": rc_launch,
-                "max_regs_per_thread": cap_regs,
-                **schedule_coordinates(bs_rc),
-                **tile_layout,
-                "fp32_accum": True,
-            }
-            c_rc = {
-                "candidate_id": f"{fam}_triton_regcap{cap_regs}",
-                "strategy": "register_capped_high_occupancy",
-                "backend": "triton",
-                "launch_mode": rc_launch,
-                "predicted_wall_us": round(rc_wall, 4),
-                "smem_kb": bs_rc["shared_bytes"] / 1024,
-                "regs_per_thread": int(bs_rc["est_regs_per_thread"]),
-                "stability": check_algebraic_stability("direct", stab_dtype),
-                "ast_valid": bool(sc_rc["static_audit"]["ast_syntax_valid"]),
-                "requested_max_regs": sc_rc["requested_max_regs"],
-                "maxnreg": sc_rc["maxnreg"],
-                "static_audit": sc_rc["static_audit"],
-                "config": rc_cfg,
-                "code": sc_rc["code"],
-            }
-            _attach_physical_features(
-                c_rc,
-                *_decompose_family_features(fam, spec_clean, dev, dtype, bs_rc, sc_rc["launch_plan"], rc_launch, rc_wall, rc_cfg),
+        for attempt in (triton, capped, cuda):
+            if attempt is None or attempt["launch_plan"] is None:
+                continue
+            offer: dict[str, Any] = _family_offer(
+                attempt, spec_clean, dev,
+                cap_regs if attempt is capped else budget,
+                capped=attempt is capped,
             )
-            candidates_raw.append(c_rc)
-
-        # A CUDA starter may provide either a working kernel or just its
-        # launch contract. Preserve both reports, rank only executable code.
-        sc_cu = synthesize_kernel_scaffold(fam, dev, dtype=dtype, backend="cuda", include_launch_wrapper=True, **shape_kw)
-        # CUDA and direct-pointer Triton can have different eligible panels.
-        if sc_cu["launch_plan"] is not None:
-            cu_plan: dict[str, Any] = sc_cu["launch_plan"]
-            cu_schedule: dict[str, Any] = sc_cu["schedule_summary"]
-            cu_floor: float = float(cu_plan["recommended_wall_us"])
-            cu_regs: int = int(cu_schedule["est_regs_per_thread"])
-            cu_times: dict[str, float] = {
-                r["regime"]: float(r["total_wall_us"]) for r in cu_plan["regimes"]
-            }
-            reg_feas = {r["regime"]: bool(r.get("feasible", True)) for r in cu_plan["regimes"]}
-            use_pdl = reg_feas.get("pdl_cuda_graph_chain", False) and cu_times.get("pdl_cuda_graph_chain", 1e18) <= cu_times["cuda_graph_capture"]
-            cu_launch = "pdl_cuda_graph_chain" if use_pdl else "cuda_graph_capture"
-            cu_wall = min(float(cu_times.get(cu_launch, cu_floor)), cu_floor * TUNING["default"].cuda_wall_ceiling)
-            cu_cfg: dict[str, Any] = {
-                "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
-                "backend": "cuda",
-                "launch_mode": cu_launch,
-                "max_regs_per_thread": budget,
-                **schedule_coordinates(cu_schedule),
-                **tile_layout,
-                "fp32_accum": True,
-            }
-            c_cu = {
-                "candidate_id": f"{fam}_cuda_cute_{'pdl' if use_pdl else 'graph'}",
-                "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
-                "backend": "cuda",
-                "cuda": sc_cu["cuda"],
-                "launch_mode": cu_launch,
-                "predicted_wall_us": round(cu_wall, 4),
-                "smem_kb": cu_schedule["shared_bytes"] / 1024,
-                "regs_per_thread": cu_regs,
-                "stability": check_algebraic_stability("direct", stab_dtype),
-                "ast_valid": True,
-                "requested_max_regs": sc_cu["requested_max_regs"],
-                "maxnreg": sc_cu["maxnreg"],
-                "static_audit": sc_cu["static_audit"],
-                "config": cu_cfg,
-                "code": sc_cu["code"],
-            }
-            _attach_physical_features(
-                c_cu,
-                *_decompose_family_features(fam, spec_clean, dev, dtype, cu_schedule, cu_plan, cu_launch, cu_wall, cu_cfg),
-            )
-            if sc_cu["cuda"]["requires_device_body"]:
-                implementation: str = sc_cu["cuda"]["implementation"]
+            if attempt.get("cuda", {}).get("requires_device_body"):
+                implementation: str = attempt["cuda"]["implementation"]
                 templates.append({
-                    **c_cu,
-                    "config_signature": _config_signature(cu_cfg),
+                    **offer,
+                    "config_signature": _config_signature(offer["config"]),
                     "prune_reasons": [f"REQUIRES_DEVICE_BODY({implementation})"],
                 })
             else:
-                candidates_raw.append(c_cu)
+                candidates_raw.append(offer)
+                model_floor_us = min(model_floor_us, offer["predicted_wall_us"])
 
         # Phase A Error-Speedup Pareto integration when max_rel_error or min_sqnr_db is specified
         if max_rel_error is not None or min_sqnr_db is not None:
@@ -449,10 +429,10 @@ def _portfolio(
                     "recipe_id": rec_id,
                     "fp32_accum": rec_fp32_acc,
                     "fast_math_sfu": rec_fast_sfu,
-                    **tile_layout,
                 }
                 if fam != "reduction":
                     rec_ov.update(
+                        swizzle_xor=True,
                         allow_tf32=rec_allow_tf32,
                         sparse_24=bool(rec.get("sparse_24", False)),
                         block_size=int(rec.get("block_size", 0)),
@@ -851,6 +831,7 @@ def _portfolio(
         },
         "surviving_candidates": surviving,
         "pruned_candidates": pruned,
+        **({"unplaced_backends": unplaced} if unplaced else {}),
         "n_surviving": len(surviving),
         "n_pruned": len(pruned),
         "bench_harness_code": harness,

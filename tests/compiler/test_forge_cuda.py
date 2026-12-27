@@ -9,11 +9,39 @@ import pytest
 
 from proofline import (
     ConstraintIR,
+    auto_optimize_operator,
     compile_constraints,
     solve_gemm_schedule,
     synthesize_kernel_scaffold,
     use_config,
 )
+
+
+def test_autoopt_runs_the_strip_when_a_tensor_dot_cannot_fit() -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {
+                "architectures": {
+                    "sm90": {"max_smem_per_cta_kb": 1, "max_regs_per_thread_hw": 64}
+                }
+            }
+        },
+    )
+    shape: dict[str, int] = {"m": 64, "n": 64, "k": 128, "batch": 1}
+    study: dict[str, Any] = auto_optimize_operator(
+        {"family": "gemm", **shape}, target, dtype="fp32", max_candidates=1
+    )
+    (trial,) = study["surviving_candidates"]
+    assert trial["backend"] == "cuda" and trial["cuda"]["dynamic_shared_bytes"] <= 1024
+    _execute_strip(
+        {
+            **trial,
+            "dtype": study["dtype"],
+            "problem": {"batch": 1, "M": 64, "N": 64, "K": 128},
+        },
+        target,
+    )
 
 
 @pytest.mark.parametrize("price", [1, 4, 8])

@@ -130,14 +130,24 @@ def _product(
     )
 
 
-def _rates(dev: GPU, dtype: str, config: Mapping[str, Any]) -> tuple[float, float, float]:
-    peak: float = dev.peak_flops(dtype, sparse_24=bool(config.get("sparse_24", False)))
+def _rates(
+    fam: str, dev: GPU, dtype: str, config: Mapping[str, Any]
+) -> tuple[float, float, float]:
+    # The CUDA starter converts inputs to float before every scalar FMA.
+    # Its operand type still determines memory traffic.
+    scalar: bool = fam in ("gemm", "fused_mlp") and config.get("backend") == "cuda"
+    peak: float = (
+        dev.peak_flops("fp32")
+        if scalar
+        else dev.peak_flops(dtype, sparse_24=bool(config.get("sparse_24", False)))
+    )
     return (max(float(peak), 1.0), max(float(dev.BW), 1.0), float(dtype_bytes(dtype)))
 
 
 def _knob(cfg: Mapping[str, Any], schedule: Mapping[str, Any], key: str, default: int) -> int:
-    minimum: int = 16 if key.startswith("BLOCK_") else 1
-    return max(minimum, int(cfg.get(key) or schedule.get(key, default)))
+    # The emitter already selected the instruction grain. In particular
+    # CUDA scalar panels may be narrower than a single tensor-core dot.
+    return max(1, int(cfg.get(key) or schedule.get(key, default)))
 
 
 def _decompose_family_features(
@@ -154,7 +164,7 @@ def _decompose_family_features(
     """Bind captured shape, schedule and policy facts to a native family model."""
     policy: Tuning = TUNING["default"]
     budget: tuple[float, float] = (_dispatch_us(dev, launch_mode, lp), predicted_wall_us)
-    rates: tuple[float, float, float] = _rates(dev, str(cfg.get("dtype") or dtype), cfg)
+    rates: tuple[float, float, float] = _rates(fam, dev, str(cfg.get("dtype") or dtype), cfg)
 
     if fam in ("gemm", "fused_mlp"):
         product, machine = _product(fam, spec, dev, rates, policy)
@@ -263,7 +273,7 @@ def _estimate_neighbor_metrics(
     persistent: bool = bool(nb_cfg.get("persistent"))
     launch_scale: float = policy.persistent_launch_factor if persistent else 1.0
     if fam in ("gemm", "fused_mlp"):
-        product, machine = _product(fam, spec, dev, _rates(dev, eff_dt, nb_cfg), policy)
+        product, machine = _product(fam, spec, dev, _rates(fam, dev, eff_dt, nb_cfg), policy)
         wall, shared, registers, features = timing.neighbor(
             product,
             machine,

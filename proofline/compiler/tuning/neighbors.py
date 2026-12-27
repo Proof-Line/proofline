@@ -163,9 +163,14 @@ def _moves(
     grants: tuple[int, ...] = policy.register_budgets(
         dev.constraint_ir(), seed.get("num_warps")
     )
+    # A query may request 255 words on a device which grants at most 64.
+    # Search from the actual team limit instead of proposing the same binary.
+    register_seed: int = _register_budget(seed)
+    if winner.get("backend") == seed["backend"] and winner.get("maxnreg"):
+        register_seed = min(register_seed, int(winner["maxnreg"]))
     moves: list[tuple[tuning.Parameter, int, bool]] = tuning.neighbors(
         _family_enum(family),
-        _knobs_tuple(family, seed),
+        _knobs_tuple(family, {**seed, "max_regs_per_thread": register_seed}),
         (
             () if tiles == "derive" else tiles,
             () if policy.warps == "derive" else policy.warps,
@@ -175,6 +180,9 @@ def _moves(
         ),
     )
     for knob, value, reset in moves:
+        if knob == tuning.Parameter.PERSISTENT and seed["backend"] == "cuda":
+            # The scalar strip assigns exactly one CTA to each output tile.
+            continue
         if family == "reduction" and knob not in (
             tuning.Parameter.REGISTERS,
             tuning.Parameter.FAST_MATH,
@@ -384,6 +392,8 @@ def _materialize_candidate(
         "status": "pending",
         **extra,
     }
+    if "cuda" in sc:
+        entry["cuda"] = sc["cuda"]
     _attach_physical_features(entry, *feats)
     entry["calibrated_pred_us"] = fit.predict(pending.bind(entry))
     return entry

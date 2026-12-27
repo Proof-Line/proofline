@@ -309,16 +309,19 @@ class OperatorOptSession:
             batch = pending.rank(size, preview)
         if added or state.keys() != self.state.keys():
             self._commit(state)
+        revision: str = state["constraint_ir"]["revision"]
         picked: list[dict[str, Any]] = [
             {
                 **state["candidates"][trial.key.candidate_id],
                 "calibrated_pred_us": trial.predicted_us,
+                "constraint_revision": revision,
                 "trial_key": key_fields(trial.key),
             }
             for trial in batch.trials
         ]
         return {
             "kind": "operator_autoopt_proposal",
+            "constraint_revision": revision,
             "round": state["round"],
             "stop_status": state["stop_status"],
             "calibration": state["calibration"],
@@ -599,6 +602,8 @@ class OperatorOptSession:
                     "code": mut["code"] if mut["code"] is not None else cand.get("code"),
                     "status": "pending",
                 }
+                if "cuda" in mut:
+                    spawned_cand["cuda"] = mut["cuda"]
                 m_feats: tuple[float, float, float, float] | None = _extract_physical_features(mut)
                 if m_feats is not None:
                     _attach_physical_features(spawned_cand, *m_feats)
@@ -617,6 +622,7 @@ class OperatorOptSession:
             "kind": "operator_autoopt_status",
             "state_path": str(self.state_path),
             "gpu": self.state["gpu"],
+            "constraint_revision": self.state.get("constraint_ir", {}).get("revision"),
             "dtype": self.state["dtype"],
             "round": int(self.state["round"]),
             "max_rounds": int(self.state["max_rounds"]),

@@ -385,6 +385,8 @@ def prepare_mutation(
             return Mutation(decision, res)
         mutated_code = sc_m["code"]
         res.update(requested_max_regs=sc_m["requested_max_regs"], maxnreg=sc_m["maxnreg"])
+        if "cuda" in sc_m:
+            res["cuda"] = sc_m["cuda"]
         if sc_m.get("override_in_domain") is False or sc_m.get("cuda", {}).get("requires_device_body"):
             # Preserve the explicit edit for a human author while keeping it
             # out of automatic dispatch and modeled performance comparisons.
@@ -395,8 +397,6 @@ def prepare_mutation(
                 override_in_domain=sc_m.get("override_in_domain"),
                 domain=sc_m.get("domain"),
             )
-            if "cuda" in sc_m:
-                res["cuda"] = sc_m["cuda"]
             return Mutation(decision, res)
         bs_m: dict[str, Any] = sc_m["schedule_summary"]
         lp_m: dict[str, Any] = sc_m["launch_plan"]
