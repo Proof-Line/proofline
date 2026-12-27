@@ -8,15 +8,16 @@ import json
 import math
 import os
 import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
     _parse_cli_backend_arg,
     _parse_cli_ge1_float,
     _parse_cli_nonempty_raw_str,
     _parse_cli_nonempty_str,
+    _parse_cli_nonneg_float,
     _parse_cli_nonneg_int,
     _parse_cli_patience_int,
     _parse_cli_pos_float,
@@ -30,9 +31,12 @@ from proofline.commands.verbs.random_state import (
     _isolated_rng_context_for_autoloop,
     _seed_all_rngs_for_init,
 )
+from proofline.config import effective_settings, use_config
+from proofline.host.analysis import _parse_single_gpu_spec
 
 if TYPE_CHECKING:
     from proofline.experiments.autoloop import OptimizationSession
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -46,12 +50,13 @@ def _baseline_spec_source_sha256(spec: str) -> str | None:
     s: str = resolve_target(str(spec or "").strip(), None).spec
     if not s:
         return None
+    file_part: str
     try:
         file_part, _, _, _, _ = _split_spec_and_call(s)
     except Exception:
         if ":" not in s:
             return None
-        file_part: str = s.split("(", 1)[0].rsplit(":", 1)[0].strip()
+        file_part = s.split("(", 1)[0].rsplit(":", 1)[0].strip()
     if file_part and os.path.isfile(file_part):
         try:
             with open(file_part, "rb") as _fh:
@@ -81,6 +86,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     sub: argparse._SubParsersAction[CommandParser] = p.add_subparsers(dest="action", required=True)
+    default_gpu: str = effective_settings("autoloop")["gpu"]
+
+    def add_memory_budget(parser: CommandParser) -> None:
+        parser.add_argument(
+            "--mem-budget-mb", type=_parse_cli_nonneg_float,
+            help="Evaluation workspace budget in MB (0 allows zero workspace); training budgets must be positive.",
+        )
 
     sp_init: CommandParser = sub.add_parser(
         "init", help="Initialize a stateful optimization loop session JSON", allow_abbrev=False
@@ -90,10 +102,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_init.add_argument(
         "--input", type=_parse_cli_nonempty_str, required=True, help="Input shape/spec e.g. '4,128,512'"
     )
-    sp_init.add_argument("--gpu", type=_parse_cli_nonempty_str, setting="gpu")
+    add_physical_target(sp_init, default=default_gpu)
     sp_init.add_argument("--dtype", setting="dtype")
     sp_init.add_argument("--train", action="store_true")
-    sp_init.add_argument("--mem-budget-mb", type=_parse_cli_pos_float, default=None)
+    add_memory_budget(sp_init)
     sp_init.add_argument("--max-regs", type=_parse_cli_regs_int, setting="max_regs")
     sp_init.add_argument("--target-efficiency", type=_parse_cli_unit_float, setting="target_efficiency")
     sp_init.add_argument("--patience", type=_parse_cli_patience_int, setting="patience")
@@ -115,12 +127,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Candidate model specs OR paths to schedule JSON specs",
     )
     sp_prune.add_argument("--input", type=_parse_cli_nonempty_str, required=True)
-    sp_prune.add_argument("--gpu", type=_parse_cli_nonempty_str, setting="gpu")
+    add_physical_target(sp_prune, default=default_gpu)
     sp_prune.add_argument("--dtype", setting="dtype")
     sp_prune.add_argument("--train", action="store_true")
     sp_prune.add_argument("--top-k", type=_parse_cli_topk_int, setting="top_k")
     sp_prune.add_argument("--min-speedup", type=_parse_cli_pos_float, setting="min_speedup")
-    sp_prune.add_argument("--mem-budget-mb", type=_parse_cli_pos_float, default=None)
+    add_memory_budget(sp_prune)
     sp_prune.add_argument("--max-regs", type=_parse_cli_regs_int, setting="max_regs")
     sp_prune.add_argument("--pareto-only", action="store_true")
     sp_prune.add_argument("--json", action="store_true")
@@ -130,7 +142,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     sp_diag.add_argument("--model", type=_parse_cli_nonempty_str, required=True)
     sp_diag.add_argument("--input", type=_parse_cli_nonempty_str, required=True)
-    sp_diag.add_argument("--gpu", type=_parse_cli_nonempty_str, setting="gpu")
+    add_physical_target(sp_diag, default=default_gpu)
     sp_diag.add_argument("--dtype", setting="dtype")
     sp_diag.add_argument("--train", action="store_true")
     sp_diag.add_argument("--measured-us", type=_parse_cli_pos_float, default=None)
@@ -155,6 +167,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_eval.add_argument("--baseline", type=_parse_cli_nonempty_str, required=True)
     sp_eval.add_argument("--candidate", type=_parse_cli_nonempty_str, required=True)
     sp_eval.add_argument("--input", type=_parse_cli_nonempty_str, required=True)
+    add_physical_target(sp_eval)
     sp_eval.add_argument("--backend", type=_parse_cli_backend_arg, default=None)
     sp_eval.add_argument("--warmup", type=_parse_cli_nonneg_int, setting="warmup")
     sp_eval.add_argument("--iters", type=_parse_cli_pos_int, setting="iters")
@@ -177,7 +190,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_stat.add_argument("--state", type=_parse_cli_nonempty_str, required=True)
     sp_stat.add_argument("--json", action="store_true")
 
-    return p.parse_args(argv)
+    args: argparse.Namespace = p.parse_args(argv)
+    if args.action in ("init", "prune") and args.train and args.mem_budget_mb == 0:
+        p.error("--mem-budget-mb must be positive for training")
+    return args
 
 
 def _load_candidates(specs: list[str]) -> list[dict[str, Any]]:
@@ -208,12 +224,16 @@ def _load_candidate_file(path: str, index: int) -> list[dict[str, Any]]:
         raise FileNotFoundError(f"Candidate JSON file not found: {path}")
     with open(path, encoding="utf-8") as fh:
         data: Any = json.load(fh, parse_constant=reject_constant, parse_float=finite)
-    if not isinstance(data, (dict, list)):
+    batch: bool
+    objects: list[Any]
+    if isinstance(data, list):
+        batch, objects = True, data
+    elif isinstance(data, dict):
+        batch, objects = False, [data]
+    else:
         raise ValueError(
             f"Candidate JSON in {path!r} must be a JSON object or non-empty list of objects, got {type(data).__name__}"
         )
-    batch: bool = isinstance(data, list)
-    objects: list[Any] = data if batch else [data]
     if not objects:
         raise ValueError(f"Candidate JSON list in {path!r} must not be empty")
     for position, entry in enumerate(objects):
@@ -228,11 +248,10 @@ def _load_candidate_file(path: str, index: int) -> list[dict[str, Any]]:
     return objects
 
 
-def _start(a: argparse.Namespace) -> dict[str, Any]:
-    from proofline.host.models import _instantiate_model, parse_input_spec
+def _start(a: argparse.Namespace, target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.experiments.autoloop import OptimizationSession
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
-    gpu_obj: GPU = _resolve_autoloop_cli_gpu(a.gpu)
     dtype_s: str = a.dtype
     inp: Any = parse_input_spec(a.input, default_dtype=dtype_s)
     lbl, mod = _instantiate_model(a.baseline, meta_init=True)
@@ -240,7 +259,7 @@ def _start(a: argparse.Namespace) -> dict[str, Any]:
         a.state,
         baseline_model=mod,
         example_input=inp,
-        gpu=gpu_obj,
+        gpu=target,
         dtype=dtype_s,
         eval_mode=not a.train,
         memory_budget_mb=a.mem_budget_mb,
@@ -255,18 +274,17 @@ def _start(a: argparse.Namespace) -> dict[str, Any]:
     return sess.summary()
 
 
-def _prune(a: argparse.Namespace) -> dict[str, Any]:
-    from proofline.host.models import _instantiate_model, parse_input_spec
+def _prune(a: argparse.Namespace, target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.experiments.autoloop import prune_and_rank_candidates
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
-    gpu: GPU = _resolve_autoloop_cli_gpu(a.gpu)
     inputs: Any = parse_input_spec(a.input, default_dtype=a.dtype)
     _, baseline = _instantiate_model(a.baseline, meta_init=True)
     return prune_and_rank_candidates(
         baseline,
         _load_candidates(a.candidates),
         example_input=inputs,
-        gpu=gpu,
+        gpu=target,
         dtype=a.dtype,
         eval_mode=not a.train,
         top_k=a.top_k,
@@ -277,17 +295,16 @@ def _prune(a: argparse.Namespace) -> dict[str, Any]:
     )
 
 
-def _diagnose(a: argparse.Namespace) -> dict[str, Any]:
-    from proofline.host.models import _instantiate_model, parse_input_spec
+def _diagnose(a: argparse.Namespace, target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.experiments.autoloop import diagnose_optimization_gap
+    from proofline.host.models import _instantiate_model, parse_input_spec
 
-    gpu_obj: GPU = _resolve_autoloop_cli_gpu(a.gpu)
     inp: Any = parse_input_spec(a.input, default_dtype=a.dtype)
     _lbl, mod = _instantiate_model(a.model, meta_init=True)
     return diagnose_optimization_gap(
         model=mod,
         example_input=inp,
-        gpu=gpu_obj,
+        gpu=target,
         dtype=a.dtype,
         eval_mode=not a.train,
         measured_latency_us=a.measured_us,
@@ -304,10 +321,15 @@ def _diagnose(a: argparse.Namespace) -> dict[str, Any]:
 
 
 def _evaluate(a: argparse.Namespace, sess: OptimizationSession) -> dict[str, Any]:
+    from proofline.hardware.constraints import host_configuration
     from proofline.host.models import _instantiate_model, parse_input_spec
 
     cfg: dict[str, Any] = sess.state["config"]
-    with _isolated_rng_context_for_autoloop(a.seed):
+    override: GPU | ConstraintIR | None = a.constraints or (
+        _resolve_autoloop_cli_gpu(a.gpu) if a.gpu is not None else None
+    )
+    target: GPU = sess._gpu(override)
+    with use_config(host_configuration(target)), _isolated_rng_context_for_autoloop(a.seed):
         inp: Any = parse_input_spec(a.input, default_dtype=str(cfg["dtype"]))
         _seed_all_rngs_for_init(a.seed)
         _lb, bmod = _instantiate_model(a.baseline, meta_init=False)
@@ -335,6 +357,7 @@ def _evaluate(a: argparse.Namespace, sess: OptimizationSession) -> dict[str, Any
             inductor_cache=a.inductor_cache,
             notes=a.notes,
             force_skip_prune=bool(a.skip_prune),
+            gpu_override=target,
             baseline_source_sha256=_baseline_spec_source_sha256(a.baseline),
         )
 
@@ -371,19 +394,21 @@ def _cmd_autoloop(argv: list[str]) -> None:
         OptimizationSession,
         format_autoloop_report,
     )
+    from proofline.hardware.constraints import host_configuration
 
     rep: dict[str, Any]
     session: OptimizationSession | None = None
     with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-        if a.action == "init":
-            rep = _start(a)
-        elif a.action == "prune":
-            rep = _prune(a)
-        elif a.action == "diagnose":
-            rep = _diagnose(a)
-        else:
+        if a.action in ("eval", "status"):
             session = OptimizationSession.load(a.state)
             rep = _evaluate(a, session) if a.action == "eval" else session.summary()
+        else:
+            target: GPU | ConstraintIR = a.constraints or _resolve_autoloop_cli_gpu(a.gpu)
+            operation: Callable[[argparse.Namespace, GPU | ConstraintIR], dict[str, Any]] = {
+                "init": _start, "prune": _prune, "diagnose": _diagnose,
+            }[a.action]
+            with use_config(host_configuration(target)):
+                rep = operation(a, target)
 
     # A failed trace contains diagnostic information instead of action-specific fields.
     if a.json:

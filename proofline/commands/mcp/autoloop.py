@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.commands.mcp.arguments import (
     _opt_backend,
@@ -13,6 +13,12 @@ from proofline.commands.mcp.arguments import (
     _req_strict_bool,
     _req_strict_float,
     _req_strict_int,
+)
+from proofline.commands.mcp.physical import (
+    CONSTRAINTS,
+    EXCLUSIVE_TARGET,
+    device,
+    selector,
 )
 from proofline.commands.mcp.schema import (
     _BACKEND_RE,
@@ -25,11 +31,19 @@ from proofline.commands.mcp.schema import (
     _ns,
     _s,
 )
-from proofline.config import effective_settings
+from proofline.config import effective_settings, use_config
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
 
 
 def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("autoloop")
+    training: dict[str, Any] = {
+        "if": {"required": ["eval_mode"], "properties": {"eval_mode": {"const": False}}},
+        "then": {"properties": {"memory_budget_mb": _n(gt=0.0)}},
+    }
     properties: dict[str, Any] = {
         "action": _s(enum=list(_ACTIONS)),
         "state_path": _ns("Path to OptimizationSession JSON file"),
@@ -46,6 +60,7 @@ def description() -> dict[str, Any]:
         "gpu": _ns(
             "Target GPU preset or profile JSON path (uses configured GPU for init/prune/diagnose; optional in session_eval and if supplied must match session GPU)"
         ),
+        "constraints": CONSTRAINTS,
         "dtype": _ns(
             "Target numeric precision (uses configured precision for init/prune/diagnose; inherits session dtype in session_eval)"
         ),
@@ -54,7 +69,7 @@ def description() -> dict[str, Any]:
         ),
         "top_k": _i(1, 200, default=policy["top_k"]),
         "min_expected_speedup_x": _n(gt=0.0, default=policy["min_speedup"]),
-        "memory_budget_mb": _n(gt=0.0),
+        "memory_budget_mb": _n(0.0, desc="Evaluation workspace in MB; training budgets must be positive."),
         "max_regs_per_thread": _i(1, 255, default=policy["max_regs"]),
         "prune_pareto_dominated": _b(default=False),
         "measured_latency_us": _n(gt=0.0),
@@ -87,6 +102,7 @@ def description() -> dict[str, Any]:
             "type": "object",
             "properties": properties,
             "required": ["action"],
+            **EXCLUSIVE_TARGET,
             "allOf": [
                 _act_branch("session_status", properties, ["state_path"], req=["state_path"]),
                 _act_branch(
@@ -97,6 +113,7 @@ def description() -> dict[str, Any]:
                         "baseline",
                         "input_spec",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "eval_mode",
                         "memory_budget_mb",
@@ -107,6 +124,7 @@ def description() -> dict[str, Any]:
                         "min_remaining_headroom_x",
                     ],
                     req=["state_path", "baseline", "input_spec"],
+                    extra=training,
                 ),
                 _act_branch(
                     "session_eval",
@@ -118,6 +136,7 @@ def description() -> dict[str, Any]:
                         "candidate",
                         "input_spec",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "eval_mode",
                         "backend",
@@ -145,6 +164,7 @@ def description() -> dict[str, Any]:
                         "candidates",
                         "input_spec",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "eval_mode",
                         "top_k",
@@ -154,6 +174,7 @@ def description() -> dict[str, Any]:
                         "prune_pareto_dominated",
                     ],
                     req=["baseline", "candidates", "input_spec"],
+                    extra=training,
                 ),
                 _act_branch(
                     "diagnose",
@@ -162,6 +183,7 @@ def description() -> dict[str, Any]:
                         "baseline",
                         "input_spec",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "eval_mode",
                         "measured_latency_us",
@@ -190,25 +212,24 @@ def _session_status(args: dict[str, Any]) -> dict[str, Any]:
     return OptimizationSession.load(sp).summary()
 
 
-def _session_init(args: dict[str, Any]) -> dict[str, Any]:
+def _memory_budget(args: dict[str, Any], eval_mode: bool) -> float | None:
+    if "memory_budget_mb" not in args:
+        return None
+    return _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=not eval_mode)
+
+
+def _session_init(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.autoloop import _baseline_spec_source_sha256
     from proofline.experiments.autoloop import OptimizationSession
 
     policy: dict[str, Any] = effective_settings("autoloop")
-    gpu_spec = _req_nonempty_str(args, "gpu", policy["gpu"])
-    gpu_obj = _parse_single_gpu_spec(gpu_spec, command="proofline_autoloop")
     dtype_s = _req_nonempty_str(args, "dtype", policy["dtype"])
     eval_m = _req_strict_bool(args, "eval_mode", True)
     sp = _req_nonempty_str(args, "state_path")
     base_spec = _req_nonempty_str(args, "baseline")
     inp_s = _req_nonempty_str(args, "input_spec")
-    mem_b = (
-        _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=True)
-        if "memory_budget_mb" in args
-        else None
-    )
+    mem_b: float | None = _memory_budget(args, eval_m)
     max_regs = _req_strict_int(args, "max_regs_per_thread", policy["max_regs"], min_val=1, max_val=255)
     targ_eff = _req_strict_float(
         args, "target_efficiency", policy["target_efficiency"], min_val=1e-3, max_val=1.0
@@ -224,7 +245,7 @@ def _session_init(args: dict[str, Any]) -> dict[str, Any]:
         sp,
         baseline_model=bmod,
         example_input=inp,
-        gpu=gpu_obj,
+        gpu=target,
         dtype=dtype_s,
         eval_mode=eval_m,
         memory_budget_mb=mem_b,
@@ -239,14 +260,11 @@ def _session_init(args: dict[str, Any]) -> dict[str, Any]:
     return sess.summary()
 
 
-def _prune(args: dict[str, Any]) -> dict[str, Any]:
+def _prune(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.experiments.autoloop import prune_and_rank_candidates
 
     policy: dict[str, Any] = effective_settings("autoloop")
-    gpu_spec = _req_nonempty_str(args, "gpu", policy["gpu"])
-    gpu_obj = _parse_single_gpu_spec(gpu_spec, command="proofline_autoloop")
     dtype_s = _req_nonempty_str(args, "dtype", policy["dtype"])
     eval_m = _req_strict_bool(args, "eval_mode", True)
     base_spec = _req_nonempty_str(args, "baseline")
@@ -259,11 +277,7 @@ def _prune(args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError(
                 f"candidates[{idx}] must be a non-empty module spec string or non-empty schedule dict"
             )
-    mem_b = (
-        _req_strict_float(args, "memory_budget_mb", 0.0, min_val=0.0, exclusive_min=True)
-        if "memory_budget_mb" in args
-        else None
-    )
+    mem_b: float | None = _memory_budget(args, eval_m)
     top_k = _req_strict_int(args, "top_k", policy["top_k"], min_val=1, max_val=200)
     min_sp = _req_strict_float(
         args, "min_expected_speedup_x", policy["min_speedup"], min_val=0.0, exclusive_min=True
@@ -290,7 +304,7 @@ def _prune(args: dict[str, Any]) -> dict[str, Any]:
         bmod,
         cand_objs,
         example_input=inp,
-        gpu=gpu_obj,
+        gpu=target,
         dtype=dtype_s,
         eval_mode=eval_m,
         top_k=top_k,
@@ -301,14 +315,11 @@ def _prune(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _diagnose(args: dict[str, Any]) -> dict[str, Any]:
+def _diagnose(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.experiments.autoloop import diagnose_optimization_gap
 
     policy: dict[str, Any] = effective_settings("autoloop")
-    gpu_spec = _req_nonempty_str(args, "gpu", policy["gpu"])
-    gpu_obj = _parse_single_gpu_spec(gpu_spec, command="proofline_autoloop")
     dtype_s = _req_nonempty_str(args, "dtype", policy["dtype"])
     eval_m = _req_strict_bool(args, "eval_mode", True)
     base_spec = _req_nonempty_str(args, "baseline")
@@ -334,7 +345,7 @@ def _diagnose(args: dict[str, Any]) -> dict[str, Any]:
     return diagnose_optimization_gap(
         model=bmod,
         example_input=inp,
-        gpu=gpu_obj,
+        gpu=target,
         dtype=dtype_s,
         eval_mode=eval_m,
         measured_latency_us=meas_us,
@@ -352,13 +363,13 @@ def _diagnose(args: dict[str, Any]) -> dict[str, Any]:
 
 def _session_eval(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model, parse_input_spec
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.autoloop import _baseline_spec_source_sha256
     from proofline.commands.verbs.random_state import (
         _isolated_rng_context_for_autoloop,
         _seed_all_rngs_for_init,
     )
     from proofline.experiments.autoloop import OptimizationSession
+    from proofline.hardware.constraints import host_configuration
 
     policy: dict[str, Any] = effective_settings("autoloop")
     # session_eval
@@ -388,30 +399,24 @@ def _session_eval(args: dict[str, Any]) -> dict[str, Any]:
         notes_val = args["notes"]
     else:
         notes_val = policy["notes"]
-    gpu_override_obj = (
-        _parse_single_gpu_spec(_req_nonempty_str(args, "gpu"), command="proofline_autoloop")
-        if "gpu" in args
-        else None
+    override: str | ConstraintIR | None = (
+        selector(args, policy["gpu"]) if "gpu" in args or "constraints" in args else None
     )
     req_dtype = _req_nonempty_str(args, "dtype") if "dtype" in args else None
     req_em = _req_strict_bool(args, "eval_mode", True) if "eval_mode" in args else None
     sess = OptimizationSession.load(sp)
-    if gpu_override_obj is not None and gpu_override_obj != sess._gpu(None):
-        raise ValueError(
-            f"session_eval gpu {gpu_override_obj.name!r} conflicts with session gpu {sess._gpu(None).name!r}"
-        )
+    target: GPU = sess._gpu(override)
     sess_dtype = str(sess.state["config"]["dtype"])
     sess_eval_mode = bool(sess.state["config"]["eval_mode"])
-    if req_dtype is not None:
-        from proofline.experiments.bench import _parse_bench_dtype_strict as _p_dt
-
-        if _p_dt(req_dtype)[1] != _p_dt(sess_dtype)[1]:
-            raise ValueError(f"session_eval dtype {req_dtype!r} conflicts with session dtype {sess_dtype!r}")
     if req_em is not None and req_em is not sess_eval_mode:
         raise ValueError(
             f"session_eval eval_mode={req_em!r} conflicts with session eval_mode={sess_eval_mode!r}"
         )
-    with _isolated_rng_context_for_autoloop(seed_raw):
+    with use_config(host_configuration(target)), _isolated_rng_context_for_autoloop(seed_raw):
+        if req_dtype is not None:
+            env: ConstraintIR = target.constraint_ir()
+            if env.canonical_format(req_dtype) != env.canonical_format(sess_dtype):
+                raise ValueError(f"session_eval dtype {req_dtype!r} conflicts with session dtype {sess_dtype!r}")
         inp = parse_input_spec(inp_s, default_dtype=sess_dtype)
         _seed_all_rngs_for_init(seed_raw)
         _lb, bmod = _instantiate_model(base_spec, meta_init=False)
@@ -441,15 +446,26 @@ def _session_eval(args: dict[str, Any]) -> dict[str, Any]:
             inductor_cache=ind_c,
             notes=notes_val,
             force_skip_prune=skip_prune_v,
-            gpu_override=gpu_override_obj,
+            gpu_override=target,
             baseline_source_sha256=_baseline_spec_source_sha256(base_spec),
         )
 
 
+def _fresh(
+    operation: Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]],
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    def invoke_on_target(args: dict[str, Any]) -> dict[str, Any]:
+        default: str = effective_settings("autoloop")["gpu"]
+        with device(args, default, "proofline_autoloop") as target:
+            return operation(args, target)
+
+    return invoke_on_target
+
+
 _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
-    "prune": _prune,
-    "diagnose": _diagnose,
-    "session_init": _session_init,
+    "prune": _fresh(_prune),
+    "diagnose": _fresh(_diagnose),
+    "session_init": _fresh(_session_init),
     "session_status": _session_status,
     "session_eval": _session_eval,
 }
