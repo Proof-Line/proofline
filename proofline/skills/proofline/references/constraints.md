@@ -35,3 +35,8 @@ sources. In JSON, inspect `optimization.target.constraint_revision`,
 `physical_overrides` and the alternatives' `launches[].schedule`.
 `--memory-budget` limits extra storage for this query. The physical
 environment supplies per-block shared memory and device capacity.
+
+For deployment planning, pair this device with a semantic image via
+`proofline fit --from ir build/model.json --constraints build/target.json`.
+Supply the entry and shapes above for a projection. See `proofline skill fit`
+for decoder images, fleet sizes and prices.

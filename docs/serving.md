@@ -7,6 +7,153 @@ combines it with precision, cache, workload and machine parameters. The C++23
 [inference kernel](../cpp/include/proofline/inference.hpp) receives numbers and a
 routing rule; it has no model-name dispatch or hardware catalog.
 
+## Fit two saved images
+
+Compile the model and **one device** independently. The third input is the
+query: request lengths, deadlines, number of devices, encoding, price and
+search policy. A saved model can move to another fleet without the original
+model catalog, checkout, HF configuration, weights or GPU.
+
+```sh
+proofline source compile --from llm llama3-8b -o build/fit-ir/model.json
+proofline constraints --gpu h100 -o build/fit-ir/h100.json
+proofline constraints --gpu h200 -o build/fit-ir/h200.json
+proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
+  --num-gpus 1 --hourly-usd 2.80 --quant w4a16 --prompt-len 4096 --gen-len 512 \
+  --tpot-slo-ms 10 --compare-constraints build/fit-ir/h100.json=2.80 \
+  --compare-constraints 2xbuild/fit-ir/h200.json=3.40 --html build/fit-ir/report.html --json
+```
+
+For the packaged H100 profile, 3.739 GiB of weights and 576 MiB of KV
+per sequence admit a batch of 111. Under the 10 ms token deadline the
+selected colocated batch is **50**, with TTFT 123.05 ms, TPOT 9.879 ms,
+5,061.2 modeled output tokens/s and $0.1537 per million output tokens.
+At 50 ms the same inputs select batch 111 and 5,475.5 output tokens/s.
+Inspect `colocated_best` as well as `batch_sweep`: refinement can select
+an intermediate batch absent from the coarse geometric grid.
+
+A `--compare-constraints [Nx]FILE[=USD]` entry adds one alternative;
+`--compare-gpus` can add named offers to the same ranking. The primary
+choice stays separate. One detached device has no implicit rental price:
+zero encodes unknown and ranks behind known prices at equal SLO status.
+Each offer resolves its own storage widths, activation layouts, aliases,
+capabilities, bandwidth, transfer rates and available memory. Compare
+`constraint_revision`, even when multiple rows share a name.
+Serving policy, quantization conventions and sweep definitions still come
+from the query's configuration. Retain the same configuration to replay
+custom policies. `--model-ref` changes the weight reference in commands;
+an empty reference still permits placement and offload analysis.
+
+### Python and C++
+
+```python
+from pathlib import Path
+import proofline as pl
+
+model = pl.prepare_serving_ir(Path("build/fit-ir/model.json"))
+h100 = pl.load_constraints("build/fit-ir/h100.json")
+h200 = pl.load_constraints("build/fit-ir/h200.json")
+engine = pl.Engine(h100)
+result = engine.fit(model, hourly_usd=2.80, tpot_slo_ms=10,
+                    compare=[pl.FitTarget(h100, 1, 2.80), pl.FitTarget(h200, 2, 3.40)])
+assert result.slo["colocated_best"]["batch_per_replica"] == 50
+assert result.slo["constraint_revision"] == h100.revision()
+assert pl.Engine(h200).fit(model, num_gpus=2).slo["fits_vram"]
+```
+
+`pl.compile_serving_ir(selector_or_llm_config)` produces an editable
+`proofline.source.v1` dictionary. `Engine.fit` accepts this dictionary,
+its `program` member, a `Path`, a prepared model or the original selector.
+A string retains its existing LLM selector meaning. Use
+`prepare_serving_ir` to reuse an immutable native projection across
+requests. Select an ordinary program's root with `entry=` and specialize
+`inputs=`, `members=` and `bindings=` as in [source link](source-ir.md).
+For separately compiled units, supply `proofline.source.from_ir([unit, library])`.
+[MCP](mcp.md) takes the same documents inline.
+
+```cpp
+#include <proofline/proofline.hpp>
+#include <array>
+#include <cassert>
+
+int main() {
+    using namespace proofline;
+    namespace d = planning::deployment;
+    namespace s = application::serving;
+    const auto program = planning::decoder_program(
+        {d::builtin_model("llama3-8b"), "Llama-3-8B", "owner/weights"});
+    const auto target = resources::builtin_constraints("h100");
+    const std::array offers{s::Target{resources::builtin_constraints("h200"), 2, 3.40}};
+    auto workload = d::builtin_scenario();
+    workload.tpot_ms = 10;
+    const auto result = Engine(target).fit(program, 1, "w4a16", 2.80, workload, offers);
+    assert(result.launch && result.launch->batch == 50);
+}
+```
+
+Use [`application::serving::Model`](../cpp/include/proofline/application/serving_ir.hpp)
+to retain a selected semantic entry across targets. `study` and `offer`
+expose the same two steps for customized policies and encodings. The
+[installed native journey](../cpp/tests/application/serving_ir.cpp) exercises
+the standalone API. The Python bridge reuses the native source image
+reader, linker, study and target binding; CLI and MCP share one
+[host request](../proofline/host/serving.py).
+
+### What the semantic entry establishes
+
+| `semantic_kind` | Selected computation | Placement and costs |
+| --- | --- | --- |
+| `decoder` | [Compact decoder dialect](../cpp/src/planning/decoder_ir.cpp), compiled from a preset, recipe, HF config or inline parameters. | Original decoder model including MLA, hybrid/windowed attention, routing, TP/DP, KV residency, expert placement and launch sizing. |
+| `source_decoder` | [Recognized homogeneous causal decoder](../cpp/src/application/source_decoder.cpp) from linked computation, projection shapes, state sharing and invocation counts. | Same architecture-level estimates; inspect `geometry`. Position tables, normalization parameters and biases outside that model are excluded. Use `--model-ref` for compatible runtime commands. |
+| `tensor` | [Linked tensor invocation](../cpp/src/performance/tensor_work.cpp) from Python, tensor spec or a complete trace. | Live activations, resident state and invocation work. Scale by independent replicas; only a decoder supplies the TP sharding law, KV policy and LLM launcher. |
+
+The decoder dialect saves a fold of embedding → mixer → routing → FFN
+over decoder layers, followed by logits. Operation attributes store the
+resolved FFN matrix count, heads, optional fields, numerical hints and
+other structural facts. The reader checks SSA edges, result, effect and
+dialect version. For example, change only `n_kv_heads` on the
+`decoder.mixer` term from `"8"` to `"4"` in the saved Llama image: its
+KV requirement falls to 288 MiB, even when the name stays unchanged.
+The versioned [model reader tests](../cpp/tests/planning/decoder_ir.cpp)
+compare all built-in shapes, devices and sweep encodings.
+
+A Python model with a causal grouped-query block, tied input/output tables
+and a repeated gated feed-forward block is exercised by the
+[checkout-removal test](../tests/serving/test_source_decoder.py).
+Where an otherwise eligible Python decoder omits the token shape, the
+serving projection tries a first input of `[B,T]:int64`. Ambiguous control
+flow needs a concrete trace. An arbitrary graph can also be priced directly:
+
+```sh
+proofline source compile examples/source_ir -o build/fit-ir/projection.json
+proofline fit --from ir build/fit-ir/projection.json --constraints build/fit-ir/h100.json \
+  --entry Projection --input x=B,T,16:bf16 --quant bf16 --num-gpus 2 \
+  --hourly-usd 2.8 --prompt-len 128 --gen-len 0 --json
+```
+
+Each request here has 128 rows. The two products require 2,097,152 FLOPs
+and 8,192 parameter elements. Peak live storage for one invocation is
+`128 × (16 + 256) = 34,816` activation elements. Shared state occupies
+memory once; each operand use contributes traffic. Views extend the life
+of their base. Fixed buffers use activation width. The model uses logical
+allocations and the requested encoding, excluding physical allocator
+padding, kernel-specific scratch and compiler fusion.
+
+For tensor queries, `B` denotes concurrent requests per replica, `T`
+the uncached prompt length or one decode token, and `S` the full context
+including the current token. A fixed graph without a free `B` is one
+request, regardless of its internal tensor dimensions. A prompt invokes
+the graph once; a positive generation length adds one invocation per step.
+Use `--gen-len 0` for a single forward and read `best_requests_per_s`;
+token units always use the supplied logical request lengths.
+`tensor_work` reports prefill demand at `tensor_work_batch`,
+`activation_peak_per_request_MiB` includes the maximum over decode, and
+`max_batch_per_replica` inverts the live footprint. A metadata-only graph
+carries `throughput_status=no_device_work`. Unsupported operations and
+missing bindings identify the unresolved site instead of contributing
+zero. These are analytical capacity predictions, not arrival-process or
+tail-latency measurements; see [fleet modeling](fleet.md) for queueing.
+
 ## Native deployment study
 
 [Workload planning](domain-map.md) owns the population, economic objective,

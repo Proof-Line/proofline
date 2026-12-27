@@ -183,6 +183,7 @@ Actual output (exact MLA `kv_lora_rank=512+64` + 3 dense / 58 MoE layers):
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
+  Batch/replica=4446 | TTFT=17.86 ms | TPOT=29.125 ms
   Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (fleet $44.00/hr)
 
 [Serving Economics Ranking]
@@ -196,6 +197,15 @@ H200                    8    yes  colocated    63492.8       0.1190
   vLLM     : vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --max-num-seqs 4446 --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill --quantization fp8 --kv-cache-dtype fp8 --enable-expert-parallel
   SGLang   : python -m sglang.launch_server --model-path deepseek-v3 --tp 8 --context-length 4608 --mem-fraction-static 0.88 --chunked-prefill-size 8192 --quantization fp8 --kv-cache-dtype fp8_e5m2 --ep-size 8
   llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
+```
+
+Save [both IRs](docs/serving.md#fit-two-saved-images) to change the fleet, tariff or deadline independently:
+
+```sh
+proofline source compile --from llm llama3-8b -o build/fit-ir/model.json
+proofline constraints --gpu h100 -o build/fit-ir/h100.json
+proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
+  --hourly-usd 2.80 --tpot-slo-ms 10 --html build/fit-ir/report.html
 ```
 
 **2. Check traceable PyTorch modules, HuggingFace `config.json`, `.gguf`, or `.onnx`. Optimize a PyTorch module:**
@@ -301,7 +311,7 @@ Proofline provides [task commands](docs/commands.md) and retains the legacy `--m
 | `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | Extract model classes with locations, link definitions, analyze work, optimize tensor SSA and [export a project or patch](docs/source-deployment.md) | [Python files, named model specs, traces and saved IR](docs/source-ir.md) |
 | `proofline pareto` | Compare cost and error tradeoffs across precision recipes | [Operators and mixed precision](docs/precision.md) |
 | `proofline check <target>` | One-shot latency floor, VRAM, bottleneck, `--advise` (`--backward` for PyTorch), `--formal-z3`, `--html` | PyTorch `file.py:Class(k=v)`, HF `config.json`/dir/repo (`--online`), LLM preset, `.gguf`, `.onnx` |
-| `proofline fit <target>` | GPU sizing (`4xh200`), quant sweep, MoE offload, SLO Goodput, `$/1M tok`, PD split & launch commands | LLM preset, HF `config.json`/dir/repo |
+| `proofline fit <target>` | GPU sizing (`4xh200`), quant sweep, MoE offload, SLO Goodput, `$/1M tok`, PD split & launch commands | LLM preset, HF `config.json`/dir/repo, Semantic IR + Constraint IR |
 | `proofline diff <A> <B>` | Side-by-side model or hardware diff (`--gpu-b`), PR Markdown table, `--fail-on-regression PCT` | Any `check` target |
 | `proofline gap [target]` | Calibration scorecard (`--scorecard`), TorchInductor fusion diff (`--inductor-code`), Chrome trace attribution (`--from-trace`), and predicted-vs-measured reconciliation (`--ncu-csv`, `--sass`, `--inductor-cache`, `--ptxas-log`) | PyTorch model / profiler JSON / NCU CSV / SASS / Inductor cache |
 | `proofline plan <target>` | `--mode lora` (LoRA/QLoRA), `grpo` (RLVR post-training), `diffusion` (multi-step DiT/CFG), `train` (6-stage saturation), `parallel` (6D search), `fuse` (fusion blueprint, `--backward`) | PyTorch module, LLM preset, HF `config.json` |

@@ -135,6 +135,7 @@ proofline fit deepseek-v3 --gpu 8xb200 --quant fp8 --compare-gpus 8xh200,8xb200,
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
+  Batch/replica=4446 | TTFT=17.86 ms | TPOT=29.125 ms
   Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (fleet $44.00/hr)
 
 [Serving Economics Ranking]
@@ -148,6 +149,15 @@ H200                    8    yes  colocated    63492.8       0.1190
   vLLM     : vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --max-num-seqs 4446 --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill --quantization fp8 --kv-cache-dtype fp8 --enable-expert-parallel
   SGLang   : python -m sglang.launch_server --model-path deepseek-v3 --tp 8 --context-length 4608 --mem-fraction-static 0.88 --chunked-prefill-size 8192 --quantization fp8 --kv-cache-dtype fp8_e5m2 --ep-size 8
   llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
+```
+
+保存[语义 IR 与约束 IR](docs/serving.md#fit-two-saved-images)，再独立调整卡数、租价与延迟目标：
+
+```sh
+proofline source compile --from llm llama3-8b -o build/fit-ir/model.json
+proofline constraints --gpu h100 -o build/fit-ir/h100.json
+proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
+  --hourly-usd 2.80 --tpot-slo-ms 10 --html build/fit-ir/report.html
 ```
 
 **2. 一键体检或底层优化 PyTorch 模块、HuggingFace `config.json`、`.gguf` 或 `.onnx`（支持 HTML 报告与 Triton 脚手架）：**
@@ -251,7 +261,7 @@ Proofline 提供[面向任务的命令](docs/commands.md)，保留历史 `--mode
 | `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | 提取模型类及源码位置，跨文件链接、分析计算量、变换张量中间表示（IR）并[导出工程或补丁](docs/source-deployment.md) | [Python 文件、模型规格、运行时轨迹、已保存的 IR](docs/source-ir.md) |
 | `proofline pareto` | 比较不同精度配方的代价与误差 | [算子与混合精度规划](docs/precision.md) |
 | `proofline check <target>` | 一键诊断延迟下界、显存、瓶颈、`--advise`（仅 PyTorch 支持 `--backward`）、`--formal-z3` 与 `--html` | PyTorch `file.py:Class(k=v)`、HF `config.json`/目录/仓库（`--online`）、LLM 预设、`.gguf`、`.onnx` |
-| `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库 |
+| `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库、语义 IR + 约束 IR |
 | `proofline diff <A> <B>` | 双模型或双硬件（`--gpu-b`）并排对比、PR Markdown 表格、`--fail-on-regression PCT` | 任意 `check` 对象 |
 | `proofline gap [target]` | 实测校准记分卡（`--scorecard`）、TorchInductor 融合断层对比（`--inductor-code`）、Chrome Trace 归因（`--from-trace`），以及真实硬件证据对账（`--ncu-csv`、`--sass`、`--inductor-cache`、`--ptxas-log`） | PyTorch 模型 / profiler JSON / NCU CSV / SASS / Inductor 缓存 |
 | `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐）、`fuse`（融合蓝图，`--backward`） | PyTorch 模块、LLM 预设、HF `config.json` |

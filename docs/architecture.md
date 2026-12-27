@@ -292,6 +292,10 @@ arbitrary resource workload, use the [program linker](../proofline/engine/loweri
 and [compiled program](program.md). That representation is independent of
 tensor semantics. Fleet users can ask
 `pl.Engine("8xh200").fit("deepseek-v3", quant="fp8")` directly.
+For a [replayable serving query](serving.md#fit-two-saved-images), use
+`pl.Engine(constraints).fit(semantic_image, num_gpus=8, quant="fp8")`.
+Both enter the same native deployment search. The semantic entry owns
+state and work; each target owns its physical layout and rates.
 
 ## Context and dependency boundaries
 
