@@ -1,4 +1,5 @@
 proofline_primitives(performance operators stages graph program liveness)
+proofline_service(performance tensor_work NO_BINDING)
 proofline_service(performance analysis)
 proofline_service(performance comparison)
 proofline_service(performance recipes)
