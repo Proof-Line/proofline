@@ -3,6 +3,8 @@ from collections.abc import Sequence
 from .nongemm import Machine
 from .occupancy import Limits
 
+def emitted_element_bytes(dtype: str, /) -> int: ...
+
 class Search:
     def __init__(
         self,
@@ -19,6 +21,7 @@ class Search:
         weight_bytes: float,
         atom_k: int = ...,
         async_copy: bool = ...,
+        triton_bytes: int | None = ...,
         /,
     ) -> None: ...
 

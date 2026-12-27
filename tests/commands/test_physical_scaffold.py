@@ -52,7 +52,10 @@ def test_forge_reports_an_empty_domain_before_publishing(
     assert empty["constraint_revision"] == target.revision()
     assert empty["status"] == "unplaced" and empty["n_feasible"] == 0
     assert empty["code"] is None and empty["launch_plan"] is None
-    assert empty["rejection_histogram"]["smem_cta_limit"] > 0
+    assert empty["domain"]["physical"]["shared_bytes_per_cta"] == 0
+    assert empty["domain"]["slice"]["status"] == "shared_memory"
+    assert empty["domain"]["slice"]["one_stage_shared_bytes"] > 0
+    assert empty["n_candidates_evaluated"] == 0
     with pytest.raises(SystemExit) as failure:
         main([*limited, "--out", str(output)])
     assert failure.value.code == 1

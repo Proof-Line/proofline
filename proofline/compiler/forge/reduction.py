@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from proofline.compiler.forge.common import _next_pow2
+from proofline.compiler.forge.common import _next_pow2, _register_option
 from proofline.compiler.forge.launches import _emit_cuda_graph_wrapper
 
 
@@ -15,6 +15,7 @@ def _render_reduction_triton(
     bs: Mapping[str, Any],
     include_wrapper: bool,
     *,
+    maxnreg: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     ov = dict(config_overrides or {})
@@ -26,8 +27,8 @@ def _render_reduction_triton(
     sfu_arg = ", FAST_SFU=True" if fast_math_sfu else ""
     sfu_comment = "    # Fast-math SFU mode enabled (ex2.approx / fast_rsqrtf ~2 ULP)\n" if fast_math_sfu else ""
     regime = str(bs.get("regime", "persistent_register"))
-    nw = max(1, min(32, int(bs.get("num_warps", 8))))
-    block_n = min(4096, _next_pow2(hidden_dim))
+    nw: int = int(bs.get("num_warps", 1))
+    block_n: int = int(bs.get("iteration_elements", _next_pow2(hidden_dim)))
     if op_kind == "rmsnorm_residual_rope":
         block_n = max(2, block_n)  # ensures half = BLOCK_N // 2 >= 1 (valid power-of-2 tl.arange)
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("FusedReduction", True)) if include_wrapper else ""
@@ -35,7 +36,7 @@ def _render_reduction_triton(
         exp_m = "tl.math.exp2((m_i - m_new) * 1.4426950408889634)" if fast_math_sfu else "tl.exp(m_i - m_new)"
         exp_x = "tl.math.exp2((x - m_new) * 1.4426950408889634)" if fast_math_sfu else "tl.exp(x - m_new)"
         inv_l_line = (
-            "    inv_l = tl.math.fast_dividef(1.0, tl.maximum(l_i, 1e-6))\n"
+            "    inv_l = tl.extra.cuda.libdevice.fast_dividef(1.0, tl.maximum(l_i, 1e-6))\n"
             if fast_math_sfu
             else "    inv_l = 1.0 / tl.maximum(l_i, 1e-6)\n"
         )
@@ -71,7 +72,7 @@ def _render_reduction_triton(
             "def launch_proofline_reduction(x: torch.Tensor) -> torch.Tensor:\n"
             "    rows, N = x.shape\n"
             "    y = torch.empty_like(x)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](x, y, x.stride(0), y.stride(0), N, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](x, y, x.stride(0), y.stride(0), N, BLOCK_N={block_n}{sfu_arg}, num_warps={nw}{_register_option(maxnreg)})\n"
             "    return y\n"
             f"{wrapper}"
         )
@@ -107,13 +108,13 @@ def _render_reduction_triton(
             "def launch_proofline_reduction(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:\n"
             "    rows, N = logits.shape\n"
             f"    loss = torch.empty((rows,), device=logits.device, dtype={'torch.float32' if fp32_accum else 'logits.dtype'})\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](logits, targets, loss, logits.stride(0), N, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](logits, targets, loss, logits.stride(0), N, BLOCK_N={block_n}{sfu_arg}, num_warps={nw}{_register_option(maxnreg)})\n"
             "    return loss\n"
             f"{wrapper}"
         )
     if op_kind == "layernorm":
         rstd_line = (
-            "    rstd = tl.extra.cuda.libdevice.fast_rsqrtf(var + eps)  # Fast-SFU rsqrt.approx.ftz\n"
+            "    rstd = tl.extra.cuda.libdevice.rsqrt(var + eps)  # Fast-SFU rsqrt.approx.ftz\n"
             if fast_math_sfu
             else "    rstd = tl.rsqrt(var + eps)\n"
         )
@@ -132,8 +133,8 @@ def _render_reduction_triton(
             f"        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to({acc_tl_dtype})\n"
             "        s1 += tl.sum(x, axis=0)\n"
             "        s2 += tl.sum(x * x, axis=0)\n"
-            "    mean = s1 / float(N)\n"
-            "    var = tl.maximum(0.0, s2 / float(N) - mean * mean)\n"
+            "    mean = s1 / N\n"
+            "    var = tl.maximum(0.0, s2 / N - mean * mean)\n"
             f"{rstd_line}"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        cols = col0 + tl.arange(0, BLOCK_N)\n"
@@ -146,15 +147,15 @@ def _render_reduction_triton(
             "def launch_proofline_reduction(x: torch.Tensor, w: torch.Tensor, b: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:\n"
             "    rows, N = x.shape\n"
             "    y = torch.empty_like(x)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](x, w, b, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](x, w, b, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw}{_register_option(maxnreg)})\n"
             "    return y\n"
             f"{wrapper}"
         )
     if op_kind == "rmsnorm_residual_rope":
         rstd_line = (
-            "    rstd = tl.extra.cuda.libdevice.fast_rsqrtf(ss / float(N) + eps)  # Fast-SFU rsqrt.approx.ftz\n"
+            "    rstd = tl.extra.cuda.libdevice.rsqrt(ss / N + eps)  # Fast-SFU rsqrt.approx.ftz\n"
             if fast_math_sfu
-            else "    rstd = tl.rsqrt(ss / float(N) + eps)\n"
+            else "    rstd = tl.rsqrt(ss / N + eps)\n"
         )
         return (
             f'"""Proofline Forge Fused Residual+RMSNorm+RoPE scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N{sfu_tag})."""\n'
@@ -171,7 +172,7 @@ def _render_reduction_triton(
             "        tl.store(u_ptr + row * stride_y + cols, u.to(u_ptr.dtype.element_ty), mask=mask)\n"
             "        ss += tl.sum(u * u, axis=0)\n"
             f"{rstd_line}"
-            "    half = BLOCK_N // 2\n"
+            "    half: tl.constexpr = BLOCK_N // 2\n"
             "    for col0 in range(0, N, BLOCK_N):\n"
             "        pair = tl.arange(0, half)\n"
             "        c0 = col0 + 2 * pair\n"
@@ -188,15 +189,15 @@ def _render_reduction_triton(
             "    rows, N = x.shape\n"
             "    u = torch.empty_like(x)\n"
             "    y = torch.empty_like(x)\n"
-            f"    proofline_fused_reduction_kernel[(rows,)](x, residual, w, cos, sin, u, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
+            f"    proofline_fused_reduction_kernel[(rows,)](x, residual, w, cos, sin, u, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw}{_register_option(maxnreg)})\n"
             "    return y, u\n"
             f"{wrapper}"
         )
     # Default: rmsnorm (tiled over full N)
     rstd_line = (
-        "    rstd = tl.extra.cuda.libdevice.fast_rsqrtf(ss / float(N) + eps)  # Fast-SFU rsqrt.approx.ftz\n"
+        "    rstd = tl.extra.cuda.libdevice.rsqrt(ss / N + eps)  # Fast-SFU rsqrt.approx.ftz\n"
         if fast_math_sfu
-        else "    rstd = tl.rsqrt(ss / float(N) + eps)\n"
+        else "    rstd = tl.rsqrt(ss / N + eps)\n"
     )
     return (
         f'"""Proofline Forge Fused RMSNorm scaffold (regime={regime} | BLOCK_N={block_n} | warps={nw} | tiled for arbitrary N{sfu_tag})."""\n'
@@ -221,7 +222,7 @@ def _render_reduction_triton(
         "def launch_proofline_reduction(x: torch.Tensor, w: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n"
         "    rows, N = x.shape\n"
         "    y = torch.empty_like(x)\n"
-        f"    proofline_fused_reduction_kernel[(rows,)](x, w, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw})\n"
+        f"    proofline_fused_reduction_kernel[(rows,)](x, w, y, x.stride(0), y.stride(0), N, eps, BLOCK_N={block_n}{sfu_arg}, num_warps={nw}{_register_option(maxnreg)})\n"
         "    return y\n"
         f"{wrapper}"
     )

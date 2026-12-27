@@ -20,6 +20,9 @@ struct MoeSearch {
     double activation_bytes, weight_bytes;
     occupancy::Count atom_k{1};
     bool async_copy{};
+    // A dense Triton launch has a concrete pointer ABI, distinct from
+    // storage prices. Null selects the model; zero denotes a missing ISA.
+    std::optional<nongemm::Count> triton_bytes{};
 };
 
 struct MoeDomain {

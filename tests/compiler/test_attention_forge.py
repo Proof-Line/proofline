@@ -1,0 +1,206 @@
+"""Replay attention allocations through the actual dense Triton starter."""
+
+from __future__ import annotations
+
+import runpy
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from proofline import ConstraintIR, compile_constraints, synthesize_kernel_scaffold
+from proofline.scheduling.attention import solve_attention_schedule
+
+
+def test_forge_accounts_for_padded_head_storage_separately_from_traffic() -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {
+                "architectures": {"sm90": {"max_smem_per_cta_kb": 12}},
+                "formats": {"bf16": {"storage_bytes": 1.0}},
+            }
+        },
+    )
+    model: dict[str, Any] = solve_attention_schedule(
+        device=target, head_dim=96, dtype="bf16"
+    )
+    assert model["best_schedule"]
+    starter: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention", target, head_dim=96, dtype="bf16"
+    )
+    assert starter["status"] == "unplaced"
+    assert starter["problem"]["head_dim"] == 96
+    assert starter["domain"]["padded_head_dim"] == 128
+    assert starter["domain"]["operand_bytes"] == 2
+    assert starter["domain"]["shared_bytes_per_cta"] == 12288
+    assert starter["domain"]["minimum_unpadded_shared_bytes"] == 13056
+    assert "13056 B" in starter["reason"]
+    edited: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention", target, head_dim=96, dtype="bf16", config_overrides={"Br": 16}
+    )
+    assert edited["status"] == "override" and edited["estimate_scope"] is None
+    assert "BR=16" in edited["code"]
+
+
+def test_triton_teams_have_distinct_fragments_in_both_dots() -> None:
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention", "h100", num_q_heads=8, num_kv_heads=1, kv_len=8193, head_dim=96
+    )
+    assert report["domain"]["backend"] == "triton"
+    for window in report["domain"]["windows"]:
+        fragments: int = (window["Br"] // 16) * (min(window["Bc"], 128) // 8)
+        assert max(window["warps"]) <= fragments
+
+
+def test_forge_uses_the_pinned_execution_isa() -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100", config={"catalogs": {"devices": {"h100": {"supports_bf16": False}}}}
+    )
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention", target, dtype="bf16"
+    )
+    assert report["status"] == "unplaced" and report["code"] is None
+    assert "BF16" in report["reason"]
+    assert report["domain"]["windows"] == []
+
+
+def test_tuning_override_checks_its_own_shard_and_staging_budget() -> None:
+    def attempt(stages: int) -> dict[str, Any]:
+        return synthesize_kernel_scaffold(
+            "attention",
+            "h100",
+            num_q_heads=8,
+            num_kv_heads=1,
+            kv_len=63,
+            head_dim=64,
+            config_overrides={
+                "Br": 16,
+                "Bc": 16,
+                "num_warps": 2,
+                "num_stages": stages,
+                "split_kv": 3,
+            },
+        )
+
+    active: dict[str, Any] = attempt(2)
+    assert active["override_in_domain"]
+    assert active["override_resources"] == {
+        "shared_bytes": 2816 + 2 * 4096,
+        "registers": 50,
+    }
+    # Four panels split three ways have no three-panel shard. A manual
+    # edit is still available, labelled separately from the solver's price.
+    edited: dict[str, Any] = attempt(3)
+    assert not edited["override_in_domain"]
+    assert edited["status"] == "override" and "num_stages=3" in edited["code"]
+
+
+def test_emitter_carries_the_register_cap_to_both_split_stages() -> None:
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention",
+        "a10g",
+        num_q_heads=8,
+        num_kv_heads=1,
+        kv_len=32769,
+        head_dim=64,
+        dtype="fp16",
+        causal=False,
+        max_regs_per_thread=64,
+    )
+    assert report["schedule_summary"]["split_kv"] > 1
+    assert report["maxnreg"] == 64
+    assert report["code"].count("maxnreg=64") == 2
+
+
+@pytest.mark.parametrize(
+    ("q_len", "kv_len", "heads", "kv_heads", "width", "causal", "overrides"),
+    [
+        (3, 255, 24, 2, 96, True, None),  # non-divisible packed heads, padded D
+        (1, 32769, 8, 1, 64, False, None),  # a nonbinary KV split chosen by the solver
+        (1025, 2049, 8, 1, 64, True, None),  # odd number of paired causal blocks
+        (323, 257, 2, 1, 64, True, {"Br": 16, "Bc": 32, "num_warps": 2, "split_kv": 3}),
+        (
+            323,
+            257,
+            2,
+            1,
+            64,
+            True,
+            {"Br": 64, "Bc": 16, "num_warps": 4, "split_kv": 5, "fast_math_sfu": True},
+        ),
+    ],
+)
+def test_emitted_attention_on_strided_inputs(
+    tmp_path: Path,
+    q_len: int,
+    kv_len: int,
+    heads: int,
+    kv_heads: int,
+    width: int,
+    causal: bool,
+    overrides: dict[str, Any] | None,
+) -> None:
+    torch: Any = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        pytest.skip("The emitted launch uses the CUDA Triton backend")
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention",
+        "a10g",
+        batch=1,
+        num_q_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=width,
+        q_len=q_len,
+        kv_len=kv_len,
+        dtype="fp16",
+        causal=causal,
+        max_regs_per_thread=64 if q_len == 1 else None,
+        config_overrides=overrides,
+    )
+    best: dict[str, Any] = report["schedule_summary"]
+    if q_len == 3:
+        assert best["gqa_packed_heads"] == 5
+    if q_len == 1:
+        assert best["split_kv"] == 7
+        assert report["launch_plan"]["num_kernels_in_chain"] == 2
+    if q_len == 1025:
+        assert best["schedule_order"] == "persistent_zigzag_causal"
+    path: Path = tmp_path / "flash.py"
+    path.write_text(report["code"], encoding="utf-8")
+    program: dict[str, Any] = runpy.run_path(str(path))
+    generator: Any = torch.Generator(device="cuda").manual_seed(715012)
+
+    def tensor(*shape: int) -> Any:
+        return torch.randn(
+            *shape, generator=generator, device="cuda", dtype=torch.float16
+        )
+
+    q: Any = tensor(1, q_len, heads, width).transpose(1, 2)
+    k: Any = tensor(1, kv_heads, kv_len, width)
+    v: Any = tensor(1, kv_len, kv_heads, width).transpose(1, 2)
+    mask: Any = None
+    if causal:
+        mask = torch.ones((q_len, kv_len), dtype=torch.bool, device="cuda").tril(
+            kv_len - q_len
+        )
+    expected: Any = torch.nn.functional.scaled_dot_product_attention(
+        q.float(), k.float(), v.float(), enable_gqa=True, attn_mask=mask
+    )
+    actual: Any = program["launch_proofline_flash_attn"](q, k, v)
+    torch.testing.assert_close(actual.float(), expected, rtol=0.003, atol=0.003)
+    if q_len == 1:
+        for name in ("proofline_flash_attn_kernel", "proofline_flash_attn_merge"):
+            compiled = program[name].device_caches[torch.cuda.current_device()][0]
+            assert compiled and all(image.n_regs <= 64 for image in compiled.values())
+    if best["split_kv"] > 1:
+        # A query block contributes one partial per active shard, including
+        # a final short row block; completely masked blocks use no workspace.
+        br, bc, splits = best["Br"], best["Bc"], best["split_kv"]
+        rows: int = 0
+        for start in range(0, q_len, br):
+            end: int = min(start + br, q_len)
+            keys: int = max(0, end + kv_len - q_len) if causal else kv_len
+            rows += (end - start) * min(splits, (keys + bc - 1) // bc)
+        assert program["_workspace_rows"](q_len, kv_len, br, bc, splits, causal) == rows

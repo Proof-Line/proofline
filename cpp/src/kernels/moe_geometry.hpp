@@ -88,12 +88,15 @@ project(
     work.useful_flops = (core * outputs).real() + (core * ffn).real();
 
     const Count depth = std::max(hidden, ffn).bounded();
-    // The MoE register reserve accounts for fragments and descriptors.
-    // The remaining per-thread footprint is the FP32 output accumulator.
-    const ProductSpace space(
-        q.limits,
-        {q.activation_bytes, q.weight_bytes, {.base = q.register_reserve}}
-    );
+    // In the analytical model, operand fragments are in the reserve.
+    // The emitted tl.dot keeps a complete K panel live and redistributes
+    // its output through shared storage after the reduction.
+    ProductLayout layout{q.activation_bytes, q.weight_bytes, {.base = q.register_reserve}};
+    if (q.triton_bytes.value_or(0)) {
+        layout.left_bytes = layout.right_bytes = layout.exchange_bytes = *q.triton_bytes;
+        layout.registers.fragment_k = occupancy::unbounded_registers;
+    }
+    const ProductSpace space(q.limits, layout);
     MoeDomain& axes = work.plan.domain;
     axes = domain(
         q,
@@ -109,7 +112,8 @@ project(
     // an independent witness for each strategy under the stable tie rule.
     const bool monotone = q.block_m.empty() && q.block_n.empty() && q.block_k.empty();
     std::vector<std::size_t> prefix(axes.block_n.size());
-    const std::size_t group = q.block_k.empty() && q.stages.empty() ? axes.block_k.size() : 1;
+    const std::size_t group =
+        !q.triton_bytes && q.block_k.empty() && q.stages.empty() ? axes.block_k.size() : 1;
     for (const Count m : axes.block_m) {
         Integer grouped(0);
         std::vector<Integer> per_expert;

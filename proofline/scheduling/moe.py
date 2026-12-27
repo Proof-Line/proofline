@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, Literal
 
-from proofline._native import moe_search, nongemm, occupancy
+from proofline._native import codegen, moe_search, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline.hardware.arch_specs import (
     ArchCapability,
@@ -48,8 +48,11 @@ def solve_moe_grouped_gemm_schedule(
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str = "moe_grouped_gemm",
+    backend: Literal["model", "triton"] = "model",
 ) -> dict[str, Any]:
     """Compare persistent grouped GEMM, padded batched GEMM, and per-expert loop under unified per-stage timing."""
+    if backend not in ("model", "triton"):
+        raise ValueError("MoE backend must be 'model' or 'triton'")
     defaults: ScheduleDefaults = ScheduleDefaults()
     if gated_mlp is INHERIT:
         gated_mlp = defaults.values["gated_mlp"]
@@ -99,6 +102,7 @@ def solve_moe_grouped_gemm_schedule(
         top_k_i,
         max_regs_i,
         tgt_str,
+        backend,
     )
 
 
@@ -120,6 +124,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
+    backend: Literal["model", "triton"],
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()
@@ -129,6 +134,17 @@ def _solve_moe_grouped_gemm_schedule_impl(
     b_act: float = _safe_float(ir.profile.storage_bytes(dk), "b_act")
     b_w: float = _safe_float(ir.profile.storage_bytes(w_dk), "b_w")
     n_sm, f_tc, _f_fp32, _f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
+    pointer_bytes: int | None = None
+    restriction: str = ""
+    if backend == "triton":
+        if dk != w_dk:
+            raise ValueError("Triton grouped GEMM uses matching activation and weight dtypes")
+        pointer_bytes = moe_search.emitted_element_bytes(dk)
+        if not pointer_bytes:
+            raise ValueError(f"No direct Triton grouped GEMM pointer type for {dk}")
+        restriction = codegen.fx_target_restriction(
+            ir, dk, True, dk == "tf32", dk == "fp8" and ir.profile.vendor.lower() == "nvidia"
+        )
     counts: list[int] = list(counts_t)
     active_counts: list[int] = [c for c in counts if c > 0]
     e_active: int = len(active_counts)
@@ -185,6 +201,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
             b_w,
             instruction["atom"][2],
             async_copy,
+            0 if restriction else pointer_bytes,
         ),
         h_dim,
         f_dim,
@@ -268,6 +285,8 @@ def _solve_moe_grouped_gemm_schedule_impl(
         else f"Use {mma_isa} with device-side pointer/stride descriptor array (no TMA on {cap.arch}){mixed_note}"
     )
 
+    if pointer_bytes:
+        isa_note = f"Persistent Triton tl.dot with {pointer_bytes}-byte dense pointers"
     report: dict[str, Any] = {
         "target": tgt_str,
         "op_family": "moe_grouped_gemm",
@@ -320,6 +339,12 @@ def _solve_moe_grouped_gemm_schedule_impl(
         "pipeline_isa_note": isa_note,
         "domain": {
             **plan.domain,
+            "backend": backend,
+            "operand_bytes": pointer_bytes or b_act,
+            "weight_operand_bytes": pointer_bytes or b_w,
+            "traffic_operand_bytes": b_act,
+            "traffic_weight_bytes": b_w,
+            "triton_unavailable_reason": restriction,
             "derived": [key for key, values in axes.items() if not values],
             "stages": list(axes["stages"]) if axes["stages"] else "derive",
             "async_copy": async_copy,

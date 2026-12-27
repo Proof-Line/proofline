@@ -194,8 +194,8 @@ def description() -> dict[str, Any]:
 
 
 def _launch(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.kernel_forge import plan_launch_strategy
+    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     if "kernel_est_us" not in args:
@@ -219,8 +219,8 @@ def _launch(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
+    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     fam = _req_nonempty_str(args, "family")
@@ -234,7 +234,7 @@ def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
         static_shapes=_req_strict_bool(args, "static_shapes", True),
         max_regs_per_thread=_req_strict_int(
             args, "max_regs_per_thread", policy["max_regs"], min_val=1, max_val=255
-        ),
+        ) if "max_regs_per_thread" in args else None,
         m=_req_strict_int(args, "m", policy["m"], min_val=1),
         n=_req_strict_int(args, "n", policy["n"], min_val=1),
         k=_req_strict_int(args, "k", policy["k"], min_val=1),
@@ -258,8 +258,8 @@ def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _iterate(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.compiler.kernel_forge import forge_iterate
+    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
     if "kernel_floor_us" not in args:

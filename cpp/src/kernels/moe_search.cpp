@@ -1,8 +1,10 @@
 #include "moe_geometry.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <limits>
+#include <proofline/kernels/codegen.hpp>
 #include <set>
 #include <stdexcept>
 #include <tuple>
@@ -78,16 +80,29 @@ moe::domain(const MoeSearch& q, const ProductSpace& space, Count rows, Count col
 
     MoeDomain out;
     out.capacity = space.capacity();
-    const auto axis = [](const std::vector<Count>& supplied, Limit grain, Count demand, Limit cap) {
-        if (!supplied.empty())
-            return supplied;
-        const auto values = bounded_doublings(grain, clip(demand), cap);
-        return std::vector<Count>(values.begin(), values.end());
-    };
+    if (q.triton_bytes == 0)
+        return out;
+    const auto axis =
+        [&](const std::vector<Count>& supplied, Limit grain, Count demand, Limit cap) {
+            if (!supplied.empty()) {
+                if (!q.triton_bytes)
+                    return supplied;
+                std::vector<Count> valid;
+                for (const Count value : supplied)
+                    if (std::has_single_bit(value) && value >= static_cast<Count>(grain))
+                        valid.push_back(value);
+                return valid;
+            }
+            const auto values = bounded_doublings(grain, clip(demand), cap);
+            return std::vector<Count>(values.begin(), values.end());
+        };
     // A single CTA shape serves the two differently oriented products.
     // The minimum K panel must hold both mixed-width operands. The M,N
     // dimensions describe warp-level dots, including masked expert tails.
-    const Limit grain_k = dot_grain(q.atom_k, q.activation_bytes == 1. ? 32 : 16);
+    const double width = q.triton_bytes ? *q.triton_bytes : q.activation_bytes;
+    const Limit grain_k = dot_grain(q.atom_k, width == 1. ? 32 : 16);
+    if (q.triton_bytes && !std::has_single_bit(static_cast<Count>(grain_k)))
+        return out;
     const Limit k_min = q.block_k.empty() ? grain_k : clip(std::ranges::min(q.block_k));
     const Limit m_min = q.block_m.empty() ? 16 : clip(std::ranges::min(q.block_m));
     const Limit n_min = q.block_n.empty() ? 16 : clip(std::ranges::min(q.block_n));
@@ -120,9 +135,8 @@ moe::admit(
     Count accepted_depths = 1;
     Count peak_stages = 0;
     if (q.stages.empty()) {
-        // For this layout the panel budget is in units of K; register
-        // demand depends only on M,N and the team. Count all K x stage
-        // intervals once instead of inverting the same registers per K.
+        // Batch K intervals only when register demand is K-independent.
+        // For Triton the caller visits each K with its full operand cost.
         const Count budget = static_cast<Count>(space.max_depth(panel.m, panel.n));
         accepted_depths = 0;
         for (const Count bk : depths) {
@@ -142,10 +156,15 @@ moe::admit(
             continue;
         // The dyadic warp-dot family assigns at least one 16x8 output
         // fragment to every warp. Explicit launch axes retain their own ABI.
-        if (q.warps.empty()
-            && (warps - 1) / std::max<Count>(1, n / 8) >= std::max<Count>(1, m / 16))
+        if ((q.triton_bytes || q.warps.empty())
+            && warps > static_cast<Count>(dot_warp_limit(panel.m, panel.n)))
             continue;
-        const ProductWindow window = space.window(panel, static_cast<Limit>(warps));
+        const ProductWindow window = space.window(
+            panel,
+            static_cast<Limit>(warps),
+            false,
+            q.triton_bytes ? q.register_cap : occupancy::unbounded_registers
+        );
         const auto threads = static_cast<Limit>(warps) * l.warp_size;
         const Limit registers = window.registers;
         if (registers > std::min(q.register_cap, l.max_registers_per_thread)) {
@@ -153,7 +172,7 @@ moe::admit(
             continue;
         }
         const auto record = [&](Count stages, Count multiplicity) {
-            const double bytes = std::ceil(stages * window.stage_bytes);
+            const double bytes = std::ceil(window.shared_bytes(clip(stages)));
             if (bytes > l.smem_per_cta) {
                 plan.shared_rejections += strategies * multiplicity;
                 return;

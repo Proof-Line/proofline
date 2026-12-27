@@ -1,5 +1,6 @@
 #include "../../src/kernels/moe_geometry.hpp"
 #include <limits>
+#include <proofline/kernels/codegen.hpp>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -101,6 +102,7 @@ solve(
 void
 bind_moe_search(py::module_& m) {
     using namespace proofline::kernels;
+    m.def("emitted_element_bytes", &emitted_element_bytes);
     using Axis = std::vector<nongemm::Count>;
     py::class_<MoeSearch>(m, "Search")
         .def(
@@ -117,7 +119,8 @@ bind_moe_search(py::module_& m) {
                 double,
                 double,
                 occupancy::Count,
-                bool
+                bool,
+                std::optional<nongemm::Count>
             >(),
             py::arg("machine"),
             py::arg("limits"),
@@ -131,7 +134,8 @@ bind_moe_search(py::module_& m) {
             py::arg("activation_bytes"),
             py::arg("weight_bytes"),
             py::arg("atom_k") = 1,
-            py::arg("async_copy") = false
+            py::arg("async_copy") = false,
+            py::arg("triton_bytes") = py::none()
         );
     py::class_<MoeChoice>(m, "Choice")
         .def_readonly("block_m", &MoeChoice::block_m)

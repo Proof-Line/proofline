@@ -69,7 +69,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_s.add_argument("--backend", choices=("triton", "cuda"), setting="backend")
     p_s.add_argument("--no-launch-wrapper", action="store_true")
     p_s.add_argument("--dynamic-shapes", action="store_true")
-    p_s.add_argument("--max-regs", type=_parse_cli_regs_int, setting="max_regs")
+    p_s.add_argument("--max-regs", type=_parse_cli_regs_int, help="Register limit per thread for search and emission")
     p_s.add_argument("--m", type=_parse_cli_pos_int, setting="m")
     p_s.add_argument("--n", type=_parse_cli_pos_int, setting="n")
     p_s.add_argument("--k", type=_parse_cli_pos_int, setting="k")
