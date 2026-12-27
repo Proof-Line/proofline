@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
     from proofline.host.serving import ServingPlan
+    from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
 
 
 def _scoped(report: dict[str, Any], device: GPU) -> dict[str, Any]:
@@ -41,21 +42,39 @@ class Engine:
     dtype: str | None
     config: Configuration = field(repr=False)
     _selection: DeviceSelection = field(repr=False)
+    _fit_config: Configuration = field(repr=False)
+    _fit_target: DeviceSelection | ConstraintIR | FitTarget = field(repr=False)
 
     def __init__(
         self,
-        target: str | GPU | DeviceSelection | ConstraintIR | None = None,
+        target: str | GPU | DeviceSelection | ConstraintIR | FitTarget | None = None,
         dtype: str | None = None,
         config: Configuration | None = None,
     ) -> None:
-        from proofline.hardware.constraints import host_configuration
+        from proofline.hardware.constraints import ConstraintIR, host_configuration
         from proofline.hardware.devices import DeviceSelection
+        from proofline.serving.ir import FitTarget
 
         snapshot: Configuration = current_config() if config is None else config
         if target is None:
             target = snapshot.settings("analysis")["gpu"]
         with use_config(snapshot):
-            selection: DeviceSelection = DeviceSelection.resolve(target)
+            selection: DeviceSelection
+            if isinstance(target, FitTarget):
+                single: DeviceSelection = DeviceSelection.resolve(target.constraints)
+                selection = DeviceSelection(
+                    single.gpu, target.devices, f"{target.devices}x{single.selector}"
+                )
+            else:
+                selection = DeviceSelection.resolve(target)
+            # A detached primary owns its formats, not the other fleets in
+            # a fit comparison. Resolve each offer in the caller's snapshot.
+            object.__setattr__(self, "_fit_config", snapshot)
+            object.__setattr__(
+                self,
+                "_fit_target",
+                target if isinstance(target, (ConstraintIR, FitTarget)) else selection,
+            )
             snapshot = host_configuration(selection)
         object.__setattr__(self, "target", selection.selector)
         object.__setattr__(self, "config", snapshot)
@@ -147,32 +166,84 @@ class Engine:
 
     def fit(
         self,
-        model: str,
+        model: ServingInput,
         *,
         quant: str | None = None,
         prompt_len: int | None = None,
         gen_len: int | None = None,
-        compare: Sequence[str] | None = None,
+        compare: Sequence[str | GPU | ConstraintIR | FitTarget] | None = None,
+        num_gpus: int | None = None,
+        hourly_usd: float | None = None,
+        ttft_slo_ms: float | None = None,
+        tpot_slo_ms: float | None = None,
+        prefix_cache_hit_rate: float | None = None,
+        sweep: str | None = None,
+        kv_dtype: str | None = None,
+        lm_head_dtype: str | None = None,
+        embed_dtype: str | None = None,
+        host_ram_gb: float | None = None,
+        host_bw_gbs: float | None = None,
+        entry: str = "",
+        inputs: LinkFacts | None = None,
+        members: LinkFacts | None = None,
+        bindings: LinkFacts | None = None,
+        model_ref: str | None = None,
+        online: bool = False,
     ) -> ServingPlan:
-        """Use the same placement, deadline and price policy as the fit command."""
+        """Fit a semantic image, prepared model, LLMConfig or selector on this target.
+
+        Pass a Path for a saved Semantic IR, a string for a model selector.
+        A detached ConstraintIR carries physical facts only: supply hourly_usd
+        for prices and num_gpus for replication or tensor parallel search.
+        """
+        from proofline.config.domains import validate_option
         from proofline.host.serving import FitRequest, fit
 
-        with use_config(self.config):
-            policy: dict[str, Any] = self.config.effective_settings("fit")
+        for field_name, value in (
+            ("prompt_len", prompt_len),
+            ("gen_len", gen_len),
+            ("prefix_hit", prefix_cache_hit_rate),
+            ("ttft_slo_ms", ttft_slo_ms),
+            ("tpot_slo_ms", tpot_slo_ms),
+            ("host_ram_gb", host_ram_gb),
+            ("host_bw_gbs", host_bw_gbs),
+        ):
+            validate_option("fit", field_name, value)
+        with use_config(self._fit_config):
+            policy: dict[str, Any] = self._fit_config.effective_settings("fit")
             return fit(
                 FitRequest(
                     target=model,
-                    gpu=self._selection,
+                    gpu=self._fit_target,
                     prompt_len=policy["prompt_len"]
                     if prompt_len is None
                     else prompt_len,
                     gen_len=policy["gen_len"] if gen_len is None else gen_len,
                     quant=policy["quant"] if quant is None else quant,
-                    ttft_slo_ms=policy["ttft_slo_ms"],
-                    tpot_slo_ms=policy["tpot_slo_ms"],
-                    prefix_cache_hit_rate=policy["prefix_hit"],
-                    compare_gpus=None if compare is None else list(compare),
-                    sweep=policy["sweep"],
+                    ttft_slo_ms=policy["ttft_slo_ms"]
+                    if ttft_slo_ms is None
+                    else ttft_slo_ms,
+                    tpot_slo_ms=policy["tpot_slo_ms"]
+                    if tpot_slo_ms is None
+                    else tpot_slo_ms,
+                    prefix_cache_hit_rate=policy["prefix_hit"]
+                    if prefix_cache_hit_rate is None
+                    else prefix_cache_hit_rate,
+                    compare_gpus=compare,
+                    sweep=policy["sweep"] if sweep is None else sweep,
+                    num_gpus=num_gpus,
+                    hourly_usd=hourly_usd,
+                    kv_dtype=kv_dtype,
+                    lm_head_dtype=lm_head_dtype,
+                    embed_dtype=embed_dtype,
+                    host_ram_gb=host_ram_gb,
+                    host_bw_gbs=host_bw_gbs,
+                    entry=entry,
+                    inputs=inputs,
+                    members=members,
+                    bindings=bindings,
+                    model_ref=model_ref,
+                    online=online,
                 )
             )
 

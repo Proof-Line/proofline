@@ -266,6 +266,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "classify_tensor_layout",
         "max_legal_vector_width",
     ),
+    "serving.ir": ("FitTarget", "compile_serving_ir", "prepare_serving_ir"),
     "serving.llm_moe": (
         "LLMConfig",
         "LLMQuantSpec",

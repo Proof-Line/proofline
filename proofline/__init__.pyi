@@ -521,6 +521,9 @@ from proofline.scheduling.schedule_solver import (
 from proofline.sdk import CapturedProgram as CapturedProgram
 from proofline.sdk import Engine as Engine
 from proofline.sdk import capture as capture
+from proofline.serving.ir import FitTarget as FitTarget
+from proofline.serving.ir import compile_serving_ir as compile_serving_ir
+from proofline.serving.ir import prepare_serving_ir as prepare_serving_ir
 from proofline.serving.llm_moe import MODEL_PRESETS as MODEL_PRESETS
 from proofline.serving.llm_moe import LLMConfig as LLMConfig
 from proofline.serving.llm_moe import LLMQuantSpec as LLMQuantSpec

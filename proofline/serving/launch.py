@@ -10,6 +10,7 @@ from proofline.config import settings
 from proofline.hardware.devices import GPU
 
 if TYPE_CHECKING:
+    from proofline.serving.deployment import Offer
     from proofline.serving.routing import OffloadStudy
 
 
@@ -25,6 +26,7 @@ def plan_launch(
     host_ram_gb: float,
     host_bw_gbs: float,
     dist_strategy: Any = None,
+    offer: Offer | None = None,
 ) -> tuple[launch_plan.LaunchPlan, dict[str, Any] | None]:
     policy: Mapping[str, Any] = settings("launch")
     target: launch_plan.LaunchTarget = launch_plan.LaunchTarget(
@@ -52,6 +54,7 @@ def plan_launch(
             cfg,
             device,
             quant=quant,
+            offer=offer,
             prompt_len=prompt,
             gen_len=generated,
             host_ram_gb=host_ram_gb,

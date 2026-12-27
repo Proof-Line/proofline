@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from proofline.config import Catalog, settings
 from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.presentation._numbers import _fmt_num
 from proofline.presentation.workload import prefill_only
 
 if TYPE_CHECKING:
@@ -300,8 +301,13 @@ def render_launch(
         and slo.get("pd_disaggregated_best")
     ):
         pd = slo["pd_disaggregated_best"]
+        price: str = (
+            "unknown price" if slo.get("fleet_hourly_usd") == 0
+            else f"${_fmt_num(pd['usd_per_1m_output_tokens'], '.3f')}/1M out tok"
+        )
         notes.append(
-            f"PD disaggregation recommended: dedicate {pd['prefill_gpus']} GPU(s) to Prefill and {pd['decode_gpus']} GPU(s) to Decode ({pd['output_tok_per_s']:.0f} out tok/s, ${pd['usd_per_1m_output_tokens']:.3f}/1M out tok)."
+            f"PD disaggregation recommended: dedicate {pd['prefill_gpus']} GPU(s) to Prefill and "
+            f"{pd['decode_gpus']} GPU(s) to Decode ({pd['output_tok_per_s']:.0f} out tok/s, {price})."
         )
     if off is not None and plan.pinned:
         rate: str = (
