@@ -1,4 +1,5 @@
 #include "proofline/transformation/launch_fit.hpp"
+#include "../kernels/vector_domain.hpp"
 #include "launch_cache.hpp"
 
 #include "machine_tiles.hpp"
@@ -342,6 +343,41 @@ triton_products(
 }
 } // namespace
 
+RowLaunch
+row_launch(
+    const KernelProgram& program,
+    Backend backend,
+    const machine::Target& target,
+    std::size_t width,
+    int block,
+    int warps,
+    bool training
+) {
+    const auto resources = kernels::row_resources(backend, program.family, width, block, warps);
+    const auto estimated = kernels::vector_domain::row_registers(
+        program,
+        backend,
+        block,
+        warps,
+        resources.streaming,
+        training
+    );
+    const auto limits = launch_limits(target);
+    Count resident{};
+    if (limits.supported) {
+        const auto grant = occupancy::register_capacity(limits, warps);
+        if (grant > 0)
+            resident = occupancy::evaluate(
+                           limits,
+                           {std::min(grant, estimated),
+                            warps * limits.warp_size,
+                            double(resources.shared_bytes)}
+            )
+                           .resident_ctas;
+    }
+    return {width, block, warps, resources, estimated, resident};
+}
+
 std::string
 fit_launch(
     KernelProgram& program,
@@ -354,9 +390,10 @@ fit_launch(
     std::span<const LaunchSample> workload,
     LaunchSpace* domain,
     std::size_t lhs_panels,
-    LaunchCache* cache
+    LaunchCache* cache,
+    bool training
 ) {
-    if (!target.constraints && !target.limits.warp_size && !(target.shared_bytes > 0))
+    if (!has_launch_limits(&target))
         return {};
     Guard guard = kernels::kernel_requirements(program, backend, dtype, semantics);
     if (!guard.supported)
@@ -415,9 +452,52 @@ fit_launch(
         }
         program.register_limit = space.max_registers_per_thread;
         program.register_limits_by_warps = table;
+        if (!product && program.family != KernelFamily::Pointwise) {
+            const auto capture = [&](std::size_t width, std::size_t rows) {
+                if (!width
+                    || width > Guard::max_elements
+                    || rows > Guard::max_elements / width
+                    || std::ranges::any_of(space.rows, [&](const RowLaunch& row) {
+                           return row.width == width && row.row_count == rows;
+                       }))
+                    return;
+                for (const auto& [limit, block, warps] : buckets) {
+                    if (width <= std::size_t(limit)) {
+                        auto row =
+                            row_launch(program, backend, target, width, block, warps, training);
+                        row.row_count = rows;
+                        row.requested_bytes = row_requests(
+                            program,
+                            row.resources.input_passes,
+                            double(rows) * width,
+                            kernels::emitted_element_bytes(dtype),
+                            row_statistics(program.family, backend, training, rows)
+                        );
+                        space.rows.push_back(row);
+                        break;
+                    }
+                }
+            };
+            const auto fixed = program.width();
+            for (const auto& sample : workload) {
+                const auto width = fixed.value_or(sample.k);
+                if (!(sample.weight > 0.)
+                    || !width
+                    || !sample.k
+                    || sample.m > Guard::max_elements / sample.k)
+                    continue;
+                const auto total = sample.m * sample.k;
+                if (total % width == 0)
+                    capture(width, total / width);
+            }
+            if (space.rows.empty() && fixed)
+                capture(*fixed, 0);
+        }
         return issue;
     };
     if (!product) {
+        if (program.family != KernelFamily::Pointwise)
+            kernels::check_program(program);
         auto* slot =
             cache && program.family == KernelFamily::Pointwise ? &cache->pointwise : nullptr;
         if (slot && !slot->buckets.empty() && slot->backend == backend && slot->limits == limits) {
@@ -428,7 +508,16 @@ fit_launch(
             return finish({});
         }
         std::string_view reason;
-        auto issue = derive_vectors(program, backend, target, reason, space.candidates, workload);
+        auto issue = derive_vectors(
+            program,
+            backend,
+            target,
+            reason,
+            space.candidates,
+            workload,
+            dtype,
+            training
+        );
         if (slot && issue.empty())
             *slot = {limits, backend, program.vector_buckets, space.candidates, reason};
         if (adjustment)

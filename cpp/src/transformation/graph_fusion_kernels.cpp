@@ -25,7 +25,8 @@ sample(const Kernel& kernel, const Terms& terms, const BoundTypes* bound = nullp
     const auto& input = type(kernel.inputs.front()).shape;
     if (input && !input->empty()) {
         result.m = 1;
-        const auto axes = std::max<std::size_t>(1, program.normalized_shape.size());
+        const auto axes = program.normalized_shape.empty() ? program.dynamic_axes
+                                                           : program.normalized_shape.size();
         for (std::size_t i = 0; i + axes < input->size(); ++i) {
             const auto dim = machine::extent((*input)[i]);
             if (!dim || result.m > kernels::Guard::max_elements / dim) {
@@ -35,6 +36,18 @@ sample(const Kernel& kernel, const Terms& terms, const BoundTypes* bound = nullp
             result.m *= dim;
         }
         result.k = program.width().value_or(machine::extent(input->back()));
+        if (program.dynamic_axes > 1) {
+            if (input->size() < program.dynamic_axes)
+                return {};
+            for (std::size_t i = 2; i <= program.dynamic_axes; ++i) {
+                const auto dim = machine::extent((*input)[input->size() - i]);
+                if (!dim || result.k > kernels::Guard::max_elements / dim) {
+                    result.k = 0;
+                    break;
+                }
+                result.k *= dim;
+            }
+        }
     }
     if (program.family == kernels::KernelFamily::Gemm) {
         const Id right = kernel.inputs[kernel.inputs.size() - 1 - program.bias];
@@ -88,22 +101,9 @@ fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) 
             workload,
             &launch.domain,
             launch.prelude ? launch.prelude->input_count : 1,
-            options.launches
+            options.launches,
+            options.training
         );
-        if (issue.empty()
-            && options.backend == kernels::Backend::Cuda
-            && !kernel.program.vector_buckets.empty()
-            && kernel.program.family != kernels::KernelFamily::Pointwise) {
-            // A smaller memory budget can narrow the admitted row domain.
-            const auto shape =
-                kernel_shape(operand_type(terms, kernel.inputs.front()), kernel.program);
-            if (shape) {
-                const auto guard =
-                    kernels::plan_kernel(kernel.program, options.backend, dtype, numerics, *shape);
-                if (!guard.supported)
-                    issue = guard.reason;
-            }
-        }
         if (!issue.empty()) {
             candidate.port_issue =
                 PortIssue{launch.root, PortIssue::Kind::Resource, std::move(issue)};
@@ -121,10 +121,7 @@ schedule_product(Kernel& kernel, const Terms& terms, const Options& options, boo
         return;
     // Portable structural queries retain their historical shape heuristic.
     // Physical queries construct the legal domain once per launch below.
-    if (options.target
-        && (options.target->constraints
-            || options.target->limits.warp_size
-            || options.target->shared_bytes > 0))
+    if (has_launch_limits(options.target))
         return;
     const LaunchSample shape = sample(kernel, terms);
     const auto left = machine::projection_matrix(operand_type(terms, kernel.inputs.front()));
@@ -144,18 +141,14 @@ bind_normalization(
     const semantics::ValueType& input,
     kernels::KernelFamily family
 ) {
-    // A live final axis maps directly to a dynamic reduction. For a
-    // variable multi-axis suffix use linked widths as a candidate domain:
-    // the generated binding checks the entire suffix at entry.
+    // Keep an observed suffix's rank separate from its current values.
+    // A literal suffix, by contrast, constrains each individual extent.
     if (!norm.axes || (input.shape && input.shape->size() < norm.axes))
         return false;
     kernels::KernelProgram& program = kernel.program;
     program.normalized_shape = norm.shape;
-    if (program.normalized_shape.empty() && norm.axes > 1) {
-        if (!input.shape)
-            return false;
-        program.normalized_shape.resize(norm.axes);
-    }
+    if (program.normalized_shape.empty())
+        program.dynamic_axes = norm.axes;
     for (std::size_t i = 0; i < program.normalized_shape.size(); ++i) {
         if (program.normalized_shape[i])
             continue;

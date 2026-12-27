@@ -204,6 +204,12 @@ def lower(
             "estimated_reference_us": plan.baseline_us,
             "estimated_dispatch_total_us": plan.expected_us,
         }
+        # A sampled row width can describe either fixed or live axes.
+        # Keep the semantic dispatch key separate from its physical tiles.
+        if site.kernel.normalized_shape:
+            decision["normalized_shape"] = list(site.kernel.normalized_shape)
+        elif site.kernel.family in {"rmsnorm", "layernorm"}:
+            decision["dynamic_axes"] = site.kernel.dynamic_axes
         if (schedule := plan.schedule) is not None:
             decision["schedule"] = schedule
         decisions.append(decision)

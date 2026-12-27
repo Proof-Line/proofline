@@ -347,7 +347,9 @@ class _Capture(ast.NodeVisitor):
     def _match(
         self, expr: ast.expr, span: ast.expr | ast.stmt, prefix: str = ""
     ) -> bool:
-        result: tuple[Kernel, str] | None = translate(expr, self.names, self.model)
+        result: tuple[Kernel, str] | None = translate(
+            expr, self.names, self.model, self._sample_shape
+        )
         if result is None:
             return False
         kernel, guard = result

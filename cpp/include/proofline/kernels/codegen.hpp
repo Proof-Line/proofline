@@ -19,8 +19,9 @@ class ConstraintIR;
 
 namespace proofline::kernels {
 
-// Inclusive extent, elements per block (M tile for GEMM), warps.
+// Inclusive logical extent, physical tile (M for GEMM), warps.
 // Extent is numel for pointwise, row width for reductions and M for GEMM.
+// A target-bound reduction can visit multiple tiles in one logical row.
 using LaunchBucket = std::tuple<std::int64_t, int, int>;
 
 // A generated kernel loads concrete pointer elements. A configuration can
@@ -168,12 +169,19 @@ struct KernelSpec {
     MatrixSchedule matrix{};
     std::vector<LaunchBucket> vector_buckets{};
     bool transpose_b{};
+    std::size_t data_inputs{1}, affine_inputs{};
+    std::size_t dynamic_axes{1};
 };
 
 // Empty means the last dimension of the live input. A specified suffix
 // is one logical row even when it spans several trailing tensor axes.
 [[nodiscard]] std::optional<std::size_t>
 normalized_width(std::span<const std::size_t> normalized_shape);
+
+// Product of an observed trailing shape. A zero result is outside the
+// positive, indexable domain or the tensor has insufficient rank.
+[[nodiscard]] std::size_t
+normalized_width(std::span<const std::int64_t> shape, std::size_t dynamic_axes);
 
 struct Guard {
     bool supported{};
@@ -192,8 +200,7 @@ struct Guard {
 // selected launch and the bucket lookup for that shape always agree.
 [[nodiscard]] Guard plan_kernel(const KernelSpec& spec, std::span<const std::int64_t> shape);
 
-// The FX backend uses a two-pass reduction when a row exceeds its tile.
-// Unlike the specialized one-pass backend it supports rows wider than 8192.
+// The portable FX launcher uses a two-pass reduction above its tile size.
 [[nodiscard]] std::pair<int, int> fx_pointwise_launch(std::int64_t elements);
 [[nodiscard]] std::pair<int, int> fx_reduction_launch(std::int64_t width);
 

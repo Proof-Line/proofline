@@ -14,6 +14,11 @@ namespace proofline::transformation {
 
 std::optional<LaunchSample>
 Scenario::launch_sample(bool product) const {
+    return launch_sample(product, 1);
+}
+
+std::optional<LaunchSample>
+Scenario::launch_sample(bool product, std::size_t dynamic_axes) const {
     // Keep the original shape as the dispatch key. Only the launch study
     // flattens leading axes. Shapes outside the index ABI stay on reference.
     if (shape.empty() || !(weight > 0.) || !std::isfinite(weight))
@@ -24,7 +29,11 @@ Scenario::launch_sample(bool product) const {
             return {};
         elements *= extent;
     }
-    const auto k = static_cast<std::size_t>(shape.back());
+    const std::size_t k = product || dynamic_axes == 1
+                              ? static_cast<std::size_t>(shape.back())
+                              : kernels::normalized_width(shape, dynamic_axes);
+    if (!k)
+        return {};
     const auto m = static_cast<std::size_t>(elements) / k;
     if (product && output_columns > kernels::Guard::max_elements / std::max(m, k))
         return {};
@@ -301,6 +310,36 @@ select(
             default_baseline = calibration::predict(cold_model, ref_prog).us;
 
             calibration::ProgramDemand cand_prog;
+            if (physical && sample.guard.supported && sample.guard.max_width) {
+                // A fixed normalized suffix is one logical row. The launch
+                // block covers just a chunk when the row streams. Each scan
+                // recomputes its pointwise prefix, and only the final scan
+                // reads affine operands and writes the result.
+                const std::size_t width =
+                    kernel.normalized_shape.empty()
+                        ? kernels::normalized_width(row.shape, kernel.dynamic_axes)
+                        : *kernels::normalized_width(kernel.normalized_shape);
+                const kernels::RowResources demand = kernels::row_resources(
+                    is_triton ? kernels::Backend::Triton : kernels::Backend::Cuda,
+                    kernels::parse_family(kernel.family),
+                    width,
+                    sample.guard.block,
+                    sample.guard.warps
+                );
+                const double scans = static_cast<double>(demand.input_passes);
+                const double unique =
+                    elem_bytes
+                    * (elements * (1. + kernel.data_inputs) + width * kernel.affine_inputs);
+                const double requested = elem_bytes
+                                         * elements
+                                         * (1. + scans * kernel.data_inputs + kernel.affine_inputs);
+                const double hit = l2_hit_prob(unique, l2_bytes);
+                op_step.tier_t_us[1] = requested * 1e6 / l2_bw;
+                op_step.tier_t_us[2] = requested * (1. - hit) * 1e6 / policy.bandwidth;
+                if (scalar_flops > 0.)
+                    op_step.t_compute_us =
+                        elements * (base_steps + scans * epilogue_ops) * 1e6 / scalar_flops;
+            }
             op_step.triton_wrapper_us = triton_wrap_us;
             cand_prog.steps.push_back(op_step);
             default_candidate = calibration::predict(cold_model, cand_prog).us;

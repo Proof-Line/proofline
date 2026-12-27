@@ -43,6 +43,9 @@ check_program(const KernelProgram& kernel) {
         throw std::invalid_argument("Expected one data input before the affine parameters");
     if (!normalized && !kernel.normalized_shape.empty())
         throw std::invalid_argument("A normalized shape belongs to a normalization kernel");
+    if (!kernel.dynamic_axes
+        || (kernel.dynamic_axes != 1 && (!normalized || !kernel.normalized_shape.empty())))
+        throw std::invalid_argument("Dynamic axes require a normalization with an open suffix");
     if (kernel.width() == 0)
         throw std::invalid_argument("A normalization row requires a positive indexable width");
     if (kernel.epsilon
@@ -333,7 +336,10 @@ kernel_spec(
         kernel.normalized_shape,
         kernel.matrix,
         kernel.vector_buckets,
-        kernel.transpose_b
+        kernel.transpose_b,
+        kernel.input_count - kernel.affine_inputs(),
+        kernel.affine_inputs(),
+        kernel.dynamic_axes
     };
     for (const Instruction& step : kernel.program) {
         spec.ops.emplace_back(operations::signature(step.op).name);
@@ -484,6 +490,8 @@ emit_binding(
             stream << axis << ",";
         stream << "),\n";
     }
+    if (program.normalized_shape.empty() && program.dynamic_axes > 1)
+        stream << "    dynamic_axes=" << program.dynamic_axes << ",\n";
     stream
         << "    transpose_b="
         << (program.transpose_b ? "True" : "False")

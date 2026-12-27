@@ -41,6 +41,8 @@ class Kernel:
     normalized_shape: tuple[int, ...] = ()
     weight: bool = False
     approx_sfu: bool = False
+    # When normalized_shape is empty the live suffix fixes only its rank.
+    dynamic_axes: int = 1
 
     @property
     def data_inputs(self) -> tuple[str, ...]:
@@ -61,6 +63,7 @@ class Kernel:
             self.normalized_shape,
             self.weight,
             self.approx_sfu,
+            self.dynamic_axes,
         )
 
 

@@ -25,6 +25,25 @@ triton_row_shared_bytes(occupancy::Count warps) {
 }
 
 enum class Backend { Triton, Cuda };
+
+struct RowResources {
+    std::size_t shared_bytes, chunks, input_passes;
+    bool streaming;
+};
+
+// Bound launches key the table by logical width. The physical block is
+// the resident tile or the update chunk used on each streaming pass.
+// Shared storage is reused across sequential reductions in the same CTA.
+[[nodiscard]] constexpr RowResources
+row_resources(Backend backend, KernelFamily family, std::size_t width, int block, int warps) {
+    const bool cuda = backend == Backend::Cuda;
+    const bool streaming = width > std::size_t(block);
+    const std::size_t chunks = streaming ? 1 + (width - 1) / std::size_t(block) : 1;
+    const std::size_t row = cuda && !streaming && width > 32 ? width * sizeof(float) : 0;
+    const std::size_t passes = cuda && family != KernelFamily::RmsNorm ? 3 : 2;
+    return {row + triton_row_shared_bytes(warps), chunks, streaming ? passes : 1, streaming};
+}
+
 enum class Op {
     Constant,
     Add,
@@ -102,6 +121,9 @@ struct KernelProgram {
     // targets leave allocation decisions with the compiler.
     int register_limit{};
     std::vector<std::pair<int, int>> register_limits_by_warps{};
+    // When normalized_shape is empty, the operation observes this many
+    // trailing dimensions of the activation or affine parameter.
+    std::size_t dynamic_axes{1};
 
     bool operator==(const KernelProgram&) const = default;
 

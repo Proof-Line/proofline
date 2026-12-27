@@ -31,6 +31,15 @@ struct InputMap {
     std::vector<Axis> broadcast{};
 };
 
+[[nodiscard]] inline std::string
+row_width_expression(const KernelProgram& kernel, const std::string& shape) {
+    if (kernel.dynamic_axes == 1)
+        return shape + "[-1]";
+    if (kernel.dynamic_axes == 2)
+        return "(" + shape + "[-2] * " + shape + "[-1])";
+    return "torch.Size(" + shape + "[-" + std::to_string(kernel.dynamic_axes) + ":]).numel()";
+}
+
 struct Addressing {
     std::span<const InputMap> ports;
     InputMap output;
@@ -48,14 +57,21 @@ struct Addressing {
                && (!ports[port].shape.empty() || !ports[port].broadcast.empty());
     }
 
-    // A row can span several trailing axes. The map's innermost axis
-    // supplies a default only when neither the op nor a site fixes the row.
+    // A folded index map can bind a dynamic suffix. The activation and
+    // every broadcast map share the same logical output dimensions.
     [[nodiscard]] std::optional<std::size_t>
     row_width(const KernelProgram& kernel, std::optional<std::size_t> specialized) const {
         if (const std::optional<std::size_t> suffix = kernel.width())
             return suffix;
         if (specialized || !width)
             return specialized;
+        if (kernel.dynamic_axes > 1) {
+            if (!output.shape.empty())
+                return normalized_width(output.shape, kernel.dynamic_axes);
+            for (const auto& map : ports)
+                if (!map.shape.empty())
+                    return normalized_width(map.shape, kernel.dynamic_axes);
+        }
         return width;
     }
 

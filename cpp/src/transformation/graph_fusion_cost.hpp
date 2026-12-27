@@ -31,21 +31,22 @@ kernel_shape(const semantics::ValueType&, kernels::KernelFamily);
 [[nodiscard]] std::optional<kernels::LaunchShape>
 kernel_shape(const semantics::ValueType&, const kernels::KernelProgram&);
 
-// CUDA stages one FP32 row at its actual width and has dedicated partials.
-// The Triton reduction is a logical vector: model shared memory only for
-// inter-warp exchange. Final register use belongs to backend compilation.
-[[nodiscard]] inline std::size_t
-row_scratch(
-    const kernels::KernelProgram& program,
-    kernels::Backend backend,
-    const kernels::Guard& guard,
-    std::span<const std::int64_t> shape
-) {
-    if (backend == kernels::Backend::Triton)
-        return kernels::triton_row_shared_bytes(guard.warps);
-    const auto width = program.width().value_or(shape.empty() ? guard.max_width : shape.back());
-    return kernels::cuda_row_shared_bytes(program.family, width);
-}
+// Only data inputs and the pointwise producer are revisited on a streamed
+// row. Affine parameters belong to the output pass, not to the statistics.
+struct RowWork {
+    std::size_t width;
+    double elements, data_bytes, prefix_ops{}, prefix_sfu{};
+    bool training{};
+};
+
+[[nodiscard]] machine::Cost estimate_row(
+    const machine::Target&,
+    const kernels::KernelProgram&,
+    kernels::Backend,
+    const kernels::Guard&,
+    const RowWork&,
+    machine::Cost single_pass
+);
 
 [[nodiscard]] inline std::optional<kernels::LaunchShape>
 kernel_shape(const semantics::Term& input, kernels::KernelFamily family) {

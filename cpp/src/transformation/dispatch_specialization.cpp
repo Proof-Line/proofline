@@ -23,8 +23,15 @@ trailing_axis(const RefinedType& facts, std::size_t offset) {
 }
 
 Number
-width(const RefinedType& facts) {
-    return trailing_axis(facts, 1);
+width(const RefinedType& facts, std::size_t axes) {
+    std::int64_t span = 1;
+    for (std::size_t i = 1; i <= axes; ++i) {
+        const auto axis = trailing_axis(facts, i);
+        if (!axis || *axis <= 0 || *axis > kernels::Guard::max_elements / span)
+            return {};
+        span *= *axis;
+    }
+    return span;
 }
 
 ShapeMatch
@@ -177,18 +184,37 @@ reachable(const Context& ctx, const PortFacts& ports, const DeviceSite& site) {
             && (n == 0 || n >= program.input_count - program.affine_inputs())
             && row_shape(value, program.normalized_shape, n != 0) == ShapeMatch::Incompatible)
             return excluded("has axes incompatible with the normalized shape");
+        if (direct
+            && program.normalized_shape.empty()
+            && n >= program.input_count - program.affine_inputs()) {
+            // A direct site can fold the width, but two distinct suffixes
+            // with the same product are different affine contracts.
+            if ((value.rank && *value.rank != program.dynamic_axes)
+                || (value.type.shape && value.type.shape->size() != program.dynamic_axes))
+                return excluded("has the wrong rank for the normalized suffix");
+            const auto activation = ports.inspect(site, 0).workload;
+            for (std::size_t axis = 1; axis <= program.dynamic_axes; ++axis) {
+                const auto a = trailing_axis(activation, axis);
+                const auto b = trailing_axis(value, axis);
+                if (a && b && *a != *b)
+                    return excluded("does not match the activation's normalized suffix");
+            }
+        }
         if (n == 0) {
             if (value.rank && kernel.rank && value.rank != kernel.rank)
                 return excluded("has a different rank than the launch domain");
             if (site.guard.max_width && program.normalized_shape.empty()) {
-                if (value.rank == 0)
-                    return excluded("is scalar and requires no row reduction");
-                // One-block reductions require the whole row. A static
-                // program with a free trailing axis keeps the library's
-                // general reduction instead of truncating a wide input.
-                if (direct && !kernel.width && !width(value) && !width(facts.invariant))
+                if (value.rank && *value.rank < program.dynamic_axes)
+                    return excluded("has fewer dimensions than the normalized suffix");
+                // A portable one-pass row needs a fixed width in direct
+                // mode. A physical row table covers the streaming tail.
+                if (direct
+                    && program.vector_buckets.empty()
+                    && !kernel.width
+                    && !width(value, program.dynamic_axes)
+                    && !width(facts.invariant, program.dynamic_axes))
                     return excluded("requires a row width for static rendering");
-                if (const auto w = width(value);
+                if (const auto w = width(value, program.dynamic_axes);
                     w
                     && (*w > site.guard.max_width || (kernel.width && *w != Number(*kernel.width))))
                     return excluded("has a row width outside the launch domain");
@@ -210,7 +236,8 @@ select_tile(const DeviceSite& site, const Evidence& first, const Runtime& runtim
             return elements(facts, true);
         if (const auto flattened = site.kernel.program.width())
             return Number(*flattened);
-        return site.kernel.width ? Number(*site.kernel.width) : width(facts);
+        return site.kernel.width ? Number(*site.kernel.width)
+                                 : width(facts, site.kernel.program.dynamic_axes);
     };
 
     const auto fixed = site.packed ? first.packed_rows : size(first.invariant);
@@ -221,9 +248,9 @@ select_tile(const DeviceSite& site, const Evidence& first, const Runtime& runtim
     // one-shape contract still emits literal launch arguments.
     const bool row = site.guard.max_width != 0;
     const bool product = family == KernelFamily::Gemm;
-    const bool direct_table =
-        product ? runtime.triton || !site.kernel.program.matrix.buckets.empty()
-                : family == KernelFamily::Pointwise && !site.kernel.program.vector_buckets.empty();
+    const bool direct_table = product
+                                  ? runtime.triton || !site.kernel.program.matrix.buckets.empty()
+                                  : !site.kernel.program.vector_buckets.empty();
     const bool variable = runtime.direct
                               ? direct_table && (runtime.phased || !preferred)
                               : runtime.adaptive || !preferred || row || product || site.rotary;
@@ -401,9 +428,9 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
         if (!fixed_width)
             fixed_width = site().kernel.width;
         if (!fixed_width)
-            fixed_width = width(facts.front().invariant);
-        if (!fixed_width && runtime.direct)
-            fixed_width = width(facts.front().workload);
+            fixed_width = width(facts.front().invariant, program.dynamic_axes);
+        if (!fixed_width && runtime.direct && !runtime.phased)
+            fixed_width = width(facts.front().workload, program.dynamic_axes);
     }
     if (program.family == KernelFamily::Gemm) {
         // The first SSA input denotes one logical panel even if several

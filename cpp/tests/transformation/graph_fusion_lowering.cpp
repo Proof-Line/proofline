@@ -180,13 +180,29 @@ row_domains() {
     ops[1].type.shape = {"B", "3", "7"};
     ops[2].type = ops[1].type;
     const auto full = lower(ops, {3, 9});
-    assert(full && full->inputs == Ids({2, 1}) && full->width == 21);
+    // The expression reads the last two axes at the call. A linked
+    // example establishes a 21-element row, not a literal width guard.
+    const auto live_suffix = [](const fusion::Kernel& kernel) {
+        assert(!kernel.width && kernel.program.dynamic_axes == 2);
+        const auto spec =
+            kernels::kernel_spec(kernel.program, kernels::Backend::Triton, "fp32", "numerical");
+        constexpr std::int64_t first[] = {4, 3, 7};
+        constexpr std::int64_t second[] = {4, 3, 17};
+        constexpr std::int64_t short_rank[] = {21};
+        assert(kernels::normalized_width(first, spec.dynamic_axes) == 21);
+        assert(kernels::plan_kernel(spec, first).block == 32);
+        assert(kernels::plan_kernel(spec, second).block == 64);
+        assert(!kernels::plan_kernel(spec, short_rank).supported);
+    };
+    assert(full && full->inputs == Ids({2, 1}));
+    live_suffix(*full);
     // The size comes from operand 2. A standalone cut of 9 has no such
     // external port. It cannot infer the expression from an example shape.
     assert(!lower(ops, {9}));
     ops[3].inputs = {3};
     const auto direct = lower(ops, {9});
-    assert(direct && direct->width == 21);
+    assert(direct);
+    live_suffix(*direct);
     ops[8] = term(9, "softmax", {3, 5});
     const auto positive = lower(ops, {3, 9});
     assert(positive && positive->rank == 3);

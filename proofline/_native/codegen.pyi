@@ -5,6 +5,8 @@ from .constraints import ConstraintIR
 from .gemm_search import FxGemmPlanner, GemmPlanner
 from .occupancy import Limits
 
+MAX_ELEMENTS: int
+
 class KernelSpec:
     def __init__(
         self,
@@ -15,6 +17,7 @@ class KernelSpec:
         ops: Sequence[str],
         constants: Sequence[float] = (),
         normalized_shape: Sequence[int] = (),
+        dynamic_axes: int = 1,
     ) -> None: ...
     @property
     def family(self) -> str: ...
@@ -30,6 +33,8 @@ class KernelSpec:
     def constants(self) -> list[float]: ...
     @property
     def normalized_shape(self) -> list[int]: ...
+    @property
+    def dynamic_axes(self) -> int: ...
 
 class Guard:
     @property

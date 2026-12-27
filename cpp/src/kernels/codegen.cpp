@@ -251,6 +251,19 @@ normalized_width(std::span<const std::size_t> shape) {
     return width;
 }
 
+std::size_t
+normalized_width(std::span<const std::int64_t> shape, std::size_t dynamic_axes) {
+    if (!dynamic_axes || dynamic_axes > shape.size())
+        return 0;
+    std::int64_t width = 1;
+    for (const std::int64_t extent : shape.last(dynamic_axes)) {
+        if (extent <= 0 || extent > largest / width)
+            return 0;
+        width *= extent;
+    }
+    return static_cast<std::size_t>(width);
+}
+
 namespace {
 // A public KernelSpec describes an operation stream by name. Native lowering
 // already produced typed instructions, so its constraints can be applied
@@ -358,10 +371,19 @@ plan(
         || spec.family == KernelFamily::RmsNorm
         || spec.family == KernelFamily::LayerNorm
     ) {
-        guard.max_width =
-            fitted.empty() ? Guard::tail_margin : static_cast<int>(std::get<0>(fitted.back()));
+        // Eligibility precedes geometry. The portable table implements
+        // only resident rows; bound emitters can loop over masked chunks.
+        // Index headroom is a separate constraint on the whole tensor.
+        guard.max_width = requirements_only ? static_cast<int>(largest)
+                          : fitted.empty()  ? static_cast<int>(std::get<0>(reductions.back()))
+                                            : static_cast<int>(std::get<0>(fitted.back()));
         extent = shape.empty() ? guard.max_width : shape.back();
         const auto& suffix = program.normalized_shape;
+        if (suffix.empty() && !shape.empty() && program.dynamic_axes != 1) {
+            extent = static_cast<std::int64_t>(normalized_width(shape, program.dynamic_axes));
+            if (!extent)
+                return unsupported("Input does not contain all normalized axes");
+        }
         if (!suffix.empty()) {
             if (!shape.empty()
                 && (shape.size() < suffix.size()

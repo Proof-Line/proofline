@@ -817,6 +817,26 @@ launches(std::ostream& out, const fusion::Candidate& candidate) {
             out << "; max_registers_per_thread=" << launch.domain.max_registers_per_thread;
         for (const auto& [warps, cap] : launch.domain.register_limits_by_warps)
             out << "; " << warps << " warps: max_registers_per_thread=" << cap;
+        for (const auto& row : launch.domain.rows) {
+            out
+                << "; width="
+                << row.width
+                << " chunk="
+                << row.block
+                << "x"
+                << row.warps
+                << " chunks="
+                << row.resources.chunks
+                << " passes="
+                << row.resources.input_passes
+                << " shared=";
+            allocation(out, row.resources.shared_bytes);
+            out << " estimated_regs=" << row.estimated_registers_per_thread;
+            if (row.row_count) {
+                out << " requested=";
+                allocation(out, row.requested_bytes);
+            }
+        }
         out << '\n';
     }
 }

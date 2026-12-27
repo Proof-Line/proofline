@@ -13,24 +13,37 @@ namespace py = pybind11;
 void
 bind_codegen(py::module_& module) {
     using namespace proofline::kernels;
+    module.attr("MAX_ELEMENTS") = Guard::max_elements;
     py::class_<KernelSpec>(module, "KernelSpec")
         .def(
-            py::init<
-                std::string,
-                std::string,
-                std::string,
-                std::string,
-                std::vector<std::string>,
-                std::vector<double>,
-                std::vector<std::size_t>
-            >(),
+            py::init([](std::string family,
+                        std::string backend,
+                        std::string dtype,
+                        std::string semantics,
+                        std::vector<std::string> ops,
+                        std::vector<double> constants,
+                        std::vector<std::size_t> normalized_shape,
+                        std::size_t dynamic_axes) {
+                KernelSpec spec{
+                    std::move(family),
+                    std::move(backend),
+                    std::move(dtype),
+                    std::move(semantics),
+                    std::move(ops),
+                    std::move(constants),
+                    std::move(normalized_shape)
+                };
+                spec.dynamic_axes = dynamic_axes;
+                return spec;
+            }),
             py::arg("family"),
             py::arg("backend"),
             py::arg("dtype"),
             py::arg("semantics"),
             py::arg("ops"),
             py::arg("constants") = std::vector<double>{},
-            py::arg("normalized_shape") = std::vector<std::size_t>{}
+            py::arg("normalized_shape") = std::vector<std::size_t>{},
+            py::arg("dynamic_axes") = 1
         )
         .def_readonly("family", &KernelSpec::family)
         .def_readonly("backend", &KernelSpec::backend)
@@ -38,7 +51,8 @@ bind_codegen(py::module_& module) {
         .def_readonly("semantics", &KernelSpec::semantics)
         .def_readonly("ops", &KernelSpec::ops)
         .def_readonly("constants", &KernelSpec::constants)
-        .def_readonly("normalized_shape", &KernelSpec::normalized_shape);
+        .def_readonly("normalized_shape", &KernelSpec::normalized_shape)
+        .def_readonly("dynamic_axes", &KernelSpec::dynamic_axes);
     py::class_<Guard>(module, "Guard")
         .def_readonly("supported", &Guard::supported)
         .def_readonly("reason", &Guard::reason)

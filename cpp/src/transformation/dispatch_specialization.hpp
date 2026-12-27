@@ -108,7 +108,8 @@ struct KernelCall {
     }
 };
 
-[[nodiscard]] std::optional<std::int64_t> width(const semantics::RefinedType&);
+[[nodiscard]] std::optional<std::int64_t>
+width(const semantics::RefinedType&, std::size_t axes = 1);
 // A row can span several trailing axes. The activation has arbitrary
 // leading axes; scale and shift have exactly the declared row shape.
 enum class ShapeMatch { Proven, Unknown, Incompatible };

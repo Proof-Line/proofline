@@ -21,7 +21,8 @@ make_program(
     std::vector<std::size_t> broadcast,
     std::vector<std::size_t> normalized_shape,
     bool weight,
-    bool approx_sfu
+    bool approx_sfu,
+    std::size_t dynamic_axes
 ) {
     KernelProgram kernel{
         parse_family(family),
@@ -36,6 +37,7 @@ make_program(
         {},
         approx_sfu
     };
+    kernel.dynamic_axes = dynamic_axes;
     kernel.program.reserve(program.size());
     for (const auto& [name, inputs, literal] : program)
         kernel.program.push_back({parse_opcode(name), inputs, literal});
@@ -61,7 +63,8 @@ bind_emission(py::module_& module) {
             py::arg("broadcast_inputs") = std::vector<std::size_t>{},
             py::arg("normalized_shape") = std::vector<std::size_t>{},
             py::arg("weight") = false,
-            py::arg("approx_sfu") = false
+            py::arg("approx_sfu") = false,
+            py::arg("dynamic_axes") = 1
         )
         .def(
             "spec",

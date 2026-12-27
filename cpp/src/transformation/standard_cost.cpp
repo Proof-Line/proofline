@@ -53,7 +53,7 @@ public:
           options_(options),
           target_(options.target ? *options.target : machine::nominal(options.dtype)) {}
 
-    std::optional<Costs> price(bool device);
+    std::optional<Costs> price(const Kernel*, const kernels::Guard&);
 
 private:
     const Invocation& invocation_;
@@ -319,7 +319,8 @@ Schedule::attention(const Values& values, double output_bytes) {
 }
 
 std::optional<Costs>
-Schedule::price(bool device) {
+Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
+    const bool device = kernel != nullptr;
     Values inputs;
     double reads{};
     const auto& x = *invocation_.inputs.front();
@@ -382,8 +383,8 @@ Schedule::price(bool device) {
             return {};
         return Costs{std::move(original_), std::move(*cost)};
     }
-    // Keep useful arithmetic and physical traffic separate. A fused row
-    // reduction still evaluates the normalization but streams the row once.
+    // Keep useful arithmetic and physical traffic separate. Device rows
+    // can reread activations; normalization parameters are consumed once.
     const double rows = out.count / columns_;
     const double work = rms || layer
                             ? out.count * ((rms ? 3. : 5.) + op_.inputs.size() - 1) + 2. * rows
@@ -395,13 +396,26 @@ Schedule::price(bool device) {
     // https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L1772-L1775
     const double statistics =
         !device && (rms || layer) ? rows * (rms ? 1. : 2.) * (format == "fp64" ? 8. : 4.) : 0.;
-    Cost named = machine::estimate(
-        target_,
-        {.work = work,
-         .bytes = reads + out.bytes + statistics,
-         .launches = 1,
-         .peak_bytes = statistics}
-    );
+    Cost named{
+        .work = work,
+        .bytes = reads + out.bytes + statistics,
+        .launches = 1,
+        .peak_bytes = statistics
+    };
+    if (kernel && guard.max_width) {
+        const auto width = kernel->program.width().value_or(
+            kernel->program.dynamic_axes > 1 ? columns_ : extent(x.shape->back())
+        );
+        named = estimate_row(
+            target_,
+            kernel->program,
+            options_.backend,
+            guard,
+            {width, out.count, elements(x) * target_.element_bytes},
+            named
+        );
+    } else
+        named = machine::estimate(target_, named);
     if (options_.training)
         named.saved_activation_bytes = statistics;
     return Costs{std::move(original_), std::move(named)};
@@ -423,7 +437,7 @@ quote(
     const auto format = kernel ? std::string(kernel->effective_dtype(options.dtype))
                                : arithmetic_dtype(options, result, invocation.inputs);
     const auto query = options.for_dtype(format);
-    double scratch{};
+    kernels::Guard guard;
     if (kernel) {
         // The launch ABI is fixed for this cut. A visit using different
         // arithmetic can fall back; it cannot be priced as the same kernel.
@@ -433,7 +447,7 @@ quote(
         const auto shape = kernel_shape(*invocation.inputs.front(), kernel->program);
         if (!shape)
             return Unsupported{};
-        const auto guard = kernels::plan_kernel(
+        guard = kernels::plan_kernel(
             kernel->program,
             options.backend,
             format,
@@ -442,16 +456,13 @@ quote(
         );
         if (!guard.supported)
             return Unsupported{};
-        if (kernel->program.family != kernels::KernelFamily::Pointwise)
-            scratch = row_scratch(kernel->program, options.backend, guard, *shape);
     }
     if (invocation.steps.size() != op.members.size()
         || (!op.absorbed_calls.empty() && !options.modules))
         return Unpriced{};
-    auto price = Schedule(invocation, op, query).price(kernel != nullptr);
+    auto price = Schedule(invocation, op, query).price(kernel, guard);
     if (!price)
         return Unpriced{};
-    price->replacement.scratch += scratch;
     return std::move(*price);
 }
 

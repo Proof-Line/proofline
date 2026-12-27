@@ -3,6 +3,7 @@
 #include "machine_extent.hpp"
 #include "machine_tiles.hpp"
 #include "projection_cost.hpp"
+#include "proofline/kernels/reduction_catalog.hpp"
 #include "proofline/semantics/operators.hpp"
 #include "proofline/semantics/value_kind.hpp"
 
@@ -68,6 +69,21 @@ kernel_shape(const semantics::ValueType& type, KernelFamily family) {
 std::optional<Shape>
 kernel_shape(const semantics::ValueType& type, const kernels::KernelProgram& program) {
     auto dims = kernel_shape(type, program.family);
+    if (program.dynamic_axes > 1 && type.shape && dims) {
+        const auto axes = program.dynamic_axes;
+        if (type.shape->size() < axes)
+            return {};
+        if (dims->size() != type.shape->size()) {
+            Shape suffix;
+            for (const auto& dim : std::span(*type.shape).last(axes)) {
+                const auto extent = machine::extent(dim);
+                if (!extent)
+                    return Shape{};
+                suffix.push_back(static_cast<std::int64_t>(extent));
+            }
+            return suffix;
+        }
+    }
     if (!dims
         || !type.shape
         || program.normalized_shape.empty()
@@ -173,6 +189,95 @@ sfu_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
 }
 
 } // namespace
+
+Cost
+estimate_row(
+    const machine::Target& target,
+    const kernels::KernelProgram& program,
+    kernels::Backend backend,
+    const kernels::Guard& guard,
+    const RowWork& row,
+    Cost cost
+) {
+    if (program.vector_buckets.empty()) {
+        cost.scratch = backend == kernels::Backend::Triton
+                           ? kernels::triton_row_shared_bytes(guard.warps)
+                           : kernels::cuda_row_shared_bytes(program.family, row.width);
+        return machine::estimate(target, std::move(cost));
+    }
+    const auto launch =
+        row_launch(program, backend, target, row.width, guard.block, guard.warps, row.training);
+    const auto& resources = launch.resources;
+    cost.scratch = resources.shared_bytes;
+    const double rows = row.elements / row.width;
+    const bool softmax = program.family == KernelFamily::Softmax;
+    const bool rms = program.family == KernelFamily::RmsNorm;
+    const double tape = row_statistics(program.family, backend, row.training, rows);
+    if (tape > 0.) {
+        // The backward pass consumes the inverse standard deviation and,
+        // for centered normalization, one FP32 mean per logical row.
+        cost.saved_activation_bytes = tape;
+        cost.peak_bytes = cost.peak_bytes.value_or(0.) + tape;
+        cost.bytes += tape;
+    }
+    const auto& policy = kernels::builtin_reduction_policy();
+    const double repeats = resources.input_passes - 1;
+    const double merges = (resources.chunks - 1) * rows;
+    cost.work += row.prefix_ops * repeats + merges * (softmax ? 4. : rms ? 1. : 2.);
+    cost.sfu_ops = row.prefix_sfu * resources.input_passes
+                   + (softmax ? (resources.streaming ? 3. : 2.) * row.elements + merges : rows);
+    const double sms = std::max<std::size_t>(1, target.sms);
+    const double waves = std::ceil(rows / sms);
+    const double resident =
+        std::min(rows, sms * std::max<occupancy::Count>(1, launch.resident_ctas));
+    const double active_warps = std::max(1., resident / sms) * launch.warps;
+    const double issue =
+        std::min(1., active_warps / std::max<occupancy::Count>(1, target.limits.partitions));
+    const double fill = rows / (waves * sms);
+    cost.occupancy = std::max(policy.bandwidth_floor_fraction, fill * issue);
+
+    // Rereads consume local bandwidth even when the working set of
+    // concurrent rows fits in cache. Preserve the full request count for
+    // hierarchical pricing and the reduced DRAM volume in the quote.
+    const double compulsory = cost.bytes;
+    const double requested =
+        row_requests(program, resources.input_passes, row.elements, target.element_bytes, tape);
+    const double reread = row.data_bytes * repeats;
+    const bool cached =
+        resident * row.data_bytes / rows <= policy.cache_fraction * target.cache_bytes;
+    cost.bytes += reread * (cached ? policy.cache_traffic_fraction : 1.);
+    cost = machine::estimate(target, std::move(cost));
+    if (cost.demand && !cost.demand->steps.empty()) {
+        auto& step = cost.demand->steps.front();
+        step = calibration::step_from_hierarchy(
+            machine::resolved_hierarchy(target),
+            step.t_compute_us,
+            requested,
+            compulsory,
+            compulsory,
+            cost.occupancy * sms,
+            1.,
+            target.launch_us,
+            0.,
+            1.,
+            waves,
+            cost.bytes,
+            0.,
+            0.,
+            step.regime,
+            target.cache_regime
+        );
+        const auto pred = calibration::predict(machine::resolved_calibration(target), *cost.demand);
+        cost.us = pred.us;
+        cost.log_sigma = pred.log_sigma;
+    } else if (target.cache_bandwidth > 0. && cost.us > 0.) {
+        cost.us = std::max(
+            cost.us,
+            target.launch_us + 1e6 * requested / (target.cache_bandwidth * cost.occupancy)
+        );
+    }
+    return cost;
+}
 
 std::optional<double>
 Pricing::allocation(Id result, std::size_t element_bytes) const {
@@ -422,7 +527,8 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         const double special = sfu_ops(terms_, term, approx) * *count;
         work += instructions;
         sfu += special;
-        if (!matrix && launch.prelude) {
+        if ((!matrix && launch.prelude)
+            || (guard.max_width && kind == tensor_ir::Operator::Pointwise)) {
             prefix_work += instructions;
             prefix_sfu += special;
         }
@@ -437,19 +543,37 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         traffic += *count * storage_width(*terms_.at(output), hardware.element_bytes);
     }
     Set read;
+    double data_bytes{};
+    const std::size_t data_inputs = kernel.inputs.size() - kernel.program.affine_inputs();
+    std::size_t port{};
     for (const Id id : kernel.inputs) {
+        const bool data = port++ < data_inputs;
         if (!read.insert(id).second)
             continue;
         const auto count = size(id);
         if (!count)
             return {};
-        traffic += *count * storage_width(*terms_.at(id), hardware.element_bytes);
+        const double bytes = *count * storage_width(*terms_.at(id), hardware.element_bytes);
+        traffic += bytes;
+        if (data)
+            data_bytes += bytes;
     }
     Cost cost{.work = work, .sfu_ops = sfu, .bytes = traffic, .launches = 1, .peak_bytes = 0.};
     if (!matrix) {
-        if (kernel.program.family != KernelFamily::Pointwise)
-            cost.scratch = row_scratch(kernel.program, options_.backend, guard, *lhs);
-        cost = machine::estimate(hardware, cost);
+        if (kernel.program.family != KernelFamily::Pointwise) {
+            const auto width = kernel.program.width().value_or(
+                kernels::normalized_width(*lhs, kernel.program.dynamic_axes)
+            );
+            cost = estimate_row(
+                hardware,
+                kernel.program,
+                options_.backend,
+                guard,
+                {width, *writes, data_bytes, prefix_work, prefix_sfu, options_.training},
+                cost
+            );
+        } else
+            cost = machine::estimate(hardware, cost);
         if (machine::uses_ktier(hardware)
             && hardware.eager
             && options_.backend == kernels::Backend::Triton

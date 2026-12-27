@@ -163,21 +163,59 @@ void
 row_storage() {
     Target target =
         transformation::machine::from_constraints(resources::builtin_constraints("h100"), "fp32");
-    // The CUDA row is allocated at its true length, including non-power
-    // widths. Its two reductions have separate 32-word partial arrays.
-    target.limits.smem_per_cta = (37 + 2 * 32) * sizeof(float);
+    target.limits.smem_per_cta = (37 + 2) * sizeof(float);
     target.limits.max_threads = 64;
     KernelProgram row{KernelFamily::Softmax, 1, {}};
-    assert(fit_launch(row, Backend::Cuda, "fp32", "numerical", target).empty());
-    constexpr std::int64_t fits[] = {4, 37}, exceeds[] = {4, 38};
+    constexpr LaunchSample workload[] = {{4, 0, 37}, {4, 0, 38}, {4, 0, 128257}};
+    LaunchSpace space;
+    assert(fit_launch(
+               row,
+               Backend::Cuda,
+               "fp32",
+               "numerical",
+               target,
+               false,
+               nullptr,
+               workload,
+               &space
+    )
+               .empty());
     const auto spec = kernels::kernel_spec(row, Backend::Cuda, "fp32", "numerical");
     const auto open = kernels::plan_kernel(spec, {});
-    assert(open.supported && open.max_width == 37 && open.warps == 2);
-    assert(kernels::plan_kernel(spec, fits).supported);
-    assert(!kernels::plan_kernel(spec, exceeds).supported);
-    assert(
-        kernels::plan_kernel(row, Backend::Cuda, "fp32", "numerical", {}).buckets == open.buckets
-    );
+    assert(open.supported && open.max_width == kernels::Guard::max_elements);
+    assert(space.rows.size() == std::size(workload));
+    for (const auto& launch : space.rows) {
+        const std::int64_t shape[] = {4, static_cast<std::int64_t>(launch.width)};
+        const auto guard = kernels::plan_kernel(spec, shape);
+        assert(guard.supported && guard.block == launch.block && guard.warps == launch.warps);
+        assert(launch.resources.shared_bytes <= target.limits.smem_per_cta);
+        assert(launch.resources.chunks == (launch.width + launch.block - 1) / launch.block);
+        assert(launch.resident_ctas > 0);
+        if (launch.width == 128257) {
+            assert(launch.resources.streaming && launch.resources.input_passes == 3);
+            assert(launch.resources.shared_bytes <= 2 * sizeof(float));
+        }
+    }
+
+    // One warp can update a long row without an inter-warp exchange:
+    // only the machine's fixed CTA reservation remains.
+    target.shared_bytes = target.limits.smem_per_sm = target.limits.smem_reservation;
+    target.limits.max_threads = 32;
+    constexpr std::int64_t wide[] = {4, 3, 4097};
+    constexpr std::int64_t mismatch[] = {4, 4097, 3};
+    for (auto backend : {Backend::Cuda, Backend::Triton}) {
+        KernelProgram norm{KernelFamily::RmsNorm, 2, {}, 1e-5, false, true};
+        norm.normalized_shape = {3, 4097};
+        assert(!kernels::plan_kernel(norm, backend, "fp32", "numerical", wide).supported);
+        assert(fit_launch(norm, backend, "fp32", "numerical", target, false, nullptr, {}, &space)
+                   .empty());
+        auto guard = kernels::plan_kernel(norm, backend, "fp32", "numerical", wide);
+        assert(guard.supported && guard.warps == 1 && guard.block < 3 * 4097);
+        assert(!kernels::plan_kernel(norm, backend, "fp32", "numerical", mismatch).supported);
+        assert(space.rows.size() == 1 && space.rows.front().width == 3 * 4097);
+        assert(space.rows.front().resources.shared_bytes == 0);
+        assert(space.rows.front().resources.input_passes == 2);
+    }
 }
 
 void

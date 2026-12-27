@@ -18,13 +18,16 @@ public:
         : scenarios_(scenarios) {}
 
     std::span<const transformation::LaunchSample>
-    for_family(kernels::KernelFamily family) {
-        const bool product = family == kernels::KernelFamily::Gemm;
-        auto& samples = product ? products_ : vectors_;
+    for_program(const kernels::KernelProgram& program) {
+        const bool product = program.family == kernels::KernelFamily::Gemm;
+        const std::size_t axes = program.normalized_shape.empty() ? program.dynamic_axes : 1;
+        // A shared input may feed reductions over different live suffixes.
+        // Cache each projection by rank, preserving the original dispatch key.
+        auto& samples = product ? products_ : axes == 1 ? vectors_ : suffixes_[axes];
         if (!samples) {
             samples.emplace().reserve(scenarios_.size());
             for (const auto& row : scenarios_)
-                if (const auto sample = row.launch_sample(product))
+                if (const auto sample = row.launch_sample(product, axes))
                     samples->push_back(*sample);
         }
         return *samples;
@@ -32,7 +35,9 @@ public:
 
 private:
     std::span<const transformation::Scenario> scenarios_;
-    std::optional<std::vector<transformation::LaunchSample>> products_, vectors_;
+    using Samples = std::optional<std::vector<transformation::LaunchSample>>;
+    Samples products_, vectors_;
+    std::map<std::size_t, Samples> suffixes_;
 };
 
 } // namespace
@@ -182,10 +187,11 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
                 machine,
                 false,
                 &adjustment,
-                samples.for_family(input.family),
+                samples.for_program(input),
                 &domain,
                 1,
-                &cache
+                &cache,
+                request.autograd
             );
             if (!reason.empty()) {
                 // A hardware miss must not turn a malformed SSA input into a valid fallback.

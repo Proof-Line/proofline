@@ -75,7 +75,8 @@ by its instances. No GPU synchronization is added to record hits.
   and shift, and matrix products or linear projections with optional bias
   and epilogue. Matrix launchers accept `[..., K]` against one shared
   rank-two factor: `[K]` yields `[N]` and `[B, T, K]` yields `[B, T, N]`.
-  A single-block row specialization has a width bound; the manifest records it.
+  A target-bound row can span several chunks in the same thread block.
+  The manifest distinguishes logical width from physical chunk size.
 - **Numerical** also admits division and elementary functions, including
   SiLU, GELU, exponentials and trigonometric operations. Compare against
   the original implementation at the requested precision and workload.
@@ -141,11 +142,54 @@ local, single-result expressions and eligible adjacent single-use bindings.
 A plain contiguous operand can broadcast over leading or trailing axes, e.g.
 a learned `[1,C,1,1]` scale on NCHW. The dispatcher checks the actual
 layout before launch and uses the reference for a mismatched domain.
-Inputs must have a common supported device and dtype; empty tensors,
-unsupported strides, active autograd inputs, unsupported backend capability
-and hook-sensitive module calls preserve their reference behavior. This is
-a forward-kernel backend: training with gradients uses PyTorch autograd.
-A portable transform can still apply on that path.
+Inputs must have a common supported device and dtype. Empty tensors,
+unsupported strides, missing backend capabilities and hook-sensitive
+module calls preserve their reference behavior. In inference mode, an
+active gradient request uses the reference path. Training can emit
+Triton forward and analytical backward kernels for eligible pointwise,
+softmax, RMSNorm and LayerNorm regions with equal-shape data operands.
+Matrix products and broadcast prefixes retain their PyTorch backward.
+
+### Follow a logical row through dispatch
+
+For example, consider these residual LayerNorm calls:
+
+```python
+F.layer_norm(x + y, x.shape[-1:], w, b)
+F.layer_norm(x + y, (3, 8195), w, b)
+```
+
+With a contiguous input of shape `(1, 3, 8195)`, the first expression
+produces three rows of width 8195. Its last dimension is live: a later
+call can use width 17 and a matching pair of affine vectors. The second
+expression produces one row of width 24585 and checks both trailing
+axes individually. A shape read such as `x.shape[-2:]` keeps both
+trailing dimensions live. When the expression uses `w.shape`, the
+observed affine rank selects how many trailing axes to normalize;
+the dispatcher checks those axes against the current parameters.
+A change to the affine rank runs the original call. Each decision records
+the literal `normalized_shape` or the live suffix rank `dynamic_axes`.
+When RMSNorm omits `eps`, the live path respects the switch from
+[storage-type epsilon through PyTorch 2.6](https://github.com/pytorch/pytorch/blob/v2.6.0/aten/src/ATen/native/layer_norm.cpp#L266-L276)
+to [FP32 computation-type epsilon in PyTorch 2.7](https://github.com/pytorch/pytorch/blob/v2.7.0/aten/src/ATen/native/layer_norm.cpp#L278-L287)
+for FP16, BF16 and FP32. An artifact replayed on the other side of that
+version boundary uses its original call.
+
+A target-bound `schedule.buckets` entry covers logical widths through
+its inclusive `limit`. The chosen `block` is the physical chunk size;
+`warps` describes its team. At width ≤ block the entire row stays
+resident. Otherwise that team makes repeated passes over masked chunks,
+recomputing the fused prefix. The forward cost model charges these reads
+and arithmetic on each pass and reads affine operands on the output pass.
+Inspect `schedule.row` (or `schedule.rows` for several observed widths)
+for the chunk count, input passes, scratch bytes and modeled residency.
+The complete tensor must still fit the launcher's signed indexing domain.
+An unbound, portable kernel query retains its 8192-element resident table.
+
+The [live replay](../tests/specialization/test_streaming_rows.py)
+constrains a target to one warp per block, checks both generated launch
+tables, and compares wide and short Triton paths against PyTorch, including
+gradients and a module hook installed after export.
 
 ## Selecting variants
 

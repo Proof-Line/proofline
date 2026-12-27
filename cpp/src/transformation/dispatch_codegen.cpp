@@ -48,9 +48,10 @@ struct Geometry {
 std::string
 tile_table(const DeviceSite& site, const Geometry& x) {
     const auto family = site.kernel.program.family;
-    std::string key = family == KernelFamily::Gemm        ? x.count + " // " + x.shape + "[-1]"
-                      : family == KernelFamily::Pointwise ? x.count
-                                                          : x.shape + "[-1]";
+    std::string key = family == KernelFamily::Gemm ? x.count + " // " + x.shape + "[-1]"
+                      : family == KernelFamily::Pointwise
+                          ? x.count
+                          : kernels::emission::row_width_expression(site.kernel.program, x.shape);
     // The target table is finite. Select at a miss, never on a warm launch.
     Strings bounds, tiles;
     for (const auto& [limit, block, warps] : site.guard.buckets) {
@@ -522,7 +523,8 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
         // A flattened reduction width determines the tile, not whether the
         // call is valid: (3, 8) and (4, 6) both span 24 elements. Compare
         // each normalized axis, including on values internal to a schedule.
-        std::string suffix = input.shape + "[-1:]";
+        const auto axes = program.dynamic_axes;
+        std::string suffix = input.shape + "[-" + to_string(axes) + ":]";
         if (!call.launch.suffix.empty())
             fail(call.launch.suffix + " != " + suffix, "width");
         if (!program.normalized_shape.empty()) {
@@ -537,9 +539,9 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
                     input.shape + "[-" + to_string(dimensions.size()) + ":] != " + suffix,
                     "width"
                 );
-        } else if (kernel.width && width(facts) != Number(*kernel.width))
+        } else if (kernel.width && width(facts, axes) != Number(*kernel.width))
             fail(input.shape + "[-1:] != (" + to_string(*kernel.width) + ",)", "width");
-        else if (const auto w = width(facts))
+        else if (const auto w = width(facts, axes))
             folded(x + ".width=" + to_string(*w));
 
         Strings irregular;
@@ -609,11 +611,16 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
             geometry["v" + i] = output;
         const std::size_t data_inputs = call.count() - program.affine_inputs();
         if (site.guard.max_width) {
-            const auto required = width(facts);
+            const auto required = width(facts, axes);
+            if (program.normalized_shape.empty() && !facts.rank && !kernel.rank)
+                fail(input.rank + " < " + to_string(axes), "width");
             if (!call.fixed_width && (!required || *required > site.guard.max_width)) {
-                if (!facts.rank && !kernel.rank)
-                    fail(input.rank + " == 0", "width");
-                fail(input.shape + "[-1] > " + to_string(site.guard.max_width), "width");
+                fail(
+                    kernels::emission::row_width_expression(program, input.shape)
+                        + " > "
+                        + to_string(site.guard.max_width),
+                    "width"
+                );
             }
             for (std::size_t n = data_inputs; n < call.count(); ++n) {
                 if (row_shape(call.facts[n].invariant, program.normalized_shape, true)
@@ -811,7 +818,9 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
                         + kernels::emission::launch_tile(
                             call.site().guard.buckets,
                             call.program.family == KernelFamily::Gemm ? "x0.numel() // x0.shape[-1]"
-                                                                      : "x0.numel()"
+                            : call.site().guard.max_width
+                                ? kernels::emission::row_width_expression(call.program, "x0.shape")
+                                : "x0.numel()"
                         )
                     );
                 observe(0, false);

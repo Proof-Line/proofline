@@ -21,6 +21,9 @@ import torch
 
 _pl_torch = torch
 _pl_Any = Any
+# PyTorch 2.7 moved RMSNorm's implicit epsilon from storage to opmath.
+# An exported module can run under a different PyTorch than its compiler.
+_RMS_OPMATH: bool = torch.__version__ >= "2.7"
 
 
 def _pl_execution_mode() -> bool:
@@ -186,6 +189,7 @@ class _Dispatch:
         normalized_shape: _Shape = (),
         weight: bool = False,
         autograd: bool = False,
+        dynamic_axes: int = 1,
     ) -> None:
         self.launcher: _Launcher = launcher
         self.backend: str = backend
@@ -198,6 +202,7 @@ class _Dispatch:
         self.autograd: bool = autograd
         self.affine_inputs: int = int(weight) + int(bias)
         self.normalized_shape: _Shape = normalized_shape
+        self.axes: int = len(normalized_shape) or dynamic_axes
         self.width: int = prod(normalized_shape) if normalized_shape else 0
         self.dtype: torch.dtype = dtype
         self.min_sm: int = min_sm
@@ -297,10 +302,17 @@ class _Dispatch:
                 return "index_width"
         else:
             if self.family != "pointwise":
-                shape: _Shape = self.normalized_shape or tuple(x.shape[-1:])
-                if not shape or x.shape[-len(shape) :] != shape:
+                shape: _Shape = x.shape[-self.axes :]
+                if len(shape) != self.axes or (
+                    self.normalized_shape and shape != self.normalized_shape
+                ):
                     return "width"
-                if (self.width or x.shape[-1]) > self.max_width:
+                # A physical stream can visit the whole indexable tensor.
+                # A portable resident table has a separate width ceiling.
+                if (
+                    self.max_width < self.max_elements
+                    and self._width(shape) > self.max_width
+                ):
                     return "width"
                 if self.affine_inputs and any(
                     param.shape != shape for param in args[-self.affine_inputs :]
@@ -313,6 +325,11 @@ class _Dispatch:
                 ):
                     return "broadcast"
         return None
+
+    def _width(self, shape: _Shape) -> int:
+        return self.width or (
+            shape[-1] if self.axes == 1 else prod(shape[-self.axes :])
+        )
 
     def _choose(self, shape: _Shape, size: int) -> tuple[str, _Tile | None]:
         """Apply the native plan's ordered domains; no speculative launches."""
@@ -329,7 +346,7 @@ class _Dispatch:
                 if self.family == "pointwise"
                 else size // shape[-1]
                 if self.family == "gemm"
-                else self.width or shape[-1]
+                else self._width(shape)
             )
             for maximum, block, warps in self.buckets:
                 if extent <= maximum:

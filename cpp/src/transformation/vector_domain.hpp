@@ -14,6 +14,8 @@ namespace proofline::transformation {
     const machine::Target& target,
     std::string_view& adjustment,
     std::size_t& candidates,
-    std::span<const LaunchSample> workload
+    std::span<const LaunchSample> workload,
+    std::string_view dtype,
+    bool training = false
 );
 } // namespace proofline::transformation

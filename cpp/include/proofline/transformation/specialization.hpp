@@ -24,6 +24,8 @@ struct Scenario {
     std::size_t output_columns{};
 
     [[nodiscard]] std::optional<LaunchSample> launch_sample(bool product) const;
+    [[nodiscard]] std::optional<LaunchSample>
+    launch_sample(bool product, std::size_t dynamic_axes) const;
 };
 
 enum class Specialize { Aot, Jit, Hybrid };

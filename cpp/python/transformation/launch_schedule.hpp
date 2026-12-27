@@ -39,6 +39,33 @@ launch_schedule(
     for (const auto& [limit, block, warps] : buckets)
         launches.append(py::dict("limit"_a = limit, "block"_a = block, "warps"_a = warps));
     out["buckets"] = std::move(launches);
+    if (!domain.rows.empty()) {
+        py::list rows;
+        for (const auto& row : domain.rows) {
+            const auto& demand = row.resources;
+            py::dict details(
+                "width"_a = row.width,
+                "block"_a = row.block,
+                "warps"_a = row.warps,
+                "chunks"_a = demand.chunks,
+                "streaming"_a = demand.streaming,
+                "input_passes"_a = demand.input_passes,
+                "shared_bytes"_a = demand.shared_bytes,
+                "estimated_registers_per_thread"_a = row.estimated_registers_per_thread
+            );
+            details["resident_ctas"] = row.resident_ctas ? py::cast(row.resident_ctas) : py::none();
+            if (row.row_count) {
+                details["row_count"] = row.row_count;
+                details["requested_bytes"] = row.requested_bytes;
+            }
+            if (domain.rows.size() == 1)
+                out["row"] = std::move(details);
+            else
+                rows.append(std::move(details));
+        }
+        if (!rows.empty())
+            out["rows"] = std::move(rows);
+    }
     if (schedule.columns)
         out["columns"] = schedule.columns;
     if (schedule.depth)

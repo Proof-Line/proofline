@@ -155,6 +155,32 @@ main() {
     const Portfolio dynamic_fused = plan_specializations(fused_gemm, {}, zero_overhead, &h100).front();
     assert(dynamic_fused.variants.empty() && !dynamic_fused.reason.empty());
 
+    // The full normalized suffix, not the last axis alone, determines
+    // whether each pass must read the residual inputs again. Compare the
+    // same work on two admissible Triton geometries, then replace the
+    // model with measured timings while preserving shape eligibility.
+    const machine::Target physical =
+        machine::launch_target(proofline::resources::builtin_constraints("h100"), "fp32");
+    KernelSpec layer{"layernorm", "triton", "fp32", "numerical", {"add"}, {}, {8, 1024}};
+    layer.data_inputs = 2;
+    layer.affine_inputs = 2;
+    layer.vector_buckets = {{proofline::kernels::Guard::max_elements, 8192, 8}};
+    KernelSpec streamed = layer;
+    streamed.vector_buckets = {{proofline::kernels::Guard::max_elements, 2048, 8}};
+    const std::array geometries{layer, streamed};
+    std::array rows{Scenario{{4096, 8, 1024}, 1., 10000.}};
+    const std::optional<LaunchSample> folded = rows.front().launch_sample(false, 2);
+    assert(folded && folded->m == 4096 && folded->k == 8192);
+    assert(!rows.front().launch_sample(false, 4));
+    const std::vector<Portfolio> modeled =
+        plan_fitted_specializations(geometries, rows, zero_overhead, physical);
+    assert(modeled[0].reason.empty() && modeled[1].reason.empty());
+    assert(*modeled[0].expected_us < *modeled[1].expected_us);
+    rows.front().kernel_us = 100.;
+    const std::vector<Portfolio> observed =
+        plan_fitted_specializations(geometries, rows, zero_overhead, physical);
+    assert(observed[0].expected_us == 100. && observed[1].expected_us == 100.);
+
     // Standalone RMSNorm and Softmax fuse multi-step reductions even when ops is empty.
     for (const char* family : {"rmsnorm", "softmax"}) {
         const std::array norm_spec{KernelSpec{family, "triton", "fp16", "algebraic", {}}};

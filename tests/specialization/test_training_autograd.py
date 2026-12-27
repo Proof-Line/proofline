@@ -557,6 +557,118 @@ def test_source_optimize_training_triton(tmp_dir: Path):
     assert any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]), row
 
 
+def test_streamed_training_dispatch(tmp_dir: Path):
+    from proofline import compile_constraints
+    from proofline._native import engine, specialization
+
+    # A single physical warp must replay the prefix without keeping the
+    # whole row live. The same dynamic executable also handles short rows.
+    target = compile_constraints("h100", config={
+        "catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 32}}}
+    })
+    for name, suffix, weight, bias in (
+        ("layernorm", [3, 2731], True, True),
+        ("rmsnorm", [], False, True),
+        ("softmax", [], False, False),
+    ):
+        sample = specialization.Scenario(
+            [3, *(suffix or [16384])], reference_us=100.0, kernel_us=1.0,
+        )
+        work = engine.Workload([sample], 0., 0., 1, 1, 1)
+        op = emission.KernelProgram(
+            name, 2 + weight + bias, [("add", [0, 1], None)],
+            epsilon=None if name == "softmax" else 1e-5,
+            weight=weight, bias=bias, normalized_shape=suffix,
+        )
+        compiled = engine.Engine(target).compile(
+            [(name, op, 0)], [work], "triton", "fp32", "numerical", "aot", True, True
+        )
+        decision, = compiled.decisions
+        row = decision.schedule["row"]
+        assert row["streaming"] and row["chunks"] > 1 and row["warps"] == 1, row
+        path = tmp_dir / f"streamed_{name}.py"
+        path.write_text(compiled.source, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location(path.stem, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        dispatch = getattr(mod, f"dispatch_{name}")
+        def miss():
+            raise AssertionError(mod.proofline_dispatch_stats())
+        for dims in ([suffix] if suffix else [[37], [16384], [8193]]):
+            args = [torch.randn((3, *dims), requires_grad=True) for _ in range(2)]
+            if name != "softmax":
+                args.append(torch.randn(dims, requires_grad=True))
+            if name == "layernorm":
+                args.append(torch.randn(dims, requires_grad=True))
+            x = args[0] + args[1]
+            if name == "layernorm":
+                reference = F.layer_norm(x, dims, *args[2:], 1e-5)
+            elif name == "rmsnorm":
+                reference = F.rms_norm(x, dims, args[2], 1e-5)
+            else:
+                reference = F.softmax(x, dim=-1)
+            actual = dispatch(miss, *args)
+            dy = torch.randn_like(actual)
+            torch.testing.assert_close(actual, reference, rtol=3e-5, atol=2e-5)
+            torch.testing.assert_close(
+                torch.autograd.grad(actual, args, dy), torch.autograd.grad(reference, args, dy),
+                rtol=3e-5, atol=2e-5,
+            )
+            state = mod.proofline_dispatch_stats()[name]
+            assert state["last"].startswith("triton_interpreter:autograd:"), state
+
+
+def test_source_streamed_training_suffix(tmp_dir: Path):
+    # The last axis alone is short enough to look resident. The actual row
+    # spans both normalized axes, including when a warm call changes shape.
+    import runpy
+    from proofline import compile_constraints
+
+    target = compile_constraints("h100", config={
+        "catalogs": {"architectures": {"sm90": {"max_threads_per_cta": 32}}}
+    })
+    folder = tmp_dir / "stream_source"
+    folder.mkdir()
+    src = folder / "network.py"
+    src.write_text(
+        "import torch\n"
+        "import torch.nn.functional as F\n"
+        "class ResidualNorm(torch.nn.Module):\n"
+        "    def forward(self, x, residual, weight):\n"
+        "        return F.rms_norm(x + residual, x.shape[-2:], weight, 1e-5)\n",
+        encoding="utf-8",
+    )
+    out = tmp_dir / "stream_export"
+    report = compile_files(
+        src, stage="optimize", entry="ResidualNorm", constraints=target,
+        inputs={"x": [2, "M", "N"], "residual": [2, "M", "N"], "weight": ["M", "N"]},
+        backend="triton", training=True, semantics="numerical", objective="memory",
+        dispatch="static", instrument_dispatch=True, emit_source=out,
+    )
+    region, = report["deployment"]["device_regions"]
+    choices = report["optimization"]["functions"][0]["gpu_choices"]
+    choice = next(c for c in choices if c["id"] in region["choice_ids"])
+    fused = next(alt for alt in choice["alternatives"] if alt["name"] == "fuse")
+    buckets = fused["launches"][0]["schedule"]["buckets"]
+    ns = runpy.run_path(str(out / "network.py"))
+    layer = ns["ResidualNorm"]().train()
+    for dims in ((1, 37), (2731, 3), (1, 37)):
+        x, y = [torch.randn((2, *dims), requires_grad=True) for _ in range(2)]
+        w = torch.randn(dims, requires_grad=True)
+        reference = F.rms_norm(x + y, dims, w, 1e-5)
+        actual = layer(x, y, w)
+        dy = torch.randn_like(reference)
+        torch.testing.assert_close(actual, reference, rtol=3e-5, atol=2e-5)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, (x, y, w), dy),
+            torch.autograd.grad(reference, (x, y, w), dy),
+            rtol=3e-5, atol=2e-5,
+        )
+        bucket = next(b for b in buckets if b["limit"] >= w.numel())
+        stats, = ns["_proofline_gpu"].proofline_dispatch_stats().values()
+        assert stats["last"] == f"triton_interpreter:autograd:{bucket['block']}x1", stats
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     test_all_pointwise_ops()
@@ -564,6 +676,8 @@ if __name__ == "__main__":
     test_finite_difference_gradcheck()
     test_lower_regions_training_ffn(root)
     test_source_optimize_training_triton(root)
+    test_streamed_training_dispatch(root)
+    test_source_streamed_training_suffix(root)
     print("ALL_AUTOGRAD_INTERPRET_TESTS_PASSED")
 '''
 

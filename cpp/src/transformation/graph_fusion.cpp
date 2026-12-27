@@ -324,15 +324,13 @@ class Partition {
     bool
     valid(const KernelProgram& program, Id first, std::string_view dtype) const {
         const auto dims = kernel_shape(operand_type(terms_, first), program);
-        return dims
-               && kernels::kernel_requirements(
-                      program,
-                      options_.backend,
-                      dtype,
-                      contract(options_.numerics),
-                      *dims
-               )
-                      .supported;
+        if (!dims)
+            return false;
+        const auto policy = contract(options_.numerics);
+        if (!has_launch_limits(options_.for_dtype(dtype).target))
+            return kernels::plan_kernel(program, options_.backend, dtype, policy, *dims).supported;
+        return kernels::kernel_requirements(program, options_.backend, dtype, policy, *dims)
+            .supported;
     }
 
     std::optional<Program>

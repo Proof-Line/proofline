@@ -435,7 +435,7 @@ def test_architecture_can_supply_an_omitted_device_vendor(tmp_path: Path) -> Non
     assert report["deployment"]["device_regions"]
 
 
-def _cuda_grid(tmp_path: Path) -> Any:
+def _cuda_grid(tmp_path: Path, *, expected_shared: int = 0) -> Any:
     # Drive the actual emitted grid right up to the driver boundary.
     scope: Record = runpy.run_path(str(tmp_path / "export/net.py"))
     runtime: Any = scope["_proofline_gpu"]
@@ -449,7 +449,9 @@ def _cuda_grid(tmp_path: Path) -> Any:
         threads: int,
         *,
         tile: int = 0,
+        shared_bytes: int = 0,
     ) -> tuple[int, int, int]:
+        assert shared_bytes == expected_shared
         return grid, threads, tile
 
     runtime._cuda_run = capture
@@ -503,7 +505,10 @@ def test_cuda_launch_threads_follow_the_configured_architecture(
         report: Record = _publish(
             tmp_path, expression=expression, backend="cuda", dispatch="static"
         )
-    model: Any = _cuda_grid(tmp_path)
+    row_bytes: int = (
+        _fusion(report)["cost"]["scratch"] if "softmax" in expression else 0
+    )
+    model: Any = _cuda_grid(tmp_path, expected_shared=row_bytes)
     grid, threads, tile = model(torch.empty(256, 1024), torch.empty(1024, 64))
     assert 0 < threads <= cap
     (launch,) = _fusion(report)["launches"]
@@ -518,12 +523,13 @@ def test_cuda_launch_threads_follow_the_configured_architecture(
         assert grid * threads == 256 * 1024
 
 
-@pytest.mark.parametrize("width", [960, 961, "N"])
-def test_cuda_softmax_accounts_for_both_reduction_buffers(
+@pytest.mark.parametrize("width", [128, 960, 961, 1025, "N"])
+def test_cuda_softmax_streams_past_the_resident_row_limit(
     tmp_path: Path, width: int | str
 ) -> None:
-    # 5 KiB per SM, minus a 1 KiB reservation and two 32-float partials,
-    # leaves room for exactly 960 floats. The final bucket is non-dyadic.
+    # The CTA reservation leaves 4 KiB usable. A 1025-element FP32
+    # row cannot fit even without partials, but a chunk can. Verify both
+    # sides of the old 960-float cutoff in the same constrained machine.
     report: Record = _publish(
         tmp_path,
         expression="torch.softmax(x + x, dim=-1)",
@@ -532,12 +538,23 @@ def test_cuda_softmax_accounts_for_both_reduction_buffers(
         dispatch="multiversion" if width == "N" else "static",
         profile={"smem_per_sm_kb": 5},
     )
-    assert bool(report["deployment"]["device_regions"]) == (width != 961)
-    if width == "N":
-        (companion,) = (tmp_path / "export").glob("_proofline_gpu*.py")
-        helper: str = companion.read_text(encoding="utf-8")
-        assert "shape[-1] > 960:" in helper
-        assert "shared_bytes=width * 4" in helper
+    assert report["deployment"]["device_regions"]
+    candidate: Record = _fusion(report)
+    schedule: Record = candidate["launches"][0]["schedule"]
+    assert schedule["buckets"][-1]["limit"] >= 128256
+    if isinstance(width, int):
+        row: Record = schedule["row"]
+        assert row["width"] == width
+        assert row["streaming"] == (width > row["block"])
+        assert row["chunks"] == (width + row["block"] - 1) // row["block"]
+        assert row["shared_bytes"] == candidate["cost"]["scratch"] <= 4096
+        if width == 1025:
+            assert row["streaming"] and row["input_passes"] > 1
+        if width == 128:
+            assert not row["streaming"] and row["input_passes"] == 1
+            # x + x reuses a single loaded value. One load and one
+            # store per element; the resident row avoids a second read.
+            assert row["requested_bytes"] == 256 * width * 4 * 2
 
 
 @pytest.mark.parametrize("rows", [257, "M"])
@@ -605,7 +622,7 @@ def test_late_cuda_transpose_keeps_tile_inside_resource_budget(
     assert "a[tx][y]" in helper
 
 
-def test_triton_keeps_a_whole_row_in_one_warp_when_shared_storage_is_reserved(
+def test_triton_uses_one_warp_when_shared_storage_is_reserved(
     tmp_path: Path,
 ) -> None:
     report: Record = _publish(
@@ -622,7 +639,8 @@ def test_triton_keeps_a_whole_row_in_one_warp_when_shared_storage_is_reserved(
     assert all(bucket["warps"] == 1 for bucket in schedule["buckets"])
     assert candidate["cost"]["scratch"] == 0
     (region,) = report["deployment"]["device_regions"]
-    assert any(fact.endswith(".tile=1024x1") for fact in region["folded"])
+    block: int = schedule["row"]["block"]
+    assert any(fact.endswith(f".tile={block}x1") for fact in region["folded"])
 
 
 def test_dynamic_buckets_run_within_the_same_physical_budget(tmp_path: Path) -> None:

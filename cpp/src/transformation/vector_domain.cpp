@@ -63,21 +63,43 @@ derive_vectors(
     const machine::Target& target,
     std::string_view& adjustment,
     std::size_t& candidates,
-    std::span<const LaunchSample> workload
+    std::span<const LaunchSample> workload,
+    std::string_view dtype,
+    bool training
 ) {
     const auto width = program.width().value_or(0);
-    auto domain = kernels::vector_domain::derive(
-        launch_limits(target),
-        target.sms,
-        program.family,
-        backend,
-        row_count(workload, width)
-    );
+    const occupancy::Limits limits = launch_limits(target);
+    kernels::vector_domain::Domain domain;
+    if (program.family == kernels::KernelFamily::Pointwise) {
+        domain = kernels::vector_domain::derive(limits, target.sms, program.family, backend, 0);
+    } else {
+        std::vector<std::size_t> observations;
+        if (width)
+            observations.push_back(width);
+        else
+            for (const auto& sample : workload)
+                if (sample.k && sample.weight > 0.)
+                    observations.push_back(sample.k);
+        const std::size_t element = kernels::emitted_element_bytes(dtype);
+        const double window = target.sms && element
+                                  ? target.bandwidth * target.dram_seconds / target.sms / element
+                                  : 0.;
+        domain = kernels::vector_domain::derive_rows(
+            limits,
+            target.sms,
+            program,
+            backend,
+            row_count(workload, width),
+            observations,
+            window,
+            training
+        );
+    }
     candidates = domain.candidates;
     if (domain.buckets.empty())
         return "Target lacks workgroup capacity for the generated vector launch";
     if (width > std::size_t(std::get<0>(domain.buckets.back())))
-        return "Reduction row exceeds target shared memory";
+        return "Reduction row exceeds the generated index range";
     adjustment = domain.adjustment;
     program.vector_buckets = std::move(domain.buckets);
     return {};
