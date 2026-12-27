@@ -360,6 +360,7 @@ def _describe_domain(
             target.canonical_format(q.dtype)
         ),
         "priced": domain.feasible if legacy else info["priced"],
+        "price_bounds": info["price_bounds"],
         "panels": None if legacy else info["panels"],
         "windows": None if legacy else info["windows"],
         "max_stages": None if legacy else info["max_stages"],

@@ -533,7 +533,8 @@ price(
     const double bandwidth = l.bandwidth;
     const Work work = stage_work(p, m, d, g, tile, iterations, parts, model);
     const double compute = l.compute / (work.wave * l.tail);
-    const double dram = work.main_dram / bandwidth, l2 = work.main_l2 / p.l2_rate;
+    const double dram = std::max(work.main_dram / bandwidth, l.sequential_loads);
+    const double l2 = work.main_l2 / p.l2_rate;
     const bool split = tile.strategy.kind == Kind::split;
     const double reduction = std::max(
         {work.reduce_flops / m.alu_rate,

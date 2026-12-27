@@ -28,6 +28,7 @@ struct GemmTarget {
     std::string triton_restriction{};
     bool matrix_instruction = true;
     std::string cuda_restriction{};
+    double l2_latency = -1.; // seconds; negative means use the device memory estimate
 };
 
 struct BankPolicy {
@@ -98,6 +99,7 @@ struct GemmDomainInfo {
     GemmSize max_stages{}, max_warps{}, max_split_k{};
     std::size_t priced{};             // actual score evaluations after exact dominance
     std::string unavailable_reason{}; // backend eligibility; Triton advisory for the model
+    std::size_t price_bounds{};       // optimistic costs for entire intervals, not points
 };
 
 struct GemmSlice {

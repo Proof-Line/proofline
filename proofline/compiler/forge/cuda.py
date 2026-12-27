@@ -73,6 +73,88 @@ def _portable_fma(
         raise ValueError(f"CUDA FMA epilogue requires one of {sorted(operations)}")
     expression: str = " ".join(operations[op] for op in names)
     bias: str = "const scalar* bias, " if "bias" in names else ""
+    # A rectangular thread grid keeps a warp's B references contiguous.
+    # Require exact factors: padding the grid would change the priced number
+    # of accumulators and could leave outputs without an owner.
+    columns: int = min(32, bn)
+    rows: int = threads // columns
+    rectangular: bool = threads % columns == 0 and bm % rows == 0 and bn % columns == 0
+    grid: str = ""
+    if rectangular:
+        grid = f"""
+    constexpr int COLS = {columns}, ROWS = {rows};
+    constexpr int RM = BM / ROWS, RN = BN / COLS;"""
+        index: str = "(tid / COLS + j / RN * ROWS) * BN + tid % COLS + j % RN * COLS"
+        product: str = """
+            float a[RM], b[RN];
+            #pragma unroll
+            for (int i = 0; i < RM; ++i)
+                a[i] = decode(left[(tid / COLS + i * ROWS) * STRIP + k]);
+            #pragma unroll
+            for (int j = 0; j < RN; ++j)
+                b[j] = decode(right[k * BN + tid % COLS + j * COLS]);
+            #pragma unroll
+            for (int i = 0; i < RM; ++i) {
+                #pragma unroll
+                for (int j = 0; j < RN; ++j)
+                    acc[i * RN + j] = fmaf(a[i], b[j], acc[i * RN + j]);
+            }"""
+    else:
+        index = "tid + j * THREADS"
+        product = """
+            #pragma unroll
+            for (int j = 0; j < ITEMS; ++j) {
+                // Inactive slots may read a duplicate; only owners store.
+                const int index = (tid + j * THREADS) % (BM * BN);
+                float a = decode(left[(index / BN) * STRIP + k]);
+                float b = decode(right[k * BN + index % BN]);
+                acc[j] = fmaf(a, b, acc[j]);
+            }"""
+
+    # Use four-element transfers only for whole rounds of both panels.
+    # Vector alignment is a property of the actual views, not their dtypes.
+    strip: int = bk * stages
+    packed: bool = (
+        strip % 4 == 0
+        and bn % 4 == 0
+        and bm * strip % (4 * threads) == 0
+        and bn * strip % (4 * threads) == 0
+    )
+    packet: str = "uint4" if dtype == "fp32" else "uint2"
+    if packed:
+        grid += f"\n    using Packet = {packet};"
+    fast: str = (
+        """
+        if (row0 <= M - BM && col0 <= N - BN && start <= K - STRIP
+            && K % 4 == 0 && N % 4 == 0
+            && (unsigned long long)A % sizeof(Packet) == 0
+            && (unsigned long long)B % sizeof(Packet) == 0) {
+            #pragma unroll 2
+            for (int v = tid; v < BM * STRIP / 4; v += THREADS) {
+                const int i = v * 4;
+                const long long row = (long long)row0 + i / STRIP;
+                reinterpret_cast<Packet*>(left)[v] =
+                    *reinterpret_cast<const Packet*>(A + row * K + start + i % STRIP);
+            }
+            #pragma unroll 2
+            for (int v = tid; v < STRIP * BN / 4; v += THREADS) {
+                const int i = v * 4;
+                const long long k = start + i / BN;
+                reinterpret_cast<Packet*>(right)[v] =
+                    *reinterpret_cast<const Packet*>(B + k * N + col0 + i % BN);
+            }
+        } else"""
+        if packed
+        else ""
+    )
+    # Hide latency with independent loads on long scalar strips. On shorter
+    # panels bound the live addresses, especially in the packed tail path.
+    copy_unroll: str = ""
+    if packed:
+        copy_unroll = "#pragma unroll 1"
+    elif strip * max(bm, bn) < 8 * threads:
+        copy_unroll = "#pragma unroll 2"
+    k_unroll: int = 8 if bm * bn < threads else 4
     return f"""
 // Contiguous [batch,M,K] x [batch,K,N]. Each CTA owns one output tile.
 // Load all stages of a K strip before reusing its shared storage.
@@ -82,8 +164,8 @@ __device__ __forceinline__ scalar encode(float x) {{ {encode} }}
 extern "C" {declaration}(
     const scalar* A, const scalar* B, {bias}scalar* C, int M, int N, int K) {{
     constexpr int BM = {bm}, BN = {bn}, BK = {bk}, STAGES = {stages}, THREADS = {threads};
-    constexpr int PITCH = BK, ITEMS = (BM * BN + THREADS - 1) / THREADS;
-    extern __shared__ scalar panels[];
+    constexpr int STRIP = BK * STAGES, ITEMS = (BM * BN + THREADS - 1) / THREADS;
+    extern __shared__ __align__(16) scalar panels[];{grid}
     const int tid = threadIdx.x;
     const int rows = (M - 1) / BM + 1, cols = (N - 1) / BN + 1;
     const long long tiles = (long long)rows * cols;
@@ -98,40 +180,35 @@ extern "C" {declaration}(
     B += batch * K * N;
     C += batch * M * N;
     float acc[ITEMS] = {{}};
-    for (long long start = 0; start < K; start += BK * STAGES) {{
-        for (int i = tid; i < STAGES * (BM + BN) * BK; i += THREADS) {{
-            const int axis = i / BK % (BM + BN), kk = i % BK;
-            const long long k = start + (i / BK / (BM + BN)) * BK + kk;
-            scalar x = 0;
-            if (axis < BM) {{
-                const long long row = row0 + axis;
-                if (row < M && k < K) x = A[row * K + k];
-            }} else {{
-                const int col = col0 + (axis - BM);
-                if (col < N && k < K) x = B[k * N + col];
+    scalar* left = panels;
+    scalar* right = panels + BM * STRIP;
+    for (long long start = 0; start < K; start += STRIP) {{
+        {fast} {{
+            {copy_unroll}
+            for (int i = tid; i < BM * STRIP; i += THREADS) {{
+                const long long row = (long long)row0 + i / STRIP;
+                const long long k = start + i % STRIP;
+                left[i] = row < M && k < K ? A[row * K + k] : scalar{{}};
             }}
-            panels[(i / BK) * PITCH + kk] = x;
+            {copy_unroll}
+            for (int i = tid; i < STRIP * BN; i += THREADS) {{
+                const long long k = start + i / BN;
+                const long long col = (long long)col0 + i % BN;
+                right[i] = k < K && col < N ? B[k * N + col] : scalar{{}};
+            }}
         }}
         __syncthreads();
-        for (int s = 0; s < STAGES && start + s * BK < K; ++s) {{
-            const scalar* tile = panels + s * (BM + BN) * PITCH;
-            #pragma unroll
-            for (int j = 0; j < ITEMS; ++j) {{
-                const int index = tid + j * THREADS;
-                if (index >= BM * BN) continue;
-                const scalar* a = tile + (index / BN) * PITCH;
-                const scalar* b = tile + (BM + index % BN) * PITCH;
-                for (int k = 0; k < BK; ++k)
-                    acc[j] = fmaf(decode(a[k]), decode(b[k]), acc[j]);
-            }}
+        // Both operands are zero beyond K, so the trip count is static.
+        #pragma unroll {k_unroll}
+        for (int k = 0; k < STRIP; ++k) {{{product}
         }}
         __syncthreads();
     }}
     #pragma unroll
     for (int j = 0; j < ITEMS; ++j) {{
-        const int index = tid + j * THREADS;
-        const long long row = row0 + index / BN;
-        const int col = col0 + index % BN;
+        const int index = {index};
+        const long long row = (long long)row0 + index / BN;
+        const long long col = (long long)col0 + index % BN;
         if (index < BM * BN && row < M && col < N) {{
             float value = acc[j];
             {expression}

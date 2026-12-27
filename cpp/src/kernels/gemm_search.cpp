@@ -117,11 +117,157 @@ struct Pricing {
     const Reduction& r;
     const std::vector<Count> frontier;
 
+    [[nodiscard]] double
+    strip_wait(Count resident, Count depth) const {
+        // Every strip has a cooperative load, a join, and a reuse
+        // barrier. Independent CTAs overlap; consecutive strips of
+        // the same CTA cannot overlap their memory round trips.
+        const auto& machine = family.target.machine;
+        const double hit = family.target.l2_latency;
+        const double latency = hit < 0. ? machine.dram_latency
+                                        : std::lerp(machine.dram_latency, hit, grid.reuse.ratio);
+        const Count rounds = ceil_div(ceil_div(grid.ctas, machine.sms), resident);
+        return latency * rounds * ceil_div(r.iterations, depth);
+    }
+
+    [[nodiscard]] schedule::gemm::Launch
+    launch(const ProductWindow& bounds, const Strategy& s) const {
+        const auto& machine = family.target.machine;
+        const Count w = s.warps, depth = s.stages;
+        const double shared = bounds.shared_bytes(depth);
+        const auto allocation = occupancy::evaluate(
+            machine.limits,
+            {bounds.registers, w * machine.limits.warp_size, shared}
+        );
+        auto rates = schedule::gemm::launch(
+            family.work,
+            machine,
+            family.domain,
+            block,
+            tile,
+            s,
+            grid,
+            r.iterations,
+            allocation,
+            shared,
+            bounds.tmem_bytes
+        );
+        if (family.q.backend == GemmBackend::Cuda) {
+            rates.sequential_loads = strip_wait(rates.resident, depth);
+            // A flat team rounds the number of accumulator slots up
+            // to a whole iteration of every lane in the CTA.
+            const double lanes = w * machine.limits.warp_size;
+            const double items = double(block.m) * block.n / lanes;
+            rates.compute *= std::ceil(items) / items;
+        }
+        return rates;
+    }
+
+    [[nodiscard]] schedule::Candidate
+    cost(const Strategy& s, const schedule::gemm::Launch& rates) const {
+        return schedule::gemm::price(
+            family.work,
+            family.target.machine,
+            family.domain,
+            grid,
+            {block.m, block.n, tile.k, s},
+            r.iterations,
+            r.parts,
+            rates
+        );
+    }
+
+    // One scalar CUDA strip has one output owner. Its signature is fixed
+    // by this block, so keep only the best strip across all K and teams.
+    void
+    strip(Count w, const ProductWindow& bounds, std::optional<schedule::gemm::Winner>& best) const {
+        using schedule::Candidate;
+        using schedule::gemm::Winner;
+        auto& out = selection.plan.ranking;
+        auto& stats = selection.plan.domain;
+        const auto& limits = family.target.machine.limits;
+        const auto& ranking = family.policy.ranking;
+        const bool raw = !family.q.top_k && !selection.certificate;
+        const auto price = [&](Count depth) {
+            const Strategy s{Kind::data, 1, w, depth, 1., 1.};
+            ++stats.priced;
+            return cost(s, launch(bounds, s));
+        };
+        const auto record = [&](Count depth, bool first, Count count) {
+            out.feasible += count;
+            stats.windows += first;
+            stats.max_warps = std::max(stats.max_warps, w);
+            stats.max_stages = std::max(stats.max_stages, depth);
+            stats.max_split_k = 1;
+        };
+        const auto submit = [&](const Candidate& row, std::size_t index) {
+            if (family.q.top_k) {
+                if (!best || schedule::gemm::better(row, best->row, ranking))
+                    best = Winner{row, index};
+            } else {
+                selection.add(row, 0);
+            }
+        };
+        if (raw || !family.derived_stages()) {
+            family.stages(Kind::data, bounds, r.iterations, [&](Count depth, bool first) {
+                record(depth, first, 1);
+                submit(price(depth), out.feasible);
+            });
+            return;
+        }
+        const Count last = std::min(bounds.max_stages, r.iterations);
+        const auto base = out.feasible;
+        record(last, true, last);
+        if (best && last > 1) {
+            // Even an ideal strip cannot have more residency than the
+            // smallest strip, greater bandwidth than the target or fewer
+            // sequential round trips than the largest strip. This price
+            // is only a lower bound; it never becomes a recommendation.
+            const Strategy first{Kind::data, 1, w, 1, 1., 1.};
+            auto ideal = launch(bounds, first);
+            ideal.sequential_loads = strip_wait(ideal.resident, last);
+            ideal.bandwidth = std::max(ideal.bandwidth, family.target.machine.bandwidth);
+            ++stats.price_bounds;
+            if (!schedule::gemm::better(cost(first, ideal), best->row, ranking))
+                return;
+        }
+        const bool latency = selection.certificate || contains(ranking, schedule::Metric::latency);
+        selection::select_strips(
+            limits,
+            bounds,
+            last,
+            latency,
+            selection.certificate,
+            price,
+            [&](Candidate first, Candidate final) {
+                if (best && !schedule::gemm::better(final, best->row, ranking))
+                    return;
+                // Keep the first optimum, even when a launch floor or a
+                // quantized bandwidth makes many depths tie.
+                if (first.latency_us == final.latency_us || !latency) {
+                    submit(first, base + first.tile.strategy.stages);
+                    return;
+                }
+                Count lo = first.tile.strategy.stages, hi = final.tile.strategy.stages;
+                while (hi - lo > 1) {
+                    const Count mid = lo + (hi - lo) / 2;
+                    const auto probe = price(mid);
+                    if (probe.latency_us == final.latency_us) {
+                        hi = mid;
+                        final = probe;
+                    } else {
+                        lo = mid;
+                    }
+                }
+                submit(final, base + hi);
+            }
+        );
+    }
+
     void
     team(Kind mode, Count w, const ProductWindow& bounds) const {
         auto& out = selection.plan.ranking;
         auto& stats = selection.plan.domain;
-        const auto& machine = family.target.machine;
         const bool split = mode == Kind::split;
         const bool dense = split && family.policy.derived.split_k;
         const bool reduce = family.q.top_k > 0;
@@ -159,27 +305,8 @@ struct Pricing {
 
             if (saturated)
                 return;
-            const double shared = bounds.shared_bytes(depth);
-            const auto allocation = occupancy::evaluate(
-                machine.limits,
-                {bounds.registers, w * machine.limits.warp_size, shared}
-            );
-            Strategy s = family.q.backend == GemmBackend::Cuda
-                             ? Strategy{mode, 1, w, depth, 1., 1.}
-                             : strategy(family.target, family.policy, mode, 1, w, depth);
-            const auto rates = schedule::gemm::launch(
-                family.work,
-                machine,
-                family.domain,
-                block,
-                tile,
-                s,
-                grid,
-                r.iterations,
-                allocation,
-                shared,
-                bounds.tmem_bytes
-            );
+            Strategy s = strategy(family.target, family.policy, mode, 1, w, depth);
+            const auto rates = launch(bounds, s);
             // Beyond the last issue transition, full bandwidth and
             // declining residency jointly dominate every deeper stage.
             // All their splits already exist at this depth.
@@ -191,16 +318,7 @@ struct Pricing {
             const auto price = [&](Count factor) {
                 s.split = factor;
                 ++stats.priced;
-                return schedule::gemm::price(
-                    family.work,
-                    machine,
-                    family.domain,
-                    grid,
-                    {block.m, block.n, tile.k, s},
-                    r.iterations,
-                    r.parts,
-                    rates
-                );
+                return cost(s, rates);
             };
             if (!split) {
                 selection.add(price(1), reduce ? ordinal + 1 : 0);
@@ -253,6 +371,7 @@ Family::enumerate(GemmPlan& plan, selection::Certificate* certificate) const {
         const auto ordinary = teams(block, Kind::data);
         const auto grouped =
             enabled(Kind::specialized) ? teams(block, Kind::specialized) : std::vector<Count>{};
+        std::optional<schedule::gemm::Winner> strip;
         for (const InnerTile& tile : inner) {
             if (tile.k + tile.padding > max_k) {
                 if (policy.derived.block_k && tile.k > max_k)
@@ -289,12 +408,18 @@ Family::enumerate(GemmPlan& plan, selection::Certificate* certificate) const {
                     if (!derives_teams(mode) && !legal_team(block, mode, w))
                         continue;
                     const ProductWindow bounds = window(panel, w, mode);
-                    if (bounds.max_stages)
+                    if (!bounds.max_stages)
+                        continue;
+                    if (q.backend == GemmBackend::Cuda)
+                        pricing.strip(w, bounds, strip);
+                    else
                         pricing.team(mode, w, bounds);
                 }
             }
             plan.domain.panels += out.feasible != before;
         }
+        if (strip)
+            sink.add(strip->row, strip->index);
     });
     out.attempted = out.feasible;
     out.selected = out.feasible;
@@ -463,7 +588,9 @@ GemmPlanner::cuda_audit(Count k) const {
     const auto degree =
         layout::bank_conflicts({warp, cols, width, cols, width}, layout::Axis::column, banks, {})
             .degree;
-    return {k, "DENSE", 0, width, degree, degree};
+    const auto contiguous =
+        layout::bank_conflicts({1, warp, width, warp, width}, layout::Axis::row, banks, {}).degree;
+    return {k, "ROW_MAJOR", 0, width, degree, contiguous};
 }
 
 schedule::Gemm

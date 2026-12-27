@@ -149,6 +149,55 @@ private:
     std::array<std::size_t, 256> slots_{};
 };
 
+// Invert SMEM at the current residency to jump directly to its final
+// strip. At fixed residency, more panels cover more memory latency and
+// require fewer sequential loads. All other ranking metrics are constant.
+// Latency therefore decreases monotonically on [first, final], and each
+// certificate predicate can change truth at most once in this interval.
+inline void
+select_strips(
+    const occupancy::Limits& limits,
+    const ProductWindow& bounds,
+    GemmSize last,
+    bool latency,
+    const Certificate* certificate,
+    const auto& price,
+    const auto& select
+) {
+    for (GemmSize begin = 1; begin <= last;) {
+        Candidate first = price(begin);
+        const auto bytes = occupancy::shared_capacity(limits, first.resident_ctas);
+        const auto end = bounds.shared_bytes(last) <= bytes
+                             ? last
+                             : std::max(begin, static_cast<GemmSize>(bytes / bounds.stage_bytes));
+        const Candidate final = !latency || end == begin ? first : price(end);
+        if (certificate) {
+            while (certificate->signature(first) != certificate->signature(final)) {
+                const auto active = certificate->signature(first);
+                Candidate left = first, right = final;
+                GemmSize lo = first.tile.strategy.stages, hi = end;
+                while (hi - lo > 1) {
+                    const GemmSize mid = lo + (hi - lo) / 2;
+                    const auto probe = price(mid);
+                    if (certificate->signature(probe) == active) {
+                        left = probe;
+                        lo = mid;
+                    } else {
+                        right = probe;
+                        hi = mid;
+                    }
+                }
+                select(first, left);
+                first = right;
+            }
+        }
+        select(first, final);
+        if (end == last)
+            break;
+        begin = end + 1;
+    }
+}
+
 // Keep just the displayed signatures and the best alternative per mode.
 // The worst score can only improve, so a displaced signature need not be
 // remembered unless a later launch for it actually crosses that threshold.

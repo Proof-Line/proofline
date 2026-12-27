@@ -148,7 +148,8 @@ gemm_target(
         std::move(restriction),
         instruction.eligibility == resources::Eligibility::Native
             || instruction.eligibility == resources::Eligibility::Dequantize,
-        std::move(cuda_restriction)
+        std::move(cuda_restriction),
+        arch.est_l2_latency_ns * 1e-9
     };
 }
 

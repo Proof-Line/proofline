@@ -27,7 +27,7 @@ def test_cuda_fma_inverts_physical_storage_independently_of_traffic(price: int) 
             }
         },
     )
-    args: dict[str, Any] = dict(device=target, dtype="fp32", backend="cuda")
+    args: dict[str, Any] = {"device": target, "dtype": "fp32", "backend": "cuda"}
     report: dict[str, Any] = solve_gemm_schedule(
         128, 128, 1024, inspect=(16, 16, 16, 3), **args
     )
@@ -77,7 +77,7 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
     batch, m, n, k = 3, 77, 137, 231
     # Fixed pipeline depth, derived geometry. The last three-stage strip
     # has a partial K panel; neither output dimension divides its tile.
-    with use_config({"catalogs": {"schedules": {"gemm": {"async_stages": [3]}}}}):
+    with use_config({"catalogs": {"schedules": {"gemm": {"sync_stages": [3]}}}}):
         result: dict[str, Any] = synthesize_kernel_scaffold(
             "gemm",
             target,
@@ -111,6 +111,54 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
     assert f"THREADS = {threads}" in code
     assert "cudaTriggerProgrammaticLaunchCompletion" in code
 
+    _execute_strip(result, target)
+
+
+@pytest.mark.parametrize("dtype", ["fp32", "bf16", "fp16"])
+@pytest.mark.parametrize(
+    ("m", "n", "k", "offset"), [(32, 128, 32, 0), (32, 128, 32, 1), (31, 127, 35, 0)]
+)
+def test_packet_views_and_microtile_epilogue(
+    dtype: str, m: int, n: int, k: int, offset: int
+) -> None:
+    target: ConstraintIR = _narrow(128)
+    result: dict[str, Any] = synthesize_kernel_scaffold(
+        "gemm",
+        target,
+        dtype=dtype,
+        backend="cuda",
+        max_regs_per_thread=67,
+        batch=2,
+        m=m,
+        n=n,
+        k=k,
+        epilogue_ops=["bias", "relu"],
+        config_overrides={
+            "BLOCK_M": 16,
+            "BLOCK_N": 64,
+            "BLOCK_K": 16,
+            "num_warps": 4,
+            "num_stages": 2,
+        },
+    )
+    assert result["override_in_domain"]
+    assert "using Packet" in result["code"]
+    _execute_strip(result, target, offset=offset, bias_relu=True)
+
+
+def _execute_strip(
+    result: dict[str, Any],
+    target: ConstraintIR,
+    *,
+    offset: int = 0,
+    bias_relu: bool = False,
+) -> None:
+    code: str = result["code"]
+    abi: dict[str, Any] = result["cuda"]
+    threads: int = abi["threads"]
+    shared: int = abi["dynamic_shared_bytes"]
+    dtype: str = result["dtype"]
+    batch, m, n, k = (result["problem"][key] for key in ("batch", "M", "N", "K"))
     torch = pytest.importorskip("torch")
     nvrtc = pytest.importorskip("cuda.bindings.nvrtc")
     try:
@@ -136,16 +184,22 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
     image: bytearray = _cuda_image(code, 10 * major + minor, storage, 0)
     driver = _cuda_driver()
     left = (
-        (torch.arange(batch * m * k, device="cuda") % 7 - 3)
+        (torch.arange(batch * m * k + offset, device="cuda") % 7 - 3)
+        .to(storage)[offset:]
         .reshape(batch, m, k)
-        .to(storage)
     )
     right = (
-        (torch.arange(batch * k * n, device="cuda") % 5 - 2)
+        (torch.arange(batch * k * n + offset, device="cuda") % 5 - 2)
+        .to(storage)[offset:]
         .reshape(batch, k, n)
-        .to(storage)
     )
     output = left.new_empty((batch, m, n))
+    expected = left.float() @ right.float()
+    inputs: list[int] = [left.data_ptr(), right.data_ptr()]
+    if bias_relu:
+        bias = (torch.arange(n, device="cuda") % 11 - 5).to(storage)
+        inputs.append(bias.data_ptr())
+        expected = (expected + bias.float()).relu()
     module = _cuda_value(driver.cuModuleLoadData(image), "load module")
     try:
         fn = _cuda_value(
@@ -160,8 +214,8 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
         assert regs <= result["maxnreg"] == 64
         assert target.evaluate_launch(threads, regs, shared)["feasible"]
         params = (
-            (left.data_ptr(), right.data_ptr(), output.data_ptr(), m, n, k),
-            (ctypes.c_void_p,) * 3 + (ctypes.c_int,) * 3,
+            (*inputs, output.data_ptr(), m, n, k),
+            (ctypes.c_void_p,) * (len(inputs) + 1) + (ctypes.c_int,) * 3,
         )
         stream = driver.CUstream(torch.cuda.current_stream().cuda_stream)
         _cuda_value(
@@ -170,9 +224,7 @@ def test_narrow_cuda_team_and_staged_tail(threads: int, dtype: str) -> None:
             ),
             "launch CUDA starter",
         )
-        torch.testing.assert_close(
-            output, (left.float() @ right.float()).to(storage), rtol=0, atol=0
-        )
+        torch.testing.assert_close(output, expected.to(storage), rtol=0, atol=0)
     finally:
         _cuda_value(driver.cuModuleUnload(module), "unload CUDA starter")
 

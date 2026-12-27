@@ -286,13 +286,18 @@ def enumerate_gemm(
     info["instruction_family"] = mma
     facts: Report = constraints.architecture_facts()
     info["stage_axis"] = (
-        "async_stages" if facts["has_cp_async"] or facts["has_tma"] else "sync_stages"
+        "async_stages"
+        if backend != "cuda" and (facts["has_cp_async"] or facts["has_tma"])
+        else "sync_stages"
     )
     if backend == "triton":
         # Bank repair describes a possible staged layout. Triton itself
         # chooses the layout; its actual panel has no explicit row padding.
         for audit in audits.values():
             audit["scope"] = "analytical_alternative"
+    elif backend == "cuda":
+        for audit in audits.values():
+            audit["scope"] = "right_operand_warp"
     rows, failures, histogram, attempted, feasible, selected, baseline = result
     weights: float = (
         batch

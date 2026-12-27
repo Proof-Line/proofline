@@ -144,6 +144,7 @@ domain_info(const GemmDomainInfo& d) {
         "unavailable_reason"_a =
             d.unavailable_reason.empty() ? py::none() : py::cast(d.unavailable_reason),
         "priced"_a = d.priced,
+        "price_bounds"_a = d.price_bounds,
         "panels"_a = d.panels,
         "windows"_a = d.windows,
         "max_stages"_a = d.max_stages,
@@ -203,7 +204,7 @@ evaluate_plan(const GemmPlanner& planner, const GemmRequest& request, bool expla
             "simulated_vec_bytes"_a = audit.vector_bytes,
             "unswizzled_col_conflict_way"_a = audit.before,
             "repaired_col_conflict_way"_a = audit.after,
-            "xor_swizzle_conflict_free"_a = audit.mode != "DENSE" && audit.after == 1,
+            "xor_swizzle_conflict_free"_a = audit.mode != "ROW_MAJOR" && audit.after == 1,
             "evidence"_a = "DERIVED"
         );
     };

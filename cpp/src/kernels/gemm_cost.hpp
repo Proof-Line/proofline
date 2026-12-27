@@ -27,6 +27,7 @@ struct Launch {
     double bandwidth;
     double compute;
     double tail;
+    double sequential_loads{}; // seconds along a synchronous strip dependency chain
 };
 
 struct Winner {

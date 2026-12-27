@@ -136,7 +136,7 @@ struct Family {
 
     [[nodiscard]] bool
     async() const {
-        return target.async_copy || target.tma;
+        return q.backend != GemmBackend::Cuda && (target.async_copy || target.tma);
     }
 
     [[nodiscard]] bool

@@ -53,6 +53,58 @@ def _binary_axis(size: int, grain: int) -> list[int]:
     ]
 
 
+def test_fma_strip_residency_intervals_preserve_all_output_owners() -> None:
+    # A three-warp team is legal here but not for Triton's binary mapping.
+    # Use a conflicting traffic quote and a nonstandard block register pool.
+    env: ConstraintIR = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {
+                "formats": {"fp32": {"storage_bytes": 1}},
+                "architectures": {
+                    "sm90": {
+                        "max_smem_per_cta_kb": 2,
+                        "max_threads_per_cta": 96,
+                        "max_regs_per_cta_hw": 4096,
+                    }
+                },
+            }
+        },
+    )
+    policy: GemmPolicy = resolve_policy("gemm", GemmPolicy)
+    m, n, k = 13, 23, 67
+    expected: set[Tile] = set()
+    for bm, bn, bk in product(*(_binary_axis(axis, 1) for axis in (m, n, k))):
+        for w in range(1, ceil(bm * bn / 32) + 1):
+            registers: int = policy.base_registers + ceil(bm * bn / (w * 32))
+            for depth in range(1, ceil(k / bk) + 1):
+                shared: int = (bm + bn) * bk * 4 * depth
+                result = occupancy.evaluate(env.limits, registers, w * 32, shared)
+                if not result[14] and result[3] <= 65:
+                    expected.add(Tile(bm, bn, bk, w, depth, 1, _DATA))
+    planner: GemmPlanner = prepare_gemm_planner(env, "fp32", policy)
+    domain: GemmDomain = planner.feasibility(m, n, k, 1, 65, 0.0, 0.0, None, "cuda")
+    assert len(domain) == len(expected)
+    assert {_tile(domain.candidate(i)[0]) for i in range(len(domain))} == expected
+    assert {tile.warps for tile in expected} == {1, 2, 3}
+    request: GemmRequest = GemmRequest(m, n, k, 1, 65, 1, True, True, True, False, "cuda")
+    result_rows, _, _, _, _, info = planner.solve(request)
+    assert result_rows[3] == result_rows[4] == len(expected)
+    # The launch floor ties several output grids on time and occupancy.
+    # The default ranking additionally prefers the better-filled wave.
+    full: GemmRequest = GemmRequest(m, n, k, 1, 65, 0, True, True, True, False, "cuda")
+    all_rows: list[dict[str, Any]] = planner.solve(full)[0][0]
+    best: dict[str, Any] = min(
+        all_rows,
+        key=lambda row: (row["_raw_est_us"], -row["_raw_occ_pct"], -row["wave_efficiency"]),
+    )
+    assert result_rows[0][0] == best
+    assert domain.witness is not None
+    witness = domain.points()[domain.witness]
+    assert (witness[0], witness[3]) == (best["_raw_est_us"], best["_raw_occ_pct"])
+    assert 0 < info["priced"] < len(expected) and info["price_bounds"] > 0
+
+
 def _forward(
     target: ConstraintIR,
     shape: Shape,

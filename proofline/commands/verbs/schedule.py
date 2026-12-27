@@ -174,9 +174,10 @@ def _print_gemm_domain(domain: dict[str, Any]) -> None:
         "explicit grid replay" if domain["source"] == "explicit_grid"
         else f"{domain['panels']} panels, {domain['windows']} nonempty stage windows"
     )
+    bounds: str = f" | interval bounds={domain['price_bounds']}" if domain["price_bounds"] else ""
     print(
         f"  Domain [{domain['policy']}/{domain['backend']}]: {scope} "
-        f"| priced={domain['priced']} | explicit axes: {explicit or 'none'}"
+        f"| priced={domain['priced']}{bounds} | explicit axes: {explicit or 'none'}"
     )
     if domain["backend"] == "cuda" and domain["unavailable_reason"]:
         print(f"  CUDA unavailable: {domain['unavailable_reason']}")
