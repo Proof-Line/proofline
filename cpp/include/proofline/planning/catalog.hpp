@@ -15,6 +15,16 @@ namespace proofline::planning::deployment {
 [[nodiscard]] Policy builtin_policy();
 [[nodiscard]] inference::Coefficients builtin_costs(const ModelShape& model);
 [[nodiscard]] Encoding builtin_encoding(std::string_view format);
+[[nodiscard]] Encoding
+builtin_encoding(const resources::ConstraintIR& target, std::string_view format = {});
+[[nodiscard]] double builtin_reserve_gib();
+[[nodiscard]] LaunchPlan builtin_launch(
+    const ModelShape& shape,
+    const resources::ResourceProfile& target,
+    const Scenario& scenario,
+    const Offer& primary,
+    const Recommendation& plan
+);
 [[nodiscard]] Study builtin_study(std::string_view model, Scenario scenario = builtin_scenario());
 [[nodiscard]] Offer
 builtin_offer(std::string_view device, std::string_view format, Count devices = 1);

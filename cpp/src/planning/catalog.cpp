@@ -1,5 +1,6 @@
 #include "proofline/planning/catalog.hpp"
 #include "proofline/resources/catalog.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -65,8 +66,29 @@ tariff(std::string_view device) {
     return lookup(prices, resources::builtin_target_key(device), "tariff").hourly_usd;
 }
 
-[[nodiscard]] LaunchPlan
-launch(
+[[nodiscard]] Encoding
+convention(const FormatRecord& f) {
+    return {
+        std::string(f.name),
+        std::string(f.cache_format),
+        std::string(f.capability),
+        f.weight_only,
+        f.activation_bytes,
+        f.group_metadata_bytes,
+        f.sparse_metadata_bytes,
+        f.unpack_cost,
+        f.sparse_capable
+    };
+}
+} // namespace
+
+double
+builtin_reserve_gib() {
+    return serving_reserve;
+}
+
+LaunchPlan
+builtin_launch(
     const ModelShape& shape,
     const resources::ResourceProfile& target,
     const Scenario& scenario,
@@ -109,7 +131,6 @@ launch(
     }
     return plan_launch(launch_target, policy, launch_sizing(plan), tiers);
 }
-} // namespace
 
 std::vector<std::string_view>
 builtin_models() {
@@ -155,18 +176,18 @@ builtin_encoding(std::string_view format) {
     const auto& aliases = resources::builtin_formats().aliases;
     if (const auto it = aliases.find(format); it != aliases.end())
         format = it->second;
-    const auto& f = lookup(formats, format, "format");
-    return {
-        std::string(f.name),
-        std::string(f.cache_format),
-        std::string(f.capability),
-        f.weight_only,
-        f.activation_bytes,
-        f.group_metadata_bytes,
-        f.sparse_metadata_bytes,
-        f.unpack_cost,
-        f.sparse_capable
-    };
+    return convention(lookup(formats, format, "format"));
+}
+
+Encoding
+builtin_encoding(const resources::ConstraintIR& target, std::string_view format) {
+    const std::string key = target.canonical_format(format.empty() ? quant : format);
+    const auto it = std::ranges::lower_bound(formats, key, {}, &FormatRecord::name);
+    Encoding result =
+        convention(it != std::end(formats) && it->name == key ? *it : default_encoding);
+    result.format = key;
+    result.bind_layout(target);
+    return result;
 }
 
 Study
@@ -235,7 +256,7 @@ fit(const resources::ResourceProfile& target,
         sweep.push_back(encoding.offer(target, devices, primary.hourly_usd, serving_reserve));
     }
     Recommendation plan = study.fit(primary, sweep, comparisons);
-    LaunchPlan sizing = launch(shape, target, scenario, primary, plan);
+    LaunchPlan sizing = builtin_launch(shape, target, scenario, primary, plan);
     return {std::move(plan), std::move(sizing)};
 }
 } // namespace proofline::planning::deployment
