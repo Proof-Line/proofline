@@ -285,6 +285,47 @@ def test_one_live_trace_replays_storage_layouts_per_target_in_order() -> None:
     assert small["Q_fused_MB"] * 4 == original["Q_fused_MB"]
 
 
+@pytest.mark.parametrize("reuse_spelling", [False, True])
+def test_tensor_names_and_device_rate_aliases_have_separate_owners(
+    reuse_spelling: bool,
+) -> None:
+    import torch
+
+    from examples.physical.model import Projection
+
+    # The target can remove or reassign a public alias. Neither operation
+    # changes the meaning of the tensor type saved by the PyTorch tracer.
+    formats: Record = {"fp32": {"aliases": ["lab32"]}}
+    if reuse_spelling:
+        formats["bf16"] = {"aliases": ["float32", "bfloat16"]}
+    ir: pl.ConstraintIR = pl.compile_constraints(
+        "h100", config={"catalogs": {"formats": formats}}
+    )
+    engine: pl.Engine = pl.Engine(ir, dtype="lab32")
+    with pl.use_config(engine.config):
+        assert pl.format_spec(torch.float32) == pl.FORMATS["fp32"]
+        assert pl.format_spec("float32") == (
+            pl.FORMATS["bf16"] if reuse_spelling else None
+        )
+    study: pl.CapturedProgram = engine.capture(
+        Projection(), "x=2048,2048;weight=2048,2048"
+    )
+    expected: float = (2 * 2048**3 + 2048**2) / ir.profile.peak_flops("fp32")
+    assert study.bounds.dtype == "float32"
+    assert study.estimate().estimate.floor == pytest.approx(expected)
+    assert study.bounds.estimate(engine.device, phase="forward").floor == pytest.approx(
+        expected
+    )
+    tensor = torch.empty(2048, 2048, device="meta")
+    plan: Record = pl.optimize_module(
+        Projection(), (tensor, tensor.clone()), gpu=ir, dtype="lab32", depth="kernel"
+    )
+    assert plan["inter_kernel_boundary_analysis"]["dtype"] == "fp32"
+    assert plan["bounds_summary_us"]["T_abs_floor_fwd_us_raw"] == pytest.approx(
+        expected * 1e6
+    )
+
+
 def test_module_optimizer_uses_the_same_detached_domain_as_the_direct_query() -> None:
     import torch
 
@@ -293,7 +334,7 @@ def test_module_optimizer_uses_the_same_detached_domain_as_the_direct_query() ->
     overlay: Record = {
         "catalogs": {
             "architectures": {"sm90": {"max_smem_per_cta_kb": 16}},
-            "formats": {"fp32": {"aliases": ["local_float", "float32"]}},
+            "formats": {"fp32": {"aliases": ["local_float"]}},
         }
     }
     ir: pl.ConstraintIR = pl.compile_constraints("h100", config=overlay)

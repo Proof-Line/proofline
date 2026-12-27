@@ -26,20 +26,15 @@ from proofline.serving.quantization import QUANTIZATION, QuantizationPolicy
 
 def parse_dtype(dtype: Any) -> torch.dtype:
     """Trace the configured execution format, keeping storage cost separate."""
-    from proofline.hardware.formats import NumericFormat, format_spec
+    from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
 
     if dtype is None:
         return torch.float32
-    spec: NumericFormat | None = format_spec(dtype)
-    if spec is not None:
-        return {
-            "fp16": torch.float16,
-            "bf16": torch.bfloat16,
-            "fp32": torch.float32,
-            "fp64": torch.float64,
-        }[spec.trace_dtype]
     if isinstance(dtype, torch.dtype):
         return dtype
+    spec: NumericFormat | None = format_spec(dtype)
+    if spec is not None:
+        return getattr(torch, TRACE_TYPES[spec.trace_dtype])
     raise ValueError(f"Unsupported dtype={dtype!r}")
 
 

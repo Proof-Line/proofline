@@ -1,7 +1,8 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
 from proofline.graph.ir import OpNode
+from proofline.hardware.memory_tier import MemoryTier
 
 class Phase:
     FORWARD: ClassVar[Phase]
@@ -10,10 +11,29 @@ class Phase:
     PERSISTENT_FORWARD: ClassVar[Phase]
     PERSISTENT_TRAIN: ClassVar[Phase]
 
+class CacheRegime:
+    COLD: ClassVar[CacheRegime]
+    WARM: ClassVar[CacheRegime]
+
 class Machine:
     def __init__(
-        self, throughput: float, bandwidth: float, step_seconds: float, dispatch_seconds: float
+        self,
+        throughput: float,
+        bandwidth: float,
+        step_seconds: float,
+        dispatch_seconds: float,
+        memory_tiers: Sequence[MemoryTier | Mapping[str, object]] | None = ...,
+        cache_regime: CacheRegime | str | None = ...,
+        allow_peer_bypass: bool = ...,
     ) -> None: ...
+
+class TierEstimate:
+    level_name: str
+    compulsory_bytes: float
+    hk_bytes: float
+    traffic_bytes: float
+    bandwidth_bps: float
+    seconds: float
 
 class Estimate:
     forward_work: float
@@ -35,6 +55,8 @@ class Estimate:
     tiled_seconds: float
     serial_seconds: float
     preferred_recomputations: int
+    tiers: list[TierEstimate]
+    binding_tier: str
 
 class Plan:
     def __init__(
@@ -46,6 +68,9 @@ class Plan:
         weight_scale: float = ...,
         activation_scale: float = ...,
         parameter_reads: Sequence[float] = ...,
+        diff_inputs: float | None = ...,
+        trainable_parameters: float | None = ...,
+        diff_outputs: float | None = ...,
     ) -> None: ...
     def evaluate(self, machine: Machine, phase: Phase) -> Estimate: ...
     def sweep(self, machines: Sequence[Machine], phase: Phase) -> list[Estimate]: ...

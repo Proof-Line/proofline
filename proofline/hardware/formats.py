@@ -21,6 +21,15 @@ if TYPE_CHECKING:
 
 _RATE_FIELDS = ("F", "F_fp32", "F_tf32", "F_fp8", "F_fp4", "F_int8", "F_sfu")
 _FLAGS = ("supports_bf16", "supports_fp8", "supports_fp4")
+# A captured tensor has a concrete framework type. Its printed name is
+# independent of the spellings a target accepts in a user request.
+TRACE_TYPES: dict[str, str] = {
+    "fp16": "float16",
+    "bf16": "bfloat16",
+    "fp32": "float32",
+    "fp64": "float64",
+}
+_TRACE_KEYS: dict[str, str] = {name: key for key, name in TRACE_TYPES.items()}
 _MULTIPLIERS = (
     "fp16_accum_multiplier",
     "sfu_approx_multiplier",
@@ -99,7 +108,7 @@ def _decode(name: str, row: Mapping[str, Any]) -> NumericFormat:
     size: float = _positive(row.get("storage_bytes"), "storage_bytes")
     act: float = _positive(row.get("activation_bytes", size), "activation_bytes")
     trace: str = row.get("trace_dtype", "fp16")
-    if trace not in ("fp16", "fp32", "fp64", "bf16"):
+    if not isinstance(trace, str) or trace not in TRACE_TYPES:
         raise ValueError(f"unsupported trace_dtype: {trace!r}")
     packed: bool = row.get("packed", "trace_dtype" not in row)
     sparse: bool = row.get("sparse", True)
@@ -116,8 +125,18 @@ def _decode(name: str, row: Mapping[str, Any]) -> NumericFormat:
 FORMATS: Catalog[NumericFormat] = Catalog("formats", _decode)
 
 
+def trace_format(dtype: str) -> str:
+    """Translate a framework tensor name, never a caller's format alias."""
+    name: str = dtype.strip().lower().removeprefix("torch.")
+    return _TRACE_KEYS.get(name, name)
+
+
 def _token(dtype: Any) -> str:
-    return "bf16" if dtype is None else str(dtype).strip().lower().removeprefix("torch.")
+    if dtype is None:
+        return "bf16"
+    if isinstance(dtype, str):
+        return dtype.strip().lower().removeprefix("torch.")
+    return trace_format(str(dtype))
 
 
 def _aliases() -> dict[str, NumericFormat]:

@@ -202,7 +202,9 @@ def canonicalize_dag(
     if dag.notes.get("is_canonical"):
         return dag
     g: GPU = device or default_gpu()
-    b_elem = int(max(1, math.ceil(dtype_bytes(dag.dtype))))
+    # Rewriting uses the trace's concrete element width. Storage projection
+    # belongs to the target-dependent cost pass that follows.
+    b_elem: int = dag.notes.get("trace_width") or max(1, math.ceil(dtype_bytes(dag.dtype)))
     policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
     projection: Projection = canonical_nodes(
         dag.nodes, g, b_elem, policy, region=capture_dag(dag),

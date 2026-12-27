@@ -70,6 +70,7 @@ class CompiledDAG:
     _plan: kernel.Plan = field(repr=False)
     _sram_ratio: float = field(repr=False)
     _config: Configuration = field(repr=False)
+    _format_key: str | None = field(default=None, repr=False)
 
     def _machine(
         self,
@@ -101,13 +102,13 @@ class CompiledDAG:
 
         if type(device) is GPU:
             profile = device.resource_profile()
-            throughput = profile.peak_flops(_dtype_key(self.dtype))
+            throughput = profile.peak_flops(self._format_key or _dtype_key(self.dtype))
             bandwidth = profile.bandwidth()
             step_s = profile.graph_seconds()
             dispatch_s = profile.eager_seconds()
         else:
             # Custom hardware adapters can implement the public rate protocol directly.
-            throughput = device.peak_flops(self.dtype)
+            throughput = device.peak_flops(self._format_key or self.dtype)
             bandwidth = device.BW
             step_s = device.tau_graph
             dispatch_s = device.eager_tau
@@ -148,7 +149,9 @@ class CompiledDAG:
 
     def estimate_for(self, engine: Engine, phase: Phase) -> analysis.Analysis:
         """Bind the compiled graph and its thresholds to a pinned native target."""
-        return engine.analyze(self._plan, self.dtype, _PHASES[phase], self._sram_ratio)
+        return engine.analyze(
+            self._plan, self._format_key or self.dtype, _PHASES[phase], self._sram_ratio
+        )
 
     def evaluate(
         self,
@@ -360,6 +363,9 @@ def compile_dag(dag: ComputeDAG | CompleteTrace) -> CompiledDAG:
         plan,
         float(config.settings("graph")["sram_binding_ratio"]),
         config,
+        # Preserve the display dtype, but select rates by the original
+        # storage key even if the device has renamed that tensor type.
+        layout.key if layout is not None else None,
     )
 
 

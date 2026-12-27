@@ -94,8 +94,8 @@ from proofline.compiler.plans.topology import _validate_and_topo_sort_dag
 from proofline.config import effective_settings
 from proofline.graph.autodiff_bounds import ComputeDAG, evaluate_dag_bounds
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU, _dtype_key, parse_device_spec
-from proofline.hardware.formats import NumericFormat, format_spec
+from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.formats import NumericFormat, format_spec, trace_format
 
 
 def analyze_inter_kernel_boundaries(
@@ -136,15 +136,16 @@ def analyze_inter_kernel_boundaries(
         raise ValueError(f"Unsupported dtype={dtype!r} for megakernel analysis")
     dt_key: str = spec.name
 
-    # Enforce strict dtype consistency with `dag.dtype` so byte counts and compute peaks never mix precisions!
+    # Torch captures record the actual tensor type, whereas a hand-built
+    # DAG can name any format from the target's catalog.
     if dag.dtype is not None and str(dag.dtype).strip():
-        dag_dt_norm = str(dag.dtype).strip().lower().removeprefix("torch.")
-        if format_spec(dag_dt_norm) is None:
+        dag_format: str = trace_format(str(dag.dtype)) if "trace_width" in dag.notes else dag.dtype
+        dag_spec: NumericFormat | None = format_spec(dag_format)
+        if dag_spec is None:
             raise ValueError(f"Unsupported dag.dtype={dag.dtype!r} in ComputeDAG")
-        dag_dt_key = _dtype_key(dag_dt_norm)
-        if dag_dt_key != dt_key:
+        if dag_spec.name != dt_key:
             raise ValueError(
-                f"dtype mismatch between ComputeDAG (dag.dtype={dag.dtype!r} -> {dag_dt_key!r}) "
+                f"dtype mismatch between ComputeDAG (dag.dtype={dag.dtype!r} -> {dag_spec.name!r}) "
                 f"and requested dtype={dtype!r} ({dt_key!r}); rebuild DAG in target dtype"
             )
 
