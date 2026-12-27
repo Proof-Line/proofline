@@ -199,8 +199,33 @@ def test_terminal_identifies_the_shortfall_on_the_requested_slice(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     main(
-        "schedule gemm --gpu h100 --backend triton --dtype bf16 --m 64 --n 128 --k 65536 "
-        "--inspect 16 16 16 2 --inspect-split-k 3 --max-workspace-bytes 98303 --top-k 1".split()
+        [
+            "schedule",
+            "gemm",
+            "--gpu",
+            "h100",
+            "--backend",
+            "triton",
+            "--dtype",
+            "bf16",
+            "--m",
+            "64",
+            "--n",
+            "128",
+            "--k",
+            "65536",
+            "--inspect",
+            "16",
+            "16",
+            "16",
+            "2",
+            "--inspect-split-k",
+            "3",
+            "--max-workspace-bytes",
+            "98303",
+            "--top-k",
+            "1",
+        ]
     )
     text: str = capsys.readouterr().out
     assert "Partial storage: 98304 B, split upper bound=2" in text
