@@ -52,6 +52,51 @@ def _gemm_configs(
     return selected[: TUNING["default"].autotune_limit] or [dict(best["triton_config"])]
 
 
+def _split_reduction(
+    launch: str, split: int, limit: int | None, has_epilogue: bool
+) -> str:
+    """Keep the live partial planes within the bound, including on larger inputs."""
+    allocate: str = (
+        f"torch.empty(({split}, batch, M, N), device=a.device, dtype=torch.float32)"
+    )
+    if limit is None:
+        return f"    c = {allocate}\n{launch}    c = c.sum(dim=0)\n"
+    # Each output cell needs one FP32 value from each owner. Finish the
+    # entire K reduction before reusing a slice; the K assignment is fixed.
+    cells: int = limit // (split * 4)
+    if not cells:
+        return (
+            '    raise ValueError("The edited Split-K cannot fit one FP32 '
+            'partial per owner within the workspace limit")\n'
+        )
+    # An edited epilogue may need a full FP32 row (e.g. quantization).
+    # Defer that program until all output rectangles have been assembled.
+    dtype: str = "torch.float32" if has_epilogue else "a.dtype"
+    return f"""    def reduce_block(a, b, c):
+        batch, M, K = a.shape
+        N = b.shape[-1]
+{indent(launch, "    ")}        return c.sum(dim=0)
+
+    # The planned shape runs in one grid. A larger live output reuses
+    # the same storage across batches, then row and column rectangles.
+    cells = {cells}
+    if batch * M * N <= cells:
+        c = reduce_block(a, b, {allocate})
+    else:
+        cols = min(N, cells)
+        rows = min(M, cells // cols)
+        samples = min(batch, cells // (rows * cols))
+        scratch = torch.empty({split} * samples * rows * cols, device=a.device, dtype=torch.float32)
+        c = torch.empty((batch, M, N), device=a.device, dtype={dtype})
+        for i in range(0, batch, samples):
+            for j in range(0, M, rows):
+                for h in range(0, N, cols):
+                    out = c[i:i+samples, j:j+rows, h:h+cols]
+                    planes = scratch[:{split} * out.numel()].view({split}, *out.shape)
+                    out.copy_(reduce_block(a[i:i+samples, j:j+rows], b[i:i+samples, :, h:h+cols], planes))
+"""
+
+
 def _render_gemm_triton(
     m: int,
     n: int,
@@ -64,6 +109,7 @@ def _render_gemm_triton(
     *,
     cap: ArchCapability,
     sm_count: int,
+    workspace_limit_bytes: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     ov = dict(config_overrides or {})
@@ -174,13 +220,10 @@ def _render_gemm_triton(
     if split > 1:
         # One FP32 plane per round-robin K partition. All planes are
         # overwritten on each trial; no atomics or reset hook is necessary.
-        allocate = f"torch.empty(({split}, batch, M, N), device=a.device, dtype=torch.float32)"
-        steps.append("    c = c.sum(dim=0)")
         steps.extend("    " + lowering[op][1] for op in operations)
         steps.append("    return c.to(a.dtype).reshape(*batch_shape, M, N)")
     else:
         ep_lines.extend("    " + lowering[op][0] for op in operations)
-        allocate = "torch.empty((batch, M, N), device=a.device, dtype=a.dtype)"
         steps.append("    return c.reshape(*batch_shape, M, N)")
 
     # Persistent and ordinary grids assign the same linear work indices.
@@ -229,6 +272,18 @@ def _render_gemm_triton(
         "    tl.store(c_ptrs, acc.to(c_ptr.dtype.element_ty), mask=c_mask)\n"
     )
     grid_kind: str = "Persistent " if persistent else ""
+    launch: str = (
+        f"    grid = lambda meta: ({work},)\n"
+        "    proofline_gemm_kernel[grid](\n"
+        f"        a, b, c, {bias_args}M, N, K, batch, a.stride(0), b.stride(0),\n"
+        "        a.stride(1), a.stride(2), b.stride(1), b.stride(2), c.stride(-2), c.stride(-1),\n"
+        f"{sfu_arg}"
+        "    )\n"
+    )
+    if split > 1:
+        launch = _split_reduction(launch, split, workspace_limit_bytes, bool(operations))
+    else:
+        launch = "    c = torch.empty((batch, M, N), device=a.device, dtype=a.dtype)\n" + launch
     return (
         f'"""Proofline Forge {grid_kind}GEMM scaffold ({m}x{n}x{k}, {dtype} | arch={arch} | split_k={split} | swizzle={swizzle_comment} | fp32_accum={fp32_accum}{ws_tag}{q_tag}{sfu_tag})."""\n'
         "import math\n"
@@ -262,11 +317,5 @@ def _render_gemm_triton(
         "    a = a.expand(*batch_shape, M, K).reshape(batch, M, K)\n"
         "    b = b.expand(*batch_shape, K, N).reshape(batch, K, N)\n"
         f"{bias_setup}"
-        f"    c = {allocate}\n"
-        f"    grid = lambda meta: ({work},)\n"
-        "    proofline_gemm_kernel[grid](\n"
-        f"        a, b, c, {bias_args}M, N, K, batch, a.stride(0), b.stride(0),\n"
-        "        a.stride(1), a.stride(2), b.stride(1), b.stride(2), c.stride(-2), c.stride(-1),\n"
-        f"{sfu_arg}"
-        "    )\n" + "\n".join(steps) + "\n" + wrapper
+        f"{launch}" + "\n".join(steps) + "\n" + wrapper
     )

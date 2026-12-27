@@ -405,11 +405,13 @@ def synthesize_kernel_scaffold(
         code = _render_gemm_triton(
             m_i, n_i, k_i, target.canonical_format(str(dtype)), bs, report["narrowed_autotune_configs"], ep_ops, include_launch_wrapper,
             cap=cap, sm_count=dev.sm_count, config_overrides=config_overrides,
+            workspace_limit_bytes=sched["domain"]["workspace_limit_bytes"],
         )
     elif family == "attention":
         code = _render_attention_triton(
             sched["problem"], bs, include_launch_wrapper, maxnreg=cap_regs,
             config_overrides=config_overrides,
+            workspace_limit_bytes=sched["domain"]["workspace_limit_bytes"],
         )
     elif family == "reduction":
         code = _render_reduction_triton(op_kind, hd, bs, include_launch_wrapper, maxnreg=cap_regs, config_overrides=config_overrides)

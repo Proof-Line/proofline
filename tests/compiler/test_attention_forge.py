@@ -9,7 +9,10 @@ from typing import Any
 import pytest
 
 from proofline import ConstraintIR, compile_constraints, synthesize_kernel_scaffold
-from proofline.compiler.forge.attention import _attention_resources, plan_attention_tiles
+from proofline.compiler.forge.attention import (
+    _attention_resources,
+    plan_attention_tiles,
+)
 from proofline.scheduling.attention import solve_attention_schedule
 
 
@@ -118,10 +121,20 @@ def test_emitter_carries_the_register_cap_to_both_split_stages() -> None:
 def test_forge_workspace_ceiling_tracks_the_edited_causal_tile() -> None:
     target: ConstraintIR = compile_constraints("h100")
     shape: dict[str, int] = {
-        "batch": 1, "num_q_heads": 1, "num_kv_heads": 1, "q_len": 17, "kv_len": 17, "head_dim": 16,
+        "batch": 1,
+        "num_q_heads": 1,
+        "num_kv_heads": 1,
+        "q_len": 17,
+        "kv_len": 17,
+        "head_dim": 16,
     }
     edit: dict[str, int] = {
-        "Br": 16, "Bc": 16, "num_warps": 2, "num_stages": 1, "split_kv": 2, "gqa_packed_heads": 1,
+        "Br": 16,
+        "Bc": 16,
+        "num_warps": 2,
+        "num_stages": 1,
+        "split_kv": 2,
+        "gqa_packed_heads": 1,
     }
     # One full block with a single shard, then one row with two shards.
     requested: int = (16 + 2) * 4 * (16 + 1)
@@ -136,6 +149,83 @@ def test_forge_workspace_ceiling_tracks_the_edited_causal_tile() -> None:
         else:
             assert resources is None
             assert plan["best_schedule"]["workspace_bytes"] == 0
+
+
+def test_dynamic_attention_reuses_the_admitted_workspace(tmp_path: Path) -> None:
+    torch: Any = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        pytest.skip("The emitted launch uses the CUDA Triton backend")
+    budget: int = 2 * 8 * 3 * (64 + 1) * 4
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention",
+        "a10g",
+        batch=2,
+        num_q_heads=8,
+        num_kv_heads=1,
+        q_len=1,
+        kv_len=32769,
+        head_dim=64,
+        dtype="fp16",
+        causal=False,
+        max_workspace_bytes=budget,
+    )
+    assert report["schedule_summary"]["split_kv"] == 3
+    assert report["schedule_summary"]["workspace_bytes"] == budget
+    path: Path = tmp_path / "dynamic_decode.py"
+    path.write_text(report["code"], encoding="utf-8")
+    program: dict[str, Any] = runpy.run_path(str(path))
+    launch: Any = program["launch_proofline_flash_attn"]
+    kernel: Any = program["proofline_flash_attn_kernel"]
+    owners: list[tuple[int, int]] = []
+    buffers: list[tuple[Any, Any]] = []
+
+    class ObservedKernel:
+        def __getitem__(self, grid: tuple[int]) -> Any:
+            def invoke(*args: Any, **kwargs: Any) -> Any:
+                owners.append((args[0].shape[0], kwargs["SPLITS"]))
+                if kwargs["SPLITS"] > 1:
+                    buffers.append((args[4], args[5]))
+                return kernel[grid](*args, **kwargs)
+
+            return invoke
+
+    launch.__globals__["proofline_flash_attn_kernel"] = ObservedKernel()
+    generator: Any = torch.Generator(device="cuda").manual_seed(727)
+    for batch, queries, expected in (
+        (2, 1, [(2, 3)]),
+        (5, 1, [(2, 3), (2, 3), (1, 3)]),
+        (2, 3, [(2, 1)]),
+    ):
+        owners.clear()
+        buffers.clear()
+        q: Any = torch.randn(
+            (batch, queries, 8, 64),
+            device="cuda",
+            dtype=torch.float16,
+            generator=generator,
+        ).transpose(1, 2)
+        k: Any = torch.randn(
+            (batch, 1, 32769, 64),
+            device="cuda",
+            dtype=torch.float16,
+            generator=generator,
+        )
+        v: Any = torch.randn(
+            k.shape, device="cuda", dtype=torch.float16, generator=generator
+        )
+        actual: Any = launch(q, k, v)
+        reference: Any = torch.nn.functional.scaled_dot_product_attention(
+            q.float(), k.float(), v.float(), enable_gqa=True
+        )
+        torch.testing.assert_close(actual.float(), reference, rtol=0.003, atol=0.003)
+        assert owners == expected
+        if queries == 1:
+            output, lse = buffers[0]
+            assert output.nbytes + lse.nbytes == budget
+            assert all(p is output and n is lse for p, n in buffers)
+        else:
+            assert buffers == []
 
 
 @pytest.mark.parametrize(

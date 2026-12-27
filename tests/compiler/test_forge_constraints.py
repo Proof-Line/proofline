@@ -129,6 +129,55 @@ def test_forced_odd_split_uses_its_own_workspace_and_masks_tail(tmp_path: Path) 
         torch.testing.assert_close(actual, a @ b, rtol=0, atol=0)
 
 
+def test_split_workspace_reuses_one_allocation_as_the_live_shape_grows(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if not torch.cuda.is_available() or torch.version.hip or not torch.cuda.is_bf16_supported():
+        pytest.skip("This launcher targets a CUDA device with BF16 dot support")
+    axes: dict[str, Any] = {
+        "modes": ["split_k_two_stage"],
+        "tiles": [[16, 16]],
+        "block_k": [16],
+        "warps": [2],
+        "split_k": [3],
+        "async_stages": [1],
+    }
+    limit: int = 3 * 2 * 13 * 19 * 4
+    with use_config({"catalogs": {"schedules": {"gemm": axes}}}):
+        study: dict[str, Any] = synthesize_kernel_scaffold(
+            "gemm", "a10g", batch=2, m=13, n=19, k=131, dtype="bf16", max_workspace_bytes=limit
+        )
+    assert study["schedule_summary"]["workspace_bytes"] == limit
+    path: Path = tmp_path / "partial_planes.py"
+    path.write_text(study["code"], encoding="utf-8")
+    program: dict[str, Any] = runpy.run_path(str(path))
+    launch: Any = program["launch_proofline_gemm"]
+    kernel: Any = program["proofline_gemm_kernel"]
+    buffers: list[Any] = []
+
+    class ObservedKernel:
+        def __getitem__(self, grid: Any) -> Any:
+            def invoke(*args: Any, **kwargs: Any) -> Any:
+                buffers.append(args[2])
+                return kernel[grid](*args, **kwargs)
+
+            return invoke
+
+    launch.__globals__["proofline_gemm_kernel"] = ObservedKernel()
+    # Planned shape, broadcast batch tail, row tail, and a single row wider
+    # than all 494 output cells the workspace can store across three planes.
+    for batch, rows, cols, grids in [(2, 13, 19, 1), (5, 13, 19, 3), (1, 35, 19, 2), (1, 2, 577, 4)]:
+        buffers.clear()
+        a = (torch.arange(batch * rows * 131, device="cuda") % 5 - 2).reshape(batch, rows, 131)
+        b = (torch.arange(cols * 131, device="cuda") % 7 - 3).reshape(cols, 131).T
+        actual = launch(a.bfloat16(), b.bfloat16())
+        torch.testing.assert_close(actual, (a.float() @ b.float()).bfloat16(), rtol=0, atol=0)
+        assert len(buffers) == grids
+        assert {buf.shape[0] for buf in buffers} == {3}
+        assert len({buf.data_ptr() for buf in buffers}) == 1
+        assert all(buf.untyped_storage().nbytes() == limit for buf in buffers)
+
+
 def test_single_named_epilogue_is_one_operation() -> None:
     report: dict[str, Any] = synthesize_kernel_scaffold("gemm", "a10g", epilogue_ops="bias")
     assert "bias: torch.Tensor" in report["code"]

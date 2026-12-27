@@ -502,7 +502,7 @@ def _solve_fused_reduction_schedule_impl(
                 {
                     "op_kind": kind,
                     "partial_words": partial_words,
-                    **budget,
+                    "workspace_capacity_bytes": budget["workspace_capacity_bytes"],
                 }
                 if lowering == "triton"
                 else {}

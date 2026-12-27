@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
+from textwrap import indent
 from typing import Any
 
 from proofline._utils import ceil_div, strict_bool, strict_int
@@ -139,10 +140,20 @@ def _attention_resources(
             # Mutating either tile dimension changes the compact causal
             # prefixes. Use this trial's masked rows, not the winner's.
             rows: int = _causal_qblock_kv_counts(
-                problem["q_len"], problem["kv_len"], window["Br"], window["Bc"],
-                problem["causal"], split,
+                problem["q_len"],
+                problem["kv_len"],
+                window["Br"],
+                window["Bc"],
+                problem["causal"],
+                split,
             )["merge_active_rows_shards"]
-            workspace = rows * problem["batch"] * problem["num_q_heads"] * 4 * (problem["v_head_dim"] + 1)
+            workspace = (
+                rows
+                * problem["batch"]
+                * problem["num_q_heads"]
+                * 4
+                * (problem["v_head_dim"] + 1)
+            )
         return {
             "shared_bytes": math.ceil(
                 window["fixed_shared_bytes"] + stages * window["stage_bytes"]
@@ -159,6 +170,7 @@ def _render_attention_triton(
     include_wrapper: bool,
     *,
     maxnreg: int | None = None,
+    workspace_limit_bytes: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     """Emit packed GQA, round-robin KV shards and paired causal query blocks."""
@@ -194,29 +206,61 @@ def _render_attention_triton(
         else ""
     )
     merge: str = _merge_source(exp) if splits > 1 else ""
-    setup: str = "    partial, normalizer, slots = o, o, 0"
-    finish: str = ""
+    parts: str = "parts" if splits > 1 else "1"
+    issue: str = f"""    grid = (B * Hkv * triton.cdiv(group, packed) * tasks * {parts},)
+    proofline_flash_attn_kernel[grid](
+        q, k, v, o, partial, normalizer, slots,
+        1.0 / math.sqrt(D), Hq, Q, KV, group,
+        *q.stride(), *k.stride(), *v.stride(), *o.stride(),
+        BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL={causal},
+        PACKED=packed, SPLITS={parts}, PAIRED={paired}, num_warps={warps}, num_stages={stages}{register_flag},
+    )"""
+    launch: str = "    partial, normalizer, slots = o, o, 0\n" + issue
     store: str = """        out_pos = batch * stride_ob + head * stride_oh + row * stride_om
         tl.store(o_ptr + out_pos[:, None] + col[None, :] * stride_od, out, mask=q_mask)"""
     if splits > 1:
         # Skip exactly the empty causal prefixes counted by the scheduler.
         # Both stages address the same compact row-shard workspace.
-        setup = f"""    slots = _workspace_rows(Q, KV, {br}, {bc}, {splits}, {causal})
-    partial = torch.empty((B * Hq, slots, D), device=q.device, dtype=torch.float32)
-    normalizer = torch.empty((B * Hq, slots), device=q.device, dtype=torch.float32)"""
-        store = f"""        if shard * BC < hi:
+        store = f"""        if SPLITS == 1:
+{indent(store, "    ")}
+        elif shard * BC < hi:
             prefix, first = _shard_offset(shard, q_len, kv_len, BR, BC, CAUSAL)
             slot = (batch * n_q_heads + head) * slots + prefix + row - first
             tl.store(partial + slot[:, None] * D_ACTUAL + col[None, :], out, mask=q_mask)
             lse = tl.where(l_i > 0.0, m_i + {log}(tl.maximum(l_i, 1.0)), -float('inf'))
             tl.store(normalizer + slot, lse, mask=valid)"""
-        finish = f"""    proofline_flash_attn_merge[(B * Hq * blocks,)](
-        partial, normalizer, o, slots, Hq, Q, KV, *o.stride(),
-        BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL={causal},
-        SPLITS={splits}, MERGE_ROWS=min({br}, triton.next_power_of_2(Q)),
-        num_warps={warps}, num_stages=1{register_flag},
-    )
-"""
+        launch = f"""    # Retain the selected shard count when the live batch grows, reusing
+    # one compact FP32 workspace for successive batch slices on this stream.
+    slots = _workspace_rows(Q, KV, {br}, {bc}, {splits}, {causal})
+    bytes_per_sample = Hq * slots * (D + 1) * 4
+    workspace_limit = {workspace_limit_bytes}
+    chunk = B if workspace_limit is None else min(B, workspace_limit // bytes_per_sample)
+    if chunk:
+        parts = {splits}
+        partial = torch.empty((chunk * Hq, slots, D), device=q.device, dtype=torch.float32)
+        normalizer = torch.empty((chunk * Hq, slots), device=q.device, dtype=torch.float32)
+    else:
+        # A longer sequence or more heads can make one sample too large.
+        # Give each query block one owner and store directly into the output.
+        chunk, parts = B, 1
+        partial, normalizer, slots = o, o, 0
+
+    def launch_batch(q, k, v, o, B):
+{indent(issue, "    ")}
+        if parts > 1:
+            proofline_flash_attn_merge[(B * Hq * blocks,)](
+                partial, normalizer, o, slots, Hq, Q, KV, *o.stride(),
+                BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL={causal},
+                SPLITS={splits}, MERGE_ROWS=min({br}, triton.next_power_of_2(Q)),
+                num_warps={warps}, num_stages=1{register_flag},
+            )
+
+    if chunk == B:
+        launch_batch(q, k, v, o, B)
+    else:
+        for start in range(0, B, chunk):
+            stop = min(start + chunk, B)
+            launch_batch(q[start:stop], k[start:stop], v[start:stop], o[start:stop], stop - start)"""
     return f'''"""Proofline Forge Attention (Br={br}, Bc={bc}, split_kv={splits}, packed_heads={packed},
 warps={warps}, stages={stages}, causal={causal}, paired={paired},
 fp32_accum={fp32_accum}, fast_math_sfu={fast})."""
@@ -314,16 +358,8 @@ def launch_proofline_flash_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tenso
     blocks = triton.cdiv(Q, {br})
     empty = max(0, Q - KV) // {br} if {causal} else 0
     tasks = empty + triton.cdiv(blocks - empty, 2) if {paired} else blocks
-    grid = (B * Hkv * triton.cdiv(group, packed) * tasks * {splits},)
-{setup}
-    proofline_flash_attn_kernel[grid](
-        q, k, v, o, partial, normalizer, slots,
-        1.0 / math.sqrt(D), Hq, Q, KV, group,
-        *q.stride(), *k.stride(), *v.stride(), *o.stride(),
-        BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL={causal},
-        PACKED=packed, SPLITS={splits}, PAIRED={paired}, num_warps={warps}, num_stages={stages}{register_flag},
-    )
-{finish}    return o
+{launch}
+    return o
 {wrapper}'''
 
 
