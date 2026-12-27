@@ -66,7 +66,7 @@ def _describe_rejection(
     cause: portfolio.Rejection, row: dict[str, Any], cap: ArchCapability
 ) -> str:
     if cause == portfolio.Rejection.SHARED_MEMORY:
-        return f"SMEM_OVERFLOW({row['smem_kb']:.1f}KB>{cap.max_smem_per_cta_kb:.1f}KB)"
+        return f"SMEM_OVERFLOW({row['smem_kb'] * 1024:g}B>{cap.max_smem_per_cta_kb * 1024:g}B)"
     if cause == portfolio.Rejection.REGISTERS:
         return f"REG_CAP_EXCEEDED({row['regs_per_thread']}>{cap.max_regs_per_thread_hw})"
     if cause == portfolio.Rejection.STABILITY:
@@ -194,6 +194,7 @@ def _portfolio(
     discovery: dict[str, Any] = {}
     hbl_hint: dict[str, Any] | None = None
     candidates_raw: list[dict[str, Any]] = []
+    templates: list[dict[str, Any]] = []
     model_floor_us = 1.0
     baseline_wall_us = 10.0
     accuracy_pareto_summary: dict[str, Any] | None = None
@@ -213,9 +214,12 @@ def _portfolio(
         best_launch = str(lp["recommended_regime"])
         model_floor_us = float(lp["recommended_wall_us"])
         bs = sc_opt["schedule_summary"]
-        smem_kb = float(bs.get("staged_smem_kb", bs.get("smem_kb", 16.0)))
+        # Admission consumes the exact byte demand. Two decimal places in
+        # the human-facing KiB report turn a legal 16 B exchange into 20.48 B.
+        smem_kb: float = bs["shared_bytes"] / 1024
         regs_t = int(bs.get("est_regs_per_thread", 64))
         budget: int = _register_budget({})
+        tile_layout: dict[str, bool] = {} if fam == "reduction" else {"swizzle_xor": True}
 
         # Candidate 0: Eager baseline reference
         base_cfg = {"strategy": "baseline_eager", "backend": "pytorch_eager", "launch_mode": "eager_triton_python", "fp32_accum": True}
@@ -246,7 +250,7 @@ def _portfolio(
             "launch_mode": best_launch,
             "max_regs_per_thread": budget,
             **schedule_coordinates(bs),
-            "swizzle_xor": True,
+            **tile_layout,
             "fp32_accum": True,
         }
         c_opt = {
@@ -255,7 +259,7 @@ def _portfolio(
             "backend": "triton",
             "launch_mode": best_launch,
             "predicted_wall_us": round(model_floor_us, 4),
-            "smem_kb": round(smem_kb, 2),
+            "smem_kb": smem_kb,
             "regs_per_thread": regs_t,
             "stability": check_algebraic_stability("direct", stab_dtype),
             "ast_valid": bool(sc_opt["static_audit"]["ast_syntax_valid"]),
@@ -291,7 +295,7 @@ def _portfolio(
                 "launch_mode": rc_launch,
                 "max_regs_per_thread": cap_regs,
                 **schedule_coordinates(bs_rc),
-                "swizzle_xor": True,
+                **tile_layout,
                 "fp32_accum": True,
             }
             c_rc = {
@@ -300,7 +304,7 @@ def _portfolio(
                 "backend": "triton",
                 "launch_mode": rc_launch,
                 "predicted_wall_us": round(rc_wall, 4),
-                "smem_kb": round(float(bs_rc.get("staged_smem_kb", bs_rc.get("smem_kb", 12.0))), 2),
+                "smem_kb": bs_rc["shared_bytes"] / 1024,
                 "regs_per_thread": int(bs_rc["est_regs_per_thread"]),
                 "stability": check_algebraic_stability("direct", stab_dtype),
                 "ast_valid": bool(sc_rc["static_audit"]["ast_syntax_valid"]),
@@ -316,7 +320,8 @@ def _portfolio(
             )
             candidates_raw.append(c_rc)
 
-        # Candidate 3: CUDA / CuTe PDL-chained C++ scaffold (respecting regime feasibility!)
+        # A CUDA starter may provide either a working kernel or just its
+        # launch contract. Preserve both reports, rank only executable code.
         sc_cu = synthesize_kernel_scaffold(fam, dev, dtype=dtype, backend="cuda", include_launch_wrapper=True, **shape_kw)
         # CUDA and direct-pointer Triton can have different eligible panels.
         if sc_cu["launch_plan"] is not None:
@@ -337,16 +342,17 @@ def _portfolio(
                 "launch_mode": cu_launch,
                 "max_regs_per_thread": budget,
                 **schedule_coordinates(cu_schedule),
-                "swizzle_xor": True,
+                **tile_layout,
                 "fp32_accum": True,
             }
             c_cu = {
                 "candidate_id": f"{fam}_cuda_cute_{'pdl' if use_pdl else 'graph'}",
                 "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
                 "backend": "cuda",
+                "cuda": sc_cu["cuda"],
                 "launch_mode": cu_launch,
                 "predicted_wall_us": round(cu_wall, 4),
-                "smem_kb": cu_schedule["staged_smem_kb"],
+                "smem_kb": cu_schedule["shared_bytes"] / 1024,
                 "regs_per_thread": cu_regs,
                 "stability": check_algebraic_stability("direct", stab_dtype),
                 "ast_valid": True,
@@ -360,7 +366,15 @@ def _portfolio(
                 c_cu,
                 *_decompose_family_features(fam, spec_clean, dev, dtype, cu_schedule, cu_plan, cu_launch, cu_wall, cu_cfg),
             )
-            candidates_raw.append(c_cu)
+            if sc_cu["cuda"]["requires_device_body"]:
+                implementation: str = sc_cu["cuda"]["implementation"]
+                templates.append({
+                    **c_cu,
+                    "config_signature": _config_signature(cu_cfg),
+                    "prune_reasons": [f"REQUIRES_DEVICE_BODY({implementation})"],
+                })
+            else:
+                candidates_raw.append(c_cu)
 
         # Phase A Error-Speedup Pareto integration when max_rel_error or min_sqnr_db is specified
         if max_rel_error is not None or min_sqnr_db is not None:
@@ -434,14 +448,17 @@ def _portfolio(
                     "quant_mode": rec_id,
                     "recipe_id": rec_id,
                     "fp32_accum": rec_fp32_acc,
-                    "allow_tf32": rec_allow_tf32,
                     "fast_math_sfu": rec_fast_sfu,
-                    "sparse_24": bool(rec.get("sparse_24", False)),
-                    "block_size": int(rec.get("block_size", 0)),
-                    "approx_alg": str(rec.get("approx_alg", "direct")),
-                    "hadamard_rotation": bool(rec.get("hadamard_rotation", False)),
-                    "swizzle_xor": True,
+                    **tile_layout,
                 }
+                if fam != "reduction":
+                    rec_ov.update(
+                        allow_tf32=rec_allow_tf32,
+                        sparse_24=bool(rec.get("sparse_24", False)),
+                        block_size=int(rec.get("block_size", 0)),
+                        approx_alg=str(rec.get("approx_alg", "direct")),
+                        hadamard_rotation=bool(rec.get("hadamard_rotation", False)),
+                    )
                 sc_p = _synthesize_scaffold_with_overrides(
                     fam,
                     dev,
@@ -452,7 +469,7 @@ def _portfolio(
                     fallback_dtype=dtype,
                     **shape_kw,
                 )
-                if sc_p["launch_plan"] is None:
+                if sc_p["launch_plan"] is None or sc_p.get("override_in_domain") is False:
                     continue
                 bs_p = sc_p["schedule_summary"]
                 lp_p = sc_p["launch_plan"]
@@ -462,7 +479,7 @@ def _portfolio(
                 rec_ov.update(schedule_coordinates(bs_p))
                 p_wall = float(rec["t_total_us"])
                 model_floor_us = min(model_floor_us, p_wall)
-                p_smem = round(float(bs_p.get("staged_smem_kb", bs_p.get("smem_kb", smem_kb))), 2)
+                p_smem: float = bs_p["shared_bytes"] / 1024
                 p_regs = int(bs_p.get("est_regs_per_thread", regs_t))
                 p_tc = float(rec.get("t_compute_us", 0.0)) + float(rec.get("t_sfu_us", 0.0))
                 p_tm = float(rec.get("t_memory_us", 0.0))
@@ -801,6 +818,7 @@ def _portfolio(
         c["config_signature"] = _config_signature(c.get("config") or {})
 
     surviving, pruned = _select_portfolio(candidates_raw, dev, max_cands)
+    pruned.extend(templates)
 
     harness = emit_operator_bench_harness(
         spec_clean,

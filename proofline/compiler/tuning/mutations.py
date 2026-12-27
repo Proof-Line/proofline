@@ -17,11 +17,14 @@ from proofline.compiler.tuning.features import (
 from proofline.compiler.tuning.overrides import _synthesize_scaffold_with_overrides
 from proofline.compiler.tuning.search import (
     _SCAFFOLD_KWARGS,
+    _allowed_row_team,
     _allows_split_k,
     _config_signature,
     _register_budget,
     _resolve_gpu,
     _resolve_spec,
+    _row_choices,
+    _row_config,
 )
 from proofline.config import effective_settings, use_config
 from proofline.hardware.constraints import ConstraintIR, host_configuration
@@ -78,6 +81,117 @@ class Mutation:
         )
 
 
+def _bound_row(
+    cfg: Mapping[str, Any], spec: Mapping[str, Any], dev: GPU, dtype: str
+) -> dict[str, Any] | None:
+    from proofline.scheduling.reduction import resolve_reduction_trial
+
+    coordinates: dict[str, Any] = dict(cfg)
+    # Legacy streaming trials stored a tile but predate split ownership.
+    if "iteration_elements" in coordinates:
+        coordinates.setdefault("split_row", 1)
+    current: dict[str, Any] | None = resolve_reduction_trial(
+        op_kind=spec["op_kind"],
+        num_rows=spec["num_rows"],
+        hidden_dim=spec["hidden_dim"],
+        dtype=cfg.get("dtype") or dtype,
+        device=dev,
+        max_regs_per_thread=_register_budget(cfg),
+        coordinates=coordinates,
+    )
+    if current is None or cfg.get("regime", current["regime"]) != current["regime"]:
+        return None
+    return current
+
+
+def _row_feedback(
+    decision: Plan,
+    report: dict[str, Any],
+    cfg: dict[str, Any],
+    current: dict[str, Any],
+    spec: Mapping[str, Any],
+    dev: GPU,
+    dtype: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Translate directional evidence into a complete, executable row proposal."""
+    if not decision.steps:
+        return cfg, []
+    # Keep the diagnostic's trigger, provenance and ID. Translate the generic
+    # matrix advice only here, where the available executable rows are known.
+    advice: dict[str, str] = {
+        "registers": "Re-solve the row under a tighter register grant and check local traffic.",
+        "wave_quantization": "Compare admitted split_row owners with higher wave efficiency, including the statistics merge.",
+        "latency_hiding": "Compare the available iteration_elements and warp teams for this row.",
+        "sfu_smem": "Compare standard and fast SFU operations in the row kernel.",
+    }
+    for hint in report["mutations"]:
+        if hint["category"] in advice:
+            action: str = advice[hint["category"]]
+            report["next_iteration_prompt"] = report["next_iteration_prompt"].replace(
+                hint["action"], action
+            )
+            hint["action"] = action
+
+    precision: str = cfg.get("dtype") or dtype
+    original_budget: int = _register_budget(cfg)
+    budget: int = original_budget
+    proposed: dict[str, Any] = _row_config(cfg, current)
+    proposed["backend"] = "triton"
+    proposed["max_regs_per_thread"] = original_budget
+    changes: list[str] = []
+    actions: set[Action] = {step.action for step in decision.steps}
+    parity: bool = bool(actions & {Action.NUMERICS, Action.LOCATE})
+    if parity:
+        if proposed.get("fast_math_sfu") or not proposed.get("fp32_accum", True):
+            proposed.update(fp32_accum=True, fast_math_sfu=False)
+            changes.append("use FP32 row statistics and standard SFU operations")
+    else:
+        for step in decision.steps:
+            if (
+                step.action
+                in (Action.COMPILED_SPILL, Action.LOCAL_SPILL, Action.OCCUPANCY)
+                and step.after.registers is not None
+            ):
+                budget = min(budget, step.after.registers)
+        if budget < original_budget:
+            proposed["max_regs_per_thread"] = budget
+            changes.append(f"re-solve row ownership with a {budget}-register ceiling")
+        if Action.FAST_MATH in actions and not proposed.get("fast_math_sfu"):
+            proposed["fast_math_sfu"] = True
+            changes.append("use fast SFU operations in the row kernel")
+        if Action.LAUNCH in actions:
+            proposed["launch_mode"] = report["launch_plan"]["recommended_regime"]
+            changes.append("select the recommended launch for the row chain")
+
+    # A row split trades more CTAs against a real statistics workspace and
+    # second dispatch. Compare admitted choices rather than doubling split_k.
+    wave: bool = not parity and Action.SPLIT in actions
+    if wave or decision.deterministic_reduction or budget < original_budget:
+        choices: list[dict[str, Any]] = _row_choices(spec, dev, precision, budget)
+        selected: dict[str, Any] | None = None
+        if decision.deterministic_reduction:
+            selected = next((row for row in choices if row["split_row"] == 1), None)
+        elif wave:
+            # Keep the solver's cost and tie ordering among improvements.
+            selected = next(
+                (
+                    row
+                    for row in choices
+                    if row["wave_efficiency"] > current["wave_efficiency"]
+                ),
+                None,
+            )
+        if selected is None and choices and budget < original_budget:
+            selected = choices[0]
+        if selected is not None:
+            proposed = _row_config(proposed, selected)
+            if selected["split_row"] != current["split_row"]:
+                changes.append(
+                    f"change split_row {current['split_row']}->{selected['split_row']} with {selected['workspace_bytes']} B of statistics"
+                )
+    return (proposed, changes) if changes and _allowed_row_team(proposed) else (cfg, [])
+
+
 def prepare_mutation(
     spec: Mapping[str, Any],
     current_config: Mapping[str, Any],
@@ -99,7 +213,6 @@ def prepare_mutation(
     options: dict[str, Any] = effective_settings("autoopt")
     gpu = options["gpu"] if gpu is None else gpu
     dtype = options["dtype"] if dtype is None else dtype
-    floor_us = options["floor_us"] if floor_us is None else floor_us
     target_efficiency = (
         options["target_eff"] if target_efficiency is None else target_efficiency
     )
@@ -111,20 +224,32 @@ def prepare_mutation(
     mode: str = str(spec.get("mode", "family")).strip().lower()
     fam: str = str(spec.get("family", options["family"])).strip().lower()
 
+    row_trial: bool = mode == "family" and fam == "reduction"
+    current: dict[str, Any] | None = None
+    chain: int = int(
+        spec.get("recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"]))
+    )
+    if row_trial:
+        # Eager observations calibrate the baseline; CUDA row templates require
+        # a device body. Neither is an editable Triton physical trial.
+        if cur_cfg.get("backend", "triton") == "triton":
+            current = _bound_row(cur_cfg, spec, dev, dtype)
+        if current is not None and floor_us is None:
+            floor_us = float(current["estimated_seconds"]) * 1e6
+        chain = 2 if int((current or cur_cfg).get("split_row") or 1) > 1 else 1
+    floor_us = options["floor_us"] if floor_us is None else floor_us
     decision, it = refine_kernel(
-        {**cur_cfg, "max_regs_per_thread": _register_budget(cur_cfg)} if mode == "family" else cur_cfg,
+        {**cur_cfg, "max_regs_per_thread": _register_budget(cur_cfg)}
+        if mode == "family"
+        else cur_cfg,
         max(float(floor_us), 1e-4),
         dev,
         measured_us=measured_us,
         current_launch_mode=cur_launch,
-        num_kernels_in_chain=int(
-            spec.get(
-                "recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"])
-            )
-        ),
+        num_kernels_in_chain=chain,
         static_shapes=bool(spec.get("static_shapes", True)),
         homogeneous_batch_launches=(fam == "moe"),
-        can_fuse_megakernel=(fam in ("reduction", "recurrent_megakernel")),
+        can_fuse_megakernel=fam == "recurrent_megakernel" or (row_trial and chain == 1),
         target_efficiency=target_efficiency,
         ptx_source=ptx_source,
         ptxas_log=ptxas_log,
@@ -137,8 +262,12 @@ def prepare_mutation(
 
     mutated_cfg: dict[str, Any] = copy.deepcopy(cur_cfg)
     applied_changes: list[str] = []
+    if current is not None:
+        mutated_cfg, applied_changes = _row_feedback(
+            decision, it, cur_cfg, current, spec, dev, dtype
+        )
 
-    for step in decision.steps:
+    for step in () if row_trial else decision.steps:
         action: Action = step.action
         if action in (Action.NUMERICS, Action.LOCATE):
             mutated_cfg.update(fp32_accum=True, allow_tf32=False)
@@ -216,6 +345,11 @@ def prepare_mutation(
         "code": None,
     }
 
+    if row_trial and current is None:
+        if cur_cfg.get("backend", "triton") == "triton":
+            res.update(status="unplaced", reason="The recorded row is outside the executable domain.")
+        return Mutation(decision, res)
+
     # Re-synthesize executable scaffold when mode=='family' and changes were made
     mutated_code: str | None = None
     mutated_pred_us: float = float(it["launch_plan"]["recommended_wall_us"])
@@ -251,23 +385,30 @@ def prepare_mutation(
             return Mutation(decision, res)
         mutated_code = sc_m["code"]
         res.update(requested_max_regs=sc_m["requested_max_regs"], maxnreg=sc_m["maxnreg"])
-        if sc_m.get("override_in_domain") is False:
+        if sc_m.get("override_in_domain") is False or sc_m.get("cuda", {}).get("requires_device_body"):
             # Preserve the explicit edit for a human author while keeping it
             # out of automatic dispatch and modeled performance comparisons.
             res.update(
                 status="override",
                 applied_changes=applied_changes,
                 code=mutated_code,
-                override_in_domain=False,
-                domain=sc_m["domain"],
+                override_in_domain=sc_m.get("override_in_domain"),
+                domain=sc_m.get("domain"),
             )
+            if "cuda" in sc_m:
+                res["cuda"] = sc_m["cuda"]
             return Mutation(decision, res)
         bs_m: dict[str, Any] = sc_m["schedule_summary"]
         lp_m: dict[str, Any] = sc_m["launch_plan"]
+        if row_trial:
+            mutated_cfg = _row_config(mutated_cfg, bs_m)
+            mutated_cfg["launch_mode"] = lp_m["recommended_regime"]
+            res.update(
+                mutated_config=mutated_cfg, config_signature=_config_signature(mutated_cfg),
+                launch_plan=lp_m, schedule_summary=bs_m,
+            )
         mutated_pred_us = float(lp_m["recommended_wall_us"])
-        mutated_smem_kb = round(
-            float(bs_m.get("staged_smem_kb", bs_m.get("smem_kb", 16.0))), 2
-        )
+        mutated_smem_kb = bs_m["shared_bytes"] / 1024
         mutated_regs = int(bs_m["est_regs_per_thread"])
         if sc_m.get("override_in_domain"):
             mutated_smem_kb = sc_m["override_resources"]["shared_bytes"] / 1024

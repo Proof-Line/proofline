@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import ast
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
 from proofline.config import effective_settings
@@ -16,7 +17,7 @@ def _insert_python_constants(code: str, lines_to_add: Sequence[str]) -> str:
     src_lines = code.splitlines()
     insert_idx = 0
     for idx, ln in enumerate(src_lines):
-        if ln.startswith("import ") or ln.startswith("from "):
+        if ln.startswith(("import ", "from ")):
             insert_idx = idx + 1
     out = src_lines[:insert_idx] + list(lines_to_add) + src_lines[insert_idx:]
     res = "\n".join(out)
@@ -54,7 +55,9 @@ def _apply_override_code_reflectors(
     config_overrides: Mapping[str, Any] | None,
 ) -> str:
     """Ensure every explicit mutated knob demonstrably reflects in emitted Triton/CUDA source without breaking syntax."""
-    if not config_overrides:
+    # Row launches already carry their entire physical trial. Extra comments or
+    # constants would turn a metadata-only edit into a distinct worker key.
+    if not config_overrides or (family == "reduction" and backend == "triton"):
         return code
     ov = dict(config_overrides)
     if backend == "triton":

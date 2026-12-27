@@ -440,7 +440,12 @@ class OperatorOptSession:
                         state["candidates"][cid].get("config") or {},
                         device,
                         dtype=state["dtype"],
-                        floor_us=state["model_floor_us"],
+                        # Row feedback derives the measured kernel chain's own
+                        # execution floor. The portfolio wall already includes dispatch.
+                        floor_us=(
+                            None if str(state["spec"].get("family")).strip().lower() == "reduction"
+                            else state["model_floor_us"]
+                        ),
                         measured_us=row.measured_us,
                         target_efficiency=state["target_efficiency"],
                         **evidence,

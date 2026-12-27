@@ -10,7 +10,13 @@ from typing import Any
 from proofline._native import tuning
 from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline.compiler.forge.policy import TUNING, Tuning
-from proofline.config import effective_settings, load_config
+from proofline.config import (
+    Configuration,
+    current_config,
+    effective_settings,
+    load_config,
+    use_config,
+)
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, DeviceSelection
 
@@ -165,19 +171,26 @@ def _resolve_spec(spec: Mapping[str, Any], *, legacy: bool = False) -> dict[str,
     return result
 
 
+_ROW_COORDINATES: tuple[str, ...] = (
+    "num_warps",
+    "split_row",
+    "chunk_hidden_dim",
+    "iteration_elements",
+    "vector_elems",
+)
+
 SCHEDULE_COORDINATES: tuple[str, ...] = (
     "BLOCK_M",
     "BLOCK_N",
     "BLOCK_K",
     "Br",
     "Bc",
-    "num_warps",
+    *_ROW_COORDINATES,
     "num_stages",
     "split_k",
     "split_kv",
     "schedule_order",
     "gqa_packed_heads",
-    "iteration_elements",
     "group_m",
 )
 
@@ -214,12 +227,88 @@ _CONFIG_SIG_KEYS: tuple[str, ...] = (
 )
 
 
+def _row_config(
+    seed: Mapping[str, Any],
+    row: Mapping[str, Any],
+) -> dict[str, Any]:
+    """A row trial changes ownership, chunk, vector and team together.
+
+    Earlier checkpoints may also contain matrix-only controls. Retain the
+    original trial for replay, but publish only knobs the row emitter consumes.
+    """
+    controls: tuple[str, ...] = (
+        "strategy",
+        "backend",
+        "launch_mode",
+        "max_regs_per_thread",
+        "dtype",
+        "recipe_id",
+        "quant_mode",
+        "fp32_accum",
+        "fast_math_sfu",
+    )
+    return {
+        **{key: seed[key] for key in controls if seed.get(key) is not None},
+        **{key: row[key] for key in _ROW_COORDINATES if row.get(key) is not None},
+    }
+
+
+def _allowed_row_team(row: Mapping[str, Any]) -> bool:
+    policy: Tuning = TUNING["default"]
+    return policy.warps == "derive" or row["num_warps"] in policy.warps
+
+
+def _row_choices(
+    spec: Mapping[str, Any], dev: GPU, dtype: str, budget: int
+) -> list[dict[str, Any]]:
+    """Include the best of each executable ownership regime, even at top_k=1."""
+    from proofline.scheduling.reduction import solve_fused_reduction_schedule
+
+    policy: Tuning = TUNING["default"]
+    config: Configuration = current_config()
+    scope: Configuration | dict[str, Any] = config
+    if policy.warps != "derive":
+        # Restrict the family before ranking: a team outside the global top-k
+        # can still be the best legal owner of the requested experiment.
+        name: str = (
+            config.effective_settings("schedule")["reduction_policy"] or "reduction"
+        )
+        allowed: Any = config.catalog("nongemm")[name]["threads"]
+        width: int = dev.constraint_ir().limits.warp_size
+        teams: list[int] = [
+            w * width
+            for w in policy.warps
+            if allowed == "derive" or w * width in allowed
+        ]
+        if not teams:
+            return []
+        scope = {"catalogs": {"nongemm": {name: {"threads": teams}}}}
+    with use_config(scope):
+        report: dict[str, Any] = solve_fused_reduction_schedule(
+            op_kind=spec["op_kind"],
+            num_rows=spec["num_rows"],
+            hidden_dim=spec["hidden_dim"],
+            dtype=dtype,
+            device=dev,
+            lowering="triton",
+            max_regs_per_thread=budget,
+            top_k=policy.autotune_limit,
+        )
+    choices: list[dict[str, Any]] = list(report["top_candidates"])
+    for winner in report["regime_comparison"].values():
+        if winner is not None and winner not in choices:
+            choices.append(winner)
+    return choices
+
+
 def _config_signature(cfg: Mapping[str, Any]) -> str:
     packed = {k: cfg[k] for k in _CONFIG_SIG_KEYS if k in cfg and cfg[k] is not None}
     return json.dumps(packed, sort_keys=True, separators=(",", ":"))
 
 
 def _physical_config_signature(cfg: Mapping[str, Any]) -> str:
+    if "split_row" in cfg and cfg.get("backend") == "triton":
+        cfg = _row_config(cfg, cfg)
     packed = {
         k: cfg[k]
         for k in _CONFIG_SIG_KEYS

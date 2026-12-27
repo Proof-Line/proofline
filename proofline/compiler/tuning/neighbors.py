@@ -18,10 +18,13 @@ from proofline.compiler.tuning.portfolio import _select_neighbors
 from proofline.compiler.tuning.search import (
     _CONFIG_SIG_KEYS,
     _SCAFFOLD_KWARGS,
+    _allowed_row_team,
     _allows_split_k,
     _config_signature,
     _physical_config_signature,
     _register_budget,
+    _row_choices,
+    _row_config,
     _safe_stability_dtype,
     schedule_coordinates,
 )
@@ -43,6 +46,10 @@ def _schedule_moves(
     budget: int = _register_budget(seed)
     precision: str = seed.get("dtype") or dtype
     schedule: dict[str, Any]
+    if family == "reduction" and triton:
+        for index, row in enumerate(_row_choices(shape, device, precision, budget)):
+            yield f"panel{index}", _row_config(seed, row)
+        return
     if family in ("gemm", "fused_mlp"):
         from proofline.compiler.forge.cuda import gemm_backend
         from proofline.scheduling.schedule_solver import solve_gemm_schedule
@@ -101,7 +108,9 @@ def _schedule_moves(
             hidden_dim=shape["hidden_dim"],
             dtype=precision,
             lowering="streaming"
-            if triton or family == "recurrent_megakernel"
+            if family == "recurrent_megakernel"
+            else "triton"
+            if triton
             else "any",
             device=device,
             max_regs_per_thread=budget,
@@ -148,10 +157,12 @@ def _moves(
     }
     tiles = policy.tiles if matrix else policy.attention_tiles
     axes = tiles, policy.warps, policy.stages, policy.split_k
-    if "derive" in axes:
+    if family == "reduction" or "derive" in axes:
         yield from _schedule_moves(family, seed, dev, dtype, shape)
     ceiling: int = _register_budget({})
-    grants: tuple[int, ...] = policy.register_budgets(dev.constraint_ir(), seed.get("num_warps"))
+    grants: tuple[int, ...] = policy.register_budgets(
+        dev.constraint_ir(), seed.get("num_warps")
+    )
     moves: list[tuple[tuning.Parameter, int, bool]] = tuning.neighbors(
         _family_enum(family),
         _knobs_tuple(family, seed),
@@ -164,6 +175,13 @@ def _moves(
         ),
     )
     for knob, value, reset in moves:
+        if family == "reduction" and knob not in (
+            tuning.Parameter.REGISTERS,
+            tuning.Parameter.FAST_MATH,
+        ):
+            # Warps and vectorization come from complete row panels. There is
+            # no persistent implementation of the two-grid handoff.
+            continue
         name, tag = fields[knob]
         flag: bool = knob in (tuning.Parameter.PERSISTENT, tuning.Parameter.FAST_MATH)
         configuration: dict[str, Any] = {**seed, name: bool(value) if flag else value}
@@ -172,6 +190,8 @@ def _moves(
                 configuration["persistent"] = False
             else:
                 configuration["split_k"] = 1
+        if family == "reduction":
+            configuration = _row_config(configuration, configuration)
         yield tag if flag else f"{tag}{value}", configuration
 
 
@@ -261,6 +281,13 @@ def merge_configs(
     if fast_math or "fast_math_sfu" in left or "fast_math_sfu" in right:
         merged["fast_math_sfu"] = fast_math
     merged["strategy"] = "pareto_three_way_merge"
+    if family == "reduction":
+        # Pick an entire owner's geometry instead of merging dependent axes
+        # independently (e.g. split count from one and chunk from the other).
+        source: Mapping[str, Any] = left if prefer_left else right
+        if schedule_coordinates(source) == schedule_coordinates(ancestor):
+            source = right if prefer_left else left
+        return _row_config(merged, source)
     return merged
 
 
@@ -302,7 +329,11 @@ def _materialize_candidate(
         )
     except ValueError:
         return None
-    if sc["launch_plan"] is None or sc.get("override_in_domain") is False:
+    if (
+        sc["launch_plan"] is None
+        or sc.get("override_in_domain") is False
+        or sc.get("cuda", {}).get("requires_device_body")
+    ):
         return None
     code: str = sc["code"]
     if eff_backend == "triton":
@@ -312,6 +343,11 @@ def _materialize_candidate(
             return None
     bs: dict[str, Any] = sc["schedule_summary"]
     lp: dict[str, Any] = sc["launch_plan"]
+    if fam == "reduction":
+        if not _allowed_row_team(bs):
+            return None
+        cfg = _row_config(cfg, bs)
+        cfg["launch_mode"] = lp["recommended_regime"]
     pred_wall, smem_kb, regs, feats = _estimate_neighbor_metrics(
         fam,
         spec,
@@ -451,6 +487,11 @@ def generate_merged_candidates(
             )
             if entry is None:
                 continue
+            if fam == "reduction":
+                sig = entry["config_signature"]
+                psig = _physical_config_signature(entry["config"])
+                if sig in seen_sigs or psig in seen_phys:
+                    continue
             valid_merges.append(entry)
             seen_sigs.add(sig)
             seen_phys.add(psig)
@@ -554,6 +595,11 @@ def generate_neighbors(
             )
             if nb_entry is None:
                 continue
+            if fam == "reduction":
+                sig = nb_entry["config_signature"]
+                psig = _physical_config_signature(nb_entry["config"])
+                if sig in seen_sigs or psig in seen_phys:
+                    continue
             valid_neighbors.append(nb_entry)
             seen_sigs.add(sig)
             seen_phys.add(psig)

@@ -293,11 +293,15 @@ def _estimate_neighbor_metrics(
         )
         return round(wall, 4), shared, registers, features
 
-    smem_kb: float = round(float(bs.get("staged_smem_kb", bs.get("smem_kb", 16.0))), 2)
+    smem_kb: float = bs["shared_bytes"] / 1024
     est_regs: int = int(bs.get("est_regs_per_thread", 64))
     tc, tm, tl2, tl = _decompose_family_features(
         fam, spec, dev, eff_dt, bs, lp, launch_mode, fallback_wall_us, nb_cfg
     )
+    if fam == "reduction":
+        # Forge has priced the exact row trial, including its partial grid
+        # and merge launch. Calibration consumes the decomposition separately.
+        return fallback_wall_us, smem_kb, est_regs, (tc, tm, tl2, tl)
     if nb_cfg.get("fast_math_sfu"):
         tc *= policy.fast_math_factor
     tl *= launch_scale

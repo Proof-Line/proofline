@@ -422,6 +422,7 @@ template<class TileBody>
         implementation = "family_skeleton"
     return code, {
         "implementation": implementation,
+        "requires_device_body": implementation != "portable_fma",
         "cute_example": tutorial,
         "symbol": symbol,
         "num_warps": warps,
