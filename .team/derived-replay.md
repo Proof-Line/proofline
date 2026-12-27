@@ -365,3 +365,70 @@ no longer fit and the kernel stored directly. Two CUDA Graph replays
 for each dynamic case matched the direct launch bitwise, maximum error
 1.45e-5 or less against FP32 SDPA. The execution device throughout was
 the SM86 laptop.
+
+## One byte at the physical boundary
+
+Release 6d6492a, 2026-12-27. The CPython 3.13 wheel installed from the
+source distribution compiled the [same saved projection](../examples/physical/model.py)
+in sixteen profiles. Use the [walkthrough](../docs/constraint-ir.md#bind-the-two-irs)
+with FP32 M=256, N=64, K=1024, `--dispatch static --objective memory
+--semantics numerical --backend triton --instrument-dispatch --no-cuda-graphs`.
+For each row below create two TOML overlays, the only field being
+`max_smem_per_cta_kb` under `[catalogs.architectures.sm86]` (measured
+laptop) or `[catalogs.architectures.sm90]` (`--gpu h100`). The value is
+the number of granted user bytes divided by 1024. For example, 12,287 B
+is exactly 11.9990234375 KiB. Save the constraint image with the overlay,
+then compile from the image alone. This changes a compiler permission,
+not the hardware on the bench.
+
+| Target | User bytes | Source geometries | Selected BK × stages | Modeled shared B | Loaded shared B |
+|---|---:|---:|---:|---:|---:|
+| SM86 | 12,287 → 12,288 | 91 → 137 | 16×3 → 32×3 | 6,144 → 12,288 | 4,096 → 8,192 |
+| SM86 | 16,383 → 16,384 | 153 → 196 | 32×3 → 32×3 | 12,288 → 12,288 | 8,192 → 8,192 |
+| SM86 | 24,575 → 24,576 | 286 → 358 | 32×3 → 64×3 | 12,288 → 24,576 | 8,192 → 16,384 |
+| SM86 | 73,727 → 73,728 | 1,187 → 1,298 | 64×3 → 128×3 | 36,864 → 73,728 | 24,576 → 49,152 |
+| SM90 | 8,191 → 8,192 | 38 → 62 | 16×3 → 64×1 | 6,144 → 8,192 | offline |
+| SM90 | 16,383 → 16,384 | 153 → 196 | 32×3 → 128×1 | 12,288 → 16,384 | offline |
+| SM90 | 16,511 → 16,512 | 196 → 196 | 128×1 → 128×1 | 16,384 → 16,384 | offline |
+| SM90 | 98,303 → 98,304 | 1,630 → 1,756 | 128×3 → 256×3 | 49,152 → 98,304 | offline |
+
+The source launch at 12,288 B uses two warps and a 16×16 output:
+`3 × (16 + 16) × 32 × 4 = 12,288`. Inspection of the emitted reduction
+loop confirms that the divisor of `tl.cdiv(k, ...)` changes. Across all
+eight SM86 artifacts, run `Projection` three times on the same pair of
+random tensors (seed 22127). The maximum difference from the rounded
+FP64 oracle was 0.00012969970703125. Loaded allocations were read with
+`allocation` in the [hardware replay](../benchmarks/physical_replay.py).
+
+On SM90, 16,511 → 16,512 B leaves the fused launch domain unchanged,
+but the standalone analytical `--inspect 32 32 32 4` gains its second
+stage at exactly `2 × (8192 + 64)` B. The analytical domain grows from
+7,957 to 8,501 points there. Conversely, 16,383 → 16,384 B changes the
+fused domain while that analytical family stays at 7,706. A change in the
+physical input is observable precisely where an implementation's demand
+crosses it. A changed count and a changed winner are separate observations.
+
+### Distribution replay
+
+The same 6d6492a source distribution (Linux x86-64, GCC 13) built wheels
+for CPython 3.10.21, 3.11.16, 3.12.3, 3.13.15, 3.14.7 and 3.15.0rc2.
+Install each one into a fresh environment outside the checkout, run
+[the wheel probe](../tests/packaging/check_wheel.py) in isolated mode,
+and compare the decoded records rather than serialized whitespace.
+The [source and schedule walkthrough](../docs/constraint-ir.md) provides
+the inputs. In each wheel, use the inline JSON-RPC image for both projection
+targets, all three matrix families, five row profiles, the three row
+lowerings and the [workspace interventions](schedule.md#workspace-is-a-query-bound--d22--2026-12-27).
+Compare the chosen protocol, stage window, covered count, workspace
+and constraint revision. The results agreed across all six interpreters.
+The offline worker needed neither a GPU runtime nor Torch to answer
+these queries. The native feasibility path covered installations without Z3.
+
+On CPython 3.14.7 with Torch 2.11.0+cpu the alias and session scenarios,
+deferred-annotation capture, occupancy and feedback cases also ran against
+the installed wheel. For live projection tests requesting the checkout's
+`examples` namespace, put the extracted source tree **after** the wheel
+on the import path and verify both `proofline` and `proofline._native`
+resolve under the environment's site-packages. This keeps the test inputs
+available without accidentally loading development code. The optional
+RTX 5090 Part B calibration input was external to this study.
