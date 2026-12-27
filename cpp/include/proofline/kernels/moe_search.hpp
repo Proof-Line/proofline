@@ -14,9 +14,21 @@ struct MoeProblem {
 struct MoeSearch {
     nongemm::Machine machine;
     occupancy::Limits limits;
+    // Empty axes derive from the two projections and the resolved launch limits.
     std::vector<nongemm::Count> block_m, block_n, block_k, warps, stages;
     occupancy::Count register_reserve, register_cap;
     double activation_bytes, weight_bytes;
+    occupancy::Count atom_k{1};
+    bool async_copy{};
+};
+
+struct MoeDomain {
+    // Candidate envelopes. Actual pipeline length depends on all three
+    // tile dimensions; team size further depends on accumulator allocation.
+    std::vector<nongemm::Count> block_m, block_n, block_k, warps;
+    occupancy::Capacity capacity{};
+    nongemm::Count max_stages{};
+    std::size_t admitted_tiles{}, priced_tiles{};
 };
 
 enum class MoeStrategy : std::size_t { Grouped, Padded, Loop };
@@ -37,6 +49,7 @@ struct MoePlan {
     std::size_t feasible{}, register_rejections{}, shared_rejections{}, residency_rejections{};
     std::vector<MoeChoice> choices;
     std::array<std::optional<MoeChoice>, 3> best_by_strategy;
+    MoeDomain domain{};
 
     [[nodiscard]] std::size_t
     attempted() const noexcept {

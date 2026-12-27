@@ -68,7 +68,12 @@ main() {
     assert(kernels::builtin_attention(lab, attention).plan.feasible == 0);
     const auto moe = kernels::builtin_moe(lab, "lab", "packed");
     assert(moe.activation_bytes == 2. && moe.weight_bytes == .5);
-    assert(kernels::search_moe(lab, {256, 512, true, {17, 0, 16, 0}}).feasible == 0);
+    // Both names use BF16 storage, but the local instruction mapped
+    // through "lab" admits K=16 while the revised BF16 atom mandates 256.
+    const kernels::MoeProblem experts{256, 512, true, {17, 0, 16, 0}};
+    assert(kernels::search_moe(lab, experts).feasible == 0);
+    const auto compact = kernels::search_moe(lab, experts, 1, "lab", "lab");
+    assert(compact.feasible > 0 && compact.choices.front().smem_bytes == 1024.);
     const auto row = kernels::builtin_reduction(lab, "RMSNorm", "wide");
     assert(row.element_bytes == 4. && row.limits == lab.limits());
     const auto reduced = kernels::schedule_reduction(lab, 4, 16384, "RMSNorm", "wide");

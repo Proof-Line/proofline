@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping, TypeVar, get_type_hints
+from typing import Any, Literal, TypeVar, get_type_hints
 
 from proofline.config import Catalog, catalog
 
-Axis = tuple[int, ...]
+Axis = tuple[int, ...] | Literal["derive"]
+
+
+def explicit(axis: Axis) -> tuple[int, ...]:
+    """An empty vector requests native derivation; user lists are always nonempty."""
+    return () if axis == "derive" else axis
 
 
 @dataclass(frozen=True)
@@ -108,6 +114,9 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
                 raise ValueError(f"{path}: unknown row pattern {value!r}")
             values[name] = value
         elif fields[name] == Axis:
+            if value == "derive":
+                values[name] = value
+                continue
             if (
                 not isinstance(value, (tuple, list))
                 or not value
@@ -131,7 +140,11 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
                 raise ValueError(f"{path} must be at least one")
             values[name] = float(value)
     policy: Policy = schema(**values)
-    if isinstance(policy, Attention) and min(policy.decode_rows) < policy.decode_max_rows:
+    if (
+        isinstance(policy, Attention)
+        and policy.decode_rows != "derive"
+        and min(policy.decode_rows) < policy.decode_max_rows
+    ):
         raise ValueError("nongemm.attention.decode_rows must cover decode_max_rows in one tile")
     if isinstance(policy, RowOperation) and policy.pattern == "scalar_loss" and policy.parameter_vectors:
         raise ValueError("scalar_loss reads logits and labels only; parameter_vectors must be zero")

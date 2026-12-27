@@ -85,3 +85,79 @@ def test_zipf_sweep_reuses_policy_without_reusing_token_counts() -> None:
     assert first == replay
     assert sum(first) == 303 and sum(second) == 309
     assert capped[:2] == [101, 101] and sum(capped) == 303
+
+
+def test_mixed_width_launch_windows_match_explicit_allocation() -> None:
+    from itertools import product
+
+    from proofline import ConstraintIR, compile_constraints
+
+    # SM reservation rounds this to 16 KiB of actual staged operands.
+    target: ConstraintIR = compile_constraints(
+        "h100", config={"catalogs": {"devices": {"h100": {"smem_per_sm_kb": 17}}}}
+    )
+    options: dict[str, Any] = {
+        "device": target,
+        "num_experts": 4,
+        "top_k_experts": 1,
+        "total_tokens": 33,
+        "routing_counts": [17, 0, 16, 0],
+        "hidden_dim": 96,
+        "ffn_dim": 128,
+        "dtype": "bf16",
+        "weight_dtype": "int4",
+        "gated_mlp": True,
+    }
+    report: dict[str, Any] = solve_moe_grouped_gemm_schedule(**options)
+    domain: dict[str, Any] = report["domain"]
+    assert domain["block_m"] == [16, 32]
+    assert domain["block_n"] == [16, 32, 64, 128, 256]
+    assert domain["block_k"] == [16, 32, 64, 128]
+    assert domain["warps"] == [1, 2, 4, 8, 16, 32]
+    assert domain["max_stages"] == 8
+    assert domain["shared_bytes_per_cta"] == 16 * 1024
+    physical: int = 0
+    tiles: set[tuple[int, int, int]] = set()
+    for m, n, k, warps in product(
+        domain["block_m"], domain["block_n"], domain["block_k"], domain["warps"]
+    ):
+        if warps > (m // 16) * (n // 8):
+            continue
+        threads: int = warps * 32
+        registers: int = 44 + (m * n + threads - 1) // threads
+        for stages in range(1, 128 // k + 1):
+            scratch: int = stages * (m * k * 2 + n * k // 2)
+            if target.evaluate_launch(threads, registers, scratch)["feasible"]:
+                physical += 1
+                tiles.add((m, n, k))
+    assert report["n_feasible"] == 3 * physical
+    assert domain["admitted_tiles"] == len(tiles)
+    assert domain["priced_tiles"] < len({(m, n) for m, n, _ in tiles})
+
+    # Materialize K explicitly: all tiles receive prices, with the same
+    # latency-minimizing representatives for each (strategy, M, N).
+    with use_config({"catalogs": {"nongemm": {"moe": {"block_k": domain["block_k"]}}}}):
+        priced: dict[str, Any] = solve_moe_grouped_gemm_schedule(**options)
+    assert priced["domain"]["priced_tiles"] == len(tiles)
+    assert priced["top_candidates"] == report["top_candidates"]
+    assert priced["strategy_comparison"] == report["strategy_comparison"]
+
+
+def test_archived_moe_axes_and_partial_policy_overrides() -> None:
+    options: dict[str, Any] = {
+        "device": "h100",
+        "num_experts": 4,
+        "top_k_experts": 1,
+        "total_tokens": 33,
+        "routing_counts": [17, 0, 16, 0],
+        "hidden_dim": 256,
+        "ffn_dim": 512,
+    }
+    previous: dict[str, Any] = solve_moe_grouped_gemm_schedule(**options, policy="moe_legacy")
+    assert previous["domain"]["derived"] == []
+    assert (previous["n_candidates_evaluated"], previous["n_feasible"]) == (432, 414)
+    with use_config({"catalogs": {"nongemm": {"moe": {"block_k": [16], "warps": [1]}}}}):
+        restricted: dict[str, Any] = solve_moe_grouped_gemm_schedule(**options)
+    assert restricted["domain"]["derived"] == ["block_m", "block_n", "stages"]
+    assert restricted["best_schedule"]["BLOCK_K"] == 16
+    assert restricted["best_schedule"]["num_warps"] == 1

@@ -53,53 +53,124 @@ total(std::vector<double>& terms) {
     return sum;
 }
 
-// Under this schedule model warps and stages affect admission only. All
-// admissible launches earn a feasibility count; the earliest represents the
-// geometry's stable tie winner without materializing duplicate candidates.
+// Counts can be wider than the signed physical quantities. Clip only
+// the search envelope; work and wave accounting remain exact.
+using Limit = occupancy::Count;
+constexpr Limit largest = std::numeric_limits<Limit>::max();
+
+Limit
+clip(Count value) {
+    return static_cast<Limit>(std::min<Count>(largest, value));
+}
+} // namespace
+
+MoeDomain
+moe::domain(const MoeSearch& q, const ProductSpace& space, Count rows, Count columns, Count depth) {
+    if (q.register_reserve < 0 || q.atom_k < 1)
+        throw std::invalid_argument("invalid MoE search domain");
+    for (const auto* axis : {&q.block_m, &q.block_n, &q.block_k, &q.warps, &q.stages})
+        if (std::ranges::find(*axis, 0) != axis->end())
+            throw std::invalid_argument("MoE tile dimensions and launch counts must be positive");
+    for (const double v :
+         {q.machine.bandwidth, q.machine.tensor_rate, q.activation_bytes, q.weight_bytes})
+        if (!(std::isfinite(v) && v > 0))
+            throw std::invalid_argument("MoE rates and element widths must be positive");
+
+    MoeDomain out;
+    out.capacity = space.capacity();
+    const auto axis = [](const std::vector<Count>& supplied, Limit grain, Count demand, Limit cap) {
+        if (!supplied.empty())
+            return supplied;
+        const auto values = bounded_doublings(grain, clip(demand), cap);
+        return std::vector<Count>(values.begin(), values.end());
+    };
+    // A single CTA shape serves the two differently oriented products.
+    // The minimum K panel must hold both mixed-width operands. The M,N
+    // dimensions describe warp-level dots, including masked expert tails.
+    const Limit grain_k = dot_grain(q.atom_k, q.activation_bytes == 1. ? 32 : 16);
+    const Limit k_min = q.block_k.empty() ? grain_k : clip(std::ranges::min(q.block_k));
+    const Limit m_min = q.block_m.empty() ? 16 : clip(std::ranges::min(q.block_m));
+    const Limit n_min = q.block_n.empty() ? 16 : clip(std::ranges::min(q.block_n));
+    out.block_m = axis(q.block_m, 16, rows, space.max_rows(n_min, k_min));
+    out.block_n = axis(q.block_n, 16, columns, space.max_columns(m_min, k_min));
+    out.block_k = axis(q.block_k, grain_k, depth, space.max_depth(m_min, n_min));
+    out.warps = axis(q.warps, 1, 0, out.capacity.warps);
+    return out;
+}
+
+// Warps and stages affect admission alone. Count every legal choice but
+// evaluate occupancy only for the first witness of the stable price tie.
 std::optional<MoeChoice>
-admit(const MoeSearch& q, const moe::Population& p, MoePlan& plan) {
+moe::admit(
+    const MoeSearch& q,
+    const ProductSpace& space,
+    Count m,
+    Count n,
+    std::span<const Count> depths,
+    Count depth,
+    MoePlan& plan
+) {
     const occupancy::Limits& l = q.limits;
+    MoeDomain& domain = plan.domain;
     std::optional<MoeChoice> first;
     constexpr std::size_t strategies = 3;
-    if (!p.block_m || !p.block_n || !p.block_k)
-        throw std::invalid_argument("MoE tile dimensions must be positive");
-    for (const Count warps : q.warps) {
+    const Count k = depths.front();
+    const ProductPanel panel{clip(m), clip(n), clip(k)};
+    Count count = q.stages.size();
+    Count accepted_depths = 1;
+    Count peak_stages = 0;
+    if (q.stages.empty()) {
+        // For this layout the panel budget is in units of K; register
+        // demand depends only on M,N and the team. Count all K x stage
+        // intervals once instead of inverting the same registers per K.
+        const Count budget = static_cast<Count>(space.max_depth(panel.m, panel.n));
+        accepted_depths = 0;
+        for (const Count bk : depths) {
+            const Count panels = q.async_copy ? 1 + (depth - 1) / bk : 1;
+            const Count end = std::min(panels, budget / bk);
+            if (!end)
+                break;
+            ++accepted_depths;
+            count += end;
+            peak_stages = std::max(peak_stages, end);
+        }
+        if (!count)
+            return {};
+    }
+    for (const Count warps : domain.warps) {
         if (warps > static_cast<Count>(l.max_threads / l.warp_size))
             continue;
-        const auto threads = static_cast<occupancy::Count>(warps) * l.warp_size;
-        occupancy::Count registers = 512;
-        if (q.register_reserve < 512
-            && p.block_m <= std::numeric_limits<Count>::max() / p.block_n) {
-            const Count area = p.block_m * p.block_n;
-            const Count per_thread = (area - 1) / static_cast<Count>(threads) + 1;
-            registers = std::min<occupancy::Count>(
-                512,
-                static_cast<occupancy::Count>(std::min<Count>(per_thread, 512)) + q.register_reserve
-            );
-        }
+        // The dyadic warp-dot family assigns at least one 16x8 output
+        // fragment to every warp. Explicit launch axes retain their own ABI.
+        if (q.warps.empty()
+            && (warps - 1) / std::max<Count>(1, n / 8) >= std::max<Count>(1, m / 16))
+            continue;
+        const ProductWindow window = space.window(panel, static_cast<Limit>(warps));
+        const auto threads = static_cast<Limit>(warps) * l.warp_size;
+        const Limit registers = window.registers;
         if (registers > std::min(q.register_cap, l.max_registers_per_thread)) {
-            plan.register_rejections += strategies * q.stages.size();
+            plan.register_rejections += strategies * count;
             continue;
         }
-        const double scratch = static_cast<double>(p.block_m) * p.block_k * q.activation_bytes
-                               + static_cast<double>(p.block_k) * p.block_n * q.weight_bytes;
-        for (const Count stages : q.stages) {
-            const double bytes = std::ceil(stages * scratch);
+        const auto record = [&](Count stages, Count multiplicity) {
+            const double bytes = std::ceil(stages * window.stage_bytes);
             if (bytes > l.smem_per_cta) {
-                plan.shared_rejections += strategies;
-                continue;
+                plan.shared_rejections += strategies * multiplicity;
+                return;
             }
-            const occupancy::Result r = occupancy::evaluate(l, {registers, threads, bytes});
-            if (r.infeasible) {
-                plan.residency_rejections += strategies;
-                continue;
+            if (stages > static_cast<Count>(window.max_stages)) {
+                plan.residency_rejections += strategies * multiplicity;
+                return;
             }
-            plan.feasible += strategies;
-            if (!first)
+            plan.feasible += strategies * multiplicity;
+            domain.max_stages = std::max(domain.max_stages, std::max(stages, peak_stages));
+            if (!first) {
+                domain.admitted_tiles += accepted_depths;
+                const occupancy::Result r = occupancy::evaluate(l, {registers, threads, bytes});
                 first = MoeChoice{
-                    p.block_m,
-                    p.block_n,
-                    p.block_k,
+                    m,
+                    n,
+                    k,
                     MoeStrategy::Grouped,
                     warps,
                     stages,
@@ -112,33 +183,26 @@ admit(const MoeSearch& q, const moe::Population& p, MoePlan& plan) {
                     0,
                     0
                 };
-        }
+            }
+        };
+        if (q.stages.empty())
+            record(1, count);
+        else
+            for (const Count stages : q.stages)
+                record(stages, 1);
     }
     return first;
 }
-} // namespace
 
 MoePlan
-moe::select(const MoeSearch& q, const Work& work, std::size_t top_k) {
-    if (!top_k
-        || work.expert_order.empty()
-        || q.limits.warp_size <= 0
-        || q.limits.max_threads <= 0
-        || q.register_reserve < 0
-        || q.warps.empty()
-        || q.stages.empty()
-        || std::ranges::find(q.warps, 0) != q.warps.end()
-        || std::ranges::find(q.stages, 0) != q.stages.end())
+moe::select(const MoeSearch& q, Work work, std::size_t top_k) {
+    if (!top_k || work.expert_order.empty())
         throw std::invalid_argument("invalid MoE search domain");
-    for (const double v :
-         {q.machine.bandwidth, q.machine.tensor_rate, q.activation_bytes, q.weight_bytes})
-        if (!(std::isfinite(v) && v > 0))
-            throw std::invalid_argument("MoE rates and element widths must be positive");
     for (const double v : {q.machine.launch, work.up_weight_bytes, work.down_weight_bytes})
         if (!(std::isfinite(v) && v >= 0))
             throw std::invalid_argument("invalid MoE launch or projection weights");
 
-    MoePlan plan{};
+    MoePlan plan = std::move(work.plan);
     plan.useful_flops = work.useful_flops;
     plan.weight_bytes = work.expert_order.size() * (work.up_weight_bytes + work.down_weight_bytes);
     plan.compulsory_bytes = plan.weight_bytes + work.activation_bytes + work.activation_bytes;
@@ -153,9 +217,6 @@ moe::select(const MoeSearch& q, const Work& work, std::size_t top_k) {
     std::vector<MoeChoice> ranked;
     const std::array<std::size_t, 1> single{0};
     for (const Population& p : work.populations) {
-        const std::optional<MoeChoice> allocation = admit(q, p, plan);
-        if (!allocation)
-            continue;
         const auto batch = [&](const nongemm::Projection& projection) {
             return nongemm::grouped(
                 q.machine,
@@ -167,7 +228,7 @@ moe::select(const MoeSearch& q, const Work& work, std::size_t top_k) {
         };
         double grouped_time = 0;
         const auto price = [&](MoeStrategy strategy, nongemm::Sequence timing, double waste) {
-            MoeChoice c = *allocation;
+            MoeChoice c = p.allocation;
             c.strategy = strategy;
             c.seconds = total(timing.durations);
             c.efficiency = timing.efficiency;
@@ -245,6 +306,11 @@ struct Natural {
         return Natural(n / d + (n % d != 0));
     }
 
+    Count
+    bounded() const {
+        return n;
+    }
+
     double
     real() const {
         return static_cast<double>(n);
@@ -262,7 +328,14 @@ search_moe(const MoeSearch& q, const MoeProblem& problem, std::size_t top_k) {
     const std::vector<Natural> counts(problem.routed.begin(), problem.routed.end());
     return moe::select(
         q,
-        moe::project(q, Natural(problem.hidden), Natural(problem.ffn), problem.gated, counts),
+        moe::project(
+            q,
+            Natural(problem.hidden),
+            Natural(problem.ffn),
+            problem.gated,
+            counts,
+            top_k
+        ),
         top_k
     );
 }

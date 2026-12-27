@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
 from typing import Any
 
@@ -27,7 +28,7 @@ from proofline.scheduling.non_gemm_common import (
     _safe_int_ratio,
     _validate_device_numbers,
 )
-from proofline.scheduling.nongemm_policy import MoE, resolve_policy
+from proofline.scheduling.nongemm_policy import MoE, explicit, resolve_policy
 
 
 def solve_moe_grouped_gemm_schedule(
@@ -152,11 +153,15 @@ def _solve_moe_grouped_gemm_schedule_impl(
     n_up: int = (2 * f_dim) if gated_b else f_dim
     n_down: int = h_dim
     machine: nongemm.Machine = nongemm.Machine(f_tc, _f_fp32, _f_sfu, bw, tau_g_s, n_sm)
-    bm_opts, bn_opts, bk_opts = policy.block_m, policy.block_n, policy.block_k
-    warp_opts: tuple[int, ...] = policy.warps
-    stage_opts: tuple[int, ...] = (
-        policy.async_stages if (cap.has_cp_async or cap.has_tma) else policy.sync_stages
-    )
+    async_copy: bool = cap.has_cp_async or cap.has_tma
+    axes: dict[str, tuple[int, ...]] = {
+        "block_m": explicit(policy.block_m),
+        "block_n": explicit(policy.block_n),
+        "block_k": explicit(policy.block_k),
+        "warps": explicit(policy.warps),
+        "stages": explicit(policy.async_stages if async_copy else policy.sync_stages),
+    }
+    instruction: dict[str, Any] = ir.instruction(spelling)
     resources: tuple[str, ...] = (
         "weight_and_act_hbm_bandwidth",
         "tensor_core_compute",
@@ -167,21 +172,25 @@ def _solve_moe_grouped_gemm_schedule_impl(
         moe_search.Search(
             machine,
             limits,
-            bm_opts,
-            bn_opts,
-            bk_opts,
-            warp_opts,
-            stage_opts,
-            min(policy.register_reserve, 512),
+            axes["block_m"],
+            axes["block_n"],
+            axes["block_k"],
+            axes["warps"],
+            axes["stages"],
+            # Every product needs at least one accumulator register. A
+            # reserve at the hardware ceiling already rules out every team.
+            min(policy.register_reserve, cap.max_regs_per_thread_hw),
             min(max_regs_i, cap.max_regs_per_thread_hw),
             b_act,
             b_w,
+            instruction["atom"][2],
+            async_copy,
         ),
         h_dim,
         f_dim,
         gated_b,
         counts_t,
-        min(top_k_i, 3 * len(bm_opts) * len(bn_opts)),
+        min(top_k_i, sys.maxsize),
     )
     names: tuple[str, ...] = ("persistent_grouped_gemm", "padded_batched_gemm", "per_expert_loop")
 
@@ -249,7 +258,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
     else:
         uniform_waste_bm = None
 
-    mma_isa: str = ir.instruction(spelling)["instruction_family"]
+    mma_isa: str = instruction["instruction_family"]
     mixed_note: str = (
         f" (mixed {dk}/{w_dk} requires on-the-fly weight dequant)" if dk != w_dk else ""
     )
@@ -309,6 +318,12 @@ def _solve_moe_grouped_gemm_schedule_impl(
             "model_lower_bound_us": round(t_lb_us, 3),
         },
         "pipeline_isa_note": isa_note,
+        "domain": {
+            **plan.domain,
+            "derived": [key for key, values in axes.items() if not values],
+            "stages": list(axes["stages"]) if axes["stages"] else "derive",
+            "async_copy": async_copy,
+        },
         "n_candidates_evaluated": plan.attempted,
         "n_feasible": plan.feasible,
         "rejection_histogram": rej_hist,

@@ -3,13 +3,14 @@
 #include <cmath>
 #include <map>
 #include <proofline/kernels/moe_search.hpp>
+#include <proofline/kernels/product_space.hpp>
 #include <stdexcept>
 
 namespace proofline::kernels::moe {
 using Count = nongemm::Count;
 
 struct Population {
-    Count block_m, block_n, block_k;
+    MoeChoice allocation;
     nongemm::Projection grouped, padded;
     std::vector<nongemm::Projection> expert_work;
     double grouped_waste, padded_waste;
@@ -19,9 +20,21 @@ struct Work {
     double up_weight_bytes, down_weight_bytes, useful_flops, activation_bytes;
     std::vector<std::size_t> expert_order;
     std::vector<Population> populations;
+    MoePlan plan;
 };
 
-MoePlan select(const MoeSearch& request, const Work& work, std::size_t top_k);
+MoePlan select(const MoeSearch& request, Work work, std::size_t top_k);
+
+MoeDomain domain(const MoeSearch&, const ProductSpace&, Count rows, Count columns, Count depth);
+std::optional<MoeChoice> admit(
+    const MoeSearch&,
+    const ProductSpace&,
+    Count m,
+    Count n,
+    std::span<const Count> depths,
+    Count depth,
+    MoePlan&
+);
 
 // The integer backend affects only the exact discrete geometry, never admission,
 // pricing, or ranking. Fall back to the host's arbitrary-width integers if a
@@ -33,7 +46,8 @@ project(
     Integer hidden,
     Integer ffn,
     bool gated,
-    const std::vector<Integer>& counts
+    const std::vector<Integer>& counts,
+    std::size_t top_k
 ) {
     if (!(q.machine.processors >= 1
           && q.machine.processors < 0x1p64
@@ -42,9 +56,6 @@ project(
         || ffn < Integer(1))
         throw std::invalid_argument("invalid MoE machine or projection dimensions");
     const Count processors = static_cast<Count>(q.machine.processors);
-    for (const auto* axis : {&q.block_m, &q.block_n, &q.block_k})
-        if (axis->empty() || std::ranges::find(*axis, 0) != axis->end())
-            throw std::invalid_argument("MoE tile dimensions must be positive");
     const Integer outputs = gated ? ffn * Integer(2) : ffn;
     Work work{};
     work.up_weight_bytes = (hidden * outputs).real() * q.weight_bytes;
@@ -76,7 +87,30 @@ project(
     const Integer core = Integer(2) * assigned * hidden;
     work.useful_flops = (core * outputs).real() + (core * ffn).real();
 
-    for (const Count m : q.block_m) {
+    const Count depth = std::max(hidden, ffn).bounded();
+    // The MoE register reserve accounts for fragments and descriptors.
+    // The remaining per-thread footprint is the FP32 output accumulator.
+    const ProductSpace space(
+        q.limits,
+        {q.activation_bytes, q.weight_bytes, {.base = q.register_reserve}}
+    );
+    MoeDomain& axes = work.plan.domain;
+    axes = domain(
+        q,
+        space,
+        dictionary.rbegin()->first.bounded(),
+        std::max(outputs, hidden).bounded(),
+        depth
+    );
+    // For dyadic axes, doubling M or N can at best halve the CTA count
+    // and therefore at best halve its ceiling in waves. Each slot then
+    // does twice the work. Neither padded traffic nor waste can improve.
+    // Count earlier *admitted* (M,N) pairs in the lower rectangle: each is
+    // an independent witness for each strategy under the stable tie rule.
+    const bool monotone = q.block_m.empty() && q.block_n.empty() && q.block_k.empty();
+    std::vector<std::size_t> prefix(axes.block_n.size());
+    const std::size_t group = q.block_k.empty() && q.stages.empty() ? axes.block_k.size() : 1;
+    for (const Count m : axes.block_m) {
         Integer grouped(0);
         std::vector<Integer> per_expert;
         for (const Integer& count : unique)
@@ -92,10 +126,28 @@ project(
         const double grouped_waste = waste(grouped);
         const double padded_waste = waste(padded);
         const double padded_bytes = active * (padded * Integer(m)).ratio(assigned);
-        for (const Count n : q.block_n) {
-            const Integer up_columns = outputs.ceil(n);
-            const Integer down_columns = hidden.ceil(n);
-            for (const Count k : q.block_k) {
+        std::size_t admitted = 0;
+        for (std::size_t i = 0; i < axes.block_n.size(); ++i) {
+            const Count n = axes.block_n[i];
+            const bool dominated = monotone && prefix[i] + admitted >= top_k;
+            bool seen = false;
+            for (std::size_t j = 0; j < axes.block_k.size(); j += group) {
+                const auto depths = std::span<const Count>(axes.block_k).subspan(j, group);
+                const auto allocation = admit(q, space, m, n, depths, depth, work.plan);
+                if (!allocation)
+                    continue;
+                const Count k = allocation->block_k;
+                // Doubling K can only increase the padded work of either
+                // projection. All other price terms and the M,N signature
+                // are unchanged, so the first admitted K wins also on ties.
+                if (seen && q.block_k.empty())
+                    continue;
+                seen = true;
+                if (dominated)
+                    continue;
+                ++axes.priced_tiles;
+                const Integer up_columns = outputs.ceil(n);
+                const Integer down_columns = hidden.ceil(n);
                 const Integer tile = Integer(2) * Integer(m) * Integer(n) * Integer(k);
                 const Integer up_work = tile * hidden.ceil(k);
                 const Integer down_work = tile * ffn.ceil(k);
@@ -111,9 +163,7 @@ project(
                     };
                 };
                 Population population{
-                    m,
-                    n,
-                    k,
+                    *allocation,
                     projection(grouped, active),
                     projection(padded, padded_bytes),
                     {},
@@ -127,6 +177,8 @@ project(
                     );
                 work.populations.push_back(std::move(population));
             }
+            admitted += seen;
+            prefix[i] += admitted;
         }
     }
     return work;

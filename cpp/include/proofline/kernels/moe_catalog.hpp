@@ -18,6 +18,20 @@ namespace proofline::kernels {
     std::string_view weight_dtype = {}
 );
 
+[[nodiscard]] MoeSearch builtin_moe(
+    const resources::ConstraintIR& constraints,
+    std::string_view dtype,
+    std::string_view weight_dtype,
+    nongemm::AxisPolicy policy
+);
+
+[[nodiscard]] MoeSearch builtin_moe(
+    const resources::ResourceProfile& profile,
+    std::string_view dtype,
+    std::string_view weight_dtype,
+    nongemm::AxisPolicy policy
+);
+
 // One-shot native equivalent of the schedule command for a routed histogram.
 [[nodiscard]] MoePlan search_moe(
     const resources::ConstraintIR& constraints,

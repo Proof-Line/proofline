@@ -31,12 +31,12 @@
   },
   "moe": {
     "kind": "moe",
-    "block_m": [16, 32, 64, 128],
-    "block_n": [64, 128, 256],
-    "block_k": [32, 64],
-    "warps": [4, 8],
-    "async_stages": [2, 3, 4],
-    "sync_stages": [1, 2],
+    "block_m": "derive",
+    "block_n": "derive",
+    "block_k": "derive",
+    "warps": "derive",
+    "async_stages": "derive",
+    "sync_stages": "derive",
     "register_reserve": 44,
     "weight_cache_fraction": 0.7
   },
@@ -55,6 +55,15 @@
     "bandwidth_floor_fraction": 0.05,
     "cache_fraction": 0.5,
     "cache_traffic_fraction": 0.25
+  },
+  "moe_legacy": {
+    "extends": "moe",
+    "block_m": [16, 32, 64, 128],
+    "block_n": [64, 128, 256],
+    "block_k": [32, 64],
+    "warps": [4, 8],
+    "async_stages": [2, 3, 4],
+    "sync_stages": [1, 2]
   },
   "rmsnorm": {
     "kind": "row",

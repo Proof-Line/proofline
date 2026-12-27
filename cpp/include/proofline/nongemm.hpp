@@ -1,4 +1,5 @@
 #pragma once
+#include "proofline/kernels/axis_policy.hpp"
 #include "proofline/occupancy.hpp"
 #include <array>
 #include <cstddef>
@@ -10,6 +11,8 @@
 namespace proofline::nongemm {
 
 using Count = std::uint64_t;
+
+using kernels::AxisPolicy;
 
 struct Capacity {
     occupancy::Count register_elements;

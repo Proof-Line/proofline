@@ -17,6 +17,8 @@ class Search:
         cap: int,
         activation_bytes: float,
         weight_bytes: float,
+        atom_k: int = ...,
+        async_copy: bool = ...,
         /,
     ) -> None: ...
 
@@ -37,6 +39,8 @@ class Choice:
     binding: int
 
 class Plan:
+    @property
+    def domain(self) -> dict[str, int | list[int]]: ...
     useful_flops: float
     weight_bytes: float
     compulsory_bytes: float
