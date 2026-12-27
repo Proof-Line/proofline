@@ -1,6 +1,17 @@
 # Emit array aggregates recursively; scalar escaping and record conventions
 # stay shared with the resource and planning catalogs.
 include("${CMAKE_CURRENT_LIST_DIR}/records.cmake")
+
+# "derive" is a domain constructor, distinct from an explicitly empty axis.
+function(kernel_derived out json key)
+  string(JSON value GET "${json}" "${key}")
+  if(value STREQUAL "derive")
+    set("${out}" true PARENT_SCOPE)
+  else()
+    set("${out}" false PARENT_SCOPE)
+  endif()
+endfunction()
+
 function(kernel_literal out json key)
   string(JSON type TYPE "${json}" "${key}")
   if(type STREQUAL "ARRAY")
@@ -15,6 +26,13 @@ function(kernel_literal out json key)
       endforeach()
     endif()
     string(APPEND value "}")
+  elseif(type STREQUAL "STRING")
+    kernel_derived(derived "${json}" "${key}")
+    if(derived)
+      set(value "{}")
+    else()
+      literal(value "${json}" "${key}" "{}")
+    endif()
   else()
     literal(value "${json}" "${key}" "{}")
   endif()
