@@ -1,4 +1,5 @@
 proofline_primitives(planning inference routing distributed training fleet)
+proofline_service(planning tensor_study NO_BINDING)
 proofline_service(planning decoder_ir NO_BINDING)
 proofline_service(planning catalog NO_BINDING)
 proofline_service(planning cluster_serving)

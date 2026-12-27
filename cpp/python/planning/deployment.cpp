@@ -1,10 +1,49 @@
 #include "proofline/planning/deployment.hpp"
+#include "proofline/planning/tensor_study.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 namespace proofline::bindings {
 namespace py = pybind11;
+
+namespace {
+template <class Study>
+void
+bind_study(py::class_<Study>& type) {
+    using namespace proofline::planning::deployment;
+    type.def("assess", &Study::assess, py::arg("offer"), py::call_guard<py::gil_scoped_release>())
+        .def(
+            "sweep",
+            [](const Study& study, const std::vector<Offer>& precisions) {
+                py::gil_scoped_release release;
+                return study.sweep(precisions);
+            },
+            py::arg("precisions")
+        )
+        .def(
+            "compare",
+            [](const Study& study, const std::vector<Offer>& offers) {
+                py::gil_scoped_release release;
+                return study.compare(offers);
+            },
+            py::arg("offers")
+        )
+        .def(
+            "fit",
+            [](const Study& study,
+               const Offer& primary,
+               const std::vector<Offer>& precisions,
+               const std::vector<Offer>& comparisons) {
+                py::gil_scoped_release release;
+                return study.fit(primary, precisions, comparisons);
+            },
+            py::arg("primary"),
+            py::arg("precisions"),
+            py::arg("comparisons")
+        );
+}
+} // namespace
 
 void
 bind_deployment(py::module_& m) {
@@ -110,43 +149,40 @@ bind_deployment(py::module_& m) {
         .def_readonly("sweep", &Recommendation::sweep)
         .def_readonly("economics", &Recommendation::economics)
         .def_readonly("evaluate_expert_offload", &Recommendation::evaluate_expert_offload);
-    py::class_<Study>(m, "Study")
+    auto decoder = py::class_<Study>(m, "Study");
+    decoder.def(
+        py::init<inference::Architecture, inference::Coefficients, Scenario, Policy>(),
+        py::arg("model"),
+        py::arg("costs"),
+        py::arg("scenario"),
+        py::arg("policy")
+    );
+    bind_study(decoder);
+    auto tensor = py::class_<TensorStudy>(m, "TensorStudy");
+    bind_study(tensor);
+    tensor.def_property_readonly("probe_batch", &TensorStudy::probe_batch)
         .def(
-            py::init<inference::Architecture, inference::Coefficients, Scenario, Policy>(),
-            py::arg("model"),
-            py::arg("costs"),
-            py::arg("scenario"),
-            py::arg("policy")
+            "work",
+            [](const TensorStudy& study) {
+                const performance::TensorWork work = study.prefill();
+                using namespace pybind11::literals;
+                return py::dict(
+                    "tensor_flops"_a = work.tensor_flops,
+                    "scalar_flops"_a = work.scalar_flops,
+                    "parameters"_a = work.parameters,
+                    "buffers"_a = work.buffers,
+                    "weight_reads"_a = work.weight_reads,
+                    "buffer_reads"_a = work.buffer_reads,
+                    "activation_traffic"_a = work.activation_traffic,
+                    "peak_activations"_a = work.peak_activations,
+                    "stages"_a = work.stages
+                );
+            }
         )
-        .def("assess", &Study::assess, py::arg("offer"), py::call_guard<py::gil_scoped_release>())
         .def(
-            "sweep",
-            [](const Study& study, const std::vector<Offer>& precisions) {
-                py::gil_scoped_release release;
-                return study.sweep(precisions);
-            },
-            py::arg("precisions")
-        )
-        .def(
-            "compare",
-            [](const Study& study, const std::vector<Offer>& offers) {
-                py::gil_scoped_release release;
-                return study.compare(offers);
-            },
-            py::arg("offers")
-        )
-        .def(
-            "fit",
-            [](const Study& study,
-               const Offer& primary,
-               const std::vector<Offer>& precisions,
-               const std::vector<Offer>& comparisons) {
-                py::gil_scoped_release release;
-                return study.fit(primary, precisions, comparisons);
-            },
-            py::arg("primary"),
-            py::arg("precisions"),
-            py::arg("comparisons")
+            "peak_activations",
+            &TensorStudy::peak_activations,
+            py::call_guard<py::gil_scoped_release>()
         );
 }
 } // namespace proofline::bindings

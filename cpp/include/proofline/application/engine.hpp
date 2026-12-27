@@ -1,5 +1,6 @@
 #pragma once
 
+#include <proofline/application/serving_ir.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
 #include <proofline/performance/analysis.hpp>
 #include <proofline/planning/catalog.hpp>
@@ -141,6 +142,15 @@ public:
         double hourly_usd,
         planning::deployment::Scenario scenario = planning::deployment::builtin_scenario(),
         std::span<const planning::deployment::Offer> comparisons = {}) const;
+
+    [[nodiscard]] application::serving::Result
+    fit(const semantics::Program& program,
+        planning::deployment::Count devices = 1,
+        std::string_view format = {},
+        double hourly_usd = 0.,
+        planning::deployment::Scenario scenario = planning::deployment::builtin_scenario(),
+        std::span<const application::serving::Target> comparisons = {},
+        semantics::LinkRequest link = {}) const;
 
 private:
     resources::ConstraintIR constraints_;

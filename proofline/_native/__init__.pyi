@@ -98,6 +98,7 @@ from . import scans as scans
 from . import schedule as schedule
 from . import schedule_signatures as schedule_signatures
 from . import selection as selection
+from . import serving_ir as serving_ir
 from . import silicon as silicon
 from . import source as source
 from . import spatial as spatial

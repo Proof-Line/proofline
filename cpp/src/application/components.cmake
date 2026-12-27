@@ -1,3 +1,4 @@
+proofline_service(application serving_ir)
 proofline_service(application source_decoder NO_BINDING)
 proofline_service(application engine HEADERS include/proofline/proofline.hpp)
 proofline_service(application source)

@@ -58,6 +58,13 @@ main(int argc, char** argv) {
         engine.fit(planning::deployment::builtin_model("llama3-8b"), 1, "w4a16", 2.8);
     if (!serving.recommendation.primary.meets_slo())
         return 3;
+    const auto semantic =
+        planning::decoder_program({planning::deployment::builtin_model("llama3-8b"), "private"});
+    const auto paired = engine.fit(semantic, 1, "w4a16", 2.8);
+    if (!paired.launch
+        || paired.launch->batch != serving.launch.batch
+        || paired.constraint_revision != engine.constraints().revision())
+        return 10;
 
     // Slots: x, one, x+1, relu(x+1), relu(x+1)*x.
     using kernels::Op;

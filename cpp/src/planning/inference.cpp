@@ -1,4 +1,5 @@
 #include "proofline/inference.hpp"
+#include "batch_point.hpp"
 #include "proofline/inference_memory.hpp"
 #include "proofline/roofline.hpp"
 
@@ -455,10 +456,7 @@ Plan::sweep(Replica replica, std::span<const Count> batches) const {
             integrate(decode, device, request.generated).seconds * 1e3 / steps;
         const double pure =
             computation + (replica.latency_seconds + replica.seconds_per_token * batch) * 1e3;
-        const double tpot = pure + (batch > 1 ? replica.prefill_fraction * ttft / steps : 0);
-        const double throughput =
-            tpot > 0 ? batch * 1e3 / std::max(tpot, 1e-6) * replica.replicas : 0;
-        points.push_back({batch, ttft, pure, tpot, throughput});
+        points.push_back(generation_point(replica, batch, steps, ttft, pure));
     }
     return points;
 }

@@ -666,10 +666,19 @@ optimization(const app::Study& result, const Locations& loc, const Options& opti
 
 app::Image
 read_image(const py::dict& document) {
-    if (!document.contains("schema") || document["schema"].cast<std::string>() != schema)
+    if (!document.contains("schema")
+        || !py::isinstance<py::str>(document["schema"])
+        || document["schema"].cast<std::string>() != schema)
         throw std::invalid_argument("Expected a proofline.source.v1 document");
     if (!document.contains("program"))
         throw std::invalid_argument("Use source compile to save a semantic program");
+    for (const auto* key : {"files", "classes", "diagnostics"})
+        if (!document.contains(key)
+            || !py::isinstance<py::sequence>(document[key])
+            || py::isinstance<py::str>(document[key]))
+            throw std::invalid_argument(std::string("Expected a source image array: ") + key);
+    if (!py::isinstance<py::dict>(document["program"]))
+        throw std::invalid_argument("Expected a semantic program object");
     app::Image image;
     for (const py::handle row : document["files"]) {
         image.files.push_back(

@@ -1,5 +1,6 @@
 #include "proofline/planning/deployment.hpp"
 #include "proofline/decimal.hpp"
+#include "proofline/planning/tensor_study.hpp"
 
 #include <algorithm>
 #include <array>
@@ -24,10 +25,13 @@ display_rate(Rate rate) noexcept {
 
 [[nodiscard]] auto
 rank(const Outcome& outcome) {
-    const double price = round_scaled(outcome.objective.usd_per_million, 1e4);
+    const double raw = outcome.objective.usd_per_million;
+    const double price = round_scaled(raw, 1e4);
+    // Tiny programs can have genuine prices below one display quantum.
+    const double known = raw < 0.0001 ? raw : price;
     return std::tuple{
         !outcome.meets_slo(),
-        price > 0 ? price : std::numeric_limits<double>::infinity(),
+        known > 0 ? known : std::numeric_limits<double>::infinity(),
         -display_rate(outcome.objective)
     };
 }
@@ -144,11 +148,12 @@ replica(
     };
 }
 
+template <class Sweep>
 [[nodiscard]] std::optional<Batch>
 best_colocated(
     std::span<const Batch> batches,
-    const inference::Plan& plan,
-    inference::Replica fleet,
+    const Sweep& sweep,
+    Count replicas,
     const Budget& budget,
     Count refinements
 ) {
@@ -176,10 +181,10 @@ best_colocated(
     Count hi = next->latency.batch;
     for (Count i = 0; i < refinements && hi - lo > 1; ++i) {
         const Count mid = lo + (hi - lo) / 2;
-        const BatchPoint point = plan.sweep(fleet, std::array{mid}).front();
+        const BatchPoint point = sweep(std::array{mid}).front();
         if (budget.accepts(point)) {
             lo = mid;
-            consider(budget.describe(point, fleet.replicas));
+            consider(budget.describe(point, replicas));
         } else {
             hi = mid;
         }
@@ -215,7 +220,7 @@ disaggregate(std::span<const Batch> grid, Count replicas, Count degree, const Bu
     }
     if (!selected)
         return std::nullopt;
-    const double pre = 1e3 / std::max(selected->ttft_ms, 1e-6);
+    const double pre = grid.front().latency.batch * 1e3 / std::max(selected->ttft_ms, 1e-6);
     const double decode = requests(*selected);
     // Capacity is the minimum of two affine rates: inspect the integer neighbors
     // of their crossing, favoring fewer prefill devices on displayed ties.
@@ -231,6 +236,52 @@ disaggregate(std::span<const Batch> grid, Count replicas, Count degree, const Bu
     if (low + 1 < replicas && display_rate(rate(low + 1)) > display_rate(rate(n)))
         n = low + 1;
     return Split{degree, n, replicas - n, *selected, rate(n)};
+}
+
+template <class Sweep>
+void
+select_batches(
+    Outcome& layout,
+    const Policy& policy,
+    const Budget& budget,
+    const Sweep& sweep,
+    std::span<const Count> domain = {}
+) {
+    const Count replicas = layout.replicas;
+    const std::vector<Count> sizes = domain.empty()
+                                         ? grid(layout.max_batch, policy.batch_growth)
+                                         : std::vector<Count>(
+                                               domain.begin(),
+                                               std::ranges::upper_bound(domain, layout.max_batch)
+                                           );
+    const std::vector<BatchPoint> points = sweep(sizes);
+    layout.grid.reserve(points.size());
+    for (const BatchPoint& point : points)
+        layout.grid.push_back(budget.describe(point, replicas));
+    layout.colocated = best_colocated(
+        layout.grid,
+        sweep,
+        replicas,
+        budget,
+        domain.empty() ? policy.frontier_steps : 0
+    );
+    if (layout.colocated) {
+        layout.objective = budget.objective(*layout.colocated);
+        layout.mode = !budget.scenario.generated           ? Mode::Prefill
+                      : display_rate(layout.objective) > 0 ? Mode::Colocated
+                                                           : Mode::Infeasible;
+    }
+    if (policy.allow_pd_disagg && budget.scenario.generated) {
+        layout.disaggregated = disaggregate(layout.grid, replicas, layout.degree, budget);
+        if (layout.disaggregated
+            && (!layout.colocated
+                || display_rate(layout.disaggregated->output)
+                       > display_rate(layout.objective) * policy.pd_min_speedup)) {
+            layout.objective = layout.disaggregated->output;
+            layout.mode =
+                display_rate(layout.objective) > 0 ? Mode::Disaggregated : Mode::Infeasible;
+        }
+    }
 }
 
 [[nodiscard]] Outcome
@@ -266,30 +317,32 @@ evaluate_layout(
     if (slots >= double(std::numeric_limits<Count>::max()))
         throw std::overflow_error("KV batch capacity exceeds the supported count");
     layout.max_batch = static_cast<Count>(slots);
-    const std::vector<Count> sizes = grid(layout.max_batch, policy.batch_growth);
-    const std::vector<BatchPoint> points = plan.sweep(fleet, sizes);
-    layout.grid.reserve(points.size());
-    for (const BatchPoint& point : points)
-        layout.grid.push_back(budget.describe(point, fleet.replicas));
-    layout.colocated = best_colocated(layout.grid, plan, fleet, budget, policy.frontier_steps);
-    if (layout.colocated) {
-        layout.objective = budget.objective(*layout.colocated);
-        layout.mode = !budget.scenario.generated           ? Mode::Prefill
-                      : display_rate(layout.objective) > 0 ? Mode::Colocated
-                                                           : Mode::Infeasible;
-    }
-    if (policy.allow_pd_disagg && budget.scenario.generated) {
-        layout.disaggregated = disaggregate(layout.grid, fleet.replicas, degree, budget);
-        if (layout.disaggregated
-            && (!layout.colocated
-                || display_rate(layout.disaggregated->output)
-                       > display_rate(layout.objective) * policy.pd_min_speedup)) {
-            layout.objective = layout.disaggregated->output;
-            layout.mode =
-                display_rate(layout.objective) > 0 ? Mode::Disaggregated : Mode::Infeasible;
-        }
-    }
+    select_batches(layout, policy, budget, [&](std::span<const Count> batches) {
+        return plan.sweep(fleet, batches);
+    });
     return layout;
+}
+
+[[nodiscard]] std::pair<Count, Count>
+prompt_split(const Scenario& scenario, Policy& policy) {
+    if (!scenario.prompt)
+        throw std::invalid_argument("prompt must be positive");
+    if (!(policy.batch_growth > 1 && std::isfinite(policy.batch_growth)))
+        throw std::invalid_argument("batch_growth must be finite and greater than 1");
+    if (!(policy.prefix_hit_cap >= 0 && policy.prefix_hit_cap <= 1))
+        throw std::invalid_argument("prefix_hit_cap must lie in [0,1]");
+    auto& allowed = policy.tp_degrees;
+    std::ranges::sort(allowed);
+    allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
+    if (!allowed.empty() && !allowed.front())
+        throw std::invalid_argument("tp_degrees must be positive");
+
+    const double hit = std::max(0., std::min(policy.prefix_hit_cap, scenario.prefix_hit));
+    const auto tokens = [&](double ratio) -> Count {
+        const double result = round_scaled(scenario.prompt * ratio, 1);
+        return result >= double(scenario.prompt) ? scenario.prompt : static_cast<Count>(result);
+    };
+    return {tokens(hit), std::max<Count>(1, tokens(1 - hit))};
 }
 
 } // namespace
@@ -304,25 +357,9 @@ Study::Study(
       costs_(costs),
       scenario_(scenario),
       policy_(std::move(policy)) {
-    if (!scenario_.prompt)
-        throw std::invalid_argument("prompt must be positive");
-    if (!(policy_.batch_growth > 1 && std::isfinite(policy_.batch_growth)))
-        throw std::invalid_argument("batch_growth must be finite and greater than 1");
-    if (!(policy_.prefix_hit_cap >= 0 && policy_.prefix_hit_cap <= 1))
-        throw std::invalid_argument("prefix_hit_cap must lie in [0,1]");
-    auto& allowed = policy_.tp_degrees;
-    std::ranges::sort(allowed);
-    allowed.erase(std::unique(allowed.begin(), allowed.end()), allowed.end());
-    if (!allowed.empty() && !allowed.front())
-        throw std::invalid_argument("tp_degrees must be positive");
-
-    const double hit = std::max(0., std::min(policy_.prefix_hit_cap, scenario_.prefix_hit));
-    const auto tokens = [&](double ratio) -> Count {
-        const double result = round_scaled(scenario_.prompt * ratio, 1);
-        return result >= double(scenario_.prompt) ? scenario_.prompt : static_cast<Count>(result);
-    };
-    request_ = {scenario_.prompt, scenario_.generated, tokens(hit), 0, scenario_.routing};
-    prefill_tokens_ = std::max<Count>(1, tokens(1 - hit));
+    const auto [cached, uncached] = prompt_split(scenario_, policy_);
+    request_ = {scenario_.prompt, scenario_.generated, cached, 0, scenario_.routing};
+    prefill_tokens_ = uncached;
 }
 
 Outcome
@@ -366,12 +403,59 @@ Study::assess(const Offer& offer) const {
     return std::move(*winner);
 }
 
+TensorStudy::TensorStudy(performance::TensorProgram program, Scenario scenario, Policy policy)
+    : program_(std::move(program)),
+      scenario_(scenario),
+      policy_(std::move(policy)),
+      tokens_(prompt_split(scenario_, policy_).second),
+      context_growth_(program_.growth("S")) {
+    if (scenario.generated > std::numeric_limits<Count>::max() - scenario.prompt)
+        throw std::overflow_error("prompt + generated context exceeds the position range");
+    for (const auto* axis : {"B", "T", "S"})
+        if (program_.state_depends_on(axis))
+            throw std::invalid_argument(
+                std::string("tensor parameters must be independent of ") + axis
+            );
+    if (!policy_.tp_degrees.empty() && policy_.tp_degrees.front() != 1)
+        throw std::invalid_argument(
+            "Tensor program requires TP=1; provide a decoder or allow replication"
+        );
+    batches_ = batch_domain();
+}
+
+Outcome
+TensorStudy::assess(const Offer& offer) const {
+    if (!offer.devices)
+        throw std::invalid_argument("deployment requires at least one device");
+    const Budget budget{scenario_, offer.hourly_usd * offer.devices};
+    Outcome layout{};
+    layout.degree = 1;
+    layout.replicas = offer.devices;
+    layout.fleet_hourly_usd = budget.hourly_usd;
+    const performance::TensorWork work = prefill();
+    layout.weights_bytes = work.parameters * offer.precision.weight_bytes
+                           + work.buffers * offer.precision.activation_bytes;
+    layout.max_batch = capacity(offer, layout.weights_bytes);
+    layout.fits_vram = layout.max_batch > 0;
+    if (layout.fits_vram)
+        select_batches(
+            layout,
+            policy_,
+            budget,
+            [&](std::span<const Count> batches) { return points(offer, batches); },
+            batches_
+        );
+    return layout;
+}
+
+namespace {
+template <class StudyType>
 std::vector<Comparison>
-Study::compare(std::span<const Offer> offers) const {
+compare_offers(const StudyType& study, std::span<const Offer> offers) {
     std::vector<Comparison> comparisons;
     comparisons.reserve(offers.size());
     for (std::size_t i = 0; i < offers.size(); ++i)
-        comparisons.push_back({i, assess(offers[i])});
+        comparisons.push_back({i, study.assess(offers[i])});
     std::stable_sort(
         comparisons.begin(),
         comparisons.end(),
@@ -380,17 +464,48 @@ Study::compare(std::span<const Offer> offers) const {
     return comparisons;
 }
 
+template <class StudyType>
 std::vector<Outcome>
-Study::sweep(std::span<const Offer> precisions) const {
+sweep_formats(const StudyType& study, std::span<const Offer> precisions) {
     std::vector<Outcome> results;
     results.reserve(precisions.size());
     for (const Offer& offer : precisions) {
-        Outcome result = assess(offer);
+        Outcome result = study.assess(offer);
         // Keep only the winning point and split in sweep summaries.
         result.grid = std::vector<Batch>{};
         results.push_back(std::move(result));
     }
     return results;
+}
+
+template <class StudyType>
+Recommendation
+recommend(
+    const StudyType& study,
+    bool has_experts,
+    const Offer& primary,
+    std::span<const Offer> precisions,
+    std::span<const Offer> comparisons
+) {
+    for (const Offer& offer : precisions) {
+        if (offer.devices != primary.devices)
+            throw std::invalid_argument("precision sweep must retain primary fleet size");
+    }
+    Recommendation
+        plan{study.assess(primary), study.sweep(precisions), study.compare(comparisons), false};
+    plan.evaluate_expert_offload = has_experts && primary.devices == 1 && !plan.primary.fits_vram;
+    return plan;
+}
+} // namespace
+
+std::vector<Comparison>
+Study::compare(std::span<const Offer> offers) const {
+    return compare_offers(*this, offers);
+}
+
+std::vector<Outcome>
+Study::sweep(std::span<const Offer> precisions) const {
+    return sweep_formats(*this, precisions);
 }
 
 Recommendation
@@ -399,13 +514,25 @@ Study::fit(
     std::span<const Offer> precisions,
     std::span<const Offer> comparisons
 ) const {
-    for (const Offer& offer : precisions) {
-        if (offer.devices != primary.devices)
-            throw std::invalid_argument("precision sweep must retain primary fleet size");
-    }
-    Recommendation plan{assess(primary), sweep(precisions), compare(comparisons), false};
-    plan.evaluate_expert_offload =
-        model_.ff.selected > 0 && primary.devices == 1 && !plan.primary.fits_vram;
-    return plan;
+    return recommend(*this, model_.ff.selected > 0, primary, precisions, comparisons);
+}
+
+std::vector<Comparison>
+TensorStudy::compare(std::span<const Offer> offers) const {
+    return compare_offers(*this, offers);
+}
+
+std::vector<Outcome>
+TensorStudy::sweep(std::span<const Offer> precisions) const {
+    return sweep_formats(*this, precisions);
+}
+
+Recommendation
+TensorStudy::fit(
+    const Offer& primary,
+    std::span<const Offer> precisions,
+    std::span<const Offer> comparisons
+) const {
+    return recommend(*this, false, primary, precisions, comparisons);
 }
 } // namespace proofline::planning::deployment

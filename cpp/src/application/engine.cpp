@@ -366,4 +366,18 @@ Engine::fit(
         comparisons
     );
 }
+
+application::serving::Result
+Engine::fit(
+    const semantics::Program& program,
+    planning::deployment::Count devices,
+    std::string_view format,
+    double hourly_usd,
+    planning::deployment::Scenario scenario,
+    std::span<const application::serving::Target> comparisons,
+    semantics::LinkRequest link
+) const {
+    return application::serving::Model(program, std::move(link))
+        .fit({constraints(), devices, hourly_usd}, format, scenario, comparisons);
+}
 } // namespace proofline
