@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
-from typing import Any, Literal
+from typing import Any, get_args
 
 from proofline._native import codegen, moe_search, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
@@ -29,6 +29,7 @@ from proofline.scheduling.non_gemm_common import (
     _validate_device_numbers,
 )
 from proofline.scheduling.nongemm_policy import MoE, explicit, resolve_policy
+from proofline.scheduling.policies import DotBackend
 
 
 def solve_moe_grouped_gemm_schedule(
@@ -48,10 +49,10 @@ def solve_moe_grouped_gemm_schedule(
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str = "moe_grouped_gemm",
-    backend: Literal["model", "triton"] = "model",
+    backend: DotBackend = "model",
 ) -> dict[str, Any]:
     """Compare persistent grouped GEMM, padded batched GEMM, and per-expert loop under unified per-stage timing."""
-    if backend not in ("model", "triton"):
+    if backend not in get_args(DotBackend):
         raise ValueError("MoE backend must be 'model' or 'triton'")
     defaults: ScheduleDefaults = ScheduleDefaults()
     if gated_mlp is INHERIT:
@@ -124,7 +125,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
-    backend: Literal["model", "triton"],
+    backend: DotBackend,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()

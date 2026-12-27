@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Literal
+from typing import Any
 
 from proofline._native import nongemm, occupancy, reduction_search
 from proofline._utils import ceil_div as _ceil_div
@@ -32,6 +32,7 @@ from proofline.scheduling.nongemm_policy import (
 from proofline.scheduling.nongemm_policy import (
     row_operations as row_operations,  # noqa: PLC0414
 )
+from proofline.scheduling.policies import RowLowering
 
 
 def _persistent_reg_elems_per_thread(
@@ -109,7 +110,7 @@ def solve_fused_reduction_schedule(
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str | None = None,
-    lowering: Literal["any", "streaming"] = "any",
+    lowering: RowLowering = "any",
 ) -> dict[str, Any]:
     """Solve row schedules; 'streaming' restricts to Forge's single-CTA loop."""
     defaults: ScheduleDefaults = ScheduleDefaults()
@@ -216,7 +217,7 @@ def _solve_fused_reduction_schedule_impl(
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
-    lowering: Literal["any", "streaming"] = "any",
+    lowering: RowLowering = "any",
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()

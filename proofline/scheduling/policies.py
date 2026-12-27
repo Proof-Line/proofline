@@ -13,7 +13,9 @@ Axis = tuple[int, ...]
 Pairs = tuple[tuple[int, int], ...]
 # Empty split and specialized-warp lists disable their modes. Keep these
 # explicit restrictions distinct from delegating an axis to the generator.
-GemmBackend = Literal["model", "triton", "cuda"]
+DotBackend = Literal["model", "triton"]
+GemmBackend = Literal[DotBackend, "cuda"]
+RowLowering = Literal["any", "streaming"]
 Derived = Literal["derive"]
 Domain = Axis | Derived
 Tiles = Pairs | Derived

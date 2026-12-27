@@ -22,6 +22,38 @@ from proofline.commands.mcp.schedule import invoke
 Report = dict[str, Any]
 
 
+@pytest.mark.parametrize(
+    ("family", "setting", "value", "solver"),
+    [
+        ("attention", "backend", "triton", solve_attention_schedule),
+        ("moe", "backend", "triton", solve_moe_grouped_gemm_schedule),
+        ("reduction", "lowering", "streaming", solve_fused_reduction_schedule),
+        ("gemm", "backend", "cuda", solve_gemm_schedule),
+    ],
+)
+def test_query_selects_the_same_physical_family(
+    family: str,
+    setting: str,
+    value: str,
+    solver: Callable[..., Report],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    options: Report = {setting: value, "top_k": 1}
+    with use_config({"catalogs": {"formats": {"bf16": {"storage_bytes": 1}}}}):
+        main(["schedule", family, "--gpu", "h100", f"--{setting}", value, "--top-k", "1", "--json"])
+        cli: Report = json.loads(capsys.readouterr().out)
+        rpc: Report = invoke({"family": family, "gpu": "h100", **options})
+        direct: Report = solver(device="h100", **options)
+    assert cli["n_feasible"] > 0
+    assert cli["domain"][setting] == value
+    assert cli == json.loads(json.dumps(direct)) == json.loads(json.dumps(rpc))
+    with use_config({"catalogs": {"formats": {"bf16": {"storage_bytes": 1}}}}):
+        main(["schedule", family, "--gpu", "h100", f"--{setting}", value, "--top-k", "1"])
+        text: str = capsys.readouterr().out
+    assert f"feasible={cli['n_feasible']}/{cli['n_candidates_evaluated']}" in text
+    assert "CTA budget:" in text and "warps=" in text
+
+
 def test_scoped_schedule_requests(capsys: pytest.CaptureFixture[str]) -> None:
     config: Report = {
         "defaults": {

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 from itertools import pairwise
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, get_args
 
 from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
@@ -14,7 +14,7 @@ from proofline.commands.verbs.arguments import (
 )
 from proofline.config import effective_settings
 from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.scheduling.policies import GEMM_MODES
+from proofline.scheduling.policies import GEMM_MODES, DotBackend, GemmBackend, RowLowering
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -41,6 +41,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         sp.add_argument("--dtype", setting="dtype")
         sp.add_argument("--top-k", type=int, setting="top_k")
         sp.add_argument("--max-regs", type=int, setting="max_regs")
+        if family in ("attention", "moe"):
+            sp.add_argument(
+                "--backend", choices=get_args(DotBackend), default="model",
+                help="Use analytical storage or the direct-pointer Triton layout.",
+            )
         sp.add_argument("--json", action="store_true")
 
     sp_attn: CommandParser = sub.add_parser(
@@ -89,6 +94,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     sp_red.add_argument("--rows", type=int, setting="rows")
     sp_red.add_argument("--hidden", type=int, setting="hidden")
+    sp_red.add_argument(
+        "--lowering", choices=get_args(RowLowering), default="any",
+        help="Compare all row strategies or select the streaming one-CTA implementation.",
+    )
 
     sp_gemm: CommandParser = sub.add_parser(
         "gemm", help="Dense GEMM competitive tile/Split-K/Stream-K schedule", allow_abbrev=False
@@ -99,7 +108,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_gemm.add_argument("--n", type=int, setting="n")
     sp_gemm.add_argument("--k", type=int, setting="k")
     sp_gemm.add_argument(
-        "--backend", choices=("model", "triton", "cuda"), default="model",
+        "--backend", choices=get_args(GemmBackend), default="model",
         help="Inspect the model, Triton dot or CUDA FMA lowering family.",
     )
     sp_gemm.add_argument(
@@ -211,6 +220,29 @@ def _print_gemm_domain(domain: dict[str, Any]) -> None:
     )
 
 
+def _print_family_domain(family: str, report: dict[str, Any]) -> None:
+    domain: dict[str, Any] = report["domain"]
+    lowering: str = domain.get("backend") or domain["lowering"]
+    if family == "attention":
+        scope: str = f"{len(domain['windows'])} tile windows, up to {domain['max_stages']} stages"
+    elif family == "moe":
+        scope = f"{domain['admitted_tiles']} admitted tiles, {domain['priced_tiles']} priced"
+    else:
+        scope = f"{len(domain['threads'])} thread counts, {len(domain['splits'])} row partitions"
+    print(f"  Domain [{lowering}]: {scope} | derived: {', '.join(domain['derived']) or 'none'}")
+    print(
+        f"  CTA budget: {domain['shared_bytes_per_cta']} B usable shared memory, "
+        f"{domain['max_warps_per_cta']} warps"
+    )
+    if domain.get("triton_unavailable_reason"):
+        print(f"  Triton unavailable: {domain['triton_unavailable_reason']}")
+    if not report["best_schedule"]:
+        for reason in report.get("alerts", ()):
+            print(f"  {reason}")
+        for limit, count in report["rejection_histogram"].items():
+            print(f"  {limit}: {count}")
+
+
 def _cmd_schedule(argv: list[str]) -> None:
     a: argparse.Namespace = _parse_args(argv)
 
@@ -226,6 +258,7 @@ def _cmd_schedule(argv: list[str]) -> None:
         params["policy"] = a.policy
     if a.family == "attention":
         params.update(
+            backend=a.backend,
             batch=a.batch,
             num_q_heads=a.heads,
             num_kv_heads=a.kv_heads,
@@ -249,6 +282,7 @@ def _cmd_schedule(argv: list[str]) -> None:
                 )
             counts = [int(x.strip()) for x in raw_counts]
         params.update(
+            backend=a.backend,
             num_experts=a.experts,
             total_tokens=a.tokens,
             top_k_experts=a.top_k_experts,
@@ -260,7 +294,7 @@ def _cmd_schedule(argv: list[str]) -> None:
             weight_dtype=a.weight_dtype,
         )
     elif a.family == "reduction":
-        params.update(num_rows=a.rows, hidden_dim=a.hidden, op_kind=a.op)
+        params.update(num_rows=a.rows, hidden_dim=a.hidden, op_kind=a.op, lowering=a.lowering)
     else:
         params.update(
             m=a.m, n=a.n, k=a.k, batch=a.batch,
@@ -282,6 +316,8 @@ def _cmd_schedule(argv: list[str]) -> None:
     )
     if a.family == "gemm":
         _print_gemm_domain(rep["domain"])
+    else:
+        _print_family_domain(a.family, rep)
     if best:
         print(
             f"  Best [{best.get('schedule_kind')}]: est={best.get('est_effective_us')} us ({best.get('binding')}) | occ={best.get('occupancy_pct')}%"
@@ -301,4 +337,20 @@ def _cmd_schedule(argv: list[str]) -> None:
                 f"est={c['est_effective_us']} us"
             )
         else:
-            print(f"  - {c}")
+            if a.family == "attention":
+                tile: str = (
+                    f"{c['Br']}x{c['Bc']} packed_heads={c['gqa_packed_heads']} "
+                    f"split_kv={c['split_kv']} stages={c['num_stages']}"
+                )
+            elif a.family == "moe":
+                tile = f"{c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} stages={c['num_stages']}"
+            else:
+                tile = (
+                    f"{c['regime']} chunk={c['chunk_hidden_dim']} "
+                    f"vector={c['vector_load_bytes']} B split_row={c['split_row']}"
+                )
+            print(
+                f"  - {c['schedule_kind']} {tile} warps={c['num_warps']} "
+                f"shared={c['staged_smem_kb']:g} KiB regs/thread={c['est_regs_per_thread']} "
+                f"est={c['est_effective_us']} us"
+            )

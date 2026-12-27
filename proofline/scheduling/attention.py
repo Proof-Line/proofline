@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from typing import Any, Literal
+from typing import Any, get_args
 
 from proofline._native import attention_search, codegen, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
@@ -40,6 +40,7 @@ from proofline.scheduling.non_gemm_common import (
     _validate_device_numbers,
 )
 from proofline.scheduling.nongemm_policy import Attention, explicit, resolve_policy
+from proofline.scheduling.policies import DotBackend
 
 
 def _audit_smem_matrix_layout(rows: int, cols: int, elem_bytes: int, dev: GPU) -> dict[str, Any]:
@@ -111,11 +112,11 @@ def solve_attention_schedule(
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str = "attention",
-    backend: Literal["model", "triton"] = "model",
+    backend: DotBackend = "model",
 ) -> dict[str, Any]:
     """Competitively search FlashAttention / GQA / MLA / FlashDecoding tile & split-KV schedules."""
     defaults: ScheduleDefaults = ScheduleDefaults()
-    if backend not in ("model", "triton"):
+    if backend not in get_args(DotBackend):
         raise ValueError("attention backend must be 'model' or 'triton'")
     num_kv_heads = defaults.optional("kv_heads", num_kv_heads)
     v_head_dim = defaults.optional("v_head_dim", v_head_dim)
@@ -208,7 +209,7 @@ def _solve_attention_schedule_impl(
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
-    backend: Literal["model", "triton"],
+    backend: DotBackend,
 ) -> dict[str, Any]:
     cap: ArchCapability = get_arch_capability(dev)
     ir: ConstraintIR = dev.constraint_ir()

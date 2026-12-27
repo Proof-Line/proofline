@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, get_args
 
 from proofline.commands.mcp.arguments import (
     _opt_nonempty_str,
@@ -12,7 +12,7 @@ from proofline.commands.mcp.arguments import (
 from proofline.commands.mcp.numbers import NumericFields
 from proofline.commands.mcp.schema import _b, _i, _ns, _s
 from proofline.config import effective_settings
-from proofline.scheduling.policies import GEMM_MODES
+from proofline.scheduling.policies import GEMM_MODES, DotBackend, GemmBackend, RowLowering
 
 _COMMON: NumericFields = NumericFields("schedule", "top_k", max_regs_per_thread="max_regs")
 _FAMILIES: dict[str, NumericFields] = {
@@ -80,6 +80,7 @@ def description() -> dict[str, Any]:
                 _sched_fam(
                     "attention",
                     {
+                        "backend": _s(enum=list(get_args(DotBackend)), default="model"),
                         "kv_dtype": _s(default=policy["kv_dtype"]),
                         "causal": _b(default=policy["causal"]),
                     },
@@ -87,6 +88,7 @@ def description() -> dict[str, Any]:
                 _sched_fam(
                     "moe",
                     {
+                        "backend": _s(enum=list(get_args(DotBackend)), default="model"),
                         "weight_dtype": _s(default=policy["weight_dtype"]),
                         "routing_counts": {"type": "array", "items": _i(0)},
                         "gated_mlp": _b(default=policy["gated_mlp"]),
@@ -95,6 +97,7 @@ def description() -> dict[str, Any]:
                 _sched_fam(
                     "reduction",
                     {
+                        "lowering": _s(enum=list(get_args(RowLowering)), default="any"),
                         "op_kind": _ns("Reduction operation in catalogs.nongemm", default=policy["op"]),
                     },
                 ),
@@ -102,7 +105,7 @@ def description() -> dict[str, Any]:
                     "gemm",
                     {
                         "use_z3": _b(default=False),
-                        "backend": _s(enum=["model", "triton", "cuda"], default="model"),
+                        "backend": _s(enum=list(get_args(GemmBackend)), default="model"),
                         "inspect": {
                             "type": "array",
                             "description": "Explain the stage domain at [BM, BN, BK, warps].",
@@ -143,6 +146,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
                 kwargs[key] = args[key]
     elif family == "attention":
         kwargs.update(
+            backend=_req_nonempty_str(args, "backend", "model"),
             causal=_req_strict_bool(args, "causal", policy["causal"]),
             kv_dtype=_opt_nonempty_str(args, "kv_dtype") or policy["kv_dtype"],
         )
@@ -154,12 +158,14 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         ):
             raise ValueError("routing_counts must be a JSON array of non-negative integers")
         kwargs.update(
+            backend=_req_nonempty_str(args, "backend", "model"),
             routing_counts=counts,
             gated_mlp=_req_strict_bool(args, "gated_mlp", policy["gated_mlp"]),
             weight_dtype=_opt_nonempty_str(args, "weight_dtype") or policy["weight_dtype"],
         )
     elif family == "reduction":
         kwargs.update(
+            lowering=_req_nonempty_str(args, "lowering", "any"),
             op_kind=_req_nonempty_str(args, "op_kind", policy["op"]),
         )
     return solve_schedule(
