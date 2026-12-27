@@ -244,6 +244,7 @@ def prepare_mutation(
 
     row_trial: bool = mode == "family" and fam == "reduction"
     eager: bool = mode == "family" and cur_cfg.get("backend") == "pytorch_eager"
+    external: bool = mode == "family" and cur_cfg.get("backend") == "external"
     current: dict[str, Any] | None = None
     chain: int = int(
         spec.get("recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"]))
@@ -287,7 +288,7 @@ def prepare_mutation(
         )
 
     # The eager observation is calibration data, not a Triton template.
-    for step in () if row_trial or eager else decision.steps:
+    for step in () if row_trial or eager or external else decision.steps:
         action: Action = step.action
         if action in (Action.NUMERICS, Action.LOCATE):
             mutated_cfg.update(fp32_accum=True, allow_tf32=False)
@@ -365,6 +366,9 @@ def prepare_mutation(
         "code": None,
     }
 
+    if external:
+        res.update(status="external", requires_external_implementation=True)
+        return Mutation(decision, res)
     if eager or (row_trial and current is None):
         if cur_cfg.get("backend", "triton") == "triton":
             res.update(status="unplaced", reason="The recorded row is outside the executable domain.")

@@ -130,12 +130,11 @@ class _Capture:
     buffers: float
     updates: int
     external_bytes: float
-    activation_scale: float = 1.0
     fixed: bool = False
     subject: SemanticInput | None = None
 
     def saved(self, phase: str = "train") -> float:
-        return _dag_saved_act_bytes(self.dag, phase) * self.activation_scale
+        return _dag_saved_act_bytes(self.dag, phase)
 
     def bounds(self, device: GPU, phase: Phase = Phase.TRAIN_STORE) -> dict[str, Any]:
         from proofline.graph.bounds import CompiledDAG, compile_dag
@@ -143,16 +142,8 @@ class _Capture:
         compiled: CompiledDAG = compile_dag(self.dag)
         result: dict[str, Any] = compiled.evaluate(device, phase)
         if phase is not Phase.FORWARD:
-            # The native plan applies the target's independent weight and
-            # activation scales, including the derivative parameter traffic.
-            if self.dag.notes.get("trace_width") and (
-                self.activation_scale != 1.0
-                or dtype_bytes(self.dag.notes["dtype_key"]) != self.dag.notes["trace_width"]
-            ):
-                fwd: dict[str, Any] = compiled.evaluate(device, Phase.FORWARD)
-                result["backward_bytes"] = (result["Q_stage_MB"] - fwd["Q_stage_MB"]) * 1e6
-            else:
-                result["backward_bytes"] = sum(float(n.Q_bwd_store) for n in self.dag.nodes)
+            # The DAG already expresses physical traffic, including mixed widths.
+            result["backward_bytes"] = sum(float(n.Q_bwd_store) for n in self.dag.nodes)
         return result
 
     def load(self, width: float) -> native.Load:
@@ -169,20 +160,21 @@ def _capture(
     input_grad: bool,
     batch: int | None,
     seq_len: int | None,
+    context_len: int | None = None,
 ) -> _Capture:
     from proofline.host.ir import SemanticInput
 
     if isinstance(model, SemanticInput):
         from proofline._utils import strict_int
-        from proofline.graph.storage import StorageLayout, storage_layout
 
         count: int = 1 if batch is None else strict_int(batch, "batch_size", min_val=1)
         length: int = (
-            settings("serving")["prompt_len"] if model.is_decoder else 1
+            settings("serving")["prompt_len"] if model.graph.is_decoder else 1
         ) if seq_len is None else strict_int(seq_len, "seq_len", min_val=1)
-        dag = model.dag(dtype, batch_size=count, prompt_len=length, training=train)
+        dag = model.dag(
+            dtype, batch_size=count, prompt_len=length, context_len=context_len, training=train
+        )
         facts: dict[str, Any] = dag.notes
-        layout: StorageLayout = storage_layout(dtype, dag.dtype, facts["trace_width"])
         actual: int = int(facts["batch_size"])
         if batch is not None and actual != count:
             raise ValueError(
@@ -191,7 +183,7 @@ def _capture(
         return _Capture(
             dag, actual, int(facts["param_elements"]), int(facts["trainable_elements"]),
             float(facts["buffer_bytes"]), int(facts["n_trainable_tensors"]),
-            float(facts["external_input_bytes"]), layout.activation_scale, not facts["dynamic_batch"], model,
+            float(facts["external_input_bytes"]), not facts["dynamic_batch"], model,
         )
 
     from proofline.graph.autodiff_bounds import dag_from_torch_module
@@ -225,6 +217,7 @@ def workload_from_module(
     mixed_precision_master_fp32: bool | None = None,
     batch_size: int | None = None,
     seq_len: int | None = None,
+    context_len: int | None = None,
 ) -> ConcurrentWorkloadSpec:
     """Project a module capture or bound semantic entry into a native concurrent job."""
     from proofline.graph.stage_checks import check_dag
@@ -249,7 +242,7 @@ def workload_from_module(
     train: bool = phase != "forward"
     sample: _Capture = _capture(
         model, example_input, device, dtype, train=train, input_grad=train,
-        batch=batch_size, seq_len=seq_len,
+        batch=batch_size, seq_len=seq_len, context_len=context_len,
     )
     _, m_rep = check_dag(sample.dag, device, dtype=dtype)
     require_complete_report(m_rep)
@@ -313,6 +306,7 @@ def _workload(
     return ConcurrentWorkloadSpec(
         name=name,
         dtype=dt_str,
+        weight_layout=dag.notes["dtype_key"] if sample.subject is not None else "",
         phase=phase,
         batch_size=sample.batch,
         W_tc_flops=demand.tensor,
@@ -335,7 +329,7 @@ def _workload(
 
 @bind_plan_target
 def workload_from_llm(
-    cfg: LLMConfig,
+    cfg: LLMConfig | SemanticInput,
     gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
@@ -345,6 +339,12 @@ def workload_from_llm(
     batch_size: int | None = None,
 ) -> ConcurrentWorkloadSpec:
     """Build a `ConcurrentWorkloadSpec` for an LLM Prefill or single-step Decode stream."""
+    from proofline.host.ir import SemanticInput
+    from proofline.serving.quantization import _coerce_quant_spec
+
+    subject: SemanticInput | None = cfg if isinstance(cfg, SemanticInput) else None
+    if isinstance(cfg, SemanticInput):
+        cfg = cfg.decoder()
     if quant is None:
         quant = settings("legacy")["quant"]
     if prompt_len is None:
@@ -355,8 +355,9 @@ def workload_from_llm(
         batch_size = settings("legacy")["batch_size"]
     device = default_device(gpu)
     policy: Concurrency = concurrency()
+    spec: LLMQuantSpec = _coerce_quant_spec(quant)
     rep = analyze_llm_generation(
-        cfg, device, prompt_len=prompt_len, gen_len=max(1, gen_len), batch_size=batch_size, quant=quant
+        cfg, device, prompt_len=prompt_len, gen_len=max(1, gen_len), batch_size=batch_size, quant=spec
     )
     vram_b = float(rep["vram_total_min_GB"]) * 1e9
     w_bytes = float(rep["vram_weights_GB"]) * 1e9
@@ -371,6 +372,12 @@ def workload_from_llm(
         t_s = float(rep["TPOT_mean_ms"]) * 1e-3
     return ConcurrentWorkloadSpec(
         name=f"{cfg.name}:{phase}",
+        **(subject.identity(device.constraint_ir()) if subject is not None else {}),
+        # Weight sharing is independent of KV precision and prompt size.
+        weight_layout=(
+            f"{spec.key}/{spec.group_size}/{spec.sparse_24}/{rep['lm_head_dtype']}/{rep['embed_dtype']}/{w_bytes}"
+            if subject is not None else ""
+        ),
         # Packing and its certificates express tensor work against one BF16 roof.
         # Weight quantization already enters the stream's traffic and solo bound.
         dtype="bf16",
@@ -451,6 +458,7 @@ def analyze_training_saturation(
     *,
     batch_size: int | None = None,
     seq_len: int | None = None,
+    context_len: int | None = None,
     dtype: Any = None,
     optimizer: str | None = None,
     fused_optimizer: bool | None = None,
@@ -503,7 +511,7 @@ def analyze_training_saturation(
 
     def capture(batch: int | None) -> _Capture:
         return _capture(model, example_input, device, dtype, train=True, input_grad=False,
-                        batch=batch, seq_len=seq_len)
+                        batch=batch, seq_len=seq_len, context_len=context_len)
 
     current: _Capture = capture(batch_size)
     b_cur: int = current.batch

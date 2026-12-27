@@ -53,23 +53,36 @@ def select_site(
         matches = [s for s in sites if s["name"] == key]
         if not matches:
             matches = [
-                s for s in sites
-                if key in (s.get("receiver"), s.get("op"), f'%{s["term"]}',
-                            f'{s["function"]}%{s["term"]}')
+                s
+                for s in sites
+                if key
+                in (
+                    s.get("receiver"),
+                    s.get("op"),
+                    f"%{s['term']}",
+                    f"{s['function']}%{s['term']}",
+                )
             ]
         if not matches and key in _DECODER_ALIASES:
-            matches = [s for s in sites if s.get("decoder_role") == _DECODER_ALIASES[key]]
+            matches = [
+                s for s in sites if s.get("decoder_role") == _DECODER_ALIASES[key]
+            ]
     if len(matches) == 1:
         return matches[0]
     # The compact decoder dialect denotes a fold. A repeated operation with
     # identical geometry is one kernel specialization, even across many layers.
-    if matches and (not key or key in _DECODER_ALIASES) and matches[0].get("decoder_role"):
+    if (
+        matches
+        and (not key or key in _DECODER_ALIASES)
+        and matches[0].get("decoder_role")
+    ):
         first: Site = matches[0]
         if all(
             s.get("decoder_role") == first["decoder_role"]
             and s.get("dimensions") == first.get("dimensions")
             and s["input_shapes"] == first["input_shapes"]
             and s["dtype"] == first["dtype"]
+            and s["attributes"] == first["attributes"]
             for s in matches[1:]
         ):
             return first
@@ -77,8 +90,7 @@ def select_site(
     reason: str = "Ambiguous" if matches else "Unknown" if key else "No compatible"
     choices: Sequence[Site] = matches or sites
     examples: str = ", ".join(
-        f'{s["id"]}={s["name"]} ({s.get("receiver") or s["op"]})'
-        for s in choices[:12]
+        f"{s['id']}={s['name']} ({s.get('receiver') or s['op']})" for s in choices[:12]
     )
     if len(choices) > 12:
         examples += f", ... ({len(choices)} sites)"
@@ -87,28 +99,54 @@ def select_site(
 
 
 def all_sites(
-    subject: SemanticInput, *, batch_size: int = 1, prompt_len: int = 1, context_len: int | None = None
+    subject: SemanticInput,
+    *,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    training: bool = False,
 ) -> list[Site]:
     """Expose the native invocation, with optional stable decoder role aliases."""
     sites: list[Site] = subject.sites(
-        batch_size=batch_size, prompt_len=prompt_len, context_len=context_len
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        context_len=context_len,
+        training=training,
     )
-    if not subject.is_decoder:
+    return decorate_sites(subject, sites)
+
+
+def decorate_sites(subject: SemanticInput, sites: list[Site]) -> list[Site]:
+    """Add decoder aliases to the ordered sites of an existing projection."""
+    if not subject.graph.is_decoder:
         return sites
     result: list[Site] = []
     for site in sites:
         receiver: str = site["receiver"]
-        role: str = receiver.split(".", 2)[-1] if receiver.startswith("layers.") else receiver
+        role: str = (
+            receiver.split(".", 2)[-1] if receiver.startswith("layers.") else receiver
+        )
         result.append({**site, "decoder_role": role})
     return result
 
 
 def decoder_sites(
-    subject: SemanticInput, *, batch_size: int = 1, prompt_len: int = 1, context_len: int | None = None
+    subject: SemanticInput,
+    *,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    training: bool = False,
 ) -> list[Site]:
-    if not subject.is_decoder:
+    if not subject.graph.is_decoder:
         raise ValueError("Expected a decoder dialect image")
-    return all_sites(subject, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len)
+    return all_sites(
+        subject,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        context_len=context_len,
+        training=training,
+    )
 
 
 def _shape(site: Site, role: str, position: int) -> list[int]:
@@ -125,32 +163,48 @@ def _truth(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true"}
 
 
+def product_operands(site: Site) -> tuple[Site, Site]:
+    """Resolve named operands once for both geometry and storage layout."""
+    op: str = site["op"]
+    offset: int = int(op in ("addmm", "baddbmm"))
+    lhs, rhs = {
+        "linear": ("input", "weight"),
+        "baddbmm": ("batch1", "batch2"),
+        "addmm": ("mat1", "mat2"),
+        "bmm": ("input", "mat2"),
+        "mm": ("input", "mat2"),
+        "mv": ("input", "vec"),
+        "dot": ("input", "tensor"),
+    }.get(op, ("input", "other"))
+    ports: list[Site] = site["inputs"]
+    by_role: dict[str, Site] = {port["role"]: port for port in ports}
+    return by_role.get(lhs, ports[offset]), by_role.get(rhs, ports[offset + 1])
+
+
 def _product(site: Site) -> Site | None:
     op: str = site["op"]
     out: list[int] = site["output_shape"]
-    if op == "linear":
-        # A linear layer reuses one [N,K] weight across the entire token grid.
-        x: list[int] = _shape(site, "input", 0)
-        if not x or not out:
-            return None
-        return {"m": math.prod(x[:-1]), "n": out[-1], "k": x[-1], "batch": 1}
-    if op not in ("mm", "bmm", "matmul", "addmm", "baddbmm", "mv", "dot"):
+    if op not in ("linear", "mm", "bmm", "matmul", "addmm", "baddbmm", "mv", "dot"):
         return None
-    additive: bool = op in ("addmm", "baddbmm")
-    lhs, rhs = {
-        "baddbmm": ("batch1", "batch2"), "addmm": ("mat1", "mat2"),
-        "bmm": ("input", "mat2"), "mm": ("input", "mat2"),
-        "mv": ("input", "vec"), "dot": ("input", "tensor"),
-    }.get(op, ("input", "other"))
-    left: list[int] = _shape(site, lhs, int(additive))
-    right: list[int] = _shape(site, rhs, int(additive) + 1)
+    if len(site["inputs"]) < 2 + int(op in ("addmm", "baddbmm")):
+        return None
+    a, b = product_operands(site)
+    left: list[int] = a["shape"]
+    right: list[int] = b["shape"]
     if not left or not right:
         return None
+    columns: int = out[-1] if op == "linear" else right[-1] if len(right) >= 2 else 1
+    if len(right) <= 2 and a.get("flatten_rows", True):
+        # A shared RHS is one matrix for the entire left token grid. Keep
+        # this projection in step with the native semantic GemmDesc.
+        return {"m": math.prod(left[:-1]), "n": columns, "k": left[-1], "batch": 1}
     # Rank-one matmul promotes then removes the synthetic matrix axes.
     axes: int = int(len(left) > 1) + int(len(right) > 1)
     return {
-        "m": left[-2] if len(left) > 1 else 1, "n": right[-1] if len(right) > 1 else 1,
-        "k": left[-1], "batch": math.prod(out[:len(out) - axes]),
+        "m": left[-2] if len(left) > 1 else 1,
+        "n": columns,
+        "k": left[-1],
+        "batch": math.prod(out[: len(out) - axes]),
     }
 
 
@@ -165,13 +219,26 @@ def _attention(site: Site) -> Site | None:
     attrs: Site = site["attributes"]
     out: list[int] = site["output_shape"]
     result: Site = {
-        "batch": math.prod(out[:-3]), "num_q_heads": out[-3] if len(out) >= 3 else 1,
-        "num_kv_heads": k[-3] if len(k) >= 3 else 1, "q_len": q[-2], "kv_len": k[-2],
-        "head_dim": q[-1], "v_head_dim": v[-1], "causal": _truth(attrs.get("is_causal", False)),
+        "batch": math.prod(out[:-3]),
+        "num_q_heads": out[-3] if len(out) >= 3 else 1,
+        "num_kv_heads": k[-3] if len(k) >= 3 else 1,
+        "q_len": q[-2],
+        "kv_len": k[-2],
+        "head_dim": q[-1],
+        "v_head_dim": v[-1],
+        "causal": _truth(attrs.get("is_causal", False)),
     }
+    if result["causal"]:
+        result["causal_alignment"] = (
+            "bottom_right"
+            if site.get("decoder_role") or _truth(attrs.get("bottom_right"))
+            else "top_left"
+        )
     rank: int = int(attrs.get("kv_lora_rank", 0))
     if rank:
-        result.update(mla_kv_lora_rank=rank, mla_rope_dim=int(attrs["qk_rope_head_dim"]))
+        result.update(
+            mla_kv_lora_rank=rank, mla_rope_dim=int(attrs["qk_rope_head_dim"])
+        )
     return result
 
 
@@ -184,20 +251,33 @@ def _row(site: Site) -> Site | None:
     if kind == "softmax":
         axis: int = int(site["attributes"].get("dim", -1))
         if not -len(x) <= axis < len(x):
-            raise ValueError(f'{site["name"]}: invalid softmax dim {axis}')
+            raise ValueError(f"{site['name']}: invalid softmax dim {axis}")
         width = x[axis]
     elif kind == "cross_entropy" and len(x) > 1:
         width = x[1]
     elif kind in ("layernorm", "rmsnorm"):
-        for operand in site["inputs"]:
-            if operand.get("role") == "weight" and operand["shape"]:
-                width = math.prod(operand["shape"])
-                break
-    return {"num_rows": math.prod(x) // width, "hidden_dim": width, "op_kind": kind} if width else None
+        # Functional calls can normalize a suffix without any affine tensor.
+        # Affine parameters provide the same rank for older saved programs.
+        rank: int = int(site["attributes"].get("normalized_rank", 0))
+        if not rank:
+            for operand in site["inputs"]:
+                if operand.get("role") in ("weight", "bias") and operand["shape"]:
+                    rank = len(operand["shape"])
+                    break
+        if rank:
+            width = math.prod(x[-rank:])
+    return (
+        {"num_rows": math.prod(x) // width, "hidden_dim": width, "op_kind": kind}
+        if width
+        else None
+    )
 
 
 def _moe(site: Site) -> Site | None:
-    if site["op"] != "grouped_linear" or site.get("decoder_role") != "ffn.experts.up_proj":
+    if (
+        site["op"] != "grouped_linear"
+        or site.get("decoder_role") != "ffn.experts.up_proj"
+    ):
         return None
     x: list[int] = _shape(site, "input", 0)
     attrs: Site = site["attributes"]
@@ -221,9 +301,10 @@ def region_dimensions(site: Site, family: str) -> Site | None:
         return _moe(site)
     if family in ("reduction", "norm", "recurrent_megakernel"):
         row: Site | None = _row(site)
-        if family == "recurrent_megakernel":
-            if not row or row.pop("op_kind") != "rmsnorm":
-                return None
+        if family == "recurrent_megakernel" and (
+            not row or row.pop("op_kind") != "rmsnorm"
+        ):
+            return None
         return row
     return None
 
@@ -235,9 +316,18 @@ def kernel_regions(
     batch_size: int = 1,
     prompt_len: int = 1,
     context_len: int | None = None,
+    training: bool = False,
 ) -> list[Site]:
-    sites: list[Site] = all_sites(subject, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len)
-    families: tuple[str, ...] = (family,) if family else ("gemm", "attention", "reduction", "moe")
+    sites: list[Site] = all_sites(
+        subject,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        context_len=context_len,
+        training=training,
+    )
+    families: tuple[str, ...] = (
+        (family,) if family else ("gemm", "attention", "reduction", "moe")
+    )
     result: list[Site] = []
     consumers: dict[int, list[Site]] = {}
     if family == "fused_mlp":
@@ -253,13 +343,20 @@ def kernel_regions(
                     bias: bool = site["op"] == "linear" and len(site["inputs"]) == 3
                     if site["op"] in ("addmm", "baddbmm"):
                         offset: list[int] = _shape(site, "input", 0)
-                        bias = bool(offset and offset[-1] == dimensions["n"] and math.prod(offset[:-1]) == 1)
+                        bias = bool(
+                            offset
+                            and offset[-1] == dimensions["n"]
+                            and math.prod(offset[:-1]) == 1
+                        )
                     ops: list[str] = ["bias"] if bias else []
                     if kind == "fused_mlp":
                         downstream: list[Site] = consumers.get(site["id"], [])
-                        activation: str = downstream[0]["op"] if len(downstream) == 1 else ""
+                        activation: str = (
+                            downstream[0]["op"] if len(downstream) == 1 else ""
+                        )
                         if activation in ("silu", "relu", "sigmoid") or (
-                            activation == "gelu" and downstream[0]["attributes"].get("approximate") == "tanh"
+                            activation == "gelu"
+                            and downstream[0]["attributes"].get("approximate") == "tanh"
                         ):
                             ops.append(activation)
                         else:
@@ -280,23 +377,35 @@ def scaffold_dimensions(site: Site) -> Site:
     if site["family"] == "attention":
         attrs: Site = site["attributes"]
         if shape.get("mla_kv_lora_rank"):
-            raise ValueError("MLA uses a latent KV layout; the starter requires dense Q/K/V")
+            raise ValueError(
+                "MLA uses a latent KV layout; the starter requires dense Q/K/V"
+            )
         if shape.pop("v_head_dim", shape["head_dim"]) != shape["head_dim"]:
-            raise ValueError("The attention starter requires equal QK and V head widths")
+            raise ValueError(
+                "The attention starter requires equal QK and V head widths"
+            )
         if len(site["inputs"]) > 3 or float(attrs.get("dropout_p", 0)):
-            raise ValueError("The attention starter requires unmasked or causal SDPA with zero dropout")
+            raise ValueError(
+                "The attention starter requires unmasked or causal SDPA with zero dropout"
+            )
         if attrs.get("scale", "None") != "None" and not math.isclose(
             float(attrs["scale"]), shape["head_dim"] ** -0.5
         ):
-            raise ValueError("The attention starter uses the inverse square-root head scale")
+            raise ValueError(
+                "The attention starter uses the inverse square-root head scale"
+            )
         for key in ("sliding_window", "sparse_attn_kv_budget"):
             if 0 < int(attrs.get(key, 0)) < shape["kv_len"]:
                 raise ValueError(f"{key} requires a specialized attention starter")
     elif site["family"] in ("gemm", "fused_mlp"):
         if site["op"] in ("addmm", "baddbmm"):
             if not site.get("epilogue_ops") or "bias" not in site["epilogue_ops"]:
-                raise ValueError("The GEMM starter supports column bias for additive products")
-            if any(float(site["attributes"].get(key, 1)) != 1 for key in ("alpha", "beta")):
+                raise ValueError(
+                    "The GEMM starter supports column bias for additive products"
+                )
+            if any(
+                float(site["attributes"].get(key, 1)) != 1 for key in ("alpha", "beta")
+            ):
                 raise ValueError("The GEMM starter requires unit alpha and beta")
         if site.get("epilogue_ops"):
             shape["epilogue_ops"] = site["epilogue_ops"]

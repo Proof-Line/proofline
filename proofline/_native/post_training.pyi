@@ -125,6 +125,24 @@ def lora(
     batch: int,
     sequence: int,
 ) -> AdapterEstimate: ...
+def lora_module(
+    module: Module,
+    weight_reads: float,
+    policy: Policy,
+    adapter: Adapter,
+    device: Device,
+    batch: int,
+    sequence: int,
+) -> AdapterEstimate: ...
+def lora_decoder(
+    model: inference.Architecture,
+    precision: inference.Precision,
+    policy: Policy,
+    adapter: Adapter,
+    device: Device,
+    batch: int,
+    sequence: int,
+) -> AdapterEstimate: ...
 def grpo(
     rollout: inference.Plan,
     ref_machine: inference.Machine,

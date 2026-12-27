@@ -118,6 +118,7 @@ def verify_ptx_kernel(
     ptx_source: str | Path,
     *,
     arch: str | None = None,
+    dtype: str | None = None,
     constraints: ConstraintIR | None = None,
     ir: SemanticInput | Mapping[str, Any] | Path | None = None,
     region: str | int | None = None,
@@ -155,7 +156,7 @@ def verify_ptx_kernel(
         selected = constraints or preferred_device(norm_arch or parsed["target"])
         if selected is None and (norm_arch or parsed["target"]):
             raise ValueError("Supply --constraints for a PTX architecture without a device profile")
-        with inspection(selected, ir, region, None, settings("analysis")["dtype"], batch_size, prompt_len, context_len) as scope:
+        with inspection(selected, ir, region, dtype, settings("analysis")["dtype"], batch_size, prompt_len, context_len) as scope:
             constraints = scope.target.constraints
             extras = scope.report()
             extras["device"] = scope.target.gpu.name
@@ -353,7 +354,10 @@ def _verify_triton(
     # Always resolve AST strictly from the UNWRAPPED kernel `jf`, never an outer wrapper `_src`! (#72 #6)
     jf, meta_defaults, fn_def, parsed_fn_name = _extract_triton_ast_unwrapped(kernel_obj)
 
-    kernel_name = parsed_fn_name or getattr(jf, "__name__", None) or getattr(kernel_obj, "__name__", "triton_kernel")
+    kernel_name: str = (
+        parsed_fn_name or getattr(jf, "__name__", None)
+        or getattr(kernel_obj, "__name__", None) or "triton_kernel"
+    )
     meta: dict[str, int] = {str(k): int(v) for k, v in meta_defaults.items() if isinstance(v, int) and not isinstance(v, bool)}
     if block_sizes:
         meta.update({str(k): int(v) for k, v in block_sizes.items()})
@@ -412,7 +416,7 @@ def _verify_triton(
         scope=scope,
         grid=grid,
         block_sizes=block_sizes,
-        dtype=dt,
+        dtype=scope.dtype if scope is not None else dt,
         gpu=device,
         verify_symbolic=False,
         max_dim=md,
@@ -604,6 +608,7 @@ def _verify_triton(
                     continue
 
                 dst_dt, dst_err = _resolve_ptr_elem_dtype(srec.get("ptr_expr"), srec["bindings"], ssa_defs, dt)
+                low_err: str | None
                 if dst_err is not None or dst_dt is None:
                     op_list, ok_low, low_err = None, False, dst_err or "unresolved store pointer element dtype"
                 else:

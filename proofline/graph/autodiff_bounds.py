@@ -103,6 +103,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self._tinfo: dict[int, tuple[int, int, bool, bool]] = {}
         self._access: TraceAccess = TraceAccess()
         self._root_bytes: dict[int, int] = {}
+        self._shared_parameter_roots: set[int] = set()
         self._tensor_range: dict[int, tuple[int, int] | None] = {}
         self._tensor_view_sig: dict[int, tuple[Any, ...]] = {}
 
@@ -208,7 +209,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         self._access.register_external(list(self.model_input_roots))
 
     def register_params(self, model: torch.nn.Module) -> float:
-        tot = 0
+        allocations: dict[tuple[torch.UntypedStorage, torch.dtype], int] = {}
         for p in list(model.parameters()) + list(model.buffers()):
             if p is None:
                 continue
@@ -222,15 +223,28 @@ class _DAGTraceMeter(TorchDispatchMode):
             self._tensor_trainable_param[tid] = p_req_grad
             self._tensor_carries_grad[tid] = p_req_grad
             if is_p:
-                self.param_roots[tid] = nb
-                self.param_root_ids.add(tid)
+                root: int = tid
+                if p.layout == torch.strided:
+                    storage: torch.UntypedStorage = p.untyped_storage()
+                    root = allocations.setdefault((storage, p.dtype), tid)
+                    if root != tid:
+                        # Keep per-view reads and gradient flags, but report
+                        # the physical owner exactly once at the model boundary.
+                        self._tinfo[tid] = (root, nb, True, False)
+                        self._shared_parameter_roots.add(root)
+                        self._root_bytes[root] = storage.nbytes()
+                        for view in (root, tid):
+                            if self._tensor_range[view] is not None:
+                                start: int = self._tensor_view_sig[view][0] * p.element_size()
+                                self._tensor_range[view] = (start, start + self._tinfo[view][1])
+                self.param_roots[root] = self._root_bytes[root]
+                self.param_root_ids.add(root)
                 if p_req_grad:
-                    self._param_requires_grad.add(tid)
-                tot += nb
+                    self._param_requires_grad.add(root)
             else:
                 self._buffer_root_ids.add(tid)
         self._access.register_external([*self.param_root_ids, *self._buffer_root_ids])
-        return float(tot)
+        return float(sum(self.param_roots.values()))
 
     def register_parameters(self, model: torch.nn.Module) -> None:
         self.register_params(model)
@@ -369,6 +383,24 @@ class _DAGTraceMeter(TorchDispatchMode):
             "operand_bytes": tuple(operand_bytes),
             "operand_root_ids": tuple(operand_root_ids),
         }
+
+    def _record_storage(
+        self,
+        node_attrs: dict[str, Any],
+        sid: int,
+        in_infos: Sequence[TensorInfo],
+        in_tensors: Sequence[torch.Tensor],
+        out_tensors: Sequence[torch.Tensor],
+    ) -> None:
+        # Resident allocations outlive the first slice that exposed them.
+        # Auxiliary results (pool indices, norm statistics) retain their
+        # own storage type rather than following the primary result.
+        node_attrs["stage_index"] = sid
+        node_attrs["operand_storage_elements"] = tuple(
+            self._root_bytes.get(root, nb) // t.element_size()
+            for (root, _, _, nb, _, _), t in zip(in_infos, in_tensors)
+        )
+        node_attrs["auxiliary_elements"] = sum(t.numel() for t in out_tensors[1:])
 
     def _record_stage_read(
         self,
@@ -690,6 +722,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         node_attrs["operand_dtypes"] = op_meta["operand_dtypes"]
         node_attrs["operand_bytes"] = op_meta["operand_bytes"]
         node_attrs["operand_root_ids"] = op_meta["operand_root_ids"]
+        self._record_storage(node_attrs, sid, in_infos, in_tensors, out_tensors)
         node_attrs["external_inputs"] = op_meta["external_inputs"]
         node_attrs["input_act_shapes"] = op_meta["input_act_shapes"]
         node_attrs["param_root_ids"] = op_meta["param_root_ids"]
@@ -947,6 +980,7 @@ class _DAGTraceMeter(TorchDispatchMode):
         node_attrs["operand_dtypes"] = op_meta["operand_dtypes"]
         node_attrs["operand_bytes"] = op_meta["operand_bytes"]
         node_attrs["operand_root_ids"] = op_meta["operand_root_ids"]
+        self._record_storage(node_attrs, sid, in_infos, in_tensors, out_tensors)
         node_attrs["external_inputs"] = op_meta["external_inputs"]
         node_attrs["input_act_shapes"] = op_meta["input_act_shapes"]
         node_attrs["param_root_ids"] = op_meta["param_root_ids"]

@@ -28,6 +28,7 @@ from proofline.evidence.recurrent_and_gap import profile_live_gap as profile_liv
 from proofline.evidence.recurrent_and_gap import (
     sweep_2d_phase_surface as sweep_2d_phase_surface,
 )
+from proofline.evidence.semantic import analyze_gap as analyze_gap
 from proofline.evidence.timeline import (
     attribute_from_profiler_trace as attribute_from_profiler_trace,
 )

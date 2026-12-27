@@ -220,3 +220,33 @@ layer assignments.
   `j*r.uniform(.001,.002)` and latency `(11-j)*r.uniform(1,2)` microseconds.
   Budgets `[.01,.05,.1,.25,.5]`, 320 buckets. The baseline uses one call
   per budget and the native interface accepts all budgets at once.
+
+## Plan precision from a saved graph
+
+```bash
+proofline pareto op gemm --ir chain.json --entry Chain --input x=128,64:bf16 --region 0 --constraints gpu.json --json
+proofline pareto module --from ir chain.json --entry Chain --input x=128,64:bf16 --constraints gpu.json --max-rel-error 0.05
+proofline pareto op --ir decoder.json --region decoder.attention --batch-size 4 --prompt-len 1 --context-len 8192 --gpu h100
+```
+
+`Engine(machine).pareto(subject, action="operator", region=0)` obtains the
+operator frontier; `Engine(machine).pareto(subject)` allocates recipes across
+the linked projections. The equivalent MCP actions on `proofline_pareto`
+use `ir` for an operator and `target` for a module. Both accept the inline
+`constraints` object and the same linkage fields as
+[discovery](discovery.md#discover-a-region-in-a-saved-program).
+
+An operator query uses per-call dimensions. A family can select the cost
+model; explicit dimensions must match the linked operation. For causal
+attention the linked mask supplies its alignment: upper-left SDPA and
+suffix-aligned decoder attention have different valid pair counts. A
+literal operator query can specify `--causal --causal-alignment top_left`
+or `bottom_right` and optionally `--window-size` in visible keys.
+
+Static allocation groups shared weights by storage ID. Each use contributes
+its own work and error; the report lists all `site_ids` for each assignment.
+Cast costs follow actual projection dependencies, including through unary
+pointwise operators. Grouped expert projections account for active banks
+and routed tokens. The module error model adds per-call RMS estimates at
+unit sensitivity. These are analytical estimates. Use a live module and
+samples for measured end-to-end calibration and automatic tightening.

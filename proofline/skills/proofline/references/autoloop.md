@@ -28,3 +28,24 @@ in the status summary.
 For an unavailable GPU, rank candidates offline with `autoloop prune`
 (`--baseline`, `--candidates`, `--input`, `--gpu`). Treat `kept` as a
 shortlist. Live `eval` requires a backend matching the session device.
+
+## Resume a detached study
+
+For the projection in `proofline skill paired`, start with an identity
+control. Use an independent state file:
+
+```sh
+proofline autoloop init --state study.json --ir model.json --entry Projection \
+  --input x=256,128:bf16 --constraints gpu.json --dtype bf16 --json
+proofline autoloop eval --state study.json --id control --ir model.json \
+  --entry Projection --input x=256,128:bf16 --plan-only --json
+proofline autoloop status --state study.json --json
+```
+
+Use `session-prune --state study.json --candidates rewrite.json`
+to rank alternatives and `session-diagnose --state study.json` to
+inspect remaining headroom. On `init` the image is the baseline; on `eval`
+it is the candidate.
+`--plan-only` provides a prediction. To attach external measurements use
+`autoloop record --state study.json --id ID --bench-report pair.json --json`
+with a matching paired report and the candidate ID.

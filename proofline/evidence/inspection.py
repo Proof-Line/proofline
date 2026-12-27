@@ -25,21 +25,21 @@ class Inspection:
     subject: SemanticInput | None
     site: dict[str, Any] | None
     dtype: str
+    workload_revision: str | None
 
     def report(self) -> dict[str, Any]:
         facts: dict[str, Any] = self.target.identity(self.subject)
         if self.site is None:
             return facts
+        facts["workload_revision"] = self.workload_revision
         site: dict[str, Any] = self.site
         ir: ConstraintIR = self.target.constraints
         precision: str = self.dtype
         tensors: float = site["tensor_flops"]
         scalars: float = site["scalar_flops"]
-        activation: float = ir.layouts[precision]["activation_bytes"]
-        traffic: float = (
-            site["weight_reads"] * ir.profile.storage_bytes(precision)
-            + (site["buffer_reads"] + site["activation_traffic"]) * activation
-        )
+        # The native projection accounts for integer indices and masks at
+        # their actual widths, independently of the floating storage layout.
+        traffic: float = site["traffic_bytes"]
         times: dict[str, float] = {
             "tensor": tensors / ir.profile.peak_flops(precision),
             "scalar": scalars / ir.profile.peak_flops("fp32"),
@@ -154,24 +154,48 @@ def inspection(
             raise ValueError("Kernel evidence describes one device")
         subject: SemanticInput | None = None
         site: dict[str, Any] | None = None
+        ir: ConstraintIR = device.constraints
+        requested: str = dtype or fallback
         if image is not None:
             from proofline.host.regions import all_sites, select_site
 
             subject = SemanticInput.coerce(image)
-            sites: list[dict[str, Any]] = all_sites(
-                subject,
+            if dtype is None:
+                # The caller may have chosen the region by a semantic alias.
+                sites: list[dict[str, Any]] = all_sites(
+                    subject,
+                    batch_size=batch_size,
+                    prompt_len=prompt_len,
+                    context_len=context_len,
+                )
+                selected: dict[str, Any] = select_site(sites, region)
+                requested = selected.get("dtype") or fallback
+                region = selected["id"]
+        elif region is not None:
+            raise ValueError("region requires a Semantic IR")
+        precision: str = ir.canonical_format(requested)
+        if precision not in ir.layouts:
+            raise ValueError(f"Unknown format {requested!r} in constraint image")
+        revision: str | None = None
+        if subject is not None:
+            from proofline.graph.semantic import dimensions
+            from proofline.host.regions import decorate_sites
+
+            projected: dict[str, Any] = subject.graph.project(
+                dimensions(batch_size, prompt_len, context_len),
+                ir.layouts[precision]["activation_bytes"],
+                [],
+                ir.profile.storage_bytes(precision),
+            )
+            site = select_site(decorate_sites(subject, projected["sites"]), region)
+            revision = subject.workload_revision(
                 batch_size=batch_size,
                 prompt_len=prompt_len,
                 context_len=context_len,
+                dtype=precision,
+                region=site["id"],
             )
-            site = select_site(sites, region)
-        elif region is not None:
-            raise ValueError("region requires a Semantic IR")
-        requested: str = dtype or (site and site.get("dtype")) or fallback
-        precision: str = device.constraints.canonical_format(requested)
-        if precision not in device.constraints.layouts:
-            raise ValueError(f"Unknown format {requested!r} in constraint image")
-        yield Inspection(device, subject, site, precision)
+        yield Inspection(device, subject, site, precision, revision)
 
 
 def ptx_resources(

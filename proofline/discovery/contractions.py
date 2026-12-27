@@ -17,6 +17,7 @@ from proofline.discovery.stability import (
 )
 from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.hardware.formats import NumericFormat, format_spec
 
 
 def _nearest_pow2_clamp(val: float, *, lo: int = 1, hi: int = 4096) -> int:
@@ -69,6 +70,7 @@ def solve_hbl_io_bound(
     dtype: str | None = None,
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
+    operand_bytes: Sequence[float] = (),
 ) -> dict[str, Any]:
     """Compute exact primal/dual-certified Shearer/HBL multi-level Red-Blue Pebble I/O lower bounds.
 
@@ -88,7 +90,9 @@ def solve_hbl_io_bound(
            effective vector word size by prod_{i in atomic} N_i, deriving Dao et al.'s
            O(B * N_q * N_k * d^2 / M) theorem directly from first principles.
     """
-    report, _, _ = _analyze_projection(equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=False)
+    report, _, _ = _analyze_projection(
+        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=False, operand_bytes=operand_bytes
+    )
     return report
 
 
@@ -101,13 +105,15 @@ def _analyze_projection(
     verify_z3: bool | None,
     *,
     joint: bool,
+    operand_bytes: Sequence[float] = (),
 ) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
     """Resolve the target once and render the complete native study; Z3 is independent."""
     dev = _resolve_gpu(gpu)
     policy: Mapping[str, Any] = ALGEBRA["hbl"]
     cap = get_arch_capability(dev)
-    dk = _norm_dtype(dtype)
-    b_elem = float(dtype_bytes(dk))
+    layout: NumericFormat | None = format_spec(dtype) if len(operand_bytes) else None
+    dk: str = layout.name if layout is not None else _norm_dtype(dtype)
+    b_elem: float = layout.activation_bytes if layout is not None else dtype_bytes(dk)
 
     lhs_ops, rhs, all_indices = _parse_einsum_equation(equation)
     if not isinstance(dim_sizes, Mapping):
@@ -150,6 +156,7 @@ def _analyze_projection(
         policy["balance_rounds"],
         policy["tile_tolerance"],
         policy["exact_operand_limit"] if joint else None,
+        operand_bytes,
     )
     free_indices: str = study.free_axes
     total_flops: float = study.work
@@ -334,8 +341,12 @@ def solve_einsum_and_hbl_io(
     dtype: str | None = None,
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
+    operand_bytes: Sequence[float] = (),
 ) -> dict[str, Any]:
     """Jointly optimize generalized Einsum contraction tree & prove multi-level HBL I/O lower bounds.
+
+    operand_bytes supplies one physical width per prepared input. Intermediate
+    results use the activation width; an empty sequence uses uniform storage.
 
     Compares:
       1. Naive left-to-right pairwise contraction.
@@ -344,7 +355,7 @@ def solve_einsum_and_hbl_io(
       4. Single-kernel fused HBL/Shearer lower bound (zero intermediate HBM materialization).
     """
     hbl, lhs_ops, plans = _analyze_projection(
-        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=True
+        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=True, operand_bytes=operand_bytes
     )
     assert plans is not None
     lr: dict[str, Any]
@@ -385,6 +396,7 @@ def synthesize_einsum_kernel(
     dtype: str | None = None,
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
+    operand_bytes: Sequence[float] = (),
 ) -> dict[str, Any]:
     """Synthesize an AST-verified runnable optimal Einsum contraction runner + HBL-tiled Triton scaffold.
 
@@ -395,7 +407,8 @@ def synthesize_einsum_kernel(
          Shearer/HBL dual SMEM tile sizes (`forge_tile_hint['smem_tiles']`) for the dominant step.
     """
     rep = solve_einsum_and_hbl_io(
-        equation, dim_sizes, gpu, dtype=dtype, atomic_dims=atomic_dims, verify_z3=verify_z3
+        equation, dim_sizes, gpu, dtype=dtype, atomic_dims=atomic_dims, verify_z3=verify_z3,
+        operand_bytes=operand_bytes,
     )
     lhs_ops, rhs, _ = _parse_einsum_equation(equation)
     hw_steps = rep["hardware_optimal_tree"]["steps"]

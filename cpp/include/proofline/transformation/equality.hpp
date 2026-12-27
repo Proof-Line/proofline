@@ -129,4 +129,16 @@ struct Discovery {
     bool precompute_constants,
     std::size_t max_nodes
 );
+
+// Native physical replay can store constant operands at a different width.
+// Keep the original uniform-width entry point and Target layout intact.
+[[nodiscard]] Discovery discover(
+    const TensorExpression& expression,
+    const SearchPolicy& policy,
+    const Target& target,
+    const ErrorBudget& budget,
+    bool precompute_constants,
+    std::size_t max_nodes,
+    double weight_bytes
+);
 } // namespace proofline::transformation::equality

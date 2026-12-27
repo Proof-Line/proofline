@@ -160,8 +160,21 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
             subject = restore(base)
             request: Invocation = Invocation(**cfg["invocation"])
             with use_config(host_configuration(device)):
-                if wl != request.interface(subject, cfg["dtype"], cfg["eval_mode"]):
+                expected: dict[str, str] = request.identity(subject, cfg["dtype"], cfg["eval_mode"])
+                if "workload_revision" in base and base["workload_revision"] != expected["workload_revision"]:
+                    raise ValueError("baseline workload_revision mismatch")
+                current: dict[str, Any] = request.interface(subject, cfg["dtype"], cfg["eval_mode"])
+                if "workload_revision" not in base and isinstance(wl, dict):
+                    # The original ABI synthesized all logits and omitted KV
+                    # input ports. Reproject them from the authenticated image.
+                    fields: tuple[str, ...] = ("schema", "invocation", "dtype_canonical", "eval_mode")
+                    if all(wl.get(key) == current[key] for key in fields):
+                        wl = base["workload_identity"] = current
+                if wl != current:
                     raise ValueError("baseline semantic workload identity mismatch")
+                base.update(expected)
+                if best.get("is_baseline"):
+                    best.update(expected)
         except (KeyError, TypeError, ValueError) as exc:
             raise ValueError(f"Corrupted OptimizationSession semantic binding: {p}: {exc}") from exc
         return p, data, device

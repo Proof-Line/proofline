@@ -11,14 +11,13 @@ if TYPE_CHECKING:
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.config import settings
-from proofline.experiments.optimization.semantic import binding_revision
-from proofline.host.ir import SemanticInput
 from proofline.experiments.optimization.runtime import (
     _sanitize_json,
     as_mapping,
     option_values,
 )
 from proofline.hardware.devices import _dtype_key, dtype_bytes
+from proofline.host.ir import SemanticInput
 from proofline.scheduling.non_gemm_solvers import _exact_causal_active_pairs
 
 
@@ -31,9 +30,11 @@ def _candidate_pattern_signature(cand: Mapping[str, Any], *, dtype: str = "bf16"
     mod_sig = ""
     mod = cand.get("model")
     if isinstance(mod, SemanticInput):
-        mod_sig = binding_revision(mod)
+        mod_sig = f"{mod.revision}:{mod.binding_revision}"
     elif mod is not None:
-        from proofline.experiments.measurement.workload import _module_structure_fingerprint
+        from proofline.experiments.measurement.workload import (
+            _module_structure_fingerprint,
+        )
 
         try:
             dig, pcnt, ikind = _module_structure_fingerprint(mod, str(dtype))

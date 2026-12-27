@@ -12,17 +12,16 @@
 namespace proofline::planning::deployment {
 namespace {
 using performance::TensorWork;
+using performance::TensorDemand;
 using Growth = performance::TensorProgram::Growth;
 
 using Times = std::array<double, 4>;
 
 Times
-times(const Offer& offer, const TensorWork& work) {
+times(const Offer& offer, const TensorDemand& work) {
     const inference::Machine& machine = offer.machine;
     const inference::Precision& precision = offer.precision;
-    const double traffic =
-        work.weight_reads * precision.weight_bytes
-        + (work.activation_traffic + work.buffer_reads) * precision.activation_bytes;
+    const double traffic = work.traffic_bytes(precision.weight_bytes, precision.activation_bytes);
     const double tensor = work.tensor_flops + work.weight_reads * precision.unpack_cost;
     const roofline::Bound floor = roofline::evaluate(
         tensor,
@@ -36,7 +35,7 @@ times(const Offer& offer, const TensorWork& work) {
 }
 
 double
-latency_ms(const Offer& offer, const TensorWork& work) {
+latency_ms(const Offer& offer, const TensorDemand& work) {
     return 1e3 * std::ranges::max(times(offer, work));
 }
 
@@ -147,31 +146,55 @@ TensorStudy::batch_domain() const {
 
 TensorWork
 TensorStudy::prefill(Count batch) const {
-    return program_.evaluate(
+    return prompt_demand(batch);
+}
+
+TensorDemand
+TensorStudy::prompt_demand(Count batch) const {
+    return program_.demand(
         {{"B", double(batch)}, {"T", double(tokens_)}, {"S", double(scenario_.prompt)}}
     );
 }
 
 TensorWork
 TensorStudy::decode(Count batch, Count step) const {
+    return decode_demand(batch, step);
+}
+
+TensorDemand
+TensorStudy::decode_demand(Count batch, Count step) const {
     if (step >= scenario_.generated)
         throw std::invalid_argument("decode step outside generation interval");
-    return program_.evaluate(
+    return program_.demand(
         {{"B", double(batch)}, {"T", 1.}, {"S", double(scenario_.prompt + step + 1)}}
     );
 }
 
 double
 TensorStudy::peak_activations(Count batch) const {
-    const TensorWork prompt = prefill(batch);
-    double peak = prompt.peak_activations;
+    return peak(batch, {});
+}
+
+double
+TensorStudy::peak_activation_bytes(Count batch, double activation_bytes) const {
+    if (!(activation_bytes > 0. && std::isfinite(activation_bytes)))
+        throw std::invalid_argument("expected a positive finite activation width");
+    return peak(batch, activation_bytes);
+}
+
+double
+TensorStudy::peak(Count batch, std::optional<double> activation_bytes) const {
+    const auto measure = [&](const TensorDemand& demand) {
+        return activation_bytes ? demand.peak_bytes(*activation_bytes) : demand.peak_activations;
+    };
+    double peak = measure(prompt_demand(batch));
     // Sums/products of nonnegative extents are nondecreasing. Maxima
     // over distinct live sets therefore peak at the final decode step.
     const Count steps = scenario_.generated;
     if (steps && context_growth_ != Growth::General)
-        return std::max(peak, decode(batch, steps - 1).peak_activations);
+        return std::max(peak, measure(decode_demand(batch, steps - 1)));
     for (Count i = 0; i < steps; ++i)
-        peak = std::max(peak, decode(batch, i).peak_activations);
+        peak = std::max(peak, measure(decode_demand(batch, i)));
     return peak;
 }
 
@@ -186,7 +209,7 @@ TensorStudy::capacity(const Offer& offer, double weights) const {
         throw std::invalid_argument("tensor deployment needs positive rates and activation width");
     const double available = offer.usable_bytes * policy_.kv_pool_util - weights;
     const auto fits = [&](Count batch) {
-        return peak_activations(batch) * offer.precision.activation_bytes <= available;
+        return peak(batch, offer.precision.activation_bytes) <= available;
     };
     if (!batches_.empty()) {
         for (auto it = batches_.rbegin(); it != batches_.rend(); ++it)
@@ -219,9 +242,9 @@ TensorStudy::capacity(const Offer& offer, double weights) const {
 double
 TensorStudy::decode_ms(const Offer& offer, Count batch) const {
     if (context_growth_ == Growth::Constant)
-        return latency_ms(offer, decode(batch, 0));
+        return latency_ms(offer, decode_demand(batch, 0));
     if (context_growth_ != Growth::General) {
-        const auto sample = [&](Count step) { return times(offer, decode(batch, step)); };
+        const auto sample = [&](Count step) { return times(offer, decode_demand(batch, step)); };
         const Count last = scenario_.generated - 1;
         return 1e3
                * integral(sample, context_growth_, 0, last, sample(0), sample(last))
@@ -229,7 +252,7 @@ TensorStudy::decode_ms(const Offer& offer, Count batch) const {
     }
     double total = 0;
     for (Count step = 0; step < scenario_.generated; ++step)
-        total += latency_ms(offer, decode(batch, step));
+        total += latency_ms(offer, decode_demand(batch, step));
     return total / scenario_.generated;
 }
 
@@ -237,7 +260,7 @@ std::vector<inference::BatchPoint>
 TensorStudy::points(const Offer& offer, std::span<const Count> batches) const {
     const inference::Replica
         replica{0., 0., double(policy_.chunked_prefill), offer.devices, tokens_};
-    const double ttft = latency_ms(offer, prefill());
+    const double ttft = latency_ms(offer, prompt_demand(probe_batch()));
     std::vector<inference::BatchPoint> result;
     result.reserve(batches.size());
     for (const Count batch : batches) {
@@ -246,7 +269,7 @@ TensorStudy::points(const Offer& offer, std::span<const Count> batches) const {
                 generation_point(replica, batch, scenario_.generated, ttft, decode_ms(offer, batch))
             );
         } else {
-            result.push_back({batch, latency_ms(offer, prefill(batch)), 0., 0., 0.});
+            result.push_back({batch, latency_ms(offer, prompt_demand(batch)), 0., 0., 0.});
         }
     }
     return result;

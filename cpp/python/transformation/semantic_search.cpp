@@ -4,6 +4,8 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <optional>
+
 namespace proofline::bindings {
 namespace py = pybind11;
 
@@ -50,7 +52,8 @@ bind_semantic_search(py::module_& m) {
                double bandwidth,
                double element_bytes,
                const kernels::LaunchTarget& target,
-               const kernels::LaunchPolicy& launch) {
+               const kernels::LaunchPolicy& launch,
+               std::optional<double> weight_bytes) {
                 py::gil_scoped_release release;
                 return eq::discover(
                     projection.expression,
@@ -58,9 +61,21 @@ bind_semantic_search(py::module_& m) {
                     {throughput, bandwidth, element_bytes, target, launch},
                     budget,
                     precompute,
-                    max_nodes
+                    max_nodes,
+                    weight_bytes.value_or(element_bytes)
                 );
-            }
+            },
+            py::arg("policy"),
+            py::arg("budget"),
+            py::arg("precompute"),
+            py::arg("max_nodes"),
+            py::arg("throughput"),
+            py::arg("bandwidth"),
+            py::arg("element_bytes"),
+            py::arg("target"),
+            py::arg("launch"),
+            py::arg("weight_bytes") = py::none(),
+            py::pos_only()
         );
     py::class_<Space>(m, "Space")
         .def(

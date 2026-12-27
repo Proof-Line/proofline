@@ -65,11 +65,13 @@ public:
         const semantics::Region& region,
         std::span<const Traits> traits,
         const RewritePolicy& policy,
-        const ProductStudy* study = nullptr
+        const ProductStudy* study = nullptr,
+        std::string_view dtype = {}
     )
         : region_(region),
           policy_(policy),
-          study_(study) {
+          study_(study),
+          dtype_(dtype) {
         if (traits.size() != region.operations().size())
             throw std::invalid_argument("provide one rewrite trait per region operation");
         std::size_t index = 0, epoch = 0;
@@ -110,6 +112,7 @@ private:
     const semantics::Region& region_;
     const RewritePolicy& policy_;
     const ProductStudy* study_;
+    std::string_view dtype_;
     std::unordered_map<Id, Value> values_;
     std::unordered_set<Id> protected_;
     RewritePlan plan_;
@@ -291,7 +294,8 @@ private:
                                        edit.members,
                                        edit.operands,
                                        tree.dimensions,
-                                       compiler::detail::source_steps(products, tree, slots)
+                                       compiler::detail::source_steps(products, tree, slots),
+                                       dtype_
                                    )
                                  : choose_product(tree, policy_);
             if (!choice.verdict.apply)
@@ -364,5 +368,16 @@ plan_rewrites(
     const ProductStudy& study
 ) {
     return Planner(region, traits, policy, &study).solve();
+}
+
+RewritePlan
+plan_rewrites(
+    const semantics::Region& region,
+    std::span<const Traits> traits,
+    const RewritePolicy& policy,
+    const ProductStudy& study,
+    std::string_view dtype
+) {
+    return Planner(region, traits, policy, &study, dtype).solve();
 }
 } // namespace proofline::transformation::rewrites

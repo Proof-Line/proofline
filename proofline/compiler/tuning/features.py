@@ -167,18 +167,25 @@ def _decompose_family_features(
     rates: tuple[float, float, float] = _rates(fam, dev, str(cfg.get("dtype") or dtype), cfg)
 
     if fam in ("gemm", "fused_mlp"):
-        product, machine = _product(fam, spec, dev, rates, policy)
+        block_m: int = _knob(cfg, bs, "BLOCK_M", 128)
+        block_n: int = _knob(cfg, bs, "BLOCK_N", 128)
         dram: float = float(bs["est_dram_traffic_bytes"])
+        if cfg.get("backend") == "external" and spec.get("operand_widths") and dram > 0.0:
+            # Search already supplied exact DRAM traffic. For the factor
+            # model's scalar cache-load width, weight each input by its
+            # number of tiled reads (K and batch cancel in the ratio).
+            left, right, _ = spec["operand_widths"]
+            m: int = spec["m"]
+            n: int = spec["n"]
+            a: int = m * ((n + block_n - 1) // block_n)
+            b: int = n * ((m + block_m - 1) // block_m)
+            rates = (rates[0], rates[1], (a * left + b * right) / (a + b))
+        product, machine = _product(fam, spec, dev, rates, policy)
         return timing.matrix(
             budget,
             product,
             machine,
-            (
-                _knob(cfg, bs, "BLOCK_M", 128),
-                _knob(cfg, bs, "BLOCK_N", 128),
-                dram,
-                float(bs.get("est_l2_reuse_ratio") or 0.0),
-            ),
+            (block_m, block_n, dram, float(bs.get("est_l2_reuse_ratio") or 0.0)),
         )
 
     if fam == "attention":

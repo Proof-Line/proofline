@@ -35,43 +35,96 @@ class Invocation:
     def options(self) -> dict[str, Any]:
         return asdict(self)
 
-    def interface(self, subject: SemanticInput, dtype: str, eval_mode: bool) -> dict[str, Any]:
-        """Only compare call boundaries. Rewrites may rename or replace all internal state."""
-        dims: dict[str, int] = {
-            "B": self.batch_size, "T": self.prompt_len, "S": self.context_len or self.prompt_len,
+    def identity(
+        self, subject: SemanticInput, dtype: str, eval_mode: bool
+    ) -> dict[str, str]:
+        return {
+            "semantic_revision": subject.revision,
+            "binding_revision": subject.binding_revision,
+            "workload_revision": subject.workload_revision(
+                **self.options(),
+                dtype=_dtype_key(dtype),
+                eval_mode=eval_mode,
+            ),
         }
 
-        def signature(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-            return [{"shape": list(value["shape"]), "dtype": _dtype_key(value.get("dtype") or dtype)}
-                    for value in values]
+    def interface(
+        self,
+        subject: SemanticInput,
+        dtype: str,
+        eval_mode: bool,
+        *,
+        ports: Mapping[str, Sequence[Mapping[str, Any]]] | None = None,
+    ) -> dict[str, Any]:
+        """Compare call boundaries, including cached inputs and the actual logits extent."""
+        from proofline.graph.semantic import dimensions
+        from proofline.hardware.formats import NumericFormat, format_spec
 
-        if subject.is_decoder:
-            inputs = [{"shape": [self.batch_size, self.prompt_len], "dtype": "int64"}]
-            outputs = [{"shape": [self.batch_size, self.prompt_len, subject.decoder().vocab_size],
-                        "dtype": _dtype_key(dtype)}]
-        else:
-            inputs = signature(subject.graph.arguments(dims))
-            outputs = signature(subject.graph.outputs(dims))
+        if ports is None:
+            # A reload needs only the public ports. Ranking reuses the already
+            # projected DAG instead of rebuilding a decoder per boundary.
+            axes: dict[str, float] = dimensions(
+                **self.options(), training=not eval_mode
+            )
+            ports = {
+                "inputs": subject.graph.arguments(axes),
+                "outputs": subject.graph.outputs(axes),
+            }
+        fmt: NumericFormat | None = format_spec(dtype)
+        default: str = fmt.trace_dtype if fmt and fmt.packed else dtype
+
+        def signature(values: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "shape": list(value["shape"]),
+                    "dtype": _dtype_key(value.get("dtype") or default),
+                }
+                for value in values
+            ]
+
         return {
             "schema": "proofline.autoloop.interface.v1",
-            "inputs": inputs, "outputs": outputs, "invocation": self.options(),
-            "dtype_canonical": _dtype_key(dtype), "eval_mode": eval_mode,
+            "inputs": signature(ports["inputs"]),
+            "outputs": signature(ports["outputs"]),
+            "invocation": self.options(),
+            "dtype_canonical": _dtype_key(dtype),
+            "eval_mode": eval_mode,
         }
 
     def analysis(
-        self, subject: SemanticInput, gpu: GPU, dtype: str, eval_mode: bool,
+        self,
+        subject: SemanticInput,
+        gpu: GPU,
+        dtype: str,
+        eval_mode: bool,
     ) -> dict[str, Any]:
         dag: ComputeDAG = subject.dag(dtype, training=not eval_mode, **self.options())
         _, report = check_dag(dag, gpu, dtype=dtype, include_dequant=True)
         require_complete_report(report)
-        report.update(subject.identity(gpu.constraint_ir()))
-        report["workload_identity"] = self.interface(subject, dtype, eval_mode)
-        report["peak_mem_MB"] = _estimate_dag_peak_mem_mb(dag, include_saved_activations=not eval_mode)
+        report.update(
+            self.identity(subject, dtype, eval_mode),
+            constraint_revision=gpu.constraint_ir().revision(),
+        )
+        report["workload_identity"] = self.interface(
+            subject,
+            dtype,
+            eval_mode,
+            ports=dag.notes["semantic_interface"],
+        )
+        report["peak_mem_MB"] = _estimate_dag_peak_mem_mb(
+            dag, include_saved_activations=not eval_mode
+        )
         return report
 
     def plan(
-        self, subject: SemanticInput, gpu: GPU, dtype: str, eval_mode: bool,
-        *, memory_budget_mb: float | None = None, max_regs_per_thread: int | None = None,
+        self,
+        subject: SemanticInput,
+        gpu: GPU,
+        dtype: str,
+        eval_mode: bool,
+        *,
+        memory_budget_mb: float | None = None,
+        max_regs_per_thread: int | None = None,
     ) -> dict[str, Any]:
         from proofline.compiler.semantic import optimize_ir
 
@@ -81,15 +134,22 @@ class Invocation:
         if not eval_mode and memory_budget_mb is not None:
             options["memory_budget_mb"] = memory_budget_mb
         return optimize_ir(
-            subject, target=gpu.constraint_ir(), dtype=dtype, depth="kernel",
-            eval_mode=eval_mode, include_backward=not eval_mode, **options,
+            subject,
+            target=gpu.constraint_ir(),
+            dtype=dtype,
+            depth="kernel",
+            eval_mode=eval_mode,
+            include_backward=not eval_mode,
+            **options,
         )
 
 
 def as_subject(value: object) -> SemanticInput | None:
     if isinstance(value, (SemanticInput, Path)) or (
-        isinstance(value, Mapping) and (
-            value.get("schema") == "proofline.source.v1" or ("models" in value and "functions" in value)
+        isinstance(value, Mapping)
+        and (
+            value.get("schema") == "proofline.source.v1"
+            or ("models" in value and "functions" in value)
         )
     ):
         return SemanticInput.coerce(value)
@@ -97,16 +157,27 @@ def as_subject(value: object) -> SemanticInput | None:
 
 
 def candidate_spec(
-    candidate: Mapping[str, Any] | SemanticInput | Path, *, baseline: SemanticInput | None = None,
+    candidate: Mapping[str, Any] | SemanticInput | Path,
+    *,
+    baseline: SemanticInput | None = None,
 ) -> Mapping[str, Any]:
     """Accept an image directly or a named candidate carrying its own linkage facts."""
     subject: SemanticInput | None = as_subject(candidate)
     if subject is not None:
         if baseline is not None and not isinstance(candidate, SemanticInput):
-            subject = SemanticInput(subject.document, **baseline.options)
-        return {"model": subject}
+            subject = subject.bind(**baseline.options)
+        return {
+            "model": subject,
+            **(
+                {"id": candidate["id"]}
+                if isinstance(candidate, Mapping) and "id" in candidate
+                else {}
+            ),
+        }
     if not isinstance(candidate, Mapping):
-        raise ValueError(f"candidate must be a mapping or SemanticInput, got {type(candidate).__name__}")
+        raise ValueError(
+            f"candidate must be a mapping or SemanticInput, got {type(candidate).__name__}"
+        )
     raw: object = candidate.get("ir", candidate.get("model"))
     if "ir" in candidate and "model" in candidate:
         raise ValueError("A candidate specifies either ir or model")
@@ -118,7 +189,9 @@ def candidate_spec(
             raise ValueError("Expected a candidate Semantic IR document or path")
         return candidate
     options: dict[str, Any] = (
-        baseline.options if baseline is not None and not isinstance(raw, SemanticInput) else {}
+        baseline.options
+        if baseline is not None and not isinstance(raw, SemanticInput)
+        else {}
     )
     for key in ("entry", "inputs", "members", "bindings"):
         if key in candidate:
@@ -126,21 +199,120 @@ def candidate_spec(
     return {**candidate, "model": subject.bind(**options) if options else subject}
 
 
-def binding_revision(subject: SemanticInput) -> str:
-    """The program revision deliberately excludes the selected entry and caller bindings."""
-    payload: bytes = json.dumps([subject.revision, subject.options], sort_keys=True).encode()
-    return hashlib.sha256(payload).hexdigest()
-
-
-def snapshot(subject: SemanticInput) -> dict[str, Any]:
+def snapshot(
+    subject: SemanticInput, invocation: Invocation, dtype: str, eval_mode: bool
+) -> dict[str, Any]:
     return {
-        "semantic_revision": subject.revision, "binding_revision": binding_revision(subject),
-        "semantic_ir": subject.document, "semantic_options": subject.options,
+        **invocation.identity(subject, dtype, eval_mode),
+        "semantic_ir": subject.document,
+        "semantic_options": subject.options,
     }
 
 
 def restore(baseline: Mapping[str, Any]) -> SemanticInput:
-    subject: SemanticInput = SemanticInput(baseline["semantic_ir"], **baseline["semantic_options"])
-    if subject.revision != baseline.get("semantic_revision") or binding_revision(subject) != baseline.get("binding_revision"):
-        raise ValueError("Persisted AutoLoop semantic_revision or binding_revision mismatch")
+    subject: SemanticInput = SemanticInput(
+        baseline["semantic_ir"], **baseline["semantic_options"]
+    )
+    revision: str = subject.binding_revision
+    if "workload_revision" not in baseline:
+        # The first saved sessions hashed raw arguments together with the program.
+        payload: bytes = json.dumps(
+            [subject.revision, subject.options], sort_keys=True
+        ).encode()
+        revision = hashlib.sha256(payload).hexdigest()
+    if subject.revision != baseline.get(
+        "semantic_revision"
+    ) or revision != baseline.get("binding_revision"):
+        raise ValueError(
+            "Persisted AutoLoop semantic_revision or binding_revision mismatch"
+        )
     return subject
+
+
+def runtime_baseline(workload: Mapping[str, Any]) -> dict[str, Any]:
+    """The first measured pair pins baseline structure independently of rewrite labels."""
+    return {
+        key: workload[key]
+        for key in (
+            "baseline_class",
+            "baseline_identity_kind",
+            "baseline_param_count",
+            "baseline_param_digest",
+            "input_shape_digest",
+            "input_layout_digest",
+            "dtype_canonical",
+            "eval_mode",
+            "phase_scope",
+        )
+        if key in workload
+    }
+
+
+def external_pair(
+    report: Mapping[str, Any],
+    baseline: Mapping[str, Any],
+    cfg: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Bind the two calls *after* validation of the raw paired protocol."""
+    from proofline.experiments.measurement.replay_identity import semantic_differences
+    from proofline.host.ir import workload_revision
+
+    request: Invocation = Invocation(**cfg["invocation"])
+    dtype: str = _dtype_key(cfg["dtype"])
+    expected: dict[str, Any] = {
+        **request.options(),
+        "context_len": request.context_len or request.prompt_len,
+        "constraint_revision": cfg["constraint_revision"],
+        "eval_mode": cfg["eval_mode"],
+        "dtype": dtype,
+    }
+    inputs: list[Any] = [
+        item["shape"] for item in baseline["workload_identity"]["inputs"]
+    ]
+    for side in ("baseline", "candidate"):
+        run: Any = report.get(side)
+        if not isinstance(run, Mapping):
+            raise ValueError(f"missing semantic {side} identity")
+        source: Mapping[str, Any] = baseline if side == "baseline" else run
+        for key in ("semantic_revision", "binding_revision"):
+            if not isinstance(source.get(key), str) or not source[key]:
+                raise ValueError(f"missing {side}.{key}")
+            expected[key] = source[key]
+        expected["workload_revision"] = workload_revision(
+            expected["semantic_revision"],
+            expected["binding_revision"],
+            **request.options(),
+            dtype=dtype,
+            eval_mode=cfg["eval_mode"],
+        )
+        differences: list[str] = semantic_differences(dict(report), expected, side)
+        if differences:
+            raise ValueError(f"different {side}." + ", ".join(differences))
+        signature: Any = run.get("inputs")
+        if not isinstance(signature, list) or not all(
+            isinstance(item, Mapping) for item in signature
+        ):
+            raise ValueError(f"missing {side}.inputs")
+        if [item.get("shape") for item in signature] != inputs or signature != report[
+            "baseline"
+        ]["inputs"]:
+            raise ValueError(f"different {side}.inputs")
+    trial: Mapping[str, Any] = report["candidate"]
+    return {
+        **{
+            key: trial[key]
+            for key in (
+                "semantic_revision",
+                "binding_revision",
+                "workload_revision",
+                "constraint_revision",
+            )
+        },
+        "baseline_semantic_revision": baseline["semantic_revision"],
+        "runtime_evidence": {
+            "baseline": dict(report["baseline"]),
+            "candidate": dict(trial),
+            "phase_scope": "fwd",
+            "seed": report.get("seed"),
+        },
+    }

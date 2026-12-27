@@ -24,3 +24,17 @@ a candidate. For independent changes compare them with `proofline skill diff`.
 time (`TTFT_ms`) from generation (`TPOT_mean_ms`) and their respective
 `prefill_bound_by` and `decode_bound_by`. Use `--gen-len 0` for prefill alone.
 For capacity under explicit latency targets, use `proofline skill fit`.
+
+## Check two saved images
+
+Use the projection in `proofline skill paired`. Add `--advise` to
+rank changes and `--formal-z3` to check the modeled bound:
+
+```sh
+proofline check --from ir model.json --entry Projection --input x=256,128:bf16 \
+  --constraints gpu.json --dtype bf16 --advise --formal-z3 --json
+```
+
+For linked causal decoder source choose `--as-decoder` to price generation.
+Use `--quant` for decoder weights, `--kv-dtype` for cache, and
+`--lm-head-dtype` and `--embed-dtype` for the vocabulary tables.

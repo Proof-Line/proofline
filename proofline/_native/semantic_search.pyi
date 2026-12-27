@@ -28,6 +28,7 @@ class Projection:
         element_bytes: float,
         target: LaunchTarget,
         launch: LaunchPolicy,
+        weight_bytes: float | None = None,
         /,
     ) -> Discovery: ...
 

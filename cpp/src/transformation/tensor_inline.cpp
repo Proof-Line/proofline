@@ -172,7 +172,8 @@ optimize_calls(
     const semantics::Function& function,
     const Helpers& helpers,
     const rewrites::RewritePolicy& policy,
-    const machine::Target* target
+    const machine::Target* target,
+    std::string_view dtype
 ) {
     Sites selected;
     for (const Term& term : function.terms) {
@@ -183,7 +184,7 @@ optimize_calls(
             selected.insert(term.id);
     }
     const auto project = [&](const semantics::Function& body) {
-        Function result = detail::lower(body, policy, target);
+        Function result = detail::lower(body, policy, target, dtype);
         detail::project(modules, function, result);
         return result;
     };
@@ -231,6 +232,16 @@ optimize(
     const rewrites::RewritePolicy& policy,
     const machine::Target* target
 ) {
+    return optimize(program, policy, target, {});
+}
+
+Module
+optimize(
+    const semantics::Program& program,
+    const rewrites::RewritePolicy& policy,
+    const machine::Target* target,
+    std::string_view dtype
+) {
     Helpers helpers;
     for (const auto& function : program.functions)
         if (detail::leaf(function))
@@ -239,7 +250,9 @@ optimize(
     result.functions.reserve(program.functions.size());
     const semantics::Modules modules(program);
     for (const auto& function : program.functions)
-        result.functions.emplace_back(optimize_calls(modules, function, helpers, policy, target));
+        result.functions.emplace_back(
+            optimize_calls(modules, function, helpers, policy, target, dtype)
+        );
     identify_patterns(modules, policy, result);
     return result;
 }

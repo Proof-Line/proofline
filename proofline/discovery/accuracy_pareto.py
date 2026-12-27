@@ -142,6 +142,19 @@ def _normalize_operator_spec(
         )
 
     if fam == "attention":
+        if "causal_alignment" in norm or "window_size" in norm:
+            from proofline._native.operators import band_size
+
+            alignment: str = norm.get("causal_alignment", "top_left")
+            if alignment not in ("top_left", "bottom_right"):
+                raise ValueError("causal_alignment must be top_left or bottom_right")
+            if not norm["causal"]:
+                raise ValueError("Causal alignment and window size require causal attention")
+            window: int = _strict_int(norm["window_size"], "window_size", min_val=1) if "window_size" in norm else 0
+            norm["causal_alignment"] = alignment
+            norm["valid_pairs"] = band_size(
+                norm["q_len"], norm["kv_len"], window - 1, 0, alignment == "bottom_right"
+            )
         if "num_kv_heads" not in shape_kwargs:
             norm["num_kv_heads"] = min(norm["num_kv_heads"], norm["num_q_heads"])
         return norm, norm["kv_len"], norm["head_dim"], None

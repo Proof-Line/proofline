@@ -2,6 +2,8 @@
 #include "proofline/semantics/call_arguments.hpp"
 #include "proofline/semantics/computation.hpp"
 #include "proofline/semantics/dimension.hpp"
+#include "proofline/semantics/literals.hpp"
+#include "proofline/semantics/tensor_facts.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,6 +13,30 @@
 #include <unordered_map>
 
 namespace proofline::performance {
+double
+fixed_width(std::string_view dtype) noexcept {
+    dtype = semantics::element_name(dtype);
+    if (dtype == "bool" || dtype == "int8" || dtype == "uint8")
+        return 1.;
+    if (dtype == "int16" || dtype == "uint16")
+        return 2.;
+    if (dtype == "int32" || dtype == "uint32")
+        return 4.;
+    if (dtype == "int64" || dtype == "uint64")
+        return 8.;
+    return 0.;
+}
+
+double
+TensorDemand::peak_bytes(double activation_bytes) const {
+    if (live_sets.empty())
+        return peak_activations * activation_bytes;
+    double peak = 0.;
+    for (const auto& [elements, bytes] : live_sets)
+        peak = std::max(peak, elements * activation_bytes + bytes);
+    return peak;
+}
+
 namespace {
 using namespace semantics;
 using Slot = std::size_t;
@@ -20,7 +46,8 @@ struct Measure {
     expression::Expression formula;
     std::string site;
     bool predicate{};
-    TensorWork coefficient;
+    TensorDemand coefficient;
+    std::optional<std::size_t> decode_degree;
 };
 
 // A view changes the element count of an operand, but its last reader
@@ -30,25 +57,28 @@ struct Value {
     std::optional<Slot> activation;
     bool buffer{};
     Slot port{};
+    double fixed{};
 
     [[nodiscard]] Value
     view(Slot size) const {
-        return {size, activation, buffer, port};
+        return {size, activation, buffer, port, fixed};
     }
 };
 
 struct Lifetime {
     Slot elements, first, last;
+    double fixed;
 };
 
 struct Event {
     Slot elements;
     bool allocate;
+    double fixed;
 };
 
 struct Charge {
     Slot measure;
-    double TensorWork::*quantity;
+    double TensorDemand::*quantity;
     double factor;
 };
 
@@ -59,6 +89,7 @@ struct Projection {
     TensorInvocation graph;
     std::vector<std::vector<Charge>> costs;
     std::vector<TensorValue> ports;
+    std::map<Slot, Slot> storage_sizes;
     Slot storage{};
 };
 
@@ -70,8 +101,11 @@ struct Schedule {
     std::map<std::string, std::vector<std::string>, std::less<>> predicates;
     std::vector<Measure> measures;
     std::vector<Event> events;
+    bool mixed{};
+    TensorProgram::Growth decode_growth{};
     std::size_t stages{};
     double invocations{};
+    std::optional<double> captured_parameters;
 };
 
 bool
@@ -110,8 +144,23 @@ public:
             throw std::invalid_argument("tensor work: select one --entry to serve");
         if (const auto* root = modules_.function(linked.roots.front()))
             owner_ = receiver_type(*root);
+        const auto& attrs = linked.program.attributes;
+        if (option(attrs, "frontend") == "trace") {
+            // Legacy traces may record only sliced operands. The captured
+            // model boundary still describes the complete resident state.
+            const auto bytes = number(option(attrs, "trace.param_bytes"));
+            auto width = number(option(attrs, "trace.weight_width"));
+            if (!width)
+                width = number(option(attrs, "trace.trace_width"));
+            if (bytes && width && *width > 0. && *bytes >= 0.)
+                schedule_.captured_parameters = *bytes / *width;
+        }
         const auto outputs = invoke(linked.roots.front(), {}, {}, {});
-        if (outputs.empty())
+        // An observed identity can have no kernel records at all; the
+        // sampled path returns the caller's storage unchanged.
+        const auto* entry = modules_.function(linked.roots.front());
+        if (outputs.empty() && (!entry || !entry->terms.empty()
+                               || option(entry->attributes, "trace.scope") != "sample"))
             fail("expected a tensor output");
         for (const auto& output : outputs) {
             consume(output);
@@ -120,14 +169,13 @@ public:
         }
         // Allocate before releasing final operands. The order is fixed by
         // the program; only the sizes change with the workload.
-        std::vector<std::vector<Slot>> events(2 * (schedule_.stages + 1));
+        std::vector<std::vector<Event>> events(2 * (schedule_.stages + 1));
         for (const auto& life : lives_) {
-            events[2 * life.first].push_back(life.elements);
-            events[2 * life.last + 1].push_back(life.elements);
+            events[2 * life.first].push_back({life.elements, true, life.fixed});
+            events[2 * life.last + 1].push_back({life.elements, false, life.fixed});
         }
-        for (Slot i = 0; i < events.size(); ++i)
-            for (Slot slot : events[i])
-                schedule_.events.push_back({slot, i % 2 == 0});
+        for (const auto& group : events)
+            schedule_.events.insert(schedule_.events.end(), group.begin(), group.end());
         for (auto& m : schedule_.measures) {
             using Growth = TensorProgram::Growth;
             for (const auto& name : m.formula.names()) {
@@ -137,13 +185,16 @@ public:
                     schedule_.state_dimensions.emplace(name);
                 const std::size_t degree =
                     m.predicate ? 3 : m.formula.nonnegative_degree(name).value_or(3);
-                Growth& growth = schedule_.growth[name];
-                growth = std::max(
-                    growth,
-                    degree <= 1   ? Growth::Affine
-                    : degree == 2 ? Growth::Quadratic
-                                  : Growth::General
-                );
+                const auto growth = [](std::size_t n) {
+                    return n <= 1 ? Growth::Affine : n == 2 ? Growth::Quadratic : Growth::General;
+                };
+                auto& general = schedule_.growth[name];
+                general = std::max(general, growth(degree));
+                if (name == "S")
+                    schedule_.decode_growth = std::max(
+                        schedule_.decode_growth,
+                        growth(m.predicate ? degree : m.decode_degree.value_or(degree))
+                    );
             }
             m.formula = m.formula.bind(schedule_.columns);
         }
@@ -162,6 +213,10 @@ private:
     std::map<std::string, Value> state_;
     std::map<std::string, Slot> slots_;
     std::vector<Lifetime> lives_;
+    // Principal allocation -> aggregate side allocation. Individual tuple
+    // projections share that lifetime but retain distinct storage identities.
+    std::map<Slot, Value> secondary_;
+    std::map<std::pair<Slot, std::string>, Slot> result_storage_;
     std::string site_;
     Schedule schedule_;
 
@@ -190,10 +245,19 @@ private:
         return it->second;
     }
 
-    void charge(Slot slot, double TensorWork::*quantity, double factor) {
+    void charge(Slot slot, double TensorDemand::*quantity, double factor) {
         schedule_.measures[slot].coefficient.*quantity += factor;
-        if (auto& detail = schedule_.projection; detail && quantity != &TensorWork::parameters && quantity != &TensorWork::buffers)
+        if (auto& detail = schedule_.projection; detail && quantity != &TensorWork::parameters
+            && quantity != &TensorWork::buffers && quantity != &TensorDemand::fixed_buffer_elements
+            && quantity != &TensorDemand::fixed_buffer_bytes)
             detail->costs.back().push_back({slot,quantity,factor});
+    }
+
+    void fixed_traffic(const Value& value, double visits) {
+        if (value.fixed) {
+            charge(value.elements, &TensorDemand::fixed_traffic_elements, visits);
+            charge(value.elements, &TensorDemand::fixed_traffic_bytes, visits * value.fixed);
+        }
     }
 
     Extents dimensions(const ValueType& type) {
@@ -210,6 +274,27 @@ private:
             if (!index || *index >= term.inputs.size())
                 continue;
             const auto id = term.inputs[*index];
+            if (key == "normalized_shape") {
+                // A functional normalization may carry a tuple or a symbolic
+                // suffix such as x.shape[-2:], rather than a scalar option.
+                const auto shape = facts.find(id);
+                if (shape != facts.end() && shape->second.dimensions) {
+                    const auto& dims = *shape->second.dimensions;
+                    result["normalized_rank"] = std::to_string(dims.size());
+                    if (std::ranges::all_of(dims, [](const auto& d) {
+                            return semantics::integer(d).has_value();
+                        })) {
+                        std::string text = "[";
+                        for (const auto& d : dims) {
+                            if (text.size() > 1)
+                                text += ',';
+                            text += d;
+                        }
+                        result["normalized_shape"] = text + ']';
+                    }
+                    continue;
+                }
+            }
             if (const auto* operand = selection::find(fn,id)) {
                 if (auto value = literal(*operand)) {
                     result[std::string(key)] = *value;
@@ -222,6 +307,23 @@ private:
         for (auto key : {"is_causal","enable_gqa","dropout_p","scale","dim","eps","epsilon","alpha","beta","keepdim","approximate"})
             if (auto value = find_option(term,key))
                 result.try_emplace(key,*value);
+        // A variadic permute has more arguments than named slots. Retain
+        // the complete normalized order, including axes of equal extent.
+        if (term.op == "permute" || term.op == "movedim") {
+            const auto output = facts.find(term.id);
+            if (output != facts.end() && output->second.type.shape) {
+                const auto rank = output->second.type.shape->size();
+                if (const auto order = refinement::permutation(fn, term, rank)) {
+                    std::string dims = "[";
+                    for (auto axis : *order) {
+                        if (dims.size() > 1)
+                            dims += ',';
+                        dims += std::to_string(axis);
+                    }
+                    result["dims"] = dims + ']';
+                }
+            }
+        }
         return result;
     }
 
@@ -298,10 +400,11 @@ private:
     }
 
     Value
-    allocate(Slot size, bool input = false) {
+    allocate(Slot size, double fixed, bool input = false) {
         const Slot time = input ? 0 : schedule_.stages;
-        lives_.push_back({size, time, time});
-        return {size, lives_.size() - 1};
+        lives_.push_back({size, time, time, fixed});
+        schedule_.mixed |= fixed != 0.;
+        return {size, lives_.size() - 1, false, 0, fixed};
     }
 
     void
@@ -356,7 +459,9 @@ private:
         const Text name = option(term, "name");
         for (const auto& constraint : result.constraints)
             measure(workload::substitute(constraint, bindings), true);
-        const bool observed = schedule_.projection && term.attributes.contains("trace.W_fwd");
+        // Retaining ports is a presentation choice. A sampled execution
+        // provides the same work to compact serving sweeps and site queries.
+        const bool observed = term.attributes.contains("trace.W_fwd");
         if (!result.type.shape && !observed) {
             // Python indexing passes slice descriptors built from scalar
             // bounds. The getitem, not its index tuple, owns the view.
@@ -391,12 +496,42 @@ private:
             if (dim.find_first_of("+-*/%(") != dim.npos)
                 measure(dim);
         const Slot size = measure(product(*type.shape));
+        const double fixed = fixed_width(type.dtype);
+        if (op == "trace_result" && !term.inputs.empty()) {
+            const Value& primary = values.at(term.inputs.front());
+            if (!primary.activation || !secondary_.contains(*primary.activation))
+                fail("trace result lacks a recorded auxiliary allocation");
+            Value result = secondary_.at(*primary.activation).view(size);
+            if (fixed)
+                result.fixed = fixed;
+            if (auto& detail = schedule_.projection) {
+                const auto index = std::string(option(term, "index"));
+                const auto [it, fresh] = result_storage_.try_emplace(
+                    std::pair{*primary.activation, index}, detail->storage
+                );
+                if (fresh)
+                    ++detail->storage;
+                TensorValue item{dimensions(type), type.dtype, "activation", "",
+                    detail->ports.at(primary.port).producer, it->second};
+                item.role = "result_" + index;
+                result.port = detail->ports.size();
+                detail->ports.push_back(std::move(item));
+            }
+            values.emplace(term.id, result);
+            return;
+        }
         if (op == "argument" || op == "parameter" || op == "buffer") {
             if (term.alias && values.contains(*term.alias)) {
                 values[term.id] = values.at(*term.alias).view(size);
-                view(values.at(term.id), type, term,fn,facts);
+                // Repeated reads of a member are identities, not transforms.
+                // Keep distinct traced slices even when their extents match.
+                const Term* base = selection::find(fn, *term.alias);
+                if (!base || facts.at(*term.alias).type.shape != result.type.shape
+                    || option(*base, "strides") != option(term, "strides")
+                    || option(*base, "storage_offset") != option(term, "storage_offset"))
+                    view(values.at(term.id), type, term, fn, facts);
             } else if (op == "argument") {
-                values[term.id] = allocate(size, true);
+                values[term.id] = allocate(size, fixed, true);
                 if (schedule_.projection) port(values.at(term.id),type,"argument",std::string(name),term);
             } else {
                 const auto key = name.empty() ? "%" + std::to_string(term.id) : std::string(name);
@@ -404,15 +539,31 @@ private:
                     state_.try_emplace(storage(receiver + key), Value{size, {}, op == "buffer"});
                 if (fresh) {
                     const auto axes = schedule_.measures[size].formula.names();
-                    if (op == "parameter")
-                        charge(size,&TensorWork::parameters,visits);
+                    if (op == "parameter") {
+                        const auto extent = option(term, "storage_elements");
+                        const Slot storage_size = extent.empty() ? size : measure(std::string(extent));
+                        charge(storage_size, &TensorWork::parameters, visits);
+                    }
                     else if (std::ranges::any_of(axes, [](Text n) {
                                  return one_of(n, {"B", "T", "S"});
                              }))
-                        it->second = allocate(size, true);
-                    else
+                        it->second = allocate(size, fixed, true);
+                    else {
                         charge(size,&TensorWork::buffers,visits);
-                    if (schedule_.projection) port(it->second,type,op,it->first,term);
+                        if (fixed) {
+                            it->second.fixed = fixed;
+                            charge(size, &TensorDemand::fixed_buffer_elements, visits);
+                            charge(size, &TensorDemand::fixed_buffer_bytes, visits * fixed);
+                        }
+                    }
+                    if (schedule_.projection) {
+                        port(it->second,type,op,it->first,term);
+                        const auto extent = option(term, "storage_elements");
+                        if (!extent.empty()) {
+                            const Slot key = schedule_.projection->graph.state.back().storage;
+                            schedule_.projection->storage_sizes.emplace(key, measure(std::string(extent)));
+                        }
+                    }
                 }
                 values[term.id] = it->second;
             }
@@ -469,6 +620,51 @@ private:
             const auto trace = number(option(term, "trace.W_fwd"));
             if (!trace || *trace < 0) fail("invalid observed work");
             charge(measure("1"), tensor ? &TensorWork::tensor_flops : &TensorWork::scalar_flops,*trace);
+        } else if (kind == OperatorClass::Attention) {
+            // The semantic shape pass gives the dense product. The execution
+            // model counts only unmasked QK, PV and softmax positions.
+            const auto key = option_slot(term, "key");
+            if (!key || *key >= term.inputs.size())
+                fail("missing key for attention");
+            const auto& shape = facts.at(term.inputs[*key]).type.shape;
+            if (!shape || shape->size() < 2 || type.shape->size() < 2)
+                fail("expected attention key shape [...,S,D]");
+            const Attributes attrs = options(fn, term, facts);
+            const auto enabled = [&](Text key) {
+                return one_of(option(attrs, key), {"True", "true", "1"});
+            };
+            const std::string q = "(" + (*type.shape)[type.shape->size()-2] + ")";
+            const std::string k = "(" + workload::substitute((*shape)[shape->size()-2], bindings) + ")";
+            std::string pairs = q + "*" + k;
+            if (enabled("is_causal")) {
+                // For r=min(Q,K): upper-left is r*(Q-(r-1)/2).
+                // Bottom-right transposes the visible region, exchanging Q,K.
+                const auto& side = enabled("bottom_right") ? k : q;
+                const std::string r = q == k ? q : "min(" + q + "," + k + ")";
+                pairs = "(" + r + "*(2*" + side + "+1-" + r + ")//2)";
+            }
+            Shape scores = *type.shape;
+            scores.resize(scores.size()-2);
+            const auto charge_pairs = [&](double TensorDemand::*quantity, double factor) {
+                const Slot slot = measure(product(scores) + "*(" + pairs + ")");
+                charge(slot, quantity, factor * visits);
+                // The general min(Q,K) has a kink. On a decode trajectory,
+                // T=1 and S>=1: the mask covers one pair (upper-left), S
+                // pairs (bottom-right), or S*(S+1)/2 for a full recompute.
+                // Keep the other axes in the degree so unusual layouts with
+                // e.g. S heads still select the correct integration method.
+                if (enabled("is_causal") && k == "(S)" && (q == "(T)" || q == k)) {
+                    const auto outer = dimension_expression(product(scores));
+                    if (outer) {
+                        if (const auto degree = outer->nonnegative_degree("S"))
+                            schedule_.measures[slot].decode_degree =
+                                *degree + (q == k ? 2 : enabled("bottom_right") ? 1 : 0);
+                    }
+                }
+            };
+            charge_pairs(&TensorWork::scalar_flops, 5);
+            scores.push_back(workload::substitute(shape->back(), bindings) + "+" + type.shape->back());
+            charge_pairs(&TensorWork::tensor_flops, 2);
         } else if (!result.flops.empty()) {
             const Slot work = measure(workload::substitute(result.flops, bindings));
             if (tensor)
@@ -505,19 +701,6 @@ private:
                 charge(unit,&TensorWork::scalar_flops,visits * *trace);
         }
 
-        if (!observed && kind == OperatorClass::Attention) {
-            // The semantic FLOPs cover QK and PV. Softmax also processes
-            // the score matrix, even if a fused kernel never stores it.
-            const auto key = option_slot(term, "key");
-            if (!key || *key >= term.inputs.size())
-                fail("missing key for attention");
-            const auto& shape = facts.at(term.inputs[*key]).type.shape;
-            if (!shape || shape->size() < 2 || result.type.shape->empty())
-                fail("expected attention key shape [...,S,D]");
-            Shape scores = *result.type.shape;
-            scores.back() = (*shape)[shape->size() - 2];
-            charge(measure(workload::substitute(product(scores), bindings)),&TensorWork::scalar_flops,visits * 5);
-        }
         ++schedule_.stages;
         schedule_.invocations += visits;
         for (const Id id : term.inputs) {
@@ -526,6 +709,7 @@ private:
                 continue; // Scalar and shape arguments do not cross a tensor port.
             const Value& value = input->second;
             consume(value);
+            fixed_traffic(value, visits);
             if (value.activation)
                 charge(value.elements,&TensorWork::activation_traffic,visits);
             else if (value.buffer)
@@ -535,7 +719,30 @@ private:
         }
         charge(size,&TensorWork::activation_traffic,visits);
         const bool alias = term.alias && term.effect == Effect::Write && values.contains(*term.alias);
-        values[term.id] = alias ? values.at(*term.alias).view(size) : allocate(size);
+        values[term.id] = alias ? values.at(*term.alias).view(size) : allocate(size, fixed);
+        fixed_traffic(values.at(term.id), visits);
+        if (observed) {
+            // A trace can project only the primary output into downstream
+            // math while the original kernel still writes side results.
+            // These allocations die after the kernel unless explicitly used.
+            const auto total = number(option(term, "trace.out_bytes"));
+            const auto primary = number(option(term, "trace.primary_out_bytes"));
+            if (total && primary && *total > *primary) {
+                const double bytes = *total - *primary;
+                const auto count = number(option(term, "trace.auxiliary_elements"));
+                const double legacy_width = op.ends_with("_with_indices") ? 8. : 4.;
+                const double elements = count.value_or(bytes / legacy_width);
+                if (elements > 0. && elements < double(std::numeric_limits<std::uint64_t>::max())
+                    && std::trunc(elements) == elements) {
+                    const Slot aux = measure(std::to_string(static_cast<std::uint64_t>(elements)));
+                    const Value scratch = allocate(aux, bytes / elements);
+                    if (const auto principal = values.at(term.id).activation)
+                        secondary_.emplace(*principal, scratch);
+                    charge(aux, &TensorWork::activation_traffic, visits);
+                    fixed_traffic(scratch, visits);
+                }
+            }
+        }
         if (schedule_.projection) {
             Value& output = values.at(term.id);
             port(output,type,"activation","",term,true,alias ? std::optional{output.port} : std::nullopt);
@@ -652,6 +859,9 @@ private:
                 const auto& group = selection::definition(*fn, term.inputs.front());
                 if (one_of(group.op, {"list", "tuple"})) {
                     Term concat = term;
+                    // Bind the axis before expanding the aggregate. Afterwards
+                    // the second input denotes a tensor, not the dim argument.
+                    concat.attributes = options(*fn, term, facts);
                     concat.inputs = group.inputs;
                     price(*fn,concat, result, bindings, receiver, values, visits, facts);
                     continue;
@@ -712,13 +922,18 @@ TensorProgram::predicates(std::string_view dimension) const {
 }
 
 TensorProgram::Growth
+TensorProgram::decode_growth() const {
+    return data_->decode_growth;
+}
+
+TensorProgram::Growth
 TensorProgram::growth(std::string_view dimension) const {
     const auto it = data_->growth.find(dimension);
     return it == data_->growth.end() ? Growth::Constant : it->second;
 }
 
 namespace {
-TensorWork evaluate_schedule(const Schedule& data,const Dimensions& dimensions, std::vector<double>& sizes) {
+TensorDemand evaluate_schedule(const Schedule& data,const Dimensions& dimensions, std::vector<double>& sizes) {
     std::vector<double> inputs;
     inputs.reserve(data.columns.size());
     for (Slot i = 0; i < data.columns.size(); ++i) {
@@ -742,7 +957,7 @@ TensorWork evaluate_schedule(const Schedule& data,const Dimensions& dimensions, 
             );
         inputs.push_back(n);
     }
-    TensorWork result{};
+    TensorDemand result{};
     result.stages = data.invocations;
 
     sizes.reserve(data.measures.size());
@@ -765,17 +980,49 @@ TensorWork evaluate_schedule(const Schedule& data,const Dimensions& dimensions, 
         result.buffers += m.coefficient.buffers * n;
         result.buffer_reads += m.coefficient.buffer_reads * n;
         result.activation_traffic += m.coefficient.activation_traffic * n;
+        result.fixed_traffic_elements += m.coefficient.fixed_traffic_elements * n;
+        result.fixed_traffic_bytes += m.coefficient.fixed_traffic_bytes * n;
+        result.fixed_buffer_elements += m.coefficient.fixed_buffer_elements * n;
+        result.fixed_buffer_bytes += m.coefficient.fixed_buffer_bytes * n;
     }
-    double live = 0;
+    if (data.captured_parameters)
+        result.parameters = *data.captured_parameters;
+    double live = 0., floating = 0., fixed = 0.;
     for (const auto& event : data.events) {
-        live += event.allocate ? sizes[event.elements] : -sizes[event.elements];
+        const double amount = event.allocate ? sizes[event.elements] : -sizes[event.elements];
+        live += amount;
         result.peak_activations = std::max(live, result.peak_activations);
+        if (!data.mixed)
+            continue;
+        if (event.fixed)
+            fixed += amount * event.fixed;
+        else
+            floating += amount;
+        // Only allocations can raise the peak. Consecutive nested live
+        // sets are dominated for every positive activation width.
+        if (event.allocate) {
+            auto& sets = result.live_sets;
+            if (!sets.empty()) {
+                auto& [last_floating, last_fixed] = sets.back();
+                if (floating <= last_floating && fixed <= last_fixed)
+                    continue;
+                if (floating >= last_floating && fixed >= last_fixed) {
+                    sets.back() = {floating, fixed};
+                    continue;
+                }
+            }
+            sets.emplace_back(floating, fixed);
+        }
     }
     return result;
 }
 } // namespace
 
 TensorWork TensorProgram::evaluate(const Dimensions& dimensions) const {
+    return demand(dimensions);
+}
+
+TensorDemand TensorProgram::demand(const Dimensions& dimensions) const {
     std::vector<double> sizes;
     return evaluate_schedule(*data_,dimensions,sizes);
 }
@@ -803,9 +1050,34 @@ TensorInvocation TensorProgram::invocation(const Dimensions& dimensions) const {
     };
     for (auto* values : {&result.inputs,&result.state,&result.outputs})
         for (auto& value : *values) concrete(value);
+    // A trace can observe only a view of a parameter. Its storage is flat
+    // when the original owner shape is absent; the ports retain their views.
+    for (auto& state : result.state) {
+        const auto size = detail.storage_sizes.find(state.storage);
+        if (size != detail.storage_sizes.end() && state.elements != sizes.at(size->second)) {
+            state.shape = {size->second};
+            concrete(state);
+        }
+    }
     for (auto& site : result.sites) {
         for (auto& value:site.inputs) concrete(value);
         concrete(site.output);
+        if (!site.attributes.contains("normalized_shape")) {
+            const auto rank = site.attributes.find("normalized_rank");
+            if (rank != site.attributes.end()) {
+                const auto count = semantics::integer(rank->second);
+                const auto& shape = site.output.shape;
+                if (count && *count > 0 && static_cast<std::size_t>(*count) <= shape.size()) {
+                    std::string text = "[";
+                    for (auto i = shape.size() - *count; i < shape.size(); ++i) {
+                        if (text.size() > 1)
+                            text += ',';
+                        text += std::to_string(shape[i]);
+                    }
+                    site.attributes["normalized_shape"] = text + ']';
+                }
+            }
+        }
         for (const auto& charge:detail.costs.at(site.id))
             site.work.*charge.quantity += sizes.at(charge.measure) * charge.factor;
     }

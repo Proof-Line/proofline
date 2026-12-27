@@ -40,11 +40,13 @@ This program requests only compute, so the latency is the work divided by the co
 
 ## Send a physical environment with a request
 
-`proofline_schedule` (all four families), `proofline_forge` (all four actions),
-`proofline_fit`, `proofline_optimize`, `proofline_compile`, `proofline_autoopt` (`plan`, `init`,
-`mutate`) and `proofline_autoloop` (`prune`, `diagnose`, `session_init`,
-`session_eval`) accept an inline [Constraint IR](constraint-ir.md).
-Choose one target source:
+Every [published tool family](../tests/commands/test_mcp_paired_stdio.py)
+has a paired workflow. Supply the saved program in the [model field for the
+operation](dual-ir.md#choose-a-query), and use `constraints` for the inline
+physical image. Plan and cluster accept `proofline.system.v1` in that field
+as well. Session-bound actions can inherit an existing saved machine.
+For a comparison, bind each arm separately with `constraints_a` and
+`constraints_b`. Choose one target source:
 
 - `gpu` selects a preset or measured profile on the server.
 - `constraints` carries a complete JSON object from the client. The server
@@ -110,6 +112,34 @@ An evaluation budget of zero selects workspace-free launches.
 `session_eval` defaults to the saved machine and precision; explicit target
 and dtype assertions resolve against the checkpoint's physical identity
 and format names. See the [cross-directory replay](../tests/commands/test_autoloop_constraints.py).
+
+## Replay an inline semantic entry
+
+On the client, the same arguments bind a graph check and a resource study.
+The server receives the documents themselves, not paths into the client.
+
+```python
+import json
+from pathlib import Path
+
+program = json.loads(Path("projection.json").read_text())["program"]
+machine = json.loads(Path("machine.json").read_text())
+common = {
+    "constraints": machine, "entry": "Projection", "dtype": "fp32",
+    "inputs": {"x": {"shape": ["T", 1024], "dtype": "fp32"},
+               "weight": {"shape": [1024, 64], "dtype": "fp32"}},
+    "prompt_len": 256,
+}
+for i, (tool, field) in enumerate([("check", "target"), ("solve", "ir")], 11):
+    print(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call",
+        "params": {"name": "proofline_" + tool, "arguments": {**common, field: program}}}))
+```
+
+Use [the two-file example](dual-ir.md#start-with-two-files) to produce
+the inputs. Both responses identify the same definitions, binding,
+workload and physical target. Select an operation by adding `region`
+and a family to `proofline_schedule`. Use `proofline_reconcile` with a
+`target` and a saved benchmark or trace to compare against observations.
 
 ## Plan, mutate and resume AutoOpt trials
 

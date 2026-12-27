@@ -50,6 +50,107 @@ list. Set `fallback` for unmatched devices and `storage` for the default storage
 path. A topology's `default_gpu` describes its conventional pairing; selecting
 a topology never silently changes an explicit device.
 
+## Replay a saved model and site
+
+Save the model and environment independently. A site includes a device, format
+table, topology, storage, reliability, wire response and latency constants.
+The system image deliberately excludes rank count, tariff and checkpoint schedule.
+
+```bash
+proofline source compile --from llm llama3-8b -o model.json
+proofline --config examples/fleet.toml constraints --gpu h100 --system -o site.json
+proofline plan --from ir model.json --constraints site.json --mode train --batch-size 2 --seq-len 128 --grad-accum-steps 4 --lock-batch-size --json
+proofline cluster train --from ir model.json --constraints site.json --world-size 24 --tp 2 --pp 2 --global-batch-seqs 96 --ckpt-mode sync_parallel_fs --ckpt-interval-min 12 --hourly-usd 2 --json
+```
+
+The same files work in a fresh interpreter, without the original configuration:
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("site.json"))
+model = pl.SemanticInput(Path("model.json"))
+job = engine.plan(model, mode="train", batch_size=2, seq_len=128,
+                  grad_accum_steps=4, lock_batch_size=True)
+study = engine.cluster(model, action="train", world_size=24, tp=2, pp=2,
+                       global_batch_seqs=96, checkpoint_mode="sync_parallel_fs",
+                       checkpoint_interval_min=12, hourly_usd=2)
+assert job["semantic_revision"] == study["semantic_revision"]
+assert job["system_revision"] == study["system_revision"]
+```
+
+`proofline_plan` accepts the inline program as `target`; `proofline_cluster`
+uses `model`. Both accept `constraints` as a device or system document. Supply
+`entry`, `inputs`, `members` and `bindings` beside the program when it needs
+linkage. CLI `cluster numbers` takes `--ir FILE`; other model actions take
+`--from ir FILE`. A detached target defaults to zero price. A serving
+request mixture can be provided as `--request-mix '[{"weight":1,"prompt_len":128,"gen_len":32}]'`
+or the equivalent `request_mix` array. The SDK also accepts the public
+distribution names `prompt_len_mean` and `gen_len_mean`.
+
+For tensor entries use `--batch-size` for B, `--seq-len` or `--prompt-len` for
+new tokens T, and `--context-len` for a separate context S (defaults to T).
+The corresponding Python and MCP keys are `batch_size`, `seq_len` or
+`prompt_len`, and `context_len`. For example, a cross-attention projection
+can specialize B=3, T=5, S=37 without rebinding the saved input shapes.
+
+`plan --mode parallel` treats `--batch-size` as the global
+batch. A fixed leading input extent is an indivisible per-invocation
+microbatch: **global batch = DP × microbatches × fixed extent**. The planner
+can accumulate several invocations even on one rank. Incompatible explicit
+batches yield an empty frontier and explain the required extent. A symbolic
+`B` lets the planner specialize candidate microbatches instead. For
+`--mode train`, `--batch-size` is the current microbatch, and
+`--lock-batch-size` evaluates concurrent job packing. For tensor LoRA, repeated
+uses of one matrix share one frozen allocation and one adapter pair, while
+each call contributes its own weight reads at `--base-quant` precision.
+
+### Evaluate or replay a fixed layout
+
+When you know the placement, pass a strategy instead of searching. For
+example, two data replicas, two tensor shards and three microbatches give
+four ranks and a local microbatch of 4 for a global batch of 24:
+
+```bash
+proofline plan --from ir model.json --constraints site.json --mode parallel --phase train --seq-len 128 --batch-size 24 --strategy dp=2,tp=2,microbatches=3
+```
+
+```python
+query = dict(mode="parallel", phase="train", seq_len=128, batch_size=24)
+layout = pl.ParallelStrategy(dp=2, tp=2, num_microbatches=3)
+fixed = engine.plan(model, **query, strategy=layout)
+assert fixed["batch_per_dp_microbatch"] == 4
+search = engine.plan(model, **query, world_size=4)
+if search["best"]:
+    replay = engine.plan(model, **query, strategy=search["best"]["strategy"])
+    assert replay["T_step_floor_us"] == search["best"]["latency_us"]
+```
+
+The `strategy` field of `proofline_plan` accepts this same result object:
+`{"dp": 2, "tp": 2, "num_microbatches": 3}`. The command's `--strategy`
+uses the existing parallel grammar, including `zero`, `sp` and `protocol`.
+The rank count follows DP × TP × PP × CP. A supplied world size must agree.
+An explicit strategy returns one layout report, including over-capacity
+estimates. An omitted strategy returns the ranking and frontier.
+
+Tensor plans default to `train`; choose `forward` to omit the backward pass.
+A decoder defaults to `both` (prefill and decode); select `prefill`, `decode`
+or `both` for generation, or `train` for the graph with full-sequence logits
+and gradients. Use `--prompt-len` or `--seq-len` for token length and
+`--gen-len` for the decode horizon. Decoder vocabulary tables with wider
+storage retain their own widths in parallel inference, adapter planning,
+cluster training, checkpoint sizing and ranking. Tied tables occupy one
+allocation, at the wider requested precision.
+
+The parallel solver models two network levels. A system image supplies the
+scale-up domain (which can span hosts) as its local domain, and the outermost
+traversed leaf or spine as its striped uplink. Use `cluster train` or
+`cluster recommend-train` for the full topology, storage and failure model.
+`cluster serve` and `Engine.cluster(..., action="serve")` use the command
+world-size convention; the direct `analyze_cluster_inference` API retains
+its separate default.
+
 ## What to tune
 
 | Quantity | Configuration source |

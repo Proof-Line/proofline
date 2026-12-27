@@ -10,7 +10,12 @@ import re
 import sys
 from typing import Any
 
-from proofline.commands.inspection import add_region, print_region, region_args, triton_target
+from proofline.commands.inspection import (
+    add_region,
+    print_region,
+    region_args,
+    triton_target,
+)
 from proofline.commands.options import CommandParser, add_physical_target
 from proofline.host.analysis import _parse_single_gpu_spec
 
@@ -81,7 +86,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--dtype",
         default=None,
-        help="Element dtype for Triton kernels (bf16|fp16|fp32|fp8|tf32); rejected on raw PTX",
+        help="Format for the logical IR region or Triton kernel; PTX operand types remain encoded",
     )
     p.add_argument(
         "--rtol",
@@ -144,7 +149,7 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
 
     if a.max_dim <= 0:
         raise ValueError(f"--max-dim must be > 0, got {a.max_dim}")
-    if a.dtype is not None:
+    if a.dtype is not None and a.ir is None and a.constraints is None:
         _normalize_fp_dtype(str(a.dtype), "--dtype")
     if not math.isfinite(a.input_bound) or a.input_bound <= 0.0:
         raise ValueError(f"--input-bound must be finite and > 0, got {a.input_bound}")
@@ -198,8 +203,10 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
     )
     if is_ptx_file or is_raw_ptx:
         if a.static_source or a.block is not None or a.grid is not None:
-            raise ValueError("--static-source, --grid and --block apply to Triton targets")
-        if a.dtype is not None:
+            raise ValueError(
+                "--static-source, --grid and --block apply to Triton targets"
+            )
+        if a.dtype is not None and a.ir is None:
             raise ValueError(
                 "--dtype is only supported for Triton targets; PTX instructions encode operand types directly"
             )
@@ -223,6 +230,7 @@ def _cmd_verify_ptx(argv: list[str]) -> None:
             rep: dict[str, Any] = verify_ptx_kernel(
                 ptx_src,
                 arch=ptx_arch,
+                dtype=a.dtype,
                 kernel=a.kernel,
                 perf=a.perf,
                 ptxas_log=a.ptxas_log,

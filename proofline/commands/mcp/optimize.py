@@ -5,13 +5,20 @@ from __future__ import annotations
 from typing import Any, TypedDict
 
 from proofline.commands.mcp.arguments import (
+    _opt_nonempty_str,
     _opt_raw_str,
     _req_nonempty_str,
     _req_strict_bool,
     _req_strict_int,
 )
-from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET
-from proofline.commands.mcp.planning import GraphPlan, graph_plan, properties
+from proofline.commands.mcp.compile import publication_fields, publication_options
+from proofline.commands.mcp.physical import EXCLUSIVE_TARGET
+from proofline.commands.mcp.planning import (
+    GraphPlan,
+    graph_input,
+    graph_plan,
+    properties,
+)
 from proofline.commands.mcp.schema import _BWD_GATE, _b, _i, _s
 from proofline.compiler.plans.policy import VALID_DEPTHS
 from proofline.config import effective_settings
@@ -30,9 +37,10 @@ class _OptimizationArtifacts(TypedDict):
 
 def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("optimize")
+    publication: dict[str, Any] = publication_fields()
     return {
         "description": (
-            "Multi-layer zero-GPU low-level optimization planner: tensor stride/layout/coalescing audit, "
+            "Analyze a live model or optimize an inline Semantic IR with optional source publication: tensor stride/layout/coalescing audit, "
             "SMEM 32-bank conflict & XOR-swizzle analysis, competitive GEMM tile/Split-K/Stream-K solver, "
             "independent counterfactual plan comparison, optional Z3 schedule certificates, PTX/ptxas/Inductor "
             "static audits, per-metric evidence provenance, and narrowed Triton autotune configs."
@@ -41,11 +49,15 @@ def description() -> dict[str, Any]:
             "type": "object",
             "properties": {
                 **properties(policy),
-                "constraints": CONSTRAINTS,
+                **publication,
                 "depth": _s(enum=list(VALID_DEPTHS), default=policy["depth"]),
                 "top_k": _i(1, 20, default=policy["top_k"]),
                 "emit_triton": _b(default=False),
                 "use_z3": _b(default=False),
+                "bench_report": {
+                    "type": "object",
+                    "description": "Inline paired benchmark for this baseline",
+                },
                 "ptx_source": _s(),
                 "ptxas_log": _s(),
                 "inductor_code": _s(),
@@ -54,10 +66,14 @@ def description() -> dict[str, Any]:
                     "Optional Nsight Compute CSV path or raw text for MEASURED counter reconciliation"
                 ),
                 "sass_dump": _s("Optional cuobjdump/nvdisasm SASS path or raw text"),
-                "inductor_cache": _s("Optional TorchInductor / .triton/cache directory path"),
-                "target_kernel_name": _s("Optional kernel name to bind identity in NCU/SASS reconciliation"),
+                "inductor_cache": _s(
+                    "Optional TorchInductor / .triton/cache directory path"
+                ),
+                "target_kernel_name": _s(
+                    "Optional kernel name to bind identity in NCU/SASS reconciliation"
+                ),
             },
-            "required": ["target", "input_spec"],
+            **graph_input(*publication),
             **EXCLUSIVE_TARGET,
             **_BWD_GATE,
             "additionalProperties": False,
@@ -86,20 +102,46 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         "inductor_cache": _opt_raw_str(args, "inductor_cache"),
         "target_kernel_name": _opt_raw_str(args, "target_kernel_name"),
     }
+    if "bench_report" in args and not isinstance(args["bench_report"], dict):
+        raise ValueError("bench_report must be a paired benchmark object")
+    saved: bool = isinstance(args.get("target"), dict)
+    if not saved and args.keys() & publication_fields().keys():
+        raise ValueError(
+            "Use proofline_compile for live source publication or supply an inline Semantic IR"
+        )
     request: GraphPlan = graph_plan(args, policy, "proofline_optimize")
-    return optimize_module(
-        request.model,
-        request.inputs,
-        gpu=request.gpu,
+    options: dict[str, Any] = dict(
         dtype=request.dtype,
+        bench_report=args.get("bench_report"),
         depth=depth_norm,
         top_k=top_k,
         eval_mode=request.eval_mode,
         include_backward=request.include_backward,
         recompute_policy=request.recompute_policy,
         memory_budget_mb=request.memory_budget_mb,
-        max_regs_per_thread=request.max_regs_per_thread if "max_regs_per_thread" in args else None,
+        max_regs_per_thread=request.max_regs_per_thread
+        if "max_regs_per_thread" in args
+        else None,
         emit_triton=emit_triton,
         use_z3=use_z3,
         **artifacts,
     )
+    if saved:
+        from proofline.compiler.semantic import optimize_ir
+
+        publication: dict[str, Any] = publication_options(args, saved=True)
+        if "mode" not in args and (request.include_backward or not request.eval_mode):
+            publication["mode"] = "training"
+        if "eval_mode" not in args:
+            options["eval_mode"] = publication["mode"] == "inference"
+        return optimize_ir(
+            request.model,
+            request.gpu,
+            batch_size=request.batch_size,
+            prompt_len=request.prompt_len,
+            context_len=request.context_len,
+            rewrite_policy=_opt_nonempty_str(args, "rewrite_policy"),
+            **options,
+            **publication,
+        )
+    return optimize_module(request.model, request.inputs, gpu=request.gpu, **options)

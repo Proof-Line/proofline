@@ -23,6 +23,7 @@ from proofline.scheduling.attention_cost import (
 )
 from proofline.scheduling.causal_tiles import (
     _exact_causal_active_pairs,
+    attention_grid,
 )
 from proofline.scheduling.defaults import (
     INHERIT,
@@ -108,6 +109,7 @@ def solve_attention_schedule(
     num_kv_heads: int | None | Default = INHERIT,
     v_head_dim: int | None | Default = INHERIT,
     causal: bool | Default = INHERIT,
+    causal_alignment: str = "bottom_right",
     policy: str | Default = INHERIT,
     dtype: Any = None,
     kv_dtype: Any | None | Default = INHERIT,
@@ -185,6 +187,7 @@ def solve_attention_schedule(
         mla_contract,
         page_blk_i,
         causal_b,
+        causal_alignment,
         spelling,
         str(kv_dtype) if kv_dtype is not None else None,
         dev,
@@ -211,6 +214,7 @@ def _solve_attention_schedule_impl(
     mla_contract: str | None,
     page_blk_i: int | None,
     causal_b: bool,
+    causal_alignment: str,
     spelling: str,
     kv_dtype: str | None,
     dev: GPU,
@@ -256,16 +260,20 @@ def _solve_attention_schedule_impl(
         else ("mqa" if hkv_i == 1 and hq_i > 1 else ("gqa" if gqa_group > 1 else "mha"))
     )
 
-    active_pairs, causal_row_imbalance_x = _exact_causal_active_pairs(ql_i, kvl_i, causal_b)
+    logical_kv: int = kvl_i
+    kvl_i, prune = attention_grid(ql_i, logical_kv, causal_b, causal_alignment)
+    active_pairs, causal_row_imbalance_x = _exact_causal_active_pairs(
+        ql_i, logical_kv, causal_b, causal_alignment
+    )
     qk_flops: float = _safe_float(2 * b_i * hq_i * active_pairs * d_qk, "qk_flops")
     pv_flops: float = _safe_float(2 * b_i * hq_i * active_pairs * d_v, "pv_flops")
     total_mma_flops: float = _safe_float(qk_flops + pv_flops, "total_mma_flops")
     base_exp2_ops: float = _safe_float(b_i * hq_i * active_pairs, "base_exp2_ops")
 
     # Unify masked-Q reading contract across compulsory floor, non-split, and split-KV:
-    # completely causally masked Q rows (when causal=True and q_len > kv_len) never need to read Q from HBM,
+    # suffix-aligned leading empty rows never need to read Q from HBM,
     # while output O still accounts for writing the full output tensor.
-    active_q_rows: int = min(ql_i, kvl_i) if causal_b else ql_i
+    active_q_rows: int = min(ql_i, kvl_i) if prune else ql_i
     q_compulsory_bytes: float = (
         _safe_float(b_i * hq_i * active_q_rows * d_qk, "q_active_elems") * b_q
     )
@@ -289,7 +297,7 @@ def _solve_attention_schedule_impl(
     }
     can_overlap_sfu_hw: bool = bool(cap.has_wgmma or cap.has_tcgen05)
     batch: AttentionBatch = AttentionBatch(
-        ql_i, kvl_i, d_qk, b_i * hq_i, b_i * hkv_i, gqa_group, n_sm, causal_b, is_decode, page_blk_i
+        ql_i, kvl_i, d_qk, b_i * hq_i, b_i * hkv_i, gqa_group, n_sm, prune, is_decode, page_blk_i
     )
     launch: LaunchDomain = LaunchDomain(
         inputs["warps"],
@@ -359,7 +367,7 @@ def _solve_attention_schedule_impl(
     if result is None:
         # Count blocks in the arbitrary-width input domain before projecting rates
         # to binary64: subtracting rounded lengths would lose the final active block.
-        masked: int = max(0, ql_i - kvl_i) if causal_b else 0
+        masked: int = max(0, ql_i - kvl_i) if prune else 0
         shapes: list[tuple[int, int, int, int]] = request.shapes(
             batch,
             [(br, _ceil_div(ql_i, br) - masked // br) for br in br_opts],
@@ -469,7 +477,7 @@ def _solve_attention_schedule_impl(
                     else "SFU MUFU.EX2 partially serializes with MMA on non-warp-specialized warps."
                 )
             )
-        if causal_b and not is_decode and best["_raw_causal_imb"] > policy.imbalance_alert:
+        if prune and not is_decode and best["_raw_causal_imb"] > policy.imbalance_alert:
             if best.get("schedule_order") == "persistent_zigzag_causal":
                 alerts.append(
                     f"Causal mask retains {best['cta_causal_imbalance_x']:.2f}x residual CTA-level KV-tile imbalance "
@@ -512,7 +520,8 @@ def _solve_attention_schedule_impl(
             "num_kv_heads": hkv_i,
             "gqa_group": gqa_group,
             "q_len": ql_i,
-            "kv_len": kvl_i,
+            "kv_len": logical_kv,
+            "causal_alignment": causal_alignment,
             "head_dim": d_qk,
             "v_head_dim": d_v,
             "causal": causal_b,

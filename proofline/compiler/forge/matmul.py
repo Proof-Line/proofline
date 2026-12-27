@@ -132,6 +132,7 @@ def _render_gemm_triton(
     # only has a subset of K, so even a linear bias belongs after the sum.
     operations: list[str] = [str(op).strip().lower() for op in epilogue]
     has_bias: bool = "bias" in operations
+    shared_bias: str = " and bias.ndim == 1" if has_bias else ""
     bias_parameter: str = ", bias: torch.Tensor" if has_bias else ""
     bias_setup: str = ""
     bias_signature: str = ""
@@ -221,10 +222,10 @@ def _render_gemm_triton(
         # One FP32 plane per round-robin K partition. All planes are
         # overwritten on each trial; no atomics or reset hook is necessary.
         steps.extend("    " + lowering[op][1] for op in operations)
-        steps.append("    return c.to(a.dtype).reshape(*batch_shape, M, N)")
+        steps.append("    return c.to(a.dtype).reshape(output_shape)")
     else:
         ep_lines.extend("    " + lowering[op][0] for op in operations)
-        steps.append("    return c.reshape(*batch_shape, M, N)")
+        steps.append("    return c.reshape(output_shape)")
 
     # Persistent and ordinary grids assign the same linear work indices.
     # A one-dimensional grid also avoids a grid.y limit on the split factor.
@@ -308,11 +309,22 @@ def _render_gemm_triton(
         f"{assign}\n"
         + (indent(body, "    ") if persistent else body)
         + f"\ndef launch_proofline_gemm(a: torch.Tensor, b: torch.Tensor{bias_parameter}) -> torch.Tensor:\n"
+        "    left_vector, right_vector = a.ndim == 1, b.ndim == 1\n"
+        "    if left_vector:\n"
+        "        a = a.unsqueeze(0)\n"
+        "    if right_vector:\n"
+        "        b = b.unsqueeze(1)\n"
         "    M, K = a.shape[-2:]\n"
         "    N = b.shape[-1]\n"
         "    if b.shape[-2] != K:\n"
         "        raise ValueError('GEMM requires matching reduction dimensions')\n"
         "    batch_shape = torch.broadcast_shapes(a.shape[:-2], b.shape[:-2])\n"
+        "    output_shape = (*batch_shape, *((M,) if not left_vector else ()), *((N,) if not right_vector else ()))\n"
+        "    # One shared weight matrix spans all tokens, as in the schedule.\n"
+        f"    if a.ndim > 2 and b.ndim == 2 and a.is_contiguous(){shared_bias}:\n"
+        "        M *= math.prod(batch_shape)\n"
+        "        batch_shape = ()\n"
+        "        a = a.view(M, K)\n"
         "    batch = math.prod(batch_shape)\n"
         "    a = a.expand(*batch_shape, M, K).reshape(batch, M, K)\n"
         "    b = b.expand(*batch_shape, K, N).reshape(batch, K, N)\n"

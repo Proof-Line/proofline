@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import cached_property
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import Configuration, current_config, use_config
@@ -15,14 +16,47 @@ if TYPE_CHECKING:
     from proofline._native.analysis import Analysis
     from proofline._native.engine import Engine as NativeEngine
     from proofline._native.region import Region
+    from proofline.compiler.op_autoopt import OperatorOptSession
+    from proofline.engine.bindings import Inputs, ProgramSource
+    from proofline.engine.program import CompiledProgram
+    from proofline.experiments.autoloop import OptimizationSession
     from proofline.export.api import SourcePlan
     from proofline.export.capture import Captured
+    from proofline.fleet.system import SystemIR
     from proofline.graph.bounds import CompiledDAG
     from proofline.graph.trace import TraceResult
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
+    from proofline.host.analysis import CheckResult, Comparison
+    from proofline.host.ir import SemanticInput
     from proofline.host.serving import ServingPlan
     from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
+    from proofline.serving.models import LLMConfig
+
+    SavedModel = SemanticInput | Mapping[str, Any] | Path
+    Model = SavedModel | str
+
+
+def _linkage(options: dict[str, Any], input_spec: str | None = None) -> dict[str, Any]:
+    """Separate semantic bindings from the operation's own query parameters."""
+    if (
+        input_spec is not None or options.get("input_spec") is not None
+    ) and options.get("inputs") is not None:
+        raise ValueError("Supply either inputs or input_spec for a saved program")
+    return {
+        key: options.pop(key)
+        for key in ("entry", "inputs", "members", "bindings")
+        if key in options
+    }
+
+
+def _subject(
+    model: SavedModel, options: dict[str, Any], input_spec: str | None = None
+) -> SemanticInput:
+    """Consume link facts before forwarding the remaining operation keywords."""
+    from proofline.host.ir import SemanticInput
+
+    return SemanticInput.coerce(model, **_linkage(options, input_spec))
 
 
 def _scoped(report: dict[str, Any], device: GPU) -> dict[str, Any]:
@@ -44,26 +78,61 @@ class Engine:
     _selection: DeviceSelection = field(repr=False)
     _fit_config: Configuration = field(repr=False)
     _fit_target: DeviceSelection | ConstraintIR | FitTarget = field(repr=False)
+    system: SystemIR | None = field(repr=False, default=None)
 
     def __init__(
         self,
-        target: str | GPU | DeviceSelection | ConstraintIR | FitTarget | None = None,
+        target: str
+        | GPU
+        | DeviceSelection
+        | ConstraintIR
+        | SystemIR
+        | FitTarget
+        | Path
+        | Mapping[str, Any]
+        | None = None,
         dtype: str | None = None,
         config: Configuration | None = None,
     ) -> None:
         from proofline.hardware.constraints import ConstraintIR, host_configuration
-        from proofline.hardware.devices import DeviceSelection
+        from proofline.hardware.devices import GPU, DeviceSelection
         from proofline.serving.ir import FitTarget
 
         snapshot: Configuration = current_config() if config is None else config
         if target is None:
             target = snapshot.settings("analysis")["gpu"]
         with use_config(snapshot):
+            system: SystemIR | None = None
+            # Keep fleet dependencies out of single-device studies. As with
+            # fit, a Path selects a saved image; strings keep selector semantics.
+            if not isinstance(
+                target, (str, GPU, DeviceSelection, ConstraintIR, FitTarget)
+            ):
+                from proofline.fleet.system import (
+                    SystemIR,
+                    load_environment,
+                    read_environment,
+                )
+
+                if isinstance(target, Path):
+                    target = load_environment(target)
+                elif isinstance(target, Mapping):
+                    target = read_environment(target)
+                if isinstance(target, SystemIR):
+                    system = target
+                    target = system.device
+            object.__setattr__(self, "system", system)
             selection: DeviceSelection
             if isinstance(target, FitTarget):
                 single: DeviceSelection = DeviceSelection.resolve(target.constraints)
+                from proofline.hardware.constraints import _host_device
+
                 selection = DeviceSelection(
-                    single.gpu, target.devices, f"{target.devices}x{single.selector}"
+                    _host_device(
+                        target.constraints, hourly_usd=target.hourly_usd or 0.0
+                    ),
+                    target.devices,
+                    f"{target.devices}x{single.selector}",
                 )
             else:
                 selection = DeviceSelection.resolve(target)
@@ -85,7 +154,7 @@ class Engine:
     def device(self) -> GPU:
         if self._selection.count != 1:
             raise ValueError(
-                f"Program capture requires one target; use fit for {self.target!r}"
+                f"This query requires one target; use fit, plan or cluster for {self.target!r}"
             )
         return self._selection.gpu
 
@@ -123,7 +192,9 @@ class Engine:
             bound: Engine = (
                 self
                 if call.dtype == self.dtype
-                else Engine(self._selection, call.dtype, self.config)
+                else Engine(
+                    self.system or self._fit_target, call.dtype, self._fit_config
+                )
             )
             unit: Captured | None
             instance: nn.Module
@@ -164,12 +235,599 @@ class Engine:
             )
             return _scoped(report, self.device)
 
+    def check(
+        self,
+        model: Model,
+        *,
+        dtype: str | None = None,
+        quant: str | None = None,
+        input_spec: str | None = None,
+        batch_size: int | None = None,
+        prompt_len: int | None = None,
+        context_len: int | None = None,
+        gen_len: int | None = None,
+        advise: bool = False,
+        formal_z3: bool = False,
+        backward: bool = False,
+        as_decoder: bool = False,
+        **options: Any,
+    ) -> CheckResult:
+        """Analyze a selector or a saved entry, with optional advice and certificate."""
+        from proofline.host.analysis import check_model
+
+        with use_config(self._fit_config):
+            subject: str | SemanticInput = (
+                model
+                if isinstance(model, str)
+                else _subject(model, options, input_spec)
+            )
+            return check_model(
+                subject,
+                self._selection,
+                dtype=self.dtype if dtype is None else dtype,
+                quant=quant,
+                input_spec=input_spec,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                context_len=context_len,
+                gen_len=gen_len,
+                advise=advise,
+                formal_z3=formal_z3,
+                backward=backward,
+                as_decoder=as_decoder,
+                **options,
+            )
+
+    def advise(
+        self, model: Model, *, include_backward: bool = False, **options: Any
+    ) -> dict[str, Any]:
+        """Rank interventions on the graph used to compute the bounds."""
+        result: CheckResult = self.check(
+            model, advise=True, backward=include_backward, **options
+        )
+        if result.advice is None:
+            from proofline.graph.trace import report_error
+
+            raise ValueError(
+                report_error(result.report) or "Advice requires a complete graph"
+            )
+        return result.advice
+
+    def diff(
+        self,
+        a: Model,
+        b: Model,
+        *,
+        target_b: str | GPU | DeviceSelection | ConstraintIR | None = None,
+        dtype: str | None = None,
+        counterfactual: bool = False,
+        max_regression_pct: float | None = None,
+        **options: Any,
+    ) -> Comparison:
+        """Cross two workloads and two devices in independent format scopes.
+
+        Shared linkage keywords bind both images. Use two SemanticInputs to
+        compare distinct entries, shapes or member bindings.
+        """
+        from proofline.host.analysis import diff_models
+        from proofline.host.ir import SemanticInput
+
+        with use_config(self._fit_config):
+            if not isinstance(a, str) or not isinstance(b, str):
+                facts: dict[str, Any] = _linkage(options)
+                if not isinstance(a, str):
+                    a = SemanticInput.coerce(a, **facts)
+                if not isinstance(b, str):
+                    b = SemanticInput.coerce(b, **facts)
+            return diff_models(
+                a,
+                b,
+                self._selection,
+                target_b=target_b,
+                dtype=self.dtype if dtype is None else dtype,
+                counterfactual=counterfactual,
+                max_regression_pct=max_regression_pct,
+                **options,
+            )
+
+    def plan(
+        self,
+        model: Model,
+        *,
+        mode: str | None = None,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Plan training, adapters, parallelism, diffusion or fusion."""
+        from proofline.host.planning import plan_model
+        from proofline.serving.ir import FitTarget
+
+        # A priced fleet is a specific offer. A world-size override on a
+        # legacy selector retains the command's original planning policy.
+        if isinstance(self._fit_target, FitTarget) and self._selection.count > 1:
+            size: int | None = options.get("world_size")
+            if size is not None and size != self._selection.count:
+                raise ValueError(
+                    f"world_size={size} conflicts with fleet of {self._selection.count} devices"
+                )
+        with use_config(self._fit_config):
+            return plan_model(
+                model,
+                self.system or self._selection,
+                mode=mode,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def cluster(
+        self,
+        model: Model | LLMConfig | None = None,
+        *,
+        action: str = "serve",
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Run a fleet query, including the saved fabric and storage when present."""
+        from proofline.fleet.cluster_scale import cluster_query
+
+        with use_config(self._fit_config):
+            from proofline.host.ir import SemanticInput
+
+            if action != "reconcile" and isinstance(
+                model, (Mapping, Path, SemanticInput)
+            ):
+                model = _subject(model, options)
+            return cluster_query(
+                action, model, self.system or self._selection, **options
+            )
+
+    def compile_program(
+        self,
+        model: SavedModel | None = None,
+        *,
+        program: ProgramSource = None,
+        dtype: str | None = None,
+        kv_dtype: str | None = None,
+        lm_head_dtype: str | None = None,
+        embed_dtype: str | None = None,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        gen_len: int = 0,
+        context_len: int | None = None,
+        num_gpus: int | None = None,
+        hourly_usd: float | None = None,
+    ) -> CompiledProgram:
+        """Link a saved invocation and optional user cost stages for repeated solves."""
+        from proofline.engine.program import compile_program
+        from proofline.host.ir import physical
+
+        with (
+            use_config(self._fit_config),
+            physical(
+                self._selection, num_gpus=num_gpus, hourly_usd=hourly_usd
+            ) as target,
+        ):
+            return compile_program(
+                program,
+                semantic=model,
+                config=self._fit_config,
+                constraints=target.constraints,
+                num_gpus=target.count,
+                hourly_usd=target.hourly_usd,
+                dtype=self.dtype if dtype is None else dtype,
+                kv_dtype=kv_dtype,
+                lm_head_dtype=lm_head_dtype,
+                embed_dtype=embed_dtype,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                gen_len=gen_len,
+                context_len=context_len,
+            )
+
+    def solve(
+        self,
+        model: SavedModel | None = None,
+        *,
+        program: ProgramSource = None,
+        inputs: Inputs | None = None,
+        frontier_only: bool = False,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Run a resource study. Bind tensor inputs on SemanticInput; inputs are numeric axes."""
+        return self.compile_program(model, program=program, **options).solve(
+            inputs, frontier_only=frontier_only
+        )
+
+    def compile(
+        self,
+        model: SavedModel,
+        *,
+        dtype: str | None = None,
+        mode: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Plan an image, emit detached kernels, or publish edits against a checkout."""
+        from proofline.compiler.semantic import compile_ir
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return compile_ir(
+                subject,
+                self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                mode=mode,
+                **options,
+            )
+
+    def optimize(
+        self,
+        model: SavedModel,
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Optimize a bound graph and its implementations on the same target."""
+        from proofline.compiler.semantic import optimize_ir
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return optimize_ir(
+                subject,
+                self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def blueprint(
+        self,
+        model: SavedModel,
+        *,
+        dtype: str | None = None,
+        include_backward: bool = False,
+        eval_mode: bool | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Plan fusion, retained values and any requested backward pass."""
+        from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return plan_fusion_blueprint(
+                subject,
+                gpu=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                include_backward=include_backward,
+                eval_mode=not include_backward if eval_mode is None else eval_mode,
+                **options,
+            )
+
+    def schedule(
+        self,
+        model: SavedModel,
+        *,
+        family: str | None = None,
+        region: str | int | None = None,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Select one invocation and schedule its per-call problem."""
+        from proofline.host.kernels import schedule_ir
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return schedule_ir(
+                subject,
+                self.constraints,
+                family=family,
+                region=region,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def forge(
+        self,
+        model: SavedModel,
+        *,
+        action: str = "scaffold",
+        region: str | int | None = None,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Generate a kernel, lower a graph or study the launch chain."""
+        from proofline.host.kernels import forge_ir
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return forge_ir(
+                subject,
+                self.constraints,
+                action,
+                region=region,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def discover(
+        self,
+        model: SavedModel,
+        *,
+        action: str = "egraph",
+        region: str | int | None = None,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Search algebraic implementations for a saved computation."""
+        from proofline.discovery.semantic import discover_ir
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return discover_ir(
+                subject,
+                self.constraints,
+                action=action,
+                region=region,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def pareto(
+        self,
+        model: SavedModel,
+        *,
+        region: str | int | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Search across precision recipes, independently of the study's default dtype."""
+        from proofline.discovery.precision_ir import pareto_ir
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return pareto_ir(subject, self.constraints, region=region, **options)
+
+    def autoopt(
+        self,
+        model: SavedModel,
+        *,
+        dtype: str | None = None,
+        region: str | int | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Build a portfolio and measurement harness for a selected operator."""
+        from proofline.compiler.op_autoopt import auto_optimize_operator
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return auto_optimize_operator(
+                subject,
+                gpu=self.constraints,
+                region=region,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def operator_session(
+        self,
+        model: SavedModel,
+        state_path: str | Path,
+        *,
+        dtype: str | None = None,
+        region: str | int | None = None,
+        **options: Any,
+    ) -> OperatorOptSession:
+        """Create a persistent AutoOpt session with a pinned kernel and machine."""
+        from proofline.compiler.op_autoopt import OperatorOptSession
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return OperatorOptSession.create(
+                state_path,
+                spec=subject,
+                gpu=self.constraints,
+                region=region,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def autoloop(
+        self,
+        model: SavedModel,
+        state_path: str | Path,
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> OptimizationSession:
+        """Start a persistent model optimization study from this pair."""
+        from proofline.experiments.autoloop import OptimizationSession
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return OptimizationSession.create(
+                state_path,
+                baseline_model=subject,
+                gpu=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def rank(
+        self,
+        model: SavedModel,
+        candidates: Sequence[SavedModel],
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Prune and rank independently bound alternatives against one baseline."""
+        from proofline.experiments.autoloop import prune_and_rank_candidates
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return prune_and_rank_candidates(
+                subject,
+                candidates,
+                gpu=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def diagnose(
+        self,
+        model: SavedModel,
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Rank AutoLoop interventions with optional observations and history."""
+        from proofline.experiments.autoloop import diagnose_optimization_gap
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return diagnose_optimization_gap(
+                model=subject,
+                gpu=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def gap(
+        self,
+        model: SavedModel,
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Reconcile a prediction with an existing benchmark or trace."""
+        from proofline.evidence.semantic import analyze_gap
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            precision: str | None = self.dtype if dtype is None else dtype
+            options["dtype"] = (
+                self._fit_config.effective_settings("gap")["dtype"]
+                if precision is None
+                else precision
+            )
+            return analyze_gap(subject, self.constraints, **options)
+
+    def bench(
+        self,
+        baseline: SavedModel,
+        candidate: SavedModel,
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Time paired live executions with the same generated input."""
+        from proofline.experiments.semantic import benchmark_ir
+        from proofline.host.ir import SemanticInput
+
+        with use_config(self._fit_config):
+            facts: dict[str, Any] = _linkage(options)
+            return benchmark_ir(
+                SemanticInput.coerce(baseline, **facts),
+                SemanticInput.coerce(candidate, **facts),
+                target=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def locate_error(
+        self,
+        baseline: SavedModel,
+        candidate: SavedModel,
+        *,
+        dtype: str | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Locate the first numerical discrepancy between two live implementations."""
+        from proofline.experiments.semantic import locate_error_ir
+        from proofline.host.ir import SemanticInput
+
+        with use_config(self._fit_config):
+            facts: dict[str, Any] = _linkage(options)
+            return locate_error_ir(
+                SemanticInput.coerce(baseline, **facts),
+                SemanticInput.coerce(candidate, **facts),
+                target=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                **options,
+            )
+
+    def verify_ptx(
+        self,
+        model: SavedModel,
+        ptx_source: str | Path,
+        *,
+        dtype: str | None = None,
+        region: str | int | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Inspect PTX in the physical and arithmetic scope of one operation."""
+        from proofline.evidence.ptx_verify import verify_ptx_kernel
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return verify_ptx_kernel(
+                ptx_source,
+                ir=subject,
+                constraints=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                region=region,
+                **options,
+            )
+
+    def verify_triton(
+        self,
+        model: SavedModel,
+        kernel_obj: Any,
+        *,
+        dtype: str | None = None,
+        region: str | int | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Verify a Triton implementation using the selected site and machine."""
+        from proofline.evidence.ptx_verify import verify_triton_kernel
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return verify_triton_kernel(
+                kernel_obj,
+                ir=subject,
+                constraints=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                region=region,
+                **options,
+            )
+
+    def lint_triton(
+        self,
+        model: SavedModel,
+        kernel_obj: Any,
+        *,
+        dtype: str | None = None,
+        region: str | int | None = None,
+        **options: Any,
+    ) -> dict[str, Any]:
+        """Inspect a Triton kernel against the selected semantic site and device."""
+        from proofline.evidence.triton_lint import lint_triton_kernel
+
+        with use_config(self._fit_config):
+            subject: SemanticInput = _subject(model, options)
+            return lint_triton_kernel(
+                kernel_obj,
+                ir=subject,
+                constraints=self.constraints,
+                dtype=self.dtype if dtype is None else dtype,
+                region=region,
+                **options,
+            )
+
     def fit(
         self,
-        model: ServingInput,
+        model: ServingInput | SemanticInput,
         *,
         quant: str | None = None,
         prompt_len: int | None = None,
+        context_len: int | None = None,
         gen_len: int | None = None,
         compare: Sequence[str | GPU | ConstraintIR | FitTarget] | None = None,
         num_gpus: int | None = None,
@@ -195,6 +853,8 @@ class Engine:
         Pass a Path for a saved Semantic IR, a string for a model selector.
         A detached ConstraintIR carries physical facts only: supply hourly_usd
         for prices and num_gpus for replication or tensor parallel search.
+        With context_len=S, prompt_len=T denotes new tokens; the decoder
+        starts with exactly S-T cached tokens, instead of an expected hit rate.
         """
         from proofline.config.domains import validate_option
         from proofline.host.serving import FitRequest, fit
@@ -226,9 +886,8 @@ class Engine:
                     tpot_slo_ms=policy["tpot_slo_ms"]
                     if tpot_slo_ms is None
                     else tpot_slo_ms,
-                    prefix_cache_hit_rate=policy["prefix_hit"]
-                    if prefix_cache_hit_rate is None
-                    else prefix_cache_hit_rate,
+                    context_len=context_len,
+                    prefix_cache_hit_rate=prefix_cache_hit_rate,
                     compare_gpus=compare,
                     sweep=policy["sweep"] if sweep is None else sweep,
                     num_gpus=num_gpus,
@@ -261,6 +920,15 @@ class CapturedProgram:
     def has_source(self) -> bool:
         """Whether the capture includes a lexical snapshot for source editing."""
         return self._source is not None
+
+    @cached_property
+    def semantic(self) -> SemanticInput:
+        """Export the observed path for detached queries, without retracing Python."""
+        from proofline.host.ir import SemanticInput
+        from proofline.source import from_trace
+
+        with use_config(self.engine.config):
+            return SemanticInput(from_trace(self.trace))
 
     @cached_property
     def region(self) -> Region:
@@ -306,21 +974,23 @@ class CapturedProgram:
         # may bind the same dtype spelling to another layout, even under the
         # same device label. Reproject each layout once, retaining the trace.
         dtype: str | None = self.engine.dtype
-        with use_config(self.engine.config):
+        # Seed the group for ordinary devices from the caller's catalog.
+        # A detached capture can share the active precision with that group
+        # while changing unrelated aliases in the machine revision.
+        caller: Configuration = self.engine._fit_config
+        with use_config(caller):
             original: NumericFormat | None = format_spec(dtype)
-        # A preset uses the capture's complete catalogs, even if a detached
-        # image with a matching layout happens to be the first target.
         groups: dict[
             NumericFormat | None, tuple[Configuration, list[tuple[int, GPU]]]
-        ] = {original: (self.engine.config, [])}
+        ] = {original: (caller, [])}
         for index, name in enumerate(targets):
             engine: Engine = (
                 self.engine
-                if name == self.engine.target
-                else Engine(name, dtype, self.engine.config)
+                if name == self.engine.target and self.engine.config is caller
+                else Engine(name, dtype, caller)
             )
             layout: NumericFormat | None = original
-            if engine.config is not self.engine.config:
+            if engine.config is not caller:
                 with use_config(engine.config):
                     layout = format_spec(dtype)
             groups.setdefault(layout, (engine.config, []))[1].append(
@@ -365,7 +1035,12 @@ class CapturedProgram:
             )
         from proofline.hardware.constraints import host_configuration
 
-        with use_config(self.engine.config), use_config(host_configuration(target)):
+        with (
+            use_config(self.engine._fit_config),
+            use_config(
+                self.engine.config if target is None else host_configuration(target)
+            ),
+        ):
             options: Options = Options.resolve(
                 gpu=self.engine._selection if target is None else target,
                 dtype=self.engine.dtype,

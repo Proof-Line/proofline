@@ -13,6 +13,7 @@ bind_cluster_ir(py::module_& module) {
         .def_readonly("device", &Projection::device)
         .def_readonly("backbone_bytes", &Projection::backbone_bytes)
         .def_readonly("expert_bytes", &Projection::expert_bytes)
+        .def_property_readonly("vocabulary_delta", &Projection::vocabulary_delta)
         .def_readonly("kv_per_token", &Projection::kv_per_token)
         .def_readonly("constraint_revision", &Projection::constraint_revision)
         .def_property_readonly(

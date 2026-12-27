@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
@@ -14,7 +16,12 @@ from proofline.scheduling.defaults import (
     workspace_budget,
     workspace_domain,
 )
-from proofline.scheduling.gemm_domain import prepare_gemm_planner, triton_config
+from proofline.scheduling.gemm_domain import (
+    enabled_modes,
+    prepare_gemm_planner,
+    resolve_widths,
+    triton_config,
+)
 from proofline.scheduling.policies import GemmBackend, GemmPolicy, resolve_policy
 
 if TYPE_CHECKING:
@@ -29,9 +36,13 @@ def prove_schedule_z3(
     *,
     batch: int | Default = INHERIT,
     dtype: Any = None,
+    operand_widths: Sequence[float] | None = None,
     policy: str | Default = INHERIT,
     backend: GemmBackend = "model",
     target_us: float | None = None,
+    allow_split_k: bool = True,
+    allow_stream_k: bool = True,
+    allow_warp_spec: bool = True,
     max_regs_per_thread: int | Default = INHERIT,
     max_workspace_bytes: int | None = None,
     min_occupancy_pct: float | Default = INHERIT,
@@ -50,6 +61,9 @@ def prove_schedule_z3(
     defaults: ScheduleDefaults = ScheduleDefaults()
     policy_name: str = defaults.policy("gemm", policy)
     options: GemmPolicy = resolve_policy(policy_name, GemmPolicy)
+    if not (allow_split_k and allow_stream_k and allow_warp_spec):
+        modes: tuple[str, ...] = enabled_modes(options, allow_split_k, allow_stream_k, allow_warp_spec)
+        options = replace(options, modes=modes)
     if min_occupancy_pct is INHERIT:
         min_occupancy_pct = options.proof_min_occupancy_pct
     m_i: int = defaults.count("m", m)
@@ -80,7 +94,9 @@ def prove_schedule_z3(
     dk: str = cap.canonical_format(str(dtype))
     b_elem: float = cap.profile.storage_bytes(dk)
     w_flops: float = 2.0 * float(b_i * m_i * n_i * k_i)
-    q_comp: float = float(b_i) * float(m_i * k_i + k_i * n_i + m_i * n_i) * b_elem
+    widths: tuple[float, float, float] | None = resolve_widths(operand_widths)
+    left, right, output = widths or (b_elem, b_elem, b_elem)
+    q_comp: float = b_i * (m_i * k_i * left + k_i * n_i * right + m_i * n_i * output)
     compute_dtype: str = "fp32" if backend == "cuda" else dk
     compute_unit: str = "fp32_fma" if backend == "cuda" else "tensor_core"
     f_tc: float = max(cap.profile.peak_flops(compute_dtype), 1.0)
@@ -93,7 +109,7 @@ def prove_schedule_z3(
     planner: GemmPlanner = prepare_gemm_planner(cap, dtype, options)
     domain: GemmDomain = planner.certificate(
         m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, backend,
-        max_workspace_bytes,
+        max_workspace_bytes, widths,
     )
     report: dict[str, Any] = {
         "constraint_revision": cap.revision(),
@@ -125,6 +141,8 @@ def prove_schedule_z3(
         ],
         "evidence": "MODEL_DERIVED",
     }
+    if widths:
+        report["operand_widths"] = list(widths)
     if domain.feasible == 0:
         return {**report, "solver": "domain_check", "status": "EMPTY_SEARCH_SPACE"}
 

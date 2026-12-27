@@ -35,8 +35,9 @@ from proofline.discovery.witnesses import (
     _run_pure_python_schwartz_zippel,
     check_extraction,
 )
+from proofline.evidence.formats import ALIASES
 from proofline.hardware.devices import GPU, dtype_bytes
-
+from proofline.hardware.formats import NumericFormat, format_spec
 
 if TYPE_CHECKING:
     from proofline._native.semantic_search import Projection
@@ -287,8 +288,13 @@ def _discover(
     if max_rel_error_budget is None:
         max_rel_error_budget = settings("discover")["max_rel_err"]
     dev: GPU = _resolve_gpu(gpu)
-    dk: str = _norm_dtype(dtype)
-    b_elem: float = float(dtype_bytes(dk))
+    layout: NumericFormat | None = format_spec(dtype) if projection is not None else None
+    dk: str = layout.name if layout is not None else _norm_dtype(dtype)
+    b_elem: float = layout.activation_bytes if layout is not None else dtype_bytes(dk)
+    # A packed storage codec need not be a binary arithmetic format. The
+    # stability model applies to dequantized arithmetic, never to the codec.
+    surrogate: bool = layout is not None and dk not in ALIASES
+    arithmetic: str = layout.trace_dtype if layout is not None and surrogate else dk
     eval_mode = api_flag("eval_mode", eval_mode)
     verify_numeric = api_flag("verify_numeric", verify_numeric)
     tol: float = _strict_float(
@@ -301,11 +307,13 @@ def _discover(
     )
     max_nodes: int = policy["max_expression_nodes" if preset is None else "max_nodes"]
     search: equality.SearchPolicy = current_config().memoize(_search_policy)
-    budget: equality.ErrorBudget = _budget(dk, tol)
+    budget: equality.ErrorBudget = _budget(arithmetic, tol)
     target = (dev.peak_flops(dk), dev.BW, b_elem, *_launch_inputs(dev))
     result: equality.Discovery
     if projection is not None:
-        result = projection.discover(search, budget, eval_mode, max_nodes, *target)
+        result = projection.discover(
+            search, budget, eval_mode, max_nodes, *target, dtype_bytes(dk)
+        )
     else:
         result = search.discover(
             original.nodes, original.metadata, original.root, budget, eval_mode, max_nodes, *target
@@ -317,13 +325,29 @@ def _discover(
     if verify_numeric and preset and current_config().source_for("egraphs", preset).startswith("package:"):
         witness = _run_pure_python_schwartz_zippel(preset)
     elif verify_numeric and tensors:
-        witness = check_extraction(original, selected, tensors)
+        if projection is not None and any(len(spec["shape"]) > 2 for spec in tensors.values()):
+            # Native projection admits a common batch prefix or an unbatched
+            # operand. Every allowed rewrite acts independently on each slice.
+            sample: dict[str, dict[str, Any]] = {
+                name: {**spec, "shape": spec["shape"][-2:]} for name, spec in tensors.items()
+            }
+            witness = check_extraction(original, selected, sample)
+            witness["sample"] = "one batch slice"
+        else:
+            witness = check_extraction(original, selected, tensors)
     if projection is not None:
         witness["scope"] = "synthetic_tensor_identity"
         expr = original.render(False)
+        if surrogate:
+            witness["arithmetic_dtype"] = arithmetic
+            witness["scope"] = "Synthetic identity for activation arithmetic only; excludes weight quantization error."
 
     return {
         "kind": "egraph_algebraic_discovery",
+        **({"storage": {"weight_bytes": dtype_bytes(dk), "activation_bytes": b_elem},
+            "arithmetic_dtype": arithmetic,
+            "stability_scope": "activation_arithmetic_only" if surrogate else "binary_arithmetic"}
+           if projection is not None else {}),
         "preset": "semantic_ir" if projection is not None else preset or "custom_expr",
         **({"selected_dag": {"root": result.root, "terms": [
             {"op": op, "inputs": list(children), "symbol": symbol, "shape": list(shape), "constant": constant}

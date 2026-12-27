@@ -10,6 +10,35 @@
 namespace proofline::transformation::machine {
 namespace {
 
+schedule::GemmWidths
+uniform(const Target& target) {
+    const double width = target.element_bytes;
+    return {width, width, width};
+}
+
+double
+cache_bound_for(
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    std::size_t batch,
+    schedule::GemmWidths widths,
+    double capacity
+) {
+    if (!(capacity > 0.))
+        return std::numeric_limits<double>::infinity();
+    return graph::gemm_io_exact(
+        {.m = double(m),
+         .n = double(n),
+         .k = double(k),
+         .batch = double(batch),
+         .b_a = widths.left,
+         .b_b = widths.right,
+         .b_c = widths.output},
+        capacity
+    );
+}
+
 // Geometry generation has already solved the allocation problem. A shape
 // clips each residency band at the actual number of reduction panels.
 // Single-stage issue has its own rate, even within a wider band.
@@ -49,13 +78,17 @@ evaluate(
     std::size_t m,
     std::size_t k,
     std::size_t n,
-    std::size_t batch
+    std::size_t batch,
+    schedule::GemmWidths widths,
+    double bias_bytes
 ) {
     if (!m || !n || !batch)
         return {.peak_bytes = 0.};
     const double work = 2. * batch * m * k * n;
-    const double scale = double(batch) * target.element_bytes;
-    const double a = scale * m * k, b = scale * k * n, c = scale * m * n;
+    // A broadcast bias is read by the output epilogue once per call. In a
+    // split-K plan it belongs to the final reduction, not each partial.
+    const double a = widths.left * batch * m * k, b = widths.right * batch * k * n,
+                 c = widths.output * batch * m * n + bias_bytes;
     const double compulsory = a + b + c;
     Cost best{.work = work, .bytes = compulsory, .launches = 1, .peak_bytes = 0.};
     if (!(peak > 0 && target.bandwidth > 0 && target.element_bytes))
@@ -63,17 +96,8 @@ evaluate(
 
     const auto* library = candidates.library.get();
     const double scalar_rate = target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
-    const double cache_bound = candidates.cache_capacity > 0
-                                   ? graph::gemm_io(
-                                         m,
-                                         n,
-                                         k,
-                                         batch,
-                                         target.element_bytes,
-                                         compulsory,
-                                         candidates.cache_capacity
-                                     )
-                                   : std::numeric_limits<double>::infinity();
+    const double cache_bound =
+        cache_bound_for(m, k, n, batch, widths, candidates.cache_capacity) + bias_bytes;
     const auto base_regime = target.eager ? calibration::LaunchRegime::EagerHost
                                           : calibration::LaunchRegime::GraphReplay;
     resources::MemoryHierarchy hierarchy;
@@ -108,7 +132,7 @@ evaluate(
         // Without staging, independent dots fetch both inputs for each
         // output. A vector product has one pass through its inputs.
         const bool streaming = m == 1 || n == 1 || k <= 1;
-        const double requested = streaming ? compulsory : c * (2. * k + 1.);
+        const double requested = streaming ? compulsory : a * n + b * m + c;
         best.bytes = std::min(requested, cache_bound);
         if constexpr (calibrated) {
             program.steps[0] = serial(1e6 * (work / scalar_rate), requested, best.bytes);
@@ -137,7 +161,7 @@ evaluate(
     // increase padded work and reduction traffic. Dyadic panel depths
     // coarsen those intervals; the smallest depth supplies all breakpoints.
     const std::size_t iterations = 1 + (k - 1) / std::size_t(library->minimum_k);
-    const double min_panel = scale * (double(m) + n) * library->minimum_k;
+    const double min_panel = batch * (widths.left * m + widths.right * n) * library->minimum_k;
     const double saturated = std::max(sms / batch, bytes_per_sm * sms / min_panel);
     const double issue_floor = work / peak;
     const double transfer_floor = compulsory / target.bandwidth;
@@ -263,7 +287,7 @@ evaluate(
             if constexpr (!calibrated)
                 if (lower + reduction >= fastest)
                     continue;
-            const double panel_unit = (m / rows + n / cols) * target.element_bytes;
+            const double panel_unit = m / rows * widths.left + n / cols * widths.right;
             const double floor = candidates.bandwidth_floor * std::min(1., blocks);
             calibration::StepDemand step;
             if constexpr (calibrated) {
@@ -379,6 +403,9 @@ struct PriceBook {
 
 struct Shape {
     std::size_t m, k, n, batch;
+    // A chain alternates learned leaves and materialized intermediates.
+    // These are shape-local prices, not a change of machine generation.
+    double left, right, output, bias;
     bool operator==(const Shape&) const = default;
 
     [[nodiscard]] std::uint64_t
@@ -431,14 +458,37 @@ gemm(
     std::size_t m,
     std::size_t k,
     std::size_t n,
-    std::size_t batch
+    std::size_t batch,
+    std::optional<schedule::GemmWidths> layout,
+    double bias_bytes
 ) {
+    const auto widths = layout.value_or(uniform(target));
     if (uses_ktier(target))
-        return evaluate<true>(target, candidates, target.peak_flops, m, k, n, batch);
+        return evaluate<true>(
+            target,
+            candidates,
+            target.peak_flops,
+            m,
+            k,
+            n,
+            batch,
+            widths,
+            bias_bytes
+        );
     if (!candidates.library || m <= 1 || n <= 1 || k <= 1 || !batch)
-        return evaluate<false>(target, candidates, target.peak_flops, m, k, n, batch);
+        return evaluate<false>(
+            target,
+            candidates,
+            target.peak_flops,
+            m,
+            k,
+            n,
+            batch,
+            widths,
+            bias_bytes
+        );
     thread_local Memo memo;
-    const Shape shape{m, k, n, batch};
+    const Shape shape{m, k, n, batch, widths.left, widths.right, widths.output, bias_bytes};
     const PriceBook book{
         candidates.library,
         target.peak_flops,
@@ -456,7 +506,17 @@ gemm(
     };
     Quote& row = memo.lookup(book, shape);
     if (row.generation != memo.generation || row.shape != shape) {
-        row.value = evaluate<false>(target, candidates, target.peak_flops, m, k, n, batch);
+        row.value = evaluate<false>(
+            target,
+            candidates,
+            target.peak_flops,
+            m,
+            k,
+            n,
+            batch,
+            widths,
+            bias_bytes
+        );
         row.shape = shape;
         row.generation = memo.generation;
     }
@@ -468,7 +528,9 @@ FixedProduct::FixedProduct(
     std::size_t m,
     std::size_t k,
     std::size_t n,
-    bool scalar_alu
+    bool scalar_alu,
+    std::optional<schedule::GemmWidths> widths,
+    double bias_bytes
 )
     : target_(target),
       m_(m),
@@ -476,25 +538,14 @@ FixedProduct::FixedProduct(
       n_(n),
       scalar_(scalar_alu),
       memory_(target),
+      widths_(widths.value_or(uniform(target))),
       peak_(scalar_ && target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops),
       sms_(std::max<std::size_t>(1, target.sms)),
-      a_(double(target.element_bytes) * m * k),
-      b_(double(target.element_bytes) * k * n),
-      c_(double(target.element_bytes) * m * n),
+      a_(widths_.left * m * k),
+      b_(widths_.right * k * n),
+      c_(widths_.output * m * n + bias_bytes),
       compulsory_(a_ + b_ + c_),
-      cache_bound_(
-          memory_.cache_capacity > 0 && target.element_bytes
-              ? graph::gemm_io(
-                    m,
-                    n,
-                    k,
-                    1,
-                    target.element_bytes,
-                    compulsory_,
-                    memory_.cache_capacity
-                )
-              : std::numeric_limits<double>::infinity()
-      ),
+      cache_bound_(cache_bound_for(m, k, n, 1, widths_, memory_.cache_capacity) + bias_bytes),
       inflight_(target.bandwidth * target.dram_seconds / sms_),
       wrapper_us_(target.eager ? target.triton_wrapper_us : 0.) {
     if (uses_ktier(target)) {
@@ -520,7 +571,7 @@ FixedProduct::price(const Tile& tile, Cost* details) const {
     // can overlap arithmetic and each other; surplus stages reserve storage
     // but do not manufacture independent loads in a short reduction.
     const double panel =
-        (m_ / rows + n_ / cols) * target_.element_bytes * std::min<double>(k_, tile.k);
+        (m_ / rows * widths_.left + n_ / cols * widths_.right) * std::min<double>(k_, tile.k);
     const auto [span, startup] =
         panel_timing(tile, steps, panel, inflight_, grid, sms_, memory_.cache_rate);
     const double fill = inflight_ > 0. ? std::clamp(
@@ -609,7 +660,9 @@ tiled_gemm(
     bool scalar_alu,
     std::size_t columns,
     std::size_t depth,
-    std::optional<PanelStorage> storage
+    std::optional<PanelStorage> storage,
+    std::optional<schedule::GemmWidths> widths,
+    double bias_bytes
 ) {
     const auto tile = emitted_tile(
         target,
@@ -622,7 +675,7 @@ tiled_gemm(
     );
     if (!tile)
         return {.us = std::numeric_limits<double>::infinity(), .peak_bytes = 0.};
-    return FixedProduct(target, m, k, n, scalar_alu).cost(*tile);
+    return FixedProduct(target, m, k, n, scalar_alu, widths, bias_bytes).cost(*tile);
 }
 
 Cost

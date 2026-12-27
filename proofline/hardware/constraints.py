@@ -173,8 +173,9 @@ class _HostDevice(GPU):
         )
 
 
-def _host_device(ir: ConstraintIR, *, hourly_usd: float | None = None) -> GPU:
+def _host_device(ir: ConstraintIR, *, hourly_usd: float = 0.0) -> GPU:
     """Project SI quantities once, only when adapting a detached IR to a live host."""
+    # Detached images carry no tariff, even under a priced host configuration.
     # Physical equality deliberately excludes these acquisition details.
     # Keep them distinct when adapting equal images for human-facing reports.
     return _device_view(
@@ -182,7 +183,7 @@ def _host_device(ir: ConstraintIR, *, hourly_usd: float | None = None) -> GPU:
         ir.profile.name,
         ir.profile.source,
         ir.format_overrides,
-        current_config().settings("hardware")["hourly_usd"] if hourly_usd is None else hourly_usd,
+        hourly_usd,
     )
 
 

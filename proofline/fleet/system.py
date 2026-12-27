@@ -16,11 +16,13 @@ from proofline.config import (
     catalog,
     current_config,
     effective_settings,
+    settings,
     to_plain,
     use_config,
 )
 from proofline.config.documents import Source
 from proofline.fleet import profiles
+from proofline.fleet.interconnect import InterconnectSpec
 from proofline.fleet.profiles import (
     ClusterReliabilitySpec,
     ClusterStorageSpec,
@@ -158,6 +160,38 @@ class SystemIR:
         if document.get("revision") != result.revision():
             raise ValueError("system.revision does not match the physical system")
         return result
+
+    def interconnect(self, world_size: int) -> InterconnectSpec:
+        """Project the site's tiers onto the parallel solver's two-level fabric.
+
+        The local collective domain may span physical hosts (NVL72).
+        Use the outermost traversed tier for its single striped uplink.
+        """
+        topo: ClusterTopologySpec = self.topology
+        with self.bind():
+            leaf, spine, spine_alpha = profiles.network(topo).rates(settings("fleet")["collective_load"])
+        cross_leaf: bool = world_size > topo.leaf_radix_gpus
+        tech: str = topo.scale_up_tech.lower()
+        if "nvswitch" in tech:
+            tech = "nvswitch"
+        elif "ici" in tech and "torus" in tech:
+            tech = "ici_torus"
+        elif "pcie" in tech:
+            tech = "pcie_p2p"
+        return InterconnectSpec(
+            name=topo.name,
+            topology=tech,
+            bw_uni_gbs=topo.scale_up_bw_uni_gbs,
+            alpha_fabric_us=topo.scale_up_alpha_us,
+            alpha_barrier_us=topo.scale_up_barrier_us,
+            supports_multicast=topo.scale_up_multicast,
+            supports_symmetric_mem=topo.scale_up_symmem,
+            comm_sms_standard=topo.comm_sms_scale_out,
+            comm_sms_symmetric=topo.comm_sms_scale_up,
+            inter_node_bw_uni_gbs=spine if cross_leaf else leaf,
+            inter_node_alpha_us=spine_alpha if cross_leaf else topo.leaf_alpha_us,
+            ranks_per_node=topo.scale_up_domain_size,
+        )
 
     def resolve_reliability(self, **overrides: Any) -> ClusterReliabilitySpec:
         """Bind the caller's checkpoint policy to the saved failure process."""

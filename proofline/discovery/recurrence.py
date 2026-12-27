@@ -152,7 +152,10 @@ def analyze_semiring_and_recurrence(
     dk = _norm_dtype(dtype)
     b_elem = float(dtype_bytes(dk))
     bsz = _strict_int(defaults["batch"] if batch is None else batch, "batch", min_val=1)
-    t_len = _strict_int(defaults["seq_len"] if seq_len is None else seq_len, "seq_len", min_val=2)
+    t_len = _strict_int(
+        defaults["seq_len"] if seq_len is None else seq_len,
+        "seq_len", min_val=1 if k_norm == "online_monoid" else 2,
+    )
     d_hid = _strict_int(
         defaults["semiring_hidden"] if hidden_dim is None else hidden_dim, "hidden_dim", min_val=1
     )
@@ -206,12 +209,12 @@ def analyze_semiring_and_recurrence(
                 delta = mb - ma
                 return (nt, ma + delta * (nb / nt), m2a + m2b + delta * delta * (na * nb / nt))
 
-            e1, e2, e3 = [
+            left, middle, right = [
                 (float(rng.randint(2, 8)), rng.uniform(-5, 5), rng.uniform(0.5, 4.0)) for _ in range(3)
             ]
-            lhs = _op_wf(_op_wf(e1, e2), e3)
-            rhs = _op_wf(e1, _op_wf(e2, e3))
-            assoc_err = max(abs(lhs[i] - rhs[i]) for i in range(3))
+            left_fold = _op_wf(_op_wf(left, middle), right)
+            right_fold = _op_wf(left, _op_wf(middle, right))
+            assoc_err = max(abs(a - b) for a, b in zip(left_fold, right_fold, strict=True))
             monoid_formula = "(nA, μA, M2A) ⊕ (nB, μB, M2B) = (nA+nB, μA + δ·nB/n, M2A + M2B + δ²·nA·nB/n)"
             naive_passes, online_passes = (3, 1) if ok == "layernorm" else (2, 1)
             stab = check_algebraic_stability("welford_variance", dk)

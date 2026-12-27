@@ -113,6 +113,35 @@ FormatTargets::resolve(std::string_view dtype) const {
     return entry == cache_->quotes.end() ? nullptr : &entry->second;
 }
 
+ValueWidths
+storage(const Target& target, std::string_view dtype) {
+    const double fallback = target.element_bytes;
+    if (target.constraints
+        && !dtype.empty()
+        && (target.formats.empty() || target.formats.contains(semantics::element_name(dtype)))) {
+        const auto& layouts = target.constraints->layouts();
+        const auto it = layouts.find(semantics::element_name(dtype));
+        // A scalar width supplied by the caller overrides the whole layout.
+        if (it != layouts.end() && std::ceil(it->second.activation_bytes) == fallback)
+            return {
+                target.constraints->profile().storage_bytes(it->first),
+                it->second.activation_bytes
+            };
+    }
+    return {fallback, fallback};
+}
+
+namespace {
+std::size_t
+allocation_unit(const resources::ConstraintIR& constraints, std::string_view format) {
+    const auto& layouts = constraints.layouts();
+    const auto it = layouts.find(format);
+    const double width = it == layouts.end() ? constraints.profile().storage_bytes(format)
+                                             : it->second.activation_bytes;
+    return static_cast<std::size_t>(std::ceil(width));
+}
+} // namespace
+
 Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager) {
     return from_constraints(resources::ConstraintIR(profile), dtype, eager);
@@ -131,7 +160,7 @@ physical_target(
     const auto& arch = constraints.architecture();
     Target target;
     target.constraints = constraints;
-    target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
+    target.element_bytes = allocation_unit(constraints, format);
     target.limits = constraints.limits();
     target.shared_bytes =
         target.limits.smem_per_sm > 0 ? target.limits.smem_per_sm : profile.device().shared_bytes;
@@ -178,7 +207,7 @@ from_constraints(const resources::ConstraintIR& constraints, std::string_view dt
             key,
             Rate{
                 profile.peak_flops(other),
-                static_cast<std::size_t>(std::ceil(profile.storage_bytes(other))),
+                allocation_unit(constraints, other),
                 constraints.instruction(key).atom
             }
         );

@@ -9,15 +9,21 @@ from proofline.experiments.autoloop import (
 from proofline.experiments.autoloop import (
     prune_and_rank_candidates as prune_and_rank_candidates,
 )
-from proofline.experiments.bench import attach_bench_to_plan as attach_bench_to_plan
 from proofline.experiments.bench import benchmark_pair as benchmark_pair
-from proofline.experiments.bench import format_bench_report as format_bench_report
-from proofline.experiments.bench import validate_bench_report as validate_bench_report
 from proofline.experiments.error_locator import (
     format_error_localization_report as format_error_localization_report,
 )
 from proofline.experiments.error_locator import (
     locate_operator_error as locate_operator_error,
+)
+from proofline.experiments.measurement.validation import (
+    attach_bench_to_plan as attach_bench_to_plan,
+)
+from proofline.experiments.measurement.validation import (
+    format_bench_report as format_bench_report,
+)
+from proofline.experiments.measurement.validation import (
+    validate_bench_report as validate_bench_report,
 )
 from proofline.experiments.optimization.residuals import (
     OnlineResidualCalibrator as OnlineResidualCalibrator,
@@ -25,3 +31,5 @@ from proofline.experiments.optimization.residuals import (
 from proofline.experiments.optimization.residuals import (
     calibrate_for_autoloop as calibrate_for_autoloop,
 )
+from proofline.experiments.semantic import benchmark_ir as benchmark_ir
+from proofline.experiments.semantic import locate_error_ir as locate_error_ir

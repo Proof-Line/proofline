@@ -4,6 +4,7 @@
 #include "demand_attention_cost.hpp"
 #include "graph_fusion_cost.hpp"
 #include "machine_extent.hpp"
+#include "projection_cost.hpp"
 #include "proofline/semantics/computation.hpp"
 #include "proofline/semantics/operators.hpp"
 
@@ -51,7 +52,8 @@ public:
         : invocation_(invocation),
           op_(op),
           options_(options),
-          target_(options.target ? *options.target : machine::nominal(options.dtype)) {}
+          target_(options.target ? *options.target : machine::nominal(options.dtype)),
+          layout_(machine::storage(target_, options.dtype)) {}
 
     std::optional<Costs> price(const Kernel*, const kernels::Guard&);
 
@@ -60,6 +62,7 @@ private:
     const StandardPattern& op_;
     const Options& options_;
     const Target& target_;
+    machine::ValueWidths layout_;
     std::vector<Buffer> buffers_;
     std::vector<double> workspace_;
     Cost original_;
@@ -207,14 +210,14 @@ Schedule::run(std::span<const Step> steps, Values& values, Id output, const Func
             cost = machine::estimate(
                 target_,
                 {.work = work,
-                 .bytes = traffic + count * target_.element_bytes + indices,
+                 .bytes = traffic + count * layout_.activations + indices,
                  .launches = 1}
             );
         }
         workspace_.push_back(cost.peak_bytes.value_or(0.));
         original_ = machine::sequence(original_, cost);
         bind(buffers_.size());
-        buffers_.push_back({count, count * target_.element_bytes, step, step, saved});
+        buffers_.push_back({count, count * layout_.activations, step, step, saved});
         // max(dim) returns an int64 index tensor as well as the values.
         if (op == "max")
             buffers_.push_back({count, count * 8., step, step, true});
@@ -308,11 +311,7 @@ Schedule::attention(const Values& values, double output_bytes) {
         );
         cost = machine::sequence(
             cost,
-            stage(
-                output_bytes / target_.element_bytes,
-                2. * output_bytes + rows,
-                output_bytes + rows
-            )
+            stage(output_bytes / layout_.activations, 2. * output_bytes + rows, output_bytes + rows)
         );
     }
     return cost;
@@ -420,7 +419,7 @@ Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
     Values inputs;
     double reads{};
     const auto& x = *invocation_.inputs.front();
-    if (!x.shape || !elements(x) || !target_.element_bytes)
+    if (!x.shape || !elements(x) || !layout_.activations)
         return {};
     const bool rms = op_.op == "rms_norm", layer = op_.op == "layer_norm";
     if ((rms || layer) && x.shape->size() < op_.trailing_axes)
@@ -463,7 +462,12 @@ Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
         if (inputs.contains(id))
             continue;
         const bool predicate = i == 3 && op_.invert_mask;
-        const double bytes = count * (predicate ? 1 : target_.element_bytes);
+        const bool weight =
+            invocation_.definitions && machine::stored_parameter(*invocation_.definitions, id);
+        const double bytes = count
+                             * (predicate ? 1.
+                                : weight  ? layout_.weights
+                                          : layout_.activations);
         inputs.emplace(id, buffers_.size());
         buffers_.push_back({count, bytes});
         reads += bytes;
@@ -507,7 +511,7 @@ Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
             kernel->program,
             options_.backend,
             guard,
-            {width, out.count, elements(x) * target_.element_bytes},
+            {width, out.count, elements(x) * layout_.activations},
             named
         );
     } else if (rms || layer) {
@@ -604,6 +608,7 @@ price_standard(
     const auto& original = reference.empty() ? terms : reference;
     const auto region = [&](const BoundTypes* types) {
         standard_cost::Invocation invocation;
+        invocation.definitions = &terms;
         invocation.inputs.reserve(pattern.inputs.size());
         invocation.steps.reserve(pattern.members.size());
         for (const Id id : pattern.inputs)

@@ -5,6 +5,51 @@ The compiler lowers user policy to numeric problems. The same
 MCP and Python API. The C++ layer receives rates, costs, numeric search bounds
 and samples, never device names or Python callbacks.
 
+## Forge from saved images
+
+Use the [saved projection and physical image](scheduling.md#schedule-a-saved-call)
+to price a whole chain, specialize one starter, or lower a runnable entry.
+The original Python file can be removed after `source compile`.
+
+```sh
+proofline forge scaffold gemm --ir model.json --entry Projection --region 0 \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --out product.py
+proofline forge launch --ir model.json --entry Projection \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --json
+proofline forge iterate --ir model.json --entry Projection \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --measured-us 12 --json
+proofline forge fx-codegen --from ir model.json --entry Projection \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --out projected.py --json
+```
+
+`launch` and `iterate` derive the chain length from visits and the execution
+floor by summing site rooflines. Each site charges the larger of tensor,
+scalar and transfer time. Repeated reads of shared weights each contribute
+traffic. Supply `--region` for one site, `--dtype` to reprice its storage and
+rates, `--kernels` for a different launch count, or explicit per-kernel
+`--exec-us` (launch) / chain `--floor-us` (iterate). The report records the
+model in `semantic_chain` alongside the timing source. `--measured-us`
+remains a separate observation.
+
+For MCP, use `proofline_forge` with `action` equal to `scaffold`, `launch`
+or `iterate` and the same inline `ir`, `constraints` and binding fields as
+`proofline_schedule`. With `action="fx_codegen"`, pass the inline entry as
+`target` and named `inputs` instead of a live factory and `input_shape`.
+Both emission actions support `out_path`. In Python, call
+`engine.forge(model, action="scaffold", family="gemm", region=0, batch_size=256)`
+or `engine.forge(model, action="fx_codegen", batch_size=256)`.
+
+A scaffold targets a kernel ABI. For example, a dense attention starter
+expects equal QK and V widths and zero dropout. An incompatible layout
+returns `status="unplaced"` with the reason and preserves any existing
+output file. Whole-entry lowering emits the state and input contract,
+and its CPU check uses seeded synthetic data when the source is detached.
+The report distinguishes that check from measurements on a real model.
+
 ## Native launch application
 
 The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives

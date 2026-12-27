@@ -4,6 +4,11 @@ from __future__ import annotations
 
 from typing import Any, get_args
 
+from proofline.commands.kernel_inputs import (
+    kernel_fields,
+    mcp_kernel_input,
+    site_options,
+)
 from proofline.commands.mcp.arguments import (
     _opt_nonempty_str,
     _req_nonempty_str,
@@ -57,6 +62,7 @@ def description() -> dict[str, Any]:
         "constraints": CONSTRAINTS,
         "dtype": _s(default=policy["dtype"]),
         **_COMMON.schema(policy),
+        **kernel_fields(),
     }
 
     def _sched_fam(fam: str, extra_props: dict[str, Any]) -> dict[str, Any]:
@@ -96,6 +102,7 @@ def description() -> dict[str, Any]:
                         "backend": _s(enum=list(get_args(DotBackend)), default="model"),
                         "kv_dtype": _s(default=policy["kv_dtype"]),
                         "causal": _b(default=policy["causal"]),
+                        "causal_alignment": _s(enum=["top_left", "bottom_right"]),
                     },
                 ),
                 _sched_fam(
@@ -136,7 +143,7 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.commands.verbs.schedule import solve_schedule
+    from proofline.host.kernels import schedule_ir, solve_schedule
 
     policy: dict[str, Any] = effective_settings("schedule")
     family: str = _req_nonempty_str(args, "family")
@@ -161,6 +168,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         kwargs.update(
             backend=_req_nonempty_str(args, "backend", "model"),
             causal=_req_strict_bool(args, "causal", policy["causal"]),
+            causal_alignment=_req_nonempty_str(args, "causal_alignment", "bottom_right"),
             kv_dtype=_opt_nonempty_str(args, "kv_dtype") or policy["kv_dtype"],
         )
     elif family == "moe":
@@ -182,6 +190,12 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
             op_kind=_req_nonempty_str(args, "op_kind", policy["op"]),
         )
     with device(args, policy["gpu"], "proofline_schedule") as target:
+        subject, workload = mcp_kernel_input(args)
+        if subject is not None:
+            return schedule_ir(
+                subject, target, family, use_z3=_req_strict_bool(args, "use_z3", False),
+                **workload, **site_options(kwargs, set(args)),
+            )
         return solve_schedule(
             family,
             device=target,

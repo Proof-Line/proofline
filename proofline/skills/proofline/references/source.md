@@ -82,8 +82,9 @@ with `--root src --project-root .` when exporting from this saved image.
   instructions and GPU launch candidates. Work counts and candidate groups
   are distinct from timings. Read `deployment.decisions` for source choices.
 
-Use `proofline skill compile` for a package with a validation harness from
-a live framework target.
+Use `proofline skill paired` to reuse a saved program beyond the source
+compiler, from costing to kernel selection. Use `proofline skill compile`
+for a package with a validation harness from a live framework target.
 
 To compile a deployment model from a preset or HF configuration, run
 `proofline source compile --from llm llama3-8b -o build/model.json`.

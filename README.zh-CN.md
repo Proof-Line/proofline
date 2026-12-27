@@ -69,6 +69,22 @@ proofline source optimize --from ir build/projection.json --constraints build/ta
   --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
 ```
 
+[多个引擎可以共用这两份文件](docs/dual-ir.md)。在装有 Proofline 的另一台机器上，绑定一次输入形状，就能对照计算图的工作量、资源需求和单次矩阵乘法的调度尺寸：
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("build/target.json"), dtype="fp32")
+model = pl.SemanticInput(Path("build/projection.json"), entry="Projection",
+                         inputs=["x=256,1024:fp32", "weight=1024,64:fp32"])
+check = engine.check(model).payload()
+cost = engine.solve(model)
+tile = engine.schedule(model, family="gemm", region=0)
+assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic_revision"]
+print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
+```
+
 也可以单独询问矩阵乘法：`32 × 32 × 32` 分块、4 个线程束（warp）能容纳几级流水线？[调度查询](docs/scheduling.md)同时给出这个分块的资源边界和整个候选域的首选方案。将 `--constraints build/target.json` 换成 `--gpu h100` 即可对比原始设备。
 
 ```bash

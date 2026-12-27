@@ -10,7 +10,12 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.options import CommandParser, add_ir_input, add_physical_target, ir_input
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
 from proofline.config import effective_settings
 from proofline.config.domains import numeric_domain
 from proofline.config.export import CHOICES
@@ -266,9 +271,15 @@ def print_compilation(report: dict[str, Any]) -> None:
         print(f"  GEMM schedules: {len(physical['kernel_schedules'])} | "
               f"Forward stage: {physical['bounds_summary_us']['T_stage_fwd_us']} us")
     if "deployment" in report:
-        print(f"  Source edits: {len(report['deployment']['changes'])}")
-        for row in report["deployment"]["changes"]:
-            print(f"  {row.get('path', '')}: {row.get('replacement', '')}")
+        deployment: dict[str, Any] = report["deployment"]
+        print(f"  Source edits: {len(deployment['changes'])}")
+        for row in deployment["changes"]:
+            location: dict[str, Any] = row["location"]
+            print(f"  {location['path']}:{location['line']}: {row['site']}")
+        if deployment.get("emit_source"):
+            print(f"  Project: {deployment['emit_source']}")
+        if deployment.get("emit_patch"):
+            print(f"  Patch: {deployment['emit_patch']}")
     if "package" in report:
         print(f"  Package: {report['package']['output']} (run_fused_module(state, *args))")
     if "kernels" in report:

@@ -82,6 +82,7 @@ def synthesize_kernel_scaffold(
     k: int | None = None,
     batch: int | None = None,
     epilogue_ops: Sequence[str] = (),
+    operand_widths: Sequence[float] | None = None,
     # Attention params
     num_q_heads: int | None = None,
     num_kv_heads: int | None | _Heads = _Heads.DEFAULT,
@@ -89,12 +90,14 @@ def synthesize_kernel_scaffold(
     kv_len: int | None = None,
     head_dim: int | None = None,
     causal: bool = True,
+    causal_alignment: str = "bottom_right",
     # Reduction / recurrent params
     op_kind: str | None = None,
     num_rows: int | None = None,
     hidden_dim: int | None = None,
     recurrent_steps: int | None = None,
     # MoE params
+    weight_dtype: str | None = None,
     routing_counts: Sequence[int] | None = None,
     num_experts: int | None = None,
     total_tokens: int | None = None,
@@ -170,6 +173,7 @@ def synthesize_kernel_scaffold(
             solve_gemm_schedule,
             m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, epilogue_ops=ep_ops,
             max_regs_per_thread=max_regs,
+            operand_widths=operand_widths,
             max_workspace_bytes=max_workspace_bytes,
             backend=gemm_backend(backend, target, str(dtype)),
             allow_stream_k=False, allow_warp_spec=False,
@@ -191,6 +195,7 @@ def synthesize_kernel_scaffold(
             matrix_example = solve_gemm_schedule(
                 m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, top_k=1,
                 max_regs_per_thread=max_regs, backend="model", allow_stream_k=False,
+                operand_widths=operand_widths,
                 max_workspace_bytes=max_workspace_bytes,
                 allow_warp_spec=False, allow_split_k=False,
             )["best_schedule"]
@@ -199,6 +204,7 @@ def synthesize_kernel_scaffold(
             target, dtype, {
                 "batch": batch, "num_q_heads": num_q_heads, "num_kv_heads": num_kv_heads,
                 "q_len": q_len, "kv_len": kv_len, "head_dim": head_dim, "causal": causal,
+                "causal_alignment": causal_alignment,
             }, max_regs, backend,
             max_workspace_bytes=max_workspace_bytes,
         )
@@ -227,7 +233,7 @@ def synthesize_kernel_scaffold(
             routing_counts=routing_counts,
             backend="triton" if backend == "triton" else "model",
             dtype=dtype,
-            weight_dtype=None,
+            weight_dtype=weight_dtype,
             gated_mlp=gated_mlp,
             device=target,
             max_regs_per_thread=max_regs,

@@ -19,8 +19,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         prog="proofline bench",
         description="Optional paired idle-GPU (or CPU) benchmark with L2 flush, interleaved A/B-B/A 95% CI, and FP32 numerical parity gate.",
     )
-    p.add_argument("baseline", help="Baseline PyTorch model/callable spec ('file.py:Class(k=v)')")
-    p.add_argument("candidate", help="Candidate PyTorch model/callable spec ('file.py:Class(k=v)')")
+    p.add_argument(
+        "baseline", help="Baseline PyTorch model/callable spec ('file.py:Class(k=v)')"
+    )
+    p.add_argument(
+        "candidate", help="Candidate PyTorch model/callable spec ('file.py:Class(k=v)')"
+    )
     add_pair(p)
     p.add_argument("--dtype", setting="dtype")
     p.add_argument("--backend", choices=("cuda", "cpu", "mps"), default=None)
@@ -58,10 +62,34 @@ def _cmd_bench(argv: list[str]) -> None:
     rep: dict[str, Any]
     if pair is not None:
         from proofline.experiments.semantic import benchmark_ir
-        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-            rep = benchmark_ir(**pair,dtype=a.dtype,backend=a.backend,seed=a.seed,eval_mode=not a.train,rtol=a.rtol,atol=a.atol,warmup=a.warmup,iters=a.iters,flush_l2=not a.no_flush_l2,flush_l2_mb=a.flush_l2_mb,allow_shared_gpu=a.allow_shared_gpu,check_parity=not a.no_parity,max_regression_pct=a.fail_on_regression)
+
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if a.json
+            else contextlib.nullcontext()
+        ):
+            rep = benchmark_ir(
+                **pair,
+                dtype=a.dtype,
+                backend=a.backend,
+                seed=a.seed,
+                eval_mode=not a.train,
+                rtol=a.rtol,
+                atol=a.atol,
+                warmup=a.warmup,
+                iters=a.iters,
+                flush_l2=not a.no_flush_l2,
+                flush_l2_mb=a.flush_l2_mb,
+                allow_shared_gpu=a.allow_shared_gpu,
+                check_parity=not a.no_parity,
+                max_regression_pct=a.fail_on_regression,
+            )
     else:
-        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if a.json
+            else contextlib.nullcontext()
+        ):
             with _isolated_rng_context(torch.device("cpu"), 0, seed=None):
                 _seed_all_rngs_for_init(a.seed)
                 lb, base_mod = _instantiate_model(a.baseline, meta_init=False)

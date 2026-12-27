@@ -51,10 +51,13 @@ def stage_machine(
 
 def stage_trace(dag: ComputeDAG, layout: StorageLayout) -> native.Trace:
     summary: Mapping[str, Any] = dag.notes["stage_summary"]
+    unfused: float | None = summary.get("unfused_bytes")
+    if unfused is None:
+        unfused = sum(op["bytes"] for op in summary["rec"].values())
     return native.Trace(
         summary["stages"],
         minimum_io=summary["Q_min_io_bytes"],
-        unfused_bytes=sum(op["bytes"] for op in summary["rec"].values()),
+        unfused_bytes=unfused,
         kernels=summary["n_kernels"],
         serial_steps=summary["stage_serial_steps"],
         backward_ratios=summary["stage_bwd_ratios"],

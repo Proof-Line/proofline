@@ -41,6 +41,7 @@ def description() -> dict[str, Any]:
         "spec": _OBJ,
         **region_fields,
         "state_path": _ns(),
+        "out": _ns(),
         "gpu": _ns(),
         "constraints": CONSTRAINTS,
         "dtype": _ns(),
@@ -100,7 +101,7 @@ def description() -> dict[str, Any]:
         "description": (
             "Assisted autonomous operator optimization engine: run one-shot algorithmic discovery + "
             "4-gate pre-GPU pruned candidate portfolio + paired benchmark harness ('plan'), manage "
-            "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status'), "
+            "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status', 'harness', 'export'), "
             "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate'). "
             "Use spec or an inline ir plus optional region and linkage fields. Select gpu or inline constraints for plan, init and mutate. Session actions reuse the saved target. "
             "Omit floor_us to estimate the current reduction geometry; other operators inherit the configured floor."
@@ -207,6 +208,8 @@ def description() -> dict[str, Any]:
                     req=["current_config"],
                     extra=source,
                 ),
+                _act_branch("harness", properties, ["state_path"], req=["state_path"]),
+                _act_branch("export", properties, ["state_path", "out"], req=["state_path", "out"]),
                 _act_branch("status", properties, ["state_path"], req=["state_path"]),
             ],
         },
@@ -377,6 +380,20 @@ def _mutate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     )
 
 
+def _harness(args: dict[str, Any]) -> dict[str, Any]:
+    from proofline.compiler.op_autoopt import OperatorOptSession
+
+    session: OperatorOptSession = OperatorOptSession.load(_req_nonempty_str(args, "state_path"))
+    return {**session.status(), "bench_harness_code": session.state["bench_harness_code"]}
+
+
+def _export(args: dict[str, Any]) -> dict[str, Any]:
+    from proofline.compiler.op_autoopt import OperatorOptSession
+
+    session: OperatorOptSession = OperatorOptSession.load(_req_nonempty_str(args, "state_path"))
+    return session.export_winner(_req_nonempty_str(args, "out"))
+
+
 def _status(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
@@ -405,6 +422,8 @@ _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
     "record": _record,
     "mutate": _fresh(_mutate),
     "status": _status,
+    "harness": _harness,
+    "export": _export,
 }
 
 

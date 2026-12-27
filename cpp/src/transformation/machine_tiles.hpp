@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proofline/kernels/codegen.hpp"
+#include "proofline/schedule.hpp"
 #include "proofline/transformation/machine_plan.hpp"
 
 #include <algorithm>
@@ -126,7 +127,15 @@ panel_timing(
 
 class FixedProduct {
 public:
-    FixedProduct(const Target&, std::size_t m, std::size_t k, std::size_t n, bool scalar_alu);
+    FixedProduct(
+        const Target&,
+        std::size_t m,
+        std::size_t k,
+        std::size_t n,
+        bool scalar_alu,
+        std::optional<schedule::GemmWidths> widths = {},
+        double bias_bytes = 0.
+    );
     [[nodiscard]] double score(const Tile&) const;
     [[nodiscard]] Cost cost(const Tile&) const;
 
@@ -135,6 +144,7 @@ private:
     std::size_t m_, k_, n_;
     bool scalar_;
     Tiles memory_;
+    schedule::GemmWidths widths_;
     double peak_, sms_, a_, b_, c_, compulsory_, cache_bound_, inflight_, wrapper_us_;
     std::optional<resources::MemoryHierarchy> hierarchy_;
     std::optional<calibration::CalibratedProfile> calibration_;
@@ -147,7 +157,9 @@ private:
     std::size_t m,
     std::size_t k,
     std::size_t n,
-    std::size_t batch = 1
+    std::size_t batch = 1,
+    std::optional<schedule::GemmWidths> widths = {},
+    double bias_bytes = 0.
 );
 
 // Price the single emitted kernel, including its fixed K panel and warp
@@ -163,7 +175,9 @@ private:
     bool scalar_alu,
     std::size_t columns = 0,
     std::size_t depth = 0,
-    std::optional<PanelStorage> storage = {}
+    std::optional<PanelStorage> storage = {},
+    std::optional<schedule::GemmWidths> widths = {},
+    double bias_bytes = 0.
 );
 
 } // namespace proofline::transformation::machine

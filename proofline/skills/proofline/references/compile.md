@@ -39,3 +39,19 @@ PyTorch and the model's dependencies; Proofline is a build-time tool.
 - Both branches remain live. Exercise the predicate both ways; see
   `proofline skill replay` for real inputs and measurements or
   `proofline skill dispatch` to interpret kernel choices.
+
+## Compile a saved projection
+
+With `model.json` and `gpu.json` from `proofline skill paired`:
+
+```bash
+proofline compile --from ir model.json --entry Projection --input x=256,128:bf16 \
+  --constraints gpu.json --dtype bf16 --backend triton --emit-kernels kernels --json
+```
+
+Read `kernels/kernels.json` for site assignments and generated files.
+For a detached tensor package use `--backend python --emit-source OUT`
+and supply state at execution. To edit the original implementation use
+`--project-root DIR` with the matching checkout and `--emit-source OUT`
+or `--emit-patch FILE`. Decoder dialect images supply kernel geometry;
+use the author's tensor source for editable Python.

@@ -23,3 +23,12 @@ proofline schedule gemm --m 2048 --n 32 --k 32 --batch 1 --dtype bf16 --gpu h100
 For `attention`, distinguish query from KV lengths and head counts.
 For `moe`, `--top-k-experts` controls routing while `--top-k` limits
 reported candidates. Use `reduction` for row-wise operators.
+
+## Derive geometry from a saved invocation
+
+`proofline skill paired` shows `schedule gemm --ir model.json` with a
+saved target. Use `--region` to disambiguate by site ID or name. Omit
+explicit dimensions to infer them; supplied dimensions must agree.
+Use per-call shape for the tile, visits for total work. For a non-square
+causal attention matrix, check whether the mask is upper-left (PyTorch
+SDPA) or lower-right (decode with a cached prefix).

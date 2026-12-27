@@ -140,7 +140,11 @@ def analyze_inter_kernel_boundaries(
     # Torch captures record the actual tensor type, whereas a hand-built
     # DAG can name any format from the target's catalog.
     if dag.dtype is not None and str(dag.dtype).strip():
-        dag_format: str = trace_format(str(dag.dtype)) if "trace_width" in dag.notes else dag.dtype
+        dag_format: str = dag.dtype
+        if "physical_storage" in dag.notes:
+            dag_format = dag.notes["dtype_key"]
+        elif "trace_width" in dag.notes:
+            dag_format = trace_format(str(dag.dtype))
         dag_spec: NumericFormat | None = format_spec(dag_format)
         if dag_spec is None:
             raise ValueError(f"Unsupported dag.dtype={dag.dtype!r} in ComputeDAG")

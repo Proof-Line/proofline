@@ -8,16 +8,18 @@ from proofline.commands.mcp.arguments import (
     _opt_nonempty_str,
     _req_nonempty_str,
     _req_strict_bool,
+    _req_strict_int,
 )
 from proofline.commands.mcp.numbers import NumericFields
 from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
+from proofline.commands.mcp.schema import _b, _i, _ns, _s
 from proofline.commands.mcp.semantic import fields, read
-from proofline.commands.mcp.schema import _b, _s
 from proofline.config import effective_settings
 
 if TYPE_CHECKING:
-    from proofline.host.analysis import CheckRequest
     from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU, DeviceSelection
+    from proofline.host.analysis import CheckRequest
 
 
 _WORKLOADS: dict[str, NumericFields] = {
@@ -28,13 +30,28 @@ _WORKLOADS: dict[str, NumericFields] = {
 def workload_fields(section: str, policy: dict[str, Any]) -> dict[str, Any]:
     """Keep single-target and paired checks on the same measurement surface."""
     workload: dict[str, Any] = _WORKLOADS[section].schema(policy)
-    workload["gen_len"]["description"] = "Output tokens; 0 selects prefill only for LLM and GGUF targets."
+    workload["prompt_len"]["description"] = "New prompt tokens T."
+    workload["gen_len"]["description"] = (
+        "Output tokens; 0 selects prefill only for LLM and GGUF targets."
+    )
     return {
-        "input_spec": _s("PyTorch input spec e.g. '1,256,512' or '1,512:long'", default=policy["input"]),
+        "input_spec": _s(
+            "PyTorch input spec e.g. '1,256,512' or '1,512:long'", default=policy["input"]
+        ),
         "dtype": _s(default=policy["dtype"]),
         **workload,
+        "context_len": _i(
+            1,
+            desc="Full context S (default T); a decoder reuses S - T cached tokens before generation",
+        ),
         "quant": _s(default=policy["quant"]),
-        "as_decoder": _b("Use the generation view for a linked causal decoder", default=False),
+        "kv_dtype": _ns("Decoder or GGML KV cache format"),
+        "lm_head_dtype": _ns("Decoder output projection weight format"),
+        "embed_dtype": _ns("Decoder input embedding weight format"),
+        "as_decoder": _b(
+            "Use generation metrics for a linked source decoder, including any cached prefix",
+            default=False,
+        ),
     }
 
 
@@ -72,7 +89,7 @@ def request_for(
     policy: dict[str, Any],
     *,
     section: str,
-    default_gpu: str | ConstraintIR | None = None,
+    default_gpu: str | GPU | DeviceSelection | ConstraintIR | None = None,
 ) -> CheckRequest:
     from proofline.host.analysis import CheckRequest
 
@@ -82,8 +99,9 @@ def request_for(
         if "inputs" in args:
             raise ValueError("Supply either inputs or input_spec for a saved Semantic IR")
         subject = subject.bind(inputs=[input_spec])
-    selected: str | ConstraintIR = (
-        default_gpu if default_gpu is not None and "gpu" not in args and "constraints" not in args
+    selected: str | GPU | DeviceSelection | ConstraintIR = (
+        default_gpu
+        if default_gpu is not None and "gpu" not in args and "constraints" not in args
         else selector(args, policy["gpu"])
     )
     return CheckRequest(
@@ -92,7 +110,13 @@ def request_for(
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         input_spec=None if subject is not None else input_spec or policy.get("input"),
         **_WORKLOADS[section].decode(args, policy),
+        context_len=_req_strict_int(args, "context_len", 1, min_val=1)
+        if "context_len" in args
+        else None,
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
+        kv_dtype=_opt_nonempty_str(args, "kv_dtype"),
+        lm_head_dtype=_opt_nonempty_str(args, "lm_head_dtype"),
+        embed_dtype=_opt_nonempty_str(args, "embed_dtype"),
         formal_z3=_req_strict_bool(args, "formal_z3", False),
         as_decoder=_req_strict_bool(args, "as_decoder", False),
         advise=_req_strict_bool(args, "advise", False),

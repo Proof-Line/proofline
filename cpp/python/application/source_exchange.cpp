@@ -613,6 +613,15 @@ struct TraceOperands {
                    : flag("operand_is_buffer") ? "buffer"
                                                : "argument";
         }
+        if (!parent && t.op == "parameter") {
+            if (const auto size = at("operand_storage_elements"); !size.is_none())
+                t.attributes["storage_elements"] = py::str(size);
+        }
+        if (!parent && (t.op == "parameter" || t.op == "argument")) {
+            const char* key = t.op == "parameter" ? "operand_trainable_param" : "operand_carries_grad";
+            if (const auto grad = at(key); !grad.is_none())
+                t.attributes["requires_grad"] = checked<bool>(grad, key) ? "True" : "False";
+        }
         if (!strides.is_none())
             t.attributes["strides"] = py::str(strides);
         if (!offset.is_none())
@@ -694,6 +703,14 @@ read_trace(py::object trace) {
     if (!error.empty())
         fn.attributes["trace.error"] = std::move(error);
     collect(p.attributes, notes, "trace.");
+    // Serializing an already projected semantic DAG records physical bytes,
+    // whereas a live Torch observation uses the same trace width for both.
+    if (notes.contains("physical_storage")) {
+        const auto [weight, activation] =
+            required<std::pair<double, double>>(notes, "physical_storage");
+        p.attributes["trace.weight_width"] = py::str(py::float_(weight));
+        p.attributes["trace.activation_width"] = py::str(py::float_(activation));
+    }
     const py::object dtype = field(trace, "dtype");
     if (!dtype.is_none())
         p.attributes["trace.dtype"] = type_label(dtype);

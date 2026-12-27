@@ -67,7 +67,6 @@ _HELPERS: dict[str, str] = {
     "_baseline_spec_source_sha256": "verbs.autoloop",
     "_resolve_autoloop_cli_gpu": "verbs.autoloop",
     "_parse_loop_depth_cli": "verbs.cluster",
-    "_discover_monoid": "verbs.discover",
     "_fit_quantization_sweep": "fitting",
     "_is_llm_like": "application",
     "_parse_gpu_spec": "application",
@@ -77,6 +76,14 @@ _HELPERS: dict[str, str] = {
 
 
 def __getattr__(name: str) -> Any:
+    if name == "_discover_monoid":
+        from proofline.discovery.semantic import _discover_monoid
+
+        return _discover_monoid
+    if name == "solve_schedule":
+        from proofline.host.kernels import solve_schedule
+
+        return solve_schedule
     if name.startswith("_cmd_"):
         verb: str = name[5:].replace("_", "-")
         if verb in _VERBS:

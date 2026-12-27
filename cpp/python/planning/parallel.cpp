@@ -205,6 +205,24 @@ bind_parallel(py::module_& m) {
         py::call_guard<py::gil_scoped_release>()
     );
     m.def(
+        "evaluate_generation",
+        &evaluate_generation,
+        arg("target"),
+        arg("workload"),
+        arg("strategy"),
+        arg("precision"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
+        "recommend_generation",
+        &recommend_generation,
+        arg("target"),
+        arg("workload"),
+        arg("search"),
+        arg("precision"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
         "recommend_fixed",
         &recommend_fixed,
         arg("target"),

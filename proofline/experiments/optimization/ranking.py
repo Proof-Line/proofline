@@ -26,16 +26,21 @@ from proofline.experiments.optimization.runtime import (
     _normalize_bound_label,
     _resolve_gpu_device,
     _strict_int,
+    validate_dtype,
 )
-from proofline.experiments.optimization.semantic import Invocation, as_subject, candidate_spec, restore
-from proofline.host.ir import SemanticInput
+from proofline.experiments.optimization.semantic import (
+    Invocation,
+    as_subject,
+    candidate_spec,
+    restore,
+)
 from proofline.experiments.optimization.workload import (
     _candidate_pattern_signature,
     _schedule_workload_signature_check,
 )
-from proofline.experiments.optimization.runtime import validate_dtype
 from proofline.graph.trace import require_complete_report
 from proofline.hardware.devices import GPU, _dtype_key
+from proofline.host.ir import SemanticInput
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +78,9 @@ class _Priced:
             "est_mem_mb_raw": self.memory,
         }
         if "semantic_revision" in self.metrics:
-            row.update(kind=self.kind, semantic_revision=self.metrics["semantic_revision"])
+            row.update(kind=self.kind, **{k: self.metrics[k] for k in (
+                "semantic_revision", "binding_revision", "workload_revision"
+            )})
         if reason == loop.Exclusion.UNKNOWN_MEMORY:
             row.update(
                 prune_reason="PRUNED_UNKNOWN_MEMORY",
@@ -173,6 +180,7 @@ def rank_candidates(
         base_mem = _extract_peak_mem_mb(baseline)
     else:
         import torch.nn as nn
+
         from proofline.graph.meter import analyze
 
         if not isinstance(baseline, nn.Module):
@@ -223,7 +231,7 @@ def rank_candidates(
         raw_cand: Mapping[str, Any] = candidate_spec(item_spec, baseline=subject)
         revision: dict[str, Any] = {}
         if isinstance(raw_cand.get("model"), SemanticInput):
-            revision["semantic_revision"] = raw_cand["model"].revision
+            revision = invocation.identity(raw_cand["model"], dtype, eval_mode)
         if "id" in raw_cand:
             raw_id_v = raw_cand["id"]
             if not isinstance(raw_id_v, str) or not raw_id_v.strip():
@@ -325,6 +333,7 @@ def rank_candidates(
                 is_unbound_mapping_baseline = eff_expected_workload is None
             else:
                 import torch.nn as nn
+
                 from proofline.experiments.bench import build_workload_identity
                 from proofline.graph.meter import analyze
 
@@ -559,7 +568,7 @@ def rank_candidates(
     saved_pct = (100.0 * pruned_n / total_n) if total_n > 0 else 0.0
 
     return {
-        **({"semantic_revision": subject.revision} if subject else {}),
+        **(invocation.identity(subject, dtype, eval_mode) if subject else {}),
         "device": gpu_obj.name,
         "constraint_revision": gpu_obj.constraint_ir().revision(),
         "arch": gpu_obj.arch,

@@ -12,7 +12,7 @@ from proofline.config import Configuration, current_config, use_config
 
 from .ir import ComputeDAG
 from .phase import Phase
-from .storage import StorageLayout, storage_layout
+from .storage import StorageLayout, dag_layout
 from .trace import (
     CompleteTrace,
     IncompleteTraceError,
@@ -295,7 +295,7 @@ def compile_dag(dag: ComputeDAG | CompleteTrace) -> CompiledDAG:
     width: int | None = graph.notes.get("trace_width")
     layout: StorageLayout | None = None
     if width is not None:
-        layout = storage_layout(graph.notes["dtype_key"], dtype, width)
+        layout = dag_layout(graph, graph.notes["dtype_key"], dtype, width)
         dtype = layout.dtype
     has_grad_boundary = bool(
         graph.notes.get("has_grad_boundary")

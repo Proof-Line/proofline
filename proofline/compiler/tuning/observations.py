@@ -156,7 +156,9 @@ class _Catalog:
             state["dtype"],
         )
         if "semantic_revision" in state:
-            domain = (*domain, identity(state), state["semantic_options"])
+            domain = (*domain, identity(state))
+            if "binding_revision" not in state:
+                domain = (*domain, state["semantic_options"])
         self.domain: str = _digest(domain)
         self.keys: dict[str, tuning.TrialKey] = {}
 

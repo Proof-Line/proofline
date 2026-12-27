@@ -45,6 +45,28 @@ struct AdapterEstimate {
     Count sequence
 );
 
+// A semantic module has independent resident and per-invocation read
+// counts. Its forward_traffic carries activation traffic only.
+[[nodiscard]] AdapterEstimate lora_module(
+    const Module& module,
+    double weight_reads,
+    const Policy& policy,
+    const Adapter& adapter,
+    const Device& device,
+    Count batch,
+    Count sequence
+);
+
+[[nodiscard]] AdapterEstimate lora_decoder(
+    const inference::Architecture& model,
+    const inference::Precision& precision,
+    const Policy& policy,
+    const Adapter& adapter,
+    const Device& device,
+    Count batch,
+    Count sequence
+);
+
 struct Group {
     Count prompts, size;
     bool resident_reference;

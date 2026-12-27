@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .bindings import Number
 from .program import CompiledProgram, compile_program
 from .schema import program_schema
+
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
 
 
 def _overrides(items: list[str]) -> dict[str, Number | list[Number]]:
@@ -85,14 +88,29 @@ def main(argv: list[str] | None = None) -> None:
     )
     add_physical_target(parser)
     add_ir_input(parser)
-    parser.add_argument("--ir", type=Path, help="Prepend a Semantic IR to this Cost Program")
-    parser.add_argument("--batch-size", type=int, default=1, help="Semantic request batch B")
-    parser.add_argument("--prompt-len", type=int, default=1, help="New tokens T per input")
-    parser.add_argument("--context-len", type=int, help="Full context S, including cached prefix")
-    parser.add_argument("--gen-len", type=int, default=0, help="Decoder steps after prefill")
+    parser.add_argument(
+        "--ir", type=Path, help="Prepend a Semantic IR to this Cost Program"
+    )
+    parser.add_argument(
+        "--batch-size", type=int, default=1, help="Semantic request batch B"
+    )
+    parser.add_argument(
+        "--prompt-len", type=int, default=1, help="New tokens T per input"
+    )
+    parser.add_argument(
+        "--context-len", type=int, help="Full context S, including cached prefix"
+    )
+    parser.add_argument(
+        "--gen-len", type=int, default=0, help="Decoder steps after prefill"
+    )
     parser.add_argument("--num-gpus", type=int, help="Value for the devices slot")
-    parser.add_argument("--hourly-usd", type=float, help="Rate per device-hour (0 means unknown)")
-    parser.add_argument("--dtype", help="override program.dtype")
+    parser.add_argument(
+        "--hourly-usd", type=float, help="Rate per device-hour (0 means unknown)"
+    )
+    parser.add_argument("--dtype", help="Override program.dtype")
+    parser.add_argument("--kv-dtype", help="Decoder cache format")
+    parser.add_argument("--lm-head-dtype", help="Decoder output projection format")
+    parser.add_argument("--embed-dtype", help="Decoder token embedding format")
     parser.add_argument(
         "--set",
         dest="overrides",
@@ -116,14 +134,22 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.ir and args.frontend == "ir":
         parser.error("Use --from ir FILE or --ir FILE alongside a Cost Program")
-    subject = ir_input(args, args.program)
-    if subject is None and (args.entry or args.inputs or args.members or args.bindings):
-        parser.error("Semantic bindings require --ir FILE or --from ir FILE")
+    subject: SemanticInput | None = ir_input(args, args.program)
     plan: CompiledProgram = compile_program(
-        None if args.frontend == "ir" else args.program, device=args.gpu, dtype=args.dtype,
-        semantic=subject, constraints=args.constraints, batch_size=args.batch_size,
-        prompt_len=args.prompt_len, context_len=args.context_len, gen_len=args.gen_len,
-        num_gpus=args.num_gpus, hourly_usd=args.hourly_usd,
+        None if args.frontend == "ir" else args.program,
+        device=args.gpu,
+        dtype=args.dtype,
+        kv_dtype=args.kv_dtype,
+        lm_head_dtype=args.lm_head_dtype,
+        embed_dtype=args.embed_dtype,
+        semantic=subject,
+        constraints=args.constraints,
+        batch_size=args.batch_size,
+        prompt_len=args.prompt_len,
+        context_len=args.context_len,
+        gen_len=args.gen_len,
+        num_gpus=args.num_gpus,
+        hourly_usd=args.hourly_usd,
     )
     result: dict[str, Any] = plan.solve(
         _overrides(args.overrides), frontier_only=args.frontier or not args.json

@@ -4,7 +4,9 @@
 #include "machine_tiles.hpp"
 #include "projection_cost.hpp"
 #include "proofline/kernels/reduction_catalog.hpp"
+#include "proofline/performance/tensor_work.hpp"
 #include "proofline/semantics/operators.hpp"
+#include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/value_kind.hpp"
 
 #include <algorithm>
@@ -118,13 +120,14 @@ elements(std::span<const std::int64_t> shape) {
 
 // Pricing follows the chosen arithmetic format, while a materialized mask
 // has a one-byte storage contract even in an otherwise FP32 region.
-std::size_t
-storage_width(const Term& term, std::size_t element_bytes) {
+double
+storage_width(const Term& term, double element_bytes) {
     if (term.type.dtype == "bool"
         || term.type.dtype == "torch.bool"
         || semantics::is_comparison(term.op))
         return 1;
-    return element_bytes;
+    const double fixed = performance::fixed_width(term.type.dtype);
+    return fixed ? fixed : element_bytes;
 }
 
 // Count scalar instructions in the mathematical expression. In particular
@@ -161,17 +164,11 @@ scalar_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
 double
 sfu_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
     if (approx_sfu
-        && (term.op == "sigmoid"
-            || term.op == "silu"
-            || term.op == "tanh"
-            || term.op == "gelu"))
+        && (term.op == "sigmoid" || term.op == "silu" || term.op == "tanh" || term.op == "gelu"))
         return 0;
     // Verified on real CUDA/Triton PTX: sigmoid/silu lower to ex2.approx + div.full,
     // libdevice.tanh lowers to ex2.approx + rcp.approx (2 SFU ops each).
-    if (term.op == "softmax"
-        || term.op == "sigmoid"
-        || term.op == "silu"
-        || term.op == "tanh")
+    if (term.op == "softmax" || term.op == "sigmoid" || term.op == "silu" || term.op == "tanh")
         return 2;
     if (term.op == "gelu")
         return semantics::gelu_mode(term, terms) == semantics::GeluMode::Tanh ? 2 : 1;
@@ -314,6 +311,14 @@ price_row_grid(const machine::Target& target, RowGrid grid, Cost cost) {
     return cost;
 }
 
+double
+Pricing::width(Id id) const {
+    const Term& term = *terms_.at(id);
+    if (machine::stored_parameter(terms_, id))
+        return storage_.weights;
+    return storage_width(term, storage_.activations);
+}
+
 std::optional<double>
 Pricing::allocation(Id result, std::size_t element_bytes) const {
     const auto count = size(result);
@@ -346,10 +351,10 @@ Pricing::peak(const std::vector<Stage>& schedule) const {
     for (const Stage& stage : schedule) {
         Allocation& out = buffers.at(stage.result);
         if (out.uses) {
-            const auto bytes = allocation(stage.result, target_.element_bytes);
+            const auto bytes = size(stage.result);
             if (!bytes)
                 return {};
-            out.bytes = *bytes;
+            out.bytes = *bytes * width(stage.result);
             live += out.bytes;
         }
         high = std::max(high, live + stage.workspace);
@@ -403,8 +408,14 @@ Pricing::product(const Term& term, std::optional<Tile> tile) const {
         return {};
     const auto [m, k] = *lhs;
     const auto n = output->cols;
+    const auto projection = semantics::projection(term, terms_);
+    const Id left = projection ? projection->input : term.inputs[semantics::data_slot(term)];
+    const Id right =
+        projection ? projection->weight : term.inputs[left == term.inputs.front() ? 1 : 0];
+    const schedule::GemmWidths widths{width(left), width(right), width(term.id)};
+    const double bias = projection && projection->bias ? n * width(*projection->bias) : 0.;
     if (!tile)
-        return machine::gemm(target_, m, k, n);
+        return machine::gemm(target_, machine::tiles(target_), m, k, n, 1, widths, bias);
     const auto& guard = tile->guard;
     const auto& matrix = tile->launch.kernel.program.matrix;
     const auto dtype = tile->launch.kernel.effective_dtype(options_.dtype);
@@ -425,7 +436,9 @@ Pricing::product(const Term& term, std::optional<Tile> tile) const {
              : machine::PanelStorage::triton(
                    dtype,
                    has_prelude ? tile->launch.prelude->input_count : 1
-               )
+               ),
+        widths,
+        bias
     );
 }
 
@@ -473,7 +486,7 @@ Pricing::original(std::span<const Id> members) const {
         const auto writes = size(id);
         if (!writes)
             return {};
-        double traffic = *writes * storage_width(term, hardware.element_bytes);
+        double traffic = *writes * width(term.id);
         Set read;
         for (const Id arg : term.inputs) {
             const auto input = terms_.find(arg);
@@ -485,7 +498,7 @@ Pricing::original(std::span<const Id> members) const {
             const auto count = size(arg);
             if (!count)
                 return {};
-            traffic += *count * storage_width(operand, hardware.element_bytes);
+            traffic += *count * width(operand.id);
         }
         total = machine::sequence(
             std::move(total),
@@ -517,7 +530,7 @@ Pricing::prepare(Cost cost, std::span<const Launch> launches) const {
             const auto count = size(*weight);
             if (!count)
                 return {};
-            machine::price_snapshot(cost, target_, *count);
+            machine::price_snapshot(cost, target_, *count, options_.dtype);
         }
     return cost;
 }
@@ -568,14 +581,12 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
             prefix_sfu += special;
         }
     }
-    double traffic = outputs.empty()
-                         ? *writes * storage_width(*terms_.at(launch.root), hardware.element_bytes)
-                         : 0.;
+    double traffic = outputs.empty() ? *writes * width(launch.root) : 0.;
     for (const Id output : outputs) {
         const auto count = size(output);
         if (!count)
             return {};
-        traffic += *count * storage_width(*terms_.at(output), hardware.element_bytes);
+        traffic += *count * width(output);
     }
     Set read;
     double data_bytes{};
@@ -588,7 +599,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         const auto count = size(id);
         if (!count)
             return {};
-        const double bytes = *count * storage_width(*terms_.at(id), hardware.element_bytes);
+        const double bytes = *count * width(id);
         traffic += bytes;
         if (data)
             data_bytes += bytes;
@@ -626,7 +637,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
         machine::uses_ktier(hardware) && matrix_cost->demand && !matrix_cost->demand->steps.empty();
     // In a split-K library plan the final reduction owns the activation.
     // The contributing matrix panels were charged on the preceding step.
-    double prelude_req = matrix_cost->launches > 1 ? *writes * hardware.element_bytes : cost.bytes;
+    double prelude_req = matrix_cost->launches > 1 ? *writes * storage_.activations : cost.bytes;
     double prelude_ws = prelude_req;
     double prelude_dram_scale = 1., cache_us{};
     if (launch.prelude) {
@@ -640,7 +651,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
             cost.occupancy = std::min(1., std::ceil(m / guard.block) * columns / hardware.sms);
         cost.work += prefix_work * (columns - 1.);
         cost.sfu_ops += prefix_sfu * (columns - 1.);
-        const double prefix_bytes = volume * launch.prelude->input_count * hardware.element_bytes;
+        const double prefix_bytes = volume * launch.prelude->input_count * storage_.activations;
         // Sibling CTAs share two tile rows of the input panel. Legacy
         // bandwidth estimates use whole-input residency instead.
         const double row_panel =

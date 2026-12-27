@@ -386,8 +386,8 @@ def test_storage_quote_does_not_pack_generated_panels(
             }
         }
     elif frontend == "sparse":
-        # A packed half-byte quote is rounded up to one byte by the
-        # existing source price model, independently of the dense emitter.
+        # A packed half-byte transfer keeps its exact logical price,
+        # independently of the dense emitter and legacy integer display.
         config = tmp_path / "sparse.toml"
         config.write_text(
             "version = 1\n[catalogs.devices.h100]\nsparse_24_multiplier = 2.0\n"
@@ -402,8 +402,11 @@ def test_storage_quote_does_not_pack_generated_panels(
             tmp_path, dtype=dtype, backend="triton", dispatch="static", profile=profile
         )
     candidate: Record = _fusion(report)
-    assert report["deployment"]["target"]["element_bytes"] == 1
-    assert candidate["cost"]["bytes"] == 256 * 1024 + 1024 * 64 + 256 * 64
+    target: Record = report["deployment"]["target"]
+    assert target["element_bytes"] == 1
+    logical: float = 0.5 if frontend == "sparse" else 1.0
+    assert target["weight_storage_bytes"] == target["activation_bytes"] == logical
+    assert candidate["cost"]["bytes"] == logical * (256 * 1024 + 1024 * 64 + 256 * 64)
     (launch,) = candidate["launches"]
     schedule: Record = launch["schedule"]
     assert schedule["stages"] == 1

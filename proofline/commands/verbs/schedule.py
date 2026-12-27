@@ -7,6 +7,12 @@ import json
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any, get_args
 
+from proofline.commands.kernel_inputs import (
+    add_kernel_input,
+    cli_kernel_options,
+    cli_subject,
+    routing_counts,
+)
 from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
     _parse_cli_nonempty_str,
@@ -15,6 +21,7 @@ from proofline.commands.verbs.arguments import (
 )
 from proofline.config import effective_settings
 from proofline.host.analysis import _parse_single_gpu_spec
+from proofline.host.kernels import schedule_ir, solve_schedule
 from proofline.scheduling.policies import (
     GEMM_MODES,
     DotBackend,
@@ -46,6 +53,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sub: argparse._SubParsersAction[CommandParser] = p.add_subparsers(dest="family", required=True)
 
     def _add_common(sp: CommandParser, family: str) -> None:
+        add_kernel_input(sp)
         add_physical_target(sp, default=effective_settings("schedule")["gpu"])
         sp.add_argument(
             "--policy",
@@ -80,6 +88,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_attn.add_argument("--mla-rank", type=int, setting="mla_rank")
     sp_attn.add_argument("--mla-rope-dim", type=int, setting="mla_rope_dim")
     sp_attn.add_argument("--paged-kv-block", type=int, setting="paged_kv_block")
+    sp_attn.add_argument("--causal-alignment", choices=("top_left", "bottom_right"))
     sp_attn.add_argument("--causal", action=argparse.BooleanOptionalAction, setting="causal")
 
     sp_moe: CommandParser = sub.add_parser(
@@ -281,20 +290,13 @@ def _cmd_schedule(argv: list[str]) -> None:
             head_dim=a.head_dim,
             v_head_dim=a.v_head_dim,
             causal=a.causal,
+            causal_alignment=a.causal_alignment or "bottom_right",
             kv_dtype=a.kv_dtype,
             mla_kv_lora_rank=a.mla_rank,
             mla_rope_dim=a.mla_rope_dim,
             paged_kv_block_size=a.paged_kv_block,
         )
     elif a.family == "moe":
-        counts: list[int] | None = None
-        if a.routing_counts is not None:
-            raw_counts: list[str] = a.routing_counts.split(",")
-            if any(not x.strip() for x in raw_counts):
-                raise ValueError(
-                    f"--routing-counts must be a non-empty comma-separated list of non-negative integers without missing slots, got {a.routing_counts!r}"
-                )
-            counts = [int(x.strip()) for x in raw_counts]
         params.update(
             backend=a.backend,
             num_experts=a.experts,
@@ -302,7 +304,7 @@ def _cmd_schedule(argv: list[str]) -> None:
             top_k_experts=a.top_k_experts,
             hidden_dim=a.hidden,
             ffn_dim=a.ffn,
-            routing_counts=counts,
+            routing_counts=routing_counts(a.routing_counts),
             skew_factor=a.skew,
             gated_mlp=a.gated_mlp,
             weight_dtype=a.weight_dtype,
@@ -315,11 +317,12 @@ def _cmd_schedule(argv: list[str]) -> None:
             backend=a.backend, inspect=a.inspect, inspect_mode=a.inspect_mode, inspect_split_k=a.inspect_split_k,
         )
 
-    rep: dict[str, Any] = solve_schedule(
-        a.family,
-        device=gpu,
-        kwargs=params,
-        use_z3=a.family == "gemm" and a.z3,
+    subject = cli_subject(a)
+    use_z3: bool = a.family == "gemm" and a.z3
+    rep: dict[str, Any] = (
+        solve_schedule(a.family, device=gpu, kwargs=params, use_z3=use_z3)
+        if subject is None
+        else schedule_ir(subject, gpu, a.family, use_z3=use_z3, **cli_kernel_options(a, params))
     )
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))

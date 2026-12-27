@@ -17,6 +17,7 @@ from . import calibration as calibration
 from . import canonical as canonical
 from . import capability as capability
 from . import checkpoints as checkpoints
+from . import cluster_ir as cluster_ir
 from . import cluster_serving as cluster_serving
 from . import cluster_training as cluster_training
 from . import codegen as codegen
@@ -98,6 +99,9 @@ from . import scans as scans
 from . import schedule as schedule
 from . import schedule_signatures as schedule_signatures
 from . import selection as selection
+from . import semantic_cost as semantic_cost
+from . import semantic_graph as semantic_graph
+from . import semantic_search as semantic_search
 from . import serving_ir as serving_ir
 from . import silicon as silicon
 from . import source as source

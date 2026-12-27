@@ -485,6 +485,7 @@ def analyze_onnx_graph(
 ) -> dict[str, Any]:
     from proofline.graph.bounds import evaluate_dag_bounds
     from proofline.graph.ir import ComputeDAG, OpNode
+    from proofline.hardware.formats import NumericFormat, format_spec
     from proofline.hardware.microarch import evaluate_microarch_dag
 
     if dtype is None:
@@ -496,7 +497,12 @@ def analyze_onnx_graph(
     info = graph.summary(batch_override)
     shapes: dict[str, tuple[tuple[int, ...], float]] = dict(info["_value_shapes"])
     inits = info["_initializers"]
-    b_dt = float(dtype_bytes(dtype))
+    # A packed initializer and its views keep the weight layout. This DAG
+    # already carries physical bytes, including every read of shared weights.
+    fmt: NumericFormat | None = format_spec(dtype)
+    weight_width: float = dtype_bytes(dtype)
+    b_dt: float = fmt.activation_bytes if fmt else weight_width
+    parameters: set[str] = set(inits)
 
     op_nodes: list[OpNode] = []
     producer_of: dict[str, int] = {}
@@ -519,6 +525,8 @@ def analyze_onnx_graph(
             n_views += 1
             if in_names and in_names[0] in shapes and out_names:
                 shapes[out_names[0]] = shapes.get(out_names[0], shapes[in_names[0]])
+                if in_names[0] in parameters:
+                    parameters.update(out_names)
                 if in_names[0] in producer_of:
                     producer_of[out_names[0]] = producer_of[in_names[0]]
             continue
@@ -537,11 +545,11 @@ def analyze_onnx_graph(
         param_bytes = 0.0
         for nm in in_names:
             sh_i, _eb = shapes.get(nm, ((1,), b_dt))
-            nb = float(_prod(sh_i)) * b_dt
-            if nm in inits:
-                param_bytes += nb
+            elements: int = _prod(sh_i)
+            if nm in parameters:
+                param_bytes += elements * weight_width
             else:
-                in_bytes += nb
+                in_bytes += elements * b_dt
         out_bytes = float(_prod(out_sh)) * b_dt if out_sh else 0.0
 
         preds = tuple(sorted({producer_of[nm] for nm in in_names if nm in producer_of}))
@@ -573,7 +581,7 @@ def analyze_onnx_graph(
         nodes=op_nodes,
         input_bytes=sum(float(_prod(sh)) * b_dt for sh in info["inputs"].values()),
         output_bytes=sum(float(_prod(sh)) * b_dt for sh in info["outputs"].values()),
-        param_bytes=float(info["total_params"]) * b_dt,
+        param_bytes=float(info["total_params"]) * weight_width,
     )
     ev_phase: str = Phase.parse(phase).value
     bnds = evaluate_dag_bounds(dag, device, phase=ev_phase)
@@ -590,6 +598,11 @@ def analyze_onnx_graph(
         "inputs": info["inputs"],
         "outputs": info["outputs"],
         "op_histogram": info["op_histogram"],
+        "W_GFLOP_raw": float(bnds["W_tot_GFLOP"]),
+        "Q_min_MB_raw": float(bnds["Q_min_io_MB"]),
+        "T_abs_floor_us_raw": float(bnds["T_abs_floor_us"]),
+        "T_microarch_us_raw": float(uarch["T_microarch_floor_us"]),
+        "wave_efficiency_raw": float(uarch["wave_efficiency"]),
         "W_GFLOP": round(float(bnds["W_tot_GFLOP"]), 4),
         "Q_min_MB": round(float(bnds["Q_min_io_MB"]), 4),
         "T_abs_floor_us": round(float(bnds["T_abs_floor_us"]), 3),

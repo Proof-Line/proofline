@@ -20,6 +20,7 @@ quote(
 ) {
     pricing::Invocation invocation;
     invocation.host = &call.fn;
+    invocation.definitions = &terms;
     invocation.inputs.reserve(pattern.inputs.size());
     invocation.steps.reserve(pattern.members.size());
     for (const Id id : pattern.inputs) {

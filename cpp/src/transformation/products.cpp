@@ -5,6 +5,7 @@
 #include "machine_chain.hpp"
 #include "product_order.hpp"
 #include "product_price.hpp"
+#include "projection_cost.hpp"
 #include "proofline/transformation/deployment_analysis.hpp"
 #include "tensor_projection.hpp"
 
@@ -341,13 +342,27 @@ resolve(
     // Equal signatures use one interval solve, even if they arise on
     // different edges. Every visit (including source-order hits) counts
     // towards the time and peak of the published selector.
+    std::vector<double> widths;
+    double activation_bytes{};
+    if (target) {
+        const auto layout = machine::storage(*target, analysis.settings.dtype);
+        activation_bytes = layout.activations;
+        if (layout.activations != layout.weights) {
+            for (const auto id : order.inputs)
+                widths.push_back(
+                    machine::stored_parameter(terms, id) ? layout.weights : layout.activations
+                );
+        }
+    }
     for (const auto& [signature, visits] : workload) {
         std::vector<machine::Decision> decisions;
         const auto priced = machine::price_linked_chain(
             {target, fn.symbol, decisions},
             analysis.policy,
             order,
-            signature
+            signature,
+            widths,
+            activation_bytes
         );
         if (priced.verdict.apply)
             hits[priced.candidate.steps].push_back(signature);

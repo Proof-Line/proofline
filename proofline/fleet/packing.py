@@ -57,13 +57,14 @@ class ConcurrentWorkloadSpec:
     semantic_revision: str = ""
     binding_revision: str = ""
     constraint_revision: str = ""
+    weight_layout: str = ""
 
     @property
     def weight_key(self) -> str:
         # A display label may be shared by unrelated saved programs. Likewise,
         # two precisions of the same model require separate resident weights.
         if self.semantic_revision:
-            return f"{self.semantic_revision}/{self.binding_revision}/{self.dtype}"
+            return f"{self.semantic_revision}/{self.binding_revision}/{self.weight_layout or self.dtype}"
         return self.name
 
 

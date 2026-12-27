@@ -117,6 +117,12 @@ struct Domain {
     double workspace_limit_bytes = std::numeric_limits<double>::infinity();
 };
 
+// Logical bytes transferred per left, right and output element. An emitted
+// backend can use a different physical pointer width for its allocations.
+struct GemmWidths {
+    double left, right, output;
+};
+
 struct Gemm {
     Count m;
     Count n;

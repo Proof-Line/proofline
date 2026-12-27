@@ -7,6 +7,7 @@ import contextlib
 import json
 import math
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline.commands.options import CommandParser, add_physical_target
@@ -14,11 +15,10 @@ from proofline.commands.verbs.compile import (
     add_export_options,
     compiler_input,
     compiler_options,
-    print_compilation,
-    run_ir_export,
     export_mode,
     export_requested,
     prepare_export,
+    print_compilation,
     print_export,
     publish_export,
     run_export,
@@ -98,6 +98,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--target-kernel", default=None, help="Optional kernel name to bind identity in NCU/SASS reconciliation"
     )
+    p.add_argument("--bench-report", type=Path, help="Paired benchmark JSON for the baseline workload")
     p.add_argument("--html", default=None, help="Write standalone interactive HTML optimization report to path")
     p.add_argument("--json", action="store_true", help="Emit strict JSON report")
     add_export_options(p)
@@ -130,7 +131,7 @@ def _cmd_optimize(argv: list[str]) -> None:
 
 def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
     semantic: SemanticInput | None = compiler_input(a)
-    exporting: bool = export_requested(a) if semantic is None else bool(a.emit_source or a.emit_patch)
+    exporting: bool = semantic is None and export_requested(a)
     if a.dtype is None and (not exporting or current_config().has_override("optimize", "dtype")):
         # Preserve the analytical defaults; source exports also have a typed
         # signature that can determine the input precision before modeling.
@@ -141,14 +142,11 @@ def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
         analysis_requested: bool = any((
             a.html, a.emit_triton, a.z3, a.ptx, a.ptxas_log, a.inductor_code,
             a.from_trace, a.ncu_csv, a.sass, a.inductor_cache, a.target_kernel,
-            a.recompute, a.mem_budget_mb is not None, semantic is not None and (a.backward or a.rewrite_policy),
+            a.recompute, a.mem_budget_mb is not None, a.bench_report,
             any(token.split("=", 1)[0] in {"--depth", "--max-regs", "--top-k"} for token in argv),
         ))
         if not analysis_requested:
-            if semantic is None:
-                run_export(a)
-            else:
-                run_ir_export(a, semantic)
+            run_export(a)
             return
         if export_mode(a) == "training":
             a.train = True
@@ -171,8 +169,8 @@ def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
         if not a.backward:
             raise ValueError("--mem-budget-mb requires --backward")
 
-    if semantic is not None and a.backward:
-        a.mem_budget_mb = _joint_budget_mb(a)
+    if semantic is not None:
+        a.mem_budget_mb = _joint_budget_mb(a) if a.backward else a.memory_budget_mb
     options: dict[str, Any] = dict(
         depth=a.depth,
         top_k=a.top_k,
@@ -192,6 +190,13 @@ def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
         inductor_cache=a.inductor_cache,
         target_kernel_name=a.target_kernel,
     )
+    if a.bench_report is not None:
+        from proofline.host.documents import read_json
+
+        report: object = read_json(a.bench_report)
+        if not isinstance(report, dict):
+            raise ValueError("--bench-report expects a paired benchmark JSON object")
+        options["bench_report"] = report
     rep: dict[str, Any]
     with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
         if semantic is not None:

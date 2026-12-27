@@ -488,7 +488,18 @@ def _simulate_operator_cpu(
         k = _make_act((kv_l, hd))
         v = _make_act((kv_l, hd))
         scores_ref = (q @ k.T) * scale
+        mask: torch.Tensor | None = None
+        if spec.get("causal_alignment"):
+            offset: int = kv_l - q_l if spec["causal_alignment"] == "bottom_right" else 0
+            distance: torch.Tensor = torch.arange(q_l)[:, None] + offset - torch.arange(kv_l)
+            mask = distance < 0
+            if "window_size" in spec:
+                mask |= distance >= spec["window_size"]
+            scores_ref.masked_fill_(mask, -torch.inf)
         p_ref = torch.softmax(scores_ref, dim=-1)
+        if mask is not None:
+            # Empty prefix rows in suffix-aligned decode produce zeros.
+            p_ref.masked_fill_(mask, 0)
         y_ref = p_ref @ v
 
         qq = _fake_quant_tensor_torch(
@@ -504,7 +515,11 @@ def _simulate_operator_cpu(
             sc = _matmul_fp16_accum_torch(qq, kq.T) * scale
         else:
             sc = (qq @ kq.T) * scale
+        if mask is not None:
+            sc.masked_fill_(mask, -torch.inf)
         sc_shift = sc - sc.amax(dim=-1, keepdim=True)
+        if mask is not None:
+            sc_shift.masked_fill_(mask, -torch.inf)
         ex = torch.exp(sc_shift)
         if recipe.fast_math_sfu:
             # Model the configured exp2 perturbation in FP32 roundoff units.

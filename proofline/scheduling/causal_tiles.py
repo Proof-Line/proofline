@@ -31,17 +31,33 @@ def _floor_sum(n: int, m: int, a: int, b: int) -> int:
     return ans
 
 
-def _exact_causal_active_pairs(q_len: int, kv_len: int, causal: bool) -> tuple[int, float]:
-    """O(1) exact suffix-aligned causal active pair count and row-level max/mean imbalance.
+def attention_grid(q_len: int, kv_len: int, causal: bool, alignment: str) -> tuple[int, bool]:
+    """Reachable key range and whether to prune the suffix-aligned block grid.
 
-    Query row `i in [0, q_len-1]` attends to `clip(kv_len - q_len + i + 1, 0, kv_len)` keys.
+    Upper-left attention with Q <= K is exactly a causal square on K[:Q].
+    For Q > K its lower rows are dense. Issue rectangular blocks in that
+    case and apply the logical mask inside them, including in split-KV.
     """
+    if alignment not in ("top_left", "bottom_right"):
+        raise ValueError("causal_alignment must be 'top_left' or 'bottom_right'")
+    if causal and alignment == "top_left":
+        return min(q_len, kv_len), q_len <= kv_len
+    return kv_len, causal
+
+
+def _exact_causal_active_pairs(
+    q_len: int, kv_len: int, causal: bool, alignment: str = "bottom_right"
+) -> tuple[int, float]:
+    """Exact logical pairs and max/mean row imbalance for either triangle."""
     if not causal:
         return q_len * kv_len, 1.0
     m: int = min(q_len, kv_len)
-    total: int = m * (2 * kv_len - m + 1) // 2
+    top_left: bool = alignment == "top_left"
+    extent: int = q_len if top_left else kv_len
+    total: int = m * (2 * extent - m + 1) // 2
     mean_row: float = _safe_float(total, "causal_total_pairs") / _safe_float(q_len, "q_len")
-    imbalance: float = _safe_float(kv_len, "kv_len") / mean_row if mean_row > 0.0 else 1.0
+    longest: int = m if top_left else kv_len
+    imbalance: float = _safe_float(longest, "visible_keys") / mean_row if mean_row > 0.0 else 1.0
     return total, imbalance
 
 

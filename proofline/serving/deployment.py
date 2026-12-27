@@ -20,6 +20,7 @@ from proofline.serving.generation import (
     _routing,
     architecture,
     default_device,
+    live_prompt,
     serving_policy,
 )
 from proofline.serving.ir import FitTarget
@@ -166,6 +167,7 @@ def prepare_study(
     ttft_slo_ms: float | None,
     tpot_slo_ms: float | None,
     prefix_cache_hit_rate: float | None,
+    context_len: int | None = None,
     kv_pool_util: float | None = None,
     chunked_prefill: bool | None = None,
     allow_pd_disagg: bool | None = None,
@@ -173,14 +175,28 @@ def prepare_study(
 ) -> Study:
     fit: Mapping[str, Any] = settings("fit")
     policy: ServingPolicy = serving_policy()
+    prompt: int = max(1, int(fit["prompt_len"] if prompt_len is None else prompt_len))
+    new_tokens: int | None = None
+    hit: float = float(
+        fit["prefix_hit"] if prefix_cache_hit_rate is None else prefix_cache_hit_rate
+    )
+    if context_len is not None:
+        if prefix_cache_hit_rate is not None:
+            raise ValueError("Supply either context_len or prefix_cache_hit_rate")
+        new_tokens = prompt
+        if isinstance(cfg, serving_ir.Model) and cfg.kind == "tensor":
+            from proofline._utils import strict_int
+
+            # Independent query and key lengths may occur in either order.
+            # Tensor programs have no implicit KV storage.
+            prompt = strict_int(context_len, "context_len", min_val=1)
+            hit = 0.0
+        else:
+            prompt, _, hit = live_prompt(prompt, context_len, 0.0, policy)
     scenario: deployment.Scenario = deployment.Scenario(
-        prompt=max(1, int(fit["prompt_len"] if prompt_len is None else prompt_len)),
+        prompt=prompt,
         generated=max(0, int(fit["gen_len"] if gen_len is None else gen_len)),
-        prefix_hit=float(
-            fit["prefix_hit"]
-            if prefix_cache_hit_rate is None
-            else prefix_cache_hit_rate
-        ),
+        prefix_hit=hit,
         ttft_ms=float(fit["ttft_slo_ms"] if ttft_slo_ms is None else ttft_slo_ms),
         tpot_ms=float(fit["tpot_slo_ms"] if tpot_slo_ms is None else tpot_slo_ms),
         routing=_routing(settings("serving")["moe_mode"]),
@@ -208,11 +224,17 @@ def prepare_study(
     )
     request: deployment.Study | deployment.TensorStudy
     if isinstance(cfg, serving_ir.Model):
-        request = cfg.study(policy.coefficients(gated=cfg.gated), scenario, limits)
+        request = cfg.study(
+            policy.coefficients(gated=cfg.gated), scenario, limits, new_tokens
+        )
     else:
         model: inference.Architecture = architecture(cfg)
         request = deployment.Study(
-            model, policy.coefficients(gated=model.ff.matrices == 3), scenario, limits
+            model,
+            policy.coefficients(gated=model.ff.matrices == 3),
+            scenario,
+            limits,
+            new_tokens,
         )
     reserve: float = (
         policy.vram_reserve_gib if vram_reserve_gib is None else float(vram_reserve_gib)

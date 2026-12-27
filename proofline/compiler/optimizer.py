@@ -28,7 +28,6 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Any
 
-
 from proofline._native import selection
 from proofline.compiler.forge.common import _requested_registers
 from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
@@ -96,9 +95,9 @@ from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
 from proofline.scheduling.layout_analyzer import analyze_dag_layouts
 
-
 if TYPE_CHECKING:
     from torch import nn
+
     from proofline.host.ir import SemanticInput
 
 
@@ -229,18 +228,27 @@ def optimize_module(
         semantic: SemanticInput | None = None
         if isinstance(model, SemanticInput):
             from proofline.compiler.canonical_passes import canonicalize_dag
+            from proofline.compiler.semantic import execution_revision
 
             if example_input is not None:
                 raise ValueError("Bind semantic inputs on SemanticInput, not example_input")
             semantic = model
+            # A report can be revalidated without the defining catalog.
+            dtype = environment.canonical_format(dtype)
             raw_dag = semantic.dag(
-                dtype, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len, training=not eff_eval_mode,
+                dtype, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
+                training=not eff_eval_mode, input_requires_grad=include_backward or not eff_eval_mode,
             )
             require_complete_dag(raw_dag)
             planner_model = raw_dag
             workload_identity = {
                 **semantic.identity(environment),
-                "dtype": dtype, "eval_mode": eff_eval_mode, "phase_scope": phase_scope,
+                "workload_revision": execution_revision(
+                    semantic, environment, dtype, batch_size=batch_size, prompt_len=prompt_len,
+                    context_len=context_len, eval_mode=eff_eval_mode, include_backward=include_backward,
+                ),
+                "dtype": dtype, "dtype_canonical": dtype,
+                "eval_mode": eff_eval_mode, "phase_scope": phase_scope,
                 "batch_size": batch_size, "prompt_len": prompt_len,
                 "context_len": prompt_len if context_len is None else context_len,
             }
@@ -305,7 +313,7 @@ def optimize_module(
             requested_regs=requested_regs,
         )
         evidence: Evidence = gather_evidence(
-            planner_model,
+            model,
             example_input,
             raw_dag,
             device,
@@ -323,7 +331,7 @@ def optimize_module(
             inductor_cache=inductor_cache,
             target_kernel_name=target_kernel_name,
             bench_report=bench_report,
-            workload_identity=workload_identity, semantic=semantic,
+            workload_identity=workload_identity,
             batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
         )
         warp_summary, instruction_summary = schedule_diagnostics(
@@ -495,4 +503,5 @@ def optimize_module(
         }
         if semantic is not None:
             result.update(semantic.identity(environment))
+            result["workload_revision"] = workload_identity["workload_revision"]
         return _sanitize_json_tree(result)

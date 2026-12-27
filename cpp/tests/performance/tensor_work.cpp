@@ -63,7 +63,16 @@ attention() {
     const auto point = schedule.evaluate({{"B", 2}, {"T", 3}, {"S", 7}});
     assert(point.tensor_flops == 5376 && point.scalar_flops == 840);
     assert(point.peak_activations == 1280 && point.activation_traffic == 1280);
+    fn.terms[3].attributes["is_causal"] = "True";
+    const TensorProgram causal(link_program(program));
+    assert(causal.decode_growth() == TensorProgram::Growth::Affine);
+    assert(causal.evaluate({{"B", 2}, {"T", 3}, {"S", 7}}).tensor_flops == 1536);
+    fn.terms[3].attributes["bottom_right"] = "True";
+    const TensorProgram cached(link_program(program));
+    assert(cached.decode_growth() == TensorProgram::Growth::Affine);
+    assert(cached.evaluate({{"B", 2}, {"T", 3}, {"S", 7}}).tensor_flops == 4608);
     fn.terms[0].type.shape->at(2) = "S";
+    assert(TensorProgram(link_program(program)).decode_growth() == TensorProgram::Growth::Quadratic);
     assert(!TensorProgram(link_program(program)).affine_in("S"));
 }
 

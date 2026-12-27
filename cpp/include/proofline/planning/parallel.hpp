@@ -101,6 +101,20 @@ required_batches(const Search& search, Count blocks, bool attention);
 evaluate(const Target& target, const Workload& workload, const Strategy& strategy);
 [[nodiscard]] Recommendation
 recommend(const Target& target, const Workload& workload, const Search& search);
+// Table formats can differ from the uniform backbone encoding. Keep the
+// existing Generation and Workload binary layouts for standalone callers.
+[[nodiscard]] Estimate evaluate_generation(
+    const Target& target,
+    const Generation& workload,
+    const Strategy& strategy,
+    const inference::Precision& precision
+);
+[[nodiscard]] Recommendation recommend_generation(
+    const Target& target,
+    const Generation& workload,
+    const Search& search,
+    const inference::Precision& precision
+);
 // A fixed Semantic IR or observed trace can only execute its original
 // microbatch. Restrict the search domain instead of relabeling its costs.
 [[nodiscard]] Recommendation

@@ -12,7 +12,7 @@ from proofline.compiler.forge.common import _register_option
 from proofline.compiler.forge.launches import _emit_cuda_graph_wrapper
 from proofline.config import effective_settings
 from proofline.hardware.constraints import ConstraintIR
-from proofline.scheduling.causal_tiles import _causal_qblock_kv_counts
+from proofline.scheduling.causal_tiles import _causal_qblock_kv_counts, attention_grid
 from proofline.scheduling.defaults import INHERIT
 
 
@@ -51,6 +51,7 @@ def plan_attention_tiles(
         mla_kv_lora_rank=None,
         paged_kv_block_size=None,
         causal=strict_bool(shape.get("causal", True), "causal"),
+        causal_alignment=shape.get("causal_alignment", "bottom_right"),
         dtype=dtype,
         kv_dtype=None,
         device=target,
@@ -119,8 +120,11 @@ def _attention_resources(
         return None
     if domain["stages"] != "derive" and stages not in domain["stages"]:
         return None
+    visible, prune = attention_grid(
+        problem["q_len"], problem["kv_len"], problem["causal"], problem["causal_alignment"]
+    )
     if candidate.get("schedule_order") == "persistent_zigzag_causal" and (
-        split > 1 or plan["phase"] == "decode" or not problem["causal"]
+        split > 1 or plan["phase"] == "decode" or not prune
     ):
         return None
     for window in domain["windows"]:
@@ -128,7 +132,7 @@ def _attention_resources(
             window[key] != candidate[key] for key in ("Br", "Bc", "gqa_packed_heads")
         ):
             continue
-        panels: int = ceil_div(problem["kv_len"], window["Bc"])
+        panels: int = ceil_div(visible, window["Bc"])
         if (
             split > window["max_split_kv"]
             or warps not in window["warps"]
@@ -141,10 +145,10 @@ def _attention_resources(
             # prefixes. Use this trial's masked rows, not the winner's.
             rows: int = _causal_qblock_kv_counts(
                 problem["q_len"],
-                problem["kv_len"],
+                visible,
                 window["Br"],
                 window["Bc"],
-                problem["causal"],
+                prune,
                 split,
             )["merge_active_rows_shards"]
             workspace = (
@@ -197,6 +201,16 @@ def _render_attention_triton(
     d: int = int(prob["head_dim"])
     hd: int = int(prob["padded_head_dim"])
     causal: bool = bool(prob["causal"])
+    top_left: bool = causal and prob["causal_alignment"] == "top_left"
+    # The kernel can also be called with a different Q:K ratio; bind the
+    # same block grid as attention_grid at each launch, before allocation.
+    grid_setup: str = (
+        "prune = Q <= KV\n    KV = min(Q, KV)" if top_left else f"prune = {causal}"
+    )
+    predicate: str = (
+        "keep = keep & (n[None, :] <= row[:, None])" if top_left
+        else "if CAUSAL:\n                keep = keep & (n[None, :] <= row[:, None] + kv_len - q_len)"
+    )
     exp: str = "tl.exp2" if fast else "tl.exp"
     log: str = "tl.log2" if fast else "tl.log"
     scale: str = "sm_scale * 1.4426950408889634" if fast else "sm_scale"
@@ -212,7 +226,7 @@ def _render_attention_triton(
         q, k, v, o, partial, normalizer, slots,
         1.0 / math.sqrt(D), Hq, Q, KV, group,
         *q.stride(), *k.stride(), *v.stride(), *o.stride(),
-        BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL={causal},
+        BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL=prune,
         PACKED=packed, SPLITS={parts}, PAIRED={paired}, num_warps={warps}, num_stages={stages}{register_flag},
     )"""
     launch: str = "    partial, normalizer, slots = o, o, 0\n" + issue
@@ -231,7 +245,7 @@ def _render_attention_triton(
             tl.store(normalizer + slot, lse, mask=valid)"""
         launch = f"""    # Retain the selected shard count when the live batch grows, reusing
     # one compact FP32 workspace for successive batch slices on this stream.
-    slots = _workspace_rows(Q, KV, {br}, {bc}, {splits}, {causal})
+    slots = _workspace_rows(Q, KV, {br}, {bc}, {splits}, prune)
     bytes_per_sample = Hq * slots * (D + 1) * 4
     workspace_limit = {workspace_limit_bytes}
     chunk = B if workspace_limit is None else min(B, workspace_limit // bytes_per_sample)
@@ -250,7 +264,7 @@ def _render_attention_triton(
         if parts > 1:
             proofline_flash_attn_merge[(B * Hq * blocks,)](
                 partial, normalizer, o, slots, Hq, Q, KV, *o.stride(),
-                BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL={causal},
+                BR={br}, BC={bc}, D_ACTUAL={d}, HEAD_DIM={hd}, CAUSAL=prune,
                 SPLITS={splits}, MERGE_ROWS=min({br}, triton.next_power_of_2(Q)),
                 num_warps={warps}, num_stages=1{register_flag},
             )
@@ -262,7 +276,7 @@ def _render_attention_triton(
             stop = min(start + chunk, B)
             launch_batch(q[start:stop], k[start:stop], v[start:stop], o[start:stop], stop - start)"""
     return f'''"""Proofline Forge Attention (Br={br}, Bc={bc}, split_kv={splits}, packed_heads={packed},
-warps={warps}, stages={stages}, causal={causal}, paired={paired},
+warps={warps}, stages={stages}, causal={causal}, alignment={prob["causal_alignment"]}, paired={paired},
 fp32_accum={fp32_accum}, fast_math_sfu={fast})."""
 import math
 import torch
@@ -316,8 +330,11 @@ def proofline_flash_attn_kernel(
         hi = tl.maximum(0, tl.minimum(kv_len, (block + 1) * BR + kv_len - q_len)) if CAUSAL else kv_len
         q_mask = valid[:, None] & d_mask
         q_pos = batch * stride_qb + head * stride_qh + row * stride_qm
+        # A row bound keeps the load predicate vector-valued even when
+        # the whole shard is empty. The output mask still covers every row.
+        read_rows = tl.where(shard * BC < hi, q_len, 0)
         q = tl.load(q_ptr + q_pos[:, None] + col[None, :] * stride_qd,
-                    mask=q_mask & (shard * BC < hi), other=0.0)
+                    mask=q_mask & (row[:, None] < read_rows), other=0.0)
         m_i = tl.full([BR], -float('inf'), dtype=tl.float32)
         l_i = tl.zeros([BR], dtype=tl.float32)
         acc = tl.zeros([BR, HEAD_DIM], dtype={acc_type})
@@ -329,8 +346,7 @@ def proofline_flash_attn_kernel(
             v = tl.load(v_base + n[:, None] * stride_vn + col[None, :] * stride_vd, mask=mask, other=0.0)
             qk = tl.dot(q, tl.trans(k), out_dtype={acc_type}{dot_precision}).to(tl.float32) * qk_scale
             keep = n[None, :] < kv_len
-            if CAUSAL:
-                keep = keep & (n[None, :] <= row[:, None] + kv_len - q_len)
+            {predicate}
             qk = tl.where(keep, qk, -float('inf'))
             m_ij = tl.maximum(m_i, tl.max(qk, axis=1))
             safe_m_ij = tl.where(m_ij > -float('inf'), m_ij, 0.0)
@@ -356,7 +372,8 @@ def launch_proofline_flash_attn(q: torch.Tensor, k: torch.Tensor, v: torch.Tenso
     group = Hq // Hkv
     packed = min({packed}, group, max(1, {br} // Q))
     blocks = triton.cdiv(Q, {br})
-    empty = max(0, Q - KV) // {br} if {causal} else 0
+    {grid_setup}
+    empty = max(0, Q - KV) // {br} if prune else 0
     tasks = empty + triton.cdiv(blocks - empty, 2) if {paired} else blocks
 {launch}
     return o

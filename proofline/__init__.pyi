@@ -67,6 +67,8 @@ from proofline.compiler.optimizer import (
     format_optimization_plan as format_optimization_plan,
 )
 from proofline.compiler.optimizer import optimize_module as optimize_module
+from proofline.compiler.semantic import compile_ir as compile_ir
+from proofline.compiler.semantic import optimize_ir as optimize_ir
 from proofline.config import Catalog as Catalog
 from proofline.config import ConfigError as ConfigError
 from proofline.config import Configuration as Configuration
@@ -157,6 +159,8 @@ from proofline.discovery.precision import (
 )
 from proofline.discovery.precision import precision_sweep as precision_sweep
 from proofline.discovery.precision import print_precision_sweep as print_precision_sweep
+from proofline.discovery.precision_ir import pareto_ir as pareto_ir
+from proofline.discovery.semantic import discover_ir as discover_ir
 from proofline.discovery.sfu_approx import APPROX_FAMILIES as APPROX_FAMILIES
 from proofline.discovery.sfu_approx import TARGET_FUNCTIONS as TARGET_FUNCTIONS
 from proofline.discovery.sfu_approx import ApproxPlan as ApproxPlan
@@ -214,6 +218,7 @@ from proofline.evidence.recurrent_and_gap import profile_live_gap as profile_liv
 from proofline.evidence.recurrent_and_gap import (
     sweep_2d_phase_surface as sweep_2d_phase_surface,
 )
+from proofline.evidence.semantic import analyze_gap as analyze_gap
 from proofline.evidence.timeline import (
     attribute_from_profiler_trace as attribute_from_profiler_trace,
 )
@@ -227,15 +232,21 @@ from proofline.experiments.autoloop import (
 from proofline.experiments.autoloop import (
     prune_and_rank_candidates as prune_and_rank_candidates,
 )
-from proofline.experiments.bench import attach_bench_to_plan as attach_bench_to_plan
 from proofline.experiments.bench import benchmark_pair as benchmark_pair
-from proofline.experiments.bench import format_bench_report as format_bench_report
-from proofline.experiments.bench import validate_bench_report as validate_bench_report
 from proofline.experiments.error_locator import (
     format_error_localization_report as format_error_localization_report,
 )
 from proofline.experiments.error_locator import (
     locate_operator_error as locate_operator_error,
+)
+from proofline.experiments.measurement.validation import (
+    attach_bench_to_plan as attach_bench_to_plan,
+)
+from proofline.experiments.measurement.validation import (
+    format_bench_report as format_bench_report,
+)
+from proofline.experiments.measurement.validation import (
+    validate_bench_report as validate_bench_report,
 )
 from proofline.experiments.optimization.residuals import (
     OnlineResidualCalibrator as OnlineResidualCalibrator,
@@ -243,6 +254,8 @@ from proofline.experiments.optimization.residuals import (
 from proofline.experiments.optimization.residuals import (
     calibrate_for_autoloop as calibrate_for_autoloop,
 )
+from proofline.experiments.semantic import benchmark_ir as benchmark_ir
+from proofline.experiments.semantic import locate_error_ir as locate_error_ir
 from proofline.export.api import SourceExport as SourceExport
 from proofline.export.api import SourcePlan as SourcePlan
 from proofline.export.api import compile as compile
@@ -277,6 +290,7 @@ from proofline.fleet.cluster_scale import (
 from proofline.fleet.cluster_scale import (
     cluster_latency_numbers as cluster_latency_numbers,
 )
+from proofline.fleet.cluster_scale import cluster_query as cluster_query
 from proofline.fleet.cluster_scale import default_reliability as default_reliability
 from proofline.fleet.cluster_scale import (
     format_cluster_latency_numbers as format_cluster_latency_numbers,
@@ -323,6 +337,11 @@ from proofline.fleet.distributed import (
 from proofline.fleet.distributed import (
     recommend_optimal_parallelism as recommend_optimal_parallelism,
 )
+from proofline.fleet.system import SystemIR as SystemIR
+from proofline.fleet.system import compile_system as compile_system
+from proofline.fleet.system import load_environment as load_environment
+from proofline.fleet.system import load_system as load_system
+from proofline.fleet.system import read_environment as read_environment
 from proofline.fleet.training_and_concurrency import (
     ConcurrentWorkloadSpec as ConcurrentWorkloadSpec,
 )
@@ -459,6 +478,19 @@ from proofline.hardware.microarch import microarch_report as microarch_report
 from proofline.hardware.microarch import (
     print_hardware_compare as print_hardware_compare,
 )
+from proofline.host.analysis import CheckResult as CheckResult
+from proofline.host.analysis import Comparison as Comparison
+from proofline.host.analysis import check_model as check_model
+from proofline.host.analysis import diff_models as diff_models
+from proofline.host.interchange import compile_interchange_ir as compile_interchange_ir
+from proofline.host.ir import BoundTarget as BoundTarget
+from proofline.host.ir import SemanticInput as SemanticInput
+from proofline.host.ir import physical as physical
+from proofline.host.ir import workload_revision as workload_revision
+from proofline.host.kernels import forge_ir as forge_ir
+from proofline.host.kernels import schedule_ir as schedule_ir
+from proofline.host.planning import plan_model as plan_model
+from proofline.host.serving import ServingPlan as ServingPlan
 from proofline.presentation.ecosystem import (
     analyze_inductor_gap as analyze_inductor_gap,
 )
@@ -581,6 +613,7 @@ from . import export as export
 from . import fleet as fleet
 from . import graph as graph
 from . import hardware as hardware
+from . import host as host
 from . import presentation as presentation
 from . import scheduling as scheduling
 from . import sdk as sdk

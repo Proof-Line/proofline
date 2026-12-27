@@ -263,7 +263,9 @@ def _compile_targets() -> Callable[[GPU, LLMQuantSpec], _Target]:
             precision.activation_bytes,
             precision.kv_bytes,
             precision.head_bytes,
-            precision.embed_bytes if precision.embed_bytes > 0.0 else precision.weight_bytes,
+            precision.embed_bytes
+            if precision.embed_bytes > 0.0
+            else precision.weight_bytes,
             spec.software_dequant(device),
             spec.policy.unpack_cost,
         )
@@ -303,6 +305,27 @@ def make_plan(
     )
 
 
+def live_prompt(
+    prompt_len: int,
+    context_len: int | None,
+    prefix_cache_hit_rate: float,
+    policy: ServingPolicy,
+) -> tuple[int, int, float]:
+    """Return full context, cached tokens and the effective prefix fraction.
+
+    An explicit (T, S) describes an observed prefix, not an expected hit
+    fraction. Pass S - T directly to the kernel, even near a full cache.
+    """
+    if context_len is None:
+        rate: float = min(policy.prefix_hit_cap, max(0.0, float(prefix_cache_hit_rate)))
+        return prompt_len, round(prompt_len * rate), rate
+    context: int = strict_int(context_len, "context_len", min_val=1)
+    if context < prompt_len:
+        raise ValueError("decoder context_len includes all new prompt tokens")
+    cached: int = context - prompt_len
+    return context, cached, cached / context
+
+
 def analyze_llm_generation(
     cfg: LLMConfig,
     gpu: GPU | str | None = None,
@@ -314,8 +337,15 @@ def analyze_llm_generation(
     moe_mode: str | None = None,
     num_images: int = 0,
     prefix_cache_hit_rate: float = 0.0,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
-    """Estimate prefill and each causal decode step for one replica; use analyze_serving_slo for a fleet."""
+    """Estimate one replica. With context_len=S, prompt_len=T counts new tokens.
+
+    The native request sees S tokens and an exact S-T cached prefix. Omitting
+    context_len retains the conventional full prompt and fractional hit policy.
+    """
+    if context_len is not None and prefix_cache_hit_rate:
+        raise ValueError("Choose context_len or a fractional prefix_cache_hit_rate")
     return _generate(
         cfg,
         gpu,
@@ -326,6 +356,7 @@ def analyze_llm_generation(
         moe_mode=moe_mode,
         num_images=num_images,
         prefix_cache_hit_rate=prefix_cache_hit_rate,
+        context_len=context_len,
     )[0]
 
 
@@ -340,6 +371,7 @@ def _generate(
     moe_mode: str | None = None,
     num_images: int = 0,
     prefix_cache_hit_rate: float = 0.0,
+    context_len: int | None = None,
     compare: bool = False,
 ) -> list[dict[str, Any]]:
     if not choices:
@@ -358,7 +390,9 @@ def _generate(
     images: int = max(0, int(num_images))
     prompt: int = max(1, int(prompt_len) + images * max(0, cfg.vision_tokens_per_image))
     generated: int = max(0, int(gen_len))
-    hit_rate: float = min(policy.prefix_hit_cap, max(0.0, float(prefix_cache_hit_rate)))
+    context, cached, hit_rate = live_prompt(
+        prompt, context_len, prefix_cache_hit_rate, policy
+    )
     targets: list[_Target] = [
         lower_target(device, _coerce_quant_spec(spec).for_model(cfg, device))
         for spec in choices
@@ -367,9 +401,9 @@ def _generate(
         (i for i, target in enumerate(targets) if target.fmt == "bf16"), 0
     )
     request: inference.Request = inference.Request(
-        prompt,
+        context,
         generated,
-        round(prompt * hit_rate),
+        cached,
         images,
         _routing(convention["moe_mode"] if moe_mode is None else moe_mode),
     )
@@ -394,6 +428,7 @@ def _generate(
             prompt,
             generated,
             hit_rate,
+            context_len=context_len,
         )
         if compare:
             row.update(
@@ -415,12 +450,15 @@ def _generation_report(
     prompt: int,
     generated: int,
     hit_rate: float,
+    *,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
+    context: int = prompt if context_len is None else context_len
     result: inference.Estimate = outcome.estimate
     attention_layers: int = geometry.global_layers + geometry.sliding_layers
     kv_unit: float = geometry.kv_elements * target.kv_bytes
     retained: int = geometry.global_layers + (
-        geometry.sliding_layers if prompt + generated < geometry.window else 0
+        geometry.sliding_layers if context + generated < geometry.window else 0
     )
     weight_size: float = target.weight_bytes
     ridge: float = target.machine.tensor_rate / device.BW
@@ -445,6 +483,11 @@ def _generation_report(
         "kv_dtype": target.kv_dtype,
         "batch_size": batch,
         "prompt_len": prompt,
+        **(
+            {"context_len": context, "prefix_cached_tokens": context - prompt}
+            if context_len is not None
+            else {}
+        ),
         "gen_len": generated,
         **prefill_metrics(generated, batch * prompt, result.prefill_time),
         "gqa_group_size": geometry.groups,
@@ -508,9 +551,19 @@ def llm_quantization_sweep(
     gen_len: int | None = None,
     batch_size: int | None = None,
     formats: Sequence[LLMQuantSpec | str] | None = None,
+    context_len: int | None = None,
 ) -> list[dict[str, Any]]:
     """Compare the active precision sweep with BF16 or the first selected format."""
     choices: Sequence[LLMQuantSpec | str] = (
         quantization_formats() if formats is None else formats
     )
-    return _generate(cfg, gpu, choices, prompt_len, gen_len, batch_size, compare=True)
+    return _generate(
+        cfg,
+        gpu,
+        choices,
+        prompt_len,
+        gen_len,
+        batch_size,
+        context_len=context_len,
+        compare=True,
+    )

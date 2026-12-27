@@ -7,7 +7,6 @@ from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-
 from proofline._native import schedule_signatures as signatures
 from proofline._native import selection
 from proofline.compiler.forge.common import _maxnreg
@@ -17,9 +16,9 @@ from proofline.compiler.plans.comparison import (
     no_blueprint,
 )
 from proofline.compiler.plans.policy import VALID_DEPTHS, Search, current_policy
-from proofline.graph.ir import ComputeDAG
-from proofline.graph.ir import OpNode
+from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.hardware.devices import GPU
+from proofline.host.kernels import kernel_dtype
 from proofline.scheduling.non_gemm_solvers import (
     solve_attention_schedule,
     solve_fused_reduction_schedule,
@@ -178,17 +177,27 @@ def plan_schedules(
         nodes: dict[int, OpNode] = {node.id: node for node in raw_dag.nodes}
         gemms: list[signatures.GemmJob] = batch.gemms
         dimensions: list[list[int]] = [job.dimensions for job in gemms]
+        target = device.constraint_ir()
+        canonical: str = target.canonical_format(dtype)
+        default_widths: tuple[float, float, float] = (target.profile.storage_bytes(canonical),) * 3
         for job, dims in zip(gemms, dimensions, strict=True):
             batch_size, m, n, k = dims
             instances: list[int] = job.instances
+            attrs: dict[str, Any] = nodes[instances[0]].attrs
+            widths: tuple[float, float, float] | None = None
+            if "semantic_site" in attrs and all(key in attrs for key in ("b_a", "b_b", "b_c")):
+                values: tuple[float, float, float] = (attrs["b_a"], attrs["b_b"], attrs["b_c"])
+                if values != default_widths:
+                    widths = values
             schedule: dict[str, Any] = solve_gemm_schedule(
                 m,
                 n,
                 k,
                 batch=batch_size,
-                dtype=dtype,
+                dtype=kernel_dtype("gemm", target, canonical, operand_widths=widths),
                 device=device,
                 epilogue_ops=tuple(job.epilogue),
+                operand_widths=widths,
                 backend=gemm_backend,
                 top_k=top_k,
                 target_name=_target(nodes[instances[0]]),
@@ -242,6 +251,10 @@ def plan_schedules(
         for attention in batch.attention:
             size, hq, hkv, nq, nkv, dqk, dv = attention.dimensions
             instances = attention.instances
+            attrs = nodes[instances[0]].attrs
+            alignment: str = attrs.get("causal_alignment") or (
+                "bottom_right" if attrs.get("bottom_right") else "top_left"
+            )
             schedule = solve_attention_schedule(
                 batch=size,
                 num_q_heads=hq,
@@ -251,7 +264,8 @@ def plan_schedules(
                 head_dim=dqk,
                 v_head_dim=dv,
                 causal=attention.causal,
-                dtype=dtype,
+                causal_alignment=alignment,
+                dtype=kernel_dtype("attention", target, canonical),
                 # The trace holds dense Q/K/V with one execution dtype.
                 kv_dtype=None,
                 mla_kv_lora_rank=None,
@@ -269,7 +283,7 @@ def plan_schedules(
                 num_rows=reduction.rows,
                 hidden_dim=reduction.width,
                 op_kind=reduction.kind,
-                dtype=dtype,
+                dtype=kernel_dtype("reduction", target, canonical),
                 device=device,
                 top_k=top_k,
                 max_regs_per_thread=max_regs_per_thread,

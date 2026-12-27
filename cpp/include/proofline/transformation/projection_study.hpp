@@ -75,6 +75,7 @@ using Price =
     std::function<Prices(std::size_t, const Axes&, const std::vector<std::int64_t>&, std::size_t)>;
 
 Study evaluate(const Problem&, const Target&, const Search&, const Price&);
+Study evaluate(const Problem&, const Target&, const Search&, const Price&, std::span<const double>);
 
 // Keep exact arithmetic local to the LP and its witness. Both the ordinary
 // and arbitrary-precision paths use the same domain accounting and tiling.
@@ -135,7 +136,12 @@ price(
 
 template <class Arithmetic = discovery::WordArithmetic>
 [[nodiscard]] Result<typename Arithmetic::Int>
-analyze(const Problem& problem, const Target& target, const Search& search) {
+analyze(
+    const Problem& problem,
+    const Target& target,
+    const Search& search,
+    std::span<const double> operand_bytes = {}
+) {
     Result<typename Arithmetic::Int> result{};
     result.study = detail::evaluate(
         problem,
@@ -146,7 +152,8 @@ analyze(const Problem& problem, const Target& target, const Search& search) {
             const std::vector<std::int64_t>& capacities,
             std::size_t limit) {
             return detail::price<Arithmetic>(result, axes, projections, capacities, limit);
-        }
+        },
+        operand_bytes
     );
     return result;
 }

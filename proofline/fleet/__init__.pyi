@@ -28,6 +28,7 @@ from proofline.fleet.cluster_scale import (
 from proofline.fleet.cluster_scale import (
     cluster_latency_numbers as cluster_latency_numbers,
 )
+from proofline.fleet.cluster_scale import cluster_query as cluster_query
 from proofline.fleet.cluster_scale import default_reliability as default_reliability
 from proofline.fleet.cluster_scale import (
     format_cluster_latency_numbers as format_cluster_latency_numbers,
@@ -74,6 +75,11 @@ from proofline.fleet.distributed import (
 from proofline.fleet.distributed import (
     recommend_optimal_parallelism as recommend_optimal_parallelism,
 )
+from proofline.fleet.system import SystemIR as SystemIR
+from proofline.fleet.system import compile_system as compile_system
+from proofline.fleet.system import load_environment as load_environment
+from proofline.fleet.system import load_system as load_system
+from proofline.fleet.system import read_environment as read_environment
 from proofline.fleet.training_and_concurrency import (
     ConcurrentWorkloadSpec as ConcurrentWorkloadSpec,
 )

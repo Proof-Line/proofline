@@ -29,6 +29,7 @@ class Model:
         costs: inference.Coefficients,
         scenario: deployment.Scenario,
         policy: deployment.Policy,
+        new_tokens: int | None = None,
         /,
     ) -> deployment.Study | deployment.TensorStudy: ...
     def offer(

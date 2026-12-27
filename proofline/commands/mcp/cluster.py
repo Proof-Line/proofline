@@ -7,13 +7,14 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from proofline.commands.mcp.arguments import (
+    _opt_strict_bool,
     _reject_unknown_keys,
     _req_nonempty_str,
     _req_strict_bool,
     _req_strict_float,
     _req_strict_int,
 )
-from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
+from proofline.commands.mcp.physical import ENVIRONMENT, EXCLUSIVE_TARGET, selector
 from proofline.commands.mcp.schema import (
     _OBJ,
     _STR_OBJ_ARR,
@@ -28,7 +29,6 @@ from proofline.commands.mcp.semantic import fields, read
 from proofline.config import effective_settings
 
 if TYPE_CHECKING:
-    from proofline.fleet.profiles import ClusterReliabilitySpec
     from proofline.fleet.system import SystemIR
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
@@ -42,17 +42,7 @@ def description() -> dict[str, Any]:
     properties: dict[str, Any] = {
         "action": _s(enum=list(_ACTIONS)),
         **models,
-        "constraints": {
-            "description": "Inline single-device or cluster system Constraint IR",
-            "anyOf": [
-                CONSTRAINTS,
-                {
-                    "type": "object",
-                    "properties": {"schema": {"const": "proofline.system.v1"}},
-                    "required": ["schema"],
-                },
-            ],
-        },
+        "constraints": ENVIRONMENT,
         "hourly_usd": _n(0, desc="USD per GPU-hour; zero means unknown"),
         "gpu": _ns(default=policy["gpu"]),
         "topology": _ns(),
@@ -80,6 +70,7 @@ def description() -> dict[str, Any]:
         "checkpoint_mode": _s(
             enum=["async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"]
         ),
+        "checkpoint_interval_min": _n(gt=0),
         "gpu_afr": _n(0.0, 20.0),
         "restart_recovery_min": _n(0.0),
         "rank_jitter_cv": _n(0.0, 1.0),
@@ -171,6 +162,7 @@ def description() -> dict[str, Any]:
                         "activation_checkpointing",
                         "moe_skew_factor",
                         "checkpoint_mode",
+                        "checkpoint_interval_min",
                         "gpu_afr",
                         "restart_recovery_min",
                         "rank_jitter_cv",
@@ -195,6 +187,11 @@ def description() -> dict[str, Any]:
                         "global_batch_seqs",
                         "quant",
                         "top_k",
+                        "checkpoint_mode",
+                        "checkpoint_interval_min",
+                        "gpu_afr",
+                        "restart_recovery_min",
+                        "rank_jitter_cv",
                     ],
                     req=["model"],
                 ),
@@ -302,18 +299,7 @@ def _numbers(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _train(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.fleet.cluster_scale import (
-        analyze_cluster_training,
-        default_reliability,
-        prove_cluster_training_z3,
-    )
-    from proofline.fleet.system import SystemIR
-
-    policy: dict[str, Any] = effective_settings("cluster")
-    cfg, gpu_o = _inputs(args, policy)
-
-    resolve: Callable[..., ClusterReliabilitySpec] = gpu_o.resolve_reliability if isinstance(gpu_o, SystemIR) else default_reliability
+def _reliability(args: dict[str, Any]) -> dict[str, Any]:
     overrides: dict[str, Any] = {}
     if "gpu_afr" in args:
         overrides["gpu_afr"] = _req_strict_float(args, "gpu_afr", 0.0, min_val=0.0, max_val=20.0)
@@ -323,7 +309,20 @@ def _train(args: dict[str, Any]) -> dict[str, Any]:
         overrides["checkpoint_mode"] = _req_nonempty_str(args, "checkpoint_mode")
     if "rank_jitter_cv" in args:
         overrides["rank_jitter_cv"] = _req_strict_float(args, "rank_jitter_cv", 0.0, min_val=0.0, max_val=1.0)
-    rep = analyze_cluster_training(
+    if "checkpoint_interval_min" in args:
+        overrides["checkpoint_interval_min"] = _req_strict_float(
+            args, "checkpoint_interval_min", 0.0, min_val=0.0, exclusive_min=True
+        )
+    return overrides
+
+
+def _train(args: dict[str, Any]) -> dict[str, Any]:
+    from proofline.fleet.cluster_scale import cluster_query, prove_cluster_training_z3
+
+    policy: dict[str, Any] = effective_settings("cluster")
+    cfg, gpu_o = _inputs(args, policy)
+    rep = cluster_query(
+        "train",
         cfg,
         gpu_o,
         hourly_usd=_price(args),
@@ -340,11 +339,11 @@ def _train(args: dict[str, Any]) -> dict[str, Any]:
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
         topology=_req_nonempty_str(args, "topology") if "topology" in args else None,
         storage=_req_nonempty_str(args, "storage") if "storage" in args else None,
-        reliability=resolve(**overrides),
+        **_reliability(args),
         pipeline_schedule=_req_nonempty_str(args, "pipeline_schedule", policy["schedule"]),
         vpp_chunks=_req_strict_int(args, "vpp_chunks", policy["vpp_chunks"], min_val=1),
-        deepep_overlap=_req_strict_bool(args, "deepep_overlap", False),
-        sequence_parallel=_req_strict_bool(args, "sequence_parallel", True),
+        deepep_overlap=_opt_strict_bool(args, "deepep_overlap"),
+        sequence_parallel=_opt_strict_bool(args, "sequence_parallel"),
         activation_checkpointing=_req_nonempty_str(args, "activation_checkpointing", policy["act_ckpt"]),
         moe_skew_factor=_req_strict_float(args, "moe_skew_factor", policy["moe_skew"], min_val=1.0),
     )
@@ -360,11 +359,12 @@ def _train(args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _recommend_train(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.fleet.cluster_scale import recommend_cluster_training
+    from proofline.fleet.cluster_scale import cluster_query
 
     policy: dict[str, Any] = effective_settings("cluster")
     cfg, gpu_o = _inputs(args, policy)
-    return recommend_cluster_training(
+    return cluster_query(
+        "recommend_train",
         cfg,
         gpu_o,
         hourly_usd=_price(args),
@@ -374,6 +374,7 @@ def _recommend_train(args: dict[str, Any]) -> dict[str, Any]:
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
         topology=_req_nonempty_str(args, "topology") if "topology" in args else None,
         storage=_req_nonempty_str(args, "storage") if "storage" in args else None,
+        **_reliability(args),
         top_k=_req_strict_int(args, "top_k", policy["top_k"], min_val=1, max_val=20),
     )
 
@@ -450,8 +451,8 @@ def _serve(args: dict[str, Any]) -> dict[str, Any]:
         ),
         prefix_router=_req_nonempty_str(args, "prefix_router", policy["prefix_router"]),
         kv_transfer_path=_req_nonempty_str(args, "kv_transfer_path", policy["kv_path"]),
-        layerwise_kv_transfer=_req_strict_bool(args, "layerwise_kv_transfer", True),
-        chunked_prefill=_req_strict_bool(args, "chunked_prefill", True),
+        layerwise_kv_transfer=_opt_strict_bool(args, "layerwise_kv_transfer"),
+        chunked_prefill=_opt_strict_bool(args, "chunked_prefill"),
         moe_skew_factor=_req_strict_float(args, "moe_skew_factor", policy["moe_skew"], min_val=1.0),
         rank_jitter_cv=_req_strict_float(
             args, "rank_jitter_cv", 0.0, min_val=0.0, max_val=1.0

@@ -41,3 +41,36 @@ input or evaluation error; inspect `proofline solve --schema`.
 Arrays in `program.inputs` form a Cartesian product. For correlated
 values such as a service's rate and price, group them under
 `[program.cases.NAME]` instead.
+
+## Combine a decoder with a user stage
+
+```sh
+proofline source compile --from llm llama3-8b -o decoder.json
+proofline constraints --gpu h100 -o gpu.json
+proofline solve --from ir decoder.json --constraints gpu.json --dtype w4a16 \
+  --batch-size 4 --prompt-len 32 --context-len 128 --gen-len 512 --json
+```
+
+This prices 32 new tokens following 96 cached ones, then 512 generation
+steps. Read `ir_peak_bytes` separately from `ir_traffic_bytes` in each
+row's metrics. To include a dependent transfer, save as `export.toml`:
+
+```toml
+[program.inputs]
+bytes_per_token = [4, 8]
+[program.resources]
+network = 1e9
+[[program.stages]]
+name = "export"
+after = ["ir_done"]
+demand = { network = "ir_batch_size * ir_gen_len * bytes_per_token" }
+```
+
+```sh
+proofline solve export.toml --ir decoder.json --constraints gpu.json --dtype w4a16 \
+  --batch-size 4 --prompt-len 32 --context-len 128 --gen-len 512 \
+  --set 'bytes_per_token=[2,4,8]' --json
+```
+
+`ir_done` joins all terminal operations. Use `--set` for numeric program
+axes, `--input` for tensor bindings and `--hourly-usd` for a device tariff.

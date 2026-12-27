@@ -10,10 +10,21 @@ from typing import TYPE_CHECKING, Any
 from proofline._native.resource_study import ResourceStudy
 from proofline.config import ConfigError, Configuration, current_config, use_config
 
-from .bindings import Axis, Environment, Inputs, ProgramSource, Samples, Table, axis, contexts, read_program
+from .bindings import (
+    Axis,
+    Environment,
+    Inputs,
+    ProgramSource,
+    Samples,
+    Table,
+    axis,
+    contexts,
+    read_program,
+)
 from .lowering import link
 
 if TYPE_CHECKING:
+    from proofline._native.semantic_cost import Projection
     from proofline.hardware.constraints import ConstraintIR
     from proofline.host.ir import SemanticInput
 
@@ -23,9 +34,9 @@ class CompiledProgram:
     """Linked immutable model. The same instance can be solved from multiple threads."""
 
     _model: ResourceStudy
-    _revisions: tuple[tuple[str,str], ...] = ()
-    _semantic_revision: str | None = None
-    _stages: tuple[tuple[str,str], ...] = ()
+    _revisions: tuple[tuple[str, str], ...] = ()
+    _identity: tuple[tuple[str, str], ...] = ()
+    _stages: tuple[tuple[str, str], ...] = ()
 
     @property
     def name(self) -> str:
@@ -54,16 +65,15 @@ class CompiledProgram:
         try:
             report: dict[str, Any] = self._model.solve(overrides, frontier_only)
             if self._revisions:
-                revisions: dict[str,str] = dict(self._revisions)
+                revisions: dict[str, str] = dict(self._revisions)
                 if len(set(revisions.values())) == 1:
                     report["constraint_revision"] = next(iter(revisions.values()))
-                if self._semantic_revision:
-                    report["semantic_revision"] = self._semantic_revision
+                if self._identity:
+                    report.update(self._identity)
                     report["ir_stages"] = dict(self._stages)
                 for row in report["rows"]:
                     row["constraint_revision"] = revisions[row["device"]]
-                    if self._semantic_revision:
-                        row["semantic_revision"] = self._semantic_revision
+                    row.update(self._identity)
             return report
         except (ValueError, OverflowError) as exc:
             raise ConfigError(f"program {self.name!r}: {exc}") from exc
@@ -75,6 +85,9 @@ def compile_program(
     config: Configuration | None = None,
     device: str | None = None,
     dtype: str | None = None,
+    kv_dtype: str | None = None,
+    lm_head_dtype: str | None = None,
+    embed_dtype: str | None = None,
     constraints: ConstraintIR | None = None,
     semantic: SemanticInput | Table | Path | None = None,
     batch_size: int = 1,
@@ -95,8 +108,11 @@ def compile_program(
     if device is not None and constraints is not None:
         raise ConfigError("Supply either device or constraints")
     if isinstance(program, SemanticInput) or (
-        isinstance(program, Mapping) and
-        (program.get("schema") == "proofline.source.v1" or ("functions" in program and "models" in program))
+        isinstance(program, Mapping)
+        and (
+            program.get("schema") == "proofline.source.v1"
+            or ("functions" in program and "models" in program)
+        )
     ):
         if semantic is not None:
             raise ConfigError("Supply a single semantic image")
@@ -117,20 +133,47 @@ def compile_program(
             data = {**data, "dtype": dtype}
         with use_config(snapshot):
             environment: Environment = Environment(constraints, num_gpus, hourly_usd)
-            revision: str | None = None
+            identity: tuple[tuple[str, str], ...] = ()
+            projection: Projection | None = None
             origins: tuple[tuple[str, str], ...] = ()
             if semantic is not None:
                 from .semantic import Invocation
 
                 subject: SemanticInput = SemanticInput.coerce(semantic)
-                invocation: Invocation = Invocation(subject, batch_size, prompt_len, gen_len, context_len)
-                data, origins = invocation.lower(data)
-                revision = subject.revision
-                environment = Environment(constraints, num_gpus, hourly_usd, invocation.fields)
-            elif (batch_size,prompt_len,gen_len,context_len) != (1,1,0,None):
-                raise ConfigError("Workload dimensions require a semantic image; use --set for program inputs")
+                invocation: Invocation = Invocation.prepare(
+                    subject,
+                    batch_size,
+                    prompt_len,
+                    gen_len,
+                    context_len,
+                    kv_dtype=kv_dtype,
+                    lm_head_dtype=lm_head_dtype,
+                    embed_dtype=embed_dtype,
+                )
+                projection = invocation.projection
+                # With an implicit entry the public name identifies the model,
+                # while the native graph's root names its forward method.
+                if not subject.entry and "name" not in data:
+                    data = {**data, "name": subject.name}
+                identity = invocation.identity
+                origins = tuple(projection.origins.items())
+                environment = Environment(
+                    constraints, num_gpus, hourly_usd, invocation.fields
+                )
+            elif any(
+                option is not None for option in (kv_dtype, lm_head_dtype, embed_dtype)
+            ):
+                raise ConfigError(
+                    "Cache and vocabulary formats require a semantic decoder image"
+                )
+            elif (batch_size, prompt_len, gen_len, context_len) != (1, 1, 0, None):
+                raise ConfigError(
+                    "Workload dimensions require a semantic image; use --set for program inputs"
+                )
             samples: Samples = contexts(data, environment)
-            return CompiledProgram(link(data, samples), samples.revisions, revision, origins)
+            return CompiledProgram(
+                link(data, samples, projection), samples.revisions, identity, origins
+            )
     except (ValueError, OverflowError) as exc:
         raise ConfigError(f"{origin}: {exc}") from exc
 
@@ -143,6 +186,9 @@ def solve(
     frontier_only: bool = False,
     device: str | None = None,
     dtype: str | None = None,
+    kv_dtype: str | None = None,
+    lm_head_dtype: str | None = None,
+    embed_dtype: str | None = None,
     constraints: ConstraintIR | None = None,
     semantic: SemanticInput | Table | Path | None = None,
     batch_size: int = 1,
@@ -154,7 +200,19 @@ def solve(
 ) -> dict[str, Any]:
     """Compile and run a program once; use compile_program() to reuse the linked model."""
     return compile_program(
-        program, config=config, device=device, dtype=dtype, constraints=constraints,
-        semantic=semantic, batch_size=batch_size, prompt_len=prompt_len,
-        gen_len=gen_len, context_len=context_len, num_gpus=num_gpus, hourly_usd=hourly_usd,
+        program,
+        config=config,
+        device=device,
+        dtype=dtype,
+        kv_dtype=kv_dtype,
+        lm_head_dtype=lm_head_dtype,
+        embed_dtype=embed_dtype,
+        constraints=constraints,
+        semantic=semantic,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        gen_len=gen_len,
+        context_len=context_len,
+        num_gpus=num_gpus,
+        hourly_usd=hourly_usd,
     ).solve(inputs, frontier_only=frontier_only)

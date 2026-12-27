@@ -25,3 +25,20 @@ Reconstruct the actual launch. `--grid` counts programs per axis, e.g.
 
 Read `symbolic_status` alongside `symbolic_findings`. For instruction-level
 evidence use `proofline skill verify-ptx` with the compiled variant.
+
+## Audit a detached kernel
+
+After the saved projection example in `proofline skill compile`, inspect
+one tile choice directly from the generated source. For the 256 × 64
+output, a 16 × 16 tile at split-K 1 requires 64 programs:
+
+```sh
+proofline lint-triton kernels/kernel_0.py:proofline_gemm_kernel --static-source \
+  --grid 64 --block BLOCK_M=16,BLOCK_N=16,BLOCK_K=16,GROUP_M=1,SPLIT_K=1 \
+  --ir model.json --entry Projection --input x=256,128:bf16 --region 0 \
+  --constraints gpu.json --dtype bf16 --json
+```
+
+`--static-source` reads a top-level function without importing the file.
+Compare `tile_coverage.required_programs` with `launch_programs`. For an
+actual launch, substitute its grid and block metadata.

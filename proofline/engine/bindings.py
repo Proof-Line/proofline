@@ -15,8 +15,8 @@ from proofline.config.documents import Rows, inherit_rows, read_table, table
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
-    from proofline.host.ir import BoundTarget
     from proofline.hardware.formats import NumericFormat
+    from proofline.host.ir import BoundTarget
 
 Table: TypeAlias = Mapping[str, Any]
 ProgramSource: TypeAlias = Table | str | Path | None
@@ -113,34 +113,14 @@ class Environment:
 
     @property
     def explicit(self) -> bool:
-        return any(v is not None for v in (self.constraints, self.num_gpus, self.hourly_usd, self.project))
-
-
-
-def _fields(target: BoundTarget, precision: NumericFormat) -> dict[str, float]:
-    # Rates are per device. The model, not the kernel, decides which resources
-    # scale with replicas and whether the link becomes a bottleneck.
-    gpu = target.gpu
-    return {
-        "devices": float(target.count),
-        "peak_flops": gpu.peak_flops(precision.name),
-        "bandwidth": gpu.BW,
-        "tau_graph": gpu.tau_graph,
-        "tau_eager": gpu.eager_tau,
-        "element_bytes": precision.storage_bytes,
-        "activation_bytes": precision.activation_bytes,
-        "vram_bytes": gpu.vram_bytes(),
-        "usable_vram_bytes": gpu.usable_vram_bytes(),
-        "sram_bytes": gpu.sram_bytes,
-        "sm_sram_bytes": gpu.sm_sram_bytes,
-        "sm_count": float(gpu.sm_count),
-        "host_bandwidth": gpu.host_bw_gbs * 1e9,
-        "interconnect_bandwidth": gpu.interconnect_bw_gbs * 1e9,
-        "hourly_usd": target.hourly_usd,
-    }
+        return any(
+            v is not None
+            for v in (self.constraints, self.num_gpus, self.hourly_usd, self.project)
+        )
 
 
 def _machines(data: Table, environment: Environment) -> Samples:
+    from proofline._native.semantic_cost import machine_fields
     from proofline.hardware.formats import format_spec
     from proofline.host.ir import physical
 
@@ -158,7 +138,8 @@ def _machines(data: Table, environment: Environment) -> Samples:
     for name in devices:
         try:
             with physical(
-                environment.constraints or name, num_gpus=environment.num_gpus,
+                environment.constraints or name,
+                num_gpus=environment.num_gpus,
                 hourly_usd=environment.hourly_usd,
             ) as target:
                 if environment.explicit:
@@ -166,11 +147,22 @@ def _machines(data: Table, environment: Environment) -> Samples:
                 for dtype in dtypes:
                     precision: NumericFormat | None = format_spec(dtype)
                     if precision is None:
-                        raise ConfigError(f"program.dtype: unknown numeric format {dtype!r}")
-                    fields = _fields(target, precision)
-                    if environment.project is not None:
-                        fields.update(environment.project(target, precision))
-                    contexts.append(MachineSample(name, precision.name, tuple(fields.values())))
+                        raise ConfigError(
+                            f"program.dtype: unknown numeric format {dtype!r}"
+                        )
+                    fields = (
+                        environment.project(target, precision)
+                        if environment.project is not None
+                        else machine_fields(
+                            target.constraints,
+                            target.count,
+                            target.hourly_usd,
+                            precision.name,
+                        )
+                    )
+                    contexts.append(
+                        MachineSample(name, precision.name, tuple(fields.values()))
+                    )
         except (KeyError, ValueError, OSError) as exc:
             raise ConfigError(f"program.device {name!r}: {exc}") from exc
     return Samples(tuple(fields), tuple(contexts), revisions=tuple(revisions.items()))
@@ -216,5 +208,9 @@ def contexts(data: Table, environment: Environment = Environment()) -> Samples:
             )
         values[name] = tuple(_number(row[k], f"{path}.{k}") for k in fields)
     return Samples(
-        hardware.machine_fields, hardware.machines, fields, tuple(values.items()), hardware.revisions
+        hardware.machine_fields,
+        hardware.machines,
+        fields,
+        tuple(values.items()),
+        hardware.revisions,
     )

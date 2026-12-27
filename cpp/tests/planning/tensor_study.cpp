@@ -39,6 +39,36 @@ main() {
     assert(!answer.launch && answer.kind == s::Kind::Tensor);
     assert(answer.recommendation.primary.meets_slo());
 
+    // Integer inputs use fixed storage. The peak moves from the embedding
+    // lookup to the ReLU as activation precision increases.
+    Function lookup{.symbol = "lookup", .parameters = {"ids"}, .blocks = {{0, 0, "entry"}}};
+    lookup.terms = {
+        {.id = 0,
+         .op = "argument",
+         .type = {Shape{"B", "T"}, "int64"},
+         .attributes = {{"name", "ids"}}},
+        {.id = 1,
+         .op = "parameter",
+         .type = {Shape{"256", "3"}, "fp32"},
+         .attributes = {{"name", "table"}}},
+        {.id = 2, .op = "embedding", .inputs = {0, 1}},
+        {.id = 3, .op = "relu", .inputs = {2}}
+    };
+    lookup.outputs = {3};
+    const performance::TensorProgram table(link_program(Program{.functions = {lookup}}));
+    const auto reads = table.demand({{"B", 2}, {"T", 16}});
+    assert(reads.weight_reads == 32 * 3 && reads.parameters == 256 * 3);
+    assert(reads.traffic_bytes(.75, 2.) == 32 * (8. + 3 * .75 + 9 * 2));
+    assert(reads.peak_bytes(2.) == 32 * (8 + 3 * 2));
+    assert(reads.peak_bytes(4.) == 32 * 6 * 4);
+    const d::Scenario uncached{16, 0, 0., 1000, 50, inference::Routing::Independent};
+    const d::TensorStudy indexed(table, uncached, policy);
+    auto packed = d::builtin_offer("h100", "w4a16", 1);
+    packed.usable_bytes = 256 * 3 * packed.precision.weight_bytes + 32 * (8 + 3 * 2);
+    assert(indexed.assess(packed).max_batch == 2);
+    packed.usable_bytes -= 1;
+    assert(indexed.assess(packed).max_batch == 1);
+
     // Recomputing a full attention context crosses dispatch, memory, then
     // compute limits. Check the optimized interval sum against actual steps
     // on either side of the boundaries for both even and odd lengths.

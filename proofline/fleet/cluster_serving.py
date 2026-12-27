@@ -350,10 +350,14 @@ def analyze_cluster_inference(
         prompt: float = float(_strict_int(prompt_len_mean, "prompt_len_mean", min_val=1))
         generation: float = float(_strict_int(gen_len_mean, "gen_len_mean", min_val=1))
     else:
-        if not request_mix:
-            raise ValueError("request_mix must be non-empty when provided")
+        if not isinstance(request_mix, Sequence) or not request_mix:
+            raise ValueError("request_mix must be a non-empty array of request buckets")
         prompt = generation = 0.0
         for idx, bucket in enumerate(request_mix):
+            if not isinstance(bucket, Mapping):
+                raise TypeError(f"request_mix[{idx}] must be an object")
+            if "prompt_len" not in bucket or "gen_len" not in bucket:
+                raise ValueError(f"request_mix[{idx}] requires prompt_len and gen_len")
             buckets.append(
                 (
                     _strict_float(

@@ -25,7 +25,7 @@ struct Nest {
     std::vector<double> atoms, limits;
     double compulsory_words{}, iterations{1.}, total_work{1.};
 
-    explicit Nest(const Problem& input)
+    Nest(const Problem& input, double activation_bytes, std::span<const double> operand_bytes)
         : problem(input) {
         if (input.operands.empty())
             throw std::invalid_argument("Empty contraction");
@@ -55,17 +55,26 @@ struct Nest {
                 throw std::invalid_argument("Unknown or duplicate output dimension");
         if (axes.size() > problem.output.size())
             total_work *= 2;
-        for (const auto& operand : problem.operands)
-            project(operand);
+        if (!operand_bytes.empty() && operand_bytes.size() != problem.operands.size())
+            throw std::invalid_argument("Expected one width per HBL operand");
+        for (const auto& operand : problem.operands) {
+            // Express every projection's footprint in activation words so
+            // dual capacities, atomic vectors and tile hints use one unit.
+            const double weight =
+                operand_bytes.empty() ? 1. : operand_bytes[atoms.size()] / activation_bytes;
+            if (!(weight > 0 && std::isfinite(weight)))
+                throw std::invalid_argument("Invalid HBL operand width");
+            project(operand, weight);
+        }
         if (!problem.output.empty())
             project(problem.output);
     }
 
     void
-    project(const std::string& subscript) {
+    project(const std::string& subscript, double weight = 1.) {
         // A diagonal still occupies its rectangular backing tensor. Each
         // index, however, constrains the projection only once.
-        double words = 1, atomic = 1;
+        double words = weight, atomic = weight;
         for (char axis : subscript)
             words *= problem.dimensions.at(axis);
         for (char axis : axes)
@@ -143,13 +152,24 @@ struct Nest {
 
 Study
 evaluate(const Problem& input, const Target& target, const Search& search, const Price& price) {
-    const Nest nest(input);
+    return evaluate(input, target, search, price, {});
+}
+
+Study
+evaluate(
+    const Problem& input,
+    const Target& target,
+    const Search& search,
+    const Price& price,
+    std::span<const double> operand_bytes
+) {
     const auto& machine = target.machine;
     if (!(machine.element_bytes > 0
           && machine.throughput > 0
           && machine.bandwidth > 0
           && machine.step_seconds >= 0))
         throw std::invalid_argument("Invalid HBL target");
+    const Nest nest(input, machine.element_bytes, operand_bytes);
     const auto axes = nest.free.size();
     const auto rows = nest.projections.size();
     Study result{};
@@ -203,12 +223,13 @@ evaluate(const Problem& input, const Target& target, const Search& search, const
                      : bound.memory == bound.seconds ? Binding::Memory
                                                      : Binding::Compute;
     if (search.exact_operand_limit)
-        result.paths = discovery::contract(
+        result.paths = discovery::contract_with_widths(
             input.operands,
             input.output,
             input.dimensions,
             machine,
-            input.operands.size() <= *search.exact_operand_limit
+            input.operands.size() <= *search.exact_operand_limit,
+            operand_bytes
         );
     return result;
 }

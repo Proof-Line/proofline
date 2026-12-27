@@ -55,15 +55,31 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
 
     pair = wire_pair(args)
     dtype_s = _req_nonempty_str(args, "dtype", policy["dtype"])
-    seed_raw = _req_strict_int(args, "seed", policy["seed"], min_val=0, max_val=(2**63 - 1))
+    seed_raw = _req_strict_int(
+        args, "seed", policy["seed"], min_val=0, max_val=(2**63 - 1)
+    )
     eval_m = _req_strict_bool(args, "eval_mode", True)
-    rtol_v = _req_strict_float(args, "rtol", 0.0, min_val=0.0) if "rtol" in args else None
-    atol_v = _req_strict_float(args, "atol", 0.0, min_val=0.0) if "atol" in args else None
+    rtol_v = (
+        _req_strict_float(args, "rtol", 0.0, min_val=0.0) if "rtol" in args else None
+    )
+    atol_v = (
+        _req_strict_float(args, "atol", 0.0, min_val=0.0) if "atol" in args else None
+    )
     backend_v = _opt_backend(args)
     ptx_e = _opt_raw_str(args, "ptx_source")
     if pair is not None:
         from proofline.experiments.semantic import locate_error_ir
-        return locate_error_ir(**pair,dtype=dtype_s,backend=backend_v,seed=seed_raw,eval_mode=eval_m,rtol=rtol_v,atol=atol_v,ptx_source=ptx_e)
+
+        return locate_error_ir(
+            **pair,
+            dtype=dtype_s,
+            backend=backend_v,
+            seed=seed_raw,
+            eval_mode=eval_m,
+            rtol=rtol_v,
+            atol=atol_v,
+            ptx_source=ptx_e,
+        )
     base_spec = _req_nonempty_str(args, "baseline")
     cand_spec = _req_nonempty_str(args, "candidate")
     inp_s = _req_nonempty_str(args, "input_spec")

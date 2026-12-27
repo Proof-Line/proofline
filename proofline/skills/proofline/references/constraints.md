@@ -14,7 +14,8 @@ proofline schedule gemm --constraints build/target.json \
 With a configured target, run `proofline --config lab.toml constraints --gpu lab_h100`
 to inspect the effective limits; add `-o FILE` to pin them. A saved environment
 includes the resolved rates, ISA, allocation rules and memory facts.
-It can be used after removing the original overlay.
+It can be used after removing the original overlay. For a self-contained
+example with both model and machine files see `proofline skill paired`.
 
 Compare `constraint_revision` with the saved revision. The device supplies
 the allocation limits. The search policy, workload and optimization

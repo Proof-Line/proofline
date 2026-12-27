@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline._compat import preserve_record_paths
@@ -13,8 +14,8 @@ from proofline.host.analysis import Report, _parse_gpu_spec
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
-    from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
     from proofline.host.ir import SemanticInput
+    from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
     from proofline.serving.models import LLMConfig
 
 
@@ -27,7 +28,7 @@ class FitRequest:
     quant: str
     ttft_slo_ms: float
     tpot_slo_ms: float
-    prefix_cache_hit_rate: float
+    prefix_cache_hit_rate: float | None
     compare_gpus: Sequence[str | GPU | FitTarget | ConstraintIR] | None
     sweep: str | None = None
     online: bool = False
@@ -43,6 +44,7 @@ class FitRequest:
     members: LinkFacts | None = None
     bindings: LinkFacts | None = None
     model_ref: str | None = None
+    context_len: int | None = None
 
     def __setstate__(self, state: list[Any]) -> None:
         # Frozen slots are pickled positionally. Older requests end at
@@ -98,6 +100,7 @@ def fit(request: FitRequest) -> ServingPlan:
     from proofline._utils import strict_float, strict_int
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU, DeviceSelection
+    from proofline.host.ir import SemanticInput
     from proofline.presentation.launch import render_launch
     from proofline.serving.deployment import Offer, Study, prepare_study
     from proofline.serving.economics import report, sweep_report
@@ -105,22 +108,25 @@ def fit(request: FitRequest) -> ServingPlan:
     from proofline.serving.launch import plan_launch
     from proofline.serving.quantization import LLMQuantSpec
 
-    from collections.abc import Mapping
-    from pathlib import Path
-    from proofline.host.ir import SemanticInput
-
     subject: SemanticInput | None = None
     cfg: serving_ir.Model
     if isinstance(request.target, (SemanticInput, Path, Mapping)):
-        subject = SemanticInput.coerce(request.target)
-        if request.entry or request.inputs or request.members or request.bindings:
-            subject = subject.bind(entry=request.entry or None, inputs=request.inputs,
-                                   members=request.members, bindings=request.bindings)
+        subject = SemanticInput.coerce(
+            request.target,
+            entry=request.entry or None,
+            inputs=request.inputs,
+            members=request.members,
+            bindings=request.bindings,
+        )
         cfg = subject.model
     else:
         cfg = resolve_serving_model(
-            request.target, online=request.online, entry=request.entry,
-            inputs=request.inputs, members=request.members, bindings=request.bindings,
+            request.target,
+            online=request.online,
+            entry=request.entry,
+            inputs=request.inputs,
+            members=request.members,
+            bindings=request.bindings,
         )
     gpu: GPU
     count: int
@@ -158,6 +164,7 @@ def fit(request: FitRequest) -> ServingPlan:
     study: Study = prepare_study(
         cfg,
         prompt_len=request.prompt_len,
+        context_len=request.context_len,
         gen_len=request.gen_len,
         ttft_slo_ms=request.ttft_slo_ms,
         tpot_slo_ms=request.tpot_slo_ms,
@@ -183,15 +190,39 @@ def fit(request: FitRequest) -> ServingPlan:
         or any(isinstance(item, (ConstraintIR, FitTarget)) for item in compare)
     )
 
+    # A serving sweep varies placement and precision over one request.
+    # A fixed tensor program may require a batch larger than one even for
+    # the reference probe. Preserve that input when comparing with solve.
+    identity: dict[str, str] = {}
+    if subject is not None:
+        identity = {
+            "semantic_revision": subject.revision,
+            "binding_revision": subject.binding_revision,
+            "workload_revision": subject.workload_revision(
+                batch_size=study.request.probe_batch
+                if isinstance(study.request, deployment.TensorStudy)
+                else 1,
+                prompt_len=study.request.new_tokens,
+                context_len=study.scenario.prompt,
+                **(
+                    {"gen_len": study.scenario.generated}
+                    if cfg.kind != "tensor" or study.scenario.generated
+                    else {}
+                ),
+            ),
+        }
+
     def describe(offer: Offer, outcome: deployment.Outcome) -> Report:
         row: Report = report(study, offer, outcome)
+        if request.context_len is not None:
+            row.update(prompt_len=request.prompt_len, context_len=request.context_len)
+            if cfg.kind != "tensor":
+                row["prefix_cached_tokens"] = request.context_len - request.prompt_len
         if explicit_ir:
             row.update(
                 semantic_kind=cfg.kind, constraint_revision=offer.constraint_revision
             )
-            if subject is not None:
-                row["semantic_revision"] = subject.revision
-                row["binding_revision"] = subject.binding_revision
+            row.update(identity)
             if cfg.kind != "tensor":
                 row["geometry"] = cfg.geometry
         return row

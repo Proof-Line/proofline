@@ -324,7 +324,7 @@ evaluate_layout(
 }
 
 [[nodiscard]] std::pair<Count, Count>
-prompt_split(const Scenario& scenario, Policy& policy) {
+prompt_split(const Scenario& scenario, Policy& policy, std::optional<Count> new_tokens) {
     if (!scenario.prompt)
         throw std::invalid_argument("prompt must be positive");
     if (!(policy.batch_growth > 1 && std::isfinite(policy.batch_growth)))
@@ -337,6 +337,13 @@ prompt_split(const Scenario& scenario, Policy& policy) {
     if (!allowed.empty() && !allowed.front())
         throw std::invalid_argument("tp_degrees must be positive");
 
+    if (new_tokens) {
+        if (!*new_tokens)
+            throw std::invalid_argument("new_tokens must be positive");
+        // Tensor programs can have more queries than keys. Only a decoder
+        // requires its full context to include every new token.
+        return {scenario.prompt > *new_tokens ? scenario.prompt - *new_tokens : 0, *new_tokens};
+    }
     const double hit = std::max(0., std::min(policy.prefix_hit_cap, scenario.prefix_hit));
     const auto tokens = [&](double ratio) -> Count {
         const double result = round_scaled(scenario.prompt * ratio, 1);
@@ -353,11 +360,22 @@ Study::Study(
     Scenario scenario,
     Policy policy
 )
+    : Study(model, costs, scenario, std::move(policy), std::nullopt) {}
+
+Study::Study(
+    inference::Architecture model,
+    inference::Coefficients costs,
+    Scenario scenario,
+    Policy policy,
+    std::optional<Count> new_tokens
+)
     : model_(model),
       costs_(costs),
       scenario_(scenario),
       policy_(std::move(policy)) {
-    const auto [cached, uncached] = prompt_split(scenario_, policy_);
+    if (new_tokens && *new_tokens > scenario_.prompt)
+        throw std::invalid_argument("decoder context must include all new tokens");
+    const auto [cached, uncached] = prompt_split(scenario_, policy_, new_tokens);
     request_ = {scenario_.prompt, scenario_.generated, cached, 0, scenario_.routing};
     prefill_tokens_ = uncached;
 }
@@ -404,11 +422,19 @@ Study::assess(const Offer& offer) const {
 }
 
 TensorStudy::TensorStudy(performance::TensorProgram program, Scenario scenario, Policy policy)
+    : TensorStudy(std::move(program), scenario, std::move(policy), std::nullopt) {}
+
+TensorStudy::TensorStudy(
+    performance::TensorProgram program,
+    Scenario scenario,
+    Policy policy,
+    std::optional<Count> new_tokens
+)
     : program_(std::move(program)),
       scenario_(scenario),
       policy_(std::move(policy)),
-      tokens_(prompt_split(scenario_, policy_).second),
-      context_growth_(program_.growth("S")) {
+      tokens_(prompt_split(scenario_, policy_, new_tokens).second),
+      context_growth_(program_.decode_growth()) {
     if (scenario.generated > std::numeric_limits<Count>::max() - scenario.prompt)
         throw std::overflow_error("prompt + generated context exceeds the position range");
     for (const auto* axis : {"B", "T", "S"})
@@ -432,9 +458,9 @@ TensorStudy::assess(const Offer& offer) const {
     layout.degree = 1;
     layout.replicas = offer.devices;
     layout.fleet_hourly_usd = budget.hourly_usd;
-    const performance::TensorWork work = prefill();
+    const performance::TensorDemand work = prompt_demand(probe_batch());
     layout.weights_bytes = work.parameters * offer.precision.weight_bytes
-                           + work.buffers * offer.precision.activation_bytes;
+                           + work.buffer_bytes(offer.precision.activation_bytes);
     layout.max_batch = capacity(offer, layout.weights_bytes);
     layout.fits_vram = layout.max_batch > 0;
     if (layout.fits_vram)

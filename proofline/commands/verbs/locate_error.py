@@ -30,8 +30,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         description="Localize which layer/operator and root cause (precision vs formula bug vs race) drives numerical error.",
         allow_abbrev=False,
     )
-    p.add_argument("baseline", type=_parse_cli_nonempty_str, help="Baseline PyTorch model/callable spec")
-    p.add_argument("candidate", type=_parse_cli_nonempty_str, help="Candidate PyTorch model/callable spec")
+    p.add_argument(
+        "baseline",
+        type=_parse_cli_nonempty_str,
+        help="Baseline PyTorch model/callable spec",
+    )
+    p.add_argument(
+        "candidate",
+        type=_parse_cli_nonempty_str,
+        help="Candidate PyTorch model/callable spec",
+    )
     add_pair(p)
     p.add_argument("--dtype", setting="dtype")
     p.add_argument("--backend", type=_parse_cli_backend_arg, default=None)
@@ -61,10 +69,28 @@ def _cmd_locate_error(argv: list[str]) -> None:
     rep: dict[str, Any]
     if pair is not None:
         from proofline.experiments.semantic import locate_error_ir
-        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-            rep = locate_error_ir(**pair,dtype=a.dtype,backend=a.backend,seed=a.seed,eval_mode=not a.train,rtol=a.rtol,atol=a.atol,ptx_source=a.ptx)
+
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if a.json
+            else contextlib.nullcontext()
+        ):
+            rep = locate_error_ir(
+                **pair,
+                dtype=a.dtype,
+                backend=a.backend,
+                seed=a.seed,
+                eval_mode=not a.train,
+                rtol=a.rtol,
+                atol=a.atol,
+                ptx_source=a.ptx,
+            )
     else:
-        with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
+        with (
+            contextlib.redirect_stdout(sys.stderr)
+            if a.json
+            else contextlib.nullcontext()
+        ):
             with _isolated_rng_context_for_autoloop(a.seed):
                 inp: Any = parse_input_spec(a.input, default_dtype=a.dtype)
                 _seed_all_rngs_for_init(a.seed)

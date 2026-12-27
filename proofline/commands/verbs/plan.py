@@ -8,25 +8,31 @@ import json
 import sys
 from typing import Any
 
-from proofline.commands.options import CommandParser, add_ir_input, add_physical_target, ir_input
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
 from proofline.config import effective_settings
 from proofline.host.analysis import _suppress_faketensor_logs
 from proofline.host.ir import SemanticInput
-from proofline.host.planning import MODES, PlanRequest
+from proofline.host.planning import MODES, PARALLEL_PHASES, PlanRequest
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
+    from proofline.commands.models import _parse_parallel_strategy
+    from proofline.commands.verbs.constraints import _environment
+
     p: CommandParser = CommandParser(
         section="plan",
         prog="proofline plan",
         description="Plan full training saturation, LoRA/QLoRA, GRPO post-training, Diffusion, or multi-GPU parallelism.",
     )
     p.add_argument("target", help="Model spec, LLM preset / HF config.json or saved Semantic IR (--from ir)")
-    p.add_argument(
-        "--mode", choices=MODES, setting="mode"
-    )
+    p.add_argument("--mode", choices=MODES, setting="mode")
     add_ir_input(p)
-    add_physical_target(p, default=effective_settings("plan")["gpu"])
+    add_physical_target(p, loader=_environment, default=effective_settings("plan")["gpu"])
     p.add_argument("--dtype", setting="dtype")
     p.add_argument(
         "--base-quant",
@@ -40,17 +46,41 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="LoRA rank (positive for --mode lora, optional for --mode grpo)",
     )
     p.add_argument(
-        "--batch-size", type=int, default=None, help="Batch B, global batch for parallel, prompts per batch for GRPO"
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Batch B, global batch for parallel, prompts per batch for GRPO",
     )
-    p.add_argument(
-        "--seq-len", type=int, default=None, help="Sequence length T (splits prompt/gen for GRPO)"
-    )
-    p.add_argument("--prompt-len", type=int, default=None, help="Prompt length for --mode grpo")
-    p.add_argument("--gen-len", type=int, default=None, help="Generation length for --mode grpo")
+    p.add_argument("--seq-len", type=int, default=None, help="Sequence length T (splits prompt/gen for GRPO)")
+    p.add_argument("--prompt-len", type=int, default=None, help="Prompt length or tensor token extent T")
+    p.add_argument("--gen-len", type=int, default=None, help="Generation length for GRPO or parallel decoder")
+    p.add_argument("--context-len", type=int, help="Tensor context extent S (default T)")
     p.add_argument("--group-size", type=int, default=None, help="GRPO group size for --mode grpo")
+    p.add_argument("--grad-accum-steps", type=int, help="Gradient accumulation for train and LoRA")
+    p.add_argument("--vram-reserve-gib", type=float, help="Per-GPU reserve for train, LoRA and GRPO")
+    p.add_argument(
+        "--lock-batch-size",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep the training batch fixed and consider concurrent jobs",
+    )
     p.add_argument("--steps", type=int, default=None, help="Denoising steps for --mode diffusion")
     p.add_argument(
-        "--world-size", "--num-gpus", type=int, default=None, help="Cluster GPU count (>= 1) for --mode grpo|parallel"
+        "--world-size",
+        "--num-gpus",
+        type=int,
+        default=None,
+        help="Cluster GPU count (>= 1) for --mode grpo|parallel",
+    )
+    p.add_argument(
+        "--strategy",
+        type=_parse_parallel_strategy,
+        help="Fixed layout for parallel, e.g. dp=2,tp=2,microbatches=3; omit to search",
+    )
+    p.add_argument(
+        "--phase",
+        choices=PARALLEL_PHASES,
+        help="Parallel workload (defaults: train for tensors, both for decoders)",
     )
     p.add_argument("--train", action="store_true", help="plan in training mode for --mode fuse")
     p.add_argument(
@@ -82,18 +112,44 @@ def _cmd_plan(argv: list[str]) -> None:
     sample: str | None = None
     if a.frontend == "original" and a.inputs:
         if len(a.inputs) > 1:
-            raise ValueError("Use one --input specification for a PyTorch module or --from ir for named inputs")
+            raise ValueError(
+                "Use one --input specification for a PyTorch module or --from ir for named inputs"
+            )
         sample, a.inputs = a.inputs[0], None
     subject: SemanticInput | None = ir_input(a, a.target)
     request: PlanRequest = PlanRequest(
-        mode=a.mode, target=subject or a.target, gpu=a.constraints or a.gpu, dtype=a.dtype,
-        input_spec=sample, base_quant=a.base_quant, lora_rank=a.lora_rank, world_size=a.world_size,
-        group_size=a.group_size, batch_size=a.batch_size, seq_len=a.seq_len, prompt_len=a.prompt_len,
-        gen_len=a.gen_len, steps=a.steps, online=a.online, train=a.train, backward=a.backward,
-        recompute=a.recompute, mem_budget_mb=a.mem_budget_mb, max_regs=a.max_regs,
+        mode=a.mode,
+        target=subject or a.target,
+        gpu=a.constraints or a.gpu,
+        dtype=a.dtype,
+        input_spec=sample,
+        base_quant=a.base_quant,
+        lora_rank=a.lora_rank,
+        world_size=a.world_size,
+        strategy=a.strategy,
+        phase=a.phase,
+        group_size=a.group_size,
+        batch_size=a.batch_size,
+        seq_len=a.seq_len,
+        prompt_len=a.prompt_len,
+        context_len=a.context_len,
+        gen_len=a.gen_len,
+        steps=a.steps,
+        online=a.online,
+        train=a.train,
+        backward=a.backward,
+        grad_accum_steps=a.grad_accum_steps,
+        vram_reserve_gib=a.vram_reserve_gib,
+        lock_batch_size=a.lock_batch_size,
+        recompute=a.recompute,
+        mem_budget_mb=a.mem_budget_mb,
+        max_regs=a.max_regs,
         emit_tensorlean=a.emit_tensorlean,
     )
-    with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext(), _suppress_faketensor_logs():
+    with (
+        contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext(),
+        _suppress_faketensor_logs(),
+    ):
         rep: dict[str, Any] = request.execute()
     if a.mode == "fuse":
         from proofline.commands.verbs.blueprint import _render_blueprint
@@ -139,6 +195,12 @@ def _cmd_plan(argv: list[str]) -> None:
             f"per_step={rep['T_per_step_stage_ms']:.2f} ms | binding={rep['step_binding']}"
         )
     elif a.mode == "parallel":
-        _print_distributed_summary(subject.name if subject else a.target, rep, is_recommend=True)
+        name: str = subject.name if subject else a.target
+        if "TTFT_ms" in rep:
+            from proofline.commands.summaries import print_distributed_llm
+
+            print_distributed_llm(name, rep["device"], rep)
+        else:
+            _print_distributed_summary(name, rep, is_recommend=a.strategy is None)
     else:
         _print_train_saturation_summary(subject.name if subject else a.target, rep)

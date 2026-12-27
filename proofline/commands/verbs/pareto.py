@@ -8,8 +8,12 @@ import json
 import sys
 from typing import Any
 
-from proofline.commands.options import CommandParser, add_ir_input, add_physical_target, ir_input
-from proofline.config import effective_settings
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
     _parse_cli_float_bounds,
@@ -19,6 +23,7 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_pos_int,
     _parse_cli_seed_arg,
 )
+from proofline.config import effective_settings
 
 # User-visible option, domain field, help. The solver owns shape defaults.
 DIMENSIONS: tuple[tuple[str, str, str], ...] = (
@@ -70,6 +75,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_op.add_argument("--region", help="Linked operation id, full name, or unique operator")
     for flag, parameter, hint in DIMENSIONS:
         p_op.add_argument(flag, dest=parameter, type=_parse_cli_pos_int, help=hint)
+    p_op.add_argument("--causal-alignment", choices=("top_left", "bottom_right"))
+    p_op.add_argument("--window-size", type=_parse_cli_pos_int, help="Visible causal keys per query")
     p_op.add_argument("--causal", action=argparse.BooleanOptionalAction, help="Apply a causal attention mask")
     p_op.add_argument(
         "--use-cuda-graph", action=argparse.BooleanOptionalAction, help="Model CUDA Graph launch costs"
@@ -176,7 +183,6 @@ def _cmd_pareto(argv: list[str]) -> None:
         format_pareto_report,
         solve_mixed_precision_pareto,
     )
-
     from proofline.discovery.precision_ir import pareto_ir
 
     op: bool = a.pareto_action == "op"
@@ -197,7 +203,7 @@ def _cmd_pareto(argv: list[str]) -> None:
     with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
         if op:
             options.update({name: dim for _, name, _ in DIMENSIONS if (dim := getattr(a, name)) is not None})
-            for name in ("causal", "use_cuda_graph"):
+            for name in ("causal", "causal_alignment", "window_size", "use_cuda_graph"):
                 if getattr(a, name) is not None:
                     options[name] = getattr(a, name)
             options.update(

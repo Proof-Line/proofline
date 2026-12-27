@@ -92,9 +92,7 @@ def test_linked_source_prices_the_same_decoder(tmp_path: Path, depth: int) -> No
     assert linked.slo["batch_sweep"] == reference.slo["batch_sweep"]
     assert linked.slo["colocated_best"] == reference.slo["colocated_best"]
     assert linked.sweep == reference.sweep
-    inferred: ServingPlan = engine.fit(
-        image, entry="Text", bindings={"depth": depth}, **query
-    )
+    inferred: ServingPlan = engine.fit(image, entry="Text", bindings={"depth": depth}, **query)
     assert inferred.slo == linked.slo
 
 
@@ -114,8 +112,7 @@ def test_decoder_projection_requires_a_complete_execution(tmp_path: Path) -> Non
 
     evaluation: dict[str, Any] = compile_branch("self.training")
     assert (
-        engine.fit(evaluation, entry="Text", inputs=inputs).slo["semantic_kind"]
-        == "source_decoder"
+        engine.fit(evaluation, entry="Text", inputs=inputs).slo["semantic_kind"] == "source_decoder"
     )
     dynamic: dict[str, Any] = compile_branch("x.sum() > 0")
     with pytest.raises(ValueError):
@@ -123,3 +120,106 @@ def test_decoder_projection_requires_a_complete_execution(tmp_path: Path) -> Non
     evaluation["program"]["functions"][-1]["attributes"]["trace.scope"] = "prefix"
     with pytest.raises(ValueError, match="partial trace"):
         engine.fit(evaluation, entry="Text", inputs=inputs)
+
+
+def test_inferred_token_input_replays_training_and_parallel_plans(tmp_path: Path) -> None:
+    from proofline import SemanticInput, compile_system
+    from proofline.config import settings
+
+    source: Path = tmp_path / "custom.py"
+    source.write_text(_SOURCE)
+    image: dict[str, Any] = compile_files(source)
+    source.unlink()
+    model: SemanticInput = SemanticInput(image, entry="Text", bindings={"depth": 3})
+    explicit: SemanticInput = model.bind(inputs={"ids": {"shape": ["B", "T"], "dtype": "int64"}})
+    engine: Engine = Engine(compile_system("h100"), dtype="bf16")
+    train: dict[str, Any] = engine.plan(model, mode="train", batch_size=2)
+    assert train["external_input_bytes"] == 2 * settings("serving")["prompt_len"] * 8
+    assert train["parameter_elements"] == 32768 * 512 + 3 * (2 * 512 * (512 + 128) + 3 * 512 * 1536)
+    for query in (
+        {"mode": "train", "batch_size": 2},
+        {"mode": "parallel", "phase": "train", "batch_size": 8, "seq_len": 64, "world_size": 4},
+        {"mode": "parallel", "phase": "decode", "batch_size": 4, "strategy": {"tp": 2}},
+        {"mode": "lora", "base_quant": "w4a16"},
+        {"mode": "grpo", "world_size": 2},
+    ):
+        assert engine.plan(model, **query) == engine.plan(explicit, **query)
+
+
+def test_linked_source_cached_prompt_advice_and_certificate(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    pytest.importorskip("z3")
+    from proofline import SemanticInput
+    from proofline.cli import main
+    from proofline.commands.mcp.registry import dispatch
+
+    source: Path = tmp_path / "custom.py"
+    source.write_text(_SOURCE)
+    image: dict[str, Any] = compile_files(source)
+    source.unlink()
+    model: SemanticInput = SemanticInput(image, entry="Text", bindings={"depth": 1})
+    engine: Engine = Engine(compile_constraints("h100"), dtype="bf16")
+    axes: dict[str, int] = {"batch_size": 2, "prompt_len": 1, "context_len": 4096}
+    checked = engine.check(
+        model, as_decoder=True, quant="bf16", gen_len=7, advise=True, formal_z3=True, **axes
+    )
+    path: Path = tmp_path / "source.json"
+    path.write_text(json.dumps(image))
+    main(
+        [
+            "check",
+            "--from",
+            "ir",
+            str(path),
+            "--entry",
+            "Text",
+            "--bind",
+            "depth=1",
+            "--as-decoder",
+            "--gpu",
+            "h100",
+            "--dtype",
+            "bf16",
+            "--quant",
+            "bf16",
+            "--batch-size",
+            "2",
+            "--prompt-len",
+            "1",
+            "--context-len",
+            "4096",
+            "--gen-len",
+            "7",
+            "--json",
+        ]
+    )
+    cli: dict[str, Any] = json.loads(capsys.readouterr().out)
+    for key in ("T_e2e_total_ms", "workload_revision", "prefix_cached_tokens", "semantic_kind"):
+        assert cli[key] == checked.report[key]
+    solved = engine.solve(model, gen_len=7, **axes)
+    metrics: dict[str, float] = solved["rows"][0]["metrics"]
+    assert checked.report["semantic_kind"] == "source_decoder"
+    assert checked.report["workload_revision"] == solved["workload_revision"]
+    assert checked.report["T_e2e_total_ms"] == pytest.approx(metrics["latency_s"] * 1e3)
+    assert checked.report["kv_bytes_per_sequence"] == 2 * 2 * 64 * 2 * (4096 + 7)
+    assert checked.certificate and checked.certificate["proven"]
+    assert checked.advice
+    another = dispatch(
+        "proofline_advise",
+        {
+            **axes,
+            "target": image,
+            "entry": "Text",
+            "bindings": {"depth": 1},
+            "gpu": "h100",
+            "as_decoder": True,
+            "dtype": "bf16",
+            "gen_len": 11,
+        },
+    )
+    for scope in (checked.certificate, checked.advice, another):
+        assert scope["workload_revision"] == model.workload_revision(**axes)
+        assert scope["graph_scope"] == {"phase": "prompt_forward", "dtype": "bf16", **axes}
+        assert scope["workload_revision"] != checked.report["workload_revision"]

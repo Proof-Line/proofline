@@ -66,6 +66,18 @@ main(int argc, char** argv) {
         || paired.constraint_revision != engine.constraints().revision())
         return 10;
 
+    // The installed umbrella header and library must expose the same cost
+    // projection as the Python solver, including cached prefill and decode.
+    const application::serving::Model model(semantic);
+    const application::semantic_cost::Projection projection(model, {1, 128, 16, 512});
+    const application::serving::Target offer{engine.constraints(), 1, 2.8};
+    const performance::ResourceStudy cost(projection.program(offer, "w4a16"));
+    const performance::StudyResult result = cost.solve();
+    if (result.points().feasible != 1
+        || result.points().rows.front().frame.at(result.layout().slot("latency_s").value()) <= 0.
+        || !projection.origins().contains("ir_decode"))
+        return 11;
+
     // Slots: x, one, x+1, relu(x+1), relu(x+1)*x.
     using kernels::Op;
     const kernels::KernelProgram region{

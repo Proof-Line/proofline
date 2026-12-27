@@ -36,6 +36,15 @@ Query ── scope ──► generate correlated parameter ranges
 Query ── goal ───► select, explain or emit one witness
 ```
 
+For a working example see [one model, one machine, many questions](dual-ir.md).
+[SemanticInput](../proofline/host/ir.py) owns the definitions and caches
+linked projections per binding. Both the serving model and the tensor
+graph use the [decoder recognizer](../cpp/src/application/source_decoder.cpp).
+The [native cost projection](../cpp/src/application/semantic_cost.cpp)
+generates an ordinary resource program. The query pins physical facts for
+the lifetime of a call; each arm of a comparison resolves its own vocabulary.
+The [SDK](../proofline/sdk.py), CLI and MCP adapt the same host operations.
+
 **What counts as a physical constraint?** A block can use at most the
 shared memory available to it. Two transfers sharing a link compete for
 one rate. An instruction requires a particular execution capability.

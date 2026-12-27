@@ -246,6 +246,35 @@ def _describe(
     )
 
 
+def enabled_modes(
+    policy: GemmPolicy, split: bool, stream: bool, specialized: bool,
+) -> tuple[str, ...]:
+    """The displayed domain and its certificate use the same policy mask."""
+    allowed: dict[str, bool] = {
+        "data_parallel": True,
+        "split_k_two_stage": split,
+        "stream_k_persistent": stream,
+        "warp_specialized_persistent": specialized,
+    }
+    return tuple(name for name in policy.modes if allowed[name])
+
+
+def resolve_widths(
+    widths: Sequence[float] | None,
+) -> tuple[float, float, float] | None:
+    """Normalize external operands into a hashable search identity."""
+    if widths is None:
+        return None
+    from proofline._utils import strict_float
+
+    if len(widths) != 3:
+        raise ValueError("operand_widths must list left, right and output element bytes")
+    left, right, output = (
+        strict_float(value, "operand_widths", exclusive_min=0.0) for value in widths
+    )
+    return left, right, output
+
+
 def enumerate_gemm(
     m: int,
     n: int,
@@ -263,6 +292,7 @@ def enumerate_gemm(
     top_k: int = 0,
     backend: GemmBackend = "model",
     max_workspace_bytes: int | None = None,
+    operand_widths: tuple[float, float, float] | None = None,
 ) -> Search:
     from proofline._native.gemm_search import GemmRequest
 
@@ -285,7 +315,7 @@ def enumerate_gemm(
         backend,
         max_workspace_bytes,
     )
-    result, bm, bn, witness, audits, info = planner.solve(request)
+    result, bm, bn, witness, audits, info = planner.solve(request, operand_widths)
     info.update(workspace_domain(info["workspace_capacity_bytes"], max_workspace_bytes))
     if backend == "cuda":
         atom = (1, 1, 1)
@@ -315,7 +345,7 @@ def enumerate_gemm(
         batch
         * k
         * n
-        * constraints.profile.storage_bytes(constraints.canonical_format(dtype))
+        * (operand_widths[1] if operand_widths else constraints.profile.storage_bytes(constraints.canonical_format(dtype)))
     )
     for row in rows:
         _describe(
@@ -354,6 +384,6 @@ def enumerate_gemm(
         selected,
         histogram,
         info,
-        partial(planner.inspect, request),
+        partial(planner.inspect, request, operand_widths=operand_widths),
         witness,
     )

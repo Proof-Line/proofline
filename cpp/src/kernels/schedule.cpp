@@ -287,23 +287,22 @@ partition(Count tiles, Count iterations, Count workers) {
 
 namespace gemm {
 Grid
-grid(const Gemm& p, const Machine& machine, const Domain& domain, const Block& block) {
+grid(const Problem& p, const Machine& machine, const Domain& domain, const Block& block) {
     const Count m = ceil_div(p.m, block.m), n = ceil_div(p.n, block.n);
     const double tail =
         (double(p.m) / (double(m) * block.m)) * (double(p.n) / (double(n) * block.n));
     const auto reuse = grouped_reuse(
         m,
         n,
-        block.m * (p.k * p.element_bytes),
-        block.n * (p.k * p.element_bytes),
+        block.m * (p.k * p.bytes.left),
+        block.n * (p.k * p.bytes.right),
         machine.sms,
         p.l2_bytes,
         domain.locality
     );
-    const double reads =
-        p.batch * (n * (double(p.m) * p.k) + m * (double(p.k) * p.n)) * p.element_bytes;
-    const double a = double(p.batch) * p.m * p.k * p.element_bytes;
-    const double b = double(p.batch) * p.k * p.n * p.element_bytes;
+    const double a = double(p.batch) * p.m * p.k * p.bytes.left;
+    const double b = double(p.batch) * p.k * p.n * p.bytes.right;
+    const double reads = n * a + m * b;
     return {
         multiply(multiply(m, n), p.batch),
         tail,
@@ -314,7 +313,7 @@ grid(const Gemm& p, const Machine& machine, const Domain& domain, const Block& b
 }
 
 Count
-register_demand(const Tile& t, const Machine& machine, const Domain& d, const Gemm& p) {
+register_demand(const Tile& t, const Machine& machine, const Domain& d, const Problem& p) {
     const bool specialized = t.strategy.kind == Kind::specialized;
     const RegisterCosts& costs = d.registers;
     if (p.has_tmem) {
@@ -325,12 +324,8 @@ register_demand(const Tile& t, const Machine& machine, const Domain& d, const Ge
                     : t.strategy.warps;
     const double threads = double(consumers) * machine.limits.warp_size;
     const double accumulator = std::ceil((double(t.m) * t.n) / threads);
-    const double fragment = std::ceil(
-        (double(t.m) + t.n)
-        * std::min(t.k, costs.fragment_k)
-        * p.element_bytes
-        / (threads * sizeof(float))
-    );
+    const double fragment =
+        std::ceil(p.panel(t.m, t.n) * std::min(t.k, costs.fragment_k) / (threads * sizeof(float)));
     const double demand = accumulator + fragment + (specialized ? costs.specialized : costs.base);
     if (!(demand > 0 && demand < double(std::numeric_limits<Count>::max()))) {
         throw std::overflow_error("register estimate exceeds the representable range");
@@ -377,7 +372,7 @@ struct Work {
 
 Work
 stage_work(
-    const Gemm& p,
+    const Problem& p,
     const Machine& machine,
     const Domain& d,
     const Grid& g,
@@ -399,7 +394,7 @@ stage_work(
             ? (double(g.ctas) * iterations) / (split_cost(waves, steps) * machine.sms)
             : (double(ctas) / (double(waves) * machine.sms)) * balance;
     const double outputs = double(p.batch) * p.m * p.n;
-    const double c = outputs * p.element_bytes;
+    const double c = outputs * p.bytes.output;
     const double partials =
         stream ? double(parts.partials) * t.m * t.n : (split ? sk * outputs : 0.0);
     const double workspace = partials * sizeof(float);
@@ -433,8 +428,8 @@ stage_work(
 std::optional<Candidate>
 score(
     Search& out,
-    const Gemm& p,
-    const Gemm& allocation,
+    const Problem& p,
+    const Problem& allocation,
     const Machine& m,
     const Domain& d,
     const Block& b,
@@ -453,10 +448,7 @@ score(
     }
     const Count regs = register_demand(tile, m, d, allocation);
     const Count threads = multiply(s.warps, m.limits.warp_size);
-    const double smem = (double(b.m) + b.n)
-                            * (double(inner.k) + inner.padding)
-                            * s.stages
-                            * allocation.element_bytes
+    const double smem = allocation.panel(b.m, b.n) * (double(inner.k) + inner.padding) * s.stages
                         + double(s.stages) * d.barrier_bytes;
     const auto occ = occupancy::evaluate(m.limits, {regs, threads, smem});
     auto limiter = occupancy::primary_limiter(m.limits, occ);
@@ -478,7 +470,7 @@ score(
 
 Launch
 launch(
-    const Gemm& p,
+    const Problem& p,
     const Machine& m,
     const Domain& d,
     const Block& b,
@@ -497,11 +489,8 @@ launch(
         limiter = "tmem";
     }
     const double occ_pct = std::min(100.0, 100.0 * resident * s.warps / m.limits.max_warps);
-    const double inflight = resident
-                            * (double(b.m) + b.n)
-                            * inner.k
-                            * p.element_bytes
-                            * std::max<Count>(1, s.stages - 1);
+    const double inflight =
+        resident * p.panel(b.m, b.n) * inner.k * std::max<Count>(1, s.stages - 1);
     const auto hiding = occupancy::inflight(inflight, m.bandwidth, m.dram_latency, m.sms);
     const double ratio = decimal::round_scaled(std::min(1.0, hiding.ratio), 1000.0);
     const double bandwidth = m.bandwidth * std::max(d.bandwidth_floor, ratio);
@@ -528,7 +517,7 @@ launch(
 
 Candidate
 price(
-    const Gemm& p,
+    const Problem& p,
     const Machine& m,
     const Domain& d,
     const Grid& g,
@@ -647,7 +636,14 @@ shortlist(
 
 Reference
 reference(const Gemm& p, const Machine& m, Count bm, Count bn) {
+    return gemm::reference(gemm::Problem(p), m, bm, bn);
+}
+
+Reference
+gemm::reference(const Problem& p, const Machine& m, Count bm, Count bn) {
     validate(m);
+    for (double width : {p.bytes.left, p.bytes.right, p.bytes.output})
+        require(width > 0. && std::isfinite(width), "GEMM requires finite positive operand widths");
     require(
         p.m > 0
             && p.n > 0
@@ -664,11 +660,10 @@ reference(const Gemm& p, const Machine& m, Count bm, Count bn) {
     const double wave = double(ctas) / (double(ceil_div(ctas, m.sms)) * m.sms);
     const double x = double(p.m) / (double(rows) * bm), y = double(p.n) / (double(cols) * bn);
     const double work = 2.0 * p.batch * p.m * p.n * p.k;
-    const double bytes =
-        p.batch * (double(p.m) * p.k + double(p.k) * p.n + double(p.m) * p.n) * p.element_bytes;
+    const double bytes = p.batch * (p.panel(p.m, p.n) * p.k + double(p.m) * p.n * p.bytes.output);
     const auto bound = roofline::evaluate(work, bytes, 1, p.mma_rate, m.bandwidth, m.launch);
     const double time = std::max({bound.compute / (wave * x * y), bound.memory, bound.serial});
-    const double epilogue = 2.0 * p.batch * p.m * p.n * p.element_bytes;
+    const double epilogue = 2.0 * p.batch * p.m * p.n * p.bytes.output;
     return {ctas, wave, x, y, time * 1e6, epilogue, (epilogue / m.bandwidth + m.launch) * 1e6};
 }
 
@@ -686,17 +681,35 @@ search_with_warp_limit(
     WarpLimit limit,
     double operand_bytes
 ) {
-    using namespace gemm;
+    return gemm::search(
+        gemm::Problem(p),
+        machine,
+        d,
+        top_k,
+        limit,
+        {operand_bytes, operand_bytes, operand_bytes}
+    );
+}
+
+Search
+gemm::search(
+    const Problem& p,
+    const Machine& machine,
+    const Domain& d,
+    std::size_t top_k,
+    WarpLimit limit,
+    GemmWidths widths
+) {
     validate(machine);
-    Gemm allocation = p;
-    allocation.element_bytes = operand_bytes;
+    const Problem allocation(p, widths);
     require(
         p.m > 0
             && p.n > 0
             && p.k > 0
             && p.batch > 0
             && p.element_bytes > 0
-            && operand_bytes > 0
+            && widths.left > 0
+            && widths.right > 0
             && p.mma_rate > 0
             && p.l2_rate > 0,
         "GEMM requires positive dimensions, byte width and rates"

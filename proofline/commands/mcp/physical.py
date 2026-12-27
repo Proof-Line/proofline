@@ -23,6 +23,17 @@ CONSTRAINTS: dict[str, Any] = {
     "properties": {"schema": {"const": "proofline.constraints.v1"}},
     "required": ["schema"],
 }
+ENVIRONMENT: dict[str, Any] = {
+    "description": "Inline single-device or cluster system Constraint IR",
+    "anyOf": [
+        CONSTRAINTS,
+        {
+            "type": "object",
+            "properties": {"schema": {"const": "proofline.system.v1"}},
+            "required": ["schema"],
+        },
+    ],
+}
 EXCLUSIVE_TARGET: dict[str, Any] = {"not": {"required": ["gpu", "constraints"]}}
 
 

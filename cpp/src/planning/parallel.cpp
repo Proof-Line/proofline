@@ -1,4 +1,5 @@
 #include "proofline/planning/parallel.hpp"
+#include "proofline/inference_memory.hpp"
 #include "proofline/pareto.hpp"
 #include <algorithm>
 #include <array>
@@ -270,7 +271,12 @@ module_step(const Target& t, const Microbatch& p, const Strategy& s, bool traini
 }
 
 Estimate
-generation(const Target& t, const Generation& g, const Strategy& s) {
+generation(
+    const Target& t,
+    const Generation& g,
+    const Strategy& s,
+    const inference::Precision* precision
+) {
     const auto& m = g.model.mixer;
     const auto& ff = g.model.ff;
     const auto& head = g.model.embedding;
@@ -310,6 +316,12 @@ generation(const Target& t, const Generation& g, const Strategy& s) {
     const double base = m.layers * backbone + embedding * (head.tied ? 1 : 2);
     double weights =
         (base / (tp * dp_shard) + m.layers * routed / (degree * expert_dp)) * g.weight_bytes / pp;
+    const double head_bytes = precision ? precision->head_bytes : g.weight_bytes;
+    if (precision) {
+        weights += (inference::vocabulary_delta(embedding, head.tied, *precision)
+                    + head.vision_params * g.weight_bytes)
+                   / (tp * dp_shard * pp);
+    }
     if (dp_shard > 1) {
         weights += g.weight_bytes * backbone / tp;
         if (expert_dp > 1)
@@ -347,7 +359,8 @@ generation(const Target& t, const Generation& g, const Strategy& s) {
             + (layers - attention) * c.scan_flops * tokens * g.state_elements / tp;
         const double kv = batch * std::ceil(m.kv_heads / lanes) * width * g.kv_bytes;
         const double bytes =
-            (layers * (active_backbone / tp + reads * expert) + embedding / tp) * g.weight_bytes
+            layers * (active_backbone / tp + reads * expert) * g.weight_bytes
+            + embedding / tp * head_bytes
             + attention * (kv * local / (prefill ? 1 : cp))
             + double(batch)
                   * (layers - attention)
@@ -483,10 +496,16 @@ check(const Target& target, const Strategy& s) {
 }
 
 Estimate
-evaluate_batch(const Target& t, const Workload& w, const Strategy& s, Count batch) {
+evaluate_batch(
+    const Target& t,
+    const Workload& w,
+    const Strategy& s,
+    Count batch,
+    const inference::Precision* precision = nullptr
+) {
     check(t, s);
     if (auto* g = std::get_if<Generation>(&w))
-        return generation(t, *g, s);
+        return generation(t, *g, s, precision);
     const auto& training = std::get<Training>(w);
     if (!batch && training.profiles.size() != 1)
         throw std::invalid_argument("single evaluation needs one microbatch profile");
@@ -534,7 +553,13 @@ evaluate(const Target& t, const Workload& w, const Strategy& s) {
 
 namespace {
 Recommendation
-select_layout(const Target& t, const Workload& w, const Search& search, Count fixed_batch) {
+select_layout(
+    const Target& t,
+    const Workload& w,
+    const Search& search,
+    Count fixed_batch,
+    const inference::Precision* precision = nullptr
+) {
     if (!search.world || !search.batch)
         throw std::invalid_argument("world_size and global_batch_size must be positive integers");
     const auto* generation = std::get_if<Generation>(&w);
@@ -560,7 +585,9 @@ select_layout(const Target& t, const Workload& w, const Search& search, Count fi
         blocks = probe->blocks;
         attention = probe->attention_blocks > 0;
     }
-    auto evaluate_layout = [&](const Strategy& s) { return evaluate_batch(t, w, s, search.batch); };
+    auto evaluate_layout = [&](const Strategy& s) {
+        return evaluate_batch(t, w, s, search.batch, precision);
+    };
     Recommendation result{};
     std::vector<Estimate> fitting;
     const auto candidates =
@@ -576,14 +603,17 @@ select_layout(const Target& t, const Workload& w, const Search& search, Count fi
         const auto& stages =
             training && training->training && base.dp > 1 ? search.zero_stages : replicated;
         const auto& sequence = base.tp > 1 ? search.sequence_options : unsharded;
+        // A fixed invocation determines the accumulation count, even with no
+        // pipeline. The generic search enumerates only one wave for PP=1.
+        if (fixed_batch && (search.batch % base.dp || search.batch / base.dp % fixed_batch)) {
+            begin = end;
+            continue;
+        }
+        const std::size_t limit = fixed_batch ? begin + 1 : end;
         for (Count zero : stages)
-            for (std::size_t idx = begin; idx < end; ++idx) {
-                if (fixed_batch
-                    && (search.batch % base.dp
-                        || search.batch / base.dp % candidates[idx].microbatches
-                        || local_batch(search.batch, base.dp, candidates[idx].microbatches)
-                               != fixed_batch))
-                    continue;
+            for (std::size_t idx = begin; idx < limit; ++idx) {
+                const Count micro = fixed_batch ? search.batch / base.dp / fixed_batch
+                                                : candidates[idx].microbatches;
                 for (bool sp : sequence)
                     for (bool sym : search.symmetric_options) {
                         if (sym && !t.fabric.symmetric_memory)
@@ -594,7 +624,7 @@ select_layout(const Target& t, const Workload& w, const Search& search, Count fi
                              base.pp,
                              base.cp,
                              base.ep,
-                             candidates[idx].microbatches,
+                             micro,
                              zero,
                              sp,
                              sym,
@@ -673,6 +703,26 @@ select_layout(const Target& t, const Workload& w, const Search& search, Count fi
 Recommendation
 recommend(const Target& t, const Workload& w, const Search& search) {
     return select_layout(t, w, search, 0);
+}
+
+Estimate
+evaluate_generation(
+    const Target& t,
+    const Generation& workload,
+    const Strategy& strategy,
+    const inference::Precision& precision
+) {
+    return evaluate_batch(t, workload, strategy, 0, &precision);
+}
+
+Recommendation
+recommend_generation(
+    const Target& t,
+    const Generation& workload,
+    const Search& search,
+    const inference::Precision& precision
+) {
+    return select_layout(t, workload, search, 0, &precision);
 }
 
 Recommendation

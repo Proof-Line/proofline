@@ -5,6 +5,10 @@ Compile it once. Then change **only the shared memory available to a
 block** and inspect the resulting Triton programs. The build host needs
 the Proofline extension and a Python parser; the target GPU can be remote.
 
+For a cross-engine walkthrough using Python, the CLI and MCP, see
+[replay with two saved images](dual-ir.md). For distributed studies save
+the device together with a [system](fleet.md#replay-a-saved-model-and-site).
+
 ## Bind the two IRs
 
 Run from the checkout root:

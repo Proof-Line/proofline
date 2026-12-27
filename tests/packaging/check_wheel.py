@@ -250,6 +250,33 @@ def main() -> None:
         )
         assert graph_fit["constraint_revision"] == environment["revision"]
         assert graph_fit["tensor_work"]["tensor_flops"] == 2 * 2 * 8 * 16 * 256
+        # Reuse a single linked invocation through the public SDK. This host
+        # only has the wheel: no checkout, model code or tensor framework.
+        study_ir: proofline.Engine = proofline.Engine(work / "env.json", "bf16")
+        subject: proofline.SemanticInput = proofline.SemanticInput(
+            semantic["program"],
+            entry="Layer",
+            inputs={"x": [8, 16], "u": [16, 256], "d": [256, 16]},
+        )
+        checked: dict[str, Any] = study_ir.check(subject).payload()
+        solved: dict[str, Any] = study_ir.solve(subject)
+        scheduled: dict[str, Any] = study_ir.schedule(subject, family="gemm", region=0)
+        compiled: dict[str, Any] = study_ir.compile(subject)
+        blueprint: dict[str, Any] = study_ir.blueprint(subject)
+        for result in (checked, solved, scheduled, compiled, blueprint):
+            assert result["constraint_revision"] == environment["revision"]
+            assert result["semantic_revision"] == graph_fit["semantic_revision"]
+            assert result["binding_revision"] == subject.binding_revision
+        assert solved["rows"][0]["metrics"]["demand_compute"] == 2 * 2 * 8 * 16 * 256
+        assert scheduled["region"]["dimensions"] == {
+            "m": 8,
+            "k": 16,
+            "n": 256,
+            "batch": 1,
+        }
+        assert checked["W_GFLOP"] == 2 * 2 * 8 * 16 * 256 / 1e9
+        assert compiled["optimization"]["target"]["bandwidth"] == h100.BW / 2
+        assert blueprint["n_ops_unfused"] == 2
         image: dict[str, Any] = run_cli(
             work,
             "source",

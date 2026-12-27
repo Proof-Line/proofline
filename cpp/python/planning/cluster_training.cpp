@@ -152,22 +152,34 @@ bind_cluster_training(py::module_& m) {
             "analyze",
             [](const ClusterTraining& study,
                const training_fields::LayoutRow& row,
-               py::object roi) {
+               py::object roi,
+               double vocabulary_delta) {
                 const fleet::Layout input = training_fields::layout(row);
                 const std::optional<TrainingChanges> options =
                     roi.is_none() ? std::nullopt : std::optional{changes(roi)};
                 py::gil_scoped_release release;
-                return study.analyze(input, options);
-            }
+                return study.analyze_projected(input, options, vocabulary_delta);
+            },
+            py::arg("layout"),
+            py::arg("roi"),
+            py::arg("vocabulary_delta") = 0.
         )
         .def(
             "recommend",
-            [](const ClusterTraining& study, py::handle axes, std::size_t count, py::handle roi) {
+            [](const ClusterTraining& study,
+               py::handle axes,
+               std::size_t count,
+               py::handle roi,
+               double vocabulary_delta) {
                 const TrainingSearch candidates = search(axes);
                 const TrainingChanges policy = changes(roi);
                 py::gil_scoped_release release;
-                return study.recommend(candidates, count, policy);
-            }
+                return study.recommend_projected(candidates, count, policy, vocabulary_delta);
+            },
+            py::arg("axes"),
+            py::arg("limit"),
+            py::arg("roi"),
+            py::arg("vocabulary_delta") = 0.
         );
 }
 } // namespace proofline::bindings

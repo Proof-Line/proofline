@@ -25,7 +25,7 @@ from proofline.semantics import Region, capture_dag
 class CanonicalModel:
     hardware: silicon.Policy
     attention: recipes.AttentionAccounting
-    element_bytes: int
+    element_bytes: float
     fast_bytes: float
     gradient_ratio: float
     already_fused: bool
@@ -60,7 +60,7 @@ class Projection(NamedTuple):
 def canonical_nodes(
     nodes: list[OpNode],
     device: GPU,
-    b_elem: int,
+    b_elem: float,
     policy: RewritePolicy,
     *,
     region: Region,
@@ -93,9 +93,13 @@ def canonicalize_dag(
     if dag.notes.get("is_canonical"):
         return dag
     g: GPU = device or default_gpu()
-    # Rewriting uses the trace's concrete element width. Storage projection
-    # belongs to the target-dependent cost pass that follows.
-    b_elem: int = dag.notes.get("trace_width") or max(1, math.ceil(dtype_bytes(dag.dtype)))
+    # Rewrites introduce intermediates, so use the activation width of an
+    # already projected DAG, or the execution width for a live trace.
+    b_elem: float = (
+        dag.notes["physical_storage"][1]
+        if "physical_storage" in dag.notes
+        else dag.notes.get("trace_width") or max(1, math.ceil(dtype_bytes(dag.dtype)))
+    )
     policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
     projection: Projection = canonical_nodes(
         dag.nodes, g, b_elem, policy, region=capture_dag(dag),

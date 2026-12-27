@@ -53,6 +53,12 @@ public:
         deployment::Scenario scenario,
         deployment::Policy policy
     ) const;
+    [[nodiscard]] Study study_with_tokens(
+        inference::Coefficients costs,
+        deployment::Scenario scenario,
+        deployment::Policy policy,
+        std::optional<deployment::Count> new_tokens
+    ) const;
     [[nodiscard]] deployment::Offer offer(
         const resources::ConstraintIR& constraints,
         deployment::Encoding encoding,

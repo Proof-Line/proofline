@@ -673,18 +673,19 @@ GemmPlan
 GemmPlanner::solve(
     const GemmRequest& q,
     bool fp8_epilogue,
-    double traffic_bytes,
+    std::optional<schedule::GemmWidths> widths,
     const GemmConstraints* certificate,
     std::array<double, 3> walls_us
 ) const {
-    auto work = problem(q);
-    if (traffic_bytes > 0.)
-        work.element_bytes = traffic_bytes;
+    schedule::gemm::Problem work(problem(q));
+    if (widths)
+        work.bytes = *widths;
     const auto axes = domain(q);
     GemmPlan plan{};
     plan.reference_m = reference_block(policy_.reference_m, q.m, policy_.default_m);
     plan.reference_n = reference_block(policy_.reference_n, q.n, policy_.default_n);
-    plan.reference = schedule::reference(work, target_.machine, plan.reference_m, plan.reference_n);
+    plan.reference =
+        schedule::gemm::reference(work, target_.machine, plan.reference_m, plan.reference_n);
     if (!(work.l2_rate > 0. && policy_.bandwidth_floor > 0.) || q.max_registers < 0)
         throw std::invalid_argument("Invalid GEMM cache rate, bandwidth floor or register budget");
     const auto& limits = target_.machine.limits;
@@ -708,7 +709,8 @@ GemmPlanner::solve(
     } else {
         // Fully explicit model queries deliberately replay the caller's
         // ordered Cartesian grid, including its original rejection log.
-        plan.ranking = schedule::search(work, target_.machine, axes, q.top_k);
+        plan.ranking =
+            schedule::gemm::search(work, target_.machine, axes, q.top_k, nullptr, work.bytes);
         if (proof) {
             auto rows = std::move(plan.ranking.candidates);
             plan.ranking.candidates.clear();
@@ -723,7 +725,12 @@ GemmPlanner::solve(
 
 GemmPlan
 GemmPlanner::search(const GemmRequest& q) const {
-    return solve(q, false, 0., nullptr, {});
+    return solve(q, false, {}, nullptr, {});
+}
+
+GemmPlan
+GemmPlanner::search(const GemmRequest& q, schedule::GemmWidths widths) const {
+    return solve(q, false, widths, nullptr, {});
 }
 
 GemmSlice
@@ -736,6 +743,20 @@ GemmPlanner::inspect(
     Kind mode,
     Count split
 ) const {
+    return inspect(q, m, n, k, w, mode, split, {});
+}
+
+GemmSlice
+GemmPlanner::inspect(
+    const GemmRequest& q,
+    Count m,
+    Count n,
+    Count k,
+    Count w,
+    Kind mode,
+    Count split,
+    std::optional<schedule::GemmWidths> widths
+) const {
     if (std::min({q.m, q.n, q.k, q.batch, m, n, k, w, split}) <= 0)
         throw std::invalid_argument("Expected a positive GEMM shape, tile, warp and split");
     if (q.backend != GemmBackend::Model
@@ -744,7 +765,9 @@ GemmPlanner::inspect(
         missing.status = operand_bytes(target_, q.backend) ? "instruction" : "operand";
         return missing;
     }
-    const auto work = problem(q);
+    schedule::gemm::Problem work(problem(q));
+    if (widths)
+        work.bytes = *widths;
     const auto axes = domain(q);
     const auto generator = family(target_, policy_, q, work, axes, banks_, false);
     auto slice = generator.slice(m, n, k, w, mode, split);
@@ -753,7 +776,7 @@ GemmPlanner::inspect(
         // and may contain intentional duplicates or oversized launches.
         auto all = q;
         all.top_k = 0;
-        const auto full = search(all);
+        const auto full = widths ? search(all, *widths) : search(all);
         slice.stages.clear();
         for (const auto& row : full.ranking.candidates) {
             const auto& t = row.tile;
@@ -778,7 +801,10 @@ GemmPlanner::triton_candidate(GemmRequest request, bool fp8_epilogue, double tra
     request.split = request.stream = request.specialize = false;
     request.backend = GemmBackend::Triton;
     request.top_k = 1;
-    const auto result = solve(request, fp8_epilogue, traffic_bytes, nullptr, {});
+    std::optional<schedule::GemmWidths> widths;
+    if (traffic_bytes > 0.)
+        widths = schedule::GemmWidths{traffic_bytes, traffic_bytes, traffic_bytes};
+    const auto result = solve(request, fp8_epilogue, widths, nullptr, {});
     if (result.ranking.candidates.empty())
         return {};
     return result.ranking.candidates.front();
@@ -805,8 +831,23 @@ GemmPlanner::certificate(
     const GemmConstraints& limits,
     std::array<double, 3> walls_us
 ) const {
+    return certificate(request, limits, walls_us, {});
+}
+
+GemmDomain
+GemmPlanner::certificate(
+    GemmRequest request,
+    const GemmConstraints& limits,
+    std::array<double, 3> walls_us,
+    std::optional<schedule::GemmWidths> widths
+) const {
     request.top_k = 0;
     request.exhaustive = true;
-    return witness(solve(request, false, 0., &limits, walls_us).ranking, target_, request, limits);
+    return witness(
+        solve(request, false, widths, &limits, walls_us).ranking,
+        target_,
+        request,
+        limits
+    );
 }
 } // namespace proofline::kernels

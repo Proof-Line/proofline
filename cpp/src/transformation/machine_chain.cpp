@@ -23,6 +23,15 @@ struct Geometry {
     Dimensions dims;
     Dimension uniform{1};
     std::vector<Dimension> batches;
+    std::span<const double> widths{};
+    double activation_bytes{};
+
+    // Only an untouched leaf still refers to its original storage. A
+    // subproduct is materialized in the arithmetic domain of this cut.
+    [[nodiscard]] double
+    width(Index i, Index j, double activation) const {
+        return !widths.empty() && j == i + 1 ? widths[i] : activation;
+    }
 
     [[nodiscard]] Dimension
     count(Index i, Index j) const {
@@ -43,18 +52,18 @@ struct Geometry {
         if (batch > 1
             && count(k, j) == 1
             && dims[i] <= std::numeric_limits<Dimension>::max() / batch)
-            return price(batch * dims[i], dims[k], dims[j], 1);
-        return price(dims[i], dims[k], dims[j], batch);
+            return price(batch * dims[i], dims[k], dims[j], 1, i, k, j);
+        return price(dims[i], dims[k], dims[j], batch, i, k, j);
     }
 
     template <class Price>
     [[nodiscard]] Steps
     order(const Price& price, double write_cost = 0.) const {
-        if (batches.empty()) {
+        if (batches.empty() && widths.empty()) {
             return compiler::detail::order_products(
                 dims,
                 [&](Dimension m, Dimension k, Dimension n) {
-                    return price(m, k, n, uniform) + write_cost * double(uniform) * m * n;
+                    return price(m, k, n, uniform, 0, 0, 0) + write_cost * double(uniform) * m * n;
                 }
             );
         }
@@ -205,15 +214,25 @@ select_chain(
             specialize(generic + '@' + std::to_string(shape.uniform) + ',' + axes);
     }
     const Tiles domain = tiles(target);
-    const auto price = [&](Dimension m, Dimension k, Dimension n, Dimension batch) {
-        return gemm(target, domain, m, k, n, batch);
-    };
+    const double unit = shape.activation_bytes ? shape.activation_bytes : target.element_bytes;
+    const auto price =
+        [&](Dimension m, Dimension k, Dimension n, Dimension batch, Index i, Index split, Index j) {
+            return gemm(
+                target,
+                domain,
+                m,
+                k,
+                n,
+                batch,
+                schedule::GemmWidths{shape.width(i, split, unit), shape.width(split, j, unit), unit}
+            );
+        };
     std::vector<ChainPlan> plans;
     std::vector<Variant> variants;
     const auto add = [&](std::string name, Steps steps) {
         auto& plan = plans.emplace_back();
         plan.steps = std::move(steps);
-        const Cost cost = shape.evaluate(plan, price, target.element_bytes);
+        const Cost cost = shape.evaluate(plan, price, unit);
         auto& variant = variants.emplace_back(std::move(name), cost);
         if (plans.size() > 1 && plan.steps == plans.front().steps) {
             variant.legal = false;
@@ -225,9 +244,7 @@ select_chain(
     std::optional<Index> tiled;
     const bool hardware = target.peak_flops > 0. && target.bandwidth > 0.;
     if (hardware) {
-        auto ordered = shape.order([&](Dimension m, Dimension k, Dimension n, Dimension batch) {
-            return price(m, k, n, batch).us;
-        });
+        auto ordered = shape.order([&](auto... args) { return price(args...).us; });
         if (ordered == plans[0].steps)
             tiled = 0;
         else if (ordered == plans[1].steps)
@@ -278,7 +295,7 @@ select_chain(
     ) {
         auto orders = memory_orders(
             dimensions.size() - 1,
-            [&](Index i, Index j) { return target.element_bytes * shape.elements(i, j); },
+            [&](Index i, Index j) { return unit * shape.elements(i, j); },
             [&](Index i, Index k, Index j) {
                 const Cost step = shape.product(i, k, j, price);
                 return std::pair{hardware ? step.us : step.work, step.peak_bytes.value_or(0.)};
@@ -380,19 +397,26 @@ price_products(
     std::span<const semantics::Id> members,
     Dimensions dimensions,
     std::span<const Edge> original,
-    const Prefix& prefix
+    const Prefix& prefix,
+    std::span<const double> widths,
+    double activation_bytes
 ) {
     std::vector<Dimension> dims(dimensions.begin(), dimensions.end());
     Geometry shape{dims};
+    shape.widths = widths;
+    shape.activation_bytes = activation_bytes;
     if (!broadcast(shape, dims, prefix))
         return {{false, "incompatible batch extents"}};
-    const auto work = [&](Dimension m, Dimension k, Dimension n, Dimension batch) {
+    const auto work = [&](Dimension m, Dimension k, Dimension n, Dimension batch, auto...) {
         return compiler::detail::multiply_work(policy.contraction, m, k, n, batch);
     };
     const auto evaluate = [&](ChainPlan& plan) {
-        return shape.evaluate(plan, [&](Dimension m, Dimension k, Dimension n, Dimension batch) {
-            return Cost{.work = work(m, k, n, batch)};
-        });
+        return shape.evaluate(
+            plan,
+            [&](Dimension m, Dimension k, Dimension n, Dimension batch, auto...) {
+                return Cost{.work = work(m, k, n, batch)};
+            }
+        );
     };
     compiler::ProductTree tree;
     ChainPlan baseline;
@@ -447,12 +471,35 @@ price_source_chain(
     std::span<const semantics::Id> members,
     std::span<const semantics::Id> operands,
     Dimensions dimensions,
-    std::span<const Edge> original
+    std::span<const Edge> original,
+    std::string_view dtype
 ) {
-    return price_products(study, policy, members, dimensions, original, [&](Index operand) {
-        const auto& axes = *region.at(operands[operand]).shape;
-        return std::span(axes).first(axes.size() - 2);
-    });
+    std::vector<double> widths;
+    double activation_bytes{};
+    if (study.target) {
+        const auto layout = storage(*study.target, dtype);
+        activation_bytes = layout.activations;
+        if (layout.activations != layout.weights) {
+            for (const auto id : operands) {
+                const auto& op = region.at(id);
+                const auto& root = region.at(op.storage);
+                widths.push_back(root.name == "parameter" ? layout.weights : layout.activations);
+            }
+        }
+    }
+    return price_products(
+        study,
+        policy,
+        members,
+        dimensions,
+        original,
+        [&](Index operand) {
+            const auto& axes = *region.at(operands[operand]).shape;
+            return std::span(axes).first(axes.size() - 2);
+        },
+        widths,
+        activation_bytes
+    );
 }
 
 rewrites::ProductChoice
@@ -460,7 +507,9 @@ price_linked_chain(
     const rewrites::ProductStudy& study,
     const rewrites::RewritePolicy& policy,
     const products::Tree& tree,
-    const products::ShapeKey& shapes
+    const products::ShapeKey& shapes,
+    std::span<const double> widths,
+    double activation_bytes
 ) {
     std::vector<Dimension> dims;
     dims.reserve(shapes.size() + 1);
@@ -472,10 +521,19 @@ price_linked_chain(
             return {{false, "incompatible contraction dimensions"}};
         dims.push_back(shape.back());
     }
-    return price_products(study, policy, tree.members, dims, tree.original, [&](Index operand) {
-        const auto& axes = shapes[operand];
-        return std::span(axes).first(axes.size() - 2);
-    });
+    return price_products(
+        study,
+        policy,
+        tree.members,
+        dims,
+        tree.original,
+        [&](Index operand) {
+            const auto& axes = shapes[operand];
+            return std::span(axes).first(axes.size() - 2);
+        },
+        widths,
+        activation_bytes
+    );
 }
 
 } // namespace proofline::transformation::machine

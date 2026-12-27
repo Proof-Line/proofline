@@ -71,6 +71,14 @@ struct Target {
     bool operator==(const Target&) const = default;
 };
 
+// Logical transfer widths. The integer tile width remains an allocation
+// unit; packed weights may cost a fractional byte and differ from outputs.
+struct ValueWidths {
+    double weights, activations;
+};
+
+[[nodiscard]] ValueWidths storage(const Target&, std::string_view dtype);
+
 // One immutable price book per query. Only hardware rates and calibration
 // project to other formats. Site observations and pins stay on the
 // borrowed primary target used for selection. A missing rate leaves

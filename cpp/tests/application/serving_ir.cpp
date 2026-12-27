@@ -25,6 +25,15 @@ main() {
     assert(result.recommendation.sweep.size() == reference.recommendation.sweep.size());
     assert(result.recommendation.economics.at(0).offer == 1);
 
+    // Explicit invocation lengths supersede a probabilistic hit-rate cap.
+    auto cached = d::builtin_scenario();
+    cached.prompt = 4096;
+    auto policy = d::builtin_policy();
+    policy.prefix_hit_cap = 0.5;
+    const auto exact =
+        s::Model(program).study_with_tokens(d::builtin_costs(shape), cached, policy, 1);
+    assert(std::get<d::Study>(exact).new_tokens() == 1);
+
     // Reprice a detached definition on another machine after releasing the program.
     const s::Model model{planning::decoder_program({d::builtin_model("deepseek-v3"), "moe"})};
     assert(model.fit({target}, "w4a16").launch->offload);

@@ -99,4 +99,13 @@ optimize(const semantics::Program& program, const rewrites::RewritePolicy& polic
     const machine::Target* target
 );
 
+// A linked workload can override the arithmetic spelling of untyped
+// arguments. Retain the three-argument SDK for existing native callers.
+[[nodiscard]] Module optimize(
+    const semantics::Program& program,
+    const rewrites::RewritePolicy& policy,
+    const machine::Target* target,
+    std::string_view dtype
+);
+
 } // namespace proofline::transformation::tensor_ir

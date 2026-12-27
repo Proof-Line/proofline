@@ -5,6 +5,10 @@
 
 namespace proofline::transformation::machine {
 
+// Only materialized parameters use packed storage. A view keeps its
+// backing role while a product of two learned matrices is a new value.
+[[nodiscard]] bool stored_parameter(const semantics::Definitions&, semantics::Id);
+
 // Each leading index selects a row of the same right-hand projection.
 struct ProjectionMatrix {
     std::size_t rows, cols;
@@ -22,7 +26,7 @@ struct BatchedMatrix {
 
 // Record one resident buffer and one read/write preparation, separately
 // from steady-state program demand and launch counts.
-void price_snapshot(Cost&, const Target&, double elements);
+void price_snapshot(Cost&, const Target&, double elements, std::string_view dtype = {});
 
 // Activation storage is an output at a standalone pack boundary and an
 // intermediate at a composed one. Keep it separate from model retention.
@@ -38,7 +42,9 @@ struct ProjectionCost {
     std::span<const std::size_t> widths,
     bool bias,
     std::span<const std::size_t> copies = {},
-    bool concatenated = false
+    bool concatenated = false,
+    std::string_view dtype = {},
+    std::span<const unsigned char> biased = {}
 );
 
 } // namespace proofline::transformation::machine

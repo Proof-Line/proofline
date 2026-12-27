@@ -9,6 +9,64 @@ The original modules `proofline.bench`, `proofline.error_locator` and
 `proofline.autoloop` remain aliases of the corresponding `proofline.experiments`
 modules, including their module-level test hooks.
 
+## Measure two saved programs
+
+`benchmark_ir` and `locate_error_ir` accept two `SemanticInput` objects, paths or
+inline images. The **backend** executes the calls; the **constraint image**
+models the target independently. A CPU host can therefore explore a GPU
+deployment while recording genuine CPU samples. For example, with
+`baseline.json` and `candidate.json` from `proofline source compile`:
+
+```sh
+proofline constraints --gpu h100 -o machine.json
+proofline bench --from ir baseline.json candidate.json \
+  --entry Projection --input x=B,16:fp32 --batch-size 3 --dtype fp32 \
+  --constraints machine.json --backend cpu --json > pair.json
+proofline locate-error --from ir baseline.json candidate.json \
+  --entry Projection --input x=B,16:fp32 --batch-size 3 --dtype fp32 \
+  --constraints machine.json --backend cpu --json
+proofline gap --from ir baseline.json --entry Projection --input x=B,16:fp32 \
+  --batch-size 3 --dtype fp32 --constraints machine.json --benchmark pair.json
+```
+
+The default `tensor_program` method executes the linked tensor operations with
+seeded synthetic parameters and inputs. Integer index inputs use zeros.
+This measures generated operations, not the original learned weights. Use
+`--project-root DIR` to execute a matching Python checkout instead. The loader
+recompiles its source files and verifies the saved definitions before invoking
+the factory. Use `--factory 'Projection(width=16)'` for constructor arguments,
+`--candidate-root` and `--candidate-factory` for another checkout or constructor,
+and `--candidate-entry` for an alternate function. The `source` method executes
+the selected constructor; it can load weights if the constructor does so.
+Decoder capacity metadata alone describes no executable forward call.
+
+The report retains the paired protocol and adds a `baseline` and `candidate`
+record. Each binds the semantic, linkage, workload and constraint revisions,
+input shape/layout digests, materialization, axes, evaluation mode and seed.
+`requested_dtype` records the modeled layout; `dtype` records the floating
+runtime type (for instance FP16 for a packed layout). Predictions are reported
+separately from samples, including `prediction_error` when a richer source
+path executes beyond the static projection. For `--train`, both the pair and
+the replay use training-mode **forward** calls.
+
+A detached `locate-error` run adds probe modules only to the diagnostic
+invocation. The first diverging module path indexes each side's `site_probes`
+map (site ID, name, lowered operation, shape). Check both entries: a rewrite
+can put a different operation at the same ordinal. Timed runs omit probe
+dispatch. When attaching results to a semantic optimizer plan, an otherwise
+valid forward pair binds only the planned baseline until the candidate identity
+is supplied: `attach_bench_to_plan(plan, report, expected_candidate=candidate)`
+takes a bound candidate `SemanticInput`. Shape, layout, workload and machine
+revisions are checked again on replay.
+
+MCP tools `proofline_bench` and `proofline_locate_error` take inline
+`baseline`, `candidate`, `constraints` and shared `entry`, `inputs`, `members`,
+`bindings`. Send the resulting report as `benchmark` to
+[`proofline_reconcile`](evidence.md#replay-a-semantic-prediction), with
+`target` set to the selected side's image and `side` to `baseline` or
+`candidate`. The report and images suffice for replay after deleting the model
+and its original configuration.
+
 ## Configure an experiment
 
 A project can put this in `proofline.toml`, bind an equivalent Python dictionary
@@ -104,6 +162,87 @@ workload identity checks; variants such as PCIe and SXM still have to match.
 The [measurement policy](../proofline/experiments/policy.py)
 contains the decoders; [measurement defaults](../proofline/config/data/measurements.json)
 and [tolerances](../proofline/config/data/tolerances.json) are data.
+
+## Tune and replay two saved images
+
+The same [semantic program](source-ir.md) can supply an individual launch to
+AutoOpt or a whole rewrite to AutoLoop. Use an occurrence ID from the program
+to distinguish repeated products, even when both products have the same shape.
+This example picks the second projection. The first `--batch-size` binds B;
+on `next` it counts trials to request.
+
+```sh
+proofline source compile examples/source_ir -o build/model.json
+proofline constraints --gpu h100 -o build/device.json
+proofline autoopt init --state build/tuning.json --ir build/model.json \
+  --entry Projection --input x=B,16:bf16 --batch-size 256 \
+  --region 1 --family gemm --constraints build/device.json --dtype bf16 --json
+proofline autoopt next --state build/tuning.json --batch-size 2 --json
+```
+
+`plan`, `init` and `mutate` all take `--ir`, `--entry`, repeated `--input`,
+`--member`, `--bind`, and the B/T/S axes `--batch-size`, `--prompt-len`,
+`--context-len`. The MCP tool `proofline_autoopt` takes inline `ir`,
+`constraints`, `inputs`, `members`, `bindings`, `family` and `region`. Proposals,
+harnesses and receipts carry the program, binding, workload and constraint
+revisions. Keep the emitted `trial_key` for [worker retries](forge.md).
+The `harness` action returns `bench_harness_code`; `export` writes the
+parity-verified winner to `out`.
+
+For a packed model, `workload_dtype` records the requested layout and
+`dtype` the selected kernel precision. For example, a W4A16 attention
+site consumes the 16-bit activations. A packed GEMM can have a modeled
+schedule but require a private weight decoder. Such trials have
+`backend: "external"`, `requires_external_implementation: true`, and
+`code: null`. Use the reported launch geometry with your implementation,
+time with its trial key, and retain your own kernel source. A promoted
+external candidate has `winning_code_available: false`.
+
+The following control ranks an identical program, then requests its static
+plan. Replace the second model with a rewritten image to compare programs.
+Both sessions embed the baseline and physical image. Moving the state file
+to a worker preserves the selected binding, even after the source and local
+device catalog are removed.
+
+```sh
+proofline autoloop init --state build/loop.json --ir build/model.json \
+  --entry Projection --input x=B,16:bf16 --batch-size 256 \
+  --constraints build/device.json --dtype bf16 --min-speedup 0.9 --json
+proofline autoloop session-prune --state build/loop.json --candidates build/model.json --json
+proofline autoloop eval --state build/loop.json --id control --ir build/model.json --plan-only --json
+proofline autoloop session-diagnose --state build/loop.json --json
+```
+
+A raw image inherits baseline linkage. A candidate object such as
+`{"id":"trial","ir":"rewrite.json","entry":"Other"}` can override each
+linkage group. `prune` also accepts an array of candidates in one file.
+The call boundary (inputs, outputs, axes, mode and precision) must agree;
+internal state and operations may change. `session-prune --constraints FILE`
+reprices both sides under the new environment without reusing the original
+calibration. Live evaluation always uses the session environment.
+
+`proofline_autoloop` accepts inline `baseline` for `session_init`, `prune`
+and `diagnose`, and inline `candidate` for `session_eval`. Use `plan_only:true`
+for a static estimate. The session actions `session_prune`, `session_diagnose`,
+`session_eval`, `session_status` and `session_record` take `state_path`.
+For a live pair use a matching backend and a materializable tensor program,
+or supply `project_root`, `candidate_root`, `factory` and `candidate_factory`
+to bind actual source. A capacity-only decoder supplies static estimates.
+
+To ingest an externally measured pair, send the complete `benchmark_ir`
+report as `bench_report` with `candidate_id` to `session_record` or run
+`proofline autoloop record --state build/loop.json --id trial --bench-report pair.json --json`.
+The trial ID names the local experiment. Reusing an ID from `--plan-only`
+checks the exact planned candidate and supplies the associated modeled
+latency for residual calibration. The measured labels belong to
+the paired modules. The session checks both semantic identities, the
+physical revision, axes, precision and input layout alongside the raw
+paired protocol. Only matching evidence participates in promotion and
+calibration. The current paired protocol times forward calls even for
+train-mode modules. A training session records these as
+`MEASURED_FORWARD_ONLY` separately from the forward-plus-backward model;
+the training incumbent and residual fit stay unchanged.
+See the [CPU replay and detached worker tests](../tests/commands/test_automation_ir.py).
 
 ## Budget a physical schedule
 

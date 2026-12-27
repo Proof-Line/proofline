@@ -235,13 +235,13 @@ def _let(
 
 
 _COST_INPUTS: dict[str, tuple[str, ...]] = {
-    "matmul": ("batch", "m", "k", "n", "left", "right", "leaf_size"),
-    "strassen_matmul": ("batch", "m", "k", "n", "left", "right", "leaf_size"),
-    "add": (),
+    "matmul": ("batch", "m", "k", "n", "left", "right", "leaf_size", "lhs_item", "rhs_item"),
+    "strassen_matmul": ("batch", "m", "k", "n", "left", "right", "leaf_size", "lhs_item", "rhs_item"),
+    "add": ("lhs_item", "rhs_item"),
     "scale": (),
     "scale_rows": (),
     "softmax": (),
-    "bias_add": ("fused",),
+    "bias_add": ("fused", "lhs_item", "rhs_item"),
     "rmsnorm": ("affine",),
     "layernorm": ("affine",),
     "kronecker_dense": ("p", "q", "r", "s"),

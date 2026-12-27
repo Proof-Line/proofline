@@ -23,13 +23,63 @@ Shape = tuple[int, ...]
 # Each backend call has a fixed target and formal operand order. Constants
 # travel as Python literals, never as source fragments or import targets.
 _UNARY = frozenset(
-    ["abs", "neg", "square", "sqrt", "rsqrt", "reciprocal", "sin", "cos", "tan", "tanh", "sigmoid", "exp", "exp2", "expm1", "log", "log2", "log10", "erf", "logical_not", "isfinite"]
+    [
+        "abs",
+        "neg",
+        "square",
+        "sqrt",
+        "rsqrt",
+        "reciprocal",
+        "sin",
+        "cos",
+        "tan",
+        "tanh",
+        "sigmoid",
+        "exp",
+        "exp2",
+        "expm1",
+        "log",
+        "log2",
+        "log10",
+        "erf",
+        "logical_not",
+        "isfinite",
+    ]
 )
 _ACTIVATIONS = frozenset(
-    ["relu", "relu6", "silu", "mish", "hardswish", "hardsigmoid", "selu", "gelu", "softsign", "logsigmoid", "tanhshrink"]
+    [
+        "relu",
+        "relu6",
+        "silu",
+        "mish",
+        "hardswish",
+        "hardsigmoid",
+        "selu",
+        "gelu",
+        "softsign",
+        "logsigmoid",
+        "tanhshrink",
+    ]
 )
 _BINARY = frozenset(
-    ["add", "sub", "mul", "div", "floor_divide", "maximum", "minimum", "logical_and", "logical_or", "matmul", "gt", "ge", "lt", "le", "eq", "ne"]
+    [
+        "add",
+        "sub",
+        "mul",
+        "div",
+        "floor_divide",
+        "maximum",
+        "minimum",
+        "logical_and",
+        "logical_or",
+        "matmul",
+        "gt",
+        "ge",
+        "lt",
+        "le",
+        "eq",
+        "ne",
+    ]
 )
 _REDUCE = frozenset(["sum", "mean", "amax", "amin", "argmin", "argmax", "prod"])
 _NORMALIZE = frozenset({"layer_norm", "rms_norm"})
@@ -38,6 +88,8 @@ _CONVOLVE = frozenset({"conv1d", "conv2d", "conv3d"})
 
 def _literal(value: Any) -> Any:
     if isinstance(value, str):
+        if value in ("true", "false"):
+            return value == "true"
         try:
             return ast.literal_eval(value)
         except (ValueError, SyntaxError):
@@ -173,10 +225,20 @@ def _operation(site: Record, operands: list[_Value]) -> _Value:
                 for k in ("stride", "padding", "dilation", "groups")
                 if k in options
             }
-        if op == "embedding" and options.get("max_norm") is not None:
-            raise ValueError(f"{address}: embedding max_norm mutates weights")
-    elif op == "addmm":
-        args = arg("input", 0), arg("mat1", 1), arg("mat2", 2)
+        if op == "embedding":
+            if options.get("max_norm") is not None:
+                raise ValueError(f"{address}: embedding max_norm mutates weights")
+            kwargs = {
+                k: options[k]
+                for k in ("padding_idx", "scale_grad_by_freq", "sparse")
+                if k in options
+            }
+    elif op in ("mm", "bmm", "mv", "dot"):
+        other: str = {"mv": "vec", "dot": "tensor"}.get(op, "mat2")
+        args = arg("input", 0), arg(other, 1)
+    elif op in ("addmm", "baddbmm"):
+        left, right = ("mat1", "mat2") if op == "addmm" else ("batch1", "batch2")
+        args = arg("input", 0), arg(left, 1), arg(right, 2)
         kwargs = {k: options[k] for k in ("beta", "alpha") if k in options}
     elif op in _NORMALIZE:
         target = "F." + op
@@ -209,6 +271,15 @@ def _operation(site: Record, operands: list[_Value]) -> _Value:
         }
         if options.get("dropout_p", 0):
             raise ValueError(f"{address}: stochastic attention requires RNG replay")
+    elif op in ("addcmul", "addcdiv"):
+        args = arg("input", 0), arg("tensor1", 1), arg("tensor2", 2)
+        if "value" in options:
+            kwargs["value"] = options["value"]
+    elif op == "where":
+        args = arg("condition", 0), arg("input", 1), arg("other", 2)
+    elif op == "masked_fill":
+        kind = "call_method"
+        args = arg("input", 0), arg("mask", 1), arg("value", 2)
     elif op == "pow":
         args = arg("input", 0), arg("exponent", 1)
     elif op == "clamp":
@@ -245,7 +316,9 @@ def _view(base: _Value, item: Record, index: int) -> _Value:
     op: str = item["op"]
     shape: Shape = tuple(item["shape"])
     options: Record = {k: _literal(v) for k, v in item.get("attributes", {}).items()}
+    args: tuple[Any, ...]
     if op in (
+        "identity",
         "view",
         "reshape",
         "flatten",
@@ -261,13 +334,45 @@ def _view(base: _Value, item: Record, index: int) -> _Value:
         args = (base,)
     elif op == "transpose" and {"dim0", "dim1"} <= options.keys():
         args = (base, options["dim0"], options["dim1"])
-    elif op == "permute" and "dims" in options:
-        args = (base, options["dims"])
+    elif op in ("permute", "movedim") and isinstance(
+        options.get("dims"), (list, tuple)
+    ):
+        op, args = "permute", (base, tuple(options["dims"]))
+    elif op == "getitem" and isinstance(options.get("index"), int):
+        op, args = "select", (base, 0, options["index"])
+    elif op == "select" and {"dim", "index"} <= options.keys():
+        args = (base, options["dim"], options["index"])
+    elif op == "narrow" and {"dim", "start", "length"} <= options.keys():
+        args = (base, options["dim"], options["start"], options["length"])
     else:
         raise ValueError(f"Unresolved semantic view {op} of {base.name}")
     return _Value(
         f"view{index}", "call_method", op, shape, base.dtype, args, is_view=True
     )
+
+
+def _state_path(name: str) -> str:
+    """Map a Python receiver path to the names used by nn.Module.state_dict()."""
+    if "[" not in name:
+        return name
+    try:
+        expr: ast.expr = ast.parse(name, mode="eval").body
+    except SyntaxError:
+        return name
+    parts: list[str] = []
+    while isinstance(expr, (ast.Attribute, ast.Subscript)):
+        if isinstance(expr, ast.Attribute):
+            parts.append(expr.attr)
+        elif isinstance(expr.slice, ast.Constant) and isinstance(
+            expr.slice.value, (str, int)
+        ):
+            parts.append(str(expr.slice.value))
+        else:
+            return name
+        expr = expr.value
+    if not isinstance(expr, ast.Name):
+        return name
+    return ".".join([expr.id, *reversed(parts)])
 
 
 def prepare_execution(
@@ -299,6 +404,8 @@ def prepare_execution(
                 tape.arguments[name] = shape
                 tape.argument_dtypes[name] = dtype
             else:
+                if subject.frontend == "python":
+                    name = _state_path(name)
                 tape.state[name] = shape
                 tape.state_dtypes[name] = dtype
                 if item["kind"] == "buffer":
@@ -320,6 +427,15 @@ def prepare_execution(
             else storage[item["storage"]]
         )
         for view in item.get("views", ()):
+            # An alias of the same parameter, buffer or argument is another
+            # reference to its slot, not a tensor method or a new operation.
+            if view["op"] in (
+                "parameter",
+                "buffer",
+                "argument",
+                "identity",
+            ) and value.shape == tuple(view["shape"]):
+                continue
             value = _view(value, view, len(tape.nodes))
             tape.nodes.append(value)
         if value.shape != tuple(item["shape"]):
@@ -530,9 +646,29 @@ def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
     return result
 
 
-def _signature(tape: Execution, subject: SemanticInput, target: ConstraintIR) -> Record:
+def _signature(
+    tape: Execution,
+    subject: SemanticInput,
+    target: ConstraintIR,
+    dtype: str,
+    batch_size: int,
+    prompt_len: int,
+    context_len: int | None,
+) -> Record:
+    from proofline.compiler.semantic import execution_revision
+
     return dict(
         subject.identity(target),
+        workload_revision=execution_revision(
+            subject,
+            target,
+            dtype,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
+            eval_mode=True,
+        ),
+        reference_dtype=target.layouts[dtype]["trace_dtype"],
         input_order=list(tape.arguments),
         input_shapes={k: list(v) for k, v in tape.arguments.items()},
         state_shapes={k: list(v) for k, v in tape.state.items()},
@@ -547,13 +683,30 @@ def _bind_types(tape: Execution, target: ConstraintIR, dtype: str | None) -> str
     from proofline.compiler.lowering.types import _resolve_dtype
     from proofline.config import effective_settings
 
+    # A packed format describes physical storage. External tensors bind
+    # the PyTorch execution type; their checkpoint unpacking is caller-owned.
+    layouts: dict[str, Record] = target.layouts
+
+    def pointer_type(fmt: str) -> str:
+        return _POINTER_TYPES[layouts[fmt]["trace_dtype"]]
+
     inferred: str | None = None
     for node in tape.nodes:
         if node.dtype:
+            scalar: str = node.dtype.removeprefix("torch.")
+            scalar = {
+                "i64": "int64",
+                "i32": "int32",
+                "long": "int64",
+                "int": "int32",
+            }.get(scalar, scalar)
+            if scalar in {"int64", "int32", "int16", "uint8", "bool"}:
+                node.dtype = "torch." + scalar
+                continue
             fmt: str = target.canonical_format(node.dtype)
-            if fmt in _POINTER_TYPES:
+            if fmt in layouts:
                 inferred = inferred or fmt
-                node.dtype = _POINTER_TYPES[fmt]
+                node.dtype = pointer_type(fmt)
     base: str = _resolve_dtype(
         dtype
         if dtype is not None
@@ -562,8 +715,58 @@ def _bind_types(tape: Execution, target: ConstraintIR, dtype: str | None) -> str
     )
     for node in tape.nodes:
         if not node.dtype:
-            node.dtype = _POINTER_TYPES.get(base, base)
+            node.dtype = pointer_type(base)
+        if node.op == "placeholder":
+            tape.argument_dtypes[node.target] = node.dtype
+        elif node.op == "get_attr":
+            tape.state_dtypes[node.target] = node.dtype
     return base
+
+
+def _reference(tape: Execution, target: ConstraintIR, dtype: str) -> str:
+    from proofline.compiler.lowering.module import _emit_combined_module
+
+    steps: list[Record] = [
+        {"pattern": "unfused_fallback", "node": node}
+        for node in tape.nodes
+        if node.op in ("call_function", "call_method")
+    ]
+    return _emit_combined_module(
+        tape.nodes, steps, [{}] * len(steps), target, dtype, None
+    )
+
+
+def _dispatch(tape: Execution) -> str:
+    # Generated launchers specialize on linked shapes. Keep imports lazy so
+    # a package also runs on CPU hosts and preserves autograd via PyTorch.
+    signature: tuple[tuple[Shape, str], ...] = tuple(
+        (node.shape, node.dtype)
+        for node in tape.nodes
+        if node.op in ("placeholder", "get_attr")
+    )
+    return f"""
+
+_reference = run_fused_module
+_signature = {signature!r}
+
+
+def run_fused_module(model, *args):
+    tensors = args + tuple(_get_attr(model, name) for name in {tuple(tape.state)!r})
+    if tensors and len(tensors) == len(_signature) and all(
+        x.is_cuda and x.device == tensors[0].device
+        and tuple(x.shape) == shape and str(x.dtype) == dtype
+        and not (torch.is_grad_enabled() and x.requires_grad)
+        for x, (shape, dtype) in zip(tensors, _signature)
+    ):
+        try:
+            from ._triton import run_fused_module as accelerated
+        except ModuleNotFoundError as issue:
+            if issue.name != "triton":
+                raise
+        else:
+            return accelerated(model, *args)
+    return _reference(model, *args)
+"""
 
 
 def lower_semantic_to_python(
@@ -576,7 +779,6 @@ def lower_semantic_to_python(
     context_len: int | None = None,
 ) -> Record:
     """Emit a standalone torch reference with explicit inputs and state."""
-    from proofline.compiler.lowering.module import _emit_combined_module
     from proofline.host.ir import physical
 
     with physical(target) as device:
@@ -587,17 +789,18 @@ def lower_semantic_to_python(
             context_len=context_len,
         )
         base: str = _bind_types(tape, device.constraints, dtype)
-        steps: list[Record] = [
-            {"pattern": "unfused_fallback", "node": node}
-            for node in tape.nodes
-            if node.op in ("call_function", "call_method")
-        ]
-        code: str = _emit_combined_module(
-            tape.nodes, steps, [{}] * len(steps), device.constraints, base, None
-        )
+        code: str = _reference(tape, device.constraints, base)
         ast.parse(code)
         return dict(
-            _signature(tape, subject, device.constraints),
+            _signature(
+                tape,
+                subject,
+                device.constraints,
+                base,
+                batch_size,
+                prompt_len,
+                context_len,
+            ),
             kind="semantic_python",
             dtype=base,
             combined_code=code,
@@ -614,6 +817,7 @@ def lower_semantic_to_triton(
     max_rel_error: float | None = None,
     fuse_fp8_epilogue: bool = False,
     verify_cpu: bool = True,
+    package_semantics: str | None = None,
     batch_size: int = 1,
     prompt_len: int = 1,
     context_len: int | None = None,
@@ -645,7 +849,14 @@ def lower_semantic_to_triton(
         ):
             from proofline.discovery.precision_ir import pareto_ir
 
-            plan = pareto_ir(subject, cap, max_rel_error=max_rel_error,batch_size=batch_size,prompt_len=prompt_len,context_len=context_len)
+            plan = pareto_ir(
+                subject,
+                cap,
+                max_rel_error=max_rel_error,
+                batch_size=batch_size,
+                prompt_len=prompt_len,
+                context_len=context_len,
+            )
         precision, summary = _extract_layer_precision_map(plan, max_rel_error)
         if plan:
             for layer in plan["layers"]:
@@ -663,7 +874,19 @@ def lower_semantic_to_triton(
             fuse_fp8_epilogue,
             (lambda groups: _verify(tape, groups)) if verify_cpu else None,
         )
-        result.update(_signature(tape, subject, cap))
+        result.update(
+            _signature(tape, subject, cap, base, batch_size, prompt_len, context_len)
+        )
+        if package_semantics is not None:
+            # Fused epilogues can change rounding relative to eager execution.
+            # Keep candidate kernels available for inspection in exact packages.
+            accelerated: bool = package_semantics == "numerical" and bool(
+                result["summary"]["n_triton_kernels"]
+            )
+            result["runtime"] = "guarded_triton" if accelerated else "torch"
+            result["entry_code"] = _reference(tape, cap, base) + (
+                _dispatch(tape) if accelerated else ""
+            )
         parity: Record = result["cpu_semantic_parity"]
         result["provenance"] = "SEMANTIC_IR+TRITON_CODEGEN"
         if not parity.get("skipped"):

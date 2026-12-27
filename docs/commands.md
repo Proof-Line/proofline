@@ -65,6 +65,27 @@ before. `--config` may appear before or after a verb. A command snapshots its
 configuration for the entire invocation. See [configuration resolution](configuration.md)
 for working-directory, environment, explicit file, and Python scope precedence.
 
+## Replay one workload across commands
+
+The [paired workflow](dual-ir.md) uses saved JSON instead of loading a
+model factory or a device profile at every invocation. Produce an image
+with `source compile` and a machine with `constraints -o FILE`. For a
+complete walkthrough from the installed wheel, run `proofline skill paired`.
+
+| Input role | How to supply it |
+|---|---|
+| Positional model or pair | `--from ir FILE` or `--from ir A B`, including [check and diff](analysis.md), fit, plan, blueprint, compile, optimize, gap, bench and locate-error |
+| Named region | `--ir FILE --region ID` with schedule, forge scaffold, discovery, operator tuning, precision search and code inspection |
+| System | `constraints --system --gpu DEVICE -o FILE`, then `--constraints FILE` for [plan and cluster](fleet.md#replay-a-saved-model-and-site) |
+| Custom cost stages | `solve COST.toml --ir MODEL.json`; see [composition](program.md#price-a-saved-invocation) |
+| Measurement | `gap --from ir MODEL.json --benchmark REPORT.json` or `--from-trace TRACE.json`; see [reconciliation](evidence.md) |
+
+Use `--entry`, repeated named `--input` and `--member` options, and
+`--bind NAME=VALUE` for semantic linkage. The same saved call can be
+specialized with `--batch-size`, `--prompt-len` and `--context-len` when
+the corresponding axes are symbolic. For an existing model selector,
+keep the original invocation and its input syntax.
+
 ## Target recipes
 
 A leading `@` explicitly selects an entry in `catalogs.targets`. Example:
@@ -249,10 +270,10 @@ proofline constraints --constraints build/target.json --json
 `--gpu` takes a preset, configured device or measured JSON file. Omit it
 to use `defaults.analysis.gpu`. The text view shows effective limits;
 `-o` saves the complete [Constraint IR](constraint-ir.md). Use
-`--constraints FILE` in place of `--gpu DEVICE` with `source optimize`,
-`compile`, `optimize`, `forge`, `schedule`, fresh `autoopt` requests and
-[AutoLoop experiments](experiments.md#budget-a-physical-schedule).
-Both inputs select a single device.
+`--constraints FILE` in place of `--gpu DEVICE` for a [paired query](dual-ir.md),
+including `source optimize`, schedules and [AutoLoop experiments](experiments.md#budget-a-physical-schedule).
+A device image pins a single machine type. Serving and planning take
+the device count separately; `plan` and `cluster` also accept a site image.
 For [the corresponding tools over MCP](mcp.md#send-a-physical-environment-with-a-request),
 pass the same object in `constraints` instead of a server-local `gpu` name.
 

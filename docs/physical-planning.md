@@ -19,6 +19,29 @@ The [retargeting walkthrough](constraint-ir.md) follows the two saved
 inputs to the actual launch. It changes one per-block limit and examines
 the Triton pipeline depth, estimated panel storage and adjustment reason.
 
+### Storage quotes and executable panels
+
+Read `optimization.target.weight_storage_bytes` and
+`optimization.target.activation_bytes` for the two logical widths. The older
+`element_bytes` field still displays the weight width rounded up to a whole
+byte. An explicit `profile.element_bytes` overrides both widths for a
+uniform-transfer scenario. Index and predicate tensors keep their own widths.
+
+For a 32 × 128 activation and a 128 × 256 learned matrix, a fused product
+and ReLU move at least `(32*128 + 32*256)*4 + 128*256*0.75 = 73,728`
+bytes when activations cost four bytes and weights cost three quarters
+of a byte. A second use reads the matrix again. A new matrix product
+materializes an activation, even if its inputs were both stored weights.
+A broadcast bias adds one vector read per invocation. When a product
+uses split-K, the final reduction owns the bias; partial sums remain dense.
+The [replay checks](../tests/source/test_operand_widths.py) compare
+fusion, reassociation and frozen affine projections with the resource solver.
+
+This price describes transfers. A generated kernel still stages the
+actual pointer types accepted by its runtime guard. The [allocation
+checks](../tests/source/test_physical_launch.py) enforce dense shared-memory
+limits even for a fractional transfer quote.
+
 ## What survives without a checkout?
 
 An application can retain the original definitions, query them on several

@@ -37,6 +37,7 @@ struct Invocation {
     std::vector<const semantics::ValueType*> inputs;
     std::vector<Step> steps;
     const semantics::Function* host{};
+    const Terms* definitions{};
 };
 
 struct Costs {

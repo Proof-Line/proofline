@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import attribution, evidence
 from proofline.config import settings
-from proofline.evidence.kineto import EventFields, read_events
+from proofline.evidence.kineto import EventFields, inline_events, read_events
 from proofline.evidence.policy import TimelinePolicy, timeline_policy
 from proofline.hardware.devices import GPU
 from proofline.host.ir import SemanticInput, physical
@@ -130,13 +130,15 @@ def attribute_from_profiler_trace(
 ) -> dict[str, Any]:
     """Attribute wall time across explicit profiler windows, or the observed GPU span."""
     precision: Any = settings("analysis")["dtype"] if dtype is None else dtype
-    if isinstance(model, SemanticInput) or semantic is not None:
+    if semantic is not None:
+        if model is not None:
+            raise ValueError("Supply the semantic program as model or semantic, once")
+        model = semantic
+    if isinstance(model, SemanticInput):
         from proofline.evidence.semantic import analyze_gap
 
-        if semantic is not None and model is not None:
-            raise ValueError("Supply the semantic program as model or semantic, once")
         return analyze_gap(
-            semantic if semantic is not None else model, gpu, trace=trace_json_path,
+            model, gpu, trace=trace_json_path,
             dtype=precision, batch_size=batch_size, prompt_len=prompt_len,
             context_len=context_len, gen_len=gen_len, quant=quant, n_steps_in_trace=n_steps_in_trace,
         )
@@ -149,9 +151,11 @@ def attribute_from_profiler_trace(
         return report
 
 
-def _read_trace(trace_json_path: str | os.PathLike[str]) -> tuple[_Samples, TimelinePolicy, dict[str, Any]]:
+def _read_trace(trace_json_path: str | os.PathLike[str] | dict[str, Any]) -> tuple[_Samples, TimelinePolicy, dict[str, Any]]:
     policy: TimelinePolicy = timeline_policy()
     metadata: dict[str, Any] = {}
+    if isinstance(trace_json_path, dict):
+        return _project(inline_events(trace_json_path, metadata), policy), policy, metadata
     events: Iterable[EventFields] = read_events(
         trace_json_path,
         projection_min_bytes=policy.projection_min_bytes,

@@ -1,5 +1,7 @@
 #include "proofline/application/source_decoder.hpp"
 
+#include "proofline/semantics/call_arguments.hpp"
+#include "proofline/semantics/computation.hpp"
 #include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/selection.hpp"
 #include "proofline/transformation/deployment_analysis.hpp"
@@ -9,6 +11,8 @@
 #include <limits>
 #include <ranges>
 #include <set>
+#include <stdexcept>
+#include <utility>
 
 namespace proofline::application::serving {
 namespace {
@@ -485,6 +489,48 @@ source_decoder(const Linkage& linked) {
     if (shape.mlp_matrices != 2 && shape.mlp_matrices != 3)
         return {};
     return shape;
+}
+
+std::optional<planning::DecoderIR>
+compact_decoder(const semantics::Program& program, const semantics::LinkRequest& link) {
+    auto decoder = planning::read_decoder(program, link.entry);
+    if (decoder && (!link.inputs.empty() || !link.members.empty() || !link.bindings.empty()))
+        throw std::invalid_argument(
+            "Decoder dimensions are fixed by the Semantic IR; use batch_size, prompt_len, "
+            "context_len and gen_len for the workload"
+        );
+    return decoder;
+}
+
+std::optional<DecoderBinding>
+bind_decoder(
+    const semantics::Program& program,
+    const semantics::Linkage& linked,
+    const semantics::LinkRequest& link
+) {
+    if (const auto shape = source_decoder(linked))
+        return DecoderBinding{*shape, {}};
+    // Try the token convention only when no declared shape would change.
+    // The inferred fact becomes visible only after matching the full decoder.
+    if (!link.inputs.empty() || linked.roots.size() != 1
+        || !std::ranges::any_of(linked.program.functions, [](const Function& fn) {
+               return std::ranges::contains(fn.terms, "scaled_dot_product_attention", &Term::op);
+           }))
+        return {};
+    const auto* entry = Modules(linked.program).function(linked.roots.front());
+    if (!entry || parameters(*entry).empty())
+        return {};
+    const std::string tokens = parameters(*entry).front();
+    const auto arg = std::ranges::find_if(entry->terms, [&](const Term& term) {
+        return term.op == "argument" && option(term, "name") == tokens;
+    });
+    if (arg == entry->terms.end() || arg->type.shape)
+        return {};
+    LinkRequest inferred = link;
+    inferred.inputs[tokens] = {Shape{"B", "T"}, "int64"};
+    if (const auto shape = source_decoder(link_program(program, inferred)))
+        return DecoderBinding{*shape, std::move(inferred.inputs)};
+    return {};
 }
 
 } // namespace proofline::application::serving

@@ -36,7 +36,8 @@ namespace proofline::transformation::machine {
     std::span<const semantics::Id> members,
     std::span<const semantics::Id> operands,
     std::span<const compiler::Dimension> dimensions,
-    std::span<const compiler::Edge> original
+    std::span<const compiler::Edge> original,
+    std::string_view dtype
 );
 
 // Price the same tree on a linked shape without rebuilding a function,
@@ -45,7 +46,19 @@ namespace proofline::transformation::machine {
     const rewrites::ProductStudy& study,
     const rewrites::RewritePolicy& policy,
     const products::Tree& tree,
-    const products::ShapeKey& shapes
+    const products::ShapeKey& shapes,
+    std::span<const double> widths,
+    double activation_bytes
 );
 
 } // namespace proofline::transformation::machine
+
+namespace proofline::transformation::rewrites {
+[[nodiscard]] RewritePlan plan_rewrites(
+    const semantics::Region&,
+    std::span<const Traits>,
+    const RewritePolicy&,
+    const ProductStudy&,
+    std::string_view dtype
+);
+} // namespace proofline::transformation::rewrites

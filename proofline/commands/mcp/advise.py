@@ -14,13 +14,15 @@ from proofline.config import effective_settings
 
 def _policy() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("check")
-    policy.update({k: effective_settings("analysis")[k] for k in ("gpu", "dtype")})
+    analysis: dict[str, Any] = effective_settings("analysis")
+    policy.update({k: analysis[k] for k in ("gpu", "dtype")})
     policy["input"] = None
     return policy
 
 
 def description() -> dict[str, Any]:
     policy: dict[str, Any] = _policy()
+    inline: dict[str, Any] = effective_settings("check")
     return {
         "description": "Rank optimization actions and savings for a Semantic IR, PyTorch model or .gguf.",
         "inputSchema": {
@@ -41,6 +43,7 @@ def description() -> dict[str, Any]:
                 "then": {"properties": {"include_backward": {"const": False}}},
                 "else": {"required": ["input_spec"]},
             },
+            "else": {"properties": {key: _ns(default=inline[key]) for key in ("gpu", "dtype")}},
             **EXCLUSIVE_TARGET,
             "additionalProperties": False,
         },
@@ -48,16 +51,28 @@ def description() -> dict[str, Any]:
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import CheckRequest, CheckResult, check
     from proofline.graph.trace import report_error
+    from proofline.host.analysis import CheckRequest, CheckResult, check
 
+    # Preserve the standalone live advisor's defaults. An inline program
+    # asks for the same waterfall as check --from ir --advise.
+    policy: dict[str, Any] = (
+        effective_settings("check") if isinstance(args.get("target"), dict) else _policy()
+    )
     request: CheckRequest = request_for(
         {**args, "advise": True, "backward": _req_strict_bool(args, "include_backward", False)},
-        _policy(), section="check",
+        policy,
+        section="check",
     )
-    if isinstance(request.target, str) and not request.target.lower().endswith(".gguf") and not request.input_spec:
+    if (
+        isinstance(request.target, str)
+        and not request.target.lower().endswith(".gguf")
+        and not request.input_spec
+    ):
         raise ValueError("'input_spec' is required for PyTorch advise targets")
     result: CheckResult = check(request)
     if result.advice is None:
-        raise ValueError(report_error(result.report) or "The selected graph requires a complete trace for advice")
+        raise ValueError(
+            report_error(result.report) or "The selected graph requires a complete trace for advice"
+        )
     return result.advice

@@ -359,6 +359,12 @@ def format_error_localization_report(rep: Mapping[str, Any]) -> str:
             f", error_reduction={culprit['error_reduction_pct']}%" if "error_reduction_pct" in culprit else ""
         )
         lines.append(f"  Culprit Op   : {culprit.get('path')} ({culprit.get('source')}{extra})")
+        path: str = str(culprit.get("path"))
+        for side in ("baseline", "candidate"):
+            probes = section(section(rep.get(side)).get("site_probes"))
+            site = section(probes.get(path))
+            if site:
+                lines.append(f"    {side} site {site.get('id')}: {site.get('name')} ({site.get('op')})")
     elif ll.get("alignment_mode"):
         lines.append(
             f"  Layer Trace  : alignment={ll.get('alignment_mode')} (modules={ll.get('n_aligned_modules', 0)})"

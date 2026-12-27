@@ -53,6 +53,12 @@ main() {
     }
     locked.profiles.front().samples = 3;
     assert(recommend_fixed(t, locked, search).candidates == 0);
+    Search single = search;
+    single.world = 1;
+    single.batch = 15;
+    const auto accumulated = recommend_fixed(t, locked, single);
+    assert(accumulated.best && accumulated.best->strategy.microbatches == 5);
+    assert(accumulated.best->local_batch == 3);
     t.usable = 1;
     const Recommendation small = recommend(t, module, search);
     assert(!small.best && !small.fitting && small.least_bytes && *small.least_bytes > t.usable);

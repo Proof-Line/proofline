@@ -30,3 +30,17 @@ flag before quoting a recipe or a time.
 Times are modeled microseconds. CPU verification tests numerical behavior
 on sampled inputs; validate the chosen implementation on representative
 data before reporting application accuracy or device speed.
+
+## Compare recipes on the same saved graph
+
+Use the projection from `proofline skill paired`:
+
+```sh
+proofline pareto op --ir model.json --entry Projection --input x=256,128:bf16 \
+  --region 0 --constraints gpu.json --max-rel-error 0.01 --json
+proofline pareto module --from ir model.json --entry Projection --input x=256,128:bf16 \
+  --constraints gpu.json --max-rel-error 0.01 --json
+```
+
+The operation query uses one linked shape. The module query can choose
+different recipes across sites and prices casts at their boundaries.

@@ -42,9 +42,12 @@ def compile_interchange_ir(path: str | Path, *, frontend: str | None = None) -> 
     return image
 
 
-def interchange_kind(document: Mapping[str, Any]) -> Kind | None:
-    program = document.get("program", document)
-    kind = program.get("attributes", {}).get("frontend")
+def interchange_kind(document: Mapping[str, Any] | SemanticInput) -> Kind | None:
+    if isinstance(document, Mapping):
+        program = document.get("program", document)
+        kind: str = program.get("attributes", {}).get("frontend", "")
+    else:
+        kind = document.frontend
     if kind in ("onnx", "gguf"):
         return "onnx" if kind == "onnx" else "gguf"
     return None
@@ -59,8 +62,9 @@ def analyze_interchange(
     gen_len: int,
     batch_size: int,
     advise: bool = False,
+    kv_dtype: str | None = None,
 ) -> tuple[Record, Record | None]:
-    kind = interchange_kind(subject.document)
+    kind = interchange_kind(subject)
     if kind is None:
         raise ValueError("Expected ONNX or GGUF Semantic IR")
     # Use the normal source reader for envelope, SSA, and binding checks.
@@ -100,9 +104,14 @@ def analyze_interchange(
 
         from proofline.serving.gguf import analyze_gguf_generation
 
-        packed = _gguf_snapshot(fn)
+        packed = _gguf_snapshot(fn, kv_dtype=kv_dtype)
         report = analyze_gguf_generation(
-            packed, gpu, prompt_len=prompt_len, gen_len=gen_len, batch_size=batch_size
+            packed,
+            gpu,
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            batch_size=batch_size,
+            kv_dtype=kv_dtype,
         )
         advice: Record | None = None
         if advise:
@@ -111,6 +120,7 @@ def analyze_interchange(
             advice = advise_gguf_graph(
                 packed,
                 gpu,
+                kv_dtype=kv_dtype,
                 prompt_len=prompt_len,
                 gen_len=gen_len,
                 batch_size=batch_size,
@@ -212,6 +222,24 @@ def _onnx_graph(fn: Record, attrs: Record, linked: Record) -> OnnxGraph:
     weights: dict[str, TensorType] = {}
     tensors: dict[str, TensorType] = {}
     types: dict[int, Record] = {fact["id"]: fact["type"] for fact in linked["facts"]}
+    # ONNX dim_param names are global to the graph. Supplying x=[7,512]
+    # for x=[B,512] also fixes B on y=[B,512], even where the source
+    # linker intentionally treats ONNX operators as opaque. An unnamed ?
+    # has no identity and is independent of every other unknown axis.
+    axes: dict[str, int] = {}
+    for port in fn["terms"]:
+        if port["op"] not in ("argument", "parameter"):
+            continue
+        declared: list[str] = port["type"]["shape"] or []
+        resolved: list[str] = types[port["id"]]["shape"] or []
+        if len(declared) != len(resolved):
+            continue
+        for symbol, extent in zip(declared, resolved, strict=True):
+            if symbol in ("", "?") or symbol.isdigit() or not extent.isdigit():
+                continue
+            size: int = int(extent)
+            if axes.setdefault(symbol, size) != size:
+                raise ValueError(f"Conflicting ONNX dimensions for {symbol!r}")
     for term in fn["terms"]:
         op: str = term["op"]
         key: int = term["id"]
@@ -223,7 +251,10 @@ def _onnx_graph(fn: Record, attrs: Record, linked: Record) -> OnnxGraph:
         # changing a binding never reuses a previous workload observation.
         if is_port or term["type"]["shape"] is not None:
             value: Record = types[key]
-            tensor = TensorType(tuple(value["shape"] or ()), value["dtype"])
+            tensor = TensorType(
+                tuple(axes.get(axis, axis) for axis in value["shape"] or ()),
+                value["dtype"],
+            )
             tensors[name] = tensor
             if is_port:
                 (inputs if op == "argument" else weights)[name] = tensor
@@ -278,12 +309,13 @@ def _onnx_graph(fn: Record, attrs: Record, linked: Record) -> OnnxGraph:
 
 
 def _gguf_program(path: Path) -> Record:
-    from proofline.config import settings
+    from proofline.config import current_config, settings
     from proofline.serving.generation import selected
     from proofline.serving.gguf import (
         GGML,
         GGUF,
         _block,
+        _block_tables,
         _ggml_kv_bytes_per_elem,
         scan_gguf_file,
     )
@@ -308,6 +340,9 @@ def _gguf_program(path: Path) -> Record:
         "gguf.path": str(path),
         "gguf.kv_dtype": kv,
         "gguf.kv_bytes": str(_ggml_kv_bytes_per_elem(kv)),
+        "gguf.kv_layouts": json.dumps(
+            current_config().memoize(_block_tables)[1], sort_keys=True
+        ),
     }
     for group, values in (
         ("meta", metadata),
@@ -356,7 +391,7 @@ def _gguf_program(path: Path) -> Record:
     )
 
 
-def _gguf_snapshot(fn: Record) -> GGUFSnapshot:
+def _gguf_snapshot(fn: Record, *, kv_dtype: str | None = None) -> GGUFSnapshot:
     from proofline.serving.gguf import Block, GGUFDefaults, GGUFSnapshot, _payload
 
     terms: list[Record] = fn["terms"]
@@ -404,6 +439,18 @@ def _gguf_snapshot(fn: Record) -> GGUFSnapshot:
         tensors[name] = (shape, code, _payload(shape, layouts[code][1]))
     stats = section("stats.")
     stats["n_tensors"] = len(tensors)
+    cache: str = options["gguf.kv_dtype"]
+    cache_bytes: float = float(options["gguf.kv_bytes"])
+    if kv_dtype is not None and kv_dtype != cache and "gguf.kv_layouts" in options:
+        # Older images only saved the selected cache. For those, the existing
+        # GGML reader resolves explicit overrides from the caller's catalog.
+        table: dict[str, float] = json.loads(options["gguf.kv_layouts"])
+        cache_key: str = kv_dtype.lower().strip()
+        if cache_key not in table:
+            raise ValueError(
+                f"Unknown GGML KV-cache dtype {kv_dtype!r}; supported={sorted(table)}"
+            )
+        cache, cache_bytes = kv_dtype, float(table[cache_key])
     return GGUFSnapshot(
         options["gguf.path"],
         section("meta."),
@@ -411,6 +458,6 @@ def _gguf_snapshot(fn: Record) -> GGUFSnapshot:
         stats,
         defaults,
         layouts,
-        options["gguf.kv_dtype"],
-        float(options["gguf.kv_bytes"]),
+        cache,
+        cache_bytes,
     )

@@ -2,6 +2,23 @@
 
 All notable changes to Proofline are documented here.
 
+## Unreleased — paired engine replay
+
+- [Bind a saved semantic program and a physical environment](docs/dual-ir.md)
+  once. Reuse them in the SDK, CLI and MCP for analysis, generation,
+  training, system planning, compilation, search, tuning and evidence.
+  `proofline skill paired` ships a runnable example.
+- Compose native graph and decoder costs with [custom resource stages](docs/program.md).
+  Shared weights occupy one allocation; repeated accesses contribute traffic
+  per use. Storage, activation, index, cache and vocabulary widths have
+  independent roles.
+- [Emit standalone kernels or a lifted-state implementation](docs/compiler.md)
+  from saved documents. Original-source publication checks the matching
+  checkout. A live capture exposes its observed path as `CapturedProgram.semantic`.
+- [Replay tuning sessions and measurements](docs/experiments.md) with
+  semantic, binding, workload and physical identities. Retargeting keeps
+  recorded wall time distinct from the new modeled estimate.
+
 ## v2.3.0 — Native engine and editable PyTorch source
 
 ### Installation and migration

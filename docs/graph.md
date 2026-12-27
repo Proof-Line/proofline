@@ -213,6 +213,56 @@ that produces a 2.509 µs modeled floor in both views. The meta trace uses FP16:
 proofline check 'torch.nn:Linear(4096,4096,bias=False)' --gpu h100 --input 1,4096 --dtype w4a16 --formal-z3 --json
 ```
 
+### Replaying saved graphs at mixed precision
+
+A [SemanticInput](../proofline/host/ir.py) keeps ordered occurrences and
+storage identities separately. `subject.sites()` reports logical shapes and
+element counts. `subject.dag(dtype)` asks the [native graph
+projection](../cpp/src/application/semantic_graph.cpp) to price the same sites
+at the active target's physical widths. For a detached machine, use
+`Engine(machine).check(subject, dtype=...)` or call `subject.dag` inside
+`with physical(machine)` from `proofline.host.ir`. The latter returns an
+editable graph; `compile_dag` and `report_from_dag` honor its
+`notes["physical_storage"]` instead of scaling its bytes a second time.
+To change layouts, project the original semantic input again. Live Torch
+captures retain their arithmetic-width storage contract.
+
+For `factor = w @ w; y = (x @ factor) @ w`, a 5 × 5 parameter at 0.75
+bytes per element occupies 18.75 modeled bytes and contributes 56.25
+bytes of reads. The result of the first product uses activation precision.
+A blueprint can precompute it at weight load. The second product depends
+on the external argument `x` even though its only graph parent is static,
+so it stays in the runtime plan.
+
+The [tensor schedule](../cpp/src/performance/tensor_work.cpp) keeps
+non-floating inputs such as token IDs at their declared widths. For an
+INT64 lookup with three output channels followed by ReLU, the peak per
+token at activation width `a` is `max(8 + 3*a, 6*a)` bytes: allocate the
+lookup output before releasing the indices, then the ReLU output before
+releasing its input. The first stage dominates at FP16, the second at
+FP32. The solver and serving capacity calculation evaluate the same live
+sets. These are storage requirements for the linked order, separate from
+allocator overheads and any scheduling changes in a generated executable.
+
+### Replaying sampled stages and auxiliary results
+
+A sampled execution carries two complementary descriptions. The operator
+ledger records the actual work convention and the traffic of each unfused
+kernel. Its stage partition records which values escaped fusion. For example,
+a 32 × 128 BF16 layer normalization with a learned scale and bias reads or
+writes 16,896 bytes at the stage boundary. The original kernel also writes
+two 32-element FP32 statistics, for 17,152 unfused bytes. The latter is the
+traffic used by the resource solver. A captured GELU keeps its measured
+operation convention, while an authored tensor program uses its operator
+equations.
+
+Token IDs, pooling indices and auxiliary statistics keep their own widths.
+Returning the indices of a max pool adds an observable output of the same
+site, rather than a second kernel. Likewise, a sliced or shared weight
+retains one resident allocation even when the first operand reveals only
+part of its storage. The [cross-engine replay tests](../tests/graph/test_semantic_storage.py)
+exercise private formats, historical trace data, aliasing and retargeting.
+
 ### Execution phases
 
 | Phase | Costs |

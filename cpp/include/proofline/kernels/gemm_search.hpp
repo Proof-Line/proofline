@@ -141,6 +141,17 @@ class GemmPlanner {
 public:
     GemmPlanner(GemmTarget target, GemmPolicy policy, const BankPolicy& layout);
     [[nodiscard]] GemmPlan search(const GemmRequest& request) const;
+    [[nodiscard]] GemmPlan search(const GemmRequest&, schedule::GemmWidths) const;
+    [[nodiscard]] GemmSlice inspect(
+        const GemmRequest&,
+        GemmSize,
+        GemmSize,
+        GemmSize,
+        GemmSize,
+        schedule::Kind,
+        GemmSize,
+        std::optional<schedule::GemmWidths>
+    ) const;
     [[nodiscard]] GemmSlice inspect(
         const GemmRequest&,
         GemmSize m,
@@ -164,6 +175,13 @@ public:
         std::array<double, 3> walls_us
     ) const;
 
+    [[nodiscard]] GemmDomain certificate(
+        GemmRequest,
+        const GemmConstraints&,
+        std::array<double, 3> walls_us,
+        std::optional<schedule::GemmWidths>
+    ) const;
+
     [[nodiscard]] const std::vector<BankAudit>&
     audits() const noexcept {
         return audits_;
@@ -179,7 +197,7 @@ private:
     [[nodiscard]] GemmPlan solve(
         const GemmRequest&,
         bool fp8_epilogue,
-        double traffic_bytes,
+        std::optional<schedule::GemmWidths> widths,
         const GemmConstraints* certificate,
         std::array<double, 3> walls_us
     ) const;

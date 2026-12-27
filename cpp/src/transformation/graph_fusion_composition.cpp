@@ -20,20 +20,38 @@ using semantics::Term;
 using Ids = std::vector<Id>;
 
 std::optional<machine::ProjectionCost>
-projection_cost(const Pricing& pricing, const Options& options, const ProjectionPack& pack) {
+projection_cost(
+    const Terms& terms,
+    const Pricing& pricing,
+    const Options& options,
+    const ProjectionPack& pack
+) {
     const auto input = machine::projection_matrix(pricing.type(pack.input));
     if (!input)
         return {};
     std::vector<std::size_t> widths;
     widths.reserve(pack.projections.size());
+    std::vector<unsigned char> biased;
     for (const Id id : pack.projections) {
         const auto output = machine::projection_matrix(pricing.type(id));
         if (!output || input->rows != output->rows)
             return {};
         widths.push_back(output->cols);
+        const auto projection = semantics::projection(*terms.at(id), terms);
+        biased.push_back(projection ? projection->bias.has_value() : pack.bias);
     }
     const auto& target = options.target ? *options.target : machine::nominal(options.dtype);
-    return machine::price_projections(target, input->rows, input->cols, widths, pack.bias);
+    return machine::price_projections(
+        target,
+        input->rows,
+        input->cols,
+        widths,
+        pack.bias,
+        {},
+        false,
+        options.dtype,
+        biased
+    );
 }
 
 // A packed projection's output has one allocation. It is present while
@@ -99,9 +117,9 @@ packed_state(
         return {};
     const auto& target = options.target ? *options.target : machine::nominal(options.dtype);
     Cost state{.launches = 1};
-    machine::price_snapshot(state, target, elements->weights);
+    machine::price_snapshot(state, target, elements->weights, options.dtype);
     if (pack.bias)
-        machine::price_snapshot(state, target, elements->columns);
+        machine::price_snapshot(state, target, elements->columns, options.dtype);
     return state;
 }
 
@@ -250,7 +268,8 @@ by_invocation(
             continue;
         bound.specialize(visit);
         reference.add(pricing.original(choice.members), visit);
-        const auto producers = pack ? projection_cost(pricing, options, *pack) : std::nullopt;
+        const auto producers =
+            pack ? projection_cost(terms, pricing, options, *pack) : std::nullopt;
         for (std::size_t i = 0; i < alternatives.size(); ++i) {
             Candidate& candidate = choice.alternatives[i];
             if (candidate.port_issue)
@@ -291,7 +310,7 @@ price_projection_pack(
     Choice& choice
 ) {
     const Pricing pricing(terms, options);
-    const auto producers = projection_cost(pricing, options, pack);
+    const auto producers = projection_cost(terms, pricing, options, pack);
     const auto state = producers ? std::nullopt : packed_state(terms, pricing, options, pack);
     choice.original = pricing.original(choice.members);
     for (Candidate& candidate : choice.alternatives) {

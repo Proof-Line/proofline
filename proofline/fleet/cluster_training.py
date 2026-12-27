@@ -74,6 +74,7 @@ class Plan:
     reliability: ClusterReliabilitySpec
     run: Run
     usable: float
+    vocabulary_delta: float
 
 
 def _plan(
@@ -119,7 +120,10 @@ def _plan(
         bound.storage,
         bound.hourly_usd,
     )
-    return Plan(study, bound.topology, bound.storage, bound.reliability, run, rank.usable_bytes)
+    return Plan(
+        study, bound.topology, bound.storage, bound.reliability, run, rank.usable_bytes,
+        rank.vocabulary_delta,
+    )
 
 
 _BREAKDOWN: tuple[str, ...] = (
@@ -369,7 +373,7 @@ def analyze_cluster_training(
         roi: profiles.Roi | None = profiles.roi() if include_roi_levers else None
         estimate: native.Estimate
         impacts: list[native.Impact]
-        estimate, impacts = plan.study.analyze(layout, roi)
+        estimate, impacts = plan.study.analyze(layout, roi, plan.vocabulary_delta)
         return _training_report(
             plan, estimate, impacts, bound, qspec, activation_checkpointing, roi
         )
@@ -422,7 +426,7 @@ def recommend_cluster_training(
             reserve=search.reserve_gib,
         )
         roi: profiles.Roi = profiles.roi()
-        ranking: native.Ranking = plan.study.recommend(search, k_top, roi)
+        ranking: native.Ranking = plan.study.recommend(search, k_top, roi, plan.vocabulary_delta)
         best: dict[str, Any] | None = None
         ranked: list[dict[str, Any]] = []
         for estimate in ranking.top:

@@ -44,6 +44,32 @@ from the query's configuration. Retain the same configuration to replay
 custom policies. `--model-ref` changes the weight reference in commands;
 an empty reference still permits placement and offload analysis.
 
+### Exact cached prefill
+
+For an observed request, use `--prompt-len T --context-len S`. The decoder
+processes **T new tokens** with exactly **S − T cached tokens**. This differs
+from a population estimate: `--prefix-hit RATE` uses a full prompt length and
+the configured cap on expected cache hits. Choose one convention per request.
+The exact count survives even when it represents a hit rate above the cap.
+
+```sh
+proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
+  --quant w4a16 --prompt-len 1 --context-len 4096 --gen-len 7 --json
+```
+
+The report contains `prompt_len=1`, `context_len=4096`,
+`prefix_cached_tokens=4095` and 512.875 MiB of KV per sequence at the
+end of generation for this Llama 3 8B example. The SDK and MCP use
+`prompt_len`, `context_len`, `gen_len`. The single-request
+[check](analysis.md) and [solve](program.md#price-a-saved-invocation)
+use the same axes and workload revision. For prompt-only billing,
+`fit` counts all logical input tokens, including the cached part.
+
+For ordinary tensor entries the two lengths bind T and S independently.
+A cross-attention query can be longer than its key sequence. The serving
+planner uses the linked graph's actual tensor storage, rather than inventing
+an implicit cache for it.
+
 ### Python and C++
 
 ```python
@@ -135,7 +161,9 @@ Each request here has 128 rows. The two products require 2,097,152 FLOPs
 and 8,192 parameter elements. Peak live storage for one invocation is
 `128 × (16 + 256) = 34,816` activation elements. Shared state occupies
 memory once; each operand use contributes traffic. Views extend the life
-of their base. Fixed buffers use activation width. The model uses logical
+of their base. Floating buffers use activation width. Integer indices and
+boolean masks retain their declared widths when choosing [the peak live
+set](graph.md#replaying-saved-graphs-at-mixed-precision). The model uses logical
 allocations and the requested encoding, excluding physical allocator
 padding, kernel-specific scratch and compiler fusion.
 

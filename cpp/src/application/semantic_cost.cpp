@@ -2,8 +2,8 @@
 #include "proofline/formula.hpp"
 
 #include <cmath>
-#include <set>
 #include <stdexcept>
+#include <unordered_set>
 
 namespace proofline::application::semantic_cost {
 namespace {
@@ -12,22 +12,39 @@ using expression::input;
 using namespace performance;
 namespace d = planning::deployment;
 
-Workload checked(Workload workload) {
+Workload
+checked(Workload workload) {
     if (!workload.batch || !workload.prompt || !workload.context.value_or(workload.prompt))
         throw std::invalid_argument("semantic cost requires positive batch, prompt and context");
     return workload;
 }
 
-std::string stage(std::size_t id) {
+std::string
+stage(std::size_t id) {
     return "ir_" + std::to_string(id);
 }
 
-Formula traffic(const TensorWork& work) {
-    return work.weight_reads * input("ir_weight_bytes")
-        + (work.activation_traffic + work.buffer_reads) * input("activation_bytes");
+Formula
+traffic(const TensorDemand& work) {
+    return work.traffic_bytes(input("ir_weight_bytes"), input("activation_bytes"));
 }
 
-void phase(Fields& fields, const std::string& label, const inference::Demand& demand) {
+Formula
+peak(const TensorDemand& work) {
+    const Formula width = input("activation_bytes");
+    if (work.live_sets.empty())
+        return work.peak_activations * width;
+    // The largest live set can differ across formats. Link all candidates
+    // once and let each machine row select its own peak.
+    std::vector<Formula> sizes;
+    sizes.reserve(work.live_sets.size());
+    for (const auto& [elements, bytes] : work.live_sets)
+        sizes.push_back(elements * width + bytes);
+    return Formula::call("max", std::move(sizes));
+}
+
+void
+phase(Fields& fields, const std::string& label, const inference::Demand& demand) {
     fields.emplace(label + "_tensor", demand.tensor_flops);
     fields.emplace(label + "_scalar", demand.scalar_flops);
     fields.emplace(label + "_traffic", demand.traffic_bytes);
@@ -35,7 +52,8 @@ void phase(Fields& fields, const std::string& label, const inference::Demand& de
 }
 } // namespace
 
-Fields machine_fields(const serving::Target& target, std::string_view format) {
+Fields
+machine_fields(const serving::Target& target, std::string_view format) {
     if (!target.devices || !(target.hourly_usd >= 0. && std::isfinite(target.hourly_usd)))
         throw std::invalid_argument("expected positive device count and nonnegative hourly_usd");
     const auto& ir = target.constraints;
@@ -47,13 +65,20 @@ Fields machine_fields(const serving::Target& target, std::string_view format) {
         throw std::invalid_argument("Constraint IR lacks a layout for " + key);
     // Per-device supplies. Scaling across the fleet belongs to the query.
     return {
-        {"devices", double(target.devices)}, {"hourly_usd", target.hourly_usd},
-        {"peak_flops", profile.peak_flops(key)}, {"bandwidth", profile.bandwidth()},
-        {"tau_graph", profile.graph_seconds()}, {"tau_eager", profile.eager_seconds()},
-        {"element_bytes", profile.storage_bytes(key)}, {"activation_bytes", layout->second.activation_bytes},
-        {"vram_bytes", profile.vram_bytes()}, {"usable_vram_bytes", profile.usable_vram_bytes()},
-        {"sram_bytes", profile.cache_capacity()}, {"sm_sram_bytes", device.sm_sram_bytes},
-        {"sm_count", device.sms}, {"host_bandwidth", device.host_bandwidth},
+        {"devices", double(target.devices)},
+        {"hourly_usd", target.hourly_usd},
+        {"peak_flops", profile.peak_flops(key)},
+        {"bandwidth", profile.bandwidth()},
+        {"tau_graph", profile.graph_seconds()},
+        {"tau_eager", profile.eager_seconds()},
+        {"element_bytes", profile.storage_bytes(key)},
+        {"activation_bytes", layout->second.activation_bytes},
+        {"vram_bytes", profile.vram_bytes()},
+        {"usable_vram_bytes", profile.usable_vram_bytes()},
+        {"sram_bytes", profile.cache_capacity()},
+        {"sm_sram_bytes", device.sm_sram_bytes},
+        {"sm_count", device.sms},
+        {"host_bandwidth", device.host_bandwidth},
         {"interconnect_bandwidth", device.interconnect_bandwidth}
     };
 }
@@ -61,13 +86,17 @@ Fields machine_fields(const serving::Target& target, std::string_view format) {
 Projection::Projection(const semantic_graph::Program& graph, Workload workload)
     : workload_(checked(workload)) {
     if (workload.generated)
-        throw std::invalid_argument("gen_len needs a decoder; use context_len for a tensor invocation");
+        throw std::invalid_argument(
+            "gen_len needs a decoder; use context_len for a tensor invocation"
+        );
     if (!graph.error().empty())
         throw std::invalid_argument("Incomplete semantic graph: " + graph.error());
     fragment_.name = graph.name();
     const TensorInvocation invocation = graph.evaluate(
-        {{"B", double(workload.batch)}, {"T", double(workload.prompt)},
-         {"S", double(workload.context.value_or(workload.prompt))}});
+        {{"B", double(workload.batch)},
+         {"T", double(workload.prompt)},
+         {"S", double(workload.context.value_or(workload.prompt))}}
+    );
     for (const TensorSite& site : invocation.sites) {
         StudyStage operation;
         operation.name = stage(site.id);
@@ -79,16 +108,17 @@ Projection::Projection(const semantic_graph::Program& graph, Workload workload)
             {"memory", traffic(site.work).compile()},
             {"dispatch", Formula(site.visits).compile()}
         };
-        origins_.emplace(operation.name, site.function + " %" + std::to_string(site.term) + " " + site.op);
+        origins_.emplace(operation.name, site.name());
         fragment_.stages.push_back(std::move(operation));
     }
     const auto& work = invocation.work;
-    const Formula state = work.parameters * input("ir_weight_bytes") + work.buffers * input("activation_bytes");
+    const Formula state =
+        work.parameters * input("ir_weight_bytes") + work.buffer_bytes(input("activation_bytes"));
     fragment_.metrics = {
         {"ir_flops", Formula(work.tensor_flops + work.scalar_flops).compile()},
         {"ir_traffic_bytes", traffic(work).compile()},
         {"ir_resident_bytes", state.compile()},
-        {"ir_peak_bytes", (input("ir_resident_bytes") + work.peak_activations * input("activation_bytes")).compile()}
+        {"ir_peak_bytes", (input("ir_resident_bytes") + peak(work)).compile()}
     };
     finish();
 }
@@ -107,20 +137,27 @@ Projection::Projection(const serving::Model& model, Workload workload)
             break;
         // A whole decode phase may change limiting resource as KV grows.
         // Keep the integrated time as a floor; max(sum) can understate sum(max).
-        const Formula floor = decode ? input("ir_decode_seconds") :
-            (input("ir_prefill_tensor") + input("ir_unpack_flops")) / input("ir_tensor_rate");
-        fragment_.stages.push_back({
-            name, decode ? StudyNames{"ir_prefill"} : StudyNames{},
-            {{"compute", input(name + "_tensor").compile()},
-             {"scalar", input(name + "_scalar").compile()},
-             {"memory", input(name + "_traffic").compile()},
-             {"dispatch", input(name + "_launches").compile()}}, floor.compile()
-        });
+        const Formula floor = decode ? input("ir_decode_seconds")
+                                     : (input("ir_prefill_tensor") + input("ir_unpack_flops"))
+                                           / input("ir_tensor_rate");
+        fragment_.stages.push_back(
+            {name,
+             decode ? StudyNames{"ir_prefill"} : StudyNames{},
+             {{"compute", input(name + "_tensor").compile()},
+              {"scalar", input(name + "_scalar").compile()},
+              {"memory", input(name + "_traffic").compile()},
+              {"dispatch", input(name + "_launches").compile()}},
+             floor.compile()}
+        );
         origins_.emplace(name, name.substr(3));
     }
     fragment_.metrics = {
-        {"ir_flops", (input("ir_prefill_tensor") + input("ir_prefill_scalar") +
-                      input("ir_decode_tensor") + input("ir_decode_scalar")).compile()},
+        {"ir_flops",
+         (input("ir_prefill_tensor")
+          + input("ir_prefill_scalar")
+          + input("ir_decode_tensor")
+          + input("ir_decode_scalar"))
+             .compile()},
         {"ir_traffic_bytes", (input("ir_prefill_traffic") + input("ir_decode_traffic")).compile()},
         {"ir_resident_bytes", input("ir_weights").compile()},
         {"ir_peak_bytes", (input("ir_weights") + input("ir_cache")).compile()},
@@ -130,60 +167,80 @@ Projection::Projection(const serving::Model& model, Workload workload)
     finish();
 }
 
-void Projection::finish() {
-    std::set<std::string> leaves;
-    for (const StudyStage& operation : fragment_.stages) {
-        for (const auto& parent : operation.after)
-            leaves.erase(parent);
-        leaves.insert(operation.name);
-    }
-    fragment_.stages.push_back(
-        {"ir_done", StudyNames(leaves.begin(), leaves.end()), {}, Formula(0.).compile()});
+void
+Projection::finish() {
+    // On equal completion times the interpreter reports the first parent.
+    // Preserve semantic order (ir_2 precedes ir_10) when joining branches.
+    std::unordered_set<std::string_view> parents;
+    for (const StudyStage& operation : fragment_.stages)
+        parents.insert(operation.after.begin(), operation.after.end());
+    StudyNames leaves;
+    for (const StudyStage& operation : fragment_.stages)
+        if (!parents.contains(operation.name))
+            leaves.push_back(operation.name);
+    fragment_.stages.push_back({"ir_done", std::move(leaves), {}, Formula(0.).compile()});
     fragment_.resources = {
         {"compute", input("ir_tensor_rate").compile()},
         {"scalar", input("ir_scalar_rate").compile()},
         {"memory", input("bandwidth").compile()},
         {"dispatch", input("tau_graph").compile(), program::Unit::SecondsPerUnit}
     };
-    fragment_.constraints = {{"ir_capacity", (input("ir_peak_bytes") <= input("usable_vram_bytes")).compile()}};
+    fragment_.constraints = {
+        {"ir_capacity", (input("ir_peak_bytes") <= input("usable_vram_bytes")).compile()}
+    };
     fragment_.objectives = {{"latency_s", Goal::Minimize}};
 }
 
-Fields Projection::fields(
-    const serving::Target& target, d::Encoding encoding,
-    inference::Coefficients costs, inference::Routing routing
+Fields
+Projection::fields(
+    const serving::Target& target,
+    d::Encoding encoding,
+    inference::Coefficients costs,
+    inference::Routing routing
 ) const {
     Fields result = machine_fields(target, encoding.format);
     const d::Offer offer = d::target_offer(
-        target.constraints, std::move(encoding), target.devices, target.hourly_usd,
-        0., decoder_ ? &*decoder_ : nullptr);
+        target.constraints,
+        std::move(encoding),
+        target.devices,
+        target.hourly_usd,
+        0.,
+        decoder_ ? &*decoder_ : nullptr
+    );
     const Count prompt = workload_.context.value_or(workload_.prompt);
-    result.insert({
-        {"ir_tensor_rate", offer.machine.tensor_rate}, {"ir_scalar_rate", offer.machine.scalar_rate},
-        {"ir_weight_bytes", offer.precision.weight_bytes}, {"ir_batch_size", double(workload_.batch)},
-        {"ir_prompt_len", double(workload_.prompt)}, {"ir_gen_len", double(workload_.generated)},
-        {"ir_context_len", double(prompt)}
-    });
+    result.insert(
+        {{"ir_tensor_rate", offer.machine.tensor_rate},
+         {"ir_scalar_rate", offer.machine.scalar_rate},
+         {"ir_weight_bytes", offer.precision.weight_bytes},
+         {"ir_batch_size", double(workload_.batch)},
+         {"ir_prompt_len", double(workload_.prompt)},
+         {"ir_gen_len", double(workload_.generated)},
+         {"ir_context_len", double(prompt)}}
+    );
     if (decoder_) {
         const inference::Plan plan{
-            decoder_->shape.architecture(), offer.machine, offer.precision, costs,
+            decoder_->shape.architecture(),
+            offer.machine,
+            offer.precision,
+            costs,
             {prompt, workload_.generated, prompt - workload_.prompt, 0, routing}
         };
         const auto phases = plan.demand(workload_.batch);
         const auto& estimate = phases.estimate;
-        result.insert({
-            {"ir_weights", estimate.weights_bytes},
-            {"ir_cache", estimate.kv_retained + estimate.state_bytes},
-            {"ir_unpack_flops", phases.unpack_flops},
-            {"ir_decode_seconds", estimate.decode_time}
-        });
+        result.insert(
+            {{"ir_weights", estimate.weights_bytes},
+             {"ir_cache", estimate.kv_retained + estimate.state_bytes},
+             {"ir_unpack_flops", phases.unpack_flops},
+             {"ir_decode_seconds", estimate.decode_time}}
+        );
         phase(result, "ir_prefill", phases.prefill);
         phase(result, "ir_decode", phases.decode);
     }
     return result;
 }
 
-ResourceProgram Projection::program(const serving::Target& target, std::string_view format) const {
+ResourceProgram
+Projection::program(const serving::Target& target, std::string_view format) const {
     ResourceProgram result = fragment_;
     const auto encoding = d::builtin_encoding(target.constraints, format);
     const auto costs = decoder_ ? d::builtin_costs(decoder_->shape) : inference::Coefficients{};

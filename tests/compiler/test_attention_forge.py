@@ -319,3 +319,98 @@ def test_emitted_attention_on_strided_inputs(
             keys: int = max(0, end + kv_len - q_len) if causal else kv_len
             rows += (end - start) * min(splits, (keys + bc - 1) // bc)
         assert program["_workspace_rows"](q_len, kv_len, br, bc, splits, causal) == rows
+
+
+@pytest.mark.parametrize("queries,keys", [(3, 97), (77, 41), (45, 45)])
+def test_top_left_sdpa_counts_reachable_keys_and_issued_grid(
+    queries: int, keys: int
+) -> None:
+    options: dict[str, Any] = {
+        "batch": 1,
+        "num_q_heads": 2,
+        "num_kv_heads": 1,
+        "head_dim": 32,
+        "q_len": queries,
+        "kv_len": keys,
+        "dtype": "fp16",
+        "causal": True,
+    }
+    upper: dict[str, Any] = solve_attention_schedule(
+        device="h100", causal_alignment="top_left", **options
+    )
+    suffix: dict[str, Any] = solve_attention_schedule(device="h100", **options)
+    assert upper["work_summary"]["active_qk_pairs_per_head"] == sum(
+        min(keys, row + 1) for row in range(queries)
+    )
+    assert suffix["work_summary"]["active_qk_pairs_per_head"] == sum(
+        max(0, keys - queries + row + 1) for row in range(queries)
+    )
+    assert upper["work_summary"]["Q_compulsory_MB"] == round(
+        32 * 2 * (2 * 2 * queries + 2 * min(keys, queries)) / 1e6, 4
+    )
+    assert upper["best_schedule"]["empty_q_zero_fill_ctas"] == 0
+    assert upper["problem"]["kv_len"] == keys
+    if queries <= keys:
+        visible: dict[str, Any] = solve_attention_schedule(
+            device="h100", **{**options, "kv_len": queries}
+        )
+        assert upper["top_candidates"] == visible["top_candidates"]
+
+
+@pytest.mark.parametrize("splits", [1, 2])
+def test_dynamic_upper_left_starter(tmp_path: Path, splits: int) -> None:
+    """One generated module crosses both sides of Q == K, including split-KV."""
+    import os
+
+    torch: Any = pytest.importorskip("torch")
+    pytest.importorskip("triton")
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device: str = "cpu"
+    elif torch.cuda.is_available() and torch.version.cuda is not None:
+        device = "cuda"
+    else:
+        pytest.skip("Set TRITON_INTERPRET=1 for CPU execution or use CUDA")
+    report: dict[str, Any] = synthesize_kernel_scaffold(
+        "attention",
+        "h100",
+        batch=1,
+        num_q_heads=2,
+        num_kv_heads=1,
+        head_dim=32,
+        q_len=35,
+        kv_len=97,
+        causal=True,
+        causal_alignment="top_left",
+        dtype="fp16",
+        config_overrides={
+            "Br": 16,
+            "Bc": 16,
+            "num_warps": 1,
+            "num_stages": 1,
+            "split_kv": splits,
+            "schedule_order": "standard",
+        },
+    )
+    path: Path = tmp_path / "top_left.py"
+    path.write_text(report["code"], encoding="utf-8")
+    launch: Any = runpy.run_path(str(path))["launch_proofline_flash_attn"]
+    rng: Any = torch.Generator(device=device).manual_seed(600008)
+    for rows, keys in [(35, 97), (51, 33), (3, 97)]:
+        q: Any = torch.randn(
+            1, 2, rows, 32, dtype=torch.float16, device=device, generator=rng
+        )
+        k: Any = torch.randn(
+            1, 1, keys, 32, dtype=torch.float16, device=device, generator=rng
+        )
+        v: Any = torch.randn(
+            1, 1, keys, 32, dtype=torch.float16, device=device, generator=rng
+        )
+        expected: Any = torch.nn.functional.scaled_dot_product_attention(
+            q.float(),
+            k.float().expand(-1, 2, -1, -1),
+            v.float().expand(-1, 2, -1, -1),
+            is_causal=True,
+        )
+        torch.testing.assert_close(
+            launch(q, k, v).float(), expected, rtol=0.003, atol=0.003
+        )

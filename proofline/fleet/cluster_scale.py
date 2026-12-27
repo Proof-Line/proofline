@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from proofline._native import fleet as kernel
@@ -37,7 +39,7 @@ from proofline.fleet.profiles import (
     network,
 )
 from proofline.fleet.resources import ClusterModel, ClusterTarget, tiers
-from proofline.fleet.system import SystemIR
+from proofline.fleet.system import SystemIR, load_environment, read_environment
 from proofline.fleet.telemetry import (
     parse_cluster_training_log,
     parse_flight_recorder,
@@ -46,7 +48,7 @@ from proofline.fleet.telemetry import (
     reconcile_cluster_evidence,
 )
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU
+from proofline.hardware.devices import GPU, DeviceSelection
 
 _erlang_c = kernel.erlang_c
 _CHECKPOINT_MODES = profiles._CHECKPOINT_MODES
@@ -198,10 +200,36 @@ def cluster_query(
     if model is None:
         raise ValueError(f"cluster {action} requires a decoder")
     if action == "serve":
+        # The command and SDK use prompt_len/gen_len; keep the low-level
+        # distribution API's explicit mean names valid as well.
+        for axis in ("prompt_len", "gen_len"):
+            if axis in options:
+                if axis + "_mean" in options:
+                    raise ValueError(f"Supply either {axis} or {axis}_mean")
+                options[axis + "_mean"] = options.pop(axis)
+        if options.get("world_size") is None:
+            if isinstance(target, str):
+                target = DeviceSelection.resolve(target)
+            if not isinstance(target, DeviceSelection) or target.count == 1:
+                options["world_size"] = settings("cluster")["world_size"]
         return analyze_cluster_inference(model, target, **options)
-    if action == "train":
-        return analyze_cluster_training(model, target, **options)
-    if action in ("recommend_train", "recommend-train"):
+    if action in ("train", "recommend_train", "recommend-train"):
+        overrides: dict[str, Any] = {
+            key: options.pop(key)
+            for key in ("checkpoint_mode", "checkpoint_interval_min", "gpu_afr",
+                        "restart_recovery_min", "rank_jitter_cv") if key in options
+        }
+        if overrides:
+            if isinstance(target, Path):
+                target = load_environment(target)
+            elif isinstance(target, Mapping):
+                target = read_environment(target)
+            reliability: ClusterReliabilitySpec | None = options.get("reliability")
+            if reliability is None:
+                reliability = target.resolve_reliability() if isinstance(target, SystemIR) else default_reliability()
+            options["reliability"] = replace(reliability, **overrides)
+        if action == "train":
+            return analyze_cluster_training(model, target, **options)
         return recommend_cluster_training(model, target, **options)
     raise ValueError(f"Unknown cluster action: {action!r}")
 

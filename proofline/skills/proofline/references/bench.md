@@ -23,3 +23,19 @@ need to load the same checkpoint. Use an idle target for accelerator runs.
    for six balanced AB/BA blocks.
 3. For a regression budget, add e.g. `--fail-on-regression 5` (percent).
    Preserve the full JSON, including raw samples and the environment.
+
+## Measure an IR replay
+
+Use `proofline skill paired` to prepare the files. This control runs
+on CPU even though the saved image describes an H100:
+
+```sh
+proofline bench --from ir model.json model.json --entry Projection \
+  --input x=256,128:fp32 --constraints gpu.json --backend cpu --dtype fp32 --warmup 2 \
+  --iters 12 --json > control.json
+```
+
+By default supported tensor operations run with seeded synthetic state.
+To exercise original code, supply `--project-root DIR` and, if different,
+`--candidate-root DIR`. Use `--factory` and `--candidate-factory` to
+select constructors. Keep `control.json` intact for `proofline skill gap`.

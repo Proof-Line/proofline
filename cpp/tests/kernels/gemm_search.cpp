@@ -203,6 +203,35 @@ main() {
     assert(all.ranking.candidates.size() == all.ranking.feasible);
     for (const auto& row : all.ranking.candidates)
         assert(row.tile.strategy.kind == Kind::data);
+    // A single CTA reads A and B once; no traversal or wave assumptions are
+    // involved. Fractional packed weights must not shrink the activations.
+    GemmRequest single{16, 16, 128, 1, 255, 0};
+    single.split = single.stream = single.specialize = false;
+    const GemmWidths widths{2., .75, 2.};
+    for (const auto& model : {policy, builtin_gemm_policy()}) {
+        const GemmPlanner physical(target, model, banks);
+        const auto mixed = physical.search(single, widths);
+        assert(!mixed.ranking.candidates.empty());
+        const auto& row = mixed.ranking.candidates.front();
+        assert(row.dram_bytes == 16 * 128 * (2. + .75) + 16 * 16 * 2.);
+        const auto& tile = row.tile;
+        const auto window = physical.inspect(
+            single,
+            tile.m,
+            tile.n,
+            tile.k,
+            tile.strategy.warps,
+            Kind::data,
+            1,
+            widths
+        );
+        assert(window.resources.shared_bytes(tile.strategy.stages) == row.smem_bytes);
+        const auto certified = physical.certificate(single, {0., 0.}, {}, widths);
+        assert(certified.witness);
+        assert(
+            certified.enumeration.candidates.at(*certified.witness).dram_bytes == row.dram_bytes
+        );
+    }
     const auto proof = planner.feasibility(q, {0., 0.});
     assert(proof.witness && proof.enumeration.attempted == all.ranking.attempted);
     const auto latency = proof.enumeration.candidates.at(*proof.witness).latency_us;

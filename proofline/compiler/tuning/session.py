@@ -205,6 +205,7 @@ class OperatorOptSession:
                 "merge_pairs": [],
             },
             "bench_harness_code": plan["bench_harness_code"],
+            **({"unplaced_backends": plan["unplaced_backends"]} if plan.get("unplaced_backends") else {}),
         }
         if subject is not None:
             state.update(identity(plan), semantic_ir=subject.document, semantic_options=subject.options)
@@ -225,7 +226,9 @@ class OperatorOptSession:
             or not isinstance(data.get("trials"), list)
         ):
             raise ValueError(f"Invalid AutoOpt session JSON: {str(p)!r}")  # noqa: TRY004 - legacy file format error
-        validate_replay(data)
+        if "semantic_ir" in data or "semantic_revision" in data:
+            with _trial_environment(data):
+                validate_replay(data)
         resolved: dict[str, Any] = _resolve_spec(data["spec"], legacy=True)
         if resolved != data["spec"]:
             # An in-flight worker signed the original sparse workload. Recover
@@ -647,6 +650,9 @@ class OperatorOptSession:
     def status(self) -> dict[str, Any]:
         best_id: str | None = self.state.get("best_candidate_id")
         best_cand: dict[str, Any] | None = self.state["candidates"].get(best_id) if best_id else None
+        external: list[str] = [
+            cid for cid, row in self.state["candidates"].items() if row.get("requires_external_implementation")
+        ]
         base_us: float = float(self.state["baseline_wall_us"])
         best_us: float | None = self.state.get("best_measured_us")
         return {
@@ -683,6 +689,8 @@ class OperatorOptSession:
             "accuracy_pareto_summary": self.state.get("accuracy_pareto_summary"),
             "winning_config": best_cand.get("config") if best_cand else None,
             "winning_code_available": bool(best_cand and best_cand.get("code")),
+            **({"unplaced_backends": self.state["unplaced_backends"]} if self.state.get("unplaced_backends") else {}),
+            **({"external_candidate_ids": external} if external else {}),
         }
 
     def export_dispatch_table(

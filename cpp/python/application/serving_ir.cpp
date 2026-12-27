@@ -156,7 +156,15 @@ bind_serving_ir(py::module_& module) {
                 return model.decoder() && model.decoder()->shape.mlp_matrices == 3;
             }
         )
-        .def("study", &Model::study, py::call_guard<py::gil_scoped_release>())
+        .def(
+            "study",
+            &Model::study_with_tokens,
+            py::arg("costs"),
+            py::arg("scenario"),
+            py::arg("policy"),
+            py::arg("new_tokens") = py::none(),
+            py::call_guard<py::gil_scoped_release>()
+        )
         .def("offer", &Model::offer);
 
     module.def(

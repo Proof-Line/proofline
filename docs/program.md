@@ -5,6 +5,94 @@ matrix products, a sequence of service requests, or two producers sharing a netw
 Resource names have no intrinsic meaning to C++. Capacities, formulas, constraints
 and optimization directions come from the document.
 
+## Price a saved invocation
+
+Use a [Semantic IR](source-ir.md) as the program, or compose its native stages
+with a resource document. For example, extend a cached decoder request with
+a transfer of the generated output. The workload consists of 32 new tokens,
+96 cached tokens (full context 128), and 512 decode steps per request.
+
+```sh
+proofline source compile --from llm llama3-8b -o build/solve/model.json
+proofline constraints --gpu h100 -o build/solve/h100.json
+proofline solve --from ir build/solve/model.json --constraints build/solve/h100.json \
+  --dtype w4a16 --batch-size 4 --prompt-len 32 --context-len 128 --gen-len 512 --json
+```
+
+Save the following as `export.toml`:
+
+```toml
+[program.inputs]
+bytes_per_token = [4, 8]
+
+[program.resources]
+network = 1e9
+
+[[program.stages]]
+name = "export"
+after = ["ir_done"]
+demand = { network = "ir_batch_size * ir_gen_len * bytes_per_token" }
+
+[program.metrics]
+charge_usd = "devices * hourly_usd * latency_s / 3600"
+```
+
+```sh
+proofline solve export.toml --ir build/solve/model.json --constraints build/solve/h100.json \
+  --dtype w4a16 --batch-size 4 --prompt-len 32 --context-len 128 --gen-len 512 \
+  --hourly-usd 2.8 --set 'bytes_per_token=[2,4,8]' --json
+```
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(pl.load_constraints("build/solve/h100.json"), dtype="w4a16")
+study = engine.compile_program(
+    Path("build/solve/model.json"), program="export.toml", batch_size=4,
+    prompt_len=32, context_len=128, gen_len=512, hourly_usd=2.8,
+)
+report = study.solve({"bytes_per_token": [2, 4, 8]})
+assert report["evaluated"] == 3
+assert report["ir_stages"] == {"ir_prefill": "prefill", "ir_decode": "decode"}
+```
+
+For tensor programs, bind `entry`, `inputs`, `members`, and `bindings` on
+`pl.SemanticInput` before calling `engine.solve(subject)`. The CLI accepts
+the corresponding [link options](source-ir.md). `B`, `T`, and `S` denote
+`batch_size`, `prompt_len`, and `context_len`; `S` defaults to `T`. Generation
+is specific to decoders. As in [fit](serving.md), `--kv-dtype`,
+`--lm-head-dtype`, and `--embed-dtype` override the cache and vocabulary
+formats separately from the weight format. In [MCP](mcp.md), pass `ir` and `constraints` inline
+to `proofline_solve`; `inputs` binds tensors, `program.inputs` declares numeric
+axes, and `overrides` is the equivalent of `--set`. With `ir`, the optional
+`program` may supply just metrics, constraints, or objectives.
+
+The [native projection](../cpp/include/proofline/application/semantic_cost.hpp)
+generates an ordinary resource program. It reserves the resources `compute`,
+`scalar`, `memory`, and `dispatch`. Custom stages can consume them or declare
+additional resources. `ir_done` joins every terminal operation, so a transfer
+depending on it starts after the whole invocation. Use `ir_stages` to map
+tensor stage names to their source occurrences. Decoder phases run in order:
+`ir_prefill` then `ir_decode` when generating tokens. The latter preserves
+the sum of per-step time bounds, including bottleneck changes as KV grows.
+
+| Generated metric | Meaning |
+|---|---|
+| `ir_flops` | Tensor and scalar work of the invocation |
+| `ir_traffic_bytes` | Operand reads and output writes, counting repeated accesses |
+| `ir_resident_bytes` | Unique parameter and buffer storage |
+| `ir_peak_bytes` | Resident storage plus the largest live activation set, or retained decoder cache and state |
+| `ir_cache_bytes`, `ir_unpack_equivalent_flops` | Decoder cache/state footprint and prefill unpack overhead in equivalent FLOPs |
+
+The generated `ir_capacity` constraint compares peak storage with per-device
+usable VRAM. Extra stages affect overall `latency_s` and resource totals;
+the `ir_*` metrics retain the invocation's own costs. Prices and device
+counts are external query facts; they do not automatically shard work.
+A detached target defaults to a zero tariff. See the [native composition
+example](../cpp/tests/application/semantic_cost.cpp) for the corresponding
+C++ API.
+
 ## A complete example
 
 Save this as `copy.toml`. It models two transfers which overlap in time but share

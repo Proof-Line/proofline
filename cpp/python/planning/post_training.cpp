@@ -108,6 +108,30 @@ bind_post_training(py::module_& m) {
         py::call_guard<py::gil_scoped_release>()
     );
     m.def(
+        "lora_module",
+        &lora_module,
+        arg("module"),
+        arg("weight_reads"),
+        arg("policy"),
+        arg("adapter"),
+        arg("device"),
+        arg("batch"),
+        arg("sequence"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
+        "lora_decoder",
+        &lora_decoder,
+        arg("model"),
+        arg("precision"),
+        arg("policy"),
+        arg("adapter"),
+        arg("device"),
+        arg("batch"),
+        arg("sequence"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
         "grpo",
         &grpo,
         arg("rollout"),

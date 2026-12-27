@@ -7,13 +7,19 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
     _parse_kv_dims,
 )
-from proofline.config import settings
+from proofline.config import effective_settings, settings
+from proofline.discovery.semantic import _discover_monoid, discover_ir
+from proofline.host.ir import SemanticInput, physical
 
 if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
@@ -67,9 +73,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pm: CommandParser = sub.add_parser(
         "monoid", help="Discover an online reduction law and optionally emit Triton"
     )
-    pm.add_argument("expr")
-    pm.add_argument("--dims", required=True)
-    pm.add_argument("--gpu", setting="gpu")
+    pm.add_argument("expr", nargs="?")
+    pm.add_argument("--dims", required=False)
     pm.add_argument("--dtype", setting="dtype")
     pm.add_argument("--max-rel-error", type=float)
     pm.add_argument("--input-scale", type=float, setting="input_scale")
@@ -88,8 +93,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pe: CommandParser = sub.add_parser(
         "egraph", help="Tensor E-Graph equality saturation + GPU cost + numerical stability gate"
     )
-    pe.add_argument("preset", choices=EGRAPH_PRESETS, help="Algebraic workload preset")
-    pe.add_argument("--gpu", setting="gpu")
+    pe.add_argument("preset", nargs="?", choices=EGRAPH_PRESETS, help="Algebraic workload preset")
     pe.add_argument("--dtype", setting="dtype")
     add_verification(pe, can_fold=True)
     pe.add_argument("--max-rel-err", type=float, setting="max_rel_err")
@@ -103,13 +107,17 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pe.add_argument("--json", action="store_true")
 
     pi: CommandParser = sub.add_parser(
-        "einsum", help="Optimal Einsum contraction tree + exact rational Shearer/HBL multi-level I/O bound"
+        "einsum",
+        help="Optimal Einsum contraction tree + exact rational Shearer/HBL multi-level I/O bound",
     )
     pi.add_argument(
-        "equation", help="Explicit einsum string, e.g. 'mk,kn->mn', 'ijk,jr,kr->ir', 'bqd,bkd,bkd->bqd'"
+        "equation",
+        nargs="?",
+        help="Explicit einsum string, e.g. 'mk,kn->mn', 'ijk,jr,kr->ir', 'bqd,bkd,bkd->bqd'",
     )
-    pi.add_argument("--dims", required=True, help="Comma-separated index sizes, e.g. 'm=4096,n=4096,k=4096'")
-    pi.add_argument("--gpu", setting="gpu")
+    pi.add_argument(
+        "--dims", required=False, help="Comma-separated index sizes, e.g. 'm=4096,n=4096,k=4096'"
+    )
     pi.add_argument("--dtype", setting="dtype")
     pi.add_argument(
         "--atomic-dims",
@@ -130,21 +138,22 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     px: CommandParser = sub.add_parser(
         "expr", help="Saturate an arbitrary user tensor expression in DAG-aware TensorEGraph"
     )
-    px.add_argument("expression", help="Tensor expression, e.g. 'RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2'")
     px.add_argument(
-        "--tensors", required=True, help="JSON object mapping symbol -> {'shape': [...], 'const': bool}"
+        "expression", nargs="?", help="Tensor expression, e.g. 'RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2'"
     )
-    px.add_argument("--gpu", setting="gpu")
+    px.add_argument(
+        "--tensors", required=False, help="JSON object mapping symbol -> {'shape': [...], 'const': bool}"
+    )
     px.add_argument("--dtype", setting="dtype")
     add_verification(px, can_fold=True)
+    px.add_argument("--max-rel-err", type=float, setting="max_rel_err")
     px.add_argument("--json", action="store_true")
 
     ps: CommandParser = sub.add_parser(
         "semiring",
         help="Semiring associativity check, Blelloch scan vs Chunkwise SSD Dual, and online monoids",
     )
-    ps.add_argument("kind", choices=SEMIRING_KINDS)
-    ps.add_argument("--gpu", setting="gpu")
+    ps.add_argument("kind", nargs="?", choices=SEMIRING_KINDS)
     ps.add_argument("--dtype", setting="dtype")
     ps.add_argument("--batch", type=int, setting="batch")
     ps.add_argument("--seq-len", type=int, setting="seq_len")
@@ -165,7 +174,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pf.add_argument(
         "--input", required=True, help="Input tensor shape(s), e.g. '2,16,128' or '1,4,256;1,512,32'"
     )
-    pf.add_argument("--gpu", setting="gpu")
     pf.add_argument("--dtype", setting="dtype")
     add_verification(pf, can_fold=False)
     pf.add_argument("--json", action="store_true")
@@ -176,60 +184,143 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     pr.add_argument("target", help="Python model factory spec 'module:fn' or 'file.py:fn'")
     pr.add_argument("--input", required=True, help="Input tensor shape(s)")
-    pr.add_argument("--gpu", setting="gpu")
     pr.add_argument("--dtype", setting="dtype")
-    pr.add_argument("--emit-scaffold", action=argparse.BooleanOptionalAction, default=api["emit_scaffold"])
+    pr.add_argument(
+        "--emit-scaffold", action=argparse.BooleanOptionalAction, default=api["emit_scaffold"]
+    )
     pr.add_argument("--json", action="store_true")
 
-    return p.parse_args(argv)
+    for parser in (pe, px, pi, pm, ps, pf, pr):
+        add_physical_target(parser, default=effective_settings("discover")["gpu"])
+        if parser in (pf, pr):
+            continue
+        add_ir_input(parser, positional=False)
+        parser.add_argument("--region", help="Linked site id, full name or unique operation")
+        parser.add_argument("--batch-size", type=int)
+        parser.add_argument("--prompt-len", type=int)
+        parser.add_argument("--context-len", type=int)
+
+    args: argparse.Namespace = p.parse_args(argv)
+    if args.action in ("fx", "recurrence-fx"):
+        return args
+    required: tuple[str, ...] = {
+        "egraph": ("preset",),
+        "einsum": ("equation", "dims"),
+        "expr": ("expression", "tensors"),
+        "monoid": ("expr", "dims"),
+        "semiring": ("kind",),
+    }[args.action]
+    if args.ir is None:
+        if any(getattr(args, key) is None for key in required):
+            p.error(f"{args.action} requires {' and '.join(required)} or --ir")
+        if any(
+            getattr(args, key) is not None
+            for key in ("region", "batch_size", "prompt_len", "context_len")
+        ):
+            p.error("Region and IR dimensions require --ir")
+    elif any(getattr(args, key) is not None for key in required) or CommandParser.supplied(args) - {
+        "dtype",
+        "max_rel_err",
+        "input_scale",
+    }:
+        p.error("The linked Semantic IR supplies the expression and dimensions")
+    return args
 
 
 def _cmd_discover(argv: list[str]) -> None:
     """Algorithmic discovery & multi-level I/O lower bounds (`proofline discover <egraph|einsum|semiring|fx>`)."""
     a: argparse.Namespace = _parse_args(argv)
+    subject: SemanticInput | None = ir_input(a)
+    if subject is not None:
+        rep: dict[str, Any] = _linked(a, subject)
+    else:
+        with physical(a.constraints or a.gpu) as target:
+            if target.count != 1:
+                raise ValueError("Multi-GPU spec is not supported by single-GPU discover")
+            rep = _original(a, target.gpu)
+            if a.constraints is not None:
+                rep.update(target.identity())
+    if a.json:
+        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+        return
+    if subject is not None:
+        print(f"Region: {rep['region']} (per invocation)")
+        if "scope" in rep:
+            print(rep["scope"])
+        if rep.get("stability_scope") == "activation_arithmetic_only":
+            print(
+                f"Stability: {rep['arithmetic_dtype']} activation arithmetic only; weight quantization is separate."
+            )
+    if a.action == "monoid":
+        from proofline.discovery.monoid_synth import format_monoid_report
+
+        print(format_monoid_report(rep))
+        if "triton_emit" in rep:
+            from proofline.discovery.monoid_triton_emit import format_monoid_emit_report
+
+            print(format_monoid_emit_report(rep["triton_emit"]))
+    else:
+        from proofline.discovery.alg_discover import format_discover_report
+
+        print(format_discover_report(rep))
+
+
+def _linked(a: argparse.Namespace, subject: SemanticInput) -> dict[str, Any]:
+    from pathlib import Path
+
+    options: dict[str, Any] = {
+        name: getattr(a, name)
+        for name in ("batch_size", "prompt_len", "context_len")
+        if getattr(a, name) is not None
+    }
+    if a.action in ("egraph", "expr"):
+        options.update(
+            eval_mode=a.eval_mode, verify_numeric=a.verify, max_rel_error_budget=a.max_rel_err
+        )
+    elif a.action == "einsum":
+        options.update(atomic_dims=a.atomic_dims, verify_z3=a.verify_z3, emit_code=bool(a.out))
+    elif a.action == "monoid":
+        options.update(_monoid_options(a))
+    elif a.out or a.emit_scaffold is True:
+        raise ValueError("Online semiring analysis has no scan scaffold; use monoid --emit-triton")
+    rep: dict[str, Any] = discover_ir(
+        subject, a.constraints or a.gpu, action=a.action, region=a.region, dtype=a.dtype, **options
+    )
+    if a.action == "einsum" and a.out:
+        Path(a.out).write_text(rep["code"], encoding="utf-8")
+    return rep
+
+
+def _monoid_options(a: argparse.Namespace) -> dict[str, Any]:
+    return dict(
+        max_rel_error=a.max_rel_error,
+        input_scale=a.input_scale,
+        verify_z3=a.z3,
+        verify_cpu=a.verify_cpu,
+        emit_triton=a.emit_triton,
+        block_r=a.block_r,
+        block_out=a.block_out,
+        split_axis=a.split_axis,
+        emit_backward_remat=a.backward_remat,
+        out_path=a.out,
+    )
+
+
+def _original(a: argparse.Namespace, gpu_o: GPU) -> dict[str, Any]:
     from proofline.discovery.alg_discover import (
         analyze_semiring_and_recurrence,
         detect_recurrence_semiring_in_module,
         discover_egraph_from_expr,
         discover_egraph_rewrites,
         discover_fx_rewrites,
-        format_discover_report,
         solve_einsum_and_hbl_io,
         synthesize_einsum_kernel,
     )
 
-    gpu_o: GPU = _parse_single_gpu_spec(a.gpu, command="discover")
-
     if a.action == "monoid":
-        rep: dict[str, Any] = _discover_monoid(
-            a.expr,
-            _parse_kv_dims(str(a.dims), "dims"),
-            gpu_o,
-            dtype=a.dtype,
-            max_rel_error=a.max_rel_error,
-            input_scale=a.input_scale,
-            verify_z3=a.z3,
-            verify_cpu=a.verify_cpu,
-            emit_triton=a.emit_triton,
-            block_r=a.block_r,
-            block_out=a.block_out,
-            split_axis=a.split_axis,
-            emit_backward_remat=a.backward_remat,
-            out_path=a.out,
+        return _discover_monoid(
+            a.expr, _parse_kv_dims(str(a.dims), "dims"), gpu_o, dtype=a.dtype, **_monoid_options(a)
         )
-        if a.json:
-            print(json.dumps(rep, allow_nan=False, indent=2))
-        else:
-            from proofline.discovery.monoid_synth import format_monoid_report
-
-            print(format_monoid_report(rep))
-            if "triton_emit" in rep:
-                from proofline.discovery.monoid_triton_emit import (
-                    format_monoid_emit_report,
-                )
-
-                print(format_monoid_emit_report(rep["triton_emit"]))
-        return
 
     if a.action == "egraph":
         rep = discover_egraph_rewrites(
@@ -265,7 +356,13 @@ def _cmd_discover(argv: list[str]) -> None:
         if not isinstance(tensors_obj, dict):
             raise ValueError("--tensors must decode to a JSON object")
         rep = discover_egraph_from_expr(
-            a.expression, tensors_obj, gpu_o, dtype=a.dtype, eval_mode=a.eval_mode, verify_numeric=a.verify
+            a.expression,
+            tensors_obj,
+            gpu_o,
+            dtype=a.dtype,
+            eval_mode=a.eval_mode,
+            verify_numeric=a.verify,
+            max_rel_error_budget=a.max_rel_err,
         )
     elif a.action == "semiring":
         if a.out and a.emit_scaffold is False:
@@ -296,7 +393,4 @@ def _cmd_discover(argv: list[str]) -> None:
         else:
             _, rep = discover_fx_rewrites(mod, ex_in, gpu_o, dtype=a.dtype, verify_numeric=a.verify)
 
-    if a.json:
-        print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
-    else:
-        print(format_discover_report(rep))
+    return rep

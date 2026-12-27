@@ -27,16 +27,24 @@ public:
     explicit Projection(const semantic_graph::Program&, Workload = {});
     explicit Projection(const serving::Model&, Workload = {});
 
-    [[nodiscard]] const performance::ResourceProgram& fragment() const noexcept { return fragment_; }
-    [[nodiscard]] const Origins& origins() const noexcept { return origins_; }
+    [[nodiscard]] const performance::ResourceProgram&
+    fragment() const noexcept {
+        return fragment_;
+    }
+
+    [[nodiscard]] const Origins&
+    origins() const noexcept {
+        return origins_;
+    }
 
     [[nodiscard]] Fields fields(
-        const serving::Target&, planning::deployment::Encoding,
-        inference::Coefficients, inference::Routing
+        const serving::Target&,
+        planning::deployment::Encoding,
+        inference::Coefficients,
+        inference::Routing
     ) const;
-    [[nodiscard]] performance::ResourceProgram program(
-        const serving::Target&, std::string_view format = {}
-    ) const;
+    [[nodiscard]] performance::ResourceProgram
+    program(const serving::Target&, std::string_view format = {}) const;
 
 private:
     Workload workload_;

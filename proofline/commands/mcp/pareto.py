@@ -14,8 +14,8 @@ from proofline.commands.mcp.arguments import (
     _req_strict_int,
 )
 from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
-from proofline.commands.mcp.semantic import fields, read
 from proofline.commands.mcp.schema import _INT64_MAX, _act_branch, _b, _i, _n, _ns, _s
+from proofline.commands.mcp.semantic import fields, read
 from proofline.config import catalog, effective_settings
 
 
@@ -74,6 +74,8 @@ def description() -> dict[str, Any]:
         "kv_len": _i(1),
         "head_dim": _i(1),
         "causal": _b(),
+        "causal_alignment": _s(enum=["top_left","bottom_right"]),
+        "window_size": _i(1),
         "num_rows": _i(1),
         "hidden_dim": _i(1),
         "c_in": _i(1),
@@ -145,6 +147,8 @@ def description() -> dict[str, Any]:
                         "kv_len",
                         "head_dim",
                         "causal",
+                        "causal_alignment",
+                        "window_size",
                         "num_rows",
                         "hidden_dim",
                         "c_in",
@@ -203,8 +207,8 @@ def _axes(args: dict[str, Any], linked: bool) -> dict[str, Any]:
 
 
 def _operator(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.discovery.precision_ir import pareto_ir
     from proofline.discovery.accuracy_pareto import analyze_operator_pareto
+    from proofline.discovery.precision_ir import pareto_ir
 
     policy: dict[str, Any] = effective_settings("pareto")
     _int_shape_keys = (
@@ -217,6 +221,7 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
         "q_len",
         "kv_len",
         "head_dim",
+        "window_size",
         "num_rows",
         "hidden_dim",
         "c_in",
@@ -240,6 +245,8 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
     for sk in _int_shape_keys:
         if sk in args:
             shape_kw[sk] = _req_strict_int(args, sk, 1, min_val=1)
+    if "causal_alignment" in args:
+        shape_kw["causal_alignment"] = _req_nonempty_str(args,"causal_alignment")
     for option in ("causal", "use_cuda_graph"):
         if option in args:
             shape_kw[option] = _opt_strict_bool(args, option)
@@ -277,8 +284,8 @@ def _operator(args: dict[str, Any]) -> dict[str, Any]:
 
 def _module(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.discovery.precision_ir import pareto_ir
     from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
+    from proofline.discovery.precision_ir import pareto_ir
 
     policy: dict[str, Any] = effective_settings("pareto")
 

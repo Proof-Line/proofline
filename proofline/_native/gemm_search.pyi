@@ -79,7 +79,7 @@ class GemmPlanner:
         /,
     ) -> None: ...
     def solve(
-        self, request: GemmRequest, /
+        self, request: GemmRequest, operand_widths: tuple[float, float, float] | None = None
     ) -> tuple[
         Ranking,
         int,
@@ -97,7 +97,7 @@ class GemmPlanner:
         warps: int,
         mode: str,
         split_k: int,
-        /,
+        operand_widths: tuple[float, float, float] | None = None,
     ) -> dict[str, Any]: ...
     def search(
         self,
@@ -125,6 +125,7 @@ class GemmPlanner:
         target_us: float | None,
         backend: GemmBackend = "model",
         max_workspace_bytes: int | None = None,
+        operand_widths: tuple[float, float, float] | None = None,
     ) -> GemmDomain: ...
     def feasibility(
         self,

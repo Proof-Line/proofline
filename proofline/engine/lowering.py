@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import program as kernel
 from proofline._native.resource_study import Goal, ResourceStudy, StudyStage
@@ -14,6 +14,9 @@ from proofline.config.documents import table
 from .bindings import Axis, Samples, Table, axis, contexts, identifier
 from .expression import Expression, Source, symbolic_expression
 from .schema import program_schema
+
+if TYPE_CHECKING:
+    from proofline._native.semantic_cost import Projection
 
 Formulas: TypeAlias = list[tuple[str, Expression]]
 
@@ -112,9 +115,12 @@ def _stages(data: Any) -> list[StudyStage]:
     return stages
 
 
-def link(data: Table, samples: Samples | None = None) -> ResourceStudy:
+def link(
+    data: Table, samples: Samples | None = None, projection: Projection | None = None
+) -> ResourceStudy:
+    """Append caller stages to the compiled fragment; the linker resolves all names together."""
     _keys(data, program_schema()["properties"], "program")
-    title: str = data.get("name", "program")
+    title: str = data.get("name", projection.name if projection else "program")
     if not isinstance(title, str) or not title.strip():
         raise ConfigError("program.name: expected a nonempty string")
     defaults: Table = settings("solver")
@@ -127,7 +133,9 @@ def link(data: Table, samples: Samples | None = None) -> ResourceStudy:
         if key in samples.machine_fields or key in samples.case_fields:
             raise ConfigError(f"inputs.{key}: already supplied by the device or case")
         axes.append((key, axis(key, values)))
-    rates: Table = defaults["resources"] if samples.machines else {}
+    rates: Table = (
+        defaults["resources"] if samples.machines and projection is None else {}
+    )
     goals: Table = table(data.get("objectives", defaults["objectives"]), "objectives")
     if not goals:
         raise ConfigError("objectives: expected at least one optimization goal")
@@ -138,6 +146,21 @@ def link(data: Table, samples: Samples | None = None) -> ResourceStudy:
                 f"objectives.{key}: choose a known variable or metric and 'min' or 'max'"
             )
         objectives.append((key, Goal.MAX if sense == "max" else Goal.MIN))
+    capacities: list[kernel.Capacity] = projection.resources if projection else []
+    stages: list[StudyStage] = projection.stages if projection else []
+    metrics: Formulas = projection.metrics if projection else []
+    constraints: Formulas = projection.constraints if projection else []
+    capacities.extend(_capacities(table(data.get("resources", rates), "resources")))
+    if projection is None or "stages" in data:
+        stages.extend(_stages(data.get("stages")))
+    metrics.extend(
+        _formulas(
+            table(data.get("metrics", {}), "metrics"), "metrics", assignments=True
+        )
+    )
+    constraints.extend(
+        _formulas(table(data.get("constraints", {}), "constraints"), "constraints")
+    )
     return ResourceStudy(
         name=title,
         machine_fields=samples.machine_fields,
@@ -149,13 +172,9 @@ def link(data: Table, samples: Samples | None = None) -> ResourceStudy:
             table(data.get("let", {}), "let"), "let", assignments=True
         ),
         requirements=_formulas(table(data.get("require", {}), "require"), "require"),
-        resources=_capacities(table(data.get("resources", rates), "resources")),
-        stages=_stages(data.get("stages")),
-        metrics=_formulas(
-            table(data.get("metrics", {}), "metrics"), "metrics", assignments=True
-        ),
-        constraints=_formulas(
-            table(data.get("constraints", {}), "constraints"), "constraints"
-        ),
+        resources=capacities,
+        stages=stages,
+        metrics=metrics,
+        constraints=constraints,
         objectives=objectives,
     )

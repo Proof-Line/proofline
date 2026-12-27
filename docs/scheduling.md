@@ -13,6 +13,90 @@ can use a physical cost estimate for that call while its provider retains
 algorithm selection. An explicitly generated [Forge kernel](forge.md) or
 a fused source region has a separate launch contract.
 
+## Schedule a saved call
+
+Compile the program and target once. The worker only needs these two JSON
+files. For example, from the repository root:
+
+```sh
+proofline source compile examples/physical/model.py -o model.json
+proofline constraints --gpu h100 -o target.json
+proofline schedule gemm --ir model.json --entry Projection --region 0 \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --inspect 32 32 32 4 --top-k 1 --json
+```
+
+The first invocation is a single 256 × 64 × 128 product. `--batch-size`
+binds the semantic symbol B; a kernel's own `--batch` asserts its number of
+independent products. Explicit dimensions must agree with the linked
+operation. Omitted dimensions come from the program, including a linear
+layer's bias. Use a new binding to specialize another shape. A loop's
+visit count affects [aggregate launch pricing](forge.md#forge-from-saved-images),
+not the per-call kernel shape.
+
+For Python, use the same images and named inputs:
+
+```python
+from pathlib import Path
+from proofline import Engine, SemanticInput, load_constraints
+
+model = SemanticInput(Path("model.json"), entry="Projection",
+                      inputs=["x=B,128:bf16", "weight=128,64:bf16"])
+engine = Engine(load_constraints("target.json"))
+plan = engine.schedule(model, family="gemm", region=0, batch_size=256, top_k=1)
+assert plan["region"]["dimensions"] == {"m": 256, "n": 64, "k": 128, "batch": 1}
+```
+
+`proofline_schedule` accepts an inline `ir` object (full document or bare
+program), `constraints`, `entry`, `inputs`, `members`, `bindings`, `region`,
+`batch_size`, `prompt_len` and `context_len`. Select a region by the global
+site ID, a full invocation name, or an unambiguous operation or receiver.
+An ambiguous query lists choices. Decoder aliases include `decoder.query`,
+`decoder.attention`, `decoder.norm`, `decoder.moe` and `decoder.logits`.
+Batch B, new tokens T and context length S are independent: for example,
+`--prompt-len 3 --context-len 97` binds three queries over 97 keys.
+
+Pass `--training` (`training=True` in Python/MCP) to select the training
+invocation, e.g. all token logits instead of the last token. The result
+keeps the original semantic revision while changing its workload revision.
+
+### Shared matrices and packed weights
+
+A product `[B,T,K] @ [K,N]` with flattenable input rows has one shared
+right operand and geometry `M=B*T, batch=1`. A transposed token grid can
+instead retain its strided batch. The generated launcher flattens only a
+contiguous left input with a common matrix and a shared column bias, if any.
+Independent right-hand batches keep their batch axis.
+
+For a W4A16 matrix with 0.75 stored bytes per weight, the linked product
+uses `operand_widths=[2, 0.75, 2]` in left, right, output order. The
+corresponding compulsory bytes are `2*M*K + 0.75*K*N + 2*M*N`. The search,
+inspection and Z3 certificate use that same storage contract. A two-stage
+split still allocates FP32 partials. Reversing the operand roles or using
+two activations changes this signature even if all dimensions are equal.
+An attention or row-normalization call uses dense activation precision;
+`workload_dtype` records the originating format. A model schedule for
+packed weights is separate from direct pointer support in a starter.
+
+### Which causal triangle?
+
+[PyTorch SDPA](https://docs.pytorch.org/docs/stable/generated/torch.nn.functional.scaled_dot_product_attention.html)
+uses a top-left triangle for `is_causal=True`: row i sees keys through i.
+A [cached decode](https://github.com/Dao-AILab/flash-attention#21-change-behavior-of-causal-flag)
+uses bottom-right alignment: row i sees keys through S − T + i. At T=3
+and S=97 these give **6** and **288** logical pairs per head, respectively.
+The saved site selects the convention. Direct problems retain bottom-right
+by default; use `--causal-alignment top_left` or `causal_alignment="top_left"`
+to select PyTorch behavior. The same choice reaches Forge and its generated
+launcher.
+
+For top-left T ≤ S, only the first T keys are reachable. Search and
+emission use a triangular T × T grid while reporting the original S.
+When T > S, the lower rows see every key; the implementation issues
+rectangular tiles and applies the top-left predicate inside them. Useful
+work counts logical pairs. Issued work and split-KV workspace charge the
+actual tile grid, including padding.
+
 ## What can this block do?
 
 ```sh

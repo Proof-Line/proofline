@@ -1,9 +1,6 @@
 #include "proofline/application/serving_ir.hpp"
 #include "proofline/application/source_decoder.hpp"
-#include "proofline/semantics/call_arguments.hpp"
-#include "proofline/semantics/computation.hpp"
 
-#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -11,12 +8,7 @@ namespace proofline::application::serving {
 using namespace planning;
 
 Model::Model(const semantics::Program& program, semantics::LinkRequest link) {
-    if (auto decoder = read_decoder(program, link.entry)) {
-        if (!link.inputs.empty() || !link.members.empty() || !link.bindings.empty())
-            throw std::invalid_argument(
-                "Decoder dimensions are fixed by the Semantic IR; use prompt_len and gen_len for "
-                "the workload"
-            );
+    if (auto decoder = compact_decoder(program, link)) {
         name_ = decoder->name;
         kind_ = Kind::Decoder;
         body_ = std::move(*decoder);
@@ -32,34 +24,9 @@ Model::Model(const semantics::Program& program, semantics::LinkRequest link) {
     }
     const semantics::Linkage linked = semantics::link_program(program, link);
     name_ = linked.roots.at(0);
-    std::optional<ModelShape> shape = source_decoder(linked);
-    // For a Python decoder the source often omits the token signature.
-    // Try the serving convention only when no declared shape would change;
-    // a general tensor program keeps its original linkage and diagnostics.
-    if (!shape
-        && link.inputs.empty()
-        && std::ranges::any_of(linked.program.functions, [](const semantics::Function& fn) {
-               return std::ranges::contains(
-                   fn.terms,
-                   "scaled_dot_product_attention",
-                   &semantics::Term::op
-               );
-           })) {
-        const auto* entry = semantics::Modules(linked.program).function(name_);
-        if (entry && !semantics::parameters(*entry).empty()) {
-            const auto& tokens = semantics::parameters(*entry).front();
-            const auto arg = std::ranges::find_if(entry->terms, [&](const semantics::Term& term) {
-                return term.op == "argument" && semantics::option(term, "name") == tokens;
-            });
-            if (arg != entry->terms.end() && !arg->type.shape) {
-                link.inputs[tokens] = {semantics::Shape{"B", "T"}, "int64"};
-                shape = source_decoder(semantics::link_program(program, link));
-            }
-        }
-    }
-    if (shape) {
+    if (const auto decoder = bind_decoder(program, linked, link)) {
         kind_ = Kind::SourceDecoder;
-        body_ = DecoderIR{*shape, name_};
+        body_ = DecoderIR{decoder->shape, name_};
     } else {
         kind_ = Kind::Tensor;
         body_.emplace<performance::TensorProgram>(linked);
@@ -72,12 +39,22 @@ Model::study(
     deployment::Scenario scenario,
     deployment::Policy policy
 ) const {
+    return study_with_tokens(costs, scenario, std::move(policy), std::nullopt);
+}
+
+Study
+Model::study_with_tokens(
+    inference::Coefficients costs,
+    deployment::Scenario scenario,
+    deployment::Policy policy,
+    std::optional<deployment::Count> new_tokens
+) const {
     if (const auto* d = decoder())
-        return deployment::Study{d->shape.architecture(), costs, scenario, std::move(policy)};
+        return deployment::Study{
+            d->shape.architecture(), costs, scenario, std::move(policy), new_tokens
+        };
     return deployment::TensorStudy{
-        std::get<performance::TensorProgram>(body_),
-        scenario,
-        std::move(policy)
+        std::get<performance::TensorProgram>(body_), scenario, std::move(policy), new_tokens
     };
 }
 

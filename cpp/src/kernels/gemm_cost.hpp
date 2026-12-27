@@ -4,6 +4,28 @@
 
 namespace proofline::schedule::gemm {
 
+// Keep the installed uniform Gemm contract intact. Expand to operand-level
+// traffic once at entry, before applying traversal or Split-K ownership.
+struct Problem : Gemm {
+    GemmWidths bytes;
+
+    explicit Problem(const Gemm& value)
+        : Gemm(value),
+          bytes{element_bytes, element_bytes, element_bytes} {}
+
+    Problem(const Gemm& value, GemmWidths layout)
+        : Gemm(value),
+          bytes(layout) {}
+
+    [[nodiscard]] double
+    panel(Count m, Count n) const {
+        return m * bytes.left + n * bytes.right;
+    }
+};
+
+Reference reference(const Problem&, const Machine&, Count, Count);
+Search search(const Problem&, const Machine&, const Domain&, std::size_t, WarpLimit, GemmWidths);
+
 struct Grid {
     Count ctas;
     double tail;
@@ -44,9 +66,9 @@ split_cost(Count waves, Count steps) {
 
 enum class WaveModel { Archived, Balanced };
 
-Grid grid(const Gemm&, const Machine&, const Domain&, const Block&);
+Grid grid(const Problem&, const Machine&, const Domain&, const Block&);
 Launch launch(
-    const Gemm&,
+    const Problem&,
     const Machine&,
     const Domain&,
     const Block&,
@@ -59,7 +81,7 @@ Launch launch(
     double tmem
 );
 Candidate price(
-    const Gemm&,
+    const Problem&,
     const Machine&,
     const Domain&,
     const Grid&,

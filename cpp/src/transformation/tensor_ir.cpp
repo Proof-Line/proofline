@@ -1,4 +1,5 @@
 #include "proofline/transformation/tensor_ir.hpp"
+#include "machine_chain.hpp"
 #include "proofline/semantics/operators.hpp"
 #include "proofline/semantics/placement.hpp"
 #include "proofline/semantics/projection.hpp"
@@ -277,7 +278,8 @@ plan(
     const Definitions& definitions,
     const rewrites::RewritePolicy& policy,
     const machine::Target* target,
-    Function& result
+    Function& result,
+    std::string_view dtype
 ) {
     const Region region = snapshot(block, definitions);
     std::vector<rewrites::Traits> traits(region.operations().size());
@@ -303,7 +305,8 @@ plan(
         region,
         traits,
         policy,
-        {target, result.symbol, result.decisions, &result.product_orders}
+        {target, result.symbol, result.decisions, &result.product_orders},
+        dtype
     );
 }
 
@@ -474,7 +477,8 @@ Function
 detail::lower(
     const semantics::Function& function,
     const rewrites::RewritePolicy& policy,
-    const machine::Target* target
+    const machine::Target* target,
+    std::string_view dtype
 ) {
     Function result{function.symbol, function.blocks, {}, function.outputs};
     Definitions definitions;
@@ -580,7 +584,7 @@ detail::lower(
     for (Block& block : result.blocks) {
         if (block.instructions.empty())
             continue;
-        materializer.apply(block, plan(block, definitions, policy, target, result));
+        materializer.apply(block, plan(block, definitions, policy, target, result, dtype));
         schedule(block, definitions, device_body);
     }
     return result;

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 from proofline.commands.mcp.arguments import (
     _req_nonempty_str,
@@ -20,25 +20,68 @@ if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
 
 
-GRAPH_INPUT: dict[str, Any] = {
-    "required": ["target"],
-    "anyOf": [
-        {"properties": {"target": {"type": "string"}}, "required": ["input_spec"]},
-        {
-            "properties": {"target": {"type": "object"}},
-            "not": {"required": ["input_spec"]},
-        },
-    ],
-}
+class Workload(TypedDict):
+    batch_size: int
+    prompt_len: int
+    context_len: int | None
+
+
+def workload_fields() -> dict[str, Any]:
+    return {
+        "batch_size": _i(1, desc="Bind B for a saved program"),
+        "prompt_len": _i(1, desc="Bind T for a saved program"),
+        "context_len": _i(1, desc="Bind S for a saved program"),
+    }
+
+
+def graph_input(*saved_only: str) -> dict[str, Any]:
+    saved: tuple[str, ...] = (
+        "entry",
+        "inputs",
+        "members",
+        "bindings",
+        *workload_fields(),
+        *saved_only,
+    )
+    return {
+        "required": ["target"],
+        "anyOf": [
+            {
+                "properties": {"target": {"type": "string"}},
+                "required": ["input_spec"],
+                "not": {"anyOf": [{"required": [key]} for key in saved]},
+            },
+            {
+                "properties": {"target": {"type": "object"}},
+                "not": {"required": ["input_spec"]},
+            },
+        ],
+    }
+
+
+GRAPH_INPUT: dict[str, Any] = graph_input()
+
+
+def workload(args: dict[str, Any]) -> Workload:
+    batch_size: int = _req_strict_int(args, "batch_size", 1, min_val=1)
+    prompt_len: int = _req_strict_int(args, "prompt_len", 1, min_val=1)
+    context_len: int | None = (
+        _req_strict_int(args, "context_len", 1, min_val=1)
+        if "context_len" in args
+        else None
+    )
+    return {
+        "batch_size": batch_size,
+        "prompt_len": prompt_len,
+        "context_len": context_len,
+    }
 
 
 def properties(policy: dict[str, Any]) -> dict[str, Any]:
     return {
         **fields(),
         "constraints": CONSTRAINTS,
-        "batch_size": _i(1, desc="Bind B for a saved program"),
-        "prompt_len": _i(1, desc="Bind T for a saved program"),
-        "context_len": _i(1, desc="Bind S for a saved program"),
+        **workload_fields(),
         "input_spec": _s("Input shape/spec e.g. '1,256,512' or '2,64,128,128'"),
         "gpu": _s(default=policy["gpu"]),
         "dtype": _s(default=policy["dtype"]),
@@ -78,13 +121,7 @@ def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> Gr
         key in args for key in ("batch_size", "prompt_len", "context_len")
     ):
         raise ValueError("Semantic bindings require an inline Semantic IR target")
-    batch_size: int = _req_strict_int(args, "batch_size", 1, min_val=1)
-    prompt_len: int = _req_strict_int(args, "prompt_len", 1, min_val=1)
-    context_len: int | None = (
-        _req_strict_int(args, "context_len", 1, min_val=1)
-        if "context_len" in args
-        else None
-    )
+    axes: Workload = workload(args)
     dtype: str = _req_nonempty_str(args, "dtype", policy["dtype"])
     include_backward: bool = _req_strict_bool(args, "include_backward", False)
     eval_mode: bool = _req_strict_bool(args, "eval_mode", not include_backward)
@@ -131,7 +168,5 @@ def graph_plan(args: dict[str, Any], policy: dict[str, Any], command: str) -> Gr
         recompute_policy=recompute,
         memory_budget_mb=memory_budget_mb,
         max_regs_per_thread=max_regs,
-        batch_size=batch_size,
-        prompt_len=prompt_len,
-        context_len=context_len,
+        **axes,
     )

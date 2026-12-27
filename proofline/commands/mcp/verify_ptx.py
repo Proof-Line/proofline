@@ -12,7 +12,12 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
-from proofline.commands.mcp.inspection import properties, region_args, launch
+from proofline.commands.mcp.inspection import (
+    IR_DEPENDENCIES,
+    launch,
+    properties,
+    region_args,
+)
 from proofline.commands.mcp.physical import selector
 from proofline.commands.mcp.schema import _b, _i, _n, _s
 from proofline.config import effective_settings
@@ -53,12 +58,13 @@ def _parse_verify_ptx_args(args: dict[str, Any]) -> dict[str, Any]:
         target_str = _req_nonempty_str(args, "target")
     arch = _opt_nonempty_str(args, "arch")
     max_dim = _req_strict_int(args, "max_dim", policy["max_dim"], min_val=1)
-    if "dtype" in args and ptx_text is not None:
+    if "dtype" in args and ptx_text is not None and "ir" not in args:
         raise ValueError(
             "'dtype' is only supported for Triton targets; PTX instructions encode operand types directly"
         )
     dtype = _req_nonempty_str(args, "dtype", policy["dtype"])
-    _normalize_fp_dtype(dtype, "dtype")
+    if "ir" not in args and "constraints" not in args:
+        _normalize_fp_dtype(dtype, "dtype")
     rtol = _req_strict_float(args, "rtol", 0.0, min_val=0.0) if "rtol" in args else None
     atol = _req_strict_float(args, "atol", 0.0, min_val=0.0) if "atol" in args else None
     tol_mode: str | None = None
@@ -96,6 +102,8 @@ def _parse_verify_ptx_args(args: dict[str, Any]) -> dict[str, Any]:
 
 def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("verify_ptx")
+    inspection_fields: dict[str, Any] = properties()
+    inspection_fields["grid"].pop("default", None)
     return {
         "description": (
             "Static and symbolic PTX / Triton kernel soundness audit: checks happens-before barriers, "
@@ -106,7 +114,7 @@ def description() -> dict[str, Any]:
             "type": "object",
             "not": {"required": ["arch", "constraints"]},
             "properties": {
-                **properties(),
+                **inspection_fields,
                 "kernel": _s("PTX entry to associate with a region"),
                 "perf": _b(default=False),
                 "ptxas_log": _s("Optional ptxas --verbose log"),
@@ -118,7 +126,9 @@ def description() -> dict[str, Any]:
                     "Target GPU arch (e.g. 'sm_90a', 'sm_100a', 'sm_120') or preset name"
                 ),
                 "max_dim": _i(1, default=policy["max_dim"]),
-                "dtype": _s(default=policy["dtype"]),
+                "dtype": _s(
+                    "Logical region or Triton format. Raw PTX retains encoded operand types."
+                ),
                 "rtol": _n(0.0),
                 "atol": _n(0.0),
                 "tol_mode": _s(
@@ -127,7 +137,29 @@ def description() -> dict[str, Any]:
                 "input_bound": _n(gt=0.0, default=policy["input_bound"]),
                 "use_z3": _b(default=True),
             },
-            "oneOf": [{"required": ["ptx_source"]}, {"required": ["target"]}],
+            "dependentRequired": {**IR_DEPENDENCIES, "kernel": ["ir"]},
+            "oneOf": [
+                {
+                    "required": ["ptx_source"],
+                    "properties": {"static_source": {"const": False}},
+                    "not": {
+                        "anyOf": [
+                            {"required": [k]} for k in ("target", "grid", "block_sizes")
+                        ]
+                    },
+                    "dependentRequired": {"dtype": ["ir"]},
+                },
+                {
+                    "required": ["target"],
+                    "properties": {"perf": {"const": False}},
+                    "not": {
+                        "anyOf": [
+                            {"required": [k]}
+                            for k in ("ptx_source", "kernel", "ptxas_log")
+                        ]
+                    },
+                },
+            ],
             "additionalProperties": False,
         },
     }
@@ -148,11 +180,14 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         binding["constraints"] = selector(args, "")
     if parsed["ptx_source"] is not None:
         if args.get("static_source") or "grid" in args or "block_sizes" in args:
-            raise ValueError("static_source, grid and block_sizes apply to Triton targets")
+            raise ValueError(
+                "static_source, grid and block_sizes apply to Triton targets"
+            )
         arch_val = bind_ptx_arch(arch_val, binding, command="proofline_verify_ptx")
         return verify_ptx_kernel(
             parsed["ptx_source"],
             arch=arch_val,
+            dtype=parsed["dtype"] if "dtype" in args else None,
             kernel=_opt_nonempty_str(args, "kernel"),
             perf=_req_strict_bool(args, "perf", False),
             ptxas_log=_opt_nonempty_str(args, "ptxas_log"),

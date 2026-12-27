@@ -14,13 +14,20 @@ from proofline.hardware.arch_specs import recommend_async_pipeline_note
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.certificate import prove_schedule_z3 as prove_schedule_z3
-from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults, workspace_budget
+from proofline.scheduling.defaults import (
+    INHERIT,
+    Default,
+    ScheduleDefaults,
+    workspace_budget,
+)
 from proofline.scheduling.gemm_domain import (
     Reference,
     Report,
     Search,
+    enabled_modes,
     enumerate_gemm,
     ordered_epilogue,
+    resolve_widths,
 )
 from proofline.scheduling.gemm_domain import (
     _simulate_l2_swizzle_reuse as _simulate_l2_swizzle_reuse,
@@ -53,6 +60,7 @@ class _Query:
     max_registers: int
     backend: GemmBackend
     max_workspace_bytes: int | None
+    operand_widths: tuple[float, float, float] | None
 
 
 def _search(q: _Query) -> Search:
@@ -72,6 +80,7 @@ def _search(q: _Query) -> Search:
         top_k=q.top_k,
         backend=q.backend,
         max_workspace_bytes=q.max_workspace_bytes,
+        operand_widths=q.operand_widths,
     )
 
 
@@ -286,12 +295,6 @@ def _describe_domain(
         physical_register_limit=target.register_capacity(chosen.warps),
     )
     limits = target.limits
-    modes: dict[str, bool] = {
-        "data_parallel": True,
-        "split_k_two_stage": q.split,
-        "stream_k_persistent": q.stream,
-        "warp_specialized_persistent": q.specialized,
-    }
     axes: Report = {
         name: getattr(q.policy, name)
         for name in (
@@ -365,7 +368,7 @@ def _describe_domain(
             "max_regs_per_thread": q.max_registers,
             "max_workspace_bytes": q.max_workspace_bytes,
             "max_split_waves": q.policy.max_split_waves,
-            "modes": [name for name in q.policy.modes if modes[name]],
+            "modes": list(enabled_modes(q.policy, q.split, q.stream, q.specialized)),
             "ranking": list(q.policy.ranking),
         },
         "grain": list(info["grain"]),
@@ -394,6 +397,7 @@ def solve_gemm_schedule(
     policy: str | Default = INHERIT,
     device: GPU | str | ConstraintIR | None = None,
     epilogue_ops: Sequence[str] = (),
+    operand_widths: Sequence[float] | None = None,
     top_k: int | Default = INHERIT,
     allow_split_k: bool = True,
     allow_stream_k: bool = True,
@@ -438,11 +442,16 @@ def solve_gemm_schedule(
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
         backend,
         workspace_budget(max_workspace_bytes),
+        resolve_widths(operand_widths),
     )
     ep_list: tuple[str, ...] = ordered_epilogue(epilogue_ops)
     domain: Search = current_config().memoize(_search_cache)(q)
     report: Report = _report(q, domain, ep_list, str(target_name), dev)
     report["domain"] = _describe_domain(q, domain, policy_key, probe)
+    if q.operand_widths is not None:
+        left, right, output = q.operand_widths
+        report["domain"]["traffic_operand_bytes"] = {"left": left, "right": right, "output": output}
+        report["problem"]["operand_widths"] = list(q.operand_widths)
     return report
 
 

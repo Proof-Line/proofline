@@ -12,7 +12,8 @@ template <class Study>
 void
 bind_study(py::class_<Study>& type) {
     using namespace proofline::planning::deployment;
-    type.def("assess", &Study::assess, py::arg("offer"), py::call_guard<py::gil_scoped_release>())
+    type.def_property_readonly("new_tokens", &Study::new_tokens)
+        .def("assess", &Study::assess, py::arg("offer"), py::call_guard<py::gil_scoped_release>())
         .def(
             "sweep",
             [](const Study& study, const std::vector<Offer>& precisions) {
@@ -151,11 +152,18 @@ bind_deployment(py::module_& m) {
         .def_readonly("evaluate_expert_offload", &Recommendation::evaluate_expert_offload);
     auto decoder = py::class_<Study>(m, "Study");
     decoder.def(
-        py::init<inference::Architecture, inference::Coefficients, Scenario, Policy>(),
+        py::init<
+            inference::Architecture,
+            inference::Coefficients,
+            Scenario,
+            Policy,
+            std::optional<Count>
+        >(),
         py::arg("model"),
         py::arg("costs"),
         py::arg("scenario"),
-        py::arg("policy")
+        py::arg("policy"),
+        py::arg("new_tokens") = py::none()
     );
     bind_study(decoder);
     auto tensor = py::class_<TensorStudy>(m, "TensorStudy");
@@ -178,6 +186,13 @@ bind_deployment(py::module_& m) {
                     "stages"_a = work.stages
                 );
             }
+        )
+        .def(
+            "peak_activation_bytes",
+            &TensorStudy::peak_activation_bytes,
+            py::arg("batch"),
+            py::arg("activation_bytes"),
+            py::call_guard<py::gil_scoped_release>()
         )
         .def(
             "peak_activations",

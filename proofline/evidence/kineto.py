@@ -15,7 +15,10 @@ EventFields: TypeAlias = tuple[Any, Any, Any, Any, Any, Any]
 
 
 def _standard_events(data: bytes, metadata: dict[str, Any] | None = None) -> Iterator[EventFields]:
-    raw: Any = json.loads(data.decode("utf-8"))
+    return inline_events(json.loads(data.decode("utf-8")), metadata)
+
+
+def inline_events(raw: Any, metadata: dict[str, Any] | None = None) -> Iterator[EventFields]:
     if isinstance(raw, dict):
         if metadata is not None and "proofline" in raw:
             metadata["proofline"] = raw["proofline"]

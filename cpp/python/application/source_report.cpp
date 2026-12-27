@@ -406,7 +406,11 @@ machine_target(
         row["scalar_flops"] = t.scalar_flops;
         row["sfu_flops"] = t.sfu_flops;
         row["sms"] = t.sms;
-        row["element_bytes"] = t.element_bytes;
+        const auto storage = machine::storage(t, settings.dtype);
+        // Keep the historical rounded storage channel for older clients.
+        row["element_bytes"] = static_cast<std::size_t>(std::ceil(storage.weights));
+        row["weight_storage_bytes"] = storage.weights;
+        row["activation_bytes"] = storage.activations;
         row["reuse"] = t.reuse;
         row["dispatch_us"] = t.dispatch_us;
         row["dram_seconds"] = t.dram_seconds;

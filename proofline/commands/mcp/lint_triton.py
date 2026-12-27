@@ -5,7 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 from proofline.commands.mcp.arguments import _req_nonempty_str, _req_strict_bool
-from proofline.commands.mcp.inspection import properties, region_args, launch
+from proofline.commands.mcp.inspection import (
+    IR_DEPENDENCIES,
+    launch,
+    properties,
+    region_args,
+)
 from proofline.commands.mcp.physical import EXCLUSIVE_TARGET, selector
 from proofline.commands.mcp.schema import _s
 from proofline.config import effective_settings
@@ -26,6 +31,7 @@ def description() -> dict[str, Any]:
                 "dtype": _s(default=policy["dtype"]),
             },
             "required": ["target"],
+            "dependentRequired": IR_DEPENDENCIES,
             "additionalProperties": False,
         },
     }

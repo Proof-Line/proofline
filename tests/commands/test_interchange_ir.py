@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from proofline.cli import main
+from proofline.commands.mcp.registry import dispatch
 from proofline.config import use_config
 from proofline.hardware.constraints import compile_constraints
 from proofline.host.analysis import check_model
@@ -45,13 +46,9 @@ def test_onnx_detached_graph_preserves_private_recipes_and_bindings(
     assert {k: replay.report[k] for k in direct.report} == direct.report
     assert replay.report["auto_inferred_ops"] == {}
     assert replay.report["op_histogram"] == {"Gemm": 2, "Ramp": 1, "Reshape": 1}
-    larger = check_model(
-        SemanticInput(image, bindings={"B": 32}), compile_constraints("v100")
-    )
+    larger = check_model(SemanticInput(image, bindings={"B": 32}), compile_constraints("v100"))
     assert larger.report["inputs"]["x"] == larger.report["outputs"]["y"] == [32, 512]
-    assert larger.report["W_GFLOP"] == pytest.approx(
-        replay.report["W_GFLOP"] * 32, rel=0.01
-    )
+    assert larger.report["W_GFLOP"] == pytest.approx(replay.report["W_GFLOP"] * 32, rel=0.01)
     assert larger.report["total_params"] == 2 * 512 * 2048
     assert larger.report["device"] != replay.report["device"]
 
@@ -85,6 +82,9 @@ def test_gguf_detached_generation_and_advice_follow_packed_tensors(
     assert replay.advice and direct.advice
     assert {k: replay.advice[k] for k in direct.advice} == direct.advice
     assert replay.report["model_info"]["total_tensor_payload_bytes"] == 2 * 1024 * 27
+    override = check_model(image, target, kv_dtype="q4_0", advise=True)
+    assert override.report["kv_bytes_per_elem"] == 27 / 32
+    assert override.advice is not None
     packed: dict[str, Any] = json.loads(image.read_text())
     weight = packed["program"]["functions"][0]["terms"][1]
     weight["type"]["shape"][0] = "65"
@@ -92,3 +92,116 @@ def test_gguf_detached_generation_and_advice_follow_packed_tensors(
     assert edited.report["model_info"]["total_tensor_payload_bytes"] == 3 * 1024 * 27
     assert edited.report["gen_len"] == 0
     assert edited.report["semantic_revision"] != replay.report["semantic_revision"]
+
+
+def test_onnx_mixed_widths_and_dynamic_binding_across_transports(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model: Path = tmp_path / "toy.onnx"
+    model.write_bytes(_DYNAMIC)
+    image = compile_interchange_ir(model)
+    model.unlink()
+    target = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {"formats": {"w4a16": {"aliases": ["compact"], "storage_bytes": 0.75}}}
+        },
+    )
+    program: Path = tmp_path / "model.json"
+    device: Path = tmp_path / "device.json"
+    program.write_text(json.dumps(image))
+    device.write_text(json.dumps(target.to_dict()))
+    main(
+        [
+            "check",
+            "--from",
+            "ir",
+            str(program),
+            "--constraints",
+            str(device),
+            "--bind",
+            "B=7",
+            "--dtype",
+            "compact",
+            "--json",
+        ]
+    )
+    checked: dict[str, Any] = json.loads(capsys.readouterr().out)
+    args: dict[str, Any] = {"constraints": target.to_dict(), "dtype": "compact"}
+    assert checked == dispatch(
+        "proofline_check",
+        {**args, "target": image["program"], "bindings": {"B": 7}},
+    )
+    assert checked["Q_min_MB_raw"] == pytest.approx((2 * 512 * 2048 * 0.75 + 2 * 7 * 512 * 2) / 1e6)
+    specialized = check_model(
+        image,
+        target,
+        input_spec="x=7,512:fp16",
+        batch_size=3,
+        dtype="compact",
+    ).payload()
+    assert specialized["inputs"]["x"] == specialized["outputs"]["y"] == [7, 512]
+    assert specialized["Q_min_MB_raw"] == checked["Q_min_MB_raw"]
+    result = dispatch(
+        "proofline_diff",
+        {
+            **args,
+            "target_a": image,
+            "target_b": image,
+            "bindings_a": {"B": 7},
+            "bindings_b": {"B": 11},
+            "counterfactual": True,
+        },
+    )
+    assert result["binding_revision_a"] != result["binding_revision_b"]
+    assert result["counterfactual"]["status"] == "complete"
+    row = next(r for r in result["counterfactual"]["metrics"] if r["key"] == "Q_min_MB")
+    assert row["model"] == pytest.approx(2 * (11 - 7) * 512 * 2 / 1e6)
+    assert row["hardware"] == row["interaction"] == 0
+
+
+def test_gguf_inline_advice_uses_saved_packing_after_source_removal(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    model: Path = tmp_path / "tiny.gguf"
+    model.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+    image = compile_interchange_ir(model)
+    moved: Path = model.rename(tmp_path / "new-name.gguf")
+    relocated = compile_interchange_ir(moved)
+    moved.unlink()
+    assert SemanticInput(relocated).revision == SemanticInput(image).revision
+    assert check_model(relocated, "h100").report["model_info"]["path"] == str(moved)
+    path: Path = tmp_path / "model.json"
+    path.write_text(json.dumps(image))
+    main(
+        [
+            "check",
+            "--from",
+            "ir",
+            str(path),
+            "--gpu",
+            "h100",
+            "--prompt-len",
+            "8192",
+            "--gen-len",
+            "0",
+            "--batch-size",
+            "4",
+            "--advise",
+            "--json",
+        ]
+    )
+    checked: dict[str, Any] = json.loads(capsys.readouterr().out)
+    args: dict[str, Any] = {
+        "target": image["program"],
+        "gpu": "h100",
+        "prompt_len": 8192,
+        "gen_len": 0,
+        "batch_size": 4,
+    }
+    advice = dispatch("proofline_advise", args)
+    assert checked["prescriptions"] == advice["prescriptions"]
+    assert advice["roofline_floor_ms"] == round(checked["TTFT_floor_s"] * 1000, 3)
+    assert advice["workload_revision"] == checked["workload_revision"]

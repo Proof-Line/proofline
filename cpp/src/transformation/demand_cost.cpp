@@ -4,6 +4,8 @@
 #include "demand_attention_cost.hpp"
 #include "demand_types.hpp"
 #include "machine_extent.hpp"
+#include "machine_tiles.hpp"
+#include "projection_cost.hpp"
 #include "proofline/semantics/operators.hpp"
 #include "proofline/semantics/projection.hpp"
 
@@ -232,7 +234,8 @@ private:
         Panel output,
         Value rhs = {},
         double broadcast = 0.,
-        bool batched = false
+        bool batched = false,
+        bool parameter = true
     ) {
         if (semantics::eval_identity(op))
             return input;
@@ -249,7 +252,13 @@ private:
                     batched ? 1 : output.batch,
                     input.shape.width,
                     output.width,
-                    batched ? output.batch : 1
+                    batched ? output.batch : 1,
+                    parameter ? machine::storage(
+                                    output.rate ? *output.rate : target_,
+                                    context_.settings.dtype
+                                )
+                                    .weights
+                              : double(bytes)
                 },
                 rows,
                 output,
@@ -508,8 +517,18 @@ Pricing::execute(
                             shape.rate = &machine::nominal(cast);
                     }
                 }
-                if (!output)
-                    output = kernel(op, rows, x, shape, rhs, broadcast, batched);
+                if (!output) {
+                    const auto projection =
+                        affine && !call ? semantics::projection(term, context_.definitions(fn))
+                                        : std::nullopt;
+                    const bool parameter = call
+                                           || (projection
+                                               && machine::stored_parameter(
+                                                   context_.definitions(fn),
+                                                   projection->weight
+                                               ));
+                    output = kernel(op, rows, x, shape, rhs, broadcast, batched, parameter);
+                }
             }
         }
         if (!output)
@@ -609,10 +628,16 @@ RowSchedule::price(const machine::Target& target, Size panel) const {
         if (const auto* product = std::get_if<Projection>(&step.op)) {
             kernel = machine::gemm(
                 rate,
+                machine::tiles(rate),
                 rows * product->rows_per_panel,
                 product->input,
                 product->output,
-                product->batches
+                product->batches,
+                schedule::GemmWidths{
+                    double(rate.element_bytes),
+                    product->rhs_bytes,
+                    double(rate.element_bytes)
+                }
             );
         } else if (const auto* op = std::get_if<Map>(&step.op)) {
             kernel = machine::estimate(

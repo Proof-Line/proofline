@@ -188,6 +188,10 @@ def plan_fusion_blueprint(
                 enable_grad=True if include_backward else None,
             )
         b_elem, f_tc, f_alu, _f_sfu, bw, tau_g, _tau_e, l2_b, _smem_kb = rates
+        if "physical_storage" in dag.notes:
+            # Fusion tiles, saved outputs and attention scores store activations.
+            # Parameter traffic is already projected in the DAG.
+            b_elem = dag.notes["physical_storage"][1]
         if include_backward:
             phase = "train_fwd_bwd" if (not eval_mode) else "eval_mode_fwd_bwd"
         else:
@@ -229,7 +233,13 @@ def plan_fusion_blueprint(
         )
         report: dict[str, Any] = _partition(problem)
         if subject is not None:
+            from proofline.compiler.semantic import execution_revision
+
             report.update(subject.identity(target))
+            report["workload_revision"] = execution_revision(
+                subject, target, dtype, batch_size=batch_size, prompt_len=prompt_len,
+                context_len=context_len, eval_mode=eval_mode, include_backward=include_backward,
+            )
         return report
 
 

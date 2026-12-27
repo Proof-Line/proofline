@@ -102,7 +102,7 @@ def _select_portfolio(
             float(row[score]),
             float(row["smem_kb"]) * 1024.0,
             int(row["regs_per_thread"]),
-            int(row["config"].get("num_warps") or 4) if row["backend"] in ("triton", "cuda") else None,
+            int(row["config"].get("num_warps") or 4) if row["backend"] in ("triton", "cuda", "external") else None,
             neighbors or bool(row.get("ast_valid", True)),
             neighbors or (row.get("stability") or {}).get("stable") is not False,
             not neighbors and row.get("pareto_recipe_id") is not None,
@@ -212,6 +212,49 @@ def _family_offer(
     return offer
 
 
+def _external_gemm(
+    spec: Mapping[str, Any], dev: GPU, dtype: str, limit: int,
+) -> list[dict[str, Any]]:
+    """An opaque packed layout can be scheduled, but only its owner can supply the kernel."""
+    from proofline.compiler.forge.launches import plan_launch_strategy
+    from proofline.scheduling.schedule_solver import solve_gemm_schedule
+
+    report: dict[str, Any] = solve_gemm_schedule(
+        spec["m"], spec["n"], spec["k"], batch=spec["batch"],
+        dtype=dtype, device=dev.constraint_ir(), backend="model", top_k=limit,
+        epilogue_ops=spec.get("epilogue_ops", ()),
+        operand_widths=spec.get("operand_widths"),
+        max_workspace_bytes=spec.get("max_workspace_bytes"),
+    )
+    choices: list[dict[str, Any]] = []
+    for index, row in enumerate(report["top_candidates"]):
+        chain: int = 2 if row["schedule_kind"] == "split_k_two_stage" else 1
+        launch: dict[str, Any] = plan_launch_strategy(
+            row["est_effective_us"] / chain, dev, num_kernels_in_chain=chain,
+            static_shapes=spec.get("static_shapes", True), smem_union_kb=row["shared_bytes"] / 1024,
+            regs_union=row["est_regs_per_thread"], fn_name="ExternalGemm",
+        )
+        mode: str = launch["recommended_regime"]
+        wall: float = launch["recommended_wall_us"]
+        config: dict[str, Any] = {
+            "backend": "external", "strategy": row["schedule_kind"], "launch_mode": mode,
+            "dtype": dtype, "fp32_accum": True, **schedule_coordinates(row),
+        }
+        candidate: dict[str, Any] = {
+            "candidate_id": f"gemm_external_{index}", "backend": "external",
+            "strategy": row["schedule_kind"], "launch_mode": mode, "config": config,
+            "requires_external_implementation": True, "code": None,
+            "predicted_wall_us": wall, "smem_kb": row["shared_bytes"] / 1024,
+            "workspace_bytes": row["workspace_bytes"], "regs_per_thread": row["est_regs_per_thread"],
+            "schedule_summary": row, "launch_plan": launch,
+        }
+        _attach_physical_features(
+            candidate, *_decompose_family_features("gemm", spec, dev, dtype, row, launch, mode, wall, config),
+        )
+        choices.append(candidate)
+    return choices
+
+
 def auto_optimize_operator(
     spec: Mapping[str, Any] | SemanticInput | Path,
     gpu: str | GPU | ConstraintIR | None = None,
@@ -298,7 +341,7 @@ def _portfolio(
         def solve(backend: str, ceiling: int | None = None) -> dict[str, Any]:
             return synthesize_kernel_scaffold(
                 fam, dev, dtype=dtype, backend=backend, include_launch_wrapper=True,
-                max_regs_per_thread=ceiling, **shape_kw,
+                max_regs_per_thread=ceiling, operand_widths=spec_clean.get("operand_widths"), **shape_kw,
             )
 
         triton: dict[str, Any] = solve("triton")
@@ -309,11 +352,13 @@ def _portfolio(
                 unplaced[candidate["backend"]] = candidate["reason"]
             elif not candidate.get("cuda", {}).get("requires_device_body"):
                 executable.append(candidate)
-        if not executable:
+        if not executable and operator.identity and fam == "gemm" and dev.constraint_ir().layouts[dtype]["packed"]:
+            candidates_raw.extend(_external_gemm(spec_clean, dev, dtype, max_cands))
+        if not executable and not candidates_raw:
             raise ValueError(unplaced["triton"])
 
         # Keep the original eager comparison when both implementations fit.
-        primary: dict[str, Any] = executable[0]
+        primary: dict[str, Any] = (executable or candidates_raw)[0]
         lp: dict[str, Any] = primary["launch_plan"]
         bs: dict[str, Any] = primary["schedule_summary"]
         baseline_wall_us = next(
@@ -324,52 +369,56 @@ def _portfolio(
         regs_t: int = bs["est_regs_per_thread"]
         budget: int = _register_budget({})
 
-        # Candidate 0: Eager baseline reference
-        base_cfg = {"strategy": "baseline_eager", "backend": "pytorch_eager", "launch_mode": "eager_triton_python", "fp32_accum": True}
-        c_eager = {
-            "candidate_id": f"{fam}_eager_baseline",
-            "strategy": "baseline_eager",
-            "backend": "pytorch_eager",
-            "launch_mode": "eager_triton_python",
-            "predicted_wall_us": round(baseline_wall_us, 4),
-            "smem_kb": 0.0,
-            "regs_per_thread": 32,
-            "stability": check_algebraic_stability("direct", stab_dtype),
-            "ast_valid": True,
-            "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-            "config": base_cfg,
-            "code": None,
-        }
-        _attach_physical_features(
-            c_eager,
-            *_decompose_family_features(fam, spec_clean, dev, dtype, bs, lp, "eager_triton_python", baseline_wall_us, base_cfg),
-        )
-        candidates_raw.append(c_eager)
-
-        # A fresh search can change the team itself. Use the union of
-        # device grants; only fixed-team refinement uses a single ladder.
-        cap_regs: int = _step_down_reg_cliff(regs_t, dev.constraint_ir())
-        capped: dict[str, Any] | None = (
-            solve(primary["backend"], cap_regs) if 0 < cap_regs < regs_t else None
-        )
-        for attempt in (triton, capped, cuda):
-            if attempt is None or attempt["launch_plan"] is None:
-                continue
-            offer: dict[str, Any] = _family_offer(
-                attempt, spec_clean, dev,
-                cap_regs if attempt is capped else budget,
-                capped=attempt is capped,
+        if executable:
+            # Candidate 0: Eager baseline reference
+            base_cfg: dict[str, Any] = {"strategy": "baseline_eager", "backend": "pytorch_eager", "launch_mode": "eager_triton_python", "fp32_accum": True}
+            c_eager: dict[str, Any] = {
+                "candidate_id": f"{fam}_eager_baseline",
+                "strategy": "baseline_eager",
+                "backend": "pytorch_eager",
+                "launch_mode": "eager_triton_python",
+                "predicted_wall_us": round(baseline_wall_us, 4),
+                "smem_kb": 0.0,
+                "regs_per_thread": 32,
+                "stability": check_algebraic_stability("direct", stab_dtype),
+                "ast_valid": True,
+                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
+                "config": base_cfg,
+                "code": None,
+            }
+            _attach_physical_features(
+                c_eager,
+                *_decompose_family_features(fam, spec_clean, dev, dtype, bs, lp, "eager_triton_python", baseline_wall_us, base_cfg),
             )
-            if attempt.get("cuda", {}).get("requires_device_body"):
-                implementation: str = attempt["cuda"]["implementation"]
-                templates.append({
-                    **offer,
-                    "config_signature": _config_signature(offer["config"]),
-                    "prune_reasons": [f"REQUIRES_DEVICE_BODY({implementation})"],
-                })
-            else:
-                candidates_raw.append(offer)
-                model_floor_us = min(model_floor_us, offer["predicted_wall_us"])
+            candidates_raw.append(c_eager)
+
+            # A fresh search can change the team itself. Use the union of
+            # device grants; only fixed-team refinement uses a single ladder.
+            cap_regs: int = _step_down_reg_cliff(regs_t, dev.constraint_ir())
+            capped: dict[str, Any] | None = (
+                solve(primary["backend"], cap_regs) if 0 < cap_regs < regs_t else None
+            )
+            for attempt in (triton, capped, cuda):
+                if attempt is None or attempt["launch_plan"] is None:
+                    continue
+                offer: dict[str, Any] = _family_offer(
+                    attempt, spec_clean, dev,
+                    cap_regs if attempt is capped else budget,
+                    capped=attempt is capped,
+                )
+                if attempt.get("cuda", {}).get("requires_device_body"):
+                    implementation: str = attempt["cuda"]["implementation"]
+                    templates.append({
+                        **offer,
+                        "config_signature": _config_signature(offer["config"]),
+                        "prune_reasons": [f"REQUIRES_DEVICE_BODY({implementation})"],
+                    })
+                else:
+                    candidates_raw.append(offer)
+                    model_floor_us = min(model_floor_us, offer["predicted_wall_us"])
+
+        else:
+            model_floor_us = min(item["predicted_wall_us"] for item in candidates_raw)
 
         # Phase A Error-Speedup Pareto integration when max_rel_error or min_sqnr_db is specified
         if max_rel_error is not None or min_sqnr_db is not None:

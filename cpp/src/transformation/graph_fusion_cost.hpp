@@ -83,7 +83,8 @@ public:
           options_(options),
           locals_(locals),
           bound_(bound),
-          target_(options.target ? *options.target : machine::nominal(options.dtype)) {}
+          target_(options.target ? *options.target : machine::nominal(options.dtype)),
+          storage_(machine::storage(target_, options.dtype)) {}
 
     [[nodiscard]] const semantics::ValueType&
     type(Id id) const {
@@ -108,6 +109,8 @@ private:
     const LocalBindings* locals_;
     const BoundTypes* bound_;
     const machine::Target& target_;
+    machine::ValueWidths storage_;
+    [[nodiscard]] double width(Id) const;
 
     struct Stage {
         Id result;

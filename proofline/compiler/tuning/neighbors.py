@@ -562,6 +562,8 @@ def generate_neighbors(
 
     for seed_id in seed_ids:
         winner: dict[str, Any] = cands[seed_id]
+        if winner.get("requires_external_implementation"):
+            continue
         win_cfg: dict[str, Any] = dict(winner.get("config") or {})
         seed_cfg: dict[str, Any] = dict(win_cfg)
         # If winner is pytorch_eager, seed hardware knobs from best Triton candidate if available

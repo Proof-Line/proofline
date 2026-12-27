@@ -5,6 +5,22 @@ fusion blueprints and persistent kernels. It preserves the distinction between
 a whole-model cost, a locally solved kernel and independently measured hardware
 evidence. The proof of a schedule applies to its stated search domain.
 
+## Optimize a saved workload
+
+Use the [paired compiler workflow](compiler.md#compile-two-saved-images)
+with `optimize --from ir`. The top level describes the analytical alternatives;
+`source_plan` carries the linked program, source decisions and requested
+artifacts. `--backward` sets the joint training scope. `--mem-budget-mb` and
+`--memory-budget` then bind one limit across the backward and source planners.
+
+To compare a measured baseline, supply `--bench-report pair.json` or MCP
+`bench_report` with the inline paired benchmark. Inspect
+`external_evidence.paired_benchmark_validation`: an observation from another
+machine keeps its measured duration and `cross_device` status. Changing the
+entry, shapes or invocation axes invalidates the association. Forward-only
+measurements support forward claims, independently of training/evaluation
+mode. A paired benchmark never overwrites the modeled stage times.
+
 ## Select or override a policy
 
 The [pipeline catalog](../proofline/config/data/pipeline.json) is a set of named

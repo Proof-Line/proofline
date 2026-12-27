@@ -24,3 +24,18 @@ For algebraic expressions use `expr` or `egraph`; choose `--train-mode`
 when weights change. For recurrences or streaming reductions inspect
 `semiring` or `monoid`. Reassociation changes floating-point rounding:
 check parity at the requested precision before adopting an alternative.
+
+## Search inside a saved graph
+
+With the files from `proofline skill paired`:
+
+```sh
+proofline discover einsum --ir model.json --entry Projection --input x=256,128:bf16 \
+  --constraints gpu.json --dtype bf16 --json
+```
+
+`--ir` supplies the computation for `egraph`, `expr`, `einsum`, `monoid`
+and `semiring`. Choose a compatible root with `--region ID` when several
+qualify. Inspect `site_ids` and `boundary_site_ids` on graph searches;
+a contraction can require separate operand preparation or an epilogue.
+Use FX actions for live modules.

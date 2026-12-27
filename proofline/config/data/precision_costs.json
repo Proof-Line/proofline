@@ -8,7 +8,7 @@
       "batch": 1
     },
     "work": "2 * batch * m * (rank * (k + n) if rank else n * k)",
-    "traffic": "batch * m * (k * act_bytes + n * out_bytes + 2 * rank * act_bytes) + (rank * (k + n) if rank else k * n) * weight_bytes",
+    "traffic": "batch * m * (k * act_bytes + n * out_bytes + 2 * rank * act_bytes) + weight_copies * (rank * (k + n) if rank else k * n) * weight_bytes",
     "special": 0,
     "steps": "2 if rank else 1",
     "throughput": "peak",
@@ -26,9 +26,9 @@
       "head_dim": 128,
       "causal": true
     },
-    "work": "4 * batch * num_q_heads * q_len * kv_len * head_dim * (0.5 if causal and q_len > 1 and q_len == kv_len else 1)",
+    "work": "4 * batch * num_q_heads * head_dim * (valid_pairs if valid_pairs else q_len * kv_len * (0.5 if causal and q_len > 1 and q_len == kv_len else 1))",
     "traffic": "batch * (num_q_heads * q_len * head_dim * (act_bytes + out_bytes) + 2 * num_kv_heads * kv_len * head_dim * kv_bytes)",
-    "special": "2 * batch * num_q_heads * q_len * kv_len * (0.5 if causal and q_len > 1 and q_len == kv_len else 1)",
+    "special": "2 * batch * num_q_heads * (valid_pairs if valid_pairs else q_len * kv_len * (0.5 if causal and q_len > 1 and q_len == kv_len else 1))",
     "steps": 1,
     "throughput": "peak",
     "accumulator_tile": 16,
@@ -99,8 +99,8 @@
       "hidden_dim": 4096,
       "ffn_dim": 14336
     },
-    "work": "6 * total_tokens * top_k_experts * hidden_dim * ffn_dim",
-    "traffic": "3 * min(num_experts, max(1, round(num_experts * (1 - (1 - top_k_experts / num_experts) ** total_tokens)))) * hidden_dim * ffn_dim * weight_bytes + total_tokens * top_k_experts * (hidden_dim * (act_bytes + out_bytes) + 2 * ffn_dim * act_bytes)",
+    "work": "2 * expert_matrices * total_tokens * top_k_experts * hidden_dim * ffn_dim",
+    "traffic": "expert_matrices * min(num_experts, max(1, round(num_experts * (1 - (1 - top_k_experts / num_experts) ** total_tokens)))) * hidden_dim * ffn_dim * weight_bytes + total_tokens * top_k_experts * (hidden_dim * (act_bytes + out_bytes) + 2 * ffn_dim * act_bytes)",
     "special": "total_tokens * top_k_experts * ffn_dim * 4",
     "steps": 2,
     "throughput": "peak",

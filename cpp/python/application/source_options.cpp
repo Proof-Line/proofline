@@ -462,6 +462,10 @@ apply_profile(Options& options, const py::dict& profile, const std::string& dtyp
     primary.element_bytes = count("element_bytes", channel("element_bytes", primary.element_bytes));
     target.peak_flops = primary.peak_flops;
     target.element_bytes = primary.element_bytes;
+    // A scalar transfer override replaces the primary layout, including
+    // when it happens to equal the activation width. Keep other cast quotes.
+    if (supplied("element_bytes"))
+        target.formats.erase(dtype);
     request.settings.checkpoint_us = number("checkpoint_us", 0.);
     target.bandwidth = channel("bandwidth", target.bandwidth, {{"BW"}});
     target.launch_us =

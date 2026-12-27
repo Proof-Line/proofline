@@ -296,8 +296,12 @@ evaluate(Study& result, const Request& request) {
             requested.dtype = target->constraints->canonical_format(requested.dtype);
     }
     result.settings = requested.for_program(*result.linked, request.link.members);
-    result.optimized =
-        transformation::tensor_ir::optimize(result.linked->program, request.policy, target);
+    result.optimized = transformation::tensor_ir::optimize(
+        result.linked->program,
+        request.policy,
+        target,
+        result.settings.dtype
+    );
     deploy::Analysis analysis(
         program,
         *result.linked,

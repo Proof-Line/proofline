@@ -68,6 +68,7 @@ _PARETO_SHAPE_KWARGS: frozenset[str] = frozenset(
         "kv_len",
         "head_dim",
         "causal",
+        "causal_alignment",
         "num_rows",
         "hidden_dim",
         "num_experts",

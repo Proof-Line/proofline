@@ -361,8 +361,9 @@ def test_dual_ir_plan_mutate_and_resume(tmp_path: Path, snapshot: Record) -> Non
     spec: Record = {
         "mode": "family",
         "family": "gemm",
-        "batch": 2,
-        "m": 128,
+        # A shared [K,N] RHS lets all B*T rows use the same launch.
+        "batch": 1,
+        "m": 256,
         "n": 64,
         "k": 32,
     }
@@ -493,3 +494,43 @@ def test_semantic_benchmark_carries_the_selected_operator(tmp_path: Path) -> Non
     assert result["parity_passed"] and result["measured_us"] > 0
     for key in ("semantic_revision", "constraint_revision", "region", "trial_key"):
         assert result[key] == candidate[key]
+
+
+def test_preserve_unflattened_in_flight_trial(tmp_path: Path) -> None:
+    """The original worker scheduled a shared matrix as B independent products."""
+    from proofline.compiler.op_autoopt import OperatorOptSession, auto_optimize_operator
+    from proofline.host.ir import SemanticInput
+
+    subject = SemanticInput(_projection())
+    axes: Record = {"batch_size": 2, "prompt_len": 128, "context_len": None}
+    current = auto_optimize_operator(subject, "h100", region=0, **axes)
+    path: Path = tmp_path / "legacy.json"
+    old = OperatorOptSession.create(
+        path, {**current["spec"], "batch": 2, "m": 128}, "h100", dtype="bf16"
+    )
+    for key in (
+        "semantic_revision",
+        "constraint_revision",
+        "region",
+        "region_op",
+        "region_workload",
+        "scope",
+    ):
+        old.state[key] = current[key]
+    old.state.update(semantic_ir=subject.document, semantic_options=subject.options)
+    old.save()
+    proposal: Record = old.request_batch(1)["proposed_candidates"][0]
+    resumed = OperatorOptSession.load(path)
+    assert resumed.state["spec"]["batch"] == 2
+    assert (
+        resumed.observe(
+            [
+                {
+                    "trial_key": proposal["trial_key"],
+                    "measured_us": 3.0,
+                    "parity_passed": True,
+                }
+            ]
+        )["accepted"]
+        == 1
+    )

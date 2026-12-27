@@ -84,22 +84,29 @@ def diagnose_optimization_gap(
             analysis = request.analysis(subject, gpu_obj, dtype, eval_mode)
         if opt_plan is None:
             opt_plan = request.plan(subject, gpu_obj, dtype, eval_mode)
-    if analysis is None and model is not None:
+    live: nn.Module | None = None
+    if subject is None and model is not None and (analysis is None or opt_plan is None):
+        import torch.nn as nn
+
+        if not isinstance(model, nn.Module):
+            raise TypeError("model must be an nn.Module or SemanticInput")
+        live = model
+    if analysis is None and live is not None:
         from proofline.graph.meter import analyze
 
         if example_input is None:
             raise ValueError("example_input is required when model is provided")
-        analysis = analyze(model, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
+        analysis = analyze(live, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
     if analysis is not None:
         require_complete_report(analysis)
     attribution: Mapping[str, Any] = settings("gap_attribution")
-    if opt_plan is None and model is not None:
+    if opt_plan is None and live is not None:
         from proofline.compiler.optimizer import optimize_module
 
         if example_input is None:
             raise ValueError("example_input is required when model is provided")
         opt_plan = optimize_module(
-            model,
+            live,
             example_input,
             gpu=gpu_obj,
             dtype=dtype,
@@ -524,7 +531,7 @@ def diagnose_optimization_gap(
     clean_buckets = [{k: v for k, v in b.items() if k != "_share_of_gap_pct_raw"} for b in buckets]
 
     return {
-        **({"semantic_revision": subject.revision} if subject else {}),
+        **(request.identity(subject, dtype, eval_mode) if subject else {}),
         "device": gpu_obj.name,
         "constraint_revision": gpu_obj.constraint_ir().revision(),
         "arch": gpu_obj.arch,

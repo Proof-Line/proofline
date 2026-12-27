@@ -151,9 +151,10 @@ def bind_view(
                     # Intervals are relative to the captured tensor's first
                     # element, which can itself be a slice of a larger tensor.
                     root_sig: tuple[Any, ...] = trace._tensor_view_sig[root_id]
-                    off_b = int(ot.storage_offset()) * int(ot.element_size()) - int(
-                        root_sig[0]
-                    ) * int(root_sig[3])
+                    origin: int = (
+                        0 if root_id in trace._shared_parameter_roots else int(root_sig[0]) * int(root_sig[3])
+                    )
+                    off_b = int(ot.storage_offset()) * int(ot.element_size()) - origin
                     end_b = min(base_max, off_b + nb) if base_max else (off_b + nb)
                     trace._tensor_range[oid] = (off_b, end_b) if end_b >= off_b else None
                 else:

@@ -14,6 +14,9 @@ main() {
     update.checkpointing = false;
     const AdapterEstimate stored = lora(trace, policy, update, device, 2, 128);
     assert(stored.total_bytes - checkpointed.total_bytes == 7500);
+    const auto shared = lora_module(trace, 2e6, policy, update, device, 2, 128);
+    assert(shared.frozen_bytes == stored.frozen_bytes && shared.trainable == stored.trainable);
+    assert(shared.step_seconds > stored.step_seconds);
     const GenerationEstimate guided = diffusion({10, 5, 20, 500, 700}, 50, 1.1);
     assert(guided.multiplier == 2 && guided.work_tflop == 50 && guided.denoise_ms == 1);
 

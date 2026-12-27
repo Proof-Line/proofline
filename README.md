@@ -91,6 +91,24 @@ proofline source optimize --from ir build/projection.json --constraints build/ta
   --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
 ```
 
+Use [the same two files across engines](docs/dual-ir.md). From a worker
+with only these files and Proofline installed, bind a shape once and compare
+graph work, resource demand and the dimensions of one implementation:
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("build/target.json"), dtype="fp32")
+model = pl.SemanticInput(Path("build/projection.json"), entry="Projection",
+                         inputs=["x=256,1024:fp32", "weight=1024,64:fp32"])
+check = engine.check(model).payload()
+cost = engine.solve(model)
+tile = engine.schedule(model, family="gemm", region=0)
+assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic_revision"]
+print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
+```
+
 Ask a narrower question about the matrix product alone. How many pipeline
 stages fit a `32 × 32 × 32` tile at four warps? The [schedule query](docs/scheduling.md)
 reports the allocation and work limits for that tile alongside the global

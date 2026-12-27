@@ -9,6 +9,16 @@ namespace {
 using namespace proofline::kernels;
 using namespace gemm_adapter;
 
+using Widths = std::optional<std::array<double, 3>>;
+
+std::optional<GemmWidths>
+operand_widths(const Widths& widths) {
+    if (!widths)
+        return {};
+    const auto [left, right, output] = *widths;
+    return GemmWidths{left, right, output};
+}
+
 GemmBackend
 backend(std::string_view name) {
     if (name == "model")
@@ -178,12 +188,22 @@ inspect_window(
     Count bk,
     Count warps,
     std::string_view mode,
-    Count split_k
+    Count split_k,
+    const Widths& widths
 ) {
     GemmSlice slice;
     {
         py::gil_scoped_release release;
-        slice = planner.inspect(request, bm, bn, bk, warps, lookup<Kind>(kinds, mode), split_k);
+        slice = planner.inspect(
+            request,
+            bm,
+            bn,
+            bk,
+            warps,
+            lookup<Kind>(kinds, mode),
+            split_k,
+            operand_widths(widths)
+        );
     }
     const ProductWindow& window = slice.resources;
     return py::dict(
@@ -208,11 +228,16 @@ inspect_window(
 }
 
 py::tuple
-evaluate_plan(const GemmPlanner& planner, const GemmRequest& request, bool explain) {
+evaluate_plan(
+    const GemmPlanner& planner,
+    const GemmRequest& request,
+    bool explain,
+    const Widths& widths = {}
+) {
     GemmPlan plan;
     {
         py::gil_scoped_release release;
-        plan = planner.search(request);
+        plan = widths ? planner.search(request, *operand_widths(widths)) : planner.search(request);
     }
     py::dict audits;
     const auto emit_audit = [&](const BankAudit& audit) {
@@ -349,11 +374,24 @@ bind_gemm_search(py::module_& m) {
         .def(py::init(&prepare))
         .def(
             "solve",
-            [](const GemmPlanner& planner, const GemmRequest& request) {
-                return evaluate_plan(planner, request, true);
-            }
+            [](const GemmPlanner& planner, const GemmRequest& request, const Widths& widths) {
+                return evaluate_plan(planner, request, true, widths);
+            },
+            "request"_a,
+            "operand_widths"_a = py::none()
         )
-        .def("inspect", &inspect_window)
+        .def(
+            "inspect",
+            &inspect_window,
+            "request"_a,
+            "bm"_a,
+            "bn"_a,
+            "bk"_a,
+            "warps"_a,
+            "mode"_a,
+            "split_k"_a,
+            "operand_widths"_a = py::none()
+        )
         .def(
             "search",
             [](const GemmPlanner& planner,
@@ -386,11 +424,13 @@ bind_gemm_search(py::module_& m) {
                const std::array<double, 3>& walls_us,
                std::optional<double> target_us,
                std::string_view name,
-               std::optional<double> max_workspace_bytes) {
+               std::optional<double> max_workspace_bytes,
+               const Widths& widths) {
                 return planner.certificate(
                     domain_request(m, n, k, batch, registers, name, max_workspace_bytes),
                     {minimum_occupancy, std::ranges::max(walls_us), target_us},
-                    walls_us
+                    walls_us,
+                    operand_widths(widths)
                 );
             },
             "Preserve the optimal point of each predicate signature over the full domain.",
@@ -404,6 +444,7 @@ bind_gemm_search(py::module_& m) {
             "target_us"_a,
             "backend"_a = "model",
             "max_workspace_bytes"_a = py::none(),
+            "operand_widths"_a = py::none(),
             py::call_guard<py::gil_scoped_release>()
         )
         .def(

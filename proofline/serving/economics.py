@@ -107,11 +107,11 @@ def _summary(study: Study, offer: Offer, result: deployment.Outcome) -> dict[str
     }
     if isinstance(study.request, deployment.TensorStudy):
         probe: int = study.request.probe_batch
-        peak: float = study.request.peak_activations(probe) / probe
+        peak: float = study.request.peak_activation_bytes(
+            probe, offer.request.precision.activation_bytes
+        )
         data.update(
-            activation_peak_per_request_MiB=peak
-            * offer.request.precision.activation_bytes
-            / 1024**2,
+            activation_peak_per_request_MiB=peak / probe / 1024**2,
             max_batch_per_replica=result.max_batch,
             best_requests_per_s=rate.tokens_per_second
             / (generated or study.scenario.prompt),

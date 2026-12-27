@@ -17,7 +17,8 @@ namespace proofline::transformation::tensor_ir::detail {
 [[nodiscard]] Function lower(
     const semantics::Function& function,
     const rewrites::RewritePolicy& policy,
-    const machine::Target* target
+    const machine::Target* target,
+    std::string_view dtype = {}
 );
 void project(const semantics::Modules&, const semantics::Function&, Function&);
 

@@ -14,13 +14,12 @@ from typing import TYPE_CHECKING, Any
 
 from proofline._native import analysis, stages
 from proofline.config import settings
-from proofline.graph.operator_policy import _short_op_name
 from proofline.graph.ir import ComputeDAG
+from proofline.graph.operator_policy import _short_op_name
 from proofline.graph.stages import stage_policy, stage_target, stage_trace
-from proofline.graph.storage import StorageLayout, storage_layout
+from proofline.graph.storage import StorageLayout, dag_layout, projected_format
 from proofline.graph.trace import CompleteTrace, PartialTrace, TraceResult, report_error
 from proofline.serving.quantization import QUANTIZATION, QuantizationPolicy
-
 
 if TYPE_CHECKING:
     import torch
@@ -196,8 +195,10 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
     # A linked program already supplies the concrete execution width. Only
     # a historical capture missing that fact needs a framework dtype object.
     width: int = int(dag.notes.get("trace_width") or 0)
-    if spec is not None and width:
-        trace_name: str = TRACE_TYPES[spec.trace_dtype]
+    if projected_format(dag, requested):
+        trace_name: str = dag.dtype
+    elif spec is not None and width:
+        trace_name = TRACE_TYPES[spec.trace_dtype]
     else:
         if dtype is None and spec is None:
             import torch
@@ -210,7 +211,7 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
         raise ValueError(
             f"{dag.name}: {requested} requires torch.{trace_name}; retrace the {dag.dtype} DAG"
         )
-    layout: StorageLayout = storage_layout(requested, trace_name, width)
+    layout: StorageLayout = dag_layout(dag, requested, trace_name, width)
     per: dict[str, Any] = ss["rec"]
     top: list[tuple[str, Any]] = sorted(per.items(), key=lambda kv: -kv[1]["count"])[
         :12
@@ -224,10 +225,11 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
         )
     raw_param_read_bytes: float = 0.0
     param_op_work: float = 0.0
+    physical: bool = "physical_storage" in dag.notes
     for node in dag.nodes:
         node_param_bytes: float = (
             float(sum(node.attrs["param_root_bytes"].values()))
-            if "param_root_bytes" in node.attrs
+            if not physical and "param_root_bytes" in node.attrs
             else float(node.attrs.get("param_bytes", 0.0))
         )
         if node_param_bytes > 0.0:
@@ -235,7 +237,11 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
             param_op_work += float(node.W_fwd)
     if raw_param_read_bytes <= 0.0:
         raw_param_read_bytes = float(ss.get("unique_param_bytes", 0.0))
-    param_read_elements: float = raw_param_read_bytes / max(1, width)
+    param_read_elements: float = (
+        sum(node.attrs["weight_reads"] for node in dag.nodes)
+        if physical and all("weight_reads" in node.attrs for node in dag.nodes)
+        else raw_param_read_bytes / (layout.weight_bytes if physical else max(1, width))
+    )
     return StageCapture(
         layout,
         trace_name,

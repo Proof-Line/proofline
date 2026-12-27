@@ -93,3 +93,43 @@ def test_compile_recipe_produces_a_replayable_artifact(
     )
     assert result["validated"] and result["plan_id"] == manifest["plan_id"]
     assert result["source_sha256"] == manifest["source_sha256"]
+
+
+def test_paired_recipe_replays_from_two_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("PROOFLINE_CONFIG", raising=False)
+    page: str = _read(capsys, "paired")
+    source: str
+    prepare: str
+    replay: str
+    source, prepare, replay = re.findall(r"```(?:python|sh)\n(.*?)```", page, re.DOTALL)
+    layer: Path = tmp_path / "layer.py"
+    layer.write_text(source, encoding="utf-8")
+
+    def run(command: str) -> str:
+        executable, *argv = shlex.split(command)
+        assert executable == "proofline"
+        main(argv)
+        return capsys.readouterr().out
+
+    for command in prepare.splitlines():
+        run(command)
+    layer.unlink()
+    checked: dict[str, Any]
+    solved: dict[str, Any]
+    scheduled: dict[str, Any]
+    checked, solved, scheduled = [
+        json.loads(run(cmd)) for cmd in replay.replace("\\\n", "").splitlines()
+    ]
+    for key in ("semantic_revision", "binding_revision", "constraint_revision"):
+        assert checked[key] == solved[key] == scheduled[key]
+    assert checked["W_GFLOP"] * 1e9 == pytest.approx(2 * 256 * 128 * 64)
+    assert solved["rows"][0]["metrics"]["demand_compute"] == 2 * 256 * 128 * 64
+    assert scheduled["region"]["dimensions"] == {
+        "m": 256,
+        "n": 64,
+        "k": 128,
+        "batch": 1,
+    }

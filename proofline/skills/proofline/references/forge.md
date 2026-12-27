@@ -36,3 +36,16 @@ multiple measured candidates.
 
 Choose `forge fx-codegen` for a traceable PyTorch graph; for editable
 model source preserving Python branches, read `proofline skill compile`.
+
+## Derive a scaffold from the program
+
+Use the projection in `proofline skill paired`:
+
+```sh
+proofline forge scaffold gemm --ir model.json --entry Projection --input x=256,128:bf16 \
+  --region 0 --constraints gpu.json --dtype bf16 --backend triton --json
+```
+
+`forge launch` and `forge iterate` accept `--ir` to price the chain from
+its sites. `forge fx-codegen --from ir FILE` instead lowers a whole
+tensor entry. Keep generated estimates separate from benchmark evidence.

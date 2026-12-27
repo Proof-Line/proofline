@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -11,6 +12,7 @@ from proofline._utils import strict_int
 from proofline.hardware.devices import GPU
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.host.ir import SemanticInput
 
 
@@ -42,6 +44,8 @@ def bind_operator(
     batch_size: int,
     prompt_len: int,
     context_len: int | None,
+    *,
+    legacy_geometry: bool = False,
 ) -> Operator:
     subject: SemanticInput | None = semantic_input(spec)
     if subject is None:
@@ -57,6 +61,7 @@ def bind_operator(
             raise TypeError("Expected an operator specification or Semantic IR")
         return Operator(spec, dtype, {})
 
+    from proofline.host.kernels import kernel_dtype, site_dtype, site_widths
     from proofline.host.regions import kernel_regions, scaffold_dimensions, select_site
 
     workload: dict[str, Any] = {
@@ -69,16 +74,41 @@ def bind_operator(
     sites: list[dict[str, Any]] = kernel_regions(subject, family, **workload)
     site: dict[str, Any] = select_site(sites, region, family=family)
     dimensions: dict[str, Any] = scaffold_dimensions(site)
+    if legacy_geometry:
+        # A pre-migration worker signed the unflattened launch even when all
+        # token rows reuse a single matrix. Validate that original domain.
+        if site["op"] == "matmul":
+            lhs, rhs = site["input_shapes"][:2]
+            if len(lhs) > 2 and len(rhs) <= 2:
+                dimensions.update(m=lhs[-2], batch=math.prod(lhs[:-2]))
+        dimensions.pop("causal_alignment", None)
     projected: dict[str, Any] = {
         "mode": "family",
         "family": site["family"],
         **dimensions,
     }
+    target: ConstraintIR = device.constraint_ir()
+    canonical: str = site_dtype(site, target, dtype, "autoopt")
+    widths: tuple[float, float, float] | None = None
+    if not legacy_geometry and site["family"] in ("gemm", "fused_mlp"):
+        widths = site_widths(site, target, canonical)
+        if widths is not None:
+            projected["operand_widths"] = list(widths)
+    launch_dtype: str = kernel_dtype(
+        site["family"], target, canonical, operand_widths=widths
+    )
     return Operator(
         projected,
-        dtype or site.get("dtype") or None,
+        launch_dtype,
         {
-            **subject.identity(device.constraint_ir()),
+            **subject.identity(target),
+            "workload_revision": subject.workload_revision(
+                **workload,
+                dtype=canonical,
+                region=site["id"],
+            ),
+            "workload_dtype": canonical,
+            "region_id": site["id"],
             "region": site["name"],
             "region_op": site["op"],
             "region_workload": workload,
@@ -95,12 +125,17 @@ def identity(state: Mapping[str, Any]) -> dict[str, Any]:
         key: state[key]
         for key in (
             "semantic_revision",
+            "binding_revision",
+            "workload_revision",
+            "workload_dtype",
+            "region_id",
             "constraint_revision",
             "region",
             "region_op",
             "region_workload",
             "scope",
         )
+        if key in state
     }
 
 
@@ -119,12 +154,25 @@ def validate_replay(state: Mapping[str, Any]) -> None:
         projected: Operator = bind_operator(
             subject,
             device,
-            state["dtype"],
+            state.get("workload_dtype", state["dtype"]),
             state["region"],
             state["spec"]["family"],
+            legacy_geometry="binding_revision" not in state,
             **state["region_workload"],
         )
-        if projected.identity != identity(state) or not all(
+        # Pre-migration keys signed raw linkage. Keep in-flight keys stable.
+        expected: dict[str, Any] = projected.identity.copy()
+        if "binding_revision" not in state:
+            for field in (
+                "binding_revision",
+                "workload_revision",
+                "workload_dtype",
+                "region_id",
+            ):
+                expected.pop(field)
+        if projected.dtype != device.constraint_ir().canonical_format(state["dtype"]):
+            raise ValueError("AutoOpt precision differs from saved experiment")
+        if expected != identity(state) or not all(
             state["spec"].get(key) == value for key, value in projected.spec.items()
         ):
             raise ValueError("AutoOpt region or target differs from saved experiment")

@@ -27,3 +27,17 @@ for saturation, `diffusion` for repeated denoising, or `fuse` for a
 fusion blueprint. Use `grpo` for grouped rollout and update costs;
 `--batch-size` then counts prompts. Check `proofline plan --help` for
 mode-specific options before reusing a command.
+
+## Plan from saved model and device facts
+
+```sh
+proofline source compile --from llm llama3-8b -o decoder.json
+proofline constraints --gpu h100 -o gpu.json
+proofline plan --from ir decoder.json --mode lora --constraints gpu.json \
+  --base-quant w4a16 --batch-size 4 --seq-len 2048 --json
+```
+
+A saved system image can also supply `--constraints` for distributed
+planning. Set `--world-size` separately. For a tensor entry bind shapes
+using `--entry` and `--input` as in `proofline skill paired`; distinguish
+a fixed per-call batch from the global batch across ranks.

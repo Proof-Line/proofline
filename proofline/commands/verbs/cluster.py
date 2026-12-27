@@ -6,7 +6,6 @@ import argparse
 import json
 import math
 import os
-from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from proofline.commands.options import (
@@ -29,7 +28,6 @@ from proofline.host.analysis import _parse_single_gpu_spec
 from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
-    from proofline.fleet.profiles import ClusterReliabilitySpec
     from proofline.fleet.system import SystemIR
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
@@ -165,8 +163,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--schedule", choices=("1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe"), setting="schedule"
     )
     p_tr.add_argument("--vpp-chunks", type=_parse_cli_pos_int, setting="vpp_chunks")
-    p_tr.add_argument("--deepep", action="store_true", help="Enable DeepEP async dispatch/combine overlap")
-    p_tr.add_argument("--no-sp", action="store_true", help="Disable sequence parallelism")
+    p_tr.add_argument("--deepep", action=argparse.BooleanOptionalAction, default=None, help="Enable DeepEP async dispatch/combine overlap")
+    p_tr.add_argument("--sp", action=argparse.BooleanOptionalAction, default=None, help="Sequence parallelism")
     p_tr.add_argument(
         "--act-ckpt",
         type=_parse_cli_nonempty_str,
@@ -174,18 +172,6 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Checkpoint policy in catalogs.fleet.training.activation",
     )
     p_tr.add_argument("--moe-skew", type=_parse_cli_ge1_float, setting="moe_skew")
-    p_tr.add_argument(
-        "--ckpt-mode",
-        choices=("async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"),
-        default=None,
-    )
-    p_tr.add_argument(
-        "--gpu-afr", type=lambda v: _parse_cli_float_bounds(v, min_val=0.0, max_val=20.0), default=None
-    )
-    p_tr.add_argument("--restart-min", type=_parse_cli_nonneg_float, default=None)
-    p_tr.add_argument(
-        "--jitter-cv", type=lambda v: _parse_cli_float_bounds(v, min_val=0.0, max_val=1.0), default=None
-    )
     p_tr.add_argument("--z3", action="store_true", help="Run Z3 SMT feasibility / UNSAT conflict-core check")
     p_tr.add_argument(
         "--min-goodput-mfu",
@@ -210,6 +196,21 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--top-k", type=lambda v: _parse_cli_int_bounds(v, min_val=1, max_val=20), setting="top_k"
     )
 
+    for sp in (p_tr, p_rec):
+        sp.add_argument(
+            "--ckpt-mode",
+            choices=("async_local_nvme", "async_parallel_fs", "sync_parallel_fs", "sync_object_store"),
+            default=None,
+        )
+        sp.add_argument(
+            "--gpu-afr", type=lambda v: _parse_cli_float_bounds(v, min_val=0.0, max_val=20.0), default=None
+        )
+        sp.add_argument("--restart-min", type=_parse_cli_nonneg_float, default=None)
+        sp.add_argument(
+            "--jitter-cv", type=lambda v: _parse_cli_float_bounds(v, min_val=0.0, max_val=1.0), default=None
+        )
+        sp.add_argument("--ckpt-interval-min", type=_parse_cli_pos_float, default=None)
+
     p_srv: CommandParser = sub.add_parser(
         "serve",
         help="64-10k+ GPU production serving (PD disagg, KV fabric, P99 queuing, adaptive depth)",
@@ -233,6 +234,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_srv.add_argument(
         "--gen-cv", type=lambda v: _parse_cli_float_bounds(v, min_val=0.0, max_val=5.0), setting="gen_cv"
     )
+    p_srv.add_argument("--request-mix", type=json.loads, metavar="JSON",
+                       help="Array of {prompt_len, gen_len, weight} request buckets")
     p_srv.add_argument("--arrival-qps", type=_parse_cli_pos_float, default=None)
     p_srv.add_argument("--ttft-p99-slo-ms", type=_parse_cli_pos_float, setting="ttft_p99_slo_ms")
     p_srv.add_argument("--tpot-p99-slo-ms", type=_parse_cli_pos_float, setting="tpot_p99_slo_ms")
@@ -247,8 +250,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         choices=("auto", "scale_up_nvlink", "leaf_rdma_nixl", "spine_rdma_nixl"),
         setting="kv_path",
     )
-    p_srv.add_argument("--no-layerwise-kv", action="store_true")
-    p_srv.add_argument("--no-chunked-prefill", action="store_true")
+    p_srv.add_argument("--layerwise-kv", action=argparse.BooleanOptionalAction, default=None)
+    p_srv.add_argument("--chunked-prefill", action=argparse.BooleanOptionalAction, default=None)
     p_srv.add_argument("--moe-skew", type=_parse_cli_ge1_float, setting="moe_skew")
     p_srv.add_argument(
         "--jitter-cv", type=lambda v: _parse_cli_float_bounds(v, min_val=0.0, max_val=1.0), default=None
@@ -318,14 +321,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
     from proofline.fleet.cluster_scale import (
         analyze_cluster_inference,
-        analyze_cluster_training,
         cluster_latency_numbers,
-        default_reliability,
+        cluster_query,
         prove_cluster_training_z3,
-        recommend_cluster_training,
         reconcile_cluster_evidence,
     )
-    from proofline.fleet.system import SystemIR
     from proofline.serving.models import resolve_llm_config
 
     if a.cluster_action == "reconcile":
@@ -371,16 +371,18 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             kv_dtype=a.kv_dtype,
             cross_dc_rtt_ms=a.cross_dc_rtt_ms,
         )
-    if a.cluster_action == "train":
+    if a.cluster_action in ("train", "recommend-train"):
         overrides: dict[str, Any] = {
             "gpu_afr": a.gpu_afr,
             "restart_recovery_min": a.restart_min,
             "checkpoint_mode": a.ckpt_mode,
+            "checkpoint_interval_min": a.ckpt_interval_min,
             "rank_jitter_cv": a.jitter_cv,
         }
-        resolve: Callable[..., ClusterReliabilitySpec] = gpu.resolve_reliability if isinstance(gpu, SystemIR) else default_reliability
-        rel: ClusterReliabilitySpec = resolve(**{k: v for k, v in overrides.items() if v is not None})
-        rep: dict[str, Any] = analyze_cluster_training(
+        policy: dict[str, Any] = {k: v for k, v in overrides.items() if v is not None}
+    if a.cluster_action == "train":
+        rep: dict[str, Any] = cluster_query(
+            "train",
             cfg,
             gpu,
             hourly_usd=a.hourly_usd,
@@ -397,11 +399,11 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             quant=a.quant,
             topology=a.topology,
             storage=a.storage,
-            reliability=rel,
+            **policy,
             pipeline_schedule=a.schedule,
             vpp_chunks=a.vpp_chunks,
             deepep_overlap=a.deepep,
-            sequence_parallel=not a.no_sp,
+            sequence_parallel=a.sp,
             activation_checkpointing=a.act_ckpt,
             moe_skew_factor=a.moe_skew,
         )
@@ -411,7 +413,8 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             )
         return rep
     if a.cluster_action == "recommend-train":
-        return recommend_cluster_training(
+        return cluster_query(
+            "recommend_train",
             cfg,
             gpu,
             hourly_usd=a.hourly_usd,
@@ -422,6 +425,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             topology=a.topology,
             storage=a.storage,
             top_k=a.top_k,
+            **policy,
         )
     if a.cluster_action == "serve":
         return analyze_cluster_inference(
@@ -441,13 +445,14 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             gen_len_mean=a.gen_len,
             gen_len_cv=a.gen_cv,
             arrival_qps=a.arrival_qps,
+            request_mix=a.request_mix,
             ttft_p99_slo_ms=a.ttft_p99_slo_ms,
             tpot_p99_slo_ms=a.tpot_p99_slo_ms,
             base_prefix_hit_rate=a.prefix_hit,
             prefix_router=a.prefix_router,
             kv_transfer_path=a.kv_path,
-            layerwise_kv_transfer=not a.no_layerwise_kv,
-            chunked_prefill=not a.no_chunked_prefill,
+            layerwise_kv_transfer=a.layerwise_kv,
+            chunked_prefill=a.chunked_prefill,
             moe_skew_factor=a.moe_skew,
             rank_jitter_cv=a.jitter_cv,
             loop_depth_dist=a.loop_depth_dist,

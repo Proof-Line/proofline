@@ -33,3 +33,27 @@ instances loaded from the same checkpoint to compare mutable training
 steps. A single `pl.Engine("h100", "fp32")` can capture many models under
 one policy snapshot. For multi-device serving use
 `pl.Engine("8xh200").fit("deepseek-v3", quant="fp8")`.
+
+## Reuse a saved model without a live module
+
+With the two files from `proofline skill paired`:
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("gpu.json"), dtype="bf16")
+model = pl.SemanticInput(Path("model.json"), entry="Projection")
+small = model.bind(inputs={"x": {"shape": [256, 128], "dtype": "bf16"}})
+large = small.bind(inputs={"x": {"shape": [512, 128], "dtype": "bf16"}})
+for query in (small, large):
+    print(query.revision, query.binding_revision)
+    print(engine.check(query).payload()["W_GFLOP"])
+    print(engine.schedule(query, family="gemm", region=0)["region"])
+```
+
+Inspect `small.sites()` for invocation IDs and dependencies. Rebinding
+keeps the original definitions. For a live capture, `program.semantic`
+exports the observed path; use the original checkout for lexical edits.
+Reserve `engine.solve(..., inputs=...)` for numeric resource axes;
+bind tensors on the semantic input first.

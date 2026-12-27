@@ -6,6 +6,7 @@
 #include <proofline/application/cluster_ir.hpp>
 #include <proofline/application/decoder_graph.hpp>
 #include <proofline/application/engine.hpp>
+#include <proofline/application/semantic_cost.hpp>
 #include <proofline/application/source.hpp>
 #include <proofline/application/source_publication.hpp>
 #include <proofline/evidence/paired.hpp>

@@ -127,7 +127,7 @@ struct Family {
     const GemmTarget& target;
     const GemmPolicy& policy;
     const GemmRequest& q;
-    const schedule::Gemm& work;
+    const schedule::gemm::Problem& work;
     const schedule::Domain& domain;
     const BankPolicy& banks;
     const ProductSpace space, split_space;
@@ -399,7 +399,7 @@ family(
     const GemmTarget& target,
     const GemmPolicy& policy,
     const GemmRequest& q,
-    const schedule::Gemm& work,
+    const schedule::gemm::Problem& work,
     const schedule::Domain& domain,
     const BankPolicy& banks,
     bool fp8_epilogue
@@ -408,6 +408,14 @@ family(
     // tile for short outputs. Bind its width before deriving any bounds.
     const Count scale =
         fp8_epilogue ? std::bit_ceil(static_cast<unsigned>(std::clamp<Count>(q.n, 16, 128))) : 0;
+    const auto space = [&](bool split) {
+        ProductLayout layout = layout_for(target, policy, q.backend, split);
+        if (q.backend == GemmBackend::Model) {
+            layout.left_bytes = work.bytes.left;
+            layout.right_bytes = work.bytes.right;
+        }
+        return ProductSpace(target.machine.limits, layout);
+    };
     return {
         target,
         policy,
@@ -415,8 +423,8 @@ family(
         work,
         domain,
         banks,
-        ProductSpace(target.machine.limits, layout_for(target, policy, q.backend)),
-        ProductSpace(target.machine.limits, layout_for(target, policy, q.backend, true)),
+        space(false),
+        space(true),
         grains(target, q.backend, operand_bytes(target, q.backend)),
         scale
     };

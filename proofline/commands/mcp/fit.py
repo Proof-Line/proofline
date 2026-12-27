@@ -50,6 +50,8 @@ def description() -> dict[str, Any]:
         "inputSchema": {
             "type": "object",
             **EXCLUSIVE_TARGET,
+            "if": {"required": ["context_len"]},
+            "then": {"not": {"required": ["prefix_cache_hit_rate"]}},
             "properties": {
                 **_FLEET,
                 **fields(),
@@ -74,8 +76,13 @@ def description() -> dict[str, Any]:
                     "description": "Optional list of GPU/cluster specs to rank by $/1M tok",
                 },
                 **_LIMITS.schema(policy),
+                "context_len": _i(
+                    1, desc="Full context S; prompt_len then denotes T new tokens"
+                ),
                 "quant": _s(default=policy["quant"]),
-                "kv_dtype": _s("Optional explicit KV cache dtype override (e.g. fp16, bf16, fp8, int8)"),
+                "kv_dtype": _s(
+                    "Optional explicit KV cache dtype override (e.g. fp16, bf16, fp8, int8)"
+                ),
                 "lm_head_dtype": _s(
                     "Optional explicit lm_head weight dtype override (e.g. fp16, bf16, fp32)"
                 ),
@@ -107,7 +114,9 @@ def _comparison(raw: object) -> str | FitTarget:
     _reject_unknown_keys(raw, set(_FLEET), "compare_gpus")
     target: str | ConstraintIR = selector(raw, "")
     assert not isinstance(target, str)
-    return FitTarget(target, _req_strict_int(raw, "num_gpus", 1, min_val=1), _price(raw))
+    return FitTarget(
+        target, _req_strict_int(raw, "num_gpus", 1, min_val=1), _price(raw)
+    )
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
@@ -119,20 +128,36 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(args["compare_gpus"], list):
             raise ValueError("'compare_gpus' must be a list of GPU specs")
         compare = [_comparison(item) for item in args["compare_gpus"]]
-    kv_dtype: str | None = _req_nonempty_str(args, "kv_dtype") if args.get("kv_dtype") is not None else None
+    kv_dtype: str | None = (
+        _req_nonempty_str(args, "kv_dtype")
+        if args.get("kv_dtype") is not None
+        else None
+    )
     lm_head_dtype: str | None = (
-        _req_nonempty_str(args, "lm_head_dtype") if args.get("lm_head_dtype") is not None else None
+        _req_nonempty_str(args, "lm_head_dtype")
+        if args.get("lm_head_dtype") is not None
+        else None
     )
     embed_dtype: str | None = (
-        _req_nonempty_str(args, "embed_dtype") if args.get("embed_dtype") is not None else None
+        _req_nonempty_str(args, "embed_dtype")
+        if args.get("embed_dtype") is not None
+        else None
     )
+    limits: dict[str, Any] = _LIMITS.decode(args, policy)
+    if "prefix_cache_hit_rate" not in args:
+        limits["prefix_cache_hit_rate"] = None
     request: FitRequest = FitRequest(
         target=read(args) or _req_nonempty_str(args, "target"),
         gpu=selector(args, policy["gpu"]),
-        num_gpus=_req_strict_int(args, "num_gpus", 1, min_val=1) if "num_gpus" in args else None,
+        num_gpus=_req_strict_int(args, "num_gpus", 1, min_val=1)
+        if "num_gpus" in args
+        else None,
         hourly_usd=_price(args),
         model_ref=_opt_nonempty_str(args, "model_ref"),
-        **_LIMITS.decode(args, policy),
+        context_len=_req_strict_int(args, "context_len", 1, min_val=1)
+        if "context_len" in args
+        else None,
+        **limits,
         quant=_req_nonempty_str(args, "quant", policy["quant"]),
         compare_gpus=compare,
         sweep=_req_nonempty_str(args, "sweep", policy["sweep"]),

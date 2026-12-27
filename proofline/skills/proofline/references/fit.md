@@ -10,7 +10,10 @@ proofline fit llama3-8b --gpu h100 --compare-gpus h100,2xh100 \
   --ttft-slo-ms 500 --tpot-slo-ms 30 --json
 ```
 
-Lengths are tokens per request. Set the time to first token (TTFT) and
+Lengths are tokens per request. For an exact cached prefix, pass
+`--prompt-len T --context-len S`: T is new, S is the full context and
+S − T tokens are already cached. For an expected hit rate instead, use
+`--prompt-len FULL --prefix-hit RATE`. Set the time to first token (TTFT) and
 time per output token (TPOT) in milliseconds. Use a preset or a local
 model configuration; a remote Hub lookup requires `--online`.
 

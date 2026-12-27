@@ -14,6 +14,7 @@ from proofline.commands.options import (
     add_semantic_bindings,
 )
 from proofline.config import effective_settings
+from proofline.config.domains import validate_option
 from proofline.host.serving import FitRequest, ServingPlan, fit
 from proofline.presentation._numbers import _fmt_num
 
@@ -65,15 +66,23 @@ def _cmd_fit(argv: list[str]) -> None:
         help="Use ir for a Semantic IR document saved by proofline source compile",
     )
     add_semantic_bindings(p)
-    p.add_argument("--model-ref", help="Model path or repository used in launch commands")
+    p.add_argument(
+        "--model-ref", help="Model path or repository used in launch commands"
+    )
     add_physical_target(p, default=effective_settings("fit")["gpu"])
     p.add_argument(
-        "--num-gpus", type=int, help="Fleet size for the primary device (also accepts Nx in --gpu)"
+        "--num-gpus",
+        type=int,
+        help="Fleet size for the primary device (also accepts Nx in --gpu)",
     )
     p.add_argument(
-        "--hourly-usd", type=float, help="USD per GPU-hour; detached device prices default to unknown"
+        "--hourly-usd",
+        type=float,
+        help="USD per GPU-hour; detached device prices default to unknown",
     )
-    p.add_argument("--compare-gpus", help="Comma-separated device/cluster specs, e.g. h100,8xh200")
+    p.add_argument(
+        "--compare-gpus", help="Comma-separated device/cluster specs, e.g. h100,8xh200"
+    )
     p.add_argument(
         "--compare-constraints",
         action="append",
@@ -104,11 +113,21 @@ def _cmd_fit(argv: list[str]) -> None:
         default=None,
         help="Explicit embed_tokens weight dtype override (e.g. fp16, bf16, fp32)",
     )
-    p.add_argument("--sweep", setting="sweep", help="Named catalogs.quantization_sweeps search domain")
+    p.add_argument(
+        "--sweep",
+        setting="sweep",
+        help="Named catalogs.quantization_sweeps search domain",
+    )
     p.add_argument("--ttft-slo-ms", type=float, setting="ttft_slo_ms")
     p.add_argument("--tpot-slo-ms", type=float, setting="tpot_slo_ms")
-    p.add_argument(
-        "--prefix-hit", type=float, setting="prefix_hit", help="Prefix/Radix cache hit rate 0.0..0.99"
+    prefix: argparse._MutuallyExclusiveGroup = p.add_mutually_exclusive_group()
+    prefix.add_argument(
+        "--prefix-hit", type=float, help="Expected prefix/Radix cache hit rate"
+    )
+    prefix.add_argument(
+        "--context-len",
+        type=int,
+        help="Full context S. With this option --prompt-len denotes T new tokens.",
     )
     p.add_argument("--host-ram-gb", type=float, setting="host_ram_gb")
     p.add_argument("--host-bw-gbs", type=float, setting="host_bw_gbs")
@@ -116,6 +135,7 @@ def _cmd_fit(argv: list[str]) -> None:
     p.add_argument("--html", default=None)
     p.add_argument("--json", action="store_true")
     a: argparse.Namespace = p.parse_args(argv)
+    validate_option("fit", "prefix_hit", a.prefix_hit)
 
     if a.frontend == "ir" and a.online:
         p.error("--online applies to --from llm")
@@ -134,6 +154,7 @@ def _cmd_fit(argv: list[str]) -> None:
         bindings=a.bindings,
         model_ref=a.model_ref,
         prompt_len=a.prompt_len,
+        context_len=a.context_len,
         gen_len=a.gen_len,
         quant=a.quant,
         sweep=a.sweep,
@@ -150,7 +171,14 @@ def _cmd_fit(argv: list[str]) -> None:
     )
     try:
         result: ServingPlan = fit(request)
-    except (OSError, KeyError, TypeError, RuntimeError, IndexError, OverflowError) as exc:
+    except (
+        OSError,
+        KeyError,
+        TypeError,
+        RuntimeError,
+        IndexError,
+        OverflowError,
+    ) as exc:
         p.error(str(exc))
     gpu, n_gpu, slo = result.gpu, result.count, result.slo
     launch, offload, econ = result.launch, result.offload, result.economics
@@ -167,19 +195,27 @@ def _cmd_fit(argv: list[str]) -> None:
         )
 
     if a.json:
-        print(json.dumps(bundle, indent=2, ensure_ascii=False, default=str, allow_nan=False))
+        print(
+            json.dumps(
+                bundle, indent=2, ensure_ascii=False, default=str, allow_nan=False
+            )
+        )
         return
 
     prefill_only: bool = slo["gen_len"] == 0
     rate: str = "best_input_tok_per_s" if prefill_only else "best_output_tok_per_s"
-    cost: str = "best_usd_per_1m_input_tokens" if prefill_only else "best_usd_per_1m_output_tokens"
+    cost: str = (
+        "best_usd_per_1m_input_tokens"
+        if prefill_only
+        else "best_usd_per_1m_output_tokens"
+    )
     unit: str = "input" if prefill_only else "out"
     target: str = f"TTFT<={a.ttft_slo_ms:g}ms"
     if not prefill_only:
         target += f", TPOT<={a.tpot_slo_ms:g}ms"
     print(
         f"[Fit] {slo['model']} on {n_gpu}x{gpu.name} ({slo['quant_label']}, "
-        f"L0={a.prompt_len}, gen={a.gen_len}, SLO: {target})"
+        f"L0={slo.get('context_len', a.prompt_len)}, gen={a.gen_len}, SLO: {target})"
     )
     tensor: bool = slo.get("semantic_kind") == "tensor"
     footprint: str = (
@@ -195,8 +231,12 @@ def _cmd_fit(argv: list[str]) -> None:
         print("  Metadata-only graph: no device work to time.")
     elif slo["meets_slo"]:
         split: bool = slo["recommended_mode"] == "pd_disaggregated"
-        point: dict[str, Any] = slo["pd_disaggregated_best"] if split else slo["colocated_best"]
-        batch: int = point["decode_batch_per_replica"] if split else point["batch_per_replica"]
+        point: dict[str, Any] = (
+            slo["pd_disaggregated_best"] if split else slo["colocated_best"]
+        )
+        batch: int = (
+            point["decode_batch_per_replica"] if split else point["batch_per_replica"]
+        )
         latency: str = (
             f"Prefill={_fmt_num(slo['best_prefill_ms'], '.3f')} ms"
             if prefill_only
@@ -204,7 +244,9 @@ def _cmd_fit(argv: list[str]) -> None:
         )
         print(f"  {'Decode batch' if split else 'Batch'}/replica={batch} | {latency}")
         if tensor:
-            print(f"  Graph throughput={_fmt_num(slo['best_requests_per_s'], '.1f')} requests/s")
+            print(
+                f"  Graph throughput={_fmt_num(slo['best_requests_per_s'], '.1f')} requests/s"
+            )
         charge: str = (
             f"${_fmt_num(slo[cost], '.4f')}/1M {unit} tok (fleet ${_fmt_num(slo['fleet_hourly_usd'])}/hr)"
             if slo["fleet_hourly_usd"]
@@ -232,11 +274,23 @@ def _cmd_fit(argv: list[str]) -> None:
                 f"{memory} | host required={offload['host_ram_required_GiB']:.1f} GiB | fits={offload['fits_tiered_vram_plus_host']}"
             )
         else:
-            print(f"{memory} | DDR5 ceiling={offload['ceiling_cpu_expert_hybrid_tok_per_s']:.1f} tok/s")
+            print(
+                f"{memory} | DDR5 ceiling={offload['ceiling_cpu_expert_hybrid_tok_per_s']:.1f} tok/s"
+            )
     if econ is not None:
         print("\n[Serving Economics Ranking]")
         line: str = "%-20s %4s %6s %16s %12s %12s"
-        print(line % ("Device", "GPUs", "SLO?", "Mode", f"{unit.title()}(tok/s)", f"$/1M {unit}"))
+        print(
+            line
+            % (
+                "Device",
+                "GPUs",
+                "SLO?",
+                "Mode",
+                f"{unit.title()}(tok/s)",
+                f"$/1M {unit}",
+            )
+        )
         print("-" * 75)
         for row in econ:
             print(
@@ -247,11 +301,17 @@ def _cmd_fit(argv: list[str]) -> None:
                     "yes" if row["meets_slo"] else "NO",
                     row["recommended_mode"],
                     f"{row[rate]:.1f}" if row["meets_slo"] else "—",
-                    _fmt_num(row[cost], ".4f") if row["meets_slo"] and row["fleet_hourly_usd"] else "—",
+                    _fmt_num(row[cost], ".4f")
+                    if row["meets_slo"] and row["fleet_hourly_usd"]
+                    else "—",
                 )
             )
     if launch:
-        print("\n[Ready-to-Run Commands]" if slo["meets_slo"] else "\n[Launch templates — SLO unmet]")
+        print(
+            "\n[Ready-to-Run Commands]"
+            if slo["meets_slo"]
+            else "\n[Launch templates — SLO unmet]"
+        )
         print(f"  vLLM     : {launch['vllm']}")
         print(f"  SGLang   : {launch['sglang']}")
         print(f"  llama.cpp: {launch['llama_cpp']}")
@@ -260,8 +320,12 @@ def _cmd_fit(argv: list[str]) -> None:
             if backend not in ("vllm", "sglang", "llama_cpp"):
                 print(f"  {backend:<9}: {command}")
     elif tensor:
-        print("  Graph invocation estimate; backend launch commands require a decoder model.")
+        print(
+            "  Graph invocation estimate; backend launch commands require a decoder model."
+        )
     else:
-        print("  Supply --model-ref with the deployable model path to render launch commands.")
+        print(
+            "  Supply --model-ref with the deployable model path to render launch commands."
+        )
     if a.html:
         print(f"\n[HTML] wrote interactive report to {a.html}")

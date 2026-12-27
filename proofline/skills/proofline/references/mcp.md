@@ -23,3 +23,28 @@ same session after a tool error. Diagnostics go to stderr.
 
 A source export writes on the server's filesystem. Return the resulting
 paths and `plan_id`; use `proofline skill replay` for evidence from the package.
+
+## Send the two images inline
+
+With the files from `proofline skill paired`, generate a request line
+for an initialized client:
+
+```python
+import json
+from pathlib import Path
+
+args = {
+    "ir": json.loads(Path("model.json").read_text()),
+    "constraints": json.loads(Path("gpu.json").read_text()),
+    "entry": "Projection", "inputs": {"x": {"shape": [256, 128], "dtype": "bf16"}},
+    "family": "gemm", "region": 0, "dtype": "bf16",
+}
+print(json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                  "params": {"name": "proofline_schedule", "arguments": args}}))
+```
+
+Pass JSON objects rather than client paths. `constraints` replaces
+`gpu`. Use the tool's semantic field: `target` for check, fit, plan and
+compile; `model` for cluster; `ir` for schedule and solve; `baseline` and
+`candidate` for paired measurements. A saved program can also travel as
+its bare `program` member when source locations are unnecessary.
