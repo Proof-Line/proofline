@@ -76,7 +76,8 @@ def schedule_diagnostics(
                 p0["K"],
                 device,
                 batch=p0["batch"],
-                dtype=p0["dtype"],
+                dtype=dtype,
+                backend=ks0.get("domain", {}).get("backend", "model"),
                 max_regs_per_thread=max_regs_per_thread,
             )
             z3_schedule_cert = {
@@ -118,7 +119,10 @@ def schedule_diagnostics(
             "has_tmem": cap.has_tmem,
             "has_setmaxnreg": cap.has_setmaxnreg,
             "fp16_accum_peak_mult": cap.fp16_accum_peak_mult,
-            "pipeline_isa_note": recommend_async_pipeline_note(device, 3 if (cap.has_cp_async or cap.has_tma) else 2),
+            "pipeline_isa_note": (
+                schedules.kernel_schedules[0].get("pipeline_isa_note") if schedules.kernel_schedules
+                else recommend_async_pipeline_note(device, 3 if (cap.has_cp_async or cap.has_tma) else 2)
+            ),
             "numerical_contracts": [
                 {"target": ks["target"], **ks["numerical_contract"]} for ks in schedules.kernel_schedules[:4]
             ],

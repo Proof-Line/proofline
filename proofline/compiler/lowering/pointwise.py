@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
 from proofline.compiler.lowering.types import _safe_ident
 from proofline.hardware.constraints import ConstraintIR
@@ -125,7 +126,7 @@ def _emit_pointwise_dag_kernel(
             f"    {kfn}[grid](",
             f"        {', '.join(call_in + call_out)},",
             "        n_elements,",
-            f"        LAST_DIM={last_dim}, BLOCK_SIZE={block_size}, num_warps={num_warps},",
+            f"        LAST_DIM={last_dim}, BLOCK_SIZE={block_size}, num_warps={num_warps}{_register_option(group.get('maxnreg'))},",
             "    )",
         ]
     )

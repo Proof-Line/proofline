@@ -111,9 +111,7 @@ class GemmPlanner:
         specialize: bool,
         exhaustive: bool,
         /,
-    ) -> tuple[
-        Ranking, int, int, tuple[int, int] | None, dict[int, dict[str, Any]]
-    ]: ...
+    ) -> tuple[Ranking, int, int, tuple[int, int] | None, dict[int, dict[str, Any]]]: ...
     def certificate(
         self,
         m: int,

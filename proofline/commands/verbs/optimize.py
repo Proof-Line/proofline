@@ -65,7 +65,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--mem-budget-mb", type=float, default=None,
         help="Activation budget in decimal MB for backward analysis and any export (requires --backward)",
     )
-    p.add_argument("--max-regs", type=int, setting="max_regs", help="Register pressure guardrail (regs/thread, 1..255)")
+    p.add_argument("--max-regs", type=int, help="Register pressure guardrail (regs/thread, 1..255)")
     p.add_argument(
         "--emit-triton", action="store_true", help="Emit narrowed @triton.autotune configs & parity/bench harness"
     )
@@ -154,7 +154,7 @@ def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
 
     if a.top_k <= 0 or a.top_k > 20:
         raise ValueError(f"--top-k must be in [1, 20], got {a.top_k}")
-    if a.max_regs <= 0 or a.max_regs > 255:
+    if a.max_regs is not None and not 1 <= a.max_regs <= 255:
         raise ValueError(f"--max-regs must be in [1, 255], got {a.max_regs}")
     if a.recompute is not None and not a.backward:
         raise ValueError("--recompute requires --backward")

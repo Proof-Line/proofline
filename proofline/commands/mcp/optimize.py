@@ -95,7 +95,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         include_backward=request.include_backward,
         recompute_policy=request.recompute_policy,
         memory_budget_mb=request.memory_budget_mb,
-        max_regs_per_thread=request.max_regs_per_thread,
+        max_regs_per_thread=request.max_regs_per_thread if "max_regs_per_thread" in args else None,
         emit_triton=emit_triton,
         use_z3=use_z3,
         **artifacts,

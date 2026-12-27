@@ -1,5 +1,6 @@
 #include "proofline/kernels/codegen.hpp"
 
+#include "../../src/kernels/fx_vector.hpp"
 #include "proofline/kernels/kernel_catalog.hpp"
 #include "proofline/resources/constraints.hpp"
 
@@ -81,6 +82,28 @@ bind_codegen(py::module_& module) {
             const GemmPlanner* planner = host.is_none() ? nullptr : host.cast<const GemmPlanner*>();
             py::gil_scoped_release release;
             return fx_gemm_launch(planner, m, n, k, max_registers, defaults, fp8_epilogue);
+        }
+    );
+    module.def(
+        "fx_vector_launch",
+        &fx_vector_launch,
+        py::arg("target"),
+        py::arg("family"),
+        py::arg("extent"),
+        py::arg("rows"),
+        py::arg("requested") = py::none(),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    module.def(
+        "emitted_register_limit",
+        [](const occupancy::Limits& limits,
+           occupancy::Count warps,
+           std::optional<occupancy::Count> requested) {
+            return emitted_register_limit(
+                limits,
+                warps,
+                requested.value_or(occupancy::unbounded_registers)
+            );
         }
     );
     module.def("fit_warps", &fit_warps);

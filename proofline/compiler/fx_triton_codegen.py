@@ -18,16 +18,13 @@ from collections.abc import Mapping
 from typing import Any
 
 from proofline._native.codegen import (
-    fit_triton_row_warps,
-    fit_warps,
-    fx_pointwise_launch,
-    fx_reduction_launch,
     fx_target_restriction,
 )
 from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
+from proofline.compiler.forge.common import _maxnreg, _requested_registers
 from proofline.compiler.lowering.gemm import (
     _bind_gemm_tiles,
     _emit_gemm_epilogue_kernel,
@@ -105,25 +102,35 @@ def _bind_launch(group: dict[str, Any], constraints: ConstraintIR) -> None:
     )
     if restriction:
         raise ValueError(f"{constraints.arch}: {restriction}")
+    requested: int | None = _requested_registers("schedule")
     if product:
+        if requested is not None or constraints.limits.max_registers_per_thread < 255:
+            # Empty searches still deserve the ABI diagnostic rather than
+            # a generic absence of candidates.
+            _maxnreg(constraints, 1, requested)
         group["launches"], group["sample_dispatch"] = _bind_gemm_tiles(
             group["gemm"], precision, constraints
         )
+        group["register_limits"] = {
+            key: _maxnreg(constraints, launch.warps, requested)
+            for key, launch in group["launches"].items()
+        }
         return
+    from proofline._native.codegen import fx_vector_launch
+
     if pattern == "fused_pointwise_dag":
-        block, preferred = fx_pointwise_launch(_prod(group["shape"]))
+        family: str = "pointwise"
+        extent: int = _prod(group["shape"])
+        rows: int = 0
     elif pattern == "fused_rowwise_reduction":
-        block, preferred = fx_reduction_launch(group["reduction"]["hidden_dim"])
+        reduction: dict[str, Any] = group["reduction"]
+        family, extent, rows = reduction["red_kind"], reduction["hidden_dim"], reduction["rows"]
     else:
         return
-    warps: int = (
-        fit_triton_row_warps(constraints.limits, preferred)
-        if pattern == "fused_rowwise_reduction"
-        else fit_warps(constraints.limits, preferred)
-    )
-    if warps == 0:
-        raise ValueError(f"{constraints.arch}: no warp can reside on this target")
+    block, warps, candidates, adjustment = fx_vector_launch(constraints, family, extent, rows, requested)
     group["launch"] = block, warps
+    group["maxnreg"] = _maxnreg(constraints, warps, requested)
+    group["vector_domain"] = {"candidates": candidates, "adjustment": adjustment or None}
 
 
 def _launch_report(group: Mapping[str, Any]) -> dict[str, Any]:
@@ -131,7 +138,10 @@ def _launch_report(group: Mapping[str, Any]) -> dict[str, Any]:
     if "launches" in group:
         return {
             "launches": {
-                key: {"m": tile.m, "n": tile.n, "k": tile.k, "warps": tile.warps, "stages": tile.stages}
+                key: {
+                    "m": tile.m, "n": tile.n, "k": tile.k, "warps": tile.warps,
+                    "stages": tile.stages, "maxnreg": group["register_limits"][key],
+                }
                 for key, tile in group["launches"].items()
             },
             "sample_dispatch": group["sample_dispatch"],
@@ -140,6 +150,8 @@ def _launch_report(group: Mapping[str, Any]) -> dict[str, Any]:
     sample: dict[str, Any] = {"dtype": str(_node_tensor_meta(group["out_node"])[1]), "route": route}
     if "launch" in group:
         sample["block"], sample["warps"] = group["launch"]
+        sample["maxnreg"] = group["maxnreg"]
+        return {"sample_dispatch": sample, "vector_domain": group["vector_domain"]}
     if "fallback_reason" in group:
         return {"fallback_reason": group["fallback_reason"], "sample_dispatch": sample}
     return {"sample_dispatch": sample}

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
 from proofline.hardware.constraints import ConstraintIR
 
@@ -303,7 +304,7 @@ def _emit_rowwise_reduction_kernel(
             f"    {kfn}[(rows,)](",
             f"        {', '.join(call_ptrs)},",
             f"        {', '.join(call_strides)}, N{eps_call},",
-            f"        BLOCK_N={block_n}, num_warps={num_warps},",
+            f"        BLOCK_N={block_n}, num_warps={num_warps}{_register_option(group.get('maxnreg'))},",
             "    )",
         ]
     )

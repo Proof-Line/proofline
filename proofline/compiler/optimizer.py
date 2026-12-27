@@ -32,6 +32,7 @@ import torch.nn as nn
 
 from proofline._native import selection
 from proofline.compiler.canonical import trace_canonical_dag
+from proofline.compiler.forge.common import _requested_registers
 from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
 from proofline.compiler.megakernel import analyze_inter_kernel_boundaries
 from proofline.compiler.plans.certification import (
@@ -146,6 +147,7 @@ def optimize_module(
         depth = defaults["depth"]
     if top_k is None:
         top_k = defaults["top_k"]
+    requested_regs: int | None = _requested_registers("optimize", max_regs_per_thread)
     if max_regs_per_thread is None:
         max_regs_per_thread = defaults["max_regs"]
     if gpu is None:
@@ -260,6 +262,8 @@ def optimize_module(
             top_k=top_k,
             d_rank=d_rank,
             plan_fusion_blueprint=plan_fusion_blueprint,
+            gemm_backend="triton" if emit_triton else "model",
+            requested_regs=requested_regs,
         )
         evidence: Evidence = gather_evidence(
             model,
@@ -377,14 +381,14 @@ def optimize_module(
 
         # Optional Triton autotune + benchmark scaffold (prefer first FEASIBLE schedule!)
         triton_scaffold: str | None = None
-        if emit_triton and schedules.kernel_schedules:
-            ks_triton = next(
-                (ks for ks in schedules.kernel_schedules if ks.get("best_schedule") is not None),
-                schedules.kernel_schedules[0],
-            )
-            triton_scaffold = _emit_triton_autotune_scaffold(
-                ks_triton, device, environment.canonical_format(str(dtype)), include_backward=include_backward
-            )
+        if emit_triton:
+            for ks_triton in schedules.kernel_schedules:
+                if ks_triton.get("triton_autotune_configs"):
+                    triton_scaffold = _emit_triton_autotune_scaffold(
+                        ks_triton, device, environment.canonical_format(str(dtype)),
+                        include_backward=include_backward,
+                    )
+                    break
 
         validation_protocol = [
             "1. Numerical parity: validate forward (and backward `gradcheck` if training) against FP32 PyTorch reference before benchmarking.",

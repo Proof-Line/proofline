@@ -11,6 +11,7 @@ from torch import nn
 
 from proofline._native import schedule_signatures as signatures
 from proofline._native import selection
+from proofline.compiler.forge.common import _maxnreg
 from proofline.compiler.plans.comparison import (
     CapturedBlueprint,
     capture_blueprint,
@@ -24,6 +25,7 @@ from proofline.scheduling.non_gemm_solvers import (
     solve_attention_schedule,
     solve_fused_reduction_schedule,
 )
+from proofline.scheduling.policies import GemmBackend
 from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
 _DEPTH_RANK = {d: i for i, d in enumerate(VALID_DEPTHS)}
@@ -106,6 +108,8 @@ def plan_schedules(
     top_k: int,
     d_rank: int,
     plan_fusion_blueprint: Callable[..., dict[str, Any]],
+    gemm_backend: GemmBackend = "model",
+    requested_regs: int | None = None,
 ) -> Schedules:
     search: Search = current_policy().search
     # 2. Kernel layer: fusion blueprint + competitive dense-GEMM / exact 1x1-Conv schedule solver
@@ -163,10 +167,23 @@ def plan_schedules(
                 dtype=dtype,
                 device=device,
                 epilogue_ops=tuple(job.epilogue),
+                backend=gemm_backend,
                 top_k=top_k,
                 target_name=_target(nodes[instances[0]]),
                 max_regs_per_thread=max_regs_per_thread,
             )
+            if gemm_backend == "triton":
+                if schedule["best_schedule"] is None:
+                    try:
+                        _maxnreg(device.constraint_ir(), 1, requested_regs)
+                    except ValueError as exc:
+                        schedule["domain"]["query"]["emission_restriction"] = str(exc)
+                bound: list[dict[str, Any]] = []
+                for item in schedule["triton_autotune_configs"]:
+                    limit: int | None = _maxnreg(device.constraint_ir(), item["num_warps"], requested_regs)
+                    bound.append({**item, "maxnreg": limit})
+                schedule["triton_autotune_configs"] = bound
+                schedule["domain"]["query"]["requested_max_regs"] = requested_regs
             kernel_schedules.append(_with_instances(schedule, instances))
 
         best: list[dict[str, Any] | None] = [row.get("best_schedule") for row in kernel_schedules]

@@ -50,6 +50,10 @@ class Guard:
     def buckets(self) -> list[tuple[int, int, int]]: ...
 
 def plan_kernel(spec: KernelSpec, shape: Sequence[int]) -> Guard: ...
+def fx_vector_launch(
+    target: ConstraintIR, family: str, extent: int, rows: int, requested: int | None = None
+) -> tuple[int, int, int, str]: ...
+def emitted_register_limit(limits: Limits, warps: int, requested: int | None, /) -> int: ...
 def fit_warps(limits: Limits, preferred: int, /) -> int: ...
 def fit_triton_row_warps(limits: Limits, preferred: int, /) -> int: ...
 def fx_target_restriction(
@@ -73,7 +77,13 @@ class FxGemmLaunch:
 
 @overload
 def fx_gemm_launch(
-    planner: FxGemmPlanner, m: int, n: int, k: int, max_registers: int, fp8_epilogue: bool, /
+    planner: FxGemmPlanner,
+    m: int,
+    n: int,
+    k: int,
+    max_registers: int,
+    fp8_epilogue: bool,
+    /,
 ) -> FxGemmLaunch: ...
 @overload
 def fx_gemm_launch(

@@ -305,11 +305,20 @@ def test_module_optimizer_uses_the_same_detached_domain_as_the_direct_query() ->
             (torch.randn(256, 1024), torch.randn(1024, 64)),
             gpu=ir,
             dtype="local_float",
+            max_regs_per_thread=128,
             depth="kernel",
             emit_triton=True,
         )
         assert pl.format_spec("local_float") == pl.FORMATS["bf16"]
-    direct: Record = pl.solve_gemm_schedule(256, 64, 1024, device=ir, dtype="fp32")
+    direct: Record = pl.solve_gemm_schedule(
+        256,
+        64,
+        1024,
+        device=ir,
+        dtype="fp32",
+        backend="triton",
+        max_regs_per_thread=128,
+    )
     (schedule,) = report["kernel_schedules"]
     assert report["workload_identity"]["dtype_canonical"] == "fp32"
     assert (
@@ -317,9 +326,18 @@ def test_module_optimizer_uses_the_same_detached_domain_as_the_direct_query() ->
         == schedule["constraint_revision"]
         == ir.revision()
     )
+    assert schedule["domain"]["backend"] == "triton"
+    assert schedule["best_schedule"] == direct["best_schedule"]
     assert schedule["n_feasible"] == direct["n_feasible"] > 0
     assert schedule["rejection_histogram"] == direct["rejection_histogram"]
     assert "expected_output_dtype = torch.float32" in report["triton_scaffold"]
+    assert "maxnreg=128" in report["triton_scaffold"]
+    defaults: Record = pl.optimize_module(
+        Projection().eval(), (torch.randn(256, 1024), torch.randn(1024, 64)),
+        gpu=ir, dtype="local_float", depth="kernel", emit_triton=True,
+    )
+    assert defaults["kernel_schedules"][0]["domain"]["query"]["requested_max_regs"] is None
+    assert "maxnreg=" not in defaults["triton_scaffold"]
 
 
 def test_corrupt_physical_input_fails_at_the_cli_boundary(

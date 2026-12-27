@@ -53,9 +53,7 @@ def test_physical_shape_and_query_bounds_are_separate() -> None:
     assert capped["physical_register_limit"] == window["physical_register_limit"]
     assert capped["register_limit"] < capped["registers"]
     assert capped["stages"] == []
-    with use_config(
-        {"catalogs": {"schedules": {"gemm": {"async_stages": [1, 3], "split_k": []}}}}
-    ):
+    with use_config({"catalogs": {"schedules": {"gemm": {"async_stages": [1, 3], "split_k": []}}}}):
         restricted: Report = explain(narrow, 1024)
         assert restricted["slice"]["stages"] == [1, 3]
         assert restricted["axes"]["warps"] == "derive"
@@ -129,9 +127,7 @@ def test_model_prices_and_triton_pointer_width_are_independent() -> None:
     target: ConstraintIR = compile_constraints(
         "h100", config={"catalogs": {"formats": {"fp32": {"storage_bytes": 1}}}}
     )
-    model: Report = solve_gemm_schedule(32, 64, 256, dtype="fp32", device=target)[
-        "domain"
-    ]
+    model: Report = solve_gemm_schedule(32, 64, 256, dtype="fp32", device=target)["domain"]
     emitted: Report = solve_gemm_schedule(
         32, 64, 256, dtype="fp32", device=target, backend="triton"
     )["domain"]
@@ -161,9 +157,7 @@ def test_split_wave_limit_is_a_query_not_a_device_fact() -> None:
 
 def test_model_instruction_advisory_differs_from_triton_eligibility() -> None:
     study: Report = solve_gemm_schedule(64, 128, 512, device="t4", dtype="bf16")
-    emitted: Report = solve_gemm_schedule(
-        64, 128, 512, device="t4", dtype="bf16", backend="triton"
-    )
+    emitted: Report = solve_gemm_schedule(64, 128, 512, device="t4", dtype="bf16", backend="triton")
     assert study["n_feasible"] > 0
     assert study["domain"]["instruction_status"] == "unsupported"
     assert study["domain"]["triton_unavailable_reason"]

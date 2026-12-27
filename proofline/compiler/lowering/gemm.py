@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from functools import lru_cache
 from typing import Any
 
@@ -11,7 +12,8 @@ from proofline._native.codegen import (
     fx_gemm_launch,
     fx_target_restriction,
 )
-from proofline.compiler.forge.policy import TUNING
+from proofline.compiler.forge.common import _register_option
+from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.compiler.lowering.expressions import (
     _emit_cuda_graph_runner,
     _triton_pointwise_expr,
@@ -31,10 +33,27 @@ def _launch_cache() -> Callable[[int, int, int, str, ConstraintIR, bool], FxGemm
     defaults: ScheduleDefaults = ScheduleDefaults()
     policy: GemmPolicy = resolve_policy(defaults.policy("gemm", INHERIT), GemmPolicy)
     max_regs: int = defaults.count("max_regs", INHERIT, "max_regs_per_thread")
+    tuning: Tuning = TUNING["default"]
 
     @lru_cache(maxsize=128)
     def prepare(target: ConstraintIR, dtype: str) -> FxGemmPlanner:
-        return FxGemmPlanner(target, dtype, policy, LAYOUT["shared_memory"])
+        # Legacy explicit FX hints restrict the same axes as the query
+        # policy, never replace an infeasible result with a fallback tile.
+        pins: dict[str, Any] = {}
+        if tuning.fx_tile != "derive":
+            m, n, k = tuning.fx_tile
+            pins.update(tiles=((m, n),), block_k=(k,))
+        if tuning.fx_warps != "derive":
+            pins["warps"] = (tuning.fx_warps,)
+        if tuning.fx_stages != "derive":
+            facts: dict[str, Any] = target.architecture_facts()
+            asynchronous: bool = facts["has_cp_async"] or facts["has_tma"]
+            pins["async_stages" if asynchronous else "sync_stages"] = (tuning.fx_stages,)
+        for key, (value,) in pins.items():
+            allowed = getattr(policy, key)
+            if allowed != "derive" and value not in allowed:
+                raise ValueError(f"FX {key}={value} is outside the GEMM policy")
+        return FxGemmPlanner(target, dtype, replace(policy, **pins) if pins else policy, LAYOUT["shared_memory"])
 
     @lru_cache(maxsize=256)
     def launch(
@@ -342,7 +361,7 @@ def _emit_gemm_epilogue_kernel(
                 f"{indent}    M, N, K,",
                 f"{indent}    {', '.join(stride_call)},",
                 f"{indent}    BLOCK_M={tile.m}, BLOCK_N={tile.n}, BLOCK_K={tile.k}, GROUP_M={group_m},",
-                f"{indent}    num_warps={tile.warps}, num_stages={tile.stages},",
+                f"{indent}    num_warps={tile.warps}, num_stages={tile.stages}{_register_option(group['register_limits'][spelling])},",
                 f"{indent})",
             ]
         )
