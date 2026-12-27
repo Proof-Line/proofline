@@ -40,6 +40,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "graph.bounds": ("CompiledDAG", "compile_dag", "evaluate_dag_bounds"),
     "graph.analytical": ("dag_from_op",),
     "hardware.formats": ("NumericFormat", "FORMATS", "format_spec"),
+    "hardware.constraints": ("ConstraintIR", "compile_constraints", "load_constraints"),
     "hardware.calibrate": ("load_profile", "save_profile"),
     "evidence.timeline": ("attribute_from_profiler_trace",),
     "discovery.loop_ir": (

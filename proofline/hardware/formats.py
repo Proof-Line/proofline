@@ -135,6 +135,11 @@ def _aliases() -> dict[str, NumericFormat]:
     return result
 
 
+def _format_aliases() -> dict[str, str]:
+    """Canonical spellings shared by rate and instruction projections."""
+    return {key: spec.name for key, spec in current_config().memoize(_aliases).items()}
+
+
 def format_spec(dtype: Any) -> NumericFormat | None:
     """Return one normalized layout, or None for an unregistered dtype."""
     aliases: dict[str, NumericFormat] = current_config().memoize(_aliases)
@@ -182,7 +187,7 @@ def _compile_rates() -> Callable[[GPU], _Rates]:
     policy: FormatPolicy = FormatPolicy(
         hardware.RatePlan(policies),
         {spec.name: (spec.storage_bytes, spec.sparse) for spec in FORMATS.values()},
-        {key: spec.name for key, spec in current_config().memoize(_aliases).items()},
+        current_config().memoize(_format_aliases),
     )
 
     @lru_cache(maxsize=256)

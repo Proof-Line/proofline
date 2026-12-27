@@ -155,6 +155,8 @@ class ArchCapability:
         if dtype is None:
             raise ValueError("MMA dtype must be explicitly specified (got None)")
         key: str = str(dtype).lower().replace("torch.", "").strip()
+        if (pin := getattr(self, "_bound_constraints", None)) is not None:
+            return pin.instruction(key)
         canonical: str = key if key in self.mma_aliases else _dtype_key(dtype)
         return self._isa.lookup(self.arch, key, canonical)
 
@@ -290,6 +292,10 @@ def _architecture_cache() -> Callable[
 
 
 def _architecture(device: GPU) -> _ResolvedArchitecture:
+    if (pin := getattr(device, "_bound_constraints", None)) is not None:
+        from proofline.hardware.constraints import _host_architecture
+
+        return _host_architecture(pin)
     arch: str = str(getattr(device, "arch", "generic")).lower().strip()
     vendor: str = str(getattr(device, "vendor", "unknown")).lower().strip()
     cluster_ok: bool = int(getattr(device, "cluster_max_sms", 1) or 1) > 1
@@ -315,6 +321,8 @@ def get_arch_capability(device: GPU) -> ArchCapability:
 
 def device_smem_limit_kb(device: GPU) -> float:
     """Unspecified ISAs expose the device's declared SMEM without an inferred CTA cap."""
+    if (pin := getattr(device, "_bound_constraints", None)) is not None:
+        return float(pin.limits.smem_per_cta) / 1024
     key: str = device.arch.lower().strip()
     if key == "generic" or key not in ARCHITECTURES:
         return float(device.smem_per_sm_kb)
@@ -354,8 +362,6 @@ class _OccupancyModel:
 
     cap: ArchCapability
     limits: occupancy.Limits
-    limit_cta_kb: float
-    limit_sm_kb: float
     label: str
     evidence: str
     assumptions: tuple[str, ...]
@@ -397,8 +403,6 @@ def _occupancy_model(
     return _OccupancyModel(
         cap,
         limits,
-        round(cap.max_smem_per_cta_kb, 1),
-        round(smem_sm_limit_kb, 1),
         model,
         evidence,
         tuple(assumptions),
@@ -419,13 +423,15 @@ def _occupancy_limits(device: GPU) -> occupancy.Limits:
 
 
 @lru_cache(maxsize=8192)
-def _compute_sm_occupancy_cached(
+def _occupancy_report(
     r_in: int,
     t_in: int,
     user_smem_b: float,
-    model: _OccupancyModel,
+    arch: str,
+    limits: occupancy.Limits,
+    model: _OccupancyModel | None = None,
 ) -> dict[str, Any]:
-    cap: ArchCapability = model.cap
+    """Read-only allocation report; a host model additionally supplies annotations."""
     (
         warps_per_cta,
         allocated_smem_b,
@@ -443,26 +449,26 @@ def _compute_sm_occupancy_cached(
         smem_cta_over,
         infeasible,
         limiting_resources,
-    ) = occupancy.evaluate(model.limits, r_in, t_in, user_smem_b)
+    ) = occupancy.evaluate(limits, r_in, t_in, user_smem_b)
     user_smem_int: int = math.ceil(user_smem_b)
-    smem_cta_limit_b: float = cap.max_smem_per_cta_kb * 1024.0
-    supported: bool = cap.occupancy_model_supported
+    smem_cta_limit_b: float = limits.smem_per_cta
+    supported: bool = limits.supported
     infeasible_reason: str | None = None
     if not supported:
         if thread_over:
             infeasible_reason = (
-                f"threads/CTA ({t_in}) > backend limit ({cap.max_threads_per_cta})"
+                f"threads/CTA ({t_in}) > backend limit ({limits.max_threads})"
             )
         elif smem_cta_over:
-            infeasible_reason = f"CTA SRAM ({user_smem_b / 1024.0:.2f} KiB) > backend limit ({cap.max_smem_per_cta_kb:.1f} KiB)"
+            infeasible_reason = f"CTA SRAM ({user_smem_b / 1024.0:.2f} KiB) > backend limit ({smem_cta_limit_b / 1024.0:.1f} KiB)"
     elif thread_over:
-        infeasible_reason = f"threads/CTA ({t_in}) > {cap.arch} hardware limit ({cap.max_threads_per_cta})"
+        infeasible_reason = f"threads/CTA ({t_in}) > {arch} hardware limit ({limits.max_threads})"
     elif reg_hw_over:
-        infeasible_reason = f"regs/thread ({r_in}) > {cap.arch} hardware limit ({cap.max_regs_per_thread_hw})"
+        infeasible_reason = f"regs/thread ({r_in}) > {arch} hardware limit ({limits.max_registers_per_thread})"
     elif smem_cta_over:
         infeasible_reason = (
             f"CTA SMEM ({user_smem_int} B = {user_smem_b / 1024.0:.2f} KiB) > "
-            f"{cap.arch} per-CTA opt-in limit ({int(smem_cta_limit_b)} B = {cap.max_smem_per_cta_kb:.1f} KiB)"
+            f"{arch} per-CTA opt-in limit ({int(smem_cta_limit_b)} B = {smem_cta_limit_b / 1024.0:.1f} KiB)"
         )
     elif infeasible:
         infeasible_reason = (
@@ -470,35 +476,37 @@ def _compute_sm_occupancy_cached(
             f"user_smem={user_smem_int} B, alloc_smem={allocated_smem_b} B, regs={q_regs})"
         )
 
-    return {
+    report: dict[str, Any] = {
         "occupancy_model_supported": supported,
-        "occupancy_model": model.label,
         "quantized_regs_per_thread": q_regs,
         "allocated_regs_per_warp": alloc_regs_w or None,
         "warps_per_cta": warps_per_cta,
         "smem_bytes_per_cta": user_smem_int,
         "allocated_smem_bytes_per_cta": allocated_smem_b,
         "smem_kb_per_cta": round(user_smem_b / 1024.0, 4),
-        "smem_limit_per_cta_kb": model.limit_cta_kb,
-        "smem_limit_per_sm_kb": model.limit_sm_kb,
+        "smem_limit_per_cta_kb": round(smem_cta_limit_b / 1024.0, 1),
+        "smem_limit_per_sm_kb": round(limits.smem_per_sm / 1024.0, 1),
         "max_ctas_by_warps": max_ctas_by_warps if supported else None,
         "max_ctas_by_regs": max_ctas_by_regs if supported else None,
         "max_ctas_by_smem": max_ctas_by_smem
         if smem_cta_over or (supported and allocated_smem_b)
         else None,
-        "max_ctas_by_hw_limit": cap.max_ctas_per_sm,
+        "max_ctas_by_hw_limit": limits.max_ctas,
         "resident_ctas_per_sm": resident_ctas if supported or infeasible else None,
         "active_warps_per_sm": active_warps if supported else None,
-        "max_warps_per_sm": cap.max_warps_per_sm,
+        "max_warps_per_sm": limits.max_warps,
         "occupancy_pct": round(occ_pct, 1) if supported else None,
         "limiting_resource": limiting_resources[0],
         "limiting_resources": limiting_resources,
         "next_reg_cliff_down": next_reg_cliff or None,
         "infeasible": infeasible,
         "infeasible_reason": infeasible_reason,
-        "evidence": model.evidence,
-        "assumptions": model.assumptions,
     }
+    if model is not None:
+        report.update(
+            occupancy_model=model.label, evidence=model.evidence, assumptions=model.assumptions
+        )
+    return report
 
 
 def _compute_sm_occupancy_ro(
@@ -511,7 +519,8 @@ def _compute_sm_occupancy_ro(
     r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
     t_in = _require_pos_int(threads_per_cta, "threads_per_cta")
     user_smem_b = _require_nonneg_finite(smem_bytes_per_cta, "smem_bytes_per_cta")
-    return _compute_sm_occupancy_cached(r_in, t_in, user_smem_b, _device_occupancy(device))
+    model: _OccupancyModel = _device_occupancy(device)
+    return _occupancy_report(r_in, t_in, user_smem_b, model.cap.arch, model.limits, model)
 
 
 def compute_sm_occupancy(

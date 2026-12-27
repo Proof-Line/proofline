@@ -22,6 +22,7 @@ from . import cluster_training as cluster_training
 from . import codegen as codegen
 from . import comparison as comparison
 from . import compiler as compiler
+from . import constraints as constraints
 from . import dependencies as dependencies
 from . import deployment as deployment
 from . import diagnosis as diagnosis

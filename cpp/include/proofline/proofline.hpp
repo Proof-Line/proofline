@@ -19,6 +19,7 @@
 #include <proofline/performance/comparison.hpp>
 #include <proofline/performance/resource_study.hpp>
 #include <proofline/planning/deployment.hpp>
+#include <proofline/resources/constraints.hpp>
 #include <proofline/transformation/deployment.hpp>
 #include <proofline/transformation/graph_fusion.hpp>
 #include <proofline/transformation/layout_study.hpp>

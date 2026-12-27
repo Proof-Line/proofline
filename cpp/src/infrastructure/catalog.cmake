@@ -10,9 +10,22 @@ include("${CMAKE_CURRENT_LIST_DIR}/records.cmake")
 index_records(formats)
 index_records(devices)
 set(code "FormatPolicy bundled_formats() {\n  FormatPolicy result;\n")
+set(layouts "ConstraintIR::Layouts bundled_layouts() {\n  return {\n")
 foreach(id IN LISTS formats_names)
   field(size formats "${id}" storage_bytes "")
   field(sparse formats "${id}" sparse true)
+  field(activation formats "${id}" activation_bytes "${size}")
+  field(trace formats "${id}" trace_dtype "")
+  # Packed formats default to fp16 trace inputs. An explicit trace dtype
+  # instead defaults to ordinary storage, as in hardware/formats.py.
+  if(trace STREQUAL "")
+    set(trace "\"fp16\"")
+    set(default_packed true)
+  else()
+    set(default_packed false)
+  endif()
+  field(packed formats "${id}" packed "${default_packed}")
+  string(APPEND layouts "    {\"${id}\", {${activation}, ${trace}, ${packed}, ${sparse}}},\n")
   string(APPEND code "  result.formats.emplace(\"${id}\", Format{${size}, ${sparse}});\n")
   foreach(list_name IN ITEMS aliases rates)
     field(items formats "${id}" ${list_name} "[]")
@@ -37,7 +50,7 @@ foreach(id IN LISTS formats_names)
     endforeach()
   endforeach()
 endforeach()
-string(APPEND code "  return result;\n}\n\n")
+string(APPEND code "  return result;\n}\n\n${layouts}  };\n}\n\n")
 # MSVC 19.52 preserves the sizes of nested constexpr initializer_lists but
 # zeroes their elements. Give each field array static storage and let the
 # preset reference it by span. Numeric suffixes keep device IDs out of C++ names.
@@ -67,7 +80,8 @@ foreach(id IN LISTS devices_names)
   string(APPEND code "};\nconstexpr Field measurements_${index}[] = {")
   foreach(key IN ITEMS BW tau_graph tau_eager t sram_bytes l2_bw_gbs vram_gb usable_vram_gb
       host_bw_gbs interconnect_bw_gbs unified_memory sm_count cluster_max_sms mxu_dim
-      sm_sram_bytes smem_per_sm_kb regfile_per_sm_kb tmem_per_sm_kb tau_grid_sync_us tau_cluster_sync_us)
+      sm_sram_bytes smem_per_sm_kb regfile_per_sm_kb tmem_per_sm_kb tau_grid_sync_us tau_cluster_sync_us
+      unified_l1_smem_per_sm_kb q_half_bytes)
     literal(default "${hardware}" "${key}" "")
     field(value devices "${id}" "${key}" "${default}")
     if(NOT value STREQUAL "")

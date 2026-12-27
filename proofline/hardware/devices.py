@@ -24,7 +24,7 @@ import os
 import re
 from dataclasses import MISSING, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import hardware
@@ -38,7 +38,10 @@ from proofline.hardware.memory_tier import (
     cpu_cache_tiers,
     default_unified_l1_smem_bytes,
 )
-from proofline.hardware.profiles import decode_device, format_rates
+from proofline.hardware.profiles import decode_device, decode_memory_tiers, format_rates
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
 
 
 def _machine_default(key: str) -> Any:
@@ -107,8 +110,8 @@ class GPU:
     def __post_init__(self) -> None:
         if self.format_rates != ():
             object.__setattr__(self, "format_rates", format_rates(self.format_rates))
-        if self.memory_tiers is not None and not isinstance(self.memory_tiers, tuple):
-            object.__setattr__(self, "memory_tiers", tuple(self.memory_tiers))
+        if self.memory_tiers is not None:
+            object.__setattr__(self, "memory_tiers", decode_memory_tiers(self.memory_tiers))
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         _restore_state(self, state)
@@ -116,6 +119,12 @@ class GPU:
     def resource_profile(self) -> ResourceProfile:
         """Pin the current physical profile, independent of the deployment tariff."""
         return resource_profile(self)
+
+    def constraint_ir(self) -> ConstraintIR:
+        """Bind this device to the current format and architecture catalogs."""
+        from proofline.hardware.constraints import _lower_device
+
+        return _lower_device(self)
 
     def sm_onchip_bytes(self) -> float:
         """Conservative per-SM / per-core on-chip fast storage (unified L1/SMEM + RF + TMEM)."""
@@ -429,9 +438,20 @@ class DeviceSelection:
     profile_sha256: str | None = None
 
     @classmethod
-    def resolve(cls, spec: str | GPU | DeviceSelection) -> DeviceSelection:
-        if isinstance(spec, cls):
+    def resolve(cls, spec: str | GPU | DeviceSelection | ConstraintIR) -> DeviceSelection:
+        if isinstance(spec, DeviceSelection):
             return spec
+        if not isinstance(spec, (str, GPU)):
+            from proofline.hardware.constraints import ConstraintIR, _host_device
+
+            if isinstance(spec, ConstraintIR):
+                source: str = spec.profile.source
+                label: str = (
+                    source.removeprefix("catalog:")
+                    if source.startswith("catalog:")
+                    else spec.profile.name
+                )
+                return cls(_host_device(spec), 1, label)
         reference: GPU | Path
         count: int
         reference, count = _device_reference(spec)

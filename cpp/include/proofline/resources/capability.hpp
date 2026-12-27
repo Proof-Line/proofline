@@ -31,6 +31,8 @@ struct InstructionSet {
     std::unordered_map<std::string, std::string> aliases;
     std::unordered_map<std::string, std::vector<std::string>> dequant_order;
 
+    bool operator==(const InstructionSet&) const = default;
+
     [[nodiscard]] Instruction
     lookup(const std::string& spelling, const std::string& canonical_format) const;
 };

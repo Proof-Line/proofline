@@ -1,6 +1,8 @@
 #include "proofline/resources/profile.hpp"
 #include "../../src/infrastructure/measurements.hpp"
+#include "../../src/resources/constraint_fields.hpp"
 #include "proofline/resources/catalog.hpp"
+#include "tier_class.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -17,10 +19,10 @@ Device
 physical_device(py::handle gpu, const std::string& source, hardware::Channels channels) {
     const auto number = [gpu](const char* name) { return gpu.attr(name).cast<double>(); };
     const auto optional = [gpu](const char* name) {
-        return gpu.attr(name).cast<std::optional<double>>();
+        return py::getattr(gpu, name, py::none()).cast<std::optional<double>>();
     };
     const auto text = [gpu](const char* name) { return gpu.attr(name).cast<std::string>(); };
-    return infrastructure::read_device(
+    Device device = infrastructure::read_device(
         source,
         std::move(channels),
         gpu.attr("format_rates").cast<decltype(Device::overrides)>(),
@@ -28,6 +30,20 @@ physical_device(py::handle gpu, const std::string& source, hardware::Channels ch
         optional,
         text
     );
+    const py::object tiers = py::getattr(gpu, "memory_tiers", py::none());
+    if (!tiers.is_none()) {
+        for (const py::handle row : tiers) {
+            MemoryTier& tier = device.memory_tiers.emplace_back();
+            resources::detail::fields<MemoryTier>([&](const char* name, auto member) {
+                using Field = std::remove_cvref_t<decltype(tier.*member)>;
+                if constexpr (std::same_as<Field, TierClass>)
+                    tier.tier_class = tier_class(row.attr(name).cast<std::string>());
+                else
+                    tier.*member = row.attr(name).cast<Field>();
+            });
+        }
+    }
+    return device;
 }
 } // namespace
 

@@ -6,7 +6,7 @@ import os
 from collections.abc import Callable, Generator, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 from typing import Any, TypeVar
@@ -125,11 +125,21 @@ class Configuration:
         layer: Layer
         for layer in self._layers:
             changes: Rows | None = layer.catalogs.get(name)
-            if changes:
+            if changes is not None and layer.replaces_catalogs:
+                rows = changes
+                origins = dict.fromkeys(rows, layer.source)
+            elif changes:
                 rows = merge(rows, changes)
                 origins.update(dict.fromkeys(changes, layer.source))
-        value: Rows = resolve_rows(name, rows, origins) if origins else _shipped(name)
+        value: Rows = resolve_rows(name, rows, origins) if origins or not rows else _shipped(name)
         return self._tables.setdefault(name, value)
+
+    def bind_catalog(self, name: str, rows: Rows, *, source: str) -> Configuration:
+        """Replace one catalog with a complete snapshot while retaining other policies."""
+        layer: Layer = Layer.read({"catalogs": {name: rows}})
+        return Configuration(
+            (*self._layers, replace(layer, source=source, replaces_catalogs=True))
+        )
 
     def source_for(self, name: str, key: str, *fields: str) -> str:
         """Origin of a row or one nested field, following inheritance on demand."""

@@ -45,7 +45,9 @@ read_device(
         .register_file_bytes = number("regfile_per_sm_kb") * 1024.,
         .tensor_memory_bytes = number("tmem_per_sm_kb") * 1024.,
         .grid_sync_seconds = number("tau_grid_sync_us") / 1e6,
-        .cluster_sync_seconds = number("tau_cluster_sync_us") / 1e6
+        .cluster_sync_seconds = number("tau_cluster_sync_us") / 1e6,
+        .unified_l1_smem_bytes = optional("unified_l1_smem_per_sm_kb").value_or(0.) * 1024.,
+        .q_half_bytes = optional("q_half_bytes").value_or(0.)
     };
 }
 } // namespace proofline::infrastructure
