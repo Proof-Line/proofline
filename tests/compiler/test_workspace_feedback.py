@@ -16,7 +16,9 @@ from proofline import (
 )
 
 Record = dict[str, Any]
-_SLOW: Path = Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
+_SLOW: Path = (
+    Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
+)
 _GEMM: Record = {"family": "gemm", "m": 64, "n": 128, "k": 65536}
 _ATTENTION: Record = {
     "family": "attention",
@@ -28,7 +30,12 @@ _ATTENTION: Record = {
     "batch": 1,
     "causal": False,
 }
-_ROW: Record = {"family": "reduction", "num_rows": 4, "hidden_dim": 16384, "op_kind": "rmsnorm"}
+_ROW: Record = {
+    "family": "reduction",
+    "num_rows": 4,
+    "hidden_dim": 16384,
+    "op_kind": "rmsnorm",
+}
 
 
 @pytest.mark.parametrize(
@@ -57,11 +64,17 @@ def test_session_budget_applies_before_ranking_and_after_feedback(
         patience=24,
     )
     trials: list[Record] = session.next_batch(12)
-    seed: Record = next(row for row in trials if row["strategy"] == "solver_optimal_triton")
+    seed: Record = next(
+        row for row in trials if row["strategy"] == "solver_optimal_triton"
+    )
     assert seed["config"][axis] == (1 if zero else owners)
     assert seed["workspace_bytes"] == limit
     measurements: list[Record] = [
-        {"trial_key": trial["trial_key"], "measured_us": 100.0 + idx, "parity_passed": True}
+        {
+            "trial_key": trial["trial_key"],
+            "measured_us": 100.0 + idx,
+            "parity_passed": True,
+        }
         for idx, trial in enumerate(trials)
     ]
     assert session.observe(measurements)["accepted"] == len(measurements)
@@ -90,7 +103,9 @@ def test_over_budget_mutation_cannot_enter_ranking(tmp_path: Path) -> None:
         tmp_path / "closed.json", spec, target, dtype="bf16"
     )
     seed: Record = next(
-        row for row in session.next_batch(12) if row["strategy"] == "solver_optimal_triton"
+        row
+        for row in session.next_batch(12)
+        if row["strategy"] == "solver_optimal_triton"
     )
     result: Record = mutate_kernel_from_evidence(
         spec,

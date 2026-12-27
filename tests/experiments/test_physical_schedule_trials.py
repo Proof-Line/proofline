@@ -20,7 +20,9 @@ from proofline.experiments.optimization.schedules import (
 )
 
 Record = dict[str, Any]
-_SLOW: Path = Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
+_SLOW: Path = (
+    Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
+)
 
 
 def _offer(
@@ -53,7 +55,9 @@ def _offer(
     return trial
 
 
-def test_row_workspace_matches_the_byte_boundary_and_falls_back_to_single_owner() -> None:
+def test_row_workspace_matches_the_byte_boundary_and_falls_back_to_single_owner() -> (
+    None
+):
     target: ConstraintIR = compile_constraints("h100", config=_SLOW)
     problem: Record = {"num_rows": 4, "hidden_dim": 16384, "op_kind": "rmsnorm"}
     config: Record = {
@@ -67,7 +71,9 @@ def test_row_workspace_matches_the_byte_boundary_and_falls_back_to_single_owner(
     with use_config({"defaults": {"optimization_tiles": {"selector_pool_size": 1}}}):
         tight: Record = _offer(target, "reduction", problem, config, limit=159)
         exact: Record = _offer(target, "reduction", problem, config, limit=160)
-        single: Record = _offer(target, "reduction", problem, {"lowering": "triton"}, limit=1)
+        single: Record = _offer(
+            target, "reduction", problem, {"lowering": "triton"}, limit=1
+        )
     assert tight["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
     assert "0.000159" in tight["prune_detail"]
     assert exact["feasible"] and exact["metrics"]["split_row"] == 10
@@ -77,14 +83,18 @@ def test_row_workspace_matches_the_byte_boundary_and_falls_back_to_single_owner(
         assert offer["metrics"]["lowering"] == "triton"
     assert single["metrics"]["split_row"] == 1 and single["est_mem_mb_raw"] == 0
     assert (
-        _extract_schedule_ws_mb({"workspace_bytes": 160, "split_k_workspace_mib": 0.0}) == 160 / 1e6
+        _extract_schedule_ws_mb({"workspace_bytes": 160, "split_k_workspace_mib": 0.0})
+        == 160 / 1e6
     )
     assert _extract_schedule_ws_mb({"split_k_workspace_mib": 1.0}) == 2**20 / 1e6
 
 
 def test_row_exchange_uses_raw_bytes_not_display_kib() -> None:
     target: ConstraintIR = compile_constraints(
-        "h100", config={"catalogs": {"architectures": {"sm90": {"max_smem_per_cta_kb": 16 / 1024}}}}
+        "h100",
+        config={
+            "catalogs": {"architectures": {"sm90": {"max_smem_per_cta_kb": 16 / 1024}}}
+        },
     )
     row: Record = _offer(
         target,
@@ -96,8 +106,16 @@ def test_row_exchange_uses_raw_bytes_not_display_kib() -> None:
     assert row["metrics"]["staged_smem_kb"] * 1024 > 16
 
 
-def test_emitter_width_and_alias_come_from_saved_target_while_price_is_calibrated() -> None:
-    config: Record = {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 16, "num_stages": 1, "num_warps": 2}
+def test_emitter_width_and_alias_come_from_saved_target_while_price_is_calibrated() -> (
+    None
+):
+    config: Record = {
+        "BLOCK_M": 16,
+        "BLOCK_N": 16,
+        "BLOCK_K": 16,
+        "num_stages": 1,
+        "num_warps": 2,
+    }
     problem: Record = {"M": 7, "N": 9, "K": 12}
     for capacity in (2047, 2048):
         ir: ConstraintIR = compile_constraints(
@@ -110,24 +128,41 @@ def test_emitter_width_and_alias_come_from_saved_target_while_price_is_calibrate
             },
         )
         row: Record = _offer(
-            ConstraintIR.from_dict(ir.to_dict()), "triton_config", problem, config, dtype="trial32"
+            ConstraintIR.from_dict(ir.to_dict()),
+            "triton_config",
+            problem,
+            config,
+            dtype="trial32",
         )
         assert row["metrics"]["shared_bytes"] == 2048
         if capacity == 2047:
             assert row["prune_reason"] == "PRUNED_INFEASIBLE_SMEM"
         else:
-            assert row["feasible"] and row["metrics"]["traffic_bytes"] == 7 * 12 + 12 * 9 + 7 * 9
+            assert (
+                row["feasible"]
+                and row["metrics"]["traffic_bytes"] == 7 * 12 + 12 * 9 + 7 * 9
+            )
 
 
 def test_triton_output_exchange_and_fragment_team_are_physical_limits() -> None:
     ir: ConstraintIR = compile_constraints(
-        "h100", config={"catalogs": {"architectures": {"sm90": {"max_smem_per_cta_kb": 8}}}}
+        "h100",
+        config={"catalogs": {"architectures": {"sm90": {"max_smem_per_cta_kb": 8}}}},
     )
     problem: Record = {"M": 128, "N": 128, "K": 512}
-    config: Record = {"BLOCK_M": 64, "BLOCK_N": 64, "BLOCK_K": 16, "num_stages": 1, "num_warps": 4}
+    config: Record = {
+        "BLOCK_M": 64,
+        "BLOCK_N": 64,
+        "BLOCK_K": 16,
+        "num_stages": 1,
+        "num_warps": 4,
+    }
     single: Record = _offer(ir, "triton_config", problem, config)
     split: Record = _offer(ir, "triton_config", problem, {**config, "split_k": 2})
-    assert single["metrics"]["stage_bytes"] == 4096 and single["metrics"]["shared_bytes"] == 8192
+    assert (
+        single["metrics"]["stage_bytes"] == 4096
+        and single["metrics"]["shared_bytes"] == 8192
+    )
     assert split["prune_reason"] == "PRUNED_INFEASIBLE_SMEM"
     assert split["metrics"]["exchange_bytes"] == 16384
     excessive: Record = _offer(
@@ -140,16 +175,30 @@ def test_triton_output_exchange_and_fragment_team_are_physical_limits() -> None:
 def test_masked_deep_and_high_split_trials_pay_for_their_complete_storage() -> None:
     ir: ConstraintIR = compile_constraints("h100")
     problem: Record = {"M": 7, "N": 9, "K": 12, "batch": 2}
-    config: Record = {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 32, "num_warps": 2, "num_stages": 17}
+    config: Record = {
+        "BLOCK_M": 16,
+        "BLOCK_N": 16,
+        "BLOCK_K": 32,
+        "num_warps": 2,
+        "num_stages": 17,
+    }
     deep: Record = _offer(ir, "triton_config", problem, config)
     assert deep["feasible"] and deep["metrics"]["shared_bytes"] == 17 * 32 * 32 * 2
     size: int = 65 * 7 * 9 * 2 * 4
     split: Record = _offer(
-        ir, "triton_config", {**problem, "K": 4096}, {**config, "SPLIT_K": 65}, limit=size
+        ir,
+        "triton_config",
+        {**problem, "K": 4096},
+        {**config, "SPLIT_K": 65},
+        limit=size,
     )
     assert split["feasible"] and split["metrics"]["workspace_bytes"] == size
     tight: Record = _offer(
-        ir, "triton_config", {**problem, "K": 4096}, {**config, "SPLIT_K": 65}, limit=size - 1
+        ir,
+        "triton_config",
+        {**problem, "K": 4096},
+        {**config, "SPLIT_K": 65},
+        limit=size - 1,
     )
     assert tight["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
     assert tight["metrics"]["workspace_limit_bytes"] == size - 1
@@ -214,7 +263,9 @@ def test_masked_deep_and_high_split_trials_pay_for_their_complete_storage() -> N
         ),
     ],
 )
-def test_select_before_ranking(kind: str, problem: Record, config: Record, workspace: int) -> None:
+def test_select_before_ranking(
+    kind: str, problem: Record, config: Record, workspace: int
+) -> None:
     target: ConstraintIR = compile_constraints("h100")
     with use_config({"defaults": {"optimization_tiles": {"selector_pool_size": 1}}}):
         row: Record = _offer(target, kind, problem, config, limit=max(1, workspace))
@@ -222,7 +273,9 @@ def test_select_before_ranking(kind: str, problem: Record, config: Record, works
         assert row["est_mem_mb_raw"] == workspace / 1e6
         assert row["metrics"].items() >= config.items()
         if workspace:
-            rejected: Record = _offer(target, kind, problem, config, limit=workspace - 1)
+            rejected: Record = _offer(
+                target, kind, problem, config, limit=workspace - 1
+            )
             assert rejected["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
             assert rejected["metrics"]["workspace_bytes"] == workspace
 
@@ -331,13 +384,23 @@ def test_solver_owns_budget_not_displayed_shortlist(
     target: ConstraintIR = compile_constraints("h100")
     cfg: Record = {"backend": "triton"}
     with use_config({"defaults": {"optimization_tiles": {"selector_pool_size": 1}}}):
-        for size, owners in [(None, open_split), (3 * unit, 3), (3 * unit - 1, 2), (0, 1)]:
+        for size, owners in [
+            (None, open_split),
+            (3 * unit, 3),
+            (3 * unit - 1, 2),
+            (0, 1),
+        ]:
             trial: Record = _offer(target, kind, problem, cfg, limit=size)
             assert trial["feasible"], trial
             metrics: Record = trial["metrics"]
             assert metrics[axis] == owners and metrics["workspace_bytes"] == (
                 unit * owners if owners > 1 else 0
             )
-        fixed: Record = _offer(target, kind, problem, {**cfg, axis: 3}, limit=3 * unit - 1)
+        fixed: Record = _offer(
+            target, kind, problem, {**cfg, axis: 3}, limit=3 * unit - 1
+        )
         assert fixed["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
-        assert fixed["metrics"][axis] == 3 and fixed["metrics"]["workspace_bytes"] == 3 * unit
+        assert (
+            fixed["metrics"][axis] == 3
+            and fixed["metrics"]["workspace_bytes"] == 3 * unit
+        )
