@@ -78,8 +78,10 @@ that allowance.
 To [retarget a saved model](docs/constraint-ir.md), compile the physical
 environment separately. A preset, a TOML overlay and a measured device
 file all produce the same kind of **Constraint IR**. In this example,
-lowering the per-block limit to 16 KiB changes the emitted Triton
-pipeline from three stages to two. The **Semantic IR** stays the same.
+lowering the per-block limit from 227 to 16 KiB changes the fused
+Triton domain from 3,875 to 196 legal geometries. The selected K
+panel goes from 256 to 128 elements and the pipeline from three
+stages to one. The **Semantic IR** stays the same.
 
 ```bash
 proofline source compile examples/physical/model.py -o build/projection.json
@@ -88,6 +90,23 @@ proofline source optimize --from ir build/projection.json --constraints build/ta
   --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
   --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
 ```
+
+Ask a narrower question about the matrix product alone. How many pipeline
+stages fit a `32 × 32 × 32` tile at four warps? The [schedule query](docs/scheduling.md)
+reports the allocation and work limits for that tile alongside the global
+winner. Replace `--constraints build/target.json` with `--gpu h100` to
+compare the original device.
+
+```bash
+proofline schedule gemm --constraints build/target.json \
+  --m 256 --n 64 --k 1024 --dtype fp32 --inspect 32 32 32 4 --top-k 1
+```
+
+Capacity and rate play different roles. For [RMSNorm on four wide rows](docs/non-gemm.md#separate-a-capacity-change-from-a-rate-change),
+changing just the bandwidth leaves 1,688 Triton schedules feasible and
+changes the preferred split from one to ten. Limiting each block to one
+warp leaves 627 schedules. [Compile the same model on both targets](docs/constraint-ir.md#compile-a-wide-row)
+to see which row chunks a fused kernel actually processes.
 
 - **Generation:** `--decode-steps 16` prices 16 new tokens after the prompt
   and implies inference. Compare [prefix replay and request-local K/V](docs/source-decode.md),
@@ -289,7 +308,7 @@ Proofline provides [task commands](docs/commands.md) and retains the legacy `--m
 | `proofline cluster <numbers\|train\|recommend-train\|serve\|reconcile>` | 1k–10k+ GPU cluster latency hierarchy (`numbers`, Jeff-Dean-style AI-cluster ladder), 4-tier NVL72/Clos training with DualPipe/DeepEP/straggler/ETTR & Z3 (`train`, `recommend-train`), PD-disaggregated serving with KV transfer fabric, P99 G/G/c queuing & adaptive-depth batching (`serve`), and NCCL/Flight-Recorder/training/serving telemetry reconciliation (`reconcile`), all with `--html` | LLM presets, HF `config.json`, Kineto/NCCL JSON, Flight Recorder dumps, CSV/JSONL logs |
 | `proofline discover <egraph\|expr\|einsum\|semiring\|fx\|recurrence-fx>` | Algorithmic discovery & multi-level I/O bounds: DAG-aware Tensor E-Graph equality saturation for presets & arbitrary user expressions (`egraph`, `expr`) with FP16/BF16 condition-number gate, optimal Einsum contraction tree + exact rational Shearer/HBL multi-level I/O bounds, AI ceiling & runnable kernel synthesis (`einsum --out`), semiring associativity / Blelloch scan / Chunkwise SSD Dual (`semiring`), multi-consumer PyTorch FX lowering (`fx`), and automatic FX recurrence classification (`recurrence-fx`) | E-Graph presets, arbitrary tensor expressions, Einsum equations, recurrence specs, or traceable PyTorch `nn.Module` |
 | `proofline forge <launch\|scaffold\|iterate>` | Launch-aware executable kernel synthesizer & closed-loop refinement engine: prices 6 launch/dispatch regimes (eager Triton, C++ AOT, CUDA Graph, Hopper/Blackwell PDL, grouped single-launch, persistent megakernel), emits AST-verified Triton/CUDA scaffolds with solved tiles + launch wrappers, and maps PTX/`ptxas`/SASS/NCU/parity evidence to priority-ordered kernel mutations | `gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel` + PTX/SASS/NCU/bench evidence |
-| `proofline autoopt <plan\|init\|propose\|record\|harness\|status\|export>` | Assisted autonomous operator optimizer: chains algorithmic discovery, 4-gate zero-GPU pruning (AST, SMEM/reg occupancy, stability, Pareto), runnable L2-flushed paired benchmark + FP32 parity harness, online LOO residual calibration, evidence-driven Triton/CUDA kernel mutation (`ptxas`/SASS/NCU/parity), and 4-state stopping oracle | Operator families (`gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`), Einsum equations, E-Graph presets/exprs, or recurrences |
+| `proofline autoopt <plan\|init\|mutate\|propose\|next\|observe\|record\|harness\|status\|export>` | Assisted autonomous operator optimizer: chains algorithmic discovery, 4-gate zero-GPU pruning (AST, SMEM/reg occupancy, stability, Pareto), runnable L2-flushed paired benchmark + FP32 parity harness, online LOO residual calibration, evidence-driven Triton/CUDA kernel mutation (`ptxas`/SASS/NCU/parity), and 4-state stopping oracle | Operator families (`gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`), Einsum equations, E-Graph presets/exprs, or recurrences |
 | `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner: 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), `--backward` joint Fwd+Bwd `dX`/`dW` separation & Checkmate rematerialization, `--html` interactive report, Mermaid & paired `torch.autograd.Function` prompt | Traceable PyTorch `nn.Module` (`file.py:Class`) |
 | `proofline compile <target> --output DIR` | [Editable PyTorch package and Git patch](docs/source-export.md), guarded Triton/CUDA variants, validation and benchmark scripts | Python file, module factory or @recipe |
 | `proofline optimize <target> --input SHAPE` | Multi-layer low-level GPU optimization planner (`--depth graph\|kernel\|warp\|instruction`): tensor stride/16B vectorization & 32B warp coalescing, 32-bank SMEM padding & CuTe XOR swizzle, competitive GEMM/1x1-Conv + Attention/Reduction schedules, inter-kernel boundary & persistent megakernel analyzer (`P0..P4`), register-cliff occupancy, `--html` visualizer, `--z3`, `--emit-triton`, plus `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` reconciliation | Traceable PyTorch `nn.Module` (`file.py:Class`) |

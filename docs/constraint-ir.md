@@ -35,12 +35,17 @@ overlay: architecture settings apply to all its users in the active scope.
 | Output | Stock H100 profile | Modified SM90 |
 |---|---:|---:|
 | Per-block shared memory limit | 227 KiB | 16 KiB |
-| Matrix tile for 256 rows | 32 × 32 × 32 | 32 × 32 × 32 |
-| Modeled panel storage | 24 KiB | 16 KiB |
-| `num_stages` in the generated helper | 3 | 2 |
+| Legal source-emitter geometries | 3,875 | 196 |
+| Matrix tile for 256 rows | 16 × 16 × 256 | 16 × 16 × 128 |
+| Warp team | 2 | 2 |
+| Modeled panel storage | 96 KiB | 16 KiB |
+| `num_stages` in the generated helper | 3 | 1 |
 
-Two FP32 panels cost `(32 + 32) × 32 × 4 = 8192` bytes per stage.
-The compiler can keep the output tile by reducing the pipeline depth.
+On the stock profile the selected pair of FP32 panels costs
+`(16 + 16) × 256 × 4 = 32,768` bytes **per stage**. Even one such
+stage exceeds the second machine's entire block budget. It selects a
+128-wide panel and a one-stage implementation. Inspect the emitted
+`tl.cdiv(k, ...)` loop and `num_stages` argument alongside the plan.
 Per-SM residency also accounts for the reservation and allocation quantum.
 The memory objective selects a fused implementation here; a latency
 query can prefer the original. To inspect the comparison on the terminal,
@@ -50,9 +55,10 @@ matching source revision.
 
 Look in `optimization.functions[].gpu_choices[].alternatives[]`:
 
-- `launches[].schedule` records fitted launch buckets, with matrix tile
-  columns, panel depth and stages where applicable. `adjustment` identifies
-  the limiting resource that caused the preferred schedule to change.
+- `launches[].schedule.domain` records the physical limits, scope and
+  number of admitted geometries. `schedule.buckets` binds each row range
+  to its block height and warp team. The column width, reduction depth
+  and stage count are shared by all buckets of this generated kernel.
 - `cost.scratch` estimates per-block fast storage. The actual register
   and shared-memory allocation depends on the backend compiler. A
   `resource_issue` records why a physical candidate was excluded.
@@ -61,12 +67,13 @@ Look in `optimization.functions[].gpu_choices[].alternatives[]`:
   Add `--instrument-dispatch` to distinguish a device hit from a reference
   call when running the exported model.
 
-The generated family and the [schedule search](scheduling.md) have distinct
-domains. The source compiler fits every runtime bucket its emitter can use,
-including the tail. The FX backend scores the data-parallel geometry it
-emits, including a fixed scale width for FP8 output. The general GEMM
-scheduler can also compare split and persistent implementations. A result
-is optimal only with respect to the stated domain, objective and evidence.
+These counts concern a fused product and ReLU, with one shared dispatch
+table. The source compiler scores the workload and includes the masked
+tail. The [GEMM query](scheduling.md) below asks about a standalone
+product and can compare alternative reduction protocols. The FX emitter
+binds its data-parallel geometry and, where needed, a fixed FP8 scale
+width. The three consumers reuse the [same physical inverse](../cpp/include/proofline/kernels/product_space.hpp)
+with their own implementation rules and objectives.
 
 **Storage price and physical allocation have different roles.** A packed
 layout can reduce estimated off-chip traffic. A generated FP32 pointer
@@ -84,6 +91,7 @@ element still needs 4 MiB to hold a dense 1024 × 1024 FP32 transpose.
 | `--constraints FILE` | Reopen resolved facts, including the original formats and ISA. This is an alternative to `--gpu`. |
 | `--profile FILE` on `source optimize` | Overlay site measurements, pins, calibration or explicit price channels on this query. The live `compile` command uses its own [workload profile](specialization.md). |
 | `--memory-budget` on `source optimize` | Limit **extra** live device storage for the query. A physical limit already applies to mandatory local allocations even when this option is omitted. |
+| `--max-workspace-bytes` on `schedule` or `forge scaffold` | Bound partial buffers for this launch. The planner intersects this request with the target's known usable memory before generating partitions. |
 
 For static source optimization the priority is an explicit target, a
 profile's `gpu`, a complete device in the profile, then an explicitly
@@ -95,20 +103,61 @@ can compare structure. `proofline constraints` on its own resolves the
 configured analysis default. Placement such as `@cuda:1` belongs to the
 workload. A device name by itself leaves input placement unchanged.
 
-The same artifact is accepted by `compile`, `optimize`, `forge` and the
-GEMM, attention, MoE and reduction `schedule` commands. For example:
+The same artifact is accepted by `compile`, `optimize`, `forge`,
+[AutoOpt plan, init and mutate](commands.md#carry-a-target-into-a-tuning-session),
+[AutoLoop experiments](experiments.md#budget-a-physical-schedule)
+and the GEMM, attention, MoE and reduction `schedule` commands. The equivalent
+[MCP requests](mcp.md#send-a-physical-environment-with-a-request) carry
+the image as inline JSON in `constraints`. For example:
 
 ```sh
-proofline schedule gemm --constraints build/stock.json --m 256 --n 64 --k 1024 --dtype fp32 --json
-proofline schedule gemm --constraints build/small.json --m 256 --n 64 --k 1024 --dtype fp32 --json
+for target in stock small; do
+  proofline schedule gemm --constraints build/$target.json \
+    --m 256 --n 64 --k 1024 --dtype fp32 --inspect 32 32 32 4 --top-k 1 --json --z3
+done
 ```
 
-With the bundled GEMM policy both requests evaluate 2,016 candidates.
-The stock profile admits 1,783; the smaller per-block allowance admits
-337. The winning reduction panel shrinks from 128 to 64 elements. These
-are the scheduler's candidates, distinct from the fixed source emitter's
-family in the first table. `pl.optimize_module(..., gpu=target, depth="kernel")`
-uses the schedule domain for the corresponding captured product.
+| Standalone FP32 product, `--backend model` | Stock | 16 KiB |
+|---|---:|---:|
+| Admitted `(BM, BN, BK)` panels | 83 | 23 |
+| Nonempty stage sets | 8,291 | 4,506 |
+| Feasible schedules covered | 32,484 | 7,706 |
+| Scores computed for top 1 and alternatives | 6,252 | 1,349 |
+| `32 × 32 × 32`, four warps: legal stages | 1–28 | 1 |
+| Selected `BK`, Stream-K, `16 × 16` output and two warps | 512 | 64 |
+
+Why does this slice change? The analytical TMA template uses
+`(32 + 32) × 32 × 4 + 64 = 8,256` bytes per stage. Two stages cost
+16,512 bytes. The smaller device grants 16,384. The [generator](../cpp/src/kernels/gemm_family.hpp)
+computes the upper endpoint before considering pipeline settings. The
+reported counts cover the complete domain; the [selector](../cpp/src/kernels/gemm_selection.hpp)
+uses dominance to avoid scoring every point individually. The certificate
+answers the separate latency and occupancy question over all admitted points.
+
+For comparison, `--backend triton` charges the output exchange, full K
+fragment and actual pointer width; this yields 30,871 and 8,110 schedules.
+The same `32 × 32 × 32` slice costs 8,192 bytes per stage in this ABI,
+so two stages fit exactly on the second device. The overall winner is
+the same on both machines in this particular family: a smaller domain
+can still contain the original optimum.
+
+The explicit `--backend cuda` query is the [Forge scalar strip](forge.md#a-portable-cuda-product),
+with scalar seeds and all useful integer warp teams. It covers 761,394
+and 77,579 parameter tuples respectively, including multiple decompositions
+of a strip into panels. The counts measure parameter assignments in the
+requested family, not distinct binaries, empirical trials or algorithms
+inside a matrix library. A kernel that comes from the source compiler
+uses the launch family indicated in its own plan.
+
+To reproduce the earlier fixed-grid experiment, select `--policy gemm_legacy`
+on the model query. There the query itself names 2,016 combinations on
+each machine, of which 1,783 and 337 pass allocation. The default policy
+instead delegates tiling, warp teams, splits and stages to derivation.
+For a fully explicit analytical grid the historical recommendation
+heuristic omits oversized tiles. The certificate includes them: in this
+example `n_domain_attempted` is 2,184 for the legacy query on each device.
+The derived policies above cover the same parameter assignments for
+recommendation and certification.
 
 Each artifact describes **one target**. Fleet count, tariffs, transformation
 permissions, candidate catalogs, calibration fits and observations are
@@ -117,6 +166,85 @@ measurements, implementation version and model snapshot as well. A profile
 can explicitly override a price or a carveout on a single study. Read
 `physical_overrides` and the effective fields in `optimization.target`
 alongside the base `constraint_revision`.
+
+## Compile a wide row
+
+The [residual normalization model](../examples/physical_rows/model.py)
+binds its last axis from `x.shape[-1:]`. Compile that definition once.
+Then use [one change to the SM90 template](../examples/physical_rows/one-warp.toml)
+to constrain the warp team.
+
+```sh
+proofline source compile examples/physical_rows/model.py -o build/norm-ir.json
+proofline constraints --gpu h100 -o build/stock.json
+proofline --config examples/physical_rows/one-warp.toml constraints \
+  --gpu h100 -o build/one-warp.json
+for target in stock one-warp; do
+  proofline source optimize --from ir build/norm-ir.json \
+    --entry ResidualNorm --input x=4,16384:bf16 --input residual=4,16384:bf16 \
+    --input weight=16384:bf16 --constraints build/$target.json \
+    --semantics numerical --objective memory --backend triton --dispatch static \
+    --project-root examples/physical_rows --emit-source build/norm-$target-triton \
+    --instrument-dispatch --no-cuda-graphs -o build/norm-$target-triton.json
+done
+```
+
+Read `schedule.row` in the selected `fuse` launch:
+
+| BF16 `4 × 16384` | Stock H100 profile | One warp per CTA |
+|---|---:|---:|
+| Logical width | 16,384 | 16,384 |
+| `block` × `warps` | 16,384 × 8 | 2,048 × 1 |
+| Chunks per row per scan | 1 | 8 |
+| Input scans | 1 | 2 |
+| Inter-warp exchange | 32 B | 0 B |
+| Pointer traffic (`requested_bytes`) | 524,288 B | 786,432 B |
+| Modeled outer-memory traffic (`cost.bytes`) | 425,984 B | 491,520 B |
+
+Each CTA computes one row, preserving the original divisor, suffix and
+output shape. The one-warp launch first accumulates the squared residual
+sum across eight masked chunks. It then reads the inputs again and scales
+every output by that row's factor and the corresponding weight. The
+logical width governs addressing; the chunk governs live storage.
+Each extra scan reads both data inputs. The outer-memory quote accounts
+for a shared weight vector and partial cache reuse. It is a prediction
+rather than an observed hardware counter. For dynamic workloads, inspect
+`schedule.rows` for multiple observed widths and `buckets` for the rest
+of the dispatch intervals.
+
+The row report separates estimated live register pressure, the team's
+`register_grant` and the bounded `registers_for_residency`. For example,
+the stock estimate of 284 live words is inputs and intermediate values
+before compiler reuse, rematerialization or spilling. The hardware grants
+at most 255. The occupancy calculation uses the smaller value.
+
+In contrast, an [explicit standalone Forge query](forge.md#execute-a-split-row)
+can use several owners per row, write partial statistics to a workspace
+and issue a second grid. That protocol has a different physical domain
+from the single-launch fused source program.
+
+## Keep the machine, change the query
+
+The [low-bandwidth overlay](../examples/physical_rows/low-bandwidth.toml)
+changes one physical rate. Capture it once and vary only the temporary
+storage offered to the executable row solver:
+
+```sh
+proofline --config examples/physical_rows/low-bandwidth.toml constraints \
+  --gpu h100 -o build/slow.json
+for limit in 160 64 63 0; do
+  proofline schedule reduction --constraints build/slow.json \
+    --op rmsnorm --rows 4 --hidden 16384 --dtype bf16 --lowering triton \
+    --max-workspace-bytes "$limit" --top-k 1
+done
+```
+
+All four reports identify the same machine and the same workload. The
+target supplies 85,899,345,920 usable bytes. The caller offers a fraction
+of that capacity for a single kind of allocation. The winning schedules
+use 10, 4, 3 and 1 owners per row, respectively. A single owner stores the
+result directly. Check [the full domain and protocol](non-gemm.md#give-a-launch-a-workspace-budget)
+to see which additional cuts a larger offer admits.
 
 ## Use a pinned target from Python
 
@@ -130,6 +258,11 @@ from proofline.source import from_ir
 
 target: pl.ConstraintIR = pl.compile_constraints(config="examples/physical/target.toml")
 assert target == pl.load_constraints("build/small.json")
+assert target.capacity().shared_bytes == 16 * 1024
+schedule: dict[str, Any] = pl.solve_gemm_schedule(
+    256, 64, 1024, device=target, dtype="fp32", inspect=(32, 32, 32, 4)
+)
+assert schedule["domain"]["slice"]["stages"] == [1]
 assert target.evaluate_launch(threads=128, registers=32, shared_bytes=16384)["feasible"]
 assert target.evaluate_launch(threads=128, registers=32, shared_bytes=16385)["feasible"] is False
 model: dict[str, Any] = json.loads(Path("build/projection.json").read_bytes())
@@ -189,6 +322,14 @@ provenance and rental prices stay outside physical equality.
 Changing only a physical limit preserves definitions and link facts for
 the same input binding and recomputes dependent decisions.
 
+A live capture retains two precision identifiers. `trace_dtype` describes
+the concrete framework tensor, for example `torch.float32`. The format
+key, for example `fp32`, selects the stored layout and rate channel.
+User aliases belong to the target. Replacing the list of accepted names
+for FP32 with `["lab32"]` keeps the captured arithmetic and throughput
+intact, even if a worker gives the string `"float32"` a different meaning.
+See the [live and native replay](../tests/journeys/test_physical_environment.py).
+
 ## Check the generated program on a real device
 
 The [hardware replay](../benchmarks/physical_replay.py) is an optional
@@ -198,7 +339,8 @@ bindings. Run it from a checkout with the installed compiler:
 ```sh
 mkdir -p build
 proofline calibrate --measure --device cuda --n 4096 --out build/measured.json
-python benchmarks/physical_replay.py --gpu build/measured.json > build/replay.json
+python benchmarks/physical_replay.py --derived --gpu build/measured.json > build/replay.json
+python benchmarks/physical_replay.py --rows --gpu build/measured.json > build/rows.json
 ```
 
 The experiment serializes and reopens every target, publishes a model
@@ -213,16 +355,57 @@ card stays in its ordinary configuration.
 For the FP32 product above on an RTX 3070 Ti Laptop GPU (SM86, PyTorch
 2.11.0+cu128, Triton 3.6.0, seed 22127), the three runs gave:
 
-| Block allowance | Stages | Modeled panel bytes | Loaded kernel shared bytes | Registers per thread |
-|---:|---:|---:|---:|---:|
-| 99 KiB | 3 | 24,576 | 16,384 | 48 |
-| 16 KiB | 2 | 16,384 | 8,192 | 48 |
-| 8 KiB | 1 | 8,192 | 8,192 | 49 |
+| Block allowance | Tile M × N × K | Warps | Stages | Modeled panel bytes | Loaded kernel shared bytes | Registers per thread |
+|---:|---:|---:|---:|---:|---:|---:|
+| 99 KiB | 32 × 16 × 128 | 4 | 3 | 73,728 | 49,152 | 48 |
+| 16 KiB | 16 × 16 × 32 | 2 | 3 | 12,288 | 8,192 | 64 |
+| 8 KiB | 16 × 16 × 16 | 2 | 3 | 6,144 | 4,096 | 60 |
 
 The emitter fixes the schedule; the downstream compiler allocates the
 buffers. The extra tail cases cover FP32, FP16, BF16, both backends and
-transposed operands. Across 39 cases, 33 ran generated kernels whose
+transposed operands. Across 50 cases, 44 ran generated kernels whose
 observed resource demands fit the corresponding targets. Six multiversion
 calls with the left operand transposed used the reference layout path.
 The replay compares generated results with an FP64 product rounded to the
 output dtype and compares reference calls exactly with eager PyTorch.
+
+One CUDA example, FP32 `264 × 264 × 1536` with a 6 KiB per-block allowance,
+uses a `24 × 24` output and six warps. Its two panels cost
+`2 × 24 × 24 × 4 = 4,608` bytes. The per-block reservation adds 1,024
+bytes to the SM charge. The loaded function used 192
+threads, 4,608 bytes of static shared memory and 41 registers per thread.
+This tile is outside the earlier binary list and follows directly from
+the CUDA implementation's eight thread rows. A 32-wide square would
+require 8,192 bytes, so 24 is the largest multiple of eight that fits.
+
+The register cases constrain the backend as well as the planner. For
+example, a grant of 8,192 words per CTA permits at most 64 words per
+thread at 128 threads. The launcher passes the team-specific register
+limit to the backend. On the measured FP16 case this changed the loaded
+function from 96 to 64 registers/thread. The function also used 152
+local bytes/thread: tighter register ceilings can trade register use
+for local storage. Both quantities appear in the replay report.
+
+The `--rows` run uses a single saved program containing residual RMSNorm,
+LayerNorm and Softmax. Seven workload/limit combinations per operation
+and backend cover widths from 4,096 through 128,256, a late Softmax
+maximum and near-constant rows with a large offset. All 42 deployments
+on the measured SM86 device ran their generated kernels three times.
+For BF16 `4 × 16384` residual RMSNorm the measured profile led Triton
+to a 16,384-element block with eight warps and 32 B of shared storage.
+A 32-thread limit gave a 1,024-element block, sixteen chunks per scan
+and zero shared bytes. Both outputs matched the rounded FP64 reference
+exactly. With FP32 width 8,193 and a 2 KiB budget, actual shared storage
+was 32 B: matching the lane layout across the prefix and stores matters
+in addition to the size of the reduction exchange.
+
+The CUDA row implementation can also keep a logical row in dynamic
+shared memory. On this SM86 device, 16,384 FP32 values plus one partial
+per warp required `65,536 + 32 × 4 = 65,664` B, above the 48 KiB default.
+The [driver](../proofline/compiler/specialization/cuda_runtime.py) raises
+the allocation limit of the loaded function on demand. A larger grant
+survives narrower calls and prepared launches. When a deployment targets
+a smaller physical device than specified, guarded calls can use
+`reference:shared_memory`; a direct call reports the requested bytes
+and the actual device limit. The [concurrency example](../tests/source/test_streaming_launch.py)
+also shows how a streamed row can win even when the resident payload fits.

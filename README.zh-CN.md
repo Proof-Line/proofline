@@ -59,7 +59,7 @@ git apply --check --directory=examples build/static.patch
 打开 `build/optimized/source_ir/model.py`：[原来的调用方](examples/source_ir/model.py)把第一次矩阵乘法交给辅助函数，改写后直接计算 `x @ (self.up @ self.down)`。原工程保持原样。
 [把输入改为 8 行](docs/tensor-ir.md#when-doing-more-work-lowers-the-peak)，加上 `--objective memory` 优先降低额外显存峰值：多做 3.125% 的浮点运算，就能将中间张量从 8 KiB 缩至 1 KiB。改用 `--memory-budget 1KiB`，则在这份额度内优先提速。
 
-要[让同一模型适配不同硬件](docs/constraint-ir.md)，可以把物理环境单独编译。设备预设、TOML 配置和实测设备文件都生成**约束 IR（Constraint IR）**。下面的例子把每个线程块的共享内存上限调到 16 KiB，编译器将 Triton 流水线从三级调整为两级，模型的**语义 IR（Semantic IR）**保持原样。
+要[让同一模型适配不同硬件](docs/constraint-ir.md)，可以把物理环境单独编译。设备预设、TOML 配置和实测设备文件都生成**约束 IR（Constraint IR）**。下面的例子把每个线程块的共享内存上限从 227 KiB 调到 16 KiB。Triton 融合内核的可行配置从 3,875 种变成 196 种，选中的 K 维分块从 256 缩到 128，流水线从三级变为一级。模型的**语义 IR（Semantic IR）**保持原样。
 
 ```bash
 proofline source compile examples/physical/model.py -o build/projection.json
@@ -68,6 +68,15 @@ proofline source optimize --from ir build/projection.json --constraints build/ta
   --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
   --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
 ```
+
+也可以单独询问矩阵乘法：`32 × 32 × 32` 分块、4 个线程束（warp）能容纳几级流水线？[调度查询](docs/scheduling.md)同时给出这个分块的资源边界和整个候选域的首选方案。将 `--constraints build/target.json` 换成 `--gpu h100` 即可对比原始设备。
+
+```bash
+proofline schedule gemm --constraints build/target.json \
+  --m 256 --n 64 --k 1024 --dtype fp32 --inspect 32 32 32 4 --top-k 1
+```
+
+容量和速率的作用可以分开观察。对 [4 行宽向量的 RMSNorm](docs/non-gemm.md#separate-a-capacity-change-from-a-rate-change)，只改变带宽时，Triton 的可行调度仍有 1,688 种，首选从整行改成 10 路分片。只把每块的线程上限改成 32 时，可行调度则变为 627 种。还可以[用同一份模型分别编译](docs/constraint-ir.md#compile-a-wide-row)，观察融合内核每次处理多少个元素。
 
 - **文本生成**：`--decode-steps 16` 表示在提示词之后生成 16 个新词元（token），自动启用推理模式。可比较[重算前缀与单次请求内的键值缓存（KV cache）](docs/source-decode.md)，包括 [CUDA 图回放（CUDA Graph replay）](docs/decode-graph.md)。单次前向中还可按[末行需求](docs/row-demand.md)缩小最后一层的查询。
 - **显存取舍**：推理时可[分条处理图像](docs/source-spatial.md)，训练时用 `--training` 比较[激活重计算（activation recomputation）](docs/train-memory.md)方案。按[完整训练步实测峰值](docs/train-programs.md)选择时，预算也覆盖激活以外的分配。
@@ -249,7 +258,7 @@ Proofline 提供[面向任务的命令](docs/commands.md)，保留历史 `--mode
 | `proofline cluster <numbers\|train\|recommend-train\|serve\|reconcile>` | 千卡至万卡级集群延迟天梯（`numbers`，AI 集群版 Jeff Dean 延迟表）、四层 NVL72/Clos 训练有效吞吐与 DualPipe/DeepEP/慢节点/ETTR 及 Z3 核验（`train`、`recommend-train`）、PD 分离 KV 传输网/P99 排队/自适应循环深度推理（`serve`），以及 NCCL/Flight Recorder/训练与推理生产日志对账（`reconcile`），全系支持 `--html` | LLM 预设、HF `config.json`、Kineto/NCCL JSON、Flight Recorder 转储、CSV/JSONL 日志 |
 | `proofline discover <egraph\|expr\|einsum\|semiring\|fx\|recurrence-fx>` | 理论级算法发现与多级 I/O 下界引擎：DAG 感知张量 E-Graph 等价饱和（覆盖预设与任意自定义表达式 `egraph`/`expr`）+ FP16/BF16 条件数门禁、广义 Einsum 最优缩并树与精确有理数 Shearer/HBL 多级 I/O 下界、算术强度上限及可运行核合成（`einsum --out`）、半环结合律 / Blelloch 并行扫描 / Chunkwise SSD 对偶（`semiring`）、多消费者 PyTorch FX 自动改图（`fx`）与 FX 递推半环自动判定（`recurrence-fx`） | E-Graph 预设、自定义张量表达式、任意 Einsum 方程、递推规格或可追踪 PyTorch `nn.Module` |
 | `proofline forge <launch\|scaffold\|iterate>` | 计入启动开销的可执行 Kernel 合成与闭环改核引擎：对比 6 档启动模式（Eager Triton、C++ AOT、CUDA Graph、Hopper/Blackwell PDL、Grouped 单次启动、持久 Megakernel），输出经 AST 校验的 Triton/CUDA 可运行骨架与启动封装，并将 PTX/`ptxas`/SASS/NCU/数值门禁证据映射为优先级改核动作 | `gemm`、`attention`、`reduction`、`moe`、`fused_mlp`、`recurrent_megakernel` 与硬件/数值证据 |
-| `proofline autoopt <plan\|init\|propose\|record\|harness\|status\|export>` | 辅助自动算子优化引擎：串联理论算法发现、4 道零 GPU 硬门禁剪枝（AST、SMEM/寄存器 Occupancy、数值稳定性、Pareto 去重）、可执行 L2 清缓存配对实测 + FP32 数值门禁脚本、在线 LOO 残差校准、基于 `ptxas`/SASS/NCU/数值证据的实体改核与四态停止神谕 | 算子族（`gemm`/`attention`/`reduction`/`moe`/`fused_mlp`/`recurrent_megakernel`）、Einsum 方程、E-Graph 预设/表达式或递推规格 |
+| `proofline autoopt <plan\|init\|mutate\|propose\|next\|observe\|record\|harness\|status\|export>` | 辅助自动算子优化引擎：串联理论算法发现、4 道零 GPU 硬门禁剪枝（AST、SMEM/寄存器 Occupancy、数值稳定性、Pareto 去重）、可执行 L2 清缓存配对实测 + FP32 数值门禁脚本、在线 LOO 残差校准、基于 `ptxas`/SASS/NCU/数值证据的实体改核与四态停止神谕 | 算子族（`gemm`/`attention`/`reduction`/`moe`/`fused_mlp`/`recurrent_megakernel`）、Einsum 方程、E-Graph 预设/表达式或递推规格 |
 | `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、`--backward` 前反向联合 `dX`/`dW` 拆解与激活重计算、`--html` 交互报告、Mermaid 拓扑与成对 `torch.autograd.Function` 任务单 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
 | `proofline compile <target> --output DIR` | [可编辑 PyTorch 源码包与 Git 补丁](docs/source-export.md)、带守卫的 Triton/CUDA 变体、验证与基准脚本 | Python 源文件、模块工厂或 @配方 |
 | `proofline optimize <target> --input SHAPE` | 分层底层 GPU 优化规划器（`--depth graph\|kernel\|warp\|instruction`）：张量步长/16B 向量化与 32B Warp 合并、32-bank SMEM 填充与 CuTe XOR Swizzle、GEMM/1x1-Conv + Attention/归约调度搜索、跨核边界与持久 Megakernel 分析（`P0..P4`）、寄存器悬崖 Occupancy、`--html` 交互图表、`--z3`、`--emit-triton`，以及 `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` 对账 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |

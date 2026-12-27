@@ -27,11 +27,13 @@ region, a plan with its assumptions, or executable code.
 Model → Semantic IR S                  Environment → Constraint IR Φ
   observable computation                 resources and physical limits
             │                                          │
-            └───── candidate demand ↔ machine supply ──┘
-                                  │
-Query ── scope, choices, goal ────┤
-                                  ▼
-                       answer with its scope
+            └──────┐                          ┌────────┘
+                   ▼                          ▼
+             bind a lowering  ←── invert physical allocation
+                   │
+Query ── scope ──► generate correlated parameter ranges
+                   │
+Query ── goal ───► select, explain or emit one witness
 ```
 
 **What counts as a physical constraint?** A block can use at most the
@@ -78,12 +80,36 @@ tighten that limit. Check registers, instruction support and residency
 too. [CUTLASS's buffering example](https://docs.nvidia.com/cutlass/4.3.3/media/docs/cpp/efficient_gemm.html)
 illustrates why a larger allocation can pay off in overlap.
 
-For a declared candidate family $G$, the physical search domain is
+Write $G$ for an implementation **rule**, such as a staged matrix
+product with binary indexing, or a CUDA block whose threads own
+rectangular pieces of an accumulator. The physical search domain is
 
 $$
 F_G(S,\Phi)=\{p\in G:\ p\text{ preserves }S
 \;\land\;p\text{ fits }\Phi\}.
 $$
+
+The equation defines membership. To **construct** the domain, solve
+each resource equation for the still-open parameters. For example, let
+$H$ be the per-CTA user byte budget after reservation and allocation
+rounding. The two-panel template above gives successive bounds
+
+$$
+b_m \le \left\lfloor\frac{H}{2 b_{k,\min}}\right\rfloor-b_{n,\min},
+\quad b_n \le \left\lfloor\frac{H}{2 b_{k,\min}}\right\rfloor-b_m,
+\quad b_k \le \left\lfloor\frac{H}{2(b_m+b_n)}\right\rfloor,
+\quad s \le \left\lfloor\frac{H}{2b_k(b_m+b_n)}\right\rfloor .
+$$
+
+The [product-space generator](../cpp/include/proofline/kernels/product_space.hpp)
+also accounts for different input widths, layout exchanges and tensor
+memory. A selected warp team induces its own register ceiling. A Split-K
+choice induces its own number of useful stages and its own output workspace.
+These dependencies explain why a list of independent per-axis maxima
+loses information. The operation supplies useful work, the lowering
+supplies ownership and allocation rules, and the machine supplies the
+limits. A catalog preset, a TOML override and a detached snapshot with
+the same physical values induce the same domain.
 
 A latency query minimizes predicted time over members of $F_G$ that
 also satisfy its requirements. A fit query checks membership. An inverse
@@ -92,16 +118,34 @@ for a chosen schedule. A compiler must retain the implementation that
 witnesses the answer: the time of one tile and the footprint of another
 cannot jointly justify an emitted kernel.
 
+Capacity and rate can produce different answers to different questions.
+For [BF16 RMSNorm on four wide rows](non-gemm.md#separate-a-capacity-change-from-a-rate-change),
+lowering off-chip bandwidth leaves all 1,688 Triton schedules feasible
+but changes the preferred number of owners per row from one to ten.
+Lowering the block limit to 32 threads instead leaves 627 schedules.
+The [source compiler](constraint-ir.md#compile-a-wide-row) has a second
+way to handle long rows: one team loops over a bounded resident tile.
+Its tile size can change while the axis normalized by the model stays fixed.
+
+Now hold **both** IRs fixed. Ask the same Triton row question on the
+1 TB/s machine, this time with `--max-workspace-bytes 64`. One FP32
+partial for each of four rows costs 16 bytes per shard. The planner
+generates up to four owners per row and selects four, even with
+`--top-k 1`. The [same question at 63 bytes](non-gemm.md#give-a-launch-a-workspace-budget)
+selects three. This changes the search, not the physical revision.
+
 ### Read a schedule report
 
 ```sh
-proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu h100 --top-k 1 --json
-proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu a100 --top-k 1 --json
+proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu h100 --inspect 64 128 32 8
+proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu a100 --inspect 64 128 32 8
 ```
 
-Compare `n_candidates_evaluated`, `n_feasible`, `rejection_histogram`
-and then `best_schedule`. Target capabilities can change enumeration
-itself. Resource checks remove candidates; policy ranks the survivors.
+Inspect the storage, register and useful-work bounds first. The slice
+answers a local question while the planner still ranks the whole domain.
+With `--json`, compare `domain.panels`, `domain.windows` and `n_feasible`.
+`domain.priced` counts the actual scores needed after exact dominance.
+An explicit policy can still request a historical grid and its rejection log.
 The winner is scoped to the [search policy](scheduling.md), target and
 cost model. Actual kernel time requires [measurement](experiments.md).
 
@@ -121,9 +165,10 @@ with its own format and ISA tables. Its revision identifies one device;
 fleet placement and tariffs belong to deployment.
 
 [Physical planning](physical-planning.md) relates demand to supply.
-For example, [launch fitting](../cpp/src/transformation/launch_fit.cpp)
-binds a matrix panel, pipeline depth and legal warp teams to the kernel
-program. The [cost model](machine-plan.md), runtime guards and emitted
+For example, [launch construction](../cpp/src/transformation/launch_fit.cpp)
+generates the legal panels for the semantic workload and chooses a
+joint column width, reduction depth, stage count and row dispatch table.
+The [cost model](machine-plan.md), runtime guards and emitted
 code consume that choice. For a schedule query, [`GemmTarget`](../cpp/include/proofline/kernels/gemm_search.hpp)
 projects the same environment for one precision. `GemmPolicy` describes
 search and scoring; `GemmRequest` binds the workload and options;

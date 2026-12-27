@@ -1,10 +1,14 @@
 # Choosing an implementation for a machine
 
-The [source compiler](source-ir.md) records tensor definitions once. A
-deployment query supplies a [target and objective](../cpp/include/proofline/transformation/machine_plan.hpp).
-Choosing a different target, hint, or measurement changes the executable
-plan, not function identity. Reassociation needs `algebraic` or `numerical`
-semantics; the choice of machine does not grant that permission.
+The [source compiler](source-ir.md) records tensor definitions once in
+Semantic IR. A [Constraint IR](constraint-ir.md) describes the physical
+environment: hardware capacities, instruction shapes and rates. A preset,
+a TOML overlay and a saved snapshot all supply that same input. The
+deployment query asks which implementation to use under an objective,
+with optional measurements or hints. Changing these inputs changes the
+[executable plan](../cpp/include/proofline/transformation/machine_plan.hpp)
+while preserving function identity. The permission to reassociate comes
+from `algebraic` or `numerical` semantics, independently of machine speed.
 
 ## Read a decision
 
@@ -175,18 +179,84 @@ For related approaches to reifying only unresolved shape facts at runtime,
 see [MLIR shape inference](https://mlir.llvm.org/docs/ShapeInference/)
 and [DISC](https://arxiv.org/abs/2103.05288).
 
-The [GEMM model](../cpp/src/transformation/machine_gemm.cpp) specializes
-Proofline's schedule catalog and occupancy rules once per chain. A candidate
-tile pays for whole output blocks, whole waves of SMs, and padded K panels.
-The L2 bound sees every requested panel; the HBM model credits reuse up to
-the fast-memory I/O bound. A small grid can leave both the machine and
-its memory pipeline underfilled. Splitting a long reduction buys more blocks
-at the cost of partial-result storage, a reduction and another launch.
-The library estimate takes the fastest legal schedule. An emitted custom
-kernel is instead charged for its actual tile, warps, pipeline depth and
-arithmetic path. Vendor kernel choice and allocator rounding remain empirical;
-the model is a ranking estimate rather than a prediction of a specific
-library implementation.
+### How a physical environment changes the best tree
+
+For `(x @ a) @ b`, comparing FLOPs alone favors the left tree below.
+The right tree moves less data. Bind the **same Semantic IR** twice and
+change only the device's memory bandwidth:
+
+```python
+from proofline import compile_constraints
+from proofline.source import from_ir, from_spec
+
+model = from_spec({
+    "name": "chain",
+    "inputs": {"x": [4096, 128], "a": [128, 64], "b": [64, 128]},
+    "nodes": [
+        {"name": "y", "op": "matmul", "inputs": ["x", "a"]},
+        {"name": "z", "op": "matmul", "inputs": ["y", "b"]},
+    ],
+    "outputs": ["z"],
+})
+for config in ({}, {"catalogs": {"devices": {"h100": {"BW": 1e12}}}}):
+    device = compile_constraints("h100", config=config)
+    plan = from_ir(model, constraints=device, stage="optimize", dtype="fp32",
+                   semantics="algebraic", backend="torch")
+    decision = plan["optimization"]["functions"][0]["decisions"][0]
+    print(device.revision(), decision["selected"])
+```
+
+With the shipped presets and the legacy cost model, the estimates are:
+
+| Tree | Useful FLOPs | Main-memory bytes | H100 (µs) | H100 with 1 TB/s (µs) |
+|---|---:|---:|---:|---:|
+| `(x @ a) @ b` | 134,217,728 | 6,356,992 | **4.273** | 8.357 |
+| `x @ (a @ b)` | 136,314,880 | 4,390,912 | 4.458 | **6.520** |
+
+The 1 TB/s device is hypothetical. Its best tree spends 2,097,152 more
+FLOPs to save 1,966,080 bytes. The second tree appears as `alternate`
+when both the arithmetic and the machine prefer the original, and as
+`tiled` when it wins on the machine. The two revisions identify the
+[physical inputs](constraint-ir.md); the algebraic permission and
+latency objective belong to the query.
+
+### What the matrix price covers
+
+The [library estimator](../cpp/src/transformation/machine_space.cpp)
+derives a family of tiles from the local arithmetic instruction, vector
+width, warp and storage limits. The [shared panel solver](../cpp/include/proofline/kernels/product_space.hpp)
+bounds each edge conditional on the others. For each panel, the allocator
+determines which teams fit and how many buffered stages can coexist with
+each resident block count. The planner stores these intervals and clips
+them to the reduction length of each actual product. A fully specified
+launch still pays for every allocated stage, including on a short tail.
+
+The [price](../cpp/src/transformation/machine_gemm.cpp) charges whole
+output blocks, whole waves of SMs and padded K panels. L2 sees every
+requested panel; the main-memory estimate accounts for reuse using the
+[integer I/O segment bound](../cpp/src/performance/graph.cpp). A short
+grid can leave both the machine and its memory pipeline underfilled.
+For panel depth `BK`, up to `ceil(K / BK)` partitions can each own work.
+Split-K adds a reduction, another launch and a workspace for partial sums.
+Known device-local capacity bounds this workspace. The user's memory
+budget separately compares the resulting plans' live peaks.
+For a [standalone launch study](scheduling.md#a-byte-boundary-for-split-k),
+`--max-workspace-bytes` instead limits the partial buffer before ranking.
+Each kernel report carries `workspace_bytes` and `shared_bytes` in the
+units used by the allocator. A module's `peak_schedule_workspace_bytes`
+measures the largest selected launch workspace; `representative_shared_bytes`
+describes the block used for its occupancy curve. Each quantity is local
+to its scope. The graph's peak also depends on which intermediate values
+are live simultaneously.
+
+A library call gets the best modeled price in this family. The actual
+vendor algorithm remains an empirical question. An emitted kernel is
+charged for **its own** arithmetic path, tile dimensions, warp team,
+pipeline and storage layout. Its price includes the cost of filling the
+pipeline and waiting to reuse a live panel. The
+[adaptive exporter](../cpp/src/transformation/machine_dispatch.cpp)
+embeds the library intervals and physical rates so the published Python
+module can decide a new shape without invoking the compiler.
 
 This distinction also matters for [graph fusion](graph-fusion.md).
 Recomputing a cheap producer inside several consumers can eliminate a
@@ -286,7 +356,7 @@ projection pack leaves 1,188 bytes, so the portfolio instead uses the
 [joint export test](../tests/source/test_machine.py) also exercises this
 change across a helper call when the original won locally.
 
-## Observed behavior (2026-12-23)
+## Historical device measurements (2026-12-23)
 
 Run [the CUDA experiment](../benchmarks/community/hardware.py) with
 `python -m benchmarks.community.hardware`. Each arm is an independently
@@ -295,7 +365,9 @@ exported Python project. The run on the source-optimizer working tree over
 2.11.0+cu128, Triton 3.6.0, FP32 with TF32 disabled. Timings below are
 calibration medians from 72–80 randomized rounds, eight calls per captured
 graph. Extra allocation is sampled separately in eager execution. These are
-diagnostic shapes, not a population-wide speedup estimate.
+diagnostic shapes, not a population-wide speedup estimate. The labels
+below refer to that revision's candidate set. The current hardware-derived
+domain can choose a different order for the same dimensions.
 
 | Dimensions | Choice | µs | Temporary bytes |
 |---|---|---:|---:|
