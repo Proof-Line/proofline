@@ -43,10 +43,9 @@ fx_vector_launch(
     if (nvidia && limits.supported && kind != KernelFamily::Pointwise) {
         const auto grant =
             target.register_capacity(warps, 1, requested.value_or(occupancy::unbounded_registers));
-        // Retain a vector of FP32 values per lane after reserving the
-        // scalar working set. Streaming across binary chunks avoids local
-        // memory traffic under a tight grant; this is a cost choice, not
-        // an ISA restriction. See .team/schedule.md for the crossover.
+        // Budget one FP32 intermediate per remaining register per lane.
+        // Smaller power-of-two chunks trade extra scans for fewer spills
+        // while keeping the same warp team and register grant.
         if (grant >= cuda_register_floor) {
             const auto serial = std::max<occupancy::Count>(1, grant - cuda_register_floor);
             const auto width = static_cast<std::uint64_t>(serial * limits.warp_size * warps);
