@@ -59,6 +59,16 @@ git apply --check --directory=examples build/static.patch
 打开 `build/optimized/source_ir/model.py`：[原来的调用方](examples/source_ir/model.py)把第一次矩阵乘法交给辅助函数，改写后直接计算 `x @ (self.up @ self.down)`。原工程保持原样。
 [把输入改为 8 行](docs/tensor-ir.md#when-doing-more-work-lowers-the-peak)，加上 `--objective memory` 优先降低额外显存峰值：多做 3.125% 的浮点运算，就能将中间张量从 8 KiB 缩至 1 KiB。改用 `--memory-budget 1KiB`，则在这份额度内优先提速。
 
+要[让同一模型适配不同硬件](docs/constraint-ir.md)，可以把物理环境单独编译。设备预设、TOML 配置和实测设备文件都生成**约束 IR（Constraint IR）**。下面的例子把每个线程块的共享内存上限调到 16 KiB，编译器将 Triton 流水线从三级调整为两级，模型的**语义 IR（Semantic IR）**保持原样。
+
+```bash
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline --config examples/physical/target.toml constraints -o build/target.json
+proofline source optimize --from ir build/projection.json --constraints build/target.json \
+  --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
+  --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
+```
+
 - **文本生成**：`--decode-steps 16` 表示在提示词之后生成 16 个新词元（token），自动启用推理模式。可比较[重算前缀与单次请求内的键值缓存（KV cache）](docs/source-decode.md)，包括 [CUDA 图回放（CUDA Graph replay）](docs/decode-graph.md)。单次前向中还可按[末行需求](docs/row-demand.md)缩小最后一层的查询。
 - **显存取舍**：推理时可[分条处理图像](docs/source-spatial.md)，训练时用 `--training` 比较[激活重计算（activation recomputation）](docs/train-memory.md)方案。按[完整训练步实测峰值](docs/train-programs.md)选择时，预算也覆盖激活以外的分配。
 - **反复比较**：用 [`SourceSession`](docs/source-incremental.md) 复用同一工程的解析结果，切换硬件与优化目标。
@@ -222,11 +232,12 @@ print(round(report["W_GFLOP"], 1))
 
 ## 命令入口与多格式前端
 
-Proofline 提供 24 个[任务命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
+Proofline 提供[面向任务的命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
 | `proofline config <show\|validate>` | 显示生效值及字段来源，或校验整份配置 | TOML、JSON、当前配置 |
+| `proofline constraints` | 查看或保存编译和调度所用的[物理环境](docs/constraint-ir.md) | 设备选择器、实测 JSON、已保存的约束 IR |
 | `proofline solve [program]` | 编译公式、遍历候选、输出可行方案的帕累托前沿（Pareto frontier） | [资源与阶段组成的程序](docs/program.md) |
 | `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | 提取模型类及源码位置，跨文件链接、分析计算量、变换张量中间表示（IR）并[导出工程或补丁](docs/source-deployment.md) | [Python 文件、模型规格、运行时轨迹、已保存的 IR](docs/source-ir.md) |
 | `proofline pareto` | 比较不同精度配方的代价与误差 | [算子与混合精度规划](docs/precision.md) |

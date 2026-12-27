@@ -16,7 +16,9 @@ minimum latency, or the smallest machine that can run a particular plan.
 | Environment · **Constraint IR** $\Phi$ | Physical resources and the rules governing their use: capabilities, capacities, allocation units, topology, sharing, rates and timing under stated conditions. | Asking for a different objective preserves the machine and its revision. |
 | **Query** $Q$ | What to return, for which workloads, with which choices, observations, requirements, objective and evidence standard. | Repeating a query on another machine preserves the meaning of success. |
 
-Write this as $A=Q(S,\Phi)$. These are architectural roles. A study binds
+Write this as $A=Q(S,\Phi)$. The command and its options can express the
+query directly. [Compile both inputs once and change only the machine](constraint-ir.md)
+to see which launch parameters change. A study binds
 the inputs it needs, from a single shape and target to a family of machines
 with a free bandwidth parameter. A query can return a number, a feasible
 region, a plan with its assumptions, or executable code.
@@ -105,20 +107,27 @@ cost model. Actual kernel time requires [measurement](experiments.md).
 
 ## Where the two IRs live
 
-The IRs describe two independent kinds of knowledge. The implementation
-uses several typed views of each:
+| Role | Compiler input | Saved form |
+|---|---|---|
+| Model | [`source::Image.program`](../cpp/include/proofline/application/source.hpp) holds the existing [`semantics::Program`](../cpp/include/proofline/semantics/semantic_program.hpp). | `proofline source compile` → `proofline.source.v1` |
+| Physical environment | [`resources::ConstraintIR`](../cpp/include/proofline/resources/constraints.hpp) binds the resolved profile, architecture, allocation limits, format layouts and aliases. | `proofline constraints` → `proofline.constraints.v1` |
+| Query | `source optimize`, `Engine::compile` or a scheduling request supplies the workload, choices and goal. | Command arguments or a typed API call |
 
-- [Semantic definitions](source-ir.md) preserve calls and effects.
-  [Tensor SSA](tensor-ir.md) exposes the computation for transformation.
-  Both views describe the model. A source location helps install a choice.
-- [Resource profiles and effective architectures](hardware.md) describe
-  supply and instruction eligibility. [GemmTarget](../cpp/include/proofline/kernels/gemm_search.hpp)
-  projects those facts for one precision. The same header separates
-  `GemmPolicy` (search and scoring), `GemmRequest` (this workload and
-  options) and `GemmConstraints` (acceptance criteria).
-- [Physical planning](physical-planning.md) relates each candidate's
-  demand to the environment. The [cost model](machine-plan.md) derives
-  estimates. The query selects a result and determines its scope.
+The [source frontend](source-ir.md) links definitions and projects them
+to [tensor SSA](tensor-ir.md) for transformation. The hardware frontend
+resolves presets, [configuration overlays](configuration.md) and measured
+device files before the compiler sees them. A saved environment reopens
+with its own format and ISA tables. Its revision identifies one device;
+fleet placement and tariffs belong to deployment.
+
+[Physical planning](physical-planning.md) relates demand to supply.
+For example, [launch fitting](../cpp/src/transformation/launch_fit.cpp)
+binds a matrix panel, pipeline depth and legal warp teams to the kernel
+program. The [cost model](machine-plan.md), runtime guards and emitted
+code consume that choice. For a schedule query, [`GemmTarget`](../cpp/include/proofline/kernels/gemm_search.hpp)
+projects the same environment for one precision. `GemmPolicy` describes
+search and scoring; `GemmRequest` binds the workload and options;
+`GemmConstraints` expresses query acceptance criteria.
 
 A binding identifies the resource instance, scope and revision against
 which demand is checked. Two transfers on the same link share capacity;
@@ -251,7 +260,7 @@ between published contexts and keep command dependencies out of the host.
 | Context | Authoritative result | Where to change a rule |
 |---|---|---|
 | S · [semantics](../cpp/src/semantics/components.cmake) | Region and memory effects | [Access](../cpp/include/proofline/semantics/access.hpp), [region](../cpp/include/proofline/semantics/region.hpp) |
-| R · [resources](../cpp/src/resources/components.cmake) | Versioned physical rates, capacity and ISA | [Profile](../cpp/include/proofline/resources/profile.hpp), [capabilities](../cpp/include/proofline/resources/capability.hpp) |
+| R · [resources](../cpp/src/resources/components.cmake) | Versioned physical rates, capacity and ISA | [Constraint IR](../cpp/include/proofline/resources/constraints.hpp), [profile](../cpp/include/proofline/resources/profile.hpp), [capabilities](../cpp/include/proofline/resources/capability.hpp) |
 | C · [performance](../cpp/src/performance/components.cmake) | Scoped estimate, comparison or resource study | [Analysis](../cpp/include/proofline/performance/analysis.hpp), [comparison](../cpp/include/proofline/performance/comparison.hpp), [resource study](../cpp/include/proofline/performance/resource_study.hpp) |
 | T · [transformation](../cpp/src/transformation/components.cmake) | Legal replacements, partition and portfolio | [Rewrites](../cpp/include/proofline/transformation/rewrites.hpp), [selection](../cpp/include/proofline/transformation/selection.hpp), [specialization](../cpp/include/proofline/transformation/specialization.hpp) |
 | K · [kernels](../cpp/src/kernels/components.cmake) | Feasible schedules, launch domains and code | [GEMM](../cpp/include/proofline/kernels/gemm_search.hpp), [emission](../cpp/include/proofline/kernels/emission.hpp), [trial session](../cpp/include/proofline/kernels/tuning.hpp) |
@@ -320,7 +329,8 @@ editable configuration for later use, prefer `proofline config show --json`.
 | `Expression` | Immutable tape; reuse across values with the same ordered variable layout. |
 | `CompiledProgram` | Captures machines, expressions and policies; `solve` accepts fresh values or axes for the declared inputs. |
 | `CompiledDAG` | Compiles a graph snapshot once for reuse across rates and phases. Rebuild if a shape or graph assumption changes. |
-| `Engine` | Configuration and selected machine for a study. A new engine or explicit target rereads the selector. |
+| `ConstraintIR` | One immutable physical environment. Reuse across models, workloads and policies. Recompile the device inputs to adopt changed facts. |
+| `Engine` | Configuration and selected machine for a study. An explicit selector resolves afresh; passing an IR pins its physical facts. |
 | `CapturedProgram` | One source and path snapshot, bound to the live model. Recapture after a source or input-contract change. |
 | `SourcePlan` | Fixed decisions and generated code, live weights. Model instances own their buffers and optimizer state. |
 | `source::Image` | Owns typed definitions, source maps and extracted class text. Its wire form can be reopened or linked after the author files are gone. |

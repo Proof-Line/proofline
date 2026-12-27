@@ -238,6 +238,27 @@ work, first-token, per-token and total latency estimates, VRAM and fit status
 matched (float tolerance `1e-9` absolute and relative). This measures
 startup and report generation, not GPU inference throughput.
 
+## Resolve a physical environment
+
+```sh
+proofline constraints --gpu h100
+proofline --config examples/physical/target.toml constraints -o build/target.json
+proofline constraints --constraints build/target.json --json
+```
+
+`--gpu` takes a preset, configured device or measured JSON file. Omit it
+to use `defaults.analysis.gpu`. The text view shows effective limits;
+`-o` saves the complete [Constraint IR](constraint-ir.md). Use
+`--constraints FILE` in place of `--gpu DEVICE` with `source optimize`,
+`compile`, `optimize`, `forge` and `schedule`. Both inputs select a single device.
+
+`forge scaffold` reports `status=unplaced`, the physical revision and
+rejection counts when the requested schedule domain is empty. A report-only
+query succeeds. Requesting `--out FILE` in this case returns exit code 1
+and keeps any previous file intact. A scheduled result writes the starter
+and reports the base estimates. Explicit Python `config_overrides` produce
+an editable `override` with the scope of any available estimate identified.
+
 ## Extract and transform without a framework runtime
 
 `proofline source` takes files and directories rather than factory selectors.
@@ -273,13 +294,18 @@ override of a typed spec, trace or saved IR retains the declared element
 type, device and layout. Bind `--input lengths=B:int64@cpu` alone to keep
 sequence lengths on the host while leaving activation placement open.
 
-The compiler can run on a different machine. `--gpu` and `--profile`
-optionally price the candidates; specifying a GPU to model does not move
-inputs. With no hardware rates, the default `auto`/`multiversion` export
+The compiler can run on a different machine. A physical target constrains
+launches and prices the candidates; input placement stays independent.
+`source optimize` prefers an explicit `--gpu` or `--constraints`, then the
+`gpu` key in `--profile`, a [complete device in that profile](constraint-ir.md#frontends-scopes-and-replay),
+then an explicit `defaults.analysis.gpu` overlay. Otherwise planning remains
+target-open. With no hardware rates, the default `auto`/`multiversion` export
 uses graph structure for eligible optimizations and keeps a portable
 execution path. `--semantics exact` remains the default. Inspect
 `optimization.target` for the resolved `dtype`, `placement` and
-`device_policy`. A profile's measured `format_rates` accepts a mapping or
+`device_policy`. A bound target also reports its `constraint_revision`,
+`limits` and any `physical_overrides` supplied by the profile. A profile's
+measured `format_rates` accepts a mapping or
 an array of pairs. `fp16`, `half`, `float16` and `torch.float16` identify
 the same arithmetic rate. For integer-only inputs, e.g. token IDs,
 `--member Table.weight=256,64:bf16` supplies the arithmetic format. Older

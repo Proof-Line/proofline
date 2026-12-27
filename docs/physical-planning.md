@@ -15,6 +15,10 @@ the requested objective. A source edit additionally needs a valid binding
 to the original invocation. With only structural facts, report work and
 traffic savings and leave target-specific timing open.
 
+The [retargeting walkthrough](constraint-ir.md) follows the two saved
+inputs to the actual launch. It changes one per-block limit and examines
+the Triton pipeline depth, estimated panel storage and adjustment reason.
+
 ## What survives without a checkout?
 
 An application can retain the original definitions, query them on several
@@ -50,6 +54,7 @@ files it can restore missing declaration facts at the frontend boundary.
 | Question | Native owner | Inspect in a report |
 |---|---|---|
 | What does the framework observe? | [Semantic program](../cpp/include/proofline/semantics/semantic_program.hpp) and [linker](../cpp/include/proofline/semantics/linkage.hpp) | `program`, `linkage.calls`, `linkage.functions` |
+| Which physical rules apply? | [Constraint IR](../cpp/include/proofline/resources/constraints.hpp) and [target projection](../cpp/src/transformation/machine_plan.cpp) | `optimization.target`: `constraint_revision`, `limits`, effective rates and explicit overlays |
 | Which math, inputs, state and intermediate values are available? | [Computation](../cpp/include/proofline/semantics/computation.hpp) and [tensor SSA](../cpp/include/proofline/transformation/tensor_ir.hpp) | `optimization.functions[].blocks`, `computation`, `patterns` |
 | What can implement the same observable exits? | [Physical planner](../cpp/include/proofline/transformation/graph_fusion.hpp) | `gpu_choices`: IDs, members, exits, library steps, launches, estimates and decision |
 | What changes across operators, functions or requests? | [Workload plans](../cpp/include/proofline/transformation/deployment_analysis.hpp) | `optimization.{product,weight,row,decode,spatial,training}_choices` |

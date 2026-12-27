@@ -116,8 +116,11 @@ The [target policy](../cpp/src/transformation/deployment_policy.cpp) separates
 three questions. The **compiler host** needs the installed native compiler
 and Python parser. The **placement** describes where program inputs live,
 such as `--input x=32,64:fp32@cpu` or `--input x=32,64:fp32@cuda:1`. The
-**price model** describes how much work costs there; a preset (`--gpu`),
-custom rates, memory limits or measured alternatives can supply evidence.
+**physical environment** (`--gpu` or `--constraints`) determines which
+launches fit and supplies rates for the price model. A site measurement
+can change the ranking among feasible implementations. The
+[two-IR example](constraint-ir.md) shows a smaller block allowance
+changing the generated code while placement and prices stay fixed.
 These settings also apply to [saved IR and other frontends](source-ir.md#other-frontends).
 
 For `return torch.relu(x + y)`, a default request can plan and publish

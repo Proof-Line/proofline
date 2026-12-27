@@ -8,6 +8,8 @@ to save the original definitions or `source optimize` to [export an edited
 project and a Git patch](source-deployment.md) directly from source locations.
 The established [`proofline compile`](source-export.md) takes a live model
 or factory and packages its own replay and validation tools.
+To change launch geometry while preserving the original definitions, bind a
+[separately compiled physical environment](constraint-ir.md) at `source optimize`.
 The [source refinement guide](source-refinement.md) shows how a branch
 narrows a tensor at one read and how that differs from a workload binding.
 

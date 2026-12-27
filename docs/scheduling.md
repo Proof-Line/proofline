@@ -71,15 +71,24 @@ The GEMM certificate reads the same problem, family policy and register cap, wit
 
 ## Kernel contracts
 
+The four direct schedule commands accept `--gpu DEVICE` or
+`--constraints FILE`. Their Python counterparts take the same resolved
+value as `device=proofline.load_constraints(path)`. Compare
+`constraint_revision` to confirm the same [physical environment](constraint-ir.md)
+was used. Policy, dimensions, objective and the caller's register cap
+can change independently of this revision.
+
 [GemmPlanner](../cpp/include/proofline/kernels/gemm_search.hpp) prepares a
 typed target, search policy and bank policy once per hardware/precision
 combination. [The Python adapter](../proofline/scheduling/gemm_domain.py)
-projects the resolved capability profile and scoped catalog; it retains
+projects the Constraint IR and scoped search policy; it retains
 report labels and the exact device snapshot. The native planner owns
 instruction alignment, shared-memory permutation and bank audits, legal
 launch strategies, masked tile retention and reference tiles. A request
 binds dimensions, register budget, allowed decompositions and selection
-mode. The same planner supplies both code generation and the user API.
+mode. FX code generation uses the same planner with the grid and
+epilogue geometry its emitter implements. A general schedule request
+can additionally explore Split-K and persistent strategies.
 Search returns a typed ranking and optional dominance witness, so the emitter
 can inspect a tile directly without rendering a report. The [binding](../cpp/python/kernels/gemm_search.cpp)
 releases the GIL during preparation and batch search.
@@ -99,7 +108,7 @@ time. A single planner can be shared across independent shapes and threads.
 #include <proofline/kernels/kernel_catalog.hpp>
 
 int main() {
-    const auto& target = proofline::resources::builtin_target("h100");
+    const proofline::resources::ConstraintIR target = proofline::resources::builtin_constraints("h100");
     const auto planner = proofline::kernels::builtin_gemm(target, "bf16");
     const proofline::kernels::GemmRequest work{
         .m = 192, .n = 2304, .k = 5120, .batch = 1, .max_registers = 255, .top_k = 3
@@ -109,6 +118,11 @@ int main() {
     return execution.ranking.selected && launch.recommended().wall_us > 0 ? 0 : 1;
 }
 ```
+
+Pass the same `ConstraintIR` to `builtin_attention`, `builtin_moe`,
+`search_moe`, `builtin_reduction` or `schedule_reduction` to keep a custom
+ISA and allocation limits. The `ResourceProfile` overloads use the
+installed architecture templates and format aliases.
 
 `execution.ranking.candidates` lists the shortlist followed by representatives
 of alternative strategies. An empty set indicates that the declared domain has

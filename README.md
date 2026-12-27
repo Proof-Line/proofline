@@ -75,6 +75,20 @@ and add `--objective memory`: 3.125% more arithmetic shrinks the intermediate
 from 8 KiB to 1 KiB. Use `--memory-budget 1KiB` instead to favor speed within
 that allowance.
 
+To [retarget a saved model](docs/constraint-ir.md), compile the physical
+environment separately. A preset, a TOML overlay and a measured device
+file all produce the same kind of **Constraint IR**. In this example,
+lowering the per-block limit to 16 KiB changes the emitted Triton
+pipeline from three stages to two. The **Semantic IR** stays the same.
+
+```bash
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline --config examples/physical/target.toml constraints -o build/target.json
+proofline source optimize --from ir build/projection.json --constraints build/target.json \
+  --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
+  --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
+```
+
 - **Generation:** `--decode-steps 16` prices 16 new tokens after the prompt
   and implies inference. Compare [prefix replay and request-local K/V](docs/source-decode.md),
   including [CUDA graph replay](docs/decode-graph.md). Within one forward,
@@ -258,11 +272,12 @@ print(round(report["W_GFLOP"], 1))
 
 ## Task Commands & Frontends
 
-Proofline provides 24 [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
+Proofline provides [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
 
 | Command | Purpose | Supported Targets |
 | --- | --- | --- |
 | `proofline config <show\|validate>` | Inspect an effective field and its origin, or check a complete configuration | TOML, JSON, current configuration |
+| `proofline constraints` | Inspect or save a [physical environment](docs/constraint-ir.md) for compilation and scheduling | Device selector, measured JSON, saved Constraint IR |
 | `proofline solve [program]` | Compile, sweep inputs and report the feasible Pareto frontier | [Resource programs](docs/program.md) |
 | `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | Extract model classes with locations, link definitions, analyze work, optimize tensor SSA and [export a project or patch](docs/source-deployment.md) | [Python files, named model specs, traces and saved IR](docs/source-ir.md) |
 | `proofline pareto` | Compare cost and error tradeoffs across precision recipes | [Operators and mixed precision](docs/precision.md) |

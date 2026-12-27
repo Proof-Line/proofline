@@ -3,7 +3,8 @@
 Use one `SourceSession` when comparing deployments, tuning sizes or refreshing
 an editor view. It owns the most recent project revision, separately from
 the reports returned to the caller. The ordinary `compile_files` path remains
-one-shot. For exchange across processes, use [saved semantic IR](source-ir.md).
+one-shot. For exchange across processes, save the [semantic definitions](source-ir.md)
+and [physical environment](constraint-ir.md) separately.
 
 ```python
 from pathlib import Path
@@ -42,6 +43,7 @@ dictionary does not edit the native source snapshot or later results.
 |---|---|---|
 | Same request, including a return to the last comparison alternative | Whole native study, including physical choices and realized edits | Report and requested artifacts |
 | Output paths, text vs dictionary, diagnostic display | Whole native study if the input selection is unchanged | Report and requested artifacts |
+| New device label or price with identical physical facts | Whole native study for the same query | Display label and report |
 | New objective, hardware, measured costs or backend | Syntax, declaration index, semantic image, matching link facts | Target-dependent optimization, report and requested artifacts |
 | New entry, input shapes, member bindings or link constants | Syntax, index and semantic image | Link facts for the new workload and its projections |
 | Source edit, addition or deletion | Unchanged native trees and exact original bytes; moved trees receive new file IDs | Changed syntax, project index, semantic definitions, link facts and projections |
@@ -70,7 +72,9 @@ discarding the partial result. The ordinary one-shot path bypasses this
 storage entirely.
 
 The [native request](../cpp/include/proofline/application/source.hpp)
-compares typed values after option parsing. For example, mutating a
+compares typed values after option parsing. A new limit under the same
+selector requires replanning. Reopening an equal `ConstraintIR` with
+`constraints=pl.load_constraints(path)` can reuse the study. Mutating a
 measurement in the caller's original profile changes the next request;
 passing an equivalent new dictionary reuses the plan. A contraction
 formula compares the bound instructions and their input names, with a
