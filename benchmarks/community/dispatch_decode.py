@@ -70,7 +70,13 @@ COMPILED: dict[str, duel.Route] = {
 }
 
 
-def _publish_defaults(demo: Path | None, out: Path) -> dict[str, Path]:
+def _publish_defaults(
+    demo: Path | None,
+    out: Path,
+    *,
+    gpu: str = "",
+    baseline: Path | None = None,
+) -> dict[str, Path]:
     source: Path
     request: Record
     archive: Path | None = demo / "multiversion/stories" if demo else None
@@ -86,6 +92,8 @@ def _publish_defaults(demo: Path | None, out: Path) -> dict[str, Path]:
         k: request[k]
         for k in ("inputs", "bindings", "stage", "entry", "semantics", "frozen")
     }
+    if gpu:
+        common["gpu"] = gpu
     projects: dict[str, Path] = dict.fromkeys(("eager", "compile", "reduce"), source)
     variants: dict[str, Record] = {"default": common}
     if archive is not None:
@@ -114,6 +122,22 @@ def _publish_defaults(demo: Path | None, out: Path) -> dict[str, Path]:
         programs._write(folder / "plan.json", plan)
         deploy._verify_patch(source, project, patch)
         projects[label] = project
+    if baseline is not None:
+        # Compare actual published Python, not the result of regenerating
+        # the previous request with the current compiler. Verify both the
+        # patch preimage and the physical projection before loading it.
+        previous: Path = baseline / "exports" / "default"
+        request = programs._read(previous / "request.json")
+        before: Record = programs._read(previous / "plan.json")["deployment"]
+        current: Record = programs._read(projects["default"].parent / "plan.json")[
+            "deployment"
+        ]
+        if request != common or before["target"].get("constraint_revision") != current[
+            "target"
+        ].get("constraint_revision"):
+            raise ValueError(f"{baseline}: different request or physical environment")
+        projects["previous"] = previous / "project"
+        deploy._verify_patch(source, projects["previous"], previous / "model.patch")
     projects["default_compile"] = projects["default"]
     return projects
 
@@ -257,11 +281,16 @@ def _summarize(clock: Record, arms: Record) -> None:
         result["tail_nonpositive_pairs"] = sum(v <= 0 for v in tail)
 
 
+def _generator(model: nn.Module) -> FunctionType:
+    generate: Any = model.generate
+    return inspect.unwrap(generate)
+
+
 class _FirstToken:
     """Observe the first append only in the author's own generation loop."""
 
     def __init__(self, model: nn.Module) -> None:
-        body: FunctionType = inspect.unwrap(model.generate)
+        body: FunctionType = _generator(model)
         # A private globals dict isolates the probe from forward, CUDA graph
         # capture, Dynamo guards and the ordinary, uninstrumented clock.
         self.namespace: Record = body.__globals__.copy()
@@ -339,7 +368,12 @@ def study(args: argparse.Namespace) -> Record:
     out: Path = args.output
     out.mkdir(parents=True, exist_ok=True)
     projects: dict[str, Path] = (
-        _publish_defaults(None if args.defaults == "current" else args.demo, out)
+        _publish_defaults(
+            None if args.defaults == "current" else args.demo,
+            out,
+            gpu=args.gpu,
+            baseline=args.baseline,
+        )
         if args.defaults
         else _projects(args.demo, args.old, args.controls)
     )
@@ -392,6 +426,8 @@ def study(args: argparse.Namespace) -> Record:
             del report["method"][key]
         if "multiversion" in projects:
             report["method"]["multiversion"] = "Archived calibrated project, unchanged"
+        if "previous" in projects:
+            report["method"]["previous"] = "Matched default from the supplied baseline"
         report["method"].update(
             startup="First synchronized request on a loaded model in a shared preparation wave. JIT disk caches can be warm. Isolated first requests run in a fresh process for each route.",
             phases="Independent 32-token requests synchronized after the first token append. Prefill includes KV setup and first sampling. Post includes all 31 remaining draws, warmup and capture.",
@@ -573,7 +609,7 @@ def _allocators(out: Path, workers: int) -> None:
 def _retained(model: nn.Module, prompt: Tensor) -> tuple[Any, Tensor]:
     # Keep the actual request alive past generate's return. No model hooks,
     # input substitutions, synthetic attention or alternate cache code.
-    code: Any = inspect.unwrap(model.generate).__code__
+    code: Any = _generator(model).__code__
     request: Any = None
 
     def profile(frame: FrameType, event: str, arg: Any) -> None:
@@ -823,6 +859,12 @@ def main() -> None:
         help="Compare current defaults with the archived multiversion project",
     )
     parser.add_argument("--rounds", type=int, default=72)
+    parser.add_argument("--gpu", default="", help="Hardware selector for --current")
+    parser.add_argument(
+        "--baseline",
+        type=Path,
+        help="Pair --current with a previous decode output directory",
+    )
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--seed", type=int, default=1224)
     parser.add_argument(
@@ -844,6 +886,10 @@ def main() -> None:
         )
     if args.rounds <= 0 or args.warmup <= 0:
         parser.error("--rounds and --warmup must be positive")
+    if (args.gpu or args.baseline) and args.defaults != "current":
+        parser.error("--gpu and --baseline apply to --current exports")
+    if args.baseline and args.baseline.resolve() == args.output.resolve():
+        parser.error("--baseline and --output must be separate directories")
     if args.isolate:
         _allocator(args.output, args.isolate)
     elif args.replays:
