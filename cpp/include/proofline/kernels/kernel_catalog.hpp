@@ -1,5 +1,6 @@
 #pragma once
 
+#include <proofline/kernels/axis_policy.hpp>
 #include <proofline/kernels/dispatch.hpp>
 #include <proofline/kernels/gemm_search.hpp>
 #include <proofline/nongemm.hpp>
@@ -40,6 +41,7 @@ builtin_kernel_target(const resources::ConstraintIR&, std::string_view format = 
 builtin_kernel_target(const resources::ResourceProfile&, std::string_view format = {});
 [[nodiscard]] const BankPolicy& builtin_bank_policy();
 [[nodiscard]] const GemmPolicy& builtin_gemm_policy();
+[[nodiscard]] const GemmPolicy& builtin_gemm_policy(AxisPolicy);
 // The schedule policy owns the cache-rate fallback. Resolve instruction
 // aliases from the requested spelling before consulting the format catalog.
 [[nodiscard]] GemmTarget

@@ -15,7 +15,9 @@ from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.scheduling.gemm_domain import prepare_gemm_planner
 
 
-def test_replay_preserves_aliases_carveout_and_exhaustive_search(tmp_path: Path) -> None:
+def test_replay_preserves_aliases_carveout_and_exhaustive_search(
+    tmp_path: Path,
+) -> None:
     config: Path = tmp_path / "device.toml"
     config.write_text(
         """version = 1
@@ -219,7 +221,7 @@ def test_fx_stitched_fallback_obeys_the_input_type_guard(tmp_path: Path) -> None
     # This profile fits the BF16 tile, but every FP32 tile exceeds its
     # allowance. Replay the FP32 sample on CPU through the emitted program.
     target: ConstraintIR = compile_constraints(
-        "h100", config={"catalogs": {"devices": {"h100": {"smem_per_sm_kb": 3.0}}}}
+        "h100", config={"catalogs": {"devices": {"h100": {"smem_per_sm_kb": 2.5}}}}
     )
     args: tuple[torch.Tensor, torch.Tensor] = torch.randn(256, 64), torch.randn(64, 64)
     model: torch.nn.Module = Gate()
@@ -233,6 +235,17 @@ def test_fx_stitched_fallback_obeys_the_input_type_guard(tmp_path: Path) -> None
     namespace: dict[str, Any] = runpy.run_path(str(path))
     actual: torch.Tensor = namespace["run_fused_module"](model, *args)
     torch.testing.assert_close(actual, model(*args), rtol=0, atol=0)
+
+    # The next half-KiB admits one FP32 16x16x16 stage and the
+    # allocator's 1024-byte CTA reservation on exactly two warps.
+    larger: ConstraintIR = compile_constraints(
+        "h100", config={"catalogs": {"devices": {"h100": {"smem_per_sm_kb": 3.0}}}}
+    )
+    raised: dict[str, Any] = lower_fx_module_to_triton(model, args, larger, dtype="bf16")
+    launch: dict[str, int] = raised["kernels"][0]["launches"]["torch.float32"]
+    assert (launch["m"] + launch["n"]) * launch["k"] * launch["stages"] * 4 == 2048
+    assert launch["warps"] <= 2
+    assert raised["kernels"][0]["sample_dispatch"]["route"] == "triton"
 
 
 def test_fx_stages_real_pointer_width_but_keeps_modeled_traffic() -> None:
@@ -255,7 +268,10 @@ def test_fx_stages_real_pointer_width_but_keeps_modeled_traffic() -> None:
             },
         )
 
-    args: tuple[torch.Tensor, torch.Tensor] = torch.randn(256, 128), torch.randn(128, 256)
+    args: tuple[torch.Tensor, torch.Tensor] = (
+        torch.randn(256, 128),
+        torch.randn(128, 256),
+    )
     # Price all stored FP32 values at a hypothetical 1 B or 8 B. The
     # generated tl.load sees 4 B pointers and the same 4 KiB carveout.
     feasible: list[int] = []

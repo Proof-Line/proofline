@@ -43,11 +43,12 @@ constexpr std::array<LaunchBucket, 10> reductions{{
 // the same shared-memory word when redistributing MMA accumulators.
 constexpr int
 fragment_limit(std::int64_t rows, std::int64_t columns) {
-    // At most eight warps compete for a generated tile. Saturate the axes
-    // independently so even very large user-supplied tiles stay in range.
-    const unsigned vertical = static_cast<unsigned>(std::clamp<std::int64_t>(rows / 16, 1, 8));
-    const unsigned horizontal = static_cast<unsigned>(std::clamp<std::int64_t>(columns / 8, 1, 8));
-    return static_cast<int>(std::bit_floor(vertical * horizontal));
+    constexpr int highest = std::bit_floor(static_cast<unsigned>(std::numeric_limits<int>::max()));
+    const auto vertical = std::max<std::int64_t>(1, rows / 16);
+    const auto horizontal = std::max<std::int64_t>(1, columns / 8);
+    if (vertical > highest / horizontal)
+        return highest;
+    return static_cast<int>(std::bit_floor(static_cast<unsigned>(vertical * horizontal)));
 }
 
 constexpr LaunchBucket

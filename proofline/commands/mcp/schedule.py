@@ -12,6 +12,7 @@ from proofline.commands.mcp.arguments import (
 from proofline.commands.mcp.numbers import NumericFields
 from proofline.commands.mcp.schema import _b, _i, _ns, _s
 from proofline.config import effective_settings
+from proofline.scheduling.policies import GEMM_MODES
 
 _COMMON: NumericFields = NumericFields("schedule", "top_k", max_regs_per_thread="max_regs")
 _FAMILIES: dict[str, NumericFields] = {
@@ -97,15 +98,30 @@ def description() -> dict[str, Any]:
                         "op_kind": _ns("Reduction operation in catalogs.nongemm", default=policy["op"]),
                     },
                 ),
-                _sched_fam("gemm", {"use_z3": _b(default=False)}),
+                _sched_fam(
+                    "gemm",
+                    {
+                        "use_z3": _b(default=False),
+                        "backend": _s(enum=["model", "triton"], default="model"),
+                        "inspect": {
+                            "type": "array",
+                            "description": "Explain the stage domain at [BM, BN, BK, warps].",
+                            "items": _i(1),
+                            "minItems": 4,
+                            "maxItems": 4,
+                        },
+                        "inspect_mode": _s(enum=sorted(GEMM_MODES)),
+                        "inspect_split_k": _i(1),
+                    },
+                ),
             ],
         },
     }
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
     from proofline.commands.verbs.schedule import solve_schedule
+    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("schedule")
     family: str = _req_nonempty_str(args, "family")
@@ -121,7 +137,11 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     domain: str | None = policy[f"{family}_policy"]
     if "policy" in args or domain is not None:
         kwargs["policy"] = _req_nonempty_str(args, "policy", domain)
-    if family == "attention":
+    if family == "gemm":
+        for key in ("backend", "inspect", "inspect_mode", "inspect_split_k"):
+            if key in args:
+                kwargs[key] = args[key]
+    elif family == "attention":
         kwargs.update(
             causal=_req_strict_bool(args, "causal", policy["causal"]),
             kv_dtype=_opt_nonempty_str(args, "kv_dtype") or policy["kv_dtype"],

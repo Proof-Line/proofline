@@ -4,6 +4,7 @@
 #include <proofline/kernels/kernel_catalog.hpp>
 
 #include <initializer_list>
+#include <limits>
 #include <stdexcept>
 
 namespace proofline::kernels {
@@ -71,6 +72,14 @@ builtin_gemm_policy() {
     return policy;
 }
 
+const GemmPolicy&
+builtin_gemm_policy(AxisPolicy selection) {
+    if (selection == AxisPolicy::Catalog)
+        return builtin_gemm_policy();
+    static const GemmPolicy replay = schedule_legacy();
+    return replay;
+}
+
 GemmTarget
 gemm_target(
     const resources::ConstraintIR& constraints,
@@ -81,8 +90,22 @@ gemm_target(
     const auto& arch = constraints.architecture();
     const auto& device = profile.device();
     const auto spelling = precision(format);
-    const auto atom = constraints.instruction(spelling).atom;
+    const auto instruction = constraints.instruction(spelling);
+    const auto& atom = instruction.atom;
     const auto canonical = constraints.canonical_format(spelling);
+    const auto pointer_bytes = emitted_element_bytes(canonical);
+    std::string restriction;
+    if (!pointer_bytes)
+        restriction = "No direct GEMM pointer type for " + canonical;
+    else if (instruction.eligibility == resources::Eligibility::Unsupported)
+        restriction = "Target lacks a native dot instruction for " + instruction.dtype;
+    else
+        restriction =
+            fx_target_restriction(constraints, canonical, true, canonical == "tf32", false);
+    if (canonical == "fp8"
+        && device.channels.contains("supports_fp8")
+        && !profile.supports("supports_fp8"))
+        restriction = "Target disables FP8 execution";
     const double cache_rate = profile.cache_bandwidth() > 0
                                   ? profile.cache_bandwidth()
                                   : profile.bandwidth() * fallback_l2_bw_ratio;
@@ -105,7 +128,13 @@ gemm_target(
         arch.has_wgmma || arch.has_tcgen05,
         arch.has_setmaxnreg,
         static_cast<layout::Bytes>(arch.smem_banks),
-        static_cast<layout::Bytes>(arch.smem_bank_width_bytes)
+        static_cast<layout::Bytes>(arch.smem_bank_width_bytes),
+        static_cast<double>(pointer_bytes),
+        profile.usable_vram_bytes() > 0. ? profile.usable_vram_bytes()
+                                         : std::numeric_limits<double>::infinity(),
+        std::move(restriction),
+        instruction.eligibility == resources::Eligibility::Native
+            || instruction.eligibility == resources::Eligibility::Dequantize
     };
 }
 

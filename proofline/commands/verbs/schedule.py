@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from proofline.commands.options import CommandParser, add_physical_target
-from proofline.commands.verbs.arguments import _parse_cli_nonempty_str
+from proofline.commands.verbs.arguments import (
+    _parse_cli_nonempty_str,
+    _parse_cli_pos_int,
+)
 from proofline.config import effective_settings
 from proofline.host.analysis import _parse_single_gpu_spec
+from proofline.scheduling.policies import GEMM_MODES
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -93,6 +98,28 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     sp_gemm.add_argument("--m", type=int, setting="m")
     sp_gemm.add_argument("--n", type=int, setting="n")
     sp_gemm.add_argument("--k", type=int, setting="k")
+    sp_gemm.add_argument(
+        "--backend", choices=("model", "triton"), default="model",
+        help="Inspect the model domain or the Triton lowering family.",
+    )
+    sp_gemm.add_argument(
+        "--inspect",
+        type=_parse_cli_pos_int,
+        nargs=4,
+        metavar=("BM", "BN", "BK", "WARPS"),
+        help="Explain feasible pipeline depths for this tile without changing the search.",
+    )
+    sp_gemm.add_argument(
+        "--inspect-mode",
+        choices=sorted(GEMM_MODES),
+        help="Family to inspect (default: data_parallel, or split_k_two_stage with a split).",
+    )
+    sp_gemm.add_argument(
+        "--inspect-split-k",
+        type=_parse_cli_pos_int,
+        metavar="S",
+        help="Inspect a reduction split into S partitions.",
+    )
     sp_gemm.add_argument("--z3", "--formal-z3", dest="z3", action="store_true")
 
     return p.parse_args(argv)
@@ -114,8 +141,9 @@ def solve_schedule(
 
         report: dict[str, Any] = solve_gemm_schedule(device=device, **kwargs)
         if use_z3:
-            # top_k restricts display, not the domain over which Z3 reasons.
-            domain: dict[str, Any] = {k: v for k, v in kwargs.items() if k != "top_k"}
+            # Neither the displayed shortlist nor an explanation changes the proof domain.
+            display: set[str] = {"top_k", "inspect", "inspect_mode", "inspect_split_k"}
+            domain: dict[str, Any] = {k: v for k, v in kwargs.items() if k not in display}
             report["z3_certificate"] = prove_schedule_z3(device=device, **domain)
         return report
     if use_z3:
@@ -135,6 +163,48 @@ def solve_schedule(
 
         return solve_fused_reduction_schedule(device=device, **kwargs)
     raise ValueError(f"Unknown schedule family: {family!r}")
+
+
+def _print_gemm_domain(domain: dict[str, Any]) -> None:
+    physical: dict[str, Any] = domain["physical"]
+    window: dict[str, Any] = domain["slice"]
+    axes: dict[str, Any] = domain["axes"]
+    explicit: str = ", ".join(name for name, value in axes.items() if value != "derive")
+    scope: str = (
+        "explicit grid replay" if domain["source"] == "explicit_grid"
+        else f"{domain['panels']} panels, {domain['windows']} nonempty stage windows"
+    )
+    print(
+        f"  Domain [{domain['policy']}/{domain['backend']}]: {scope} "
+        f"| priced={domain['priced']} | explicit axes: {explicit or 'none'}"
+    )
+    if domain["triton_unavailable_reason"]:
+        print(f"  Triton unavailable: {domain['triton_unavailable_reason']}")
+    print(
+        f"  CTA budget: {physical['shared_bytes_per_cta']} B usable shared memory, "
+        f"{physical['warps_per_cta']} warps | query cap: "
+        f"{domain['query']['max_regs_per_thread']} registers/thread"
+    )
+    print(
+        f"  Slice [{window['source']}]: {window['schedule_kind']} "
+        f"{window['BLOCK_M']}x{window['BLOCK_N']}x{window['BLOCK_K']}, "
+        f"{window['num_warps']} warps, split_k={window['split_k']} -> {window['status']}"
+    )
+    print(
+        f"    {window['stage_bytes']:g} B/stage, {window['exchange_bytes']:g} B exchange, "
+        f"{window['registers']} registers/thread (physical: {window['physical_register_limit']}, "
+        f"effective: {window['register_limit']})"
+    )
+    stages: list[int] = window["stages"]
+    choices: str = (
+        f"{stages[0]}..{stages[-1]}"
+        if len(stages) > 2 and all(b == a + 1 for a, b in pairwise(stages))
+        else str(stages)
+    )
+    print(
+        f"    Stage bounds: storage={window['storage_stages']}, useful={window['useful_stages']}, "
+        f"resources={window['resource_stages']} | admitted={choices} | limit={', '.join(window['limiters'])}"
+    )
 
 
 def _cmd_schedule(argv: list[str]) -> None:
@@ -188,7 +258,10 @@ def _cmd_schedule(argv: list[str]) -> None:
     elif a.family == "reduction":
         params.update(num_rows=a.rows, hidden_dim=a.hidden, op_kind=a.op)
     else:
-        params.update(m=a.m, n=a.n, k=a.k, batch=a.batch)
+        params.update(
+            m=a.m, n=a.n, k=a.k, batch=a.batch,
+            backend=a.backend, inspect=a.inspect, inspect_mode=a.inspect_mode, inspect_split_k=a.inspect_split_k,
+        )
 
     rep: dict[str, Any] = solve_schedule(
         a.family,
@@ -203,6 +276,8 @@ def _cmd_schedule(argv: list[str]) -> None:
     print(
         f"[Schedule:{a.family}] {rep.get('device')} ({rep.get('arch')}) | feasible={rep.get('n_feasible')}/{rep.get('n_candidates_evaluated')}"
     )
+    if a.family == "gemm":
+        _print_gemm_domain(rep["domain"])
     if best:
         print(
             f"  Best [{best.get('schedule_kind')}]: est={best.get('est_effective_us')} us ({best.get('binding')}) | occ={best.get('occupancy_pct')}%"
@@ -214,4 +289,12 @@ def _cmd_schedule(argv: list[str]) -> None:
             f"roofline_floor={z3c.get('abs_roofline_floor_us')} us"
         )
     for c in rep.get("top_candidates") or []:
-        print(f"  - {c}")
+        if a.family == "gemm":
+            print(
+                f"  - {c['schedule_kind']} {c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} "
+                f"warps={c['num_warps']} stages={c['num_stages']} split_k={c['split_k']} "
+                f"shared={c['shared_bytes']:g} B regs/thread={c['est_regs_per_thread']} "
+                f"est={c['est_effective_us']} us"
+            )
+        else:
+            print(f"  - {c}")

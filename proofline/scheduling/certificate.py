@@ -9,7 +9,7 @@ from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.gemm_domain import prepare_gemm_planner, triton_config
-from proofline.scheduling.policies import GemmPolicy, resolve_policy
+from proofline.scheduling.policies import GemmBackend, GemmPolicy, is_triton, resolve_policy
 
 if TYPE_CHECKING:
     from proofline._native.gemm_search import GemmDomain, GemmPlanner
@@ -24,6 +24,7 @@ def prove_schedule_z3(
     batch: int | Default = INHERIT,
     dtype: Any = None,
     policy: str | Default = INHERIT,
+    backend: GemmBackend = "model",
     target_us: float | None = None,
     max_regs_per_thread: int | Default = INHERIT,
     min_occupancy_pct: float | Default = INHERIT,
@@ -32,14 +33,17 @@ def prove_schedule_z3(
 
     This certificate minimizes latency and then maximizes occupancy. The report's
     recommendation ranking is independent (e.g. minimum workspace first).
+    Select backend="triton" for that emitter's parameter and allocation rules.
 
-    - Passes the FULL untruncated, unrounded feasible candidate pool to Z3 (never a Top-K shortlist!).
-    - Encodes exact rational unrounded latencies (`Fraction`) so display rounding cannot flip SAT/UNSAT.
-    - Explicitly handles `z3.unknown` -> `"UNKNOWN"` and empty pool -> `"EMPTY_SEARCH_SPACE"`.
-    - Declares explicit scope (`finite_enumerated_gemm_domain`) and cold-cache roofline premises.
+    The full search streams into one optimum per truth pattern of the tracked
+    predicates. This preserves feasibility for every subset of those predicates
+    (including unsat cores). Z3 compares exact ratios of the unrounded values;
+    the native optimum is also available without the optional Z3 package.
     """
     defaults: ScheduleDefaults = ScheduleDefaults()
-    options: GemmPolicy = resolve_policy(defaults.policy("gemm", policy), GemmPolicy)
+    triton: bool = is_triton(backend)
+    policy_name: str = defaults.policy("gemm", policy)
+    options: GemmPolicy = resolve_policy(policy_name, GemmPolicy)
     if min_occupancy_pct is INHERIT:
         min_occupancy_pct = options.proof_min_occupancy_pct
     m_i: int = defaults.count("m", m)
@@ -75,62 +79,67 @@ def prove_schedule_z3(
     tau_g_us: float = cap.profile.graph_seconds() * 1e6
     roof_comp_us: float = (w_flops / f_tc) * 1e6
     roof_mem_us: float = (q_comp / bw) * 1e6
-    abs_floor_us: float = max(roof_comp_us, roof_mem_us, tau_g_us)
+    walls: tuple[float, float, float] = roof_comp_us, roof_mem_us, tau_g_us
 
-    # Never collapse presentation-equivalent rows before testing a latency threshold.
     planner: GemmPlanner = prepare_gemm_planner(cap, dtype, options)
-    domain: GemmDomain = planner.feasibility(
-        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), abs_floor_us, target_us
+    domain: GemmDomain = planner.certificate(
+        m_i, n_i, k_i, b_i, max_regs_i, float(min_occupancy_pct), walls, target_us, triton
     )
+    report: dict[str, Any] = {
+        "constraint_revision": cap.revision(),
+        "policy": policy_name,
+        "backend": backend,
+        "domain_reduction": "exact_predicate_partition",
+        "n_domain_attempted": domain.attempted,
+        "rejection_histogram": domain.histogram,
+        "n_domain_candidates": domain.feasible,
+        "n_domain_representatives": len(domain),
+        "abs_roofline_floor_us": round(max(walls), 3),
+        "walls_us": {
+            "tensor_core_throughput_wall": roof_comp_us,
+            "hbm_bandwidth_wall": roof_mem_us,
+            "kernel_launch_wall": tau_g_us,
+        },
+        "min_occupancy_pct": min_occupancy_pct,
+        "target_us": target_us,
+        "witness_schedule": None,
+        "witness_schedule_kind": None,
+        "witness_est_us": None,
+        "witness_est_us_exact": None,
+        "unsat_core": [],
+        "assumptions": [
+            "finite_enumerated_gemm_domain",
+            "cold_dram_operands_for_compulsory_io_wall",
+            "explicit_idealized_roofline_and_microarch_priors",
+        ],
+        "evidence": "MODEL_DERIVED",
+    }
+    if domain.feasible == 0:
+        return {**report, "solver": "domain_check", "status": "EMPTY_SEARCH_SPACE"}
 
-    def witness(index: int) -> dict[str, Any]:
+    points: list[tuple[float, float, int, float]] = domain.points()
+
+    def witness(index: int, solver: str) -> dict[str, Any]:
+        row: dict[str, Any]
+        latency: float
         row, latency = domain.candidate(index)
         return {
+            **report,
+            "solver": solver,
+            "status": "SAT",
+            "optimality_proven_in_domain": True,
             "witness_schedule": triton_config(row, options),
             "witness_schedule_kind": row["schedule_kind"],
             "witness_est_us": round(latency, 3),
             "witness_est_us_exact": latency,
-        }
-
-    assumptions: list[str] = [
-        "finite_enumerated_gemm_domain",
-        "cold_dram_operands_for_compulsory_io_wall",
-        "explicit_idealized_roofline_and_microarch_priors",
-    ]
-
-    if not domain:
-        return {
-            "solver": "domain_check",
-            "status": "EMPTY_SEARCH_SPACE",
-            "n_domain_candidates": 0,
-            "n_domain_attempted": domain.attempted,
-            "rejection_histogram": domain.histogram,
-            "abs_roofline_floor_us": round(abs_floor_us, 3),
-            "target_us": target_us,
-            "witness_schedule": None,
-            "witness_est_us": None,
-            "witness_est_us_exact": None,
-            "unsat_core": [],
-            "assumptions": assumptions,
-            "evidence": "MODEL_DERIVED",
+            "witness_occupancy_pct_exact": points[index][3],
         }
 
     try:
         import z3
     except ImportError:
         if domain.witness is not None:
-            return {
-                "solver": "static_fallback",
-                "status": "SAT",
-                "optimality_proven_in_domain": True,
-                "n_domain_candidates": len(domain),
-                "abs_roofline_floor_us": round(abs_floor_us, 3),
-                "target_us": target_us,
-                **witness(domain.witness),
-                "unsat_core": [],
-                "assumptions": assumptions,
-                "evidence": "MODEL_DERIVED",
-            }
+            return witness(domain.witness, "static_fallback")
         diag: list[str] = []
         if target_us is not None:
             if float(target_us) < roof_comp_us:
@@ -142,108 +151,75 @@ def prove_schedule_z3(
         if not diag:
             diag.append("no_enumerated_candidate_satisfies_joint_occupancy_and_target")
         return {
+            **report,
             "solver": "static_fallback",
             "status": "UNSAT",
-            "n_domain_candidates": len(domain),
-            "abs_roofline_floor_us": round(abs_floor_us, 3),
-            "target_us": target_us,
-            "witness_schedule": None,
-            "witness_est_us": None,
-            "witness_est_us_exact": None,
-            "unsat_core": [],
             "diagnostic_reasons": diag,
-            "assumptions": assumptions,
-            "evidence": "MODEL_DERIVED",
         }
 
-    # Preserve one-ULP differences between the launch floor and requested bound.
-    def _q(val: float) -> Any:
-        num, den = float(val).as_integer_ratio()
-        return z3.Q(num, den)
+    # Use a private Z3 context: concurrent device studies can finish the
+    # native traversal at the same time and Z3 contexts are thread-affine.
+    context: Any = z3.Context()
 
-    s: Any = z3.Solver()
-    s.set(unsat_core=True)
-    idx: Any = z3.Int("sched_idx")
-    t_lat: Any = z3.Real("t_lat_us")
-    smem_v: Any = z3.Real("smem_kb")
-    regs_v: Any = z3.Int("regs_per_thread")
-    occ_v: Any = z3.Real("occupancy_pct")
+    def exact(value: float) -> Any:
+        # Preserve one-ULP differences between the launch floor and the bound.
+        numerator: int
+        denominator: int
+        numerator, denominator = value.as_integer_ratio()
+        return z3.Q(numerator, denominator, ctx=context)
 
-    constraints: dict[str, Any] = {
-        "tensor_core_throughput_wall": t_lat >= _q(roof_comp_us),
-        "hbm_bandwidth_wall": t_lat >= _q(roof_mem_us),
-        "kernel_launch_wall": t_lat >= _q(tau_g_us),
-        f"smem_per_cta_limit_{cap.arch}": smem_v <= _q(cap.limits.smem_per_cta / 1024.0),
-        "register_file_limit": regs_v <= z3.IntVal(min(cap.limits.max_registers_per_thread, max_regs_i)),
-        "min_occupancy_requirement": occ_v >= _q(float(min_occupancy_pct)),
-    }
+    solver: Any = z3.Solver(ctx=context)
+    solver.set(unsat_core=True)
+    index: Any = z3.Int("sched_idx", ctx=context)
+    latency: Any = z3.Real("t_lat_us", ctx=context)
+    shared: Any = z3.Real("smem_kb", ctx=context)
+    registers: Any = z3.Int("regs_per_thread", ctx=context)
+    occupancy: Any = z3.Real("occupancy_pct", ctx=context)
+
+    # Keep every named predicate in sync with the native partition. A new
+    # test can distinguish two points that used to have identical signatures.
+    for label, floor in report["walls_us"].items():
+        solver.assert_and_track(latency >= exact(floor), label)
+    solver.assert_and_track(
+        shared <= exact(cap.limits.smem_per_cta / 1024.0), f"smem_per_cta_limit_{cap.arch}"
+    )
+    solver.assert_and_track(
+        registers <= min(cap.limits.max_registers_per_thread, max_regs_i), "register_file_limit"
+    )
+    solver.assert_and_track(
+        occupancy >= exact(float(min_occupancy_pct)), "min_occupancy_requirement"
+    )
     if target_us is not None:
-        constraints["requested_target_latency"] = t_lat <= _q(float(target_us))
+        solver.assert_and_track(latency <= exact(float(target_us)), "requested_target_latency")
 
-    disj: list[Any] = [
+    rows: list[Any] = [
         z3.And(
-            idx == i,
-            t_lat == _q(latency),
-            smem_v == _q(shared),
-            regs_v == z3.IntVal(registers),
-            occ_v == _q(occupancy),
+            index == i,
+            latency == exact(time),
+            shared == exact(smem),
+            registers == regs,
+            occupancy == exact(occ),
         )
-        for i, (latency, shared, registers, occupancy) in enumerate(domain.points())
+        for i, (time, smem, regs, occ) in enumerate(points)
     ]
-    constraints["enumerated_tile_schedule_domain"] = z3.Or(*disj)
-    for label, expression in constraints.items():
-        s.assert_and_track(expression, label)
+    solver.assert_and_track(z3.Or(*rows), "enumerated_tile_schedule_domain")
 
-    res: Any = s.check()
-    if res == z3.unknown:
+    result: Any = solver.check()
+    if result == z3.unknown:
         return {
+            **report,
             "solver": "z3",
             "status": "UNKNOWN",
-            "reason": s.reason_unknown(),
-            "n_domain_candidates": len(domain),
-            "abs_roofline_floor_us": round(abs_floor_us, 3),
-            "target_us": target_us,
-            "witness_schedule": None,
-            "witness_est_us": None,
-            "witness_est_us_exact": None,
-            "unsat_core": [],
-            "assumptions": assumptions,
-            "evidence": "MODEL_DERIVED",
+            "reason": solver.reason_unknown(),
         }
-    if res == z3.sat:
-        opt: Any = z3.Optimize()
-        opt.add(*constraints.values())
-        opt.minimize(t_lat)
-        opt.maximize(occ_v)
-        opt_res: Any = opt.check()
-        opt_proven: bool = bool(opt_res == z3.sat)
-        mdl: Any = opt.model() if opt_proven else s.model()
-        chosen_i: int = int(mdl.eval(idx).as_long())
-        return {
-            "solver": "z3",
-            "status": "SAT",
-            "optimality_proven_in_domain": opt_proven,
-            "n_domain_candidates": len(domain),
-            "abs_roofline_floor_us": round(abs_floor_us, 3),
-            "target_us": target_us,
-            **witness(chosen_i),
-            "unsat_core": [],
-            "assumptions": assumptions,
-            "evidence": "MODEL_DERIVED",
-        }
+    if result == z3.sat:
+        # Only the all-true class can satisfy the conjunction. Its real tile
+        # already minimizes latency and then maximizes occupancy over the class.
+        return witness(int(solver.model().eval(index).as_long()), "z3")
 
-    core_names: list[str] = sorted(str(a) for a in s.unsat_core())
     return {
+        **report,
         "solver": "z3",
         "status": "UNSAT",
-        "n_domain_candidates": len(domain),
-        "abs_roofline_floor_us": round(abs_floor_us, 3),
-        "target_us": target_us,
-        "witness_schedule": None,
-        "witness_schedule_kind": None,
-        "witness_est_us": None,
-        "witness_est_us_exact": None,
-        "unsat_core": core_names,
-        "assumptions": assumptions,
-        "evidence": "MODEL_DERIVED",
+        "unsat_core": sorted(str(a) for a in solver.unsat_core()),
     }

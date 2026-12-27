@@ -25,8 +25,18 @@ main(int argc, char** argv) {
         return 1;
 
     const kernels::GemmPlan gemm = engine.gemm("bf16").search({4096, 11008, 4096, 1, 128, 4});
-    if (gemm.ranking.candidates.empty())
+    if (gemm.ranking.candidates.empty()
+        || !gemm.domain.derived.any()
+        || !gemm.domain.panels
+        || !gemm.domain.priced
+        || gemm.domain.priced >= gemm.ranking.feasible)
         return 2;
+    const kernels::GemmRequest work{256, 64, 1024, 1, 255, 1};
+    const auto slice = engine.gemm("fp32").inspect(work, 32, 32, 32, 4);
+    if (slice.resources.stage_bytes != 8256
+        || slice.stages.size() != 28
+        || environment.limits().warp_size * occupancy::capacity(environment.limits()).warps != 1024)
+        return 8;
 
     const kernels::LaunchPlan launch = kernels::builtin_launch(environment, {1., 5});
     const kernels::ReductionPlan rows = kernels::schedule_reduction(environment, 4, 16384);

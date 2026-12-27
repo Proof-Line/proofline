@@ -1,3 +1,4 @@
+#include "gemm_cost.hpp"
 #include <proofline/decimal.hpp>
 #include <proofline/pareto.hpp>
 #include <proofline/roofline.hpp>
@@ -154,15 +155,7 @@ partition(Count tiles, Count iterations, Count workers) {
     return {partials, balance, max_partials};
 }
 
-namespace {
-struct Grid {
-    Count ctas;
-    double tail;
-    Reuse reuse;
-    double reads;
-    double dram;
-};
-
+namespace gemm {
 Grid
 grid(const Gemm& p, const Machine& machine, const Domain& domain, const Block& block) {
     const Count m = ceil_div(p.m, block.m), n = ceil_div(p.n, block.n);
@@ -260,7 +253,8 @@ stage_work(
     const Grid& g,
     const Tile& t,
     Count iterations,
-    const Partitions& parts
+    const Partitions& parts,
+    WaveModel model
 ) {
     const bool stream = t.strategy.kind == Kind::stream;
     const bool split = t.strategy.kind == Kind::split;
@@ -268,9 +262,12 @@ stage_work(
     const Count ctas =
         stream ? std::min(machine.sms, multiply(g.ctas, iterations)) : multiply(g.ctas, sk);
     const Count waves = ceil_div(ctas, machine.sms);
-    const double balance =
-        stream ? parts.balance : double(iterations) / (double(sk) * ceil_div(iterations, sk));
-    const double wave = (double(ctas) / (double(waves) * machine.sms)) * balance;
+    const Count steps = ceil_div(iterations, sk);
+    const double balance = stream ? parts.balance : double(iterations) / (double(sk) * steps);
+    const double wave =
+        split && model == WaveModel::Balanced
+            ? (double(g.ctas) * iterations) / (split_cost(waves, steps) * machine.sms)
+            : (double(ctas) / (double(waves) * machine.sms)) * balance;
     const double outputs = double(p.batch) * p.m * p.n;
     const double c = outputs * p.element_bytes;
     const double partials =
@@ -337,6 +334,25 @@ score(
         reject(out, d, tile, regs, smem, occ.infeasible ? limiter : "max_regs_cap");
         return std::nullopt;
     }
+    const auto allocation_state = launch(p, m, d, b, inner, s, g, iterations, occ, smem, tmem);
+    return price(p, m, d, g, tile, iterations, parts, allocation_state, WaveModel::Archived);
+}
+
+Launch
+launch(
+    const Gemm& p,
+    const Machine& m,
+    const Domain& d,
+    const Block& b,
+    const InnerTile& inner,
+    const Strategy& s,
+    const Grid& g,
+    Count iterations,
+    const occupancy::Result& occ,
+    double smem,
+    double tmem
+) {
+    auto limiter = occupancy::primary_limiter(m.limits, occ);
     Count resident = m.limits.supported ? occ.resident_ctas : 1;
     if (tmem > 0 && p.tmem_per_sm / tmem < resident) {
         resident = static_cast<Count>(p.tmem_per_sm / tmem);
@@ -351,15 +367,44 @@ score(
     const auto hiding = occupancy::inflight(inflight, m.bandwidth, m.dram_latency, m.sms);
     const double ratio = decimal::round_scaled(std::min(1.0, hiding.ratio), 1000.0);
     const double bandwidth = m.bandwidth * std::max(d.bandwidth_floor, ratio);
-    const Work work = stage_work(p, m, d, g, tile, iterations, parts);
     const double loop = iterations == 1 ? 1.0 : inner.loop_efficiency;
     const double pipe = iterations == 1 ? s.single_iteration_efficiency : s.pipeline_efficiency;
     const double k_tail = double(p.k) / (double(iterations) * inner.k);
     const double flops = 2.0 * p.batch * p.m * p.n * p.k;
     const double rate = p.mma_rate * b.issue_efficiency * loop * pipe;
-    const double compute = (flops / rate) / (work.wave * (g.tail * k_tail));
+    return {
+        occ.quantized_regs,
+        resident,
+        occ.next_reg_cliff,
+        smem,
+        tmem,
+        occ_pct,
+        limiter,
+        ratio,
+        hiding.sufficient,
+        bandwidth,
+        flops / rate,
+        g.tail * k_tail
+    };
+}
+
+Candidate
+price(
+    const Gemm& p,
+    const Machine& m,
+    const Domain& d,
+    const Grid& g,
+    const Tile& tile,
+    Count iterations,
+    const Partitions& parts,
+    const Launch& l,
+    WaveModel model
+) {
+    const double bandwidth = l.bandwidth;
+    const Work work = stage_work(p, m, d, g, tile, iterations, parts, model);
+    const double compute = l.compute / (work.wave * l.tail);
     const double dram = work.main_dram / bandwidth, l2 = work.main_l2 / p.l2_rate;
-    const bool split = s.kind == Kind::split;
+    const bool split = tile.strategy.kind == Kind::split;
     const double reduction = std::max(
         {work.reduce_flops / m.alu_rate,
          work.reduce_dram / (split ? m.bandwidth : bandwidth),
@@ -375,16 +420,16 @@ score(
         g.reuse.group,
         work.ctas,
         work.waves,
-        occ.quantized_regs,
-        resident,
-        occ.next_reg_cliff,
-        smem,
-        tmem,
-        occ_pct,
-        limiter,
+        l.registers,
+        l.resident,
+        l.next_cliff,
+        l.smem,
+        l.tmem,
+        l.occupancy,
+        l.limiter,
         decimal::round_scaled(work.wave, 10000.0),
-        ratio,
-        hiding.sufficient,
+        l.ratio,
+        l.sufficient,
         g.reuse.ratio,
         work.workspace,
         work.main_dram + work.reduce_dram,
@@ -423,11 +468,6 @@ better(const Candidate& a, const Candidate& b, const std::vector<Metric>& rankin
 // A displayed signature fixes (BM, BN, mode, split), so reducing its K,
 // launch and pipeline axes eagerly leaves every possible top-k unchanged.
 // Tie order uses the original winning row, not the first row in its group.
-struct Winner {
-    Candidate row;
-    std::size_t index;
-};
-
 void
 shortlist(
     Search& out,
@@ -464,7 +504,7 @@ shortlist(
             out.candidates.push_back(*candidate);
     }
 }
-} // namespace
+} // namespace gemm
 
 Reference
 reference(const Gemm& p, const Machine& m, Count bm, Count bn) {
@@ -507,6 +547,7 @@ search_with_warp_limit(
     WarpLimit limit,
     double operand_bytes
 ) {
+    using namespace gemm;
     validate(machine);
     Gemm allocation = p;
     allocation.element_bytes = operand_bytes;

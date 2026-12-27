@@ -1,4 +1,5 @@
 #include "gemm_adapter.hpp"
+#include <cmath>
 #include <proofline/kernels/kernel_catalog.hpp>
 
 namespace proofline::bindings {
@@ -8,11 +9,20 @@ namespace {
 using namespace proofline::kernels;
 using namespace gemm_adapter;
 
+template <class Axis>
+Axis
+axis(py::handle policy, const char* name, bool& derived) {
+    py::object values = policy.attr(name);
+    derived = py::isinstance<py::str>(values) && values.cast<std::string>() == "derive";
+    return derived ? Axis{} : values.cast<Axis>();
+}
+
 GemmPolicy
 gemm_policy(py::handle p) {
     using Axis = GemmPolicy::Axis;
     using Pairs = GemmPolicy::Pairs;
     using Thresholds = GemmPolicy::Thresholds;
+    GemmAxes derived{};
     std::vector<Kind> modes;
     for (const auto& name : field<std::vector<std::string>>(p, "modes"))
         modes.push_back(lookup<Kind>(kinds, name));
@@ -20,13 +30,13 @@ gemm_policy(py::handle p) {
     for (const auto& name : field<std::vector<std::string>>(p, "ranking"))
         ranking.push_back(lookup<Metric>(metrics, name));
     return {
-        field<Pairs>(p, "tiles"),
-        field<Axis>(p, "block_k"),
-        field<Axis>(p, "sync_stages"),
-        field<Axis>(p, "async_stages"),
-        field<Axis>(p, "warps"),
-        field<Axis>(p, "specialized_warps"),
-        field<Axis>(p, "split_k"),
+        axis<Pairs>(p, "tiles", derived.tiles),
+        axis<Axis>(p, "block_k", derived.block_k),
+        axis<Axis>(p, "sync_stages", derived.sync_stages),
+        axis<Axis>(p, "async_stages", derived.async_stages),
+        axis<Axis>(p, "warps", derived.warps),
+        axis<Axis>(p, "specialized_warps", derived.specialized_warps),
+        axis<Axis>(p, "split_k", derived.split_k),
         std::move(modes),
         field<Count>(p, "oversize_floor"),
         field<Count>(p, "oversize_multiple"),
@@ -50,7 +60,8 @@ gemm_policy(py::handle p) {
         field<double>(p, "bandwidth_floor"),
         field<double>(p, "l2_workspace_fraction"),
         field<std::size_t>(p, "sample_limit"),
-        field<double>(p, "dominance_epsilon_us")
+        field<double>(p, "dominance_epsilon_us"),
+        derived
     };
 }
 
@@ -117,26 +128,69 @@ prepare(
     return GemmPlanner(target, std::move(options), banks);
 }
 
-py::tuple
-evaluate_plan(
+py::dict
+domain_info(const GemmDomainInfo& d) {
+    return py::dict(
+        "grain"_a = d.grain,
+        "operand_bytes"_a = d.operand_bytes,
+        "workspace_capacity_bytes"_a =
+            std::isfinite(d.workspace_bytes) ? py::cast(d.workspace_bytes) : py::none(),
+        "warps_per_cta"_a = d.capacity.warps,
+        "shared_bytes_per_cta"_a = d.capacity.shared_bytes,
+        "occupancy_supported"_a = d.capacity.supported,
+        "unavailable_reason"_a =
+            d.unavailable_reason.empty() ? py::none() : py::cast(d.unavailable_reason),
+        "priced"_a = d.priced,
+        "panels"_a = d.panels,
+        "windows"_a = d.windows,
+        "max_stages"_a = d.max_stages,
+        "max_warps"_a = d.max_warps,
+        "max_split_k"_a = d.max_split_k
+    );
+}
+
+py::dict
+inspect_window(
     const GemmPlanner& planner,
-    Count m,
-    Count n,
-    Count k,
-    Count batch,
-    Count max_registers,
-    std::size_t top_k,
-    bool split,
-    bool stream,
-    bool specialize,
-    bool exhaustive
+    const GemmRequest& request,
+    Count bm,
+    Count bn,
+    Count bk,
+    Count warps,
+    std::string_view mode,
+    Count split_k
 ) {
+    GemmSlice slice;
+    {
+        py::gil_scoped_release release;
+        slice = planner.inspect(request, bm, bn, bk, warps, lookup<Kind>(kinds, mode), split_k);
+    }
+    const ProductWindow& window = slice.resources;
+    return py::dict(
+        "status"_a = slice.status,
+        "padding"_a = slice.padding,
+        "workspace_bytes"_a = slice.workspace_bytes,
+        "max_split_k"_a = slice.max_split_k,
+        "max_warps"_a = slice.max_warps,
+        "useful_stages"_a = slice.useful_stages,
+        "stage_bytes"_a = window.stage_bytes,
+        "exchange_bytes"_a = window.exchange_bytes,
+        "tmem_bytes"_a = window.tmem_bytes,
+        "registers"_a = window.registers,
+        "register_limit"_a = window.register_limit,
+        "one_stage_shared_bytes"_a = window.shared_bytes(1),
+        "storage_stages"_a = window.storage_stages,
+        "resource_stages"_a = window.max_stages,
+        "stages"_a = slice.stages
+    );
+}
+
+py::tuple
+evaluate_plan(const GemmPlanner& planner, const GemmRequest& request, bool explain) {
     GemmPlan plan;
     {
         py::gil_scoped_release release;
-        plan = planner.search(
-            {m, n, k, batch, max_registers, top_k, split, stream, specialize, exhaustive}
-        );
+        plan = planner.search(request);
     }
     py::dict audits;
     for (const auto& audit : planner.audits()) {
@@ -150,23 +204,56 @@ evaluate_plan(
             "evidence"_a = "DERIVED"
         );
     }
-    return py::make_tuple(
+    py::tuple result = py::make_tuple(
         report(plan.ranking, plan.reference),
         plan.reference_m,
         plan.reference_n,
         plan.dominated_split,
         audits
     );
+    return explain ? result + py::make_tuple(domain_info(plan.domain)) : result;
 }
 } // namespace
 
 void
 bind_gemm_search(py::module_& m) {
+    py::class_<GemmRequest>(m, "GemmRequest")
+        .def(
+            py::init<
+                Count,
+                Count,
+                Count,
+                Count,
+                Count,
+                std::size_t,
+                bool,
+                bool,
+                bool,
+                bool,
+                bool
+            >(),
+            "m"_a,
+            "n"_a,
+            "k"_a,
+            "batch"_a,
+            "max_registers"_a,
+            "top_k"_a,
+            "split"_a,
+            "stream"_a,
+            "specialize"_a,
+            "exhaustive"_a,
+            "triton"_a
+        );
     py::class_<kernels::GemmDomain>(m, "GemmDomain")
         .def_readonly("witness", &kernels::GemmDomain::witness)
         .def(
             "__len__",
             [](const kernels::GemmDomain& domain) { return domain.enumeration.candidates.size(); }
+        )
+        .def_property_readonly(
+            "feasible",
+            [](const kernels::GemmDomain& domain) { return domain.enumeration.feasible; },
+            "Number of feasible points before certificate compression."
         )
         .def_property_readonly(
             "attempted",
@@ -215,7 +302,63 @@ bind_gemm_search(py::module_& m) {
     py::class_<kernels::GemmPlanner>(m, "GemmPlanner")
         .def(py::init(&from_constraints))
         .def(py::init(&prepare))
-        .def("search", &evaluate_plan)
+        .def(
+            "solve",
+            [](const GemmPlanner& planner, const GemmRequest& request) {
+                return evaluate_plan(planner, request, true);
+            }
+        )
+        .def("inspect", &inspect_window)
+        .def(
+            "search",
+            [](const GemmPlanner& planner,
+               Count m,
+               Count n,
+               Count k,
+               Count batch,
+               Count max_registers,
+               std::size_t top_k,
+               bool split,
+               bool stream,
+               bool specialize,
+               bool exhaustive) {
+                return evaluate_plan(
+                    planner,
+                    {m, n, k, batch, max_registers, top_k, split, stream, specialize, exhaustive},
+                    false
+                );
+            }
+        )
+        .def(
+            "certificate",
+            [](const kernels::GemmPlanner& planner,
+               Count m,
+               Count n,
+               Count k,
+               Count batch,
+               Count registers,
+               double minimum_occupancy,
+               const std::array<double, 3>& walls_us,
+               std::optional<double> target_us,
+               bool triton) {
+                return planner.certificate(
+                    {m, n, k, batch, registers, 0, true, true, true, true, triton},
+                    {minimum_occupancy, std::ranges::max(walls_us), target_us},
+                    walls_us
+                );
+            },
+            "Preserve the optimal point of each predicate signature over the full domain.",
+            "m"_a,
+            "n"_a,
+            "k"_a,
+            "batch"_a,
+            "registers"_a,
+            "minimum_occupancy"_a,
+            "walls_us"_a,
+            "target_us"_a,
+            "triton"_a = false,
+            py::call_guard<py::gil_scoped_release>()
+        )
         .def(
             "feasibility",
             [](const kernels::GemmPlanner& planner,
@@ -226,12 +369,22 @@ bind_gemm_search(py::module_& m) {
                Count registers,
                double minimum_occupancy,
                double floor_us,
-               std::optional<double> target_us) {
+               std::optional<double> target_us,
+               bool triton) {
                 return planner.feasibility(
-                    {m, n, k, batch, registers, 0},
+                    {m, n, k, batch, registers, 0, true, true, true, true, triton},
                     {minimum_occupancy, floor_us, target_us}
                 );
             },
+            "m"_a,
+            "n"_a,
+            "k"_a,
+            "batch"_a,
+            "registers"_a,
+            "minimum_occupancy"_a,
+            "floor_us"_a,
+            "target_us"_a,
+            "triton"_a = false,
             py::call_guard<py::gil_scoped_release>()
         );
 }

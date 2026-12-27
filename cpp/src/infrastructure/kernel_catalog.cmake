@@ -58,30 +58,42 @@ endif()
 string(APPEND code "}}; }\n")
 # Explicit declarations give aggregate initializers an ordered schema. The
 # checked enum spelling map is shared with the Python binding.
-string(APPEND code "GemmPolicy schedule_defaults() { return {")
-foreach(key IN ITEMS tiles block_k sync_stages async_stages warps specialized_warps split_k modes
-    oversize_floor oversize_multiple specialize_min_stages specialize_n_cap pipeline_min_stages
-    async_efficiency group_mma_shallow_efficiency group_mma_deep_efficiency
-    issue_efficiency_by_area loop_efficiency_by_row_bytes reference_m reference_n
-    reference_m_default reference_n_default ranking)
-  gemm_literal(value "${key}")
-  if(key STREQUAL "modes")
-    set(value "decode<schedule::Kind>(kinds, ${value})")
-  elseif(key STREQUAL "ranking")
-    set(value "decode<schedule::Metric>(metrics, ${value})")
+foreach(suffix IN ITEMS defaults legacy)
+  if(suffix STREQUAL "legacy")
+    set(name "gemm_legacy")
   endif()
-  string(APPEND code "${value}, ")
+  string(APPEND code "GemmPolicy schedule_${suffix}() { return {")
+  foreach(key IN ITEMS tiles block_k sync_stages async_stages warps specialized_warps split_k modes
+      oversize_floor oversize_multiple specialize_min_stages specialize_n_cap pipeline_min_stages
+      async_efficiency group_mma_shallow_efficiency group_mma_deep_efficiency
+      issue_efficiency_by_area loop_efficiency_by_row_bytes reference_m reference_n
+      reference_m_default reference_n_default ranking)
+    gemm_literal(value "${key}")
+    if(key STREQUAL "modes")
+      set(value "decode<schedule::Kind>(kinds, ${value})")
+    elseif(key STREQUAL "ranking")
+      set(value "decode<schedule::Metric>(metrics, ${value})")
+    endif()
+    string(APPEND code "${value}, ")
+  endforeach()
+  foreach(key IN ITEMS group_m sample_waves fallback_group_m l2_capacity_fraction l2_reuse_cap group_bonus
+      fragment_k base_registers specialized_registers producer_warps tmem_registers specialized_tmem_registers
+      max_split_waves barrier_bytes bandwidth_floor l2_workspace_fraction sample_limit dominance_epsilon_us)
+    if(key STREQUAL "group_m" OR key STREQUAL "fragment_k")
+      string(APPEND code "{")
+    endif()
+    gemm_literal(value "${key}")
+    string(APPEND code "${value}, ")
+    if(key STREQUAL "group_bonus" OR key STREQUAL "specialized_tmem_registers")
+      string(APPEND code "}, ")
+    endif()
+  endforeach()
+  string(APPEND code "{")
+  foreach(key IN ITEMS tiles block_k sync_stages async_stages warps specialized_warps split_k)
+    field(value schedules "${name}" "${key}" "")
+    kernel_derived(derive "{\"${key}\":${value}}" "${key}")
+    string(APPEND code "${derive}, ")
+  endforeach()
+  string(APPEND code "}}; }\n")
 endforeach()
-foreach(key IN ITEMS group_m sample_waves fallback_group_m l2_capacity_fraction l2_reuse_cap group_bonus
-    fragment_k base_registers specialized_registers producer_warps tmem_registers specialized_tmem_registers
-    max_split_waves barrier_bytes bandwidth_floor l2_workspace_fraction sample_limit dominance_epsilon_us)
-  if(key STREQUAL "group_m" OR key STREQUAL "fragment_k")
-    string(APPEND code "{")
-  endif()
-  gemm_literal(value "${key}")
-  string(APPEND code "${value}, ")
-  if(key STREQUAL "group_bonus" OR key STREQUAL "specialized_tmem_registers")
-    string(APPEND code "}, ")
-  endif()
-endforeach()
-file(WRITE "${output}" "${code}}; }\n")
+file(WRITE "${output}" "${code}")

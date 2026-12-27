@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import Any, Callable, Sequence
+from typing import Any
 
+from proofline._utils import require_pos_int
 from proofline.config import current_config
 from proofline.hardware.arch_specs import recommend_async_pipeline_note
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
@@ -20,7 +22,13 @@ from proofline.scheduling.gemm_domain import (
 from proofline.scheduling.gemm_domain import (
     _simulate_stream_k_partitions as _simulate_stream_k_partitions,
 )
-from proofline.scheduling.policies import GemmPolicy, resolve_policy
+from proofline.scheduling.policies import (
+    GEMM_MODES,
+    GemmBackend,
+    GemmPolicy,
+    is_triton,
+    resolve_policy,
+)
 from proofline.scheduling.spatial import solve_2d_tile_pareto as solve_2d_tile_pareto
 
 
@@ -38,6 +46,7 @@ class _Query:
     stream: bool
     specialized: bool
     max_registers: int
+    triton: bool
 
 
 def _search(q: _Query) -> Search:
@@ -55,6 +64,7 @@ def _search(q: _Query) -> Search:
         exhaustive_for_proof=False,
         policy=q.policy,
         top_k=q.top_k,
+        triton=q.triton,
     )
 
 
@@ -123,7 +133,9 @@ def _contract(cap: ConstraintIR, policy: GemmPolicy, dk: str, k_i: int) -> Repor
             "fp16_accum_atol_under_default_bound": round(fp16_atol, 6)
             if fp16_atol is not None
             else None,
-            "fp32_accum_atol_under_default_bound": fp16_accum_contract["fp32_accum_atol"],
+            "fp32_accum_atol_under_default_bound": fp16_accum_contract[
+                "fp32_accum_atol"
+            ],
             "reason": (
                 f"{cap.arch} offers up to {cap.fp16_accum_peak_mult:.1f}x FP16-accum Tensor Core peak for FP16 inputs "
                 f"(K={k_i}, default [-6,6] bound: domain_valid={dom_valid}, may_overflow={may_ov}, atol={fp16_atol_raw}); "
@@ -150,7 +162,9 @@ def _candidate(row: Report) -> Report:
 
 
 def _rejections(domain: Search) -> list[Report]:
-    rejected_summary: list[Report] = [{**r, "tile": r["tile"].copy()} for r in domain.rejected]
+    rejected_summary: list[Report] = [
+        {**r, "tile": r["tile"].copy()} for r in domain.rejected
+    ]
     if domain.dominated_split is not None:
         data, split = domain.dominated_split
         best_zero_ws: Report = domain.rows[data]
@@ -178,6 +192,175 @@ def _rejections(domain: Search) -> list[Report]:
     return rejected_summary
 
 
+@dataclass(frozen=True)
+class _Slice:
+    bm: int
+    bn: int
+    bk: int
+    warps: int
+    mode: str
+    split: int
+
+
+def _probe(
+    tile: Sequence[int] | None, mode: str | None, split: int | None
+) -> _Slice | None:
+    if tile is None:
+        if mode is not None or split is not None:
+            raise ValueError(
+                "inspect_mode and inspect_split_k require inspect=(BM, BN, BK, warps)"
+            )
+        return None
+    if not isinstance(tile, Sequence) or len(tile) != 4:
+        raise ValueError("inspect requires (BM, BN, BK, warps)")
+    if split is not None:
+        split = require_pos_int(split, "inspect_split_k")
+    if mode is None:
+        mode = "split_k_two_stage" if split and split > 1 else "data_parallel"
+    if not isinstance(mode, str) or mode not in GEMM_MODES:
+        raise ValueError(f"inspect_mode must be one of {sorted(GEMM_MODES)}")
+    if split is None:
+        split = 2 if mode == "split_k_two_stage" else 1
+    bm, bn, bk, warps = (
+        require_pos_int(v, f"inspect[{i}]") for i, v in enumerate(tile)
+    )
+    return _Slice(bm, bn, bk, warps, mode, split)
+
+
+def _representative(policy: GemmPolicy, domain: Search) -> _Slice:
+    if domain.rows:
+        row: Report = domain.rows[0]
+        return _Slice(
+            row["BLOCK_M"],
+            row["BLOCK_N"],
+            row["BLOCK_K"],
+            row["num_warps"],
+            row["schedule_kind"],
+            row["split_k"],
+        )
+    # A probe for an empty domain is diagnostic, never a fallback candidate.
+    m, n, k = domain.info["grain"]
+    if policy.tiles != "derive":
+        m, n = policy.tiles[0]
+    if policy.block_k != "derive":
+        k = policy.block_k[0]
+    mode: str = policy.modes[0]
+    specialized: bool = mode == "warp_specialized_persistent"
+    teams = policy.specialized_warps if specialized else policy.warps
+    warps: int = policy.producer_warps * 2 if specialized else 1
+    if teams != "derive" and teams:
+        warps = teams[0]
+    split: int = 1
+    if mode == "split_k_two_stage":
+        split = (
+            policy.split_k[0] if policy.split_k != "derive" and policy.split_k else 2
+        )
+    return _Slice(m, n, k, warps, mode, split)
+
+
+def _describe_domain(
+    q: _Query, domain: Search, key: str, probe: _Slice | None
+) -> Report:
+    target: ConstraintIR = q.constraints
+    info: Report = domain.info
+    chosen: _Slice = probe or _representative(q.policy, domain)
+    window: Report = domain.inspect(
+        chosen.bm, chosen.bn, chosen.bk, chosen.warps, chosen.mode, chosen.split
+    )
+    window.update(
+        source="requested" if probe else "winner" if domain.rows else "representative",
+        BLOCK_M=chosen.bm,
+        BLOCK_N=chosen.bn,
+        BLOCK_K=chosen.bk,
+        num_warps=chosen.warps,
+        schedule_kind=chosen.mode,
+        split_k=chosen.split,
+        physical_register_limit=target.register_capacity(chosen.warps),
+    )
+    limits = target.limits
+    modes: dict[str, bool] = {
+        "data_parallel": True,
+        "split_k_two_stage": q.split,
+        "stream_k_persistent": q.stream,
+        "warp_specialized_persistent": q.specialized,
+    }
+    axes: Report = {
+        name: getattr(q.policy, name)
+        for name in (
+            "tiles",
+            "block_k",
+            "sync_stages",
+            "async_stages",
+            "warps",
+            "specialized_warps",
+            "split_k",
+        )
+    }
+    legacy: bool = not q.triton and "derive" not in axes.values()
+    limiters: list[str] = []
+    if window["stages"]:
+        last: int = max(window["stages"])
+        if last == window["storage_stages"]:
+            limiters.append("shared_memory")
+        if axes[info["stage_axis"]] == "derive":
+            if last == window["useful_stages"]:
+                limiters.append("reduction_steps")
+        elif last == max(axes[info["stage_axis"]]) or last < window["storage_stages"]:
+            limiters.append("policy")
+    elif window["status"] == "registers" and (
+        window["physical_register_limit"] is None
+        or window["registers"] <= window["physical_register_limit"]
+    ):
+        limiters.append("max_regs_per_thread")
+    else:
+        limiters.append(window["status"])
+    window["limiters"] = limiters
+    return {
+        "policy": key,
+        "backend": "triton" if q.triton else "model",
+        "source": "explicit_grid" if legacy else "derived",
+        "geometry": "explicit_pairs"
+        if axes["tiles"] != "derive"
+        else "binary_doublings",
+        "derived": [name for name, value in axes.items() if value == "derive"],
+        "axes": axes,
+        "stage_axis": info["stage_axis"],
+        "instruction_status": info["instruction_status"],
+        "instruction_family": info["instruction_family"],
+        "triton_unavailable_reason": info["unavailable_reason"],
+        "physical": {
+            "occupancy_supported": info["occupancy_supported"],
+            "warp_size": limits.warp_size,
+            "warps_per_cta": info["warps_per_cta"],
+            "shared_bytes_per_cta": info["shared_bytes_per_cta"],
+            "shared_bytes_per_sm": limits.smem_per_sm,
+            "shared_reservation_bytes": limits.smem_reservation,
+            "shared_quantum_bytes": limits.smem_quantum,
+            "register_quantum": limits.register_quantum,
+            "tensor_memory_bytes": target.tensor_memory_bytes,
+            "workspace_capacity_bytes": info["workspace_capacity_bytes"],
+        },
+        "query": {
+            "max_regs_per_thread": q.max_registers,
+            "max_split_waves": q.policy.max_split_waves,
+            "modes": [name for name in q.policy.modes if modes[name]],
+            "ranking": list(q.policy.ranking),
+        },
+        "grain": list(info["grain"]),
+        "operand_bytes": info["operand_bytes"],
+        "traffic_operand_bytes": target.profile.storage_bytes(
+            target.canonical_format(q.dtype)
+        ),
+        "priced": domain.feasible if legacy else info["priced"],
+        "panels": None if legacy else info["panels"],
+        "windows": None if legacy else info["windows"],
+        "max_stages": None if legacy else info["max_stages"],
+        "max_warps": None if legacy else info["max_warps"],
+        "max_split_k": None if legacy else info["max_split_k"],
+        "slice": window,
+    }
+
+
 def solve_gemm_schedule(
     m: int | Default = INHERIT,
     n: int | Default = INHERIT,
@@ -193,12 +376,27 @@ def solve_gemm_schedule(
     allow_stream_k: bool = True,
     allow_warp_spec: bool = True,
     target_name: str = "gemm",
+    backend: GemmBackend = "model",
+    inspect: Sequence[int] | None = None,
+    inspect_mode: str | None = None,
+    inspect_split_k: int | None = None,
     max_regs_per_thread: int | Default = INHERIT,
 ) -> dict[str, Any]:
-    """Competitively search low-level GEMM kernel schedules and return Top-K plans + rejected explanations."""
+    """Rank the joint GEMM domain induced by shape, target, lowering and policy.
+
+    Use backend="triton" for direct-pointer Triton schedules. Supply
+    inspect=(BM, BN, BK, warps) to explain a particular family's pipeline
+    depths in domain["slice"]; the ranking and certificate remain unchanged.
+    """
     defaults: ScheduleDefaults = ScheduleDefaults()
-    dev: GPU | None = None if isinstance(device, ConstraintIR) else defaults.device(device)
-    constraints: ConstraintIR = device if isinstance(device, ConstraintIR) else compile_constraints(dev)
+    dev: GPU | None = (
+        None if isinstance(device, ConstraintIR) else defaults.device(device)
+    )
+    constraints: ConstraintIR = (
+        device if isinstance(device, ConstraintIR) else compile_constraints(dev)
+    )
+    policy_key: str = defaults.policy("gemm", policy)
+    probe: _Slice | None = _probe(inspect, inspect_mode, inspect_split_k)
     q: _Query = _Query(
         defaults.count("m", m),
         defaults.count("n", n),
@@ -206,20 +404,27 @@ def solve_gemm_schedule(
         defaults.count("batch", batch),
         str(defaults.dtype(dtype)),
         constraints,
-        resolve_policy(defaults.policy("gemm", policy), GemmPolicy),
+        resolve_policy(policy_key, GemmPolicy),
         defaults.count("top_k", top_k),
         bool(allow_split_k),
-        bool(allow_stream_k),
-        bool(allow_warp_spec),
+        bool(allow_stream_k) and backend != "triton",
+        bool(allow_warp_spec) and backend != "triton",
         defaults.count("max_regs", max_regs_per_thread, "max_regs_per_thread"),
+        is_triton(backend),
     )
     ep_list: tuple[str, ...] = tuple(str(op) for op in epilogue_ops if str(op).strip())
     domain: Search = current_config().memoize(_search_cache)(q)
-    return _report(q, domain, ep_list, str(target_name), dev)
+    report: Report = _report(q, domain, ep_list, str(target_name), dev)
+    report["domain"] = _describe_domain(q, domain, policy_key, probe)
+    return report
 
 
 def _report(
-    q: _Query, domain: Search, ep_list: tuple[str, ...], target_name: str, dev: GPU | None
+    q: _Query,
+    domain: Search,
+    ep_list: tuple[str, ...],
+    target_name: str,
+    dev: GPU | None,
 ) -> Report:
     ref: Reference = domain.reference
     cap: ConstraintIR = q.constraints
@@ -227,14 +432,18 @@ def _report(
     dk: str = cap.canonical_format(q.dtype)
     numerics: Report = current_config().memoize(_contract_cache)(cap, policy, dk, q.k)
     best: Report | None = domain.rows[0] if domain.rows else None
-    signed_delta_us: float = ref.duration_us - best["_raw_est_us"] if best is not None else 0.0
+    signed_delta_us: float = (
+        ref.duration_us - best["_raw_est_us"] if best is not None else 0.0
+    )
     est_saved_vs_naive_us: float = max(0.0, signed_delta_us)
     rows: list[Report] = [_candidate(r) for r in domain.rows]
     top_candidates: list[Report] = rows[: domain.selected]
     alternatives: list[Report] = rows[domain.selected :]
     rejected_summary: list[Report] = _rejections(domain)
     # Native selection already guarantees distinct schedule/tile/split signatures.
-    autotune_configs: list[Report] = [row["triton_config"] for row in rows[: policy.autotune_limit]]
+    autotune_configs: list[Report] = [
+        row["triton_config"] for row in rows[: policy.autotune_limit]
+    ]
     falsification_conditions: list[str] = [
         "Reject custom Triton schedule if idle-GPU wall-clock latency regresses vs cuBLASLt (`F.linear` / `torch._scaled_mm`).",
         f"Reject if matched `ptxas --verbose` shows register spilling (`spill stores > 0`) or exceeds {cap.limits.smem_per_cta / 1024.0:.0f} KiB/CTA SMEM.",
@@ -242,20 +451,27 @@ def _report(
         "Validate forward + backward numerical parity against FP32 reference whenever changing reduction order or accumulation precision.",
     ]
 
+    # The target's preferred pipeline can describe warp specialization
+    # even when this particular grid has no producer/consumer split.
+    note: str = f"{cap.arch}: no feasible schedule"
+    if best:
+        note = (
+            f"{cap.arch}: {best['schedule_kind']}, {best['num_stages']}-stage, "
+            f"{best['num_warps']} warps, {best['mma_instruction']}"
+        )
+        if dev is not None and best["schedule_kind"] == "warp_specialized_persistent":
+            note += "; " + recommend_async_pipeline_note(dev, best["num_stages"], op_family="gemm")
+    if domain.info["unavailable_reason"]:
+        note += f"; Triton unavailable: {domain.info['unavailable_reason']}"
+        autotune_configs.clear()
+
     return {
         "target": target_name,
         "problem": {"batch": q.batch, "M": q.m, "N": q.n, "K": q.k, "dtype": dk},
         "device": cap.profile.name,
         "constraint_revision": cap.revision(),
         "arch": cap.arch,
-        # The catalog's human-facing pipeline template is optional metadata;
-        # a detached target should never pick up the host's ISA or labels.
-        "pipeline_isa_note": (
-            recommend_async_pipeline_note(dev, best["num_stages"] if best else 2, op_family="gemm")
-            if dev is not None
-            else f"{cap.arch}: {best['num_stages']}-stage {best['mma_instruction']}"
-            if best else f"{cap.arch}: no feasible schedule"
-        ),
+        "pipeline_isa_note": note,
         "baseline_assumed_tile": {
             "BLOCK_M": ref.bm,
             "BLOCK_N": ref.bn,
@@ -276,11 +492,15 @@ def _report(
         "est_saved_vs_naive_us": round(est_saved_vs_naive_us, 3),
         "epilogue_fusion": {
             "ops": ep_list,
-            "eliminated_hbm_mib": round((ref.epilogue_bytes if ep_list else 0.0) / (1024.0**2), 4),
+            "eliminated_hbm_mib": round(
+                (ref.epilogue_bytes if ep_list else 0.0) / (1024.0**2), 4
+            ),
             "eliminated_launches": int(bool(ep_list)),
             "est_saved_us": round(ref.epilogue_us, 3) if ep_list else 0.0,
             "recommended_backend": (
-                "cuBLASLt epilogue / CUTLASS EVT / fused Triton epilogue" if ep_list else "none"
+                "cuBLASLt epilogue / CUTLASS EVT / fused Triton epilogue"
+                if ep_list
+                else "none"
             ),
         },
         "numerical_contract": numerics.copy(),

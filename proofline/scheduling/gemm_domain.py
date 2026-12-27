@@ -1,24 +1,20 @@
 """Bind hardware and request snapshots to the native GEMM planner.
 
-The same lowering serves the recommender and proof. The latter turns off shape
-pruning and preserves every feasible candidate, including objective ties.
+The recommender and proof share a lowering. Certificates visit the full domain
+and keep the best row for each tracked predicate signature. The low-level
+feasibility() API still exposes every row, including objective ties.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import occupancy, schedule
 from proofline.config import current_config
-from proofline.hardware.arch_specs import (
-    ArchCapability,
-    _occupancy_limits,
-    _occupancy_report,
-    get_arch_capability,
-)
+from proofline.hardware.arch_specs import _occupancy_report
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import INHERIT, ScheduleDefaults
@@ -42,15 +38,19 @@ class Machine:
     launch: float
 
 
-def machine(dev: GPU) -> Machine:
-    cap: ArchCapability = get_arch_capability(dev)
+def machine(dev: GPU | ConstraintIR) -> Machine:
+    return _machine(compile_constraints(dev))
+
+
+@lru_cache(maxsize=128)
+def _machine(target: ConstraintIR) -> Machine:
     return Machine(
-        _occupancy_limits(dev),
-        dev.sm_count,
-        dev.BW,
-        cap.est_dram_latency_ns * 1e-9,
-        dev.peak_flops("fp32"),
-        dev.tau_graph,
+        target.limits,
+        int(target.device_facts()["sms"]),
+        target.profile.bandwidth(),
+        target.architecture_facts()["est_dram_latency_ns"] * 1e-9,
+        target.profile.peak_flops("fp32"),
+        target.profile.graph_seconds(),
     )
 
 
@@ -101,6 +101,8 @@ class Search:
     feasible: int
     selected: int
     histogram: dict[str, int]
+    info: Report
+    inspect: Callable[[int, int, int, int, str, int], Report]
     dominated_split: tuple[int, int] | None = None
 
 
@@ -109,7 +111,9 @@ def _prepare(
 ) -> gemm_search.GemmPlanner:
     from proofline._native import gemm_search
 
-    return gemm_search.GemmPlanner(constraints, spelling, policy, LAYOUT["shared_memory"])
+    return gemm_search.GemmPlanner(
+        constraints, spelling, policy, LAYOUT["shared_memory"]
+    )
 
 
 def _planner_cache() -> Callable[
@@ -128,11 +132,20 @@ def prepare_gemm_planner(
         raise ValueError("MMA dtype must be explicitly specified (got None)")
     # ISA aliases distinguish instructions sharing a throughput channel.
     spelling: str = str(dtype).strip().lower().removeprefix("torch.")
-    return current_config().memoize(_planner_cache)(compile_constraints(dev), spelling, policy)
+    return current_config().memoize(_planner_cache)(
+        compile_constraints(dev), spelling, policy
+    )
 
 
 def _simulate_l2_swizzle_reuse(
-    tiles_m: int, tiles_n: int, bm: int, bn: int, k: int, b_elem: float, n_sm: int, l2_bytes: float
+    tiles_m: int,
+    tiles_n: int,
+    bm: int,
+    bn: int,
+    k: int,
+    b_elem: float,
+    n_sm: int,
+    l2_bytes: float,
 ) -> tuple[int, float]:
     return schedule.grouped_reuse(
         tiles_m,
@@ -188,7 +201,8 @@ def _describe(
     ws: bool = row["schedule_kind"] == "warp_specialized_persistent"
     audit: Report = audits[bk]
     workspace: float = row["_raw_ws_alloc_b"]
-    smem_kb: float = row.pop("_smem_bytes") / 1024.0
+    shared_bytes: float = row.pop("_smem_bytes")
+    smem_kb: float = shared_bytes / 1024.0
     cliff: int | None = row["next_reg_cliff_down"] or None
     m, n, k = shape
 
@@ -207,6 +221,7 @@ def _describe(
         n_tail_utilization_pct=tail(n, bn),
         k_tail_utilization_pct=tail(k, bk),
         staged_smem_kb=round(smem_kb, 2),
+        shared_bytes=shared_bytes,
         smem_limit_per_cta_kb=round(smem_limit_bytes / 1024.0, 1),
         tmem_kb=round(row.pop("_tmem_bytes") / 1024.0, 2),
         occupancy_pct=round(row["_raw_occ_pct"], 1),
@@ -238,13 +253,16 @@ def enumerate_gemm(
     max_regs_per_thread: int,
     exhaustive_for_proof: bool,
     top_k: int = 0,
+    triton: bool = False,
 ) -> Search:
+    from proofline._native.gemm_search import GemmRequest
+
     limits: occupancy.Limits = constraints.limits
     isa: Report = constraints.instruction(dtype)
     atom: tuple[int, int, int] = isa["atom"]
     mma: str = isa["instruction_family"]
     planner: gemm_search.GemmPlanner = prepare_gemm_planner(constraints, dtype, policy)
-    result, bm, bn, witness, audits = planner.search(
+    request: GemmRequest = GemmRequest(
         m,
         n,
         k,
@@ -255,11 +273,31 @@ def enumerate_gemm(
         allow_stream_k,
         allow_warp_spec,
         exhaustive_for_proof,
+        triton,
     )
+    result, bm, bn, witness, audits, info = planner.solve(request)
+    info["instruction_status"] = isa["status"]
+    info["instruction_family"] = mma
+    facts: Report = constraints.architecture_facts()
+    info["stage_axis"] = (
+        "async_stages" if facts["has_cp_async"] or facts["has_tma"] else "sync_stages"
+    )
+    if triton:
+        # Bank repair describes a possible staged layout. Triton itself
+        # chooses the layout; its actual panel has no explicit row padding.
+        for audit in audits.values():
+            audit["scope"] = "analytical_alternative"
     rows, failures, histogram, attempted, feasible, selected, baseline = result
-    weights: float = batch * k * n * constraints.profile.storage_bytes(constraints.canonical_format(dtype))
+    weights: float = (
+        batch
+        * k
+        * n
+        * constraints.profile.storage_bytes(constraints.canonical_format(dtype))
+    )
     for row in rows:
-        _describe(row, (m, n, k), weights, limits.smem_per_cta, policy, mma, atom, audits)
+        _describe(
+            row, (m, n, k), weights, limits.smem_per_cta, policy, mma, atom, audits
+        )
     rejected: list[Report] = []
     for kind, tile, regs, smem, bucket in failures[: policy.explain_limit]:
         if bucket == "tmem_limit":
@@ -268,12 +306,18 @@ def enumerate_gemm(
             reason: str = f"TMEM accumulator ({size:.1f} KiB) > {constraints.arch} TMEM limit ({constraints.tensor_memory_bytes / 1024.0:.0f} KiB)"
         else:
             occ: Report = _occupancy_report(
-                regs, tile["num_warps"] * limits.warp_size, smem, constraints.arch, limits
+                regs,
+                tile["num_warps"] * limits.warp_size,
+                smem,
+                constraints.arch,
+                limits,
             )
             reason = occ["infeasible_reason"] or (
                 f"est regs/thread ({occ['quantized_regs_per_thread']}) > cap ({max_regs_per_thread})"
             )
-        rejected.append({"schedule_kind": kind, "tile": tile, "bucket": bucket, "reason": reason})
+        rejected.append(
+            {"schedule_kind": kind, "tile": tile, "bucket": bucket, "reason": reason}
+        )
     return Search(
         Reference(*baseline, bm, bn),
         rows,
@@ -282,5 +326,7 @@ def enumerate_gemm(
         feasible,
         selected,
         histogram,
+        info,
+        partial(planner.inspect, request),
         witness,
     )

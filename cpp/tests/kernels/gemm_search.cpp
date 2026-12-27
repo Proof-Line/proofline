@@ -1,7 +1,98 @@
+#include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <proofline/kernels/gemm_search.hpp>
+#include <proofline/kernels/kernel_catalog.hpp>
+#include <set>
+#include <tuple>
 using namespace proofline::kernels;
+
+namespace {
+using namespace proofline::schedule;
+
+void
+verify_search(const GemmTarget& target, bool triton, std::vector<Metric> ranking) {
+    GemmPolicy policy = builtin_gemm_policy();
+    policy.ranking = std::move(ranking);
+    const GemmPlanner planner(target, policy, builtin_bank_policy());
+    GemmRequest q{81, 49, 1027, 1, 142, 0};
+    q.triton = triton;
+    const auto full = planner.search(q);
+    const auto& rows = full.ranking.candidates;
+    assert(!rows.empty() && full.domain.priced == rows.size());
+
+    // Independent exhaustive best-per-signature sort, including ties,
+    // compared to the split skyline and stage interval reduction.
+    const auto metric = [](const Candidate& c, Metric kind) {
+        switch (kind) {
+        case Metric::latency:
+            return c.latency_us;
+        case Metric::occupancy:
+            return -c.occupancy;
+        case Metric::workspace:
+            return c.workspace;
+        case Metric::wave:
+            return -c.wave_efficiency;
+        }
+        return 0.;
+    };
+    std::vector<const Candidate*> sorted;
+    for (const auto& row : rows)
+        sorted.push_back(&row);
+    std::stable_sort(sorted.begin(), sorted.end(), [&](const Candidate* a, const Candidate* b) {
+        for (auto key : policy.ranking) {
+            if (metric(*a, key) != metric(*b, key))
+                return metric(*a, key) < metric(*b, key);
+        }
+        return false;
+    });
+    for (std::size_t k : {1, 3, 11}) {
+        q.top_k = k;
+        const auto plan = planner.search(q);
+        assert(plan.ranking.feasible == rows.size());
+        assert(plan.domain.windows == full.domain.windows);
+        assert(plan.domain.panels == full.domain.panels);
+        assert(plan.domain.priced < rows.size());
+        std::set<std::tuple<Kind, Count, Count, Count>> signatures;
+        std::set<Kind> represented;
+        std::vector<const Candidate*> prefix;
+        std::map<Kind, const Candidate*> alternatives;
+        for (const Candidate* expected : sorted) {
+            const auto& t = expected->tile;
+            const auto kind = t.strategy.kind;
+            if (!signatures.emplace(kind, t.m, t.n, t.strategy.split).second)
+                continue;
+            const bool new_mode = represented.emplace(kind).second;
+            if (prefix.size() < k)
+                prefix.push_back(expected);
+            else if (new_mode && kind != Kind::specialized)
+                alternatives.emplace(kind, expected);
+        }
+        // The SDK exposes one alternative per mode in protocol order.
+        for (const auto& entry : alternatives)
+            prefix.push_back(entry.second);
+        std::size_t next = 0;
+        for (const Candidate* expected : prefix) {
+            const auto& t = expected->tile;
+            const auto& actual = plan.ranking.candidates.at(next++);
+            const auto& a = actual.tile;
+            assert(a.m == t.m && a.n == t.n && a.k == t.k);
+            assert(a.strategy.kind == t.strategy.kind && a.strategy.split == t.strategy.split);
+            assert(a.strategy.stages == t.strategy.stages && a.strategy.warps == t.strategy.warps);
+            assert(actual.latency_us == expected->latency_us);
+        }
+        assert(next == plan.ranking.candidates.size());
+    }
+
+    // The standalone API can supply a floor independent of the three
+    // host walls. The best feasible witness must still survive projection.
+    const double threshold = rows[rows.size() / 2].latency_us;
+    const GemmConstraints req{0., threshold, threshold};
+    const auto exact = planner.certificate(q, req, {.01, .02, .03});
+    assert(exact.enumeration.feasible == rows.size() && exact.witness);
+    assert(exact.enumeration.candidates.at(*exact.witness).latency_us == threshold);
+}
+} // namespace
 
 int
 main() {
@@ -87,18 +178,31 @@ main() {
     const auto latency = proof.enumeration.candidates.at(*proof.witness).latency_us;
     assert(planner.feasibility(q, {0., 0., latency}).witness == proof.witness);
     assert(!planner.feasibility(q, {0., 0., std::nextafter(latency, 0.)}).witness);
-    // A single-stage 16x32 block fits; widening N for FP8 scale ownership
-    // needs a new allocation and can exhaust the same physical carveout.
+    // Scale ownership intersects the query. A pinned output width can
+    // exclude this implementation even on a large machine.
     GemmTarget small = target;
     small.machine.limits.smem_per_sm = small.machine.limits.smem_per_cta = 4096;
     const GemmPlanner constrained(small, policy, banks);
     const auto one = constrained.triton_tile(q, false);
     assert(one && one->strategy.stages == 1 && one->strategy.kind == Kind::data);
     assert(!constrained.triton_tile(q, true));
-    assert(planner.triton_tile(q, true)->n == 128);
+    assert(!planner.triton_tile(q, true));
+    GemmPolicy scaled = policy;
+    scaled.tiles = {{16, 128}};
+    assert(!GemmPlanner(small, scaled, banks).triton_tile(q, true));
+    assert(GemmPlanner(target, scaled, banks).triton_tile(q, true)->n == 128);
 
     // A changed source policy does not alter a prepared search.
     policy.block_k = {8};
     assert(GemmPlanner(target, policy, banks).search(q).ranking.attempted == 0);
     assert(planner.search(q).ranking.attempted == 8);
+
+    verify_search(
+        target,
+        false,
+        {Metric::latency, Metric::workspace, Metric::occupancy, Metric::wave}
+    );
+    verify_search(target, true, {Metric::wave, Metric::occupancy});
+    verify_search(target, false, {Metric::occupancy, Metric::latency});
+    verify_search(target, true, {Metric::workspace});
 }

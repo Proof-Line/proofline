@@ -92,12 +92,13 @@ ranking = ["workspace", "latency"]
             )
 
 
-def test_objectives_and_cache_lifetime() -> None:
+def test_legacy_objectives_and_cache_lifetime() -> None:
     def expert() -> dict[str, Any]:
-        return solve_gemm_schedule(192, 2304, 5120, device="rtx5090_measured")
+        return solve_gemm_schedule(192, 2304, 5120, device="rtx5090_measured", policy="gemm_legacy")
 
     first: dict[str, Any] = expert()
     fastest: dict[str, Any] = first["best_schedule"]
+    assert (first["n_candidates_evaluated"], first["n_feasible"]) == (1696, 1376)
     assert fastest["schedule_kind"] == "stream_k_persistent"
     first["top_candidates"][0]["smem_bank_audit"].clear()
     first["best_schedule"]["triton_config"].clear()
