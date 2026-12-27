@@ -39,6 +39,17 @@ struct RowWork {
     bool training{};
 };
 
+// One CTA owns a row. The full team limits residency; only warps
+// carrying payload issue the data scans. Repeated scans can hit cache,
+// but all requests still pay the local bandwidth wall.
+struct RowGrid {
+    double rows, payload_warps, resident_ctas, requested_bytes;
+    double scan_bytes{}, reread_bytes{};
+};
+
+[[nodiscard]] machine::Cost
+price_row_grid(const machine::Target&, RowGrid, machine::Cost compulsory);
+
 [[nodiscard]] machine::Cost estimate_row(
     const machine::Target&,
     const kernels::KernelProgram&,

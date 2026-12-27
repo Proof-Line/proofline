@@ -318,6 +318,102 @@ Schedule::attention(const Values& values, double output_bytes) {
     return cost;
 }
 
+// ATen 2.11 launches one CTA per normalized suffix on CUDA. Its
+// vectorized RMSNorm and LayerNorm share a fixed four-warp team. The
+// width decides how many of those warps carry four-element loads, not
+// how many warp slots the CTA occupies.
+// https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L965-L1064
+// https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/thread_constants.h#L16-L18
+Cost
+cuda_normalization(
+    const Target& target,
+    std::string_view format,
+    std::size_t width,
+    double rows,
+    std::size_t affine,
+    double statistics,
+    bool rms,
+    Cost cost
+) {
+    const auto& limits = target.limits;
+    if (!target.constraints
+        || target.constraints->profile().device().vendor != "nvidia"
+        || !limits.supported
+        || limits.warp_size != 32
+        || (format != "fp32" && format != "fp16" && format != "bf16" && format != "fp64"))
+        return machine::estimate(target, std::move(cost));
+
+    // The register allocation of a precompiled vendor binary is opaque.
+    // Use the optimistic residency ceiling from its known launch resources.
+    // A profile incompatible with this particular ATen implementation
+    // keeps the generic library quote rather than excluding the provider.
+    using occupancy::Count;
+    const auto grid = [&](Count threads,
+                          Count values_per_lane,
+                          double scratch,
+                          double requested) -> std::optional<RowGrid> {
+        const occupancy::Result allocation = occupancy::evaluate(limits, {1, threads, scratch});
+        if (allocation.infeasible)
+            return {};
+        const double payload = std::ceil(double(width) / (values_per_lane * limits.warp_size));
+        return RowGrid{
+            rows,
+            std::min<double>(allocation.warps_per_cta, payload),
+            double(allocation.resident_ctas),
+            requested
+        };
+    };
+    const double data = rows * width * target.element_bytes;
+    const double write_requests = data * (1. + affine);
+    cost.sfu_ops = rows;
+    constexpr Count vector = 4;
+    constexpr Count warps = 4;
+    // Assume aligned contiguous tensors for the fast path, as elsewhere
+    // in the source model. FP32 counts must represent the entire suffix.
+    if (format != "fp64"
+        && width % vector == 0
+        && width <= (1ULL << std::numeric_limits<float>::digits)) {
+        constexpr double scratch = warps * 3 / 2 * sizeof(float);
+        // compute_stats scans X, then the writeback pass reloads X and
+        // reads each affine parameter once per logical row.
+        std::optional<RowGrid> launch = grid(
+            warps * limits.warp_size,
+            vector,
+            scratch,
+            2. * data + write_requests + statistics
+        );
+        if (!launch)
+            return machine::estimate(target, std::move(cost));
+        launch->scan_bytes = launch->reread_bytes = data;
+        cost.scratch = scratch;
+        return price_row_grid(target, *launch, std::move(cost));
+    }
+
+    // The scalar fallback separates the statistics from the output pass.
+    // Its reduction reserves one WelfordData<acc_t,int64_t> per warp lane.
+    // https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/block_reduce.cuh#L5
+    // https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/SharedReduceOps.h#L75-L81
+    const double scratch = limits.warp_size * (format == "fp64" ? 32. : 24.);
+    const std::optional<RowGrid> moments = grid(512, 1, scratch, data + statistics);
+    const std::optional<RowGrid> apply = grid(256, 1, 0., data + write_requests + statistics);
+    if (!moments || !apply)
+        return machine::estimate(target, std::move(cost));
+    Cost reduction{
+        .work = rows * (width * (rms ? 2. : 3.) + 2.),
+        .sfu_ops = rows,
+        .bytes = data + statistics,
+        .scratch = scratch,
+        .launches = 1,
+        .peak_bytes = statistics
+    };
+    cost.work -= reduction.work;
+    cost.sfu_ops = 0.;
+    return machine::sequence(
+        price_row_grid(target, *moments, std::move(reduction)),
+        price_row_grid(target, *apply, std::move(cost))
+    );
+}
+
 std::optional<Costs>
 Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
     const bool device = kernel != nullptr;
@@ -413,6 +509,17 @@ Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
             guard,
             {width, out.count, elements(x) * target_.element_bytes},
             named
+        );
+    } else if (rms || layer) {
+        named = cuda_normalization(
+            target_,
+            format,
+            columns_,
+            rows,
+            op_.inputs.size() - 1,
+            statistics,
+            rms,
+            std::move(named)
         );
     } else
         named = machine::estimate(target_, named);

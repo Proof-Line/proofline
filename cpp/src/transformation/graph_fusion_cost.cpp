@@ -188,6 +188,26 @@ sfu_ops(const Terms& terms, const Term& term, bool approx_sfu = false) {
     return 0;
 }
 
+// A generated normalization may be quoted directly from a recognized
+// standard pattern or via Pricing::execution. Account for the launcher at
+// the common boundary so either path pays for exactly one invocation.
+Cost
+generated_launch(const machine::Target& target, kernels::Backend backend, Cost cost) {
+    if (target.eager
+        && backend == kernels::Backend::Triton
+        && target.triton_wrapper_us > 0.
+        && cost.demand
+        && !cost.demand->steps.empty()) {
+        auto& step = cost.demand->steps.front();
+        step.triton_wrapper_us = target.triton_wrapper_us;
+        step.regime = calibration::LaunchRegime::EagerTritonPython;
+        const auto pred = calibration::predict(machine::resolved_calibration(target), *cost.demand);
+        cost.us = pred.us;
+        cost.log_sigma = pred.log_sigma;
+    }
+    return cost;
+}
+
 } // namespace
 
 Cost
@@ -203,7 +223,7 @@ estimate_row(
         cost.scratch = backend == kernels::Backend::Triton
                            ? kernels::triton_row_shared_bytes(guard.warps)
                            : kernels::cuda_row_shared_bytes(program.family, row.width);
-        return machine::estimate(target, std::move(cost));
+        return generated_launch(target, backend, machine::estimate(target, std::move(cost)));
     }
     const auto launch =
         row_launch(program, backend, target, row.width, guard.block, guard.warps, row.training);
@@ -220,17 +240,35 @@ estimate_row(
         cost.peak_bytes = cost.peak_bytes.value_or(0.) + tape;
         cost.bytes += tape;
     }
-    const auto& policy = kernels::builtin_reduction_policy();
     const double repeats = resources.input_passes - 1;
     const double merges = (resources.chunks - 1) * rows;
     cost.work += row.prefix_ops * repeats + merges * (softmax ? 4. : rms ? 1. : 2.);
     cost.sfu_ops = row.prefix_sfu * resources.input_passes
                    + (softmax ? (resources.streaming ? 3. : 2.) * row.elements + merges : rows);
+    const double requested =
+        row_requests(program, resources.input_passes, row.elements, target.element_bytes, tape);
+    cost = price_row_grid(
+        target,
+        {rows,
+         double(launch.warps),
+         double(launch.resident_ctas),
+         requested,
+         row.data_bytes,
+         row.data_bytes * repeats},
+        std::move(cost)
+    );
+    return generated_launch(target, backend, std::move(cost));
+}
+
+Cost
+price_row_grid(const machine::Target& target, RowGrid grid, Cost cost) {
+    const auto& policy = kernels::builtin_reduction_policy();
+    const double rows = grid.rows;
+    const double requested = grid.requested_bytes;
     const double sms = std::max<std::size_t>(1, target.sms);
     const double waves = std::ceil(rows / sms);
-    const double resident =
-        std::min(rows, sms * std::max<occupancy::Count>(1, launch.resident_ctas));
-    const double active_warps = std::max(1., resident / sms) * launch.warps;
+    const double resident = std::min(rows, sms * std::max(1., grid.resident_ctas));
+    const double active_warps = std::max(1., resident / sms) * grid.payload_warps;
     const double issue =
         std::min(1., active_warps / std::max<occupancy::Count>(1, target.limits.partitions));
     const double fill = rows / (waves * sms);
@@ -240,12 +278,9 @@ estimate_row(
     // concurrent rows fits in cache. Preserve the full request count for
     // hierarchical pricing and the reduced DRAM volume in the quote.
     const double compulsory = cost.bytes;
-    const double requested =
-        row_requests(program, resources.input_passes, row.elements, target.element_bytes, tape);
-    const double reread = row.data_bytes * repeats;
     const bool cached =
-        resident * row.data_bytes / rows <= policy.cache_fraction * target.cache_bytes;
-    cost.bytes += reread * (cached ? policy.cache_traffic_fraction : 1.);
+        resident * grid.scan_bytes / rows <= policy.cache_fraction * target.cache_bytes;
+    cost.bytes += grid.reread_bytes * (cached ? policy.cache_traffic_fraction : 1.);
     cost = machine::estimate(target, std::move(cost));
     if (cost.demand && !cost.demand->steps.empty()) {
         auto& step = cost.demand->steps.front();
@@ -564,7 +599,7 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
             const auto width = kernel.program.width().value_or(
                 kernels::normalized_width(*lhs, kernel.program.dynamic_axes)
             );
-            cost = estimate_row(
+            return estimate_row(
                 hardware,
                 kernel.program,
                 options_.backend,
@@ -572,22 +607,12 @@ Pricing::execution(const Launch& launch, std::span<const Id> outputs) const {
                 {width, *writes, data_bytes, prefix_work, prefix_sfu, options_.training},
                 cost
             );
-        } else
-            cost = machine::estimate(hardware, cost);
-        if (machine::uses_ktier(hardware)
-            && hardware.eager
-            && options_.backend == kernels::Backend::Triton
-            && hardware.triton_wrapper_us > 0.
-            && cost.demand
-            && !cost.demand->steps.empty()) {
-            cost.demand->steps.front().triton_wrapper_us += hardware.triton_wrapper_us;
-            cost.demand->steps.front().regime = calibration::LaunchRegime::EagerTritonPython;
-            const auto pred =
-                calibration::predict(machine::resolved_calibration(hardware), *cost.demand);
-            cost.us = pred.us;
-            cost.log_sigma = pred.log_sigma;
         }
-        return cost;
+        return generated_launch(
+            hardware,
+            options_.backend,
+            machine::estimate(hardware, std::move(cost))
+        );
     }
     // Both implementations write the activation directly. A library
     // epilogue inherits the library's matrix schedule (including split-K
