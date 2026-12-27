@@ -195,6 +195,19 @@ def test_budget_is_specific_to_split_searches() -> None:
         )
 
 
+def test_terminal_identifies_the_shortfall_on_the_requested_slice(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    main(
+        "schedule gemm --gpu h100 --backend triton --dtype bf16 --m 64 --n 128 --k 65536 "
+        "--inspect 16 16 16 2 --inspect-split-k 3 --max-workspace-bytes 98303 --top-k 1".split()
+    )
+    text: str = capsys.readouterr().out
+    assert "Partial storage: 98304 B, split upper bound=2" in text
+    assert "effective limit=98303 B" in text
+    assert "split_k=2" in text
+
+
 @pytest.mark.parametrize("verb", ["schedule reduction", "forge scaffold reduction"])
 def test_terminal_distinguishes_hardware_from_request(
     verb: str, target: ConstraintIR, tmp_path: Path, capsys: pytest.CaptureFixture[str]

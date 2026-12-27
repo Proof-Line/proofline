@@ -243,6 +243,12 @@ def _print_gemm_domain(domain: dict[str, Any]) -> None:
         f"{window['registers']} registers/thread (physical: {window['physical_register_limit']}, "
         f"effective: {window['register_limit']})"
     )
+    if window["schedule_kind"] in ("split_k_two_stage", "stream_k_persistent"):
+        detail: str = (
+            f", split upper bound={window['max_split_k']}"
+            if window["schedule_kind"] == "split_k_two_stage" else ""
+        )
+        print(f"    Partial storage: {_bytes(window['workspace_bytes'])}{detail}")
     stages: list[int] = window["stages"]
     choices: str = (
         f"{stages[0]}..{stages[-1]}"
