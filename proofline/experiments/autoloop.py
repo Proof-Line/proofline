@@ -72,6 +72,7 @@ from proofline.experiments.optimization.runtime import (
     _sanitize_json,
     _serialize_gpu_profile,
     _strict_int,
+    _with_target_formats,
     as_mapping,
     evidence_source,
 )
@@ -87,7 +88,7 @@ from proofline.experiments.optimization.schedules import (
 from proofline.experiments.optimization.signals import (
     _has_positive_hw_defect as _has_positive_hw_defect,
 )
-from proofline.experiments.optimization.store import SessionStore
+from proofline.experiments.optimization.store import SessionStore, _with_session_formats
 from proofline.experiments.optimization.workload import (
     _candidate_pattern_signature as _candidate_pattern_signature,
 )
@@ -157,13 +158,14 @@ class OptimizationSession(SessionStore):
     """Crash-safe JSON-backed optimization session for human/agent/search closed loops."""
 
     @classmethod
+    @_with_target_formats
     def create(
         cls,
         state_path: str | Path,
         *,
         baseline_model: nn.Module,
         example_input: Any,
-        gpu: GPU | str | Path | None = None,
+        gpu: GPU | ConstraintIR | str | Path | None = None,
         dtype: str | None = None,
         eval_mode: bool = True,
         memory_budget_mb: float | None = None,
@@ -175,7 +177,7 @@ class OptimizationSession(SessionStore):
         baseline_label: str = "baseline",
         baseline_source_sha256: str | None = None,
     ) -> "OptimizationSession":
-        device_spec: GPU | str | Path = gpu if gpu is not None else option("gpu", None)
+        device_spec: GPU | ConstraintIR | str | Path = gpu if gpu is not None else option("gpu", None)
         dtype = option("dtype", dtype)
         target_efficiency = option("target_efficiency", target_efficiency)
         patience_no_gain = option("patience", patience_no_gain)
@@ -192,7 +194,9 @@ class OptimizationSession(SessionStore):
             raise ValueError(f"target_efficiency must be in (0, 1], got {target_efficiency!r}")
         target_efficiency = float(target_efficiency)
         _parse_dtype(dtype)
-        gpu_obj = _resolve_gpu_device(device_spec)
+        profile: GPU = _resolve_gpu_device(device_spec)
+        constraints: ConstraintIR = profile.constraint_ir()
+        gpu_obj: GPU = _resolve_gpu_device(constraints)
         max_regs_per_thread = _strict_int(max_regs_per_thread, "max_regs_per_thread", min_val=1, max_val=255)
         patience_no_gain = _strict_int(patience_no_gain, "patience_no_gain", min_val=1, max_val=100)
         min_sp = _finite_pos(min_expected_speedup_x, "min_expected_speedup_x")
@@ -225,10 +229,12 @@ class OptimizationSession(SessionStore):
             trace_error = str(exc)
             base_an = {}
             base_plan = {}
+        # Benchmark identity uses the concrete tensor ABI; the session keeps
+        # the user's spelling for instruction and schedule selection.
         wl_id = build_workload_identity(
             baseline_model,
             example_input,
-            dtype=dtype,
+            dtype=_dtype_key(dtype),
             eval_mode=eval_mode,
             phase_scope="fwd",
         )
@@ -286,7 +292,9 @@ class OptimizationSession(SessionStore):
             "updated_at_epoch_s": round(time.time(), 3),
             "config": {
                 "gpu_spec": gpu_spec_str,
-                "gpu_profile": _serialize_gpu_profile(gpu_obj),
+                "gpu_profile": _serialize_gpu_profile(profile),
+                "constraint_ir": constraints.to_dict(),
+                "constraint_revision": constraints.revision(),
                 "device_name": gpu_obj.name,
                 "arch": gpu_obj.arch,
                 "dtype": dtype,
@@ -360,7 +368,7 @@ class OptimizationSession(SessionStore):
             "history": [],
             "latest_diagnosis": _sanitize_json(init_diag),
         }
-        sess = cls(state_path, state)
+        sess = cls(state_path, state, gpu_obj)
         sess._save()
         return sess
 
@@ -378,15 +386,9 @@ class OptimizationSession(SessionStore):
         sass_dump: str | Path | Mapping[str, Any] | None = None,
         inductor_cache: str | Path | Mapping[str, Any] | None = None,
         inductor_code: str | Path | None = None,
-        gpu_override: GPU | str | Path | None = None,
+        gpu_override: GPU | ConstraintIR | str | Path | None = None,
     ) -> dict[str, Any]:
-        base_gpu = self._gpu(None)
-        eff_gpu = self._gpu(gpu_override)
-        if gpu_override is not None and eff_gpu != base_gpu:
-            raise ValueError(
-                f"gpu_override ({eff_gpu.name}) differs from persisted session GPU ({base_gpu.name}); "
-                "diagnose uses session baseline/history telemetry, so create a separate OptimizationSession for a different GPU"
-            )
+        eff_gpu: GPU = self._gpu(gpu_override)
         cfg = self.state["config"]
         base = self.state["baseline"]
         best = self.state["best_candidate"]
@@ -425,7 +427,7 @@ class OptimizationSession(SessionStore):
                 "kernel_schedules": base.get("kernel_schedules") or [],
             }
         diag = diagnose_optimization_gap(
-            gpu=self._gpu(gpu_override),
+            gpu=eff_gpu,
             dtype=str(cfg["dtype"]),
             eval_mode=bool(cfg["eval_mode"]),
             opt_plan=opt_stub,
@@ -456,30 +458,31 @@ class OptimizationSession(SessionStore):
         top_k: int | None = None,
         min_expected_speedup_x: float | None = None,
         prune_pareto_dominated: bool = False,
-        gpu_override: GPU | str | Path | None = None,
+        gpu_override: GPU | ConstraintIR | str | Path | None = None,
         baseline_model: nn.Module | None = None,
     ) -> dict[str, Any]:
         cfg = self.state["config"]
         base_gpu = self._gpu(None)
-        eff_gpu = self._gpu(gpu_override)
+        eff_gpu = self._gpu(gpu_override, allow_retarget=True)
         base_target: nn.Module | Mapping[str, Any] = self.state["baseline"]
-        if gpu_override is not None and eff_gpu != base_gpu:
+        if eff_gpu is not base_gpu:
             if baseline_model is None or example_input is None:
                 raise ValueError(
                     "gpu_override differs from persisted session GPU; pass baseline_model and example_input "
                     "so the baseline and candidates are evaluated on the same device"
                 )
-            verify_baseline(
-                self.state["baseline"], cfg, baseline_model, example_input, measuring=False
-            )
+            with use_config(host_configuration(base_gpu)):
+                verify_baseline(
+                    self.state["baseline"], cfg, baseline_model, example_input, measuring=False
+                )
             base_target = baseline_model
-        use_calibrator = self._calibrator() if (gpu_override is None or eff_gpu == base_gpu) else None
+        use_calibrator = self._calibrator() if eff_gpu is base_gpu else None
         res = prune_and_rank_candidates(
             base_target,
             candidates,
             example_input=example_input,
             gpu=eff_gpu,
-            dtype=str(cfg["dtype"]),
+            dtype=str(cfg["dtype"]) if eff_gpu is base_gpu else base_gpu.constraint_ir().canonical_format(str(cfg["dtype"])),
             eval_mode=bool(cfg["eval_mode"]),
             top_k=top_k,
             min_expected_speedup_x=(
@@ -555,7 +558,7 @@ class OptimizationSession(SessionStore):
         tags: Sequence[str],
         notes: str,
         require_workload_binding: bool | None = None,
-        expected_device_override: GPU | str | Path | None = None,
+        expected_device_override: GPU | ConstraintIR | str | Path | None = None,
         diag_evidence: Mapping[str, Any] | None = None,
         cand_analysis: Mapping[str, Any] | None = None,
         cand_opt_plan: Mapping[str, Any] | None = None,
@@ -564,13 +567,7 @@ class OptimizationSession(SessionStore):
     ) -> dict[str, Any]:
         cfg = self.state["config"]
         base_wl = self.state["baseline"].get("workload_identity")
-        base_gpu = self._gpu(None)
-        gpu_target = self._gpu(expected_device_override)
-        if expected_device_override is not None and gpu_target != base_gpu:
-            raise ValueError(
-                f"expected_device_override ({gpu_target.name}) differs from persisted session GPU ({base_gpu.name}); "
-                "create a separate OptimizationSession for a different target GPU"
-            )
+        gpu_target: GPU = self._gpu(expected_device_override)
         dev_name_cfg = str(gpu_target.name or "")
         wl_valid = bool(
             isinstance(base_wl, Mapping)
@@ -587,7 +584,7 @@ class OptimizationSession(SessionStore):
             val_ok, val_tier, val_reason = validate_bench_report(
                 bench_rep,
                 expected_device=exp_dev,
-                expected_dtype=str(cfg.get("dtype") or ""),
+                expected_dtype=_dtype_key(cfg["dtype"]),
                 expected_workload=dict(base_wl),
                 require_workload_binding=True,
             )
@@ -802,6 +799,7 @@ class OptimizationSession(SessionStore):
             or (arch_l == "generic" and vendor_l in ("", "generic", "cpu"))
         )
 
+    @_with_session_formats
     def evaluate_candidate(
         self,
         candidate_id: str,
@@ -827,7 +825,7 @@ class OptimizationSession(SessionStore):
         notes: str | None = None,
         tags: Sequence[str] = (),
         force_skip_prune: bool = False,
-        gpu_override: GPU | str | Path | None = None,
+        gpu_override: GPU | ConstraintIR | str | Path | None = None,
         baseline_source_sha256: str | None = None,
     ) -> dict[str, Any]:
         """Full closed-loop step: zero-GPU prune -> optional HW audit -> isolated paired bench -> update state."""
@@ -838,12 +836,7 @@ class OptimizationSession(SessionStore):
         seed = option("seed", seed)
         notes = option("notes", notes)
         cid = candidate_id.strip()
-        base_gpu = self._gpu(None)
-        if gpu_override is not None and self._gpu(gpu_override) != base_gpu:
-            raise ValueError(
-                f"gpu_override ({self._gpu(gpu_override).name}) differs from persisted session GPU ({base_gpu.name}); "
-                "create a separate OptimizationSession for a different target GPU"
-            )
+        base_gpu: GPU = self._gpu(gpu_override)
         cfg = self.state["config"]
         verify_baseline(
             self.state["baseline"], cfg, baseline_model, example_input, measuring=True
@@ -1007,7 +1000,7 @@ class OptimizationSession(SessionStore):
             baseline_model,
             candidate_model,
             example_input,
-            dtype=str(cfg["dtype"]),
+            dtype=_dtype_key(cfg["dtype"]),
             backend=eff_backend,
             warmup=warmup,
             iters=iters,
@@ -1033,7 +1026,7 @@ class OptimizationSession(SessionStore):
                     baseline_model,
                     candidate_model,
                     example_input,
-                    dtype=str(cfg["dtype"]),
+                    dtype=_dtype_key(cfg["dtype"]),
                     backend=eff_backend,
                     rtol=rtol,
                     atol=atol,
@@ -1075,6 +1068,7 @@ class OptimizationSession(SessionStore):
             error_localization_summary=err_loc_sum,
         )
 
+    @_with_session_formats
     def record_external_bench(
         self,
         candidate_id: str,
@@ -1116,6 +1110,7 @@ class OptimizationSession(SessionStore):
                 "schema_version": self.state["schema_version"],
                 "state_path": str(self.state_path),
                 "device": self.state["config"]["device_name"],
+                "constraint_revision": self.state["config"].get("constraint_revision"),
                 "arch": self.state["config"]["arch"],
                 "dtype": self.state["config"]["dtype"],
                 "eval_mode": self.state["config"]["eval_mode"],

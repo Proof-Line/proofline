@@ -20,19 +20,22 @@ from proofline.experiments.optimization.runtime import (
     _normalize_bound_label,
     _resolve_gpu_device,
     _strict_int,
+    _with_target_formats,
     evidence_source,
 )
 from proofline.experiments.optimization.signals import _has_positive_hw_defect
 from proofline.graph.meter import _parse_dtype, analyze
 from proofline.graph.trace import require_complete_report
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
 
+@_with_target_formats
 def diagnose_optimization_gap(
     *,
     model: nn.Module | None = None,
     example_input: Any = None,
-    gpu: GPU | str | Path | None = None,
+    gpu: GPU | ConstraintIR | str | Path | None = None,
     dtype: str | None = None,
     eval_mode: bool = True,
     opt_plan: Mapping[str, Any] | None = None,
@@ -50,7 +53,7 @@ def diagnose_optimization_gap(
     min_remaining_headroom_x: float | None = None,
 ) -> dict[str, Any]:
     """Decompose `T_measured - T_roofline_floor` (or static eager gap) into ranked actions + stopping decision."""
-    gpu = option("gpu", gpu)
+    device_spec: GPU | ConstraintIR | str | Path = gpu if gpu is not None else option("gpu", None)
     dtype = option("dtype", dtype)
     target_efficiency = option("target_efficiency", target_efficiency)
     patience_no_gain = option("patience", patience_no_gain)
@@ -66,7 +69,7 @@ def diagnose_optimization_gap(
     if measured_latency_us is not None:
         measured_latency_us = _finite_pos(measured_latency_us, "measured_latency_us")
 
-    gpu_obj = _resolve_gpu_device(gpu)
+    gpu_obj: GPU = _resolve_gpu_device(device_spec)
     _parse_dtype(dtype)
 
     if analysis is None and model is not None:
@@ -506,6 +509,7 @@ def diagnose_optimization_gap(
 
     return {
         "device": gpu_obj.name,
+        "constraint_revision": gpu_obj.constraint_ir().revision(),
         "arch": gpu_obj.arch,
         "dtype": dtype,
         "eval_mode": eval_mode,
@@ -516,7 +520,7 @@ def diagnose_optimization_gap(
             "modeled_abs_floor_us": round(t_abs_floor_us, 4) if t_abs_floor_us > 0.0 else None,
             "modeled_effective_floor_us": round(t_floor_us, 4) if has_modeled_floor else None,
             "modeled_eager_us": round(t_eager_opt, 4) if (t_eager_opt is not None and t_eager_opt > 0.0) else None,
-            "measured_latency_us": round(float(measured_latency_us), 4) if has_measured else None,
+            "measured_latency_us": round(measured_latency_us, 4) if measured_latency_us is not None else None,
             "reference_latency_us": round(ref_us, 4) if ref_us > 0.0 else None,
             "total_gap_us": round(total_gap_us, 4) if floor_trustworthy else None,
             "attributed_gap_us": round(attributed_us, 4) if floor_trustworthy else None,

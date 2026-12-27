@@ -312,11 +312,11 @@ def rank_candidates(
             ):
                 wl_mismatch_detail: str | None = None
                 try:
-                    wl_cand = build_workload_identity(mod, c_inp, dtype=dtype, eval_mode=eval_mode)
+                    wl_cand = build_workload_identity(mod, c_inp, dtype=norm_prune_dt, eval_mode=eval_mode)
                     cand_digest = wl_cand["input_shape_digest"]
                     cand_layout = wl_cand.get("input_layout_digest")
                     wl_base = (
-                        build_workload_identity(mod, example_input, dtype=dtype, eval_mode=eval_mode)
+                        build_workload_identity(mod, example_input, dtype=norm_prune_dt, eval_mode=eval_mode)
                         if example_input is not None
                         else None
                     )

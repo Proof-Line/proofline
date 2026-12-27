@@ -7,19 +7,22 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
+from proofline.config import use_config
 from proofline.experiments.optimization.residuals import OnlineResidualCalibrator
 from proofline.experiments.optimization.runtime import (
     _finite_nonneg,
     _finite_pos,
-    _gpu_from_serialized_dict,
+    _session_gpu,
     _strict_int,
 )
 from proofline.graph.meter import _parse_dtype
+from proofline.hardware.constraints import host_configuration
+from proofline.hardware.devices import GPU
 
 _SESSION_SCHEMA_VERSION = "2.1.0"
 
 
-def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
+def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
     p = Path(state_path).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"OptimizationSession state file not found: {p}")
@@ -38,18 +41,9 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
     for req_s in ("gpu_spec", "device_name", "arch", "dtype"):
         if not isinstance(cfg.get(req_s), str) or not str(cfg.get(req_s)).strip():
             raise ValueError(f"Corrupted OptimizationSession file (missing config.{req_s}): {p}")
-    gpu_prof_raw = cfg.get("gpu_profile")
-    if not isinstance(gpu_prof_raw, dict):
-        raise ValueError(f"Corrupted OptimizationSession file (missing or invalid config.gpu_profile): {p}")
-    rebuilt_prof = _gpu_from_serialized_dict(gpu_prof_raw)
-    if rebuilt_prof is None:
-        raise ValueError(f"Corrupted OptimizationSession file (unparseable config.gpu_profile): {p}")
-    if rebuilt_prof.name != cfg["device_name"] or rebuilt_prof.arch != cfg["arch"]:
-        raise ValueError(
-            f"Corrupted OptimizationSession file (config.gpu_profile {rebuilt_prof.name}/{rebuilt_prof.arch} "
-            f"mismatches config.device_name/arch {cfg['device_name']}/{cfg['arch']}): {p}"
-        )
-    _parse_dtype(cfg["dtype"])
+    device: GPU = _session_gpu(cfg)
+    with use_config(host_configuration(device)):
+        _parse_dtype(cfg["dtype"])
     if not isinstance(cfg.get("eval_mode"), bool):
         raise ValueError(f"Corrupted OptimizationSession file (invalid config.eval_mode): {p}")
     _strict_int(cfg.get("max_regs_per_thread"), "config.max_regs_per_thread", min_val=1, max_val=255)
@@ -177,4 +171,4 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
     bd = base.get("buffer_digest")
     if not ((isinstance(bd, str) and bool(bd.strip())) or (bd is None and base.get("buffer_digest_meta") is True)):
         raise ValueError(f"Corrupted OptimizationSession file (missing baseline buffer_digest): {p}")
-    return p, data
+    return p, data, device

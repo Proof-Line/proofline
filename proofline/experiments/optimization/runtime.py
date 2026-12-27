@@ -8,13 +8,16 @@ import math
 import os
 import re
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from functools import wraps
 from pathlib import Path
-from typing import Any, Mapping, Protocol, runtime_checkable
+from typing import Any, ParamSpec, Protocol, TypeVar, runtime_checkable
 
 from proofline._utils import strict_int as _strict_int_shared
+from proofline.config import use_config
 from proofline.hardware.calibrate import load_profile
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR, host_configuration
+from proofline.hardware.devices import GPU, DeviceSelection, parse_device_spec
 
 
 def evidence_source(
@@ -99,7 +102,27 @@ def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def _resolve_gpu_device(gpu: GPU | str | Path) -> GPU:
+_Args = ParamSpec("_Args")
+_Result = TypeVar("_Result")
+
+
+def _with_target_formats(action: Callable[_Args, _Result]) -> Callable[_Args, _Result]:
+    """Bind the physical format table before parsing a keyword-only GPU workload."""
+
+    @wraps(action)
+    def bound(*args: _Args.args, **kwargs: _Args.kwargs) -> _Result:
+        gpu: object = kwargs.get("gpu")
+        if isinstance(gpu, (GPU, ConstraintIR)):
+            with use_config(host_configuration(gpu)):
+                return action(*args, **kwargs)
+        return action(*args, **kwargs)
+
+    return bound
+
+
+def _resolve_gpu_device(gpu: GPU | ConstraintIR | str | Path) -> GPU:
+    if isinstance(gpu, ConstraintIR):
+        return DeviceSelection.resolve(gpu).gpu
     if isinstance(gpu, GPU):
         return gpu
     if isinstance(gpu, Path):
@@ -116,7 +139,9 @@ def _resolve_gpu_device(gpu: GPU | str | Path) -> GPU:
         if n_gpu != 1:
             raise ValueError(f"autoloop targets a single device (got {n_gpu}x in {gpu!r})")
         return dev
-    raise TypeError(f"gpu must be GPU, preset name, or profile JSON path, got {type(gpu).__name__}")
+    raise TypeError(
+        f"gpu must be GPU, ConstraintIR, preset name, or profile JSON path, got {type(gpu).__name__}"
+    )
 
 
 def _serialize_gpu_profile(gpu_obj: GPU) -> dict[str, Any]:
@@ -132,6 +157,46 @@ def _gpu_from_serialized_dict(raw: Mapping[str, Any]) -> GPU | None:
         return GPU(**kwargs)
     except Exception:
         return None
+
+
+def _session_gpu(cfg: Mapping[str, Any]) -> GPU:
+    """The device profile is the legacy wire contract; the IR owns new executions."""
+    profile: object = cfg.get("gpu_profile")
+    if not isinstance(profile, Mapping):
+        raise ValueError(  # noqa: TRY004 - preserve checkpoint error type
+            "Corrupted OptimizationSession: missing or invalid config.gpu_profile"
+        )
+    target: ConstraintIR | None = None
+    if "constraint_ir" in cfg or "constraint_revision" in cfg:
+        raw: object = cfg.get("constraint_ir")
+        if not isinstance(raw, dict):
+            raise ValueError(
+                "Corrupted OptimizationSession: missing or invalid config.constraint_ir"
+            )
+        try:
+            target = ConstraintIR.from_dict(raw)
+        except (ValueError, KeyError, TypeError, RuntimeError, OverflowError) as exc:
+            raise ValueError(f"Corrupted OptimizationSession config.constraint_ir: {exc}") from exc
+        if target.revision() != cfg.get("constraint_revision"):
+            raise ValueError(
+                "Corrupted OptimizationSession: constraint_revision differs from constraint_ir"
+            )
+    with use_config(host_configuration(target)):
+        rebuilt: GPU | None = _gpu_from_serialized_dict(profile)
+        if rebuilt is None:
+            raise ValueError("Corrupted OptimizationSession: unparseable config.gpu_profile")
+        if (rebuilt.name, rebuilt.arch) != (cfg["device_name"], cfg["arch"]):
+            raise ValueError(
+                "Corrupted OptimizationSession: gpu_profile mismatches config.device_name/arch"
+            )
+        if target is None:
+            return rebuilt
+        bound: GPU = _resolve_gpu_device(target)
+        if (bound.name, bound.arch) != (rebuilt.name, rebuilt.arch):
+            raise ValueError(
+                "Corrupted OptimizationSession: constraint_ir mismatches config.gpu_profile"
+            )
+        return bound
 
 
 def _normalize_bound_label(raw: Any) -> str:
