@@ -19,17 +19,17 @@ proofline compile examples/source_export.py:DynamicProjection \
 
 A generated helper beside the model contains the kernels, launchers, guard
 tables, reference dispatch and counters. PyTorch is required; the analyzer
-is a build-time dependency. On NVIDIA, `auto` chooses the Triton source
-backend. Other target vendors retain Python. Install a matching Triton or,
+is a build-time dependency. For generated code install a matching Triton or,
 for `--backend cuda`, the NVIDIA CUDA Python bindings (`cuda-bindings`) with
 NVRTC and the CUDA driver. CUDA source is embedded and compiled by NVRTC
 for the actual device. An unsupported input or missing backend routes to
 the original expression before launching. A launch failure propagates.
 
-The runtime can also replay Triton on CPU with `TRITON_INTERPRET=1` set
-**before importing Triton** and FP32, FP16 or BF16 inputs. Counters report
-`triton_interpreter`. This checks control flow and arithmetic; use a device
-run for timings and device-specific math intrinsics.
+To replay the live dispatcher on CPU, use FP32 inputs and a plan compiled
+for FP32. Set `TRITON_INTERPRET=1` **before importing Triton**. Counters
+report `triton_interpreter` for executed kernels. FP16 and BF16 inputs take
+the framework fallback in this dispatcher. Use a device run for timings
+and device-specific math intrinsics.
 
 The [Triton interpreter](https://github.com/triton-lang/triton/blob/v3.6.0/python/triton/runtime/interpreter.py)
 represents BF16 storage as arrays of unsigned 16-bit integers. The generated
@@ -61,6 +61,31 @@ comparing shape mixes, reset counters with
 `candidate.forward.reset_proofline_dispatch_stats()`; this preserves warm
 launches and admission history. Stats belong to the emitted module, shared
 by its instances. No GPU synchronization is added to record hits.
+
+## Which provider runs a live region?
+
+`proofline compile`, `plan_source`, and `CapturedProgram.optimize` share one
+[live policy](../cpp/src/application/engine.cpp). The default `python`
+performs portable rewrites. With `--backend auto`, the compiler keeps
+framework matrix products, including `nn.Linear` with an activation. It
+also keeps standalone pointwise calls, softmax, LayerNorm and RMSNorm.
+A handwritten RMS expression keeps its original PyTorch operations on
+this path. A multi-operation pointwise region or a reduction with a fused
+input such as `softmax(x + y)` can still earn a generated Triton launch.
+
+For a library-covered operation, each positive-weight observation sharing
+a dispatch shape must supply paired `reference_us` and `kernel_us` to
+replace the framework on that key. The measured candidate must fit the
+target and win after setup and dispatch. Other shapes keep the framework,
+including unseen shapes under dynamic dispatch. An explicit `triton` or
+`cuda` request instead permits model-based specialization and generic
+buckets under the requested dispatch policy.
+
+Read `requested_backend` and `selected_provider` on automatic specialization
+decisions. `backend` names the prospective emitter. A `selected_provider`
+of `torch` means the original expression runs directly. See the [live policy
+examples](../tests/specialization/test_library_first.py). The [static source
+compiler](source-deployment.md) also recognizes whole named patterns.
 
 ## What is eligible?
 

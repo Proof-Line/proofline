@@ -76,6 +76,22 @@ main() {
     };
     const Compilation normal = engine.compile(mixed);
     assert(normal.decisions.front().variants.size() == 2);
+    // A matched observation admits only its own shape. The same workload
+    // can still open generic buckets for unrelated pointwise fusion.
+    const auto automatic = transformation::LiveProvider::LibraryFirst;
+    const auto observed = engine.compile_with_policy(mixed, automatic);
+    assert(observed.decisions.front().variants.size() == 1);
+    assert(!observed.decisions.front().variants.front().shape.empty());
+    assert(observed.decisions.back().variants.size() == 2);
+    auto inferred = mixed;
+    inferred.workloads.front().scenarios = {{{16, 64}, 1., {}, {}, 32}};
+    const auto retained = engine.compile_with_policy(inferred, automatic);
+    assert(retained.decisions.front().variants.empty());
+    assert(retained.decisions.front().reason.contains("framework"));
+    assert(retained.source.find("dispatch_product") == std::string::npos);
+    assert(!retained.decisions.back().variants.empty());
+    assert(!engine.compile(inferred).decisions.front().variants.empty());
+
     resources::BuiltinArchitecture arch = engine.constraints().architecture();
     arch.carveout.smem_per_cta = 512;
     const Engine tight(

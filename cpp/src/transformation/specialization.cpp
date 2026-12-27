@@ -40,6 +40,20 @@ Scenario::launch_sample(bool product, std::size_t dynamic_axes) const {
     return LaunchSample{m, product ? output_columns : 0, k, weight};
 }
 
+bool
+framework_covered(const kernels::KernelProgram& kernel) noexcept {
+    // Moving a cheap epilogue into a custom dot also replaces the matrix
+    // implementation. The framework owns the product even in that case.
+    using kernels::KernelFamily;
+    if (kernel.family == KernelFamily::Gemm)
+        return true;
+    if (kernel.family != KernelFamily::Pointwise)
+        return kernel.program.empty();
+    // A scalar argument occupies a slot but does not add an eager launch.
+    const auto operation = [](const auto& step) { return step.op != kernels::Op::Constant; };
+    return std::ranges::count_if(kernel.program, operation) <= 1;
+}
+
 namespace {
 
 void
@@ -88,8 +102,10 @@ select(
     const DispatchPolicy& policy,
     double total_weight,
     const resources::ResourceProfile* target,
-    const machine::Target* physical
+    const machine::Target* physical,
+    LiveProvider provider
 ) {
+    const bool paired_only = provider == LiveProvider::LibraryFirst;
     Portfolio plan{
         {},
         {},
@@ -367,7 +383,9 @@ select(
             const double saving = sample.baseline - sample.candidate - setup;
             const double required_saving =
                 sample.all_observed ? 0.0 : (sample.baseline * cold_min_gain);
-            if (sample.guard.supported && saving > required_saving) {
+            if (sample.guard.supported
+                && (!paired_only || sample.all_observed)
+                && saving > required_saving) {
                 offers.push_back({&shape, &sample, saving});
             } else {
                 expected += sample.baseline;
@@ -413,7 +431,9 @@ select(
                           : "unshaped GEMM without timings defers to incumbent cuBLAS";
         return plan;
     }
-    if (policy.dynamic && policy.max_variants)
+    // A measured dispatch key says nothing about an unseen shape. Keep
+    // ordinary generic buckets only for sites open to modeled generation.
+    if (!paired_only && policy.dynamic && policy.max_variants)
         plan.variants.push_back({{}, std::move(generic)});
     if (plan.variants.empty())
         plan.reason = policy.max_variants ? "static specialization requires example shapes"
@@ -427,8 +447,11 @@ portfolios(
     std::span<const Scenario> scenarios,
     const DispatchPolicy& policy,
     const resources::ResourceProfile* target,
-    const machine::Target* physical
+    const machine::Target* physical,
+    std::span<const LiveProvider> providers = {}
 ) {
+    if (!providers.empty() && providers.size() != kernels.size())
+        throw std::invalid_argument("Expected one provider policy per kernel");
     if (!(std::isfinite(policy.bandwidth) && policy.bandwidth > 0))
         throw std::invalid_argument("bandwidth must be finite and positive");
     require_cost(policy.launch_us, "invalid launch_us");
@@ -455,7 +478,10 @@ portfolios(
     std::vector<Portfolio> result;
     result.reserve(kernels.size());
     for (const kernels::KernelSpec& kernel : kernels) {
-        Portfolio plan = select(kernel, scenarios, policy, total_weight, target, physical);
+        const LiveProvider provider =
+            providers.empty() ? LiveProvider::Explicit : providers[result.size()];
+        Portfolio plan =
+            select(kernel, scenarios, policy, total_weight, target, physical, provider);
         if (target && !plan.variants.empty()) {
             // Precision and opcode family fix the ISA floor for every shape.
             plan.reason = kernels::target_restriction(*target, plan.variants.front().guard);
@@ -487,7 +513,18 @@ plan_fitted_specializations(
     const DispatchPolicy& policy,
     const machine::Target& target
 ) {
+    return plan_live_specializations(kernels, scenarios, policy, target, {});
+}
+
+std::vector<Portfolio>
+plan_live_specializations(
+    std::span<const kernels::KernelSpec> kernels,
+    std::span<const Scenario> scenarios,
+    const DispatchPolicy& policy,
+    const machine::Target& target,
+    std::span<const LiveProvider> providers
+) {
     const auto* profile = target.constraints ? &target.constraints->profile() : nullptr;
-    return portfolios(kernels, scenarios, policy, profile, &target);
+    return portfolios(kernels, scenarios, policy, profile, &target, providers);
 }
 } // namespace proofline::transformation

@@ -30,6 +30,10 @@ struct Scenario {
 
 enum class Specialize { Aot, Jit, Hybrid };
 
+// The backend names an emitter; this policy decides whether modeled gains
+// alone may displace a framework implementation at a live source site.
+enum class LiveProvider { Explicit, LibraryFirst };
+
 struct DispatchPolicy {
     Specialize mode;
     bool dynamic;
@@ -84,6 +88,18 @@ struct Portfolio {
     std::span<const Scenario> scenarios,
     const DispatchPolicy& policy,
     const machine::Target& target
+);
+
+// A vanilla call already has a framework implementation. Fused pointwise
+// programs and row inputs may still need a generated implementation.
+[[nodiscard]] bool framework_covered(const kernels::KernelProgram&) noexcept;
+
+[[nodiscard]] std::vector<Portfolio> plan_live_specializations(
+    std::span<const kernels::KernelSpec> kernels,
+    std::span<const Scenario> scenarios,
+    const DispatchPolicy& policy,
+    const machine::Target& target,
+    std::span<const LiveProvider> providers
 );
 
 } // namespace proofline::transformation

@@ -2,6 +2,7 @@
 #include "../transformation/launch_cache.hpp"
 #include "proofline/transformation/launch_fit.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <map>
 #include <unordered_set>
@@ -92,6 +93,16 @@ Engine::optimize(
 
 Compilation
 Engine::compile(const CompilationRequest& request, const Progress& progress) const {
+    return compile_with_policy(request, transformation::LiveProvider::Explicit, progress);
+}
+
+Compilation
+Engine::compile_with_policy(
+    const CompilationRequest& request,
+    transformation::LiveProvider provider,
+    const Progress& progress
+) const {
+    using transformation::LiveProvider;
     const std::size_t count = request.sites.size();
 
     struct Member {
@@ -151,6 +162,13 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
 
         std::vector<FittedSite> sites;
         std::vector<kernels::KernelSpec> specs;
+        std::vector<LiveProvider> providers;
+        const bool automatic = provider == LiveProvider::LibraryFirst;
+        const bool paired = automatic && std::ranges::any_of(work.scenarios, [](const auto& row) {
+                                return row.weight > 0. && row.reference_us && row.kernel_us;
+                            });
+        if (automatic)
+            providers.reserve(members.size());
         sites.reserve(members.size());
         specs.reserve(members.size());
         // Layers often repeat the same operator under the same observations.
@@ -175,6 +193,19 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
                     member.plan = match->second;
                     continue;
                 }
+            }
+            const bool covered = automatic && transformation::framework_covered(input);
+            if (covered && !paired) {
+                // A library-only site needs no launch search or dispatch helper.
+                // Program validation and the shared workload checks still apply.
+                kernels::check_program(input);
+                result.decisions[site] = {
+                    .reason = "auto: retain framework implementation without paired timings",
+                    .hot_threshold = policy.hot_threshold,
+                    .adaptive = false,
+                    .max_variants = policy.max_variants
+                };
+                continue;
             }
             kernels::KernelProgram program = input;
             transformation::LaunchSpace domain;
@@ -214,6 +245,8 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
             specs.push_back(
                 kernels::kernel_spec(program, request.backend, dtype, request.semantics)
             );
+            if (automatic)
+                providers.push_back(covered ? LiveProvider::LibraryFirst : LiveProvider::Explicit);
             member.plan = sites.size();
             if (members.size() > 1)
                 latest.insert_or_assign(slot, member.plan);
@@ -221,8 +254,13 @@ Engine::compile(const CompilationRequest& request, const Progress& progress) con
         }
         std::vector<transformation::Portfolio> rows;
         try {
-            rows =
-                transformation::plan_fitted_specializations(specs, work.scenarios, policy, machine);
+            rows = transformation::plan_live_specializations(
+                specs,
+                work.scenarios,
+                policy,
+                machine,
+                providers
+            );
         } catch (const std::invalid_argument& issue) {
             throw std::invalid_argument("Workload " + std::to_string(index) + ": " + issue.what());
         }

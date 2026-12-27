@@ -134,8 +134,6 @@ def lower(
         return Lowered(source, {}, [])
     if backend not in {"auto", "cuda", "triton"}:
         raise ValueError(f"Unknown specialization backend {backend!r}")
-    if backend == "auto":
-        backend = "triton"
     sites: list[Site] = capture(source, class_name, model, examples=examples)
     if not sites:
         reason: str = "no supported tensor region in forward"
@@ -167,18 +165,21 @@ def lower(
         profile=profile,
         autograd=(mode == "training"),
     )
+    # The native plan owns provider choice. Keep the requested policy separate
+    # from the concrete emitter in the public decision and helper metadata.
+    emitter: str = "triton" if backend == "auto" else backend
     decisions: list[dict[str, Any]] = []
     replacements: list[tuple[Site, str]] = []
     for site, plan in zip(sites, compilation.decisions, strict=True):
         key: str = site.symbol
         decision: dict[str, Any] = {
-            "kind": f"{backend}_{site.kernel.family}",
+            "kind": f"{emitter}_{site.kernel.family}",
             "status": "skipped" if plan.reason else "applied",
             "reason": plan.reason or "native specialization portfolio",
             "line": site.line,
             "column": site.column,
             "site": key,
-            "backend": backend,
+            "backend": emitter,
             "constraint_revision": compilation.constraint_revision,
             "dtype": dtype,
             "mode": mode,
@@ -204,6 +205,9 @@ def lower(
             "estimated_reference_us": plan.baseline_us,
             "estimated_dispatch_total_us": plan.expected_us,
         }
+        if backend == "auto":
+            decision["requested_backend"] = backend
+            decision["selected_provider"] = "torch" if plan.reason else emitter
         # A sampled row width can describe either fixed or live axes.
         # Keep the semantic dispatch key separate from its physical tiles.
         if site.kernel.normalized_shape:

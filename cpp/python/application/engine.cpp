@@ -60,10 +60,11 @@ bind_engine(py::module_& module) {
                const std::string& mode,
                bool dynamic,
                bool autograd) {
+                const bool automatic = backend == "auto";
                 CompilationRequest request{
                     {},
                     std::move(workloads),
-                    kernels::parse_backend(backend),
+                    automatic ? kernels::Backend::Triton : kernels::parse_backend(backend),
                     std::move(dtype),
                     std::move(semantics),
                     specialization_mode(mode),
@@ -73,6 +74,11 @@ bind_engine(py::module_& module) {
                 request.sites.reserve(sites.size());
                 for (auto& [name, program, workload] : sites)
                     request.sites.emplace_back(std::move(name), std::move(program), workload);
+                if (automatic)
+                    return self.compile_with_policy(
+                        request,
+                        transformation::LiveProvider::LibraryFirst
+                    );
                 return self.compile(request);
             },
             py::arg("sites"),

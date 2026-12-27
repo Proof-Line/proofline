@@ -125,6 +125,12 @@ public:
     [[nodiscard]] Compilation
     compile(const CompilationRequest& request, const Progress& progress = {}) const;
 
+    [[nodiscard]] Compilation compile_with_policy(
+        const CompilationRequest& request,
+        transformation::LiveProvider provider,
+        const Progress& progress = {}
+    ) const;
+
     [[nodiscard]] kernels::KernelArtifact
     compile(const kernels::KernelProgram& program, KernelOptions options = {}) const;
 
