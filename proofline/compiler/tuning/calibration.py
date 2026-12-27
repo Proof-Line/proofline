@@ -12,7 +12,7 @@ from proofline._native import calibration as _native_cal
 from proofline._native import launch
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
-from proofline.compiler.forge.policy import TUNING
+from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.compiler.tuning.features import _extract_physical_features
 from proofline.hardware.memory_tier import (
     CacheRegime,
@@ -66,7 +66,7 @@ class MultiFactorCalibrator:
         tol: float | None = None,
         factors: Mapping[str, float] | Sequence[float] | None = None,
     ) -> None:
-        policy = TUNING["default"]
+        policy: Tuning = TUNING["default"]
         if reg_lambda is None:
             reg_lambda = policy.regularization
         if bounds is None:
@@ -194,7 +194,7 @@ class MultiFactorCalibrator:
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "MultiFactorCalibrator":
-        policy = TUNING["default"]
+        policy: Tuning = TUNING["default"]
         b_raw = data.get("bounds", policy.factor_bounds)
         return cls(
             reg_lambda=float(data.get("reg_lambda", policy.regularization)),

@@ -101,6 +101,13 @@ experts(Budget time, Rates rates, Experts shape, double cache_fraction) {
         throw std::invalid_argument("Expert traffic requires a nonempty expert population");
     const double touched = 1 - std::pow(1 - shape.selected / shape.total, shape.tokens);
     const double active = std::clamp(std::nearbyint(shape.total * touched), 1., shape.total);
+    return experts(time, rates, shape, cache_fraction, static_cast<occupancy::Count>(active));
+}
+
+Factors
+experts(Budget time, Rates rates, Experts shape, double cache_fraction, occupancy::Count active) {
+    if (active < 0 || active > shape.total)
+        throw std::invalid_argument("Active experts must fit the expert population");
     const double routed = shape.tokens * shape.selected;
     const double weights = shape.width * shape.expansion;
     const double work = 6 * routed * weights;

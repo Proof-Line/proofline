@@ -134,7 +134,8 @@ def _synthesize_scaffold_with_overrides(
     """Call `synthesize_kernel_scaffold` with `config_overrides`, safe dtype fallback, and knob reflection."""
     options: dict[str, Any] = effective_settings("forge")
     backend = options["backend"] if backend is None else backend
-    max_regs_per_thread = options["max_regs"] if max_regs_per_thread is None else max_regs_per_thread
+    if max_regs_per_thread is None and config_overrides:
+        max_regs_per_thread = config_overrides.get("max_regs_per_thread")
     try:
         sc = synthesize_kernel_scaffold(
             family,

@@ -1,5 +1,6 @@
 #include "proofline/kernels/timing_features.hpp"
 
+#include <optional>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 #include <tuple>
@@ -74,16 +75,27 @@ bind_timing_features(py::module_& m) {
             );
         }
     );
-    m.def("experts", [](const Pair& time, const Triple& rates, const Five& shape, double fraction) {
-        return pack(
-            cost::experts(
-                std::make_from_tuple<cost::Budget>(time),
-                std::make_from_tuple<cost::Rates>(rates),
-                std::make_from_tuple<cost::Experts>(shape),
-                fraction
-            )
-        );
-    });
+    m.def(
+        "experts",
+        [](const Pair& time,
+           const Triple& rates,
+           const Five& shape,
+           double fraction,
+           std::optional<Count> active) {
+            const auto budget = std::make_from_tuple<cost::Budget>(time);
+            const auto speed = std::make_from_tuple<cost::Rates>(rates);
+            const auto experts = std::make_from_tuple<cost::Experts>(shape);
+            return pack(
+                active ? cost::experts(budget, speed, experts, fraction, *active)
+                       : cost::experts(budget, speed, experts, fraction)
+            );
+        },
+        py::arg("time"),
+        py::arg("rates"),
+        py::arg("shape"),
+        py::arg("fraction"),
+        py::arg("active_experts") = py::none()
+    );
     m.def(
         "reduction",
         [](const Pair& time, const Triple& rates, const Quad& shape, double fraction) {

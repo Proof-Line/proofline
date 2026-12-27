@@ -26,12 +26,14 @@ from proofline.compiler.tuning.search import (
     AUTOOPT_MODES,
     _config_signature,
     _map_family_to_pareto,
+    _register_budget,
     _resolve_gpu,
     _resolve_spec,
     _safe_stability_dtype,
     _step_down_reg_cliff,
+    schedule_coordinates,
 )
-from proofline.config import effective_settings
+from proofline.config import effective_settings, use_config
 from proofline.discovery.accuracy_pareto import analyze_operator_pareto
 from proofline.discovery.alg_discover import (
     analyze_semiring_and_recurrence,
@@ -45,6 +47,7 @@ from proofline.hardware.arch_specs import (
     _occupancy_limits,
     get_arch_capability,
 )
+from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU, dtype_bytes
 
 
@@ -131,7 +134,7 @@ def _select_neighbors(
 
 def auto_optimize_operator(
     spec: Mapping[str, Any],
-    gpu: str | GPU | None = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     target_efficiency: float | None = None,
@@ -150,8 +153,20 @@ def auto_optimize_operator(
       - `egraph`: `{'mode': 'egraph', 'preset': 'mla_decode', ...}` OR `{'mode': 'egraph', 'expr': '...', 'tensors': {...}}`
       - `semiring`: `{'mode': 'semiring', 'kind': 'mamba2', 'seq_len': 4096, 'hidden_dim': 2048, 'state_dim': 64}`
     """
+    dev: GPU = _resolve_gpu(gpu)
+    with use_config(host_configuration(dev)):
+        return _portfolio(
+            spec, dev, dtype, target_efficiency, max_candidates, verify_numeric,
+            max_rel_error, min_sqnr_db, input_bound, outlier_ratio,
+        )
+
+
+def _portfolio(
+    spec: Mapping[str, Any], dev: GPU, dtype: str | None, target_efficiency: float | None,
+    max_candidates: int | None, verify_numeric: bool, max_rel_error: float | None,
+    min_sqnr_db: float | None, input_bound: float | None, outlier_ratio: float | None,
+) -> dict[str, Any]:
     options: dict[str, Any] = effective_settings("autoopt")
-    gpu = options["gpu"] if gpu is None else gpu
     dtype = options["dtype"] if dtype is None else dtype
     target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
     max_candidates = options["max_candidates"] if max_candidates is None else max_candidates
@@ -164,7 +179,6 @@ def auto_optimize_operator(
     if mode not in AUTOOPT_MODES:
         raise ValueError(f"spec['mode'] must be one of {AUTOOPT_MODES}, got {mode!r}")
 
-    dev = _resolve_gpu(gpu)
     cap = get_arch_capability(dev)
     tgt_eff = _strict_float(target_efficiency, "target_efficiency", min_val=0.1, max_val=1.0)
     max_cands = _strict_int(max_candidates, "max_candidates", min_val=1, max_val=16)
@@ -201,6 +215,7 @@ def auto_optimize_operator(
         bs = sc_opt["schedule_summary"]
         smem_kb = float(bs.get("staged_smem_kb", bs.get("smem_kb", 16.0)))
         regs_t = int(bs.get("est_regs_per_thread", 64))
+        budget: int = _register_budget({})
 
         # Candidate 0: Eager baseline reference
         base_cfg = {"strategy": "baseline_eager", "backend": "pytorch_eager", "launch_mode": "eager_triton_python", "fp32_accum": True}
@@ -229,13 +244,8 @@ def auto_optimize_operator(
             "strategy": "solver_optimal_triton",
             "backend": "triton",
             "launch_mode": best_launch,
-            "max_regs_per_thread": min(cap.max_regs_per_thread_hw, max(32, regs_t)),
-            "BLOCK_M": bs.get("BLOCK_M"),
-            "BLOCK_N": bs.get("BLOCK_N"),
-            "BLOCK_K": bs.get("BLOCK_K"),
-            "num_warps": bs.get("num_warps", 4),
-            "num_stages": bs.get("num_stages", 2),
-            "split_k": bs.get("split_k", 1),
+            "max_regs_per_thread": budget,
+            **schedule_coordinates(bs),
             "swizzle_xor": True,
             "fp32_accum": True,
         }
@@ -249,6 +259,8 @@ def auto_optimize_operator(
             "regs_per_thread": regs_t,
             "stability": check_algebraic_stability("direct", stab_dtype),
             "ast_valid": bool(sc_opt["static_audit"]["ast_syntax_valid"]),
+            "requested_max_regs": sc_opt["requested_max_regs"],
+            "maxnreg": sc_opt["maxnreg"],
             "static_audit": sc_opt["static_audit"],
             "config": opt_cfg,
             "code": sc_opt["code"],
@@ -259,12 +271,17 @@ def auto_optimize_operator(
         )
         candidates_raw.append(c_opt)
 
-        # Candidate 2: Register-capped higher-occupancy Triton variant (prevents register-cliff spill!)
-        cap_regs = _step_down_reg_cliff(min(128, max(64, regs_t)))
-        sc_rc = synthesize_kernel_scaffold(
-            fam, dev, dtype=dtype, backend="triton", include_launch_wrapper=True, max_regs_per_thread=cap_regs, **shape_kw
+        # This second search can change the team itself. Use the union of
+        # device grants; only fixed-team refinement uses a single ladder.
+        cap_regs: int = _step_down_reg_cliff(regs_t, dev.constraint_ir())
+        sc_rc = (
+            synthesize_kernel_scaffold(
+                fam, dev, dtype=dtype, backend="triton", include_launch_wrapper=True,
+                max_regs_per_thread=cap_regs, **shape_kw
+            )
+            if 0 < cap_regs < regs_t else None
         )
-        if sc_rc["launch_plan"] is not None:
+        if sc_rc is not None and sc_rc["launch_plan"] is not None:
             bs_rc = sc_rc["schedule_summary"]
             rc_launch = str(sc_rc["launch_plan"]["recommended_regime"])
             rc_wall = float(sc_rc["launch_plan"]["recommended_wall_us"])
@@ -273,12 +290,7 @@ def auto_optimize_operator(
                 "backend": "triton",
                 "launch_mode": rc_launch,
                 "max_regs_per_thread": cap_regs,
-                "BLOCK_M": bs_rc.get("BLOCK_M"),
-                "BLOCK_N": bs_rc.get("BLOCK_N"),
-                "BLOCK_K": bs_rc.get("BLOCK_K"),
-                "num_warps": bs_rc.get("num_warps", 4),
-                "num_stages": bs_rc.get("num_stages", 2),
-                "split_k": bs_rc.get("split_k", 1),
+                **schedule_coordinates(bs_rc),
                 "swizzle_xor": True,
                 "fp32_accum": True,
             }
@@ -289,9 +301,11 @@ def auto_optimize_operator(
                 "launch_mode": rc_launch,
                 "predicted_wall_us": round(rc_wall, 4),
                 "smem_kb": round(float(bs_rc.get("staged_smem_kb", bs_rc.get("smem_kb", 12.0))), 2),
-                "regs_per_thread": min(cap_regs, int(bs_rc.get("est_regs_per_thread", cap_regs))),
+                "regs_per_thread": int(bs_rc["est_regs_per_thread"]),
                 "stability": check_algebraic_stability("direct", stab_dtype),
                 "ast_valid": bool(sc_rc["static_audit"]["ast_syntax_valid"]),
+                "requested_max_regs": sc_rc["requested_max_regs"],
+                "maxnreg": sc_rc["maxnreg"],
                 "static_audit": sc_rc["static_audit"],
                 "config": rc_cfg,
                 "code": sc_rc["code"],
@@ -304,37 +318,49 @@ def auto_optimize_operator(
 
         # Candidate 3: CUDA / CuTe PDL-chained C++ scaffold (respecting regime feasibility!)
         sc_cu = synthesize_kernel_scaffold(fam, dev, dtype=dtype, backend="cuda", include_launch_wrapper=True, **shape_kw)
-        reg_feas = {r["regime"]: bool(r.get("feasible", True)) for r in lp["regimes"]}
-        use_pdl = reg_feas.get("pdl_cuda_graph_chain", False) and reg_map.get("pdl_cuda_graph_chain", 1e18) <= reg_map["cuda_graph_capture"]
-        cu_launch = "pdl_cuda_graph_chain" if use_pdl else "cuda_graph_capture"
-        cu_wall = min(float(reg_map.get(cu_launch, model_floor_us)), model_floor_us * TUNING["default"].cuda_wall_ceiling)
-        cu_cfg = {
-            "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
-            "backend": "cuda",
-            "launch_mode": cu_launch,
-            "max_regs_per_thread": regs_t,
-            "swizzle_xor": True,
-            "fp32_accum": True,
-        }
-        c_cu = {
-            "candidate_id": f"{fam}_cuda_cute_{'pdl' if use_pdl else 'graph'}",
-            "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
-            "backend": "cuda",
-            "launch_mode": cu_launch,
-            "predicted_wall_us": round(cu_wall, 4),
-            "smem_kb": round(smem_kb, 2),
-            "regs_per_thread": regs_t,
-            "stability": check_algebraic_stability("direct", stab_dtype),
-            "ast_valid": True,
-            "static_audit": sc_cu["static_audit"],
-            "config": cu_cfg,
-            "code": sc_cu["code"],
-        }
-        _attach_physical_features(
-            c_cu,
-            *_decompose_family_features(fam, spec_clean, dev, dtype, bs, lp, cu_launch, cu_wall, cu_cfg),
-        )
-        candidates_raw.append(c_cu)
+        # CUDA and direct-pointer Triton can have different eligible panels.
+        if sc_cu["launch_plan"] is not None:
+            cu_plan: dict[str, Any] = sc_cu["launch_plan"]
+            cu_schedule: dict[str, Any] = sc_cu["schedule_summary"]
+            cu_floor: float = float(cu_plan["recommended_wall_us"])
+            cu_regs: int = int(cu_schedule["est_regs_per_thread"])
+            cu_times: dict[str, float] = {
+                r["regime"]: float(r["total_wall_us"]) for r in cu_plan["regimes"]
+            }
+            reg_feas = {r["regime"]: bool(r.get("feasible", True)) for r in cu_plan["regimes"]}
+            use_pdl = reg_feas.get("pdl_cuda_graph_chain", False) and cu_times.get("pdl_cuda_graph_chain", 1e18) <= cu_times["cuda_graph_capture"]
+            cu_launch = "pdl_cuda_graph_chain" if use_pdl else "cuda_graph_capture"
+            cu_wall = min(float(cu_times.get(cu_launch, cu_floor)), cu_floor * TUNING["default"].cuda_wall_ceiling)
+            cu_cfg: dict[str, Any] = {
+                "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
+                "backend": "cuda",
+                "launch_mode": cu_launch,
+                "max_regs_per_thread": budget,
+                **schedule_coordinates(cu_schedule),
+                "swizzle_xor": True,
+                "fp32_accum": True,
+            }
+            c_cu = {
+                "candidate_id": f"{fam}_cuda_cute_{'pdl' if use_pdl else 'graph'}",
+                "strategy": "cuda_cute_pdl" if use_pdl else "cuda_cute_graph",
+                "backend": "cuda",
+                "launch_mode": cu_launch,
+                "predicted_wall_us": round(cu_wall, 4),
+                "smem_kb": cu_schedule["staged_smem_kb"],
+                "regs_per_thread": cu_regs,
+                "stability": check_algebraic_stability("direct", stab_dtype),
+                "ast_valid": True,
+                "requested_max_regs": sc_cu["requested_max_regs"],
+                "maxnreg": sc_cu["maxnreg"],
+                "static_audit": sc_cu["static_audit"],
+                "config": cu_cfg,
+                "code": sc_cu["code"],
+            }
+            _attach_physical_features(
+                c_cu,
+                *_decompose_family_features(fam, spec_clean, dev, dtype, cu_schedule, cu_plan, cu_launch, cu_wall, cu_cfg),
+            )
+            candidates_raw.append(c_cu)
 
         # Phase A Error-Speedup Pareto integration when max_rel_error or min_sqnr_db is specified
         if max_rel_error is not None or min_sqnr_db is not None:
@@ -432,10 +458,8 @@ def auto_optimize_operator(
                 lp_p = sc_p["launch_plan"]
                 p_launch = str(lp_p["recommended_regime"])
                 rec_ov["launch_mode"] = p_launch
-                rec_ov["max_regs_per_thread"] = min(cap.max_regs_per_thread_hw, max(32, int(bs_p.get("est_regs_per_thread", regs_t))))
-                for tk in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "num_stages", "split_k"):
-                    if bs_p.get(tk) is not None and tk not in rec_ov:
-                        rec_ov[tk] = bs_p[tk]
+                rec_ov["max_regs_per_thread"] = budget
+                rec_ov.update(schedule_coordinates(bs_p))
                 p_wall = float(rec["t_total_us"])
                 model_floor_us = min(model_floor_us, p_wall)
                 p_smem = round(float(bs_p.get("staged_smem_kb", bs_p.get("smem_kb", smem_kb))), 2)
@@ -462,6 +486,8 @@ def auto_optimize_operator(
                         "pareto_sqnr_db": rec.get("active_sqnr_db"),
                     },
                     "ast_valid": bool(sc_p["static_audit"]["ast_syntax_valid"]),
+                    "requested_max_regs": sc_p["requested_max_regs"],
+                    "maxnreg": sc_p["maxnreg"],
                     "static_audit": sc_p["static_audit"],
                     "config": rec_ov,
                     "code": sc_p["code"],
@@ -787,6 +813,7 @@ def auto_optimize_operator(
 
     return {
         "kind": "operator_autoopt_plan",
+        "constraint_revision": dev.constraint_ir().revision(),
         "mode": mode,
         "device": dev.name,
         "arch": cap.arch,

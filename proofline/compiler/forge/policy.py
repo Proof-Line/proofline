@@ -4,11 +4,42 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, effective_settings
 from proofline.scheduling.policies import Derived, Domain
+
+if TYPE_CHECKING:
+    from proofline._native.occupancy import Limits
+    from proofline.hardware.constraints import ConstraintIR
+
+
+@lru_cache(maxsize=256)
+def _register_grants(target: ConstraintIR, warps: int | None) -> tuple[int, ...]:
+    """Largest register grant for each attainable number of resident CTAs."""
+    from proofline._native.codegen import emitted_register_limit
+
+    limits: Limits = target.limits
+    if not limits.supported:
+        return ()
+    nvidia: bool = target.architecture_facts()["vendor"] == "nvidia"
+    # A standalone refinement can lack launch metadata. In that case the
+    # advice spans all hardware teams; a bound trial uses just its own team.
+    maximum: int = target.capacity().warps
+    teams: range = range(warps, warps + 1) if warps else range(1, maximum + 1)
+    grants: set[int] = set()
+    for team in teams:
+        if not 1 <= team <= maximum:
+            continue
+        last: int = min(limits.max_ctas, limits.max_warps // team)
+        for resident in range(1, last + 1):
+            budget: int | None = target.register_capacity(team, resident)
+            if not budget or (nvidia and emitted_register_limit(limits, team, budget) < 0):
+                break
+            grants.add(budget)
+    return tuple(sorted(grants, reverse=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +132,7 @@ class LaunchPolicy:
 
 @dataclass(frozen=True, slots=True)
 class Tuning:
-    register_cliffs: tuple[int, ...]
+    register_cliffs: Domain
     tiles: Domain
     attention_tiles: Domain
     stages: Domain
@@ -136,6 +167,13 @@ class Tuning:
     fx_warps: int | Derived
     fx_stages: int | Derived
 
+    def register_budgets(
+        self, target: ConstraintIR, warps: int | None = None
+    ) -> tuple[int, ...]:
+        if self.register_cliffs != "derive":
+            return self.register_cliffs
+        return _register_grants(target, warps)
+
     def __post_init__(self) -> None:
         for field in (
             "register_cliffs",
@@ -147,7 +185,7 @@ class Tuning:
             "fx_tile",
         ):
             values: Domain = getattr(self, field)
-            if field != "register_cliffs" and values == "derive":
+            if values == "derive":
                 continue
             if not isinstance(values, tuple) or not values:
                 raise ValueError(f"{field} must be a nonempty array")

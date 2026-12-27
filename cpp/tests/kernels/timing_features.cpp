@@ -11,6 +11,12 @@ main() {
     const launch::Machine machine{1e14, 1e12, 4e12, 4e6, 1};
     const Budget time{1, 12};
     const Rates rates{1e14, 1e12, 2};
+    const Experts routed{1024, 2, 64, 4096, 1024};
+    const Factors all = experts(time, rates, routed, .25);
+    const Factors sparse = experts(time, rates, routed, .25, 2);
+    assert(all == experts(time, rates, routed, .25, 64));
+    // At the same arithmetic volume, sparse routing reads fewer weights.
+    assert(sparse[1] / sparse[0] < all[1] / all[0]);
     for (const Factors& features :
          {normalize({0, 0, 0, 1}, 12),
           generic(time, .5, .5, .2),

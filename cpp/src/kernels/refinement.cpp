@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace proofline::kernels::refinement {
@@ -30,19 +31,35 @@ apply(
     case Action::CompiledSpill:
     case Action::LocalSpill:
         schedule.stages = std::max(2, schedule.stages.value_or(3)) - 1;
-        if (schedule.rows && *schedule.rows > 32)
-            schedule.rows = std::max(32, *schedule.rows / 2);
+        if (schedule.rows && *schedule.rows > 16)
+            schedule.rows = std::max(16, *schedule.rows / 2);
         [[fallthrough]];
-    case Action::Occupancy:
+    case Action::Occupancy: {
+        const int observed = step.action == Action::LocalSpill
+                                 ? policy.register_limit
+                                 : evidence.compiled[step.source].registers;
+        const int current = std::min(
+            schedule.registers.value_or(policy.register_limit),
+            observed > 0 ? observed : policy.register_limit
+        );
         schedule.registers =
-            tuning::lower_registers(schedule.registers.value_or(128), policy.register_cliffs);
+            std::min(current, tuning::lower_registers(current, policy.register_cliffs));
         break;
-    case Action::Pipeline:
-        schedule.stages = std::min(4, schedule.stages.value_or(2)) + 1;
+    }
+    // These are directional proposals. The concrete family must admit
+    // the resulting geometry before it can enter the trial queue.
+    case Action::Pipeline: {
+        const int stages = schedule.stages.value_or(2);
+        schedule.stages = stages < std::numeric_limits<int>::max() ? stages + 1 : stages;
         break;
-    case Action::Split:
-        schedule.split_k = 2 * std::clamp(schedule.split_k.value_or(1), 1, 4);
+    }
+    case Action::Split: {
+        const int split = std::max(1, schedule.split_k.value_or(1));
+        schedule.split_k = split <= std::numeric_limits<int>::max() / 2
+                               ? 2 * split
+                               : std::numeric_limits<int>::max();
         break;
+    }
     default:
         break;
     }
@@ -76,7 +93,13 @@ refine(const Evidence& e, const LaunchReview& launch, const Policy& policy, Sche
         const CompiledKernel& k = e.compiled[i];
         if (k.spills)
             add(Action::CompiledSpill, 2, i);
-        else if (k.registers >= 128 && policy.register_limit >= 128)
+        else if (std::ranges::any_of(policy.register_cliffs, [&](int budget) {
+                     return budget > 0
+                            && budget < std::min(
+                                   k.registers,
+                                   seed.registers.value_or(policy.register_limit)
+                               );
+                 }))
             add(Action::Occupancy, 3, i);
     }
     if (e.local_memory)

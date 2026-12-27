@@ -366,7 +366,10 @@ def _render_steps(
                     "category": "occupancy",
                     "provenance": "COMPILED",
                     "trigger": f"ptxas kernel '{k_lbl}' uses {regs} regs/thread (caps concurrent warps/SM on {cap.arch})",
-                    "action": "Trim live accumulator/pointer registers below next cliff (128 or 96 or 64) to double active CTAs/SM.",
+                    "action": (
+                        f"Try {step.after.registers} registers/thread at the next register grant. "
+                        "Compare resident CTAs and local traffic after compilation."
+                    ),
                 }
             )
         elif step.action == Action.LOCAL_SPILL:
@@ -553,7 +556,7 @@ def refine_kernel(
         LAUNCH["default"].upgrade_ratio,
         LAUNCH["default"].launch_tax_pct,
         cap.max_regs_per_thread_hw,
-        TUNING["default"].register_cliffs,
+        TUNING["default"].register_budgets(dev.constraint_ir(), seed.get("num_warps")),
     )
     config: refinement.Schedule = refinement.Schedule(
         seed.get("BLOCK_M"),

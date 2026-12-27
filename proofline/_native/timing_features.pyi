@@ -35,6 +35,7 @@ def experts(
     shape: tuple[int, int, int, int, int],
     fraction: float,
     /,
+    active_experts: int | None = None,
 ) -> _Features: ...
 def reduction(
     time: _Time, rates: _Rates, shape: tuple[int, int, int, float], fraction: float, /

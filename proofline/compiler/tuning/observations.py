@@ -148,7 +148,7 @@ class _Catalog:
     def __init__(self, state: dict[str, Any]) -> None:
         self.session_id: str = state["session_id"]
         self.domain: str = _digest(
-            (state["spec"], state.get("gpu_dict", state["gpu"]), state["dtype"])
+            (state.get("trial_spec", state["spec"]), state.get("gpu_dict", state["gpu"]), state["dtype"])
         )
         self.keys: dict[str, tuning.TrialKey] = {}
 

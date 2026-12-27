@@ -17,19 +17,21 @@ from proofline.compiler.tuning.features import (
 from proofline.compiler.tuning.overrides import _synthesize_scaffold_with_overrides
 from proofline.compiler.tuning.search import (
     _SCAFFOLD_KWARGS,
+    _allows_split_k,
     _config_signature,
+    _register_budget,
     _resolve_gpu,
     _resolve_spec,
 )
-from proofline.config import effective_settings
-from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.config import effective_settings, use_config
+from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU
 
 
 def mutate_kernel_from_evidence(
     spec: Mapping[str, Any],
     current_config: Mapping[str, Any],
-    gpu: str | GPU | None = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     floor_us: float | None = None,
@@ -44,22 +46,23 @@ def mutate_kernel_from_evidence(
     target_efficiency: float | None = None,
 ) -> dict[str, Any]:
     """Map hardware/correctness evidence via `forge_iterate` into concrete mutated configs & runnable code."""
-    return prepare_mutation(
-        spec,
-        current_config,
-        gpu,
-        dtype=dtype,
-        floor_us=floor_us,
-        measured_us=measured_us,
-        ptx_source=ptx_source,
-        ptxas_log=ptxas_log,
-        sass_dump=sass_dump,
-        ncu_csv=ncu_csv,
-        error_report=error_report,
-        bench_report=bench_report,
-        schedule_hint=schedule_hint,
-        target_efficiency=target_efficiency,
-    ).report
+    with use_config(host_configuration(gpu)):
+        return prepare_mutation(
+            spec,
+            current_config,
+            gpu,
+            dtype=dtype,
+            floor_us=floor_us,
+            measured_us=measured_us,
+            ptx_source=ptx_source,
+            ptxas_log=ptxas_log,
+            sass_dump=sass_dump,
+            ncu_csv=ncu_csv,
+            error_report=error_report,
+            bench_report=bench_report,
+            schedule_hint=schedule_hint,
+            target_efficiency=target_efficiency,
+        ).report
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,13 +72,16 @@ class Mutation:
 
     @property
     def parity_failed(self) -> bool:
-        return any(step.action in (Action.NUMERICS, Action.LOCATE) for step in self.decision.steps)
+        return any(
+            step.action in (Action.NUMERICS, Action.LOCATE)
+            for step in self.decision.steps
+        )
 
 
 def prepare_mutation(
     spec: Mapping[str, Any],
     current_config: Mapping[str, Any],
-    gpu: str | GPU | None = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     floor_us: float | None = None,
@@ -94,9 +100,10 @@ def prepare_mutation(
     gpu = options["gpu"] if gpu is None else gpu
     dtype = options["dtype"] if dtype is None else dtype
     floor_us = options["floor_us"] if floor_us is None else floor_us
-    target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
+    target_efficiency = (
+        options["target_eff"] if target_efficiency is None else target_efficiency
+    )
     dev: GPU = _resolve_gpu(gpu)
-    cap: ArchCapability = get_arch_capability(dev)
     cur_cfg: dict[str, Any] = dict(current_config)
     forge: dict[str, Any] = effective_settings("forge")
     spec = _resolve_spec(spec)
@@ -105,13 +112,15 @@ def prepare_mutation(
     fam: str = str(spec.get("family", options["family"])).strip().lower()
 
     decision, it = refine_kernel(
-        cur_cfg,
+        {**cur_cfg, "max_regs_per_thread": _register_budget(cur_cfg)} if mode == "family" else cur_cfg,
         max(float(floor_us), 1e-4),
         dev,
         measured_us=measured_us,
         current_launch_mode=cur_launch,
         num_kernels_in_chain=int(
-            spec.get("recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"]))
+            spec.get(
+                "recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"])
+            )
         ),
         static_shapes=bool(spec.get("static_shapes", True)),
         homogeneous_batch_launches=(fam == "moe"),
@@ -135,9 +144,13 @@ def prepare_mutation(
             mutated_cfg.update(fp32_accum=True, allow_tf32=False)
             if decision.deterministic_reduction:
                 mutated_cfg["split_k"] = step.after.split_k
-                applied_changes.append("disabled split_k atomics for determinism + enforced FP32 accum")
+                applied_changes.append(
+                    "disabled split_k atomics for determinism + enforced FP32 accum"
+                )
             else:
-                applied_changes.append("enforced fp32_accum=True & allow_tf32=False (IEEE dot)")
+                applied_changes.append(
+                    "enforced fp32_accum=True & allow_tf32=False (IEEE dot)"
+                )
         elif action == Action.LAUNCH:
             rec_mode: str = it["launch_plan"]["recommended_regime"]
             mutated_cfg["launch_mode"] = rec_mode
@@ -162,13 +175,17 @@ def prepare_mutation(
                 f"increased async pipeline depth num_stages {step.before.stages or 2}->{step.after.stages}"
             )
         elif action == Action.SPLIT:
+            if mode == "family" and not _allows_split_k(fam, mutated_cfg, spec):
+                continue
             mutated_cfg["split_k"] = step.after.split_k
             applied_changes.append(
                 f"increased split_k {step.before.split_k or 1}->{step.after.split_k} to fill SM waves"
             )
         elif action == Action.VECTORIZE:
             mutated_cfg["vectorize_128b"] = True
-            applied_changes.append("enforced 16B-aligned contiguous inner-dim loads (LDG.E.128)")
+            applied_changes.append(
+                "enforced 16B-aligned contiguous inner-dim loads (LDG.E.128)"
+            )
         elif action == Action.OCCUPANCY:
             mutated_cfg["max_regs_per_thread"] = step.after.registers
             applied_changes.append(
@@ -176,13 +193,18 @@ def prepare_mutation(
             )
         elif action == Action.COALESCE:
             mutated_cfg["coalesced_transpose"] = True
-            applied_changes.append("enabled 32B warp-coalesced inner-dim access / transposed staging")
+            applied_changes.append(
+                "enabled 32B warp-coalesced inner-dim access / transposed staging"
+            )
         elif action == Action.FAST_MATH:
             mutated_cfg["fast_math_sfu"] = True
-            applied_changes.append("replaced slow libm exp/rsqrt with fast-math SFU / exp2 approximations")
+            applied_changes.append(
+                "replaced slow libm exp/rsqrt with fast-math SFU / exp2 approximations"
+            )
 
     res: dict[str, Any] = {
         "kind": "operator_evidence_mutation",
+        "constraint_revision": dev.constraint_ir().revision(),
         "verdict": it["verdict"],
         "should_stop": bool(it["should_stop"]),
         "forge_iteration": it,
@@ -201,10 +223,9 @@ def prepare_mutation(
     mutated_regs: int | None = None
     mutated_feats: tuple[float, float, float, float] | None = None
     if mode == "family" and applied_changes:
-        shape_kw: dict[str, Any] = {k: v for k, v in spec.items() if k in _SCAFFOLD_KWARGS}
-        max_r: int = min(
-            cap.max_regs_per_thread_hw, max(16, int(mutated_cfg.get("max_regs_per_thread", 128)))
-        )
+        shape_kw: dict[str, Any] = {
+            k: v for k, v in spec.items() if k in _SCAFFOLD_KWARGS
+        }
         eff_dt: str = str(mutated_cfg.get("dtype") or dtype)
         eff_backend: str = (
             str(mutated_cfg.get("backend", "triton"))
@@ -217,26 +238,52 @@ def prepare_mutation(
             dtype=eff_dt,
             backend=eff_backend,
             include_launch_wrapper=True,
-            max_regs_per_thread=max_r,
             config_overrides=mutated_cfg,
             fallback_dtype=dtype,
             **shape_kw,
         )
         if sc_m["launch_plan"] is None:
-            res.update(status="unplaced", reason=sc_m["reason"], proposed_changes=applied_changes)
+            res.update(
+                status="unplaced",
+                reason=sc_m["reason"],
+                proposed_changes=applied_changes,
+            )
             return Mutation(decision, res)
         mutated_code = sc_m["code"]
+        res.update(requested_max_regs=sc_m["requested_max_regs"], maxnreg=sc_m["maxnreg"])
+        if sc_m.get("override_in_domain") is False:
+            # Preserve the explicit edit for a human author while keeping it
+            # out of automatic dispatch and modeled performance comparisons.
+            res.update(
+                status="override",
+                applied_changes=applied_changes,
+                code=mutated_code,
+                override_in_domain=False,
+                domain=sc_m["domain"],
+            )
+            return Mutation(decision, res)
         bs_m: dict[str, Any] = sc_m["schedule_summary"]
         lp_m: dict[str, Any] = sc_m["launch_plan"]
         mutated_pred_us = float(lp_m["recommended_wall_us"])
-        mutated_smem_kb = round(float(bs_m.get("staged_smem_kb", bs_m.get("smem_kb", 16.0))), 2)
-        mutated_regs = min(max_r, int(bs_m.get("est_regs_per_thread", max_r)))
-        m_launch: str = str(mutated_cfg.get("launch_mode") or lp_m["recommended_regime"])
+        mutated_smem_kb = round(
+            float(bs_m.get("staged_smem_kb", bs_m.get("smem_kb", 16.0))), 2
+        )
+        mutated_regs = int(bs_m["est_regs_per_thread"])
+        if sc_m.get("override_in_domain"):
+            mutated_smem_kb = sc_m["override_resources"]["shared_bytes"] / 1024
+            mutated_regs = sc_m["override_resources"]["registers"]
+        m_launch: str = str(
+            mutated_cfg.get("launch_mode") or lp_m["recommended_regime"]
+        )
         mutated_feats = _decompose_family_features(
             fam, spec, dev, eff_dt, bs_m, lp_m, m_launch, mutated_pred_us, mutated_cfg
         )
 
-    res.update(applied_changes=applied_changes, predicted_wall_us=round(mutated_pred_us, 4), code=mutated_code)
+    res.update(
+        applied_changes=applied_changes,
+        predicted_wall_us=round(mutated_pred_us, 4),
+        code=mutated_code,
+    )
     if mutated_smem_kb is not None:
         res["smem_kb"] = mutated_smem_kb
     if mutated_regs is not None:

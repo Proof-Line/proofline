@@ -6,7 +6,8 @@ import dataclasses
 import json
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -40,9 +41,54 @@ from proofline.compiler.tuning.search import (
     _resolve_spec,
     _safe_stability_dtype,
 )
-from proofline.config import effective_settings, use_config
+from proofline.config import (
+    Configuration,
+    current_config,
+    effective_settings,
+    to_plain,
+    use_config,
+)
 from proofline.discovery.alg_discover import check_algebraic_stability
+from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU
+
+
+def _family_query(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Capture just the family policies that can produce follow-up trials."""
+    if str(spec.get("mode")).strip().lower() != "family":
+        return {}
+    family: str = str(spec["family"]).strip().lower()
+    solver: str = {"fused_mlp": "gemm", "recurrent_megakernel": "reduction"}.get(family, family)
+    config: Configuration = current_config()
+    key: str = f"{solver}_policy"
+    name: str = config.effective_settings("schedule")[key] or solver
+    catalog: str = "schedules" if solver == "gemm" else "nongemm"
+    names: list[str] = [name]
+    if solver == "reduction":
+        names.append(str(spec.get("op_kind", "rmsnorm")))
+    return {
+        "defaults": {
+            "schedule": {key: name},
+            "forge": {"max_regs": config.effective_settings("forge")["max_regs"]},
+        },
+        "catalogs": {
+            catalog: {item: to_plain(config.catalog(catalog)[item]) for item in names},
+            "layout": {"shared_memory": to_plain(config.catalog("layout")["shared_memory"])},
+            "launch_policy": {"default": to_plain(config.catalog("launch_policy")["default"])},
+        },
+    }
+
+
+@contextmanager
+def _trial_environment(state: Mapping[str, Any]) -> Iterator[GPU]:
+    query: dict[str, Any] = state.get("family_query", {})
+    catalogs: dict[str, Any] = {
+        **query.get("catalogs", {}), "tuning": {"default": state["tuning_policy"]}
+    }
+    with use_config({**query, "catalogs": catalogs}):
+        device: GPU = _resolve_gpu_from_state(state)
+        with use_config(host_configuration(device)):
+            yield device
 
 
 class OperatorOptSession:
@@ -57,7 +103,7 @@ class OperatorOptSession:
         cls,
         state_path: str | Path,
         spec: Mapping[str, Any],
-        gpu: str | GPU | None = None,
+        gpu: str | GPU | ConstraintIR | None = None,
         *,
         dtype: str | None = None,
         target_efficiency: float | None = None,
@@ -98,6 +144,8 @@ class OperatorOptSession:
             "gpu": dev.name,
             "gpu_spec": str(gpu) if isinstance(gpu, str) else dev.name,
             "gpu_dict": dataclasses.asdict(dev),
+            "constraint_ir": dev.constraint_ir().to_dict(),
+            "family_query": _family_query(plan["spec"]),
             "dtype": dtype,
             "spec": plan["spec"],
             "model_floor_us": plan["model_floor_us"],
@@ -161,7 +209,12 @@ class OperatorOptSession:
             or not isinstance(data.get("trials"), list)
         ):
             raise ValueError(f"Invalid AutoOpt session JSON: {str(p)!r}")  # noqa: TRY004 - legacy file format error
-        data["spec"] = _resolve_spec(data["spec"], legacy=True)
+        resolved: dict[str, Any] = _resolve_spec(data["spec"], legacy=True)
+        if resolved != data["spec"]:
+            # An in-flight worker signed the original sparse workload. Recover
+            # old defaults for planning without changing that worker's identity.
+            data.setdefault("trial_spec", data["spec"])
+            data["spec"] = resolved
         return cls(p, data)
 
     def _commit(self, state: dict[str, Any]) -> None:
@@ -188,6 +241,10 @@ class OperatorOptSession:
             state["session_id"] = uuid.uuid4().hex
         if "tuning_policy" not in state:
             state["tuning_policy"] = dataclasses.asdict(TUNING["default"])
+        if "family_query" not in state:
+            state["family_query"] = _family_query(state["spec"])
+        if "constraint_ir" not in state:
+            state["constraint_ir"] = _resolve_gpu_from_state(state).constraint_ir().to_dict()
         return state
 
     def propose_next_batch(
@@ -217,14 +274,14 @@ class OperatorOptSession:
         pending: Pending = Pending(state)
         batch: tuning.Batch = pending.rank(size, preview)
         if explore_neighbors and batch.neighbor_slots:
-            with use_config({"catalogs": {"tuning": {"default": state["tuning_policy"]}}}):
+            with _trial_environment(state) as device:
                 slots_left: int = batch.neighbor_slots
                 if state.get("use_merge", False):
                     merge_budget: int = (
                         max(1, slots_left // 2) if slots_left > 1 else 1
                     )
                     merged: list[dict[str, Any]] = generate_merged_candidates(
-                        state, pending, merge_budget
+                        state, pending, merge_budget, device
                     )
                     if merged:
                         state["candidates"] = dict(state["candidates"])
@@ -238,7 +295,7 @@ class OperatorOptSession:
                         slots_left -= len(merged)
                 if slots_left > 0:
                     nbrs: list[dict[str, Any]] = generate_neighbors(
-                        state, pending, slots_left
+                        state, pending, slots_left, device
                     )
                     if nbrs:
                         state["candidates"] = dict(state["candidates"])
@@ -250,7 +307,7 @@ class OperatorOptSession:
                         added.extend(nbrs)
         if added:
             batch = pending.rank(size, preview)
-        if added or "session_id" not in self.state:
+        if added or state.keys() != self.state.keys():
             self._commit(state)
         picked: list[dict[str, Any]] = [
             {
@@ -340,7 +397,7 @@ class OperatorOptSession:
         ):
             raise ValueError("observations must be a nonempty array")
         state: dict[str, Any] = self._checkpoint()
-        with use_config({"catalogs": {"tuning": {"default": state["tuning_policy"]}}}):
+        with _trial_environment(state) as device:
             snapshot: Snapshot = Snapshot(state)
             if legacy_id is not None:
                 observations = [
@@ -357,10 +414,10 @@ class OperatorOptSession:
             rows: list[Measurement] = [
                 Measurement.read(row, heldout_names=heldout_names) for row in observations
             ]
-            return self._commit_batch(state, snapshot, rows)
+            return self._commit_batch(state, snapshot, rows, device)
 
     def _commit_batch(
-        self, state: dict[str, Any], snapshot: Snapshot, rows: list[Measurement]
+        self, state: dict[str, Any], snapshot: Snapshot, rows: list[Measurement], device: GPU
     ) -> dict[str, Any]:
         # Keep host-generated code out of the decision ledger. On retries
         # reuse the accepted evidence instead of regenerating a mutation.
@@ -381,7 +438,7 @@ class OperatorOptSession:
                     mutations[cid] = prepare_mutation(
                         state["spec"],
                         state["candidates"][cid].get("config") or {},
-                        _resolve_gpu_from_state(state),
+                        device,
                         dtype=state["dtype"],
                         floor_us=state["model_floor_us"],
                         measured_us=row.measured_us,
@@ -503,7 +560,10 @@ class OperatorOptSession:
 
         # Spawn concrete next-round mutated candidate if novel, non-noisy, and not stopping
         spawned_id: str | None = None
-        if not is_noisy and decision.stop == tuning.Stop.CONTINUE and mut["applied_changes"]:
+        if (
+            not is_noisy and decision.stop == tuning.Stop.CONTINUE and mut["applied_changes"]
+            and mut["predicted_wall_us"] is not None
+        ):
             sig: str = str(mut["config_signature"])
             if sig not in state["seen_signatures"]:
                 state["seen_signatures"].append(sig)
@@ -520,12 +580,9 @@ class OperatorOptSession:
                     ),
                     "predicted_wall_us": float(mut["predicted_wall_us"]),
                     "smem_kb": float(mut.get("smem_kb", cand.get("smem_kb", 16.0))),
-                    "regs_per_thread": int(
-                        mut.get(
-                            "regs_per_thread",
-                            mut["mutated_config"].get("max_regs_per_thread", cand.get("regs_per_thread", 64)),
-                        )
-                    ),
+                    "regs_per_thread": int(mut.get("regs_per_thread", cand.get("regs_per_thread", 64))),
+                    "requested_max_regs": mut.get("requested_max_regs", cand.get("requested_max_regs")),
+                    "maxnreg": mut.get("maxnreg", cand.get("maxnreg")),
                     "stability": check_algebraic_stability(
                         "direct",
                         _safe_stability_dtype(mut["mutated_config"].get("dtype") or state["dtype"]),

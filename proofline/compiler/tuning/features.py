@@ -198,6 +198,7 @@ def _decompose_family_features(
         )
 
     if fam == "moe":
+        counts: Sequence[int] | None = spec.get("routing_counts")
         return timing.experts(
             budget,
             rates,
@@ -211,6 +212,7 @@ def _decompose_family_features(
             policy.expert_resident_fraction
             if bs.get("weights_fit_l2")
             else policy.cache_miss_fraction,
+            sum(count > 0 for count in counts) if counts is not None else None,
         )
 
     recurrent: bool = fam == "recurrent_megakernel"
@@ -292,8 +294,7 @@ def _estimate_neighbor_metrics(
         return round(wall, 4), shared, registers, features
 
     smem_kb: float = round(float(bs.get("staged_smem_kb", bs.get("smem_kb", 16.0))), 2)
-    max_r: int = int(nb_cfg.get("max_regs_per_thread") or bs.get("est_regs_per_thread", 64))
-    est_regs: int = min(int(cap.max_regs_per_thread_hw), max(32, max_r))
+    est_regs: int = int(bs.get("est_regs_per_thread", 64))
     tc, tm, tl2, tl = _decompose_family_features(
         fam, spec, dev, eff_dt, bs, lp, launch_mode, fallback_wall_us, nb_cfg
     )

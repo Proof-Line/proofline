@@ -36,4 +36,14 @@ main() {
     assert(blocked.goal == Goal::Correctness && blocked.blocked_by_ptx);
     assert(blocked.steps.size() == 3 && blocked.steps.back().action == Action::Numerics);
     assert(blocked.deterministic_reduction && blocked.steps.back().after.split_k == 1);
+    Evidence pressure{};
+    pressure.long_scoreboard_pct = 51.;
+    pressure.wave_efficiency = .25;
+    pressure.compiled = {{false, 82}};
+    const Policy custom{.9, 1.1, 10, 120, {120, 88, 72, 48}};
+    const auto large = refine(pressure, same, custom, {64, 88, 9, 12});
+    assert(large.steps.front().action == Action::Occupancy);
+    assert(large.steps.back().after.registers == 72);
+    assert(large.steps.back().after.stages == 10);
+    assert(large.steps.back().after.split_k == 24);
 }
