@@ -15,6 +15,7 @@ from proofline._compat import publish_records
 from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.compiler.optimizer import optimize_module
+from proofline.config import use_config
 from proofline.evidence.hw_evidence import reconcile_hardware_evidence
 from proofline.evidence.ptx_perf import audit_ptx_performance
 from proofline.experiments.bench import (
@@ -95,7 +96,8 @@ from proofline.graph.trace import (
     report_error,
     require_complete_report,
 )
-from proofline.hardware.devices import GPU, _dtype_key
+from proofline.hardware.constraints import ConstraintIR, host_configuration
+from proofline.hardware.devices import GPU, DeviceSelection, _dtype_key
 
 
 def _measured_median_us(report: Mapping[str, object], role: str) -> float | None:
@@ -113,7 +115,7 @@ def prune_and_rank_candidates(
     candidates: Sequence[Mapping[str, Any]],
     *,
     example_input: Any = None,
-    gpu: GPU | str | Path | None = None,
+    gpu: GPU | ConstraintIR | str | Path | None = None,
     dtype: str | None = None,
     eval_mode: bool = True,
     top_k: int | None = None,
@@ -127,24 +129,27 @@ def prune_and_rank_candidates(
     expected_workload: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Zero-GPU millisecond pruner & ranker for module rewrites and kernel schedule candidates."""
-    return rank_candidates(
-        baseline,
-        candidates,
-        evaluate_schedule=_evaluate_schedule_candidate,
-        example_input=example_input,
-        gpu=gpu,
-        dtype=dtype,
-        eval_mode=eval_mode,
-        top_k=top_k,
-        min_expected_speedup_x=min_expected_speedup_x,
-        memory_budget_mb=memory_budget_mb,
-        max_regs_per_thread=max_regs_per_thread,
-        reject_non_bottleneck_only=reject_non_bottleneck_only,
-        prune_pareto_dominated=prune_pareto_dominated,
-        online_calibrator=online_calibrator,
-        failure_blacklist=failure_blacklist,
-        expected_workload=expected_workload,
-    )
+    if isinstance(gpu, ConstraintIR):
+        gpu = DeviceSelection.resolve(gpu).gpu
+    with use_config(host_configuration(gpu if isinstance(gpu, GPU) else None)):
+        return rank_candidates(
+            baseline,
+            candidates,
+            evaluate_schedule=_evaluate_schedule_candidate,
+            example_input=example_input,
+            gpu=gpu,
+            dtype=dtype,
+            eval_mode=eval_mode,
+            top_k=top_k,
+            min_expected_speedup_x=min_expected_speedup_x,
+            memory_budget_mb=memory_budget_mb,
+            max_regs_per_thread=max_regs_per_thread,
+            reject_non_bottleneck_only=reject_non_bottleneck_only,
+            prune_pareto_dominated=prune_pareto_dominated,
+            online_calibrator=online_calibrator,
+            failure_blacklist=failure_blacklist,
+            expected_workload=expected_workload,
+        )
 
 
 class OptimizationSession(SessionStore):
@@ -169,7 +174,7 @@ class OptimizationSession(SessionStore):
         baseline_label: str = "baseline",
         baseline_source_sha256: str | None = None,
     ) -> "OptimizationSession":
-        gpu = option("gpu", gpu)
+        device_spec: GPU | str | Path = gpu if gpu is not None else option("gpu", None)
         dtype = option("dtype", dtype)
         target_efficiency = option("target_efficiency", target_efficiency)
         patience_no_gain = option("patience", patience_no_gain)
@@ -186,7 +191,7 @@ class OptimizationSession(SessionStore):
             raise ValueError(f"target_efficiency must be in (0, 1], got {target_efficiency!r}")
         target_efficiency = float(target_efficiency)
         _parse_dtype(dtype)
-        gpu_obj = _resolve_gpu_device(gpu)
+        gpu_obj = _resolve_gpu_device(device_spec)
         max_regs_per_thread = _strict_int(max_regs_per_thread, "max_regs_per_thread", min_val=1, max_val=255)
         patience_no_gain = _strict_int(patience_no_gain, "patience_no_gain", min_val=1, max_val=100)
         min_sp = _finite_pos(min_expected_speedup_x, "min_expected_speedup_x")
@@ -255,7 +260,7 @@ class OptimizationSession(SessionStore):
             min_remaining_headroom_x=min_hr,
         )
 
-        gpu_spec_str = str(gpu) if isinstance(gpu, (str, Path)) else gpu_obj.name
+        gpu_spec_str = str(device_spec) if isinstance(device_spec, (str, Path)) else gpu_obj.name
         base_est_us = _extract_primary_est_us(base_an, eval_mode=eval_mode)
         base_kernel_scheds = [
             {"target": ks.get("target"), "best_schedule": ks.get("best_schedule")}
@@ -759,7 +764,7 @@ class OptimizationSession(SessionStore):
                     eval_mode=bool(cfg["eval_mode"]),
                     opt_plan=cand_opt_plan if isinstance(cand_opt_plan, Mapping) else None,
                     analysis=cand_an_for_diag,
-                    measured_latency_us=(float(cand_med_us) if meas_trusted_for_diag else None),
+                    measured_latency_us=cand_med_us if meas_trusted_for_diag else None,
                     history=self.state.get("history") or [],
                     target_efficiency=float(cfg["target_efficiency"]),
                     patience_no_gain=int(cfg["patience_no_gain"]),

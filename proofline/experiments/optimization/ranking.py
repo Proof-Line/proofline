@@ -67,6 +67,7 @@ class _Priced:
             "calibrated_latency_us": round(decision.calibrated_us, 4),
             "est_speedup_vs_baseline_x": round(speedup, 4) if speedup is not None else None,
             "est_mem_mb": round(self.memory, 4) if self.memory is not None else None,
+            "est_mem_mb_raw": self.memory,
         }
         if reason == loop.Exclusion.UNKNOWN_MEMORY:
             row.update(
@@ -100,7 +101,6 @@ class _Priced:
                 kind=self.kind,
                 est_latency_us_raw=self.estimate,
                 calibrated_latency_us_raw=decision.calibrated_us,
-                est_mem_mb_raw=self.memory,
                 mem_domain="module_working_set" if self.module is not None else "kernel_workspace",
                 metrics=self.metrics,
                 pareto_optimal=decision.optimal,
@@ -128,7 +128,7 @@ def rank_candidates(
     expected_workload: Mapping[str, Any] | None,
 ) -> dict[str, Any]:
     """Zero-GPU millisecond pruner & ranker for module rewrites and kernel schedule candidates."""
-    gpu = option("gpu", gpu)
+    device_spec: GPU | str | Path = gpu if gpu is not None else option("gpu", None)
     dtype = option("dtype", dtype)
     top_k = option("top_k", top_k)
     max_regs_per_thread = option("max_regs", max_regs_per_thread)
@@ -142,7 +142,7 @@ def rank_candidates(
         memory_budget_mb = _finite_pos(memory_budget_mb, "memory_budget_mb")
     ratios: Mapping[str, Any] = settings("workload_match")
     _parse_dtype(dtype)
-    gpu_obj = _resolve_gpu_device(gpu)
+    gpu_obj = _resolve_gpu_device(device_spec)
 
     # 1. Baseline zero-GPU analysis
     if isinstance(baseline, Mapping):
@@ -243,6 +243,7 @@ def rank_candidates(
             cal_us: float | None = None,
             sp_x: float | None = None,
             mem_mb: float | None = None,
+            metrics: Mapping[str, Any] | None = None,
             binding: str | None = None,
         ) -> None:
             rec: dict[str, Any] = {"id": cid}
@@ -255,7 +256,10 @@ def rank_candidates(
                 "calibrated_latency_us": round(cal_us, 4) if cal_us is not None else None,
                 "est_speedup_vs_baseline_x": round(sp_x, 4) if sp_x is not None else None,
                 "est_mem_mb": round(mem_mb, 4) if mem_mb is not None else None,
+                "est_mem_mb_raw": mem_mb,
             })
+            if metrics is not None:
+                rec["metrics"] = metrics
             if binding is not None:
                 rec["binding"] = binding
             rejected[idx] = rec
@@ -264,6 +268,7 @@ def rank_candidates(
             _add_pruned("PRUNED_BLACKLISTED_PATTERN", f"Matches blacklisted failure pattern ({bl_reason})")
             continue
 
+        cand_mem_budget: float | None
         raw_cand_mem = raw_cand.get("memory_budget_mb")
         if raw_cand_mem is not None:
             raw_cand_mem = _finite_pos(raw_cand_mem, f"candidates[{cid}].memory_budget_mb")
@@ -457,7 +462,7 @@ def rank_candidates(
                 s_eval_mem = float(s_eval["est_mem_mb"]) if s_eval.get("est_mem_mb") is not None else None
                 _add_pruned(
                     s_eval["prune_reason"], s_eval["prune_detail"], kind=s_kind,
-                    est_us=s_raw_est, cal_us=s_cal, sp_x=s_sp, mem_mb=s_eval_mem, binding=s_eval["binding"],
+                    est_us=s_raw_est, cal_us=s_cal, sp_x=s_sp, mem_mb=s_eval_mem, metrics=s_eval.get("metrics"), binding=s_eval["binding"],
                 )
                 continue
             est_us = float(s_eval["est_latency_us"])
@@ -516,6 +521,7 @@ def rank_candidates(
 
     return {
         "device": gpu_obj.name,
+        "constraint_revision": gpu_obj.constraint_ir().revision(),
         "arch": gpu_obj.arch,
         "dtype": dtype,
         "eval_mode": eval_mode,
