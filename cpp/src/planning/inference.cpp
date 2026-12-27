@@ -323,16 +323,8 @@ struct ReplicaWork {
         result.stored_params = mixer.layers * usage.stored_params
                                + (embedding.tied ? head : 2 * head)
                                + embedding.vision_params;
-        const double vocab_delta =
-            plan.precision.embed_bytes > 0.
-                ? (embedding.tied
-                       ? head
-                             * (std::max(plan.precision.head_bytes, plan.precision.embed_bytes)
-                                - plan.precision.weight_bytes)
-                       : head_delta
-                             + head * (plan.precision.embed_bytes - plan.precision.weight_bytes))
-                : head_delta;
-        result.weights_bytes = result.stored_params * plan.precision.weight_bytes + vocab_delta;
+        result.weights_bytes = result.stored_params * plan.precision.weight_bytes
+                               + vocabulary_delta(head, embedding.tied, plan.precision);
     }
 };
 } // namespace

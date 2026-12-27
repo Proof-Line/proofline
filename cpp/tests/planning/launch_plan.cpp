@@ -41,6 +41,21 @@ main() {
         16
     );
     assert(tiers.model.verify_tokens == 1 && tiers.model.speculative == 0);
+    // Both tiered placement and single-device inference must charge the
+    // same input/output tables, including an independently widened embedding.
+    for (const bool tied : {false, true}) {
+        shape.tie_word_embeddings = tied;
+        const proofline::inference::Precision precision{.5, 2, 2, 2, 0, false, 4};
+        const auto mixed = expert_tiers(shape, precision, tiers.tiers, {2, 2, 2, 1}, 128, 0);
+        const proofline::inference::Plan plan{
+            shape.architecture(),
+            {1e12, 1e11, 1e10, 0},
+            precision,
+            {1, 1, 1, 1, 1, 2, 1, 1},
+            {128, 0, 0, 0, proofline::inference::Routing::Balanced}
+        };
+        assert(mixed.model.backbone + mixed.model.expert_pool == plan.evaluate(1).weights_bytes);
+    }
     // File metadata carries storage, including mixed quantization overheads.
     const ExpertStorage packed{10, 128, 2, 512, 1e7, 2e8, 1024, 512, 2048, 6, 2, 128, 0, 384};
     const ExpertTiers speculative = stored_tiers(packed, tiers.tiers, {2, 3, 4, 1}, 128, 64, 3, 5);
