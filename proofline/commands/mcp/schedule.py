@@ -8,6 +8,7 @@ from proofline.commands.mcp.arguments import (
     _opt_nonempty_str,
     _req_nonempty_str,
     _req_strict_bool,
+    _req_strict_int,
 )
 from proofline.commands.mcp.numbers import NumericFields
 from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
@@ -59,6 +60,10 @@ def description() -> dict[str, Any]:
     }
 
     def _sched_fam(fam: str, extra_props: dict[str, Any]) -> dict[str, Any]:
+        if fam != "moe":
+            extra_props["max_workspace_bytes"] = _i(
+                0, desc="Limit split workspace before ranking (0 selects schedules without workspace)."
+            )
         return {
             "type": "object",
             "properties": {
@@ -146,6 +151,8 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     domain: str | None = policy[f"{family}_policy"]
     if "policy" in args or domain is not None:
         kwargs["policy"] = _req_nonempty_str(args, "policy", domain)
+    if family != "moe" and "max_workspace_bytes" in args:
+        kwargs["max_workspace_bytes"] = _req_strict_int(args, "max_workspace_bytes", 0, min_val=0)
     if family == "gemm":
         for key in ("backend", "inspect", "inspect_mode", "inspect_split_k"):
             if key in args:

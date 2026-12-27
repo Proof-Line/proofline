@@ -55,6 +55,9 @@ def description() -> dict[str, Any]:
         "backend": _s(enum=["triton", "cuda"], default=policy["backend"]),
         "include_launch_wrapper": _b(default=True),
         "max_regs_per_thread": _i(1, 255, default=policy["max_regs"]),
+        "max_workspace_bytes": _i(
+            0, desc="Limit split workspace before ranking (0 selects schedules without workspace)."
+        ),
         "m": _i(1),
         "n": _i(1),
         "k": _i(1),
@@ -136,6 +139,7 @@ def description() -> dict[str, Any]:
                         "include_launch_wrapper",
                         "static_shapes",
                         "max_regs_per_thread",
+                        "max_workspace_bytes",
                         "m",
                         "n",
                         "k",
@@ -242,6 +246,9 @@ def _scaffold(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any
         max_regs_per_thread=_req_strict_int(
             args, "max_regs_per_thread", policy["max_regs"], min_val=1, max_val=255
         ) if "max_regs_per_thread" in args else None,
+        max_workspace_bytes=_req_strict_int(args, "max_workspace_bytes", 0, min_val=0)
+        if "max_workspace_bytes" in args
+        else None,
         m=_req_strict_int(args, "m", policy["m"], min_val=1),
         n=_req_strict_int(args, "n", policy["n"], min_val=1),
         k=_req_strict_int(args, "k", policy["k"], min_val=1),

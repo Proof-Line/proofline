@@ -22,6 +22,10 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_pos_int,
     _parse_cli_regs_int,
 )
+from proofline.commands.verbs.schedule import (
+    add_workspace_budget,
+    print_workspace_budget,
+)
 from proofline.config import effective_settings, use_config
 from proofline.host.analysis import _parse_single_gpu_spec
 
@@ -70,6 +74,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_s.add_argument("--no-launch-wrapper", action="store_true")
     p_s.add_argument("--dynamic-shapes", action="store_true")
     p_s.add_argument("--max-regs", type=_parse_cli_regs_int, help="Register limit per thread for search and emission")
+    add_workspace_budget(p_s)
     p_s.add_argument("--m", type=_parse_cli_pos_int, setting="m")
     p_s.add_argument("--n", type=_parse_cli_pos_int, setting="n")
     p_s.add_argument("--k", type=_parse_cli_pos_int, setting="k")
@@ -212,6 +217,7 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
             include_launch_wrapper=not a.no_launch_wrapper,
             static_shapes=not a.dynamic_shapes,
             max_regs_per_thread=a.max_regs,
+            max_workspace_bytes=a.max_workspace_bytes,
             m=a.m,
             n=a.n,
             k=a.k,
@@ -312,6 +318,8 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
     else:
+        if a.forge_action == "scaffold":
+            print_workspace_budget(rep.get("domain", {}))
         print(format_forge_report(rep))
     # A domain query can legitimately have an empty result. A shell pipeline
     # requesting a file must be able to tell if this run actually wrote it.

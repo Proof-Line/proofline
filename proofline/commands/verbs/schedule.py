@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, get_args
 from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
     _parse_cli_nonempty_str,
+    _parse_cli_nonneg_int,
     _parse_cli_pos_int,
 )
 from proofline.config import effective_settings
@@ -24,6 +25,15 @@ from proofline.scheduling.policies import (
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
+
+
+def add_workspace_budget(parser: CommandParser) -> None:
+    parser.add_argument(
+        "--max-workspace-bytes",
+        type=_parse_cli_nonneg_int,
+        metavar="BYTES",
+        help="Limit split workspace before ranking (0 selects schedules without workspace).",
+    )
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -46,6 +56,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         sp.add_argument("--dtype", setting="dtype")
         sp.add_argument("--top-k", type=int, setting="top_k")
         sp.add_argument("--max-regs", type=int, setting="max_regs")
+        if family != "moe":
+            add_workspace_budget(sp)
         if family in ("attention", "moe"):
             sp.add_argument(
                 "--backend", choices=get_args(DotBackend), default="model",
@@ -186,6 +198,17 @@ def _bytes(value: float) -> str:
     return f"{amount} B"
 
 
+def print_workspace_budget(domain: dict[str, Any]) -> None:
+    if domain.get("max_workspace_bytes") is None:
+        return
+    capacity: int | None = domain["workspace_capacity_bytes"]
+    physical: str = "unknown" if capacity is None else _bytes(capacity)
+    print(
+        f"  Split workspace: physical={physical} | query={_bytes(domain['max_workspace_bytes'])} "
+        f"| effective limit={_bytes(domain['workspace_limit_bytes'])}"
+    )
+
+
 def _print_gemm_domain(domain: dict[str, Any]) -> None:
     physical: dict[str, Any] = domain["physical"]
     window: dict[str, Any] = domain["slice"]
@@ -279,6 +302,8 @@ def _cmd_schedule(argv: list[str]) -> None:
     }
     if a.policy is not None:
         params["policy"] = a.policy
+    if a.family != "moe":
+        params["max_workspace_bytes"] = a.max_workspace_bytes
     if a.family == "attention":
         params.update(
             backend=a.backend,
@@ -341,6 +366,7 @@ def _cmd_schedule(argv: list[str]) -> None:
         _print_gemm_domain(rep["domain"])
     else:
         _print_family_domain(a.family, rep)
+    print_workspace_budget(rep["domain"])
     if best:
         print(
             f"  Best [{best.get('schedule_kind')}]: est={best.get('est_effective_us')} us ({best.get('binding')}) | occ={best.get('occupancy_pct')}%"
