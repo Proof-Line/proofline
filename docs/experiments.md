@@ -78,6 +78,15 @@ warmup, iterations and seed from `autoloop`. Local and externally recorded trial
 both take the current `autoloop.notes`; pass `notes=""` to clear the note for
 one trial. See [scoped options](../tests/experiments/test_scoped_options.py).
 
+New AutoLoop checkpoints retain the [resolved physical target](constraint-ir.md)
+and `constraint_revision` alongside the prior `gpu_profile`. Load the
+checkpoint to interpret a trial on a worker with different local format
+aliases or launch limits. Profile-only checkpoints still use the original
+reader. To reprice a proposal on a different physical revision, supply
+`baseline_model` and `example_input` to `session.prune` with `gpu_override`.
+Both sides are then evaluated on the new target, independently of the
+original residual calibration. The saved experiment keeps its identity.
+
 For a first CPU run use two implementations of the same operation. The resulting
 distribution shows the cost of the comparison and ordinary timing noise, rather
 than an expected speedup.
@@ -95,6 +104,47 @@ workload identity checks; variants such as PCIe and SXM still have to match.
 The [measurement policy](../proofline/experiments/policy.py)
 contains the decoders; [measurement defaults](../proofline/config/data/measurements.json)
 and [tolerances](../proofline/config/data/tolerances.json) are data.
+
+## Budget a physical schedule
+
+The [same frozen H100 profile](non-gemm.md#give-a-launch-a-workspace-budget)
+can be used for operator planning, candidate ranking and execution. This
+example asks which RMSNorm launch to try given 64 bytes for partials:
+
+```python
+from proofline import compile_constraints, prune_and_rank_candidates
+
+target = compile_constraints("h100", config="examples/physical_rows/low-bandwidth.toml")
+candidate = {
+    "id": "row",
+    "kind": "reduction",
+    "standalone_kernel": True,
+    "problem": {"op_kind": "rmsnorm", "num_rows": 4, "hidden_dim": 16384},
+    "config": {"lowering": "triton"},
+}
+offers = prune_and_rank_candidates(
+    {"est_latency_us": 12.0}, [candidate],
+    gpu=target, dtype="bf16", memory_budget_mb=64 / 1e6,
+)
+trial, = offers["kept"]
+assert trial["metrics"]["split_row"] == 4
+assert trial["metrics"]["workspace_bytes"] == 64
+assert offers["constraint_revision"] == target.revision()
+```
+
+For a standalone schedule the temporary allocation is the inter-grid
+workspace. The global and per-candidate limits in decimal MB intersect
+with `config.max_workspace_bytes` if present. With `memory_budget_mb=0`
+the evaluation can select a direct writer. Module candidates instead
+account for the module's peak. A training memory plan needs a positive
+budget. These quantities have different scopes.
+
+The solver receives the tighter allowance before returning a shortlist.
+If the user pins `"split_row": 10`, that specific geometry requires 160
+bytes. The experiment records the request, actual requirement and
+`PRUNED_EXCEEDS_MEMORY_BUDGET`. A free split axis lets the same solver
+choose four. See [trial replay](../tests/experiments/test_physical_schedule_trials.py)
+and [cross-directory sessions](../tests/experiments/test_autoloop_session_constraints.py).
 
 ## Isolating Python models across interpreter versions
 

@@ -250,14 +250,79 @@ proofline constraints --constraints build/target.json --json
 to use `defaults.analysis.gpu`. The text view shows effective limits;
 `-o` saves the complete [Constraint IR](constraint-ir.md). Use
 `--constraints FILE` in place of `--gpu DEVICE` with `source optimize`,
-`compile`, `optimize`, `forge` and `schedule`. Both inputs select a single device.
+`compile`, `optimize`, `forge`, `schedule`, fresh `autoopt` requests and
+[AutoLoop experiments](experiments.md#budget-a-physical-schedule).
+Both inputs select a single device.
+For [the corresponding tools over MCP](mcp.md#send-a-physical-environment-with-a-request),
+pass the same object in `constraints` instead of a server-local `gpu` name.
+
+```sh
+proofline schedule gemm --constraints build/target.json --m 256 --n 64 --k 1024 \
+  --dtype fp32 --inspect 32 32 32 4
+proofline schedule gemm --constraints build/target.json --m 256 --n 64 --k 1024 \
+  --dtype fp32 --backend triton --inspect 32 32 32 4 --inspect-split-k 3 --json
+proofline schedule attention --constraints build/target.json --backend triton --head-dim 96
+proofline schedule moe --constraints build/target.json --backend triton \
+  --experts 4 --tokens 33 --top-k-experts 1 --routing-counts 17,0,16,0
+proofline schedule reduction --constraints build/target.json --lowering triton \
+  --op rmsnorm --rows 4 --hidden 16384 --dtype bf16
+```
+
+`--inspect BM BN BK WARPS` displays a stage interval and its physical
+and workload bounds alongside the global ranking. `--inspect-split-k`
+selects a reduction shard count for this slice. `--backend triton`
+asks about a direct-pointer launch family. GEMM also accepts `--backend cuda`
+for Forge's scalar FMA strip. Attention and expert products use `model`
+or `triton`. A reduction query uses `--lowering any` for the analytical
+strategies, `triton` for the one- and two-grid Forge implementations,
+or `streaming` to require one owner per row. See the [capacity and
+bandwidth comparison](non-gemm.md#separate-a-capacity-change-from-a-rate-change).
+These options select the implementation under study, leaving the physical
+revision intact. See [derivation and replay](scheduling.md).
+
+`schedule gemm`, `schedule attention`, `schedule reduction` and
+`forge scaffold` accept `--max-workspace-bytes BYTES`. This limits
+temporary partials before selecting launches. Zero requests a workspace-free
+protocol. Omission leaves the machine's usable capacity in force. The
+terminal displays the physical, requested and effective values together.
+`--top-k` controls the result list independently. The [worked example](constraint-ir.md#keep-the-machine-change-the-query)
+holds both IRs constant and changes this one option.
 
 `forge scaffold` reports `status=unplaced`, the physical revision and
-rejection counts when the requested schedule domain is empty. A report-only
+the allocation diagnostics when the requested schedule domain is empty. A report-only
 query succeeds. Requesting `--out FILE` in this case returns exit code 1
 and keeps any previous file intact. A scheduled result writes the starter
 and reports the base estimates. Explicit Python `config_overrides` produce
 an editable `override` with the scope of any available estimate identified.
+
+### Carry a target into a tuning session
+
+```sh
+proofline --config examples/physical_rows/low-bandwidth.toml constraints \
+  --gpu h100 -o build/slow.json
+spec='{"family":"reduction","op_kind":"rmsnorm","num_rows":4,"hidden_dim":16384}'
+proofline autoopt plan --spec-json "$spec" --constraints build/slow.json --dtype bf16 --json
+proofline autoopt init --spec-json "$spec" --constraints build/slow.json --dtype bf16 \
+  --state build/norm-session.json --json
+proofline autoopt next --state build/norm-session.json --batch-size 2 --json
+```
+
+The saved session owns the constraint image. Its status and worker
+proposals include `constraint_revision`; `trial_key` identifies one
+proposal for submitting measurements and retrying an observation.
+To explore a configuration independently, `autoopt mutate` accepts
+`--spec-json`, `--current-config`, `--constraints` and evidence such as
+`--ptxas-log` or `--schedule-hint`. The first two inputs accept an inline
+JSON object, a file or `-` for stdin. For a row trial, the default
+execution floor comes from that partition and kernel chain. An explicit
+`--floor-us` sets the supplied floor. See [keyed tuning](forge.md#keyed-tuning-sessions).
+
+To pin the temporary storage too, add `"max_workspace_bytes":64` to
+`--spec-json`. AutoOpt will start the Triton portfolio with four owners
+per row. For module-level studies, `autoloop init`, `prune` and `diagnose`
+accept `--constraints FILE`. `autoloop eval` inherits the checkpoint's
+target; an explicit snapshot or GPU on that command must resolve to the
+same physical revision.
 
 ## Extract and transform without a framework runtime
 

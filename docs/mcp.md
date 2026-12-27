@@ -41,8 +41,9 @@ This program requests only compute, so the latency is the work divided by the co
 ## Send a physical environment with a request
 
 `proofline_schedule` (all four families), `proofline_forge` (all four actions),
-`proofline_optimize`, `proofline_compile` and `proofline_autoopt` (`plan`, `init`,
-`mutate`) accept an inline [Constraint IR](constraint-ir.md).
+`proofline_optimize`, `proofline_compile`, `proofline_autoopt` (`plan`, `init`,
+`mutate`) and `proofline_autoloop` (`prune`, `diagnose`, `session_init`,
+`session_eval`) accept an inline [Constraint IR](constraint-ir.md).
 Choose one target source:
 
 - `gpu` selects a preset or measured profile on the server.
@@ -79,6 +80,17 @@ observations remain request inputs. The server validates the snapshot
 with the same reader as CLI `--constraints`. A path or JSON-encoded string
 in `constraints` produces a tool error. The [cross-frontend examples](../tests/commands/test_mcp_constraints.py)
 compare the reports and compiled patches under conflicting catalogs.
+
+For GEMM, attention and row schedules and for Forge scaffolds, pass
+`max_workspace_bytes` at the top level. Zero and omission are distinct
+requests. The device capacity, caller ceiling and effective bound are
+visible together in `domain`. AutoOpt accepts this field inside `spec`.
+For [AutoLoop](experiments.md#budget-a-physical-schedule), a candidate can
+set it inside `config` and the entire request can supply `memory_budget_mb`.
+An evaluation budget of zero selects workspace-free launches.
+`session_eval` defaults to the saved machine and precision; explicit target
+and dtype assertions resolve against the checkpoint's physical identity
+and format names. See the [cross-directory replay](../tests/commands/test_autoloop_constraints.py).
 
 ## Plan, mutate and resume AutoOpt trials
 
