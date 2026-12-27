@@ -68,6 +68,7 @@ struct Decode {
 
 struct Trajectory {
     double seconds{}, compute{}, memory{}, serial{}, first{}, last{}, work{}, traffic{}, kv_read{};
+    double tensor_work{}, scalar_work{};
 };
 
 // Within a fixed attention/window regime each resource cost is affine in
@@ -77,6 +78,7 @@ struct Endpoint {
     double seconds, compute, memory, work, traffic, kv_read;
     Limiter limiter;
     bool tensor_bound;
+    double tensor_work, scalar_work;
 };
 
 struct Integral {
@@ -102,7 +104,9 @@ struct Integral {
             step.traffic_bytes,
             kv_bytes,
             bottleneck(compute, memory, serial),
-            tensor >= scalar
+            tensor >= scalar,
+            step.tensor_flops,
+            step.scalar_flops
         };
     }
 
@@ -159,6 +163,8 @@ struct Integral {
         total.compute += pairs * (a.compute + b.compute);
         total.memory += pairs * (a.memory + b.memory);
         total.work += pairs * (a.work + b.work);
+        total.tensor_work += pairs * (a.tensor_work + b.tensor_work);
+        total.scalar_work += pairs * (a.scalar_work + b.scalar_work);
         total.traffic += pairs * (a.traffic + b.traffic);
         total.kv_read += pairs * (a.kv_read + b.kv_read);
     }
@@ -283,7 +289,7 @@ struct ReplicaWork {
     }
 
     void
-    prefill(Estimate& result) const {
+    prefill(Estimate& result, PhaseDemand* phases = nullptr) const {
         const Request& r = plan.request;
         const double length = static_cast<double>(std::max<Count>(1, r.prompt - r.cached));
         const double tokens = batch * length;
@@ -314,7 +320,12 @@ struct ReplicaWork {
             device.launch_seconds
         );
         const double scalar_time = scalar / device.scalar_rate;
-        const double compute = std::max(floor.compute + unpack(usage, tokens, logits), scalar_time);
+        const double overhead = unpack(usage, tokens, logits);
+        if (phases) {
+            phases->prefill = {tensor, scalar, traffic, stages()};
+            phases->unpack_flops = overhead * device.tensor_rate;
+        }
+        const double compute = std::max(floor.compute + overhead, scalar_time);
         result.prefill_floor = std::max(floor.seconds, scalar_time);
         result.prefill_time = std::max({compute, floor.memory, floor.serial});
         result.prefill_limiter = bottleneck(compute, floor.memory, floor.serial);
@@ -387,12 +398,19 @@ layer(const Architecture& model, double tokens, Routing routing) {
     };
 }
 
+namespace {
 Estimate
-Plan::evaluate(Count batch) const {
-    const ReplicaWork work{*this, batch};
+evaluate_plan(const Plan& plan, Count batch, PhaseDemand* phases) {
+    const Request& request = plan.request;
+    const ReplicaWork work{plan, batch};
     Estimate result{};
-    work.prefill(result);
-    const Trajectory totals = integrate(work.decode(), device, request.generated);
+    work.prefill(result, phases);
+    const Trajectory totals = integrate(work.decode(), plan.device, request.generated);
+    if (phases) {
+        phases->decode = {
+            totals.tensor_work, totals.scalar_work, totals.traffic, work.stages() * request.generated
+        };
+    }
     result.decode_time = totals.seconds;
     result.first_time = totals.first;
     result.last_time = totals.last;
@@ -416,6 +434,20 @@ Plan::evaluate(Count batch) const {
             / work.positions.global;
     }
     return result;
+}
+
+} // namespace
+
+Estimate
+Plan::evaluate(Count batch) const {
+    return evaluate_plan(*this, batch, nullptr);
+}
+
+PhaseDemand
+Plan::demand(Count batch) const {
+    PhaseDemand phases{};
+    phases.estimate = evaluate_plan(*this, batch, &phases);
+    return phases;
 }
 
 std::vector<Demand>

@@ -17,11 +17,50 @@ struct TensorWork {
         peak_activations{}, stages{}, buffers{}, buffer_reads{};
 };
 
+using Extents = std::vector<std::uint64_t>;
+
+struct TensorView {
+    std::string op;
+    semantics::Attributes attributes;
+    Extents shape;
+};
+
+struct TensorValue {
+    Extents shape;
+    std::string dtype, kind, name;
+    std::optional<std::size_t> producer;
+    std::size_t storage{};
+    double elements{};
+    std::string role;
+    std::vector<TensorView> views;
+    bool trainable{true};
+};
+
+struct TensorSite {
+    std::size_t id{};
+    std::string function;
+    semantics::Id term{};
+    std::string receiver, op, kind;
+    semantics::Attributes attributes;
+    std::vector<std::size_t> parents;
+    std::vector<TensorValue> inputs;
+    TensorValue output;
+    TensorWork work;
+    double visits{1};
+};
+
+struct TensorInvocation {
+    TensorWork work;
+    std::vector<TensorValue> inputs, state, outputs;
+    std::vector<TensorSite> sites;
+};
+
 // Compile a single linked entry into an owned, hardware-independent schedule.
 // Dimension rebinding never traverses definitions or parses expressions again.
 class TensorProgram {
 public:
     explicit TensorProgram(const semantics::Linkage& linked);
+    TensorProgram(const semantics::Linkage& linked, bool retain_sites);
     [[nodiscard]] bool depends_on(std::string_view dimension) const;
     [[nodiscard]] bool state_depends_on(std::string_view dimension) const;
     [[nodiscard]] std::vector<std::string> predicates(std::string_view dimension) const;
@@ -35,6 +74,7 @@ public:
         return growth(dimension) <= Growth::Affine;
     }
 
+    [[nodiscard]] TensorInvocation invocation(const Dimensions& dimensions = {}) const;
     [[nodiscard]] TensorWork evaluate(const Dimensions& dimensions = {}) const;
 
 private:

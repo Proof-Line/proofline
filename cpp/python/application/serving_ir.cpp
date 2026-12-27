@@ -52,6 +52,59 @@ geometry(const Model& model) {
     );
 }
 
+py::dict
+decoder_fields(const Model& model) {
+    const DecoderIR* decoder = model.decoder();
+    if (!decoder)
+        throw std::invalid_argument(model.name() + ": expected a decoder, got a tensor program");
+    const ModelShape& shape = decoder->shape;
+    // Unlike the diagnostic geometry, the portable record distinguishes
+    // inherited widths from explicit values and preserves table exceptions.
+    return py::dict(
+        "name"_a = decoder->name,
+        "base_dtype"_a = decoder->base_dtype,
+        "unquantized_lm_head"_a = decoder->unquantized_lm_head,
+        "unquantized_embeddings"_a = decoder->unquantized_embeddings,
+        "n_layers"_a = shape.n_layers,
+        "d_model"_a = shape.d_model,
+        "n_q_heads"_a = shape.n_q_heads,
+        "n_kv_heads"_a = shape.n_kv_heads,
+        "d_head"_a = shape.d_head,
+        "d_ff"_a = shape.d_ff,
+        "mlp_matrices"_a = shape.mlp_matrices,
+        "vocab_size"_a = shape.vocab_size,
+        "tie_word_embeddings"_a = shape.tie_word_embeddings,
+        "prefill_full_logits"_a = shape.prefill_full_logits,
+        "n_routed_experts"_a = shape.n_routed_experts,
+        "top_k"_a = shape.top_k,
+        "n_shared_experts"_a = shape.n_shared_experts,
+        "d_expert"_a = shape.d_expert,
+        "first_k_dense_replace"_a = shape.first_k_dense_replace,
+        "moe_layer_freq"_a = shape.moe_layer_freq,
+        "kv_lora_rank"_a = shape.kv_lora_rank,
+        "q_lora_rank"_a = shape.q_lora_rank,
+        "qk_nope_head_dim"_a = shape.qk_nope_head_dim,
+        "qk_rope_head_dim"_a = shape.qk_rope_head_dim,
+        "sliding_window"_a = shape.sliding_window,
+        "sliding_window_pattern"_a = shape.sliding_window_pattern,
+        "vision_tokens_per_image"_a = shape.vision_tokens_per_image,
+        "vision_params"_a = shape.vision_params,
+        "vision_flops_per_image"_a = shape.vision_flops_per_image,
+        "d_head_v"_a = shape.d_head_v,
+        "full_attention_interval"_a = shape.full_attention_interval,
+        "ssm_state_size"_a = shape.ssm_state_size,
+        "ssm_heads"_a = shape.ssm_heads,
+        "ssm_inner_size"_a = shape.ssm_inner_size,
+        "sparse_attn_kv_budget"_a = shape.sparse_attn_kv_budget,
+        "ngram_params"_a = shape.ngram_params,
+        "ngram_lookup_rows_per_tok"_a = shape.ngram_lookup_rows_per_tok,
+        "mtp_params"_a = shape.mtp_params,
+        "num_sliding_layers"_a = shape.num_sliding_layers,
+        "num_full_layers"_a = shape.num_full_layers,
+        "mla_rope_default"_a = shape.mla_rope_default
+    );
+}
+
 Model
 prepare(const py::dict& document, const py::dict& options) {
     namespace app = application::source;
@@ -75,6 +128,7 @@ bind_serving_ir(py::module_& module) {
         .def_property_readonly("kind", [](const Model& model) { return spelling(model.kind()); })
         .def_property_readonly("name", &Model::name)
         .def_property_readonly("geometry", &geometry)
+        .def_property_readonly("decoder_fields", &decoder_fields)
         .def_property_readonly(
             "reference",
             [](const Model& model) {

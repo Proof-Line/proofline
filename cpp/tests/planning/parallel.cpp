@@ -41,6 +41,18 @@ main() {
     assert(selected.latency_us * selected.throughput > 15999999.);
     for (const auto& row : result.frontier)
         assert(row.throughput <= selected.throughput);
+    // A linked graph with a static leading extent has no other legal
+    // microbatch profiles, including in explanatory alternatives.
+    Training locked{true, {module.profiles.front()}};
+    locked.profiles.front().samples = 4;
+    const auto fixed = recommend_fixed(t, locked, search);
+    assert(fixed.best && !fixed.larger && fixed.candidates < result.candidates);
+    for (const auto& row : fixed.frontier) {
+        assert(row.local_batch == 4);
+        assert(row.strategy.dp * row.strategy.microbatches * row.local_batch == search.batch);
+    }
+    locked.profiles.front().samples = 3;
+    assert(recommend_fixed(t, locked, search).candidates == 0);
     t.usable = 1;
     const Recommendation small = recommend(t, module, search);
     assert(!small.best && !small.fitting && small.least_bytes && *small.least_bytes > t.usable);

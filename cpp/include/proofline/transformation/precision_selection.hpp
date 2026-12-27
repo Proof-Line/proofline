@@ -36,6 +36,11 @@ struct PrecisionLayer {
     double output_elements;
 };
 
+struct PrecisionEdge {
+    std::size_t producer, consumer;
+    double elements;
+};
+
 struct PrecisionPolicy {
     std::size_t buckets;
     double bandwidth;
@@ -80,6 +85,17 @@ public:
         PrecisionPolicy policy
     );
 
+    // A linked graph supplies actual tensor boundaries, including fan-out
+    // and shared layers. Detached selection finishes before the graph expires.
+    using Edges = std::optional<std::span<const PrecisionEdge>>;
+    PrecisionSession(
+        std::vector<PrecisionLayer> layers,
+        std::size_t recipe_count,
+        std::span<const double> budgets,
+        PrecisionPolicy policy,
+        Edges edges
+    );
+
     [[nodiscard]] std::optional<PrecisionTrial> pending() const;
     // Missing RMS denotes an overflowed or unusable execution.
     void observe(std::size_t trial, std::optional<double> rms);
@@ -88,11 +104,11 @@ public:
 
 private:
     enum class Phase { Uniform, Mixed, ReplayUniform, Done };
-    void advance();
+    void advance(Edges edges = {});
     void accept_uniform(std::optional<double> rms);
-    void assess_mixed(bool passed);
+    void assess_mixed(bool passed, Edges edges = {});
     [[nodiscard]] bool upgrade(BudgetAllocation& plan) const;
-    [[nodiscard]] double cast_cost(const precision::Assignment& assignment) const;
+    [[nodiscard]] double cast_cost(const precision::Assignment& assignment, Edges edges) const;
 
     std::vector<PrecisionLayer> layers_;
     PrecisionPolicy policy_;

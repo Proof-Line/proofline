@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <set>
 #include <stdexcept>
 #include <unordered_map>
@@ -28,10 +29,11 @@ struct Value {
     Slot elements{};
     std::optional<Slot> activation;
     bool buffer{};
+    Slot port{};
 
     [[nodiscard]] Value
     view(Slot size) const {
-        return {size, activation, buffer};
+        return {size, activation, buffer, port};
     }
 };
 
@@ -44,7 +46,24 @@ struct Event {
     bool allocate;
 };
 
+struct Charge {
+    Slot measure;
+    double TensorWork::*quantity;
+    double factor;
+};
+
+// Shapes in this private projection contain tape slots until evaluation.
+// Serving sweeps retain just aggregate expressions; per-invocation queries
+// additionally retain ports and the sparse costs at each execution site.
+struct Projection {
+    TensorInvocation graph;
+    std::vector<std::vector<Charge>> costs;
+    std::vector<TensorValue> ports;
+    Slot storage{};
+};
+
 struct Schedule {
+    std::optional<Projection> projection;
     std::vector<std::string> columns, column_sites;
     std::set<std::string, std::less<>> state_dimensions;
     std::map<std::string, TensorProgram::Growth, std::less<>> growth;
@@ -75,8 +94,9 @@ product(const Shape& shape) {
 
 class Lowering {
 public:
-    explicit Lowering(const Linkage& linkage)
+    explicit Lowering(const Linkage& linkage, bool details)
         : modules_(linkage.program) {
+        if (details) schedule_.projection.emplace();
         for (const auto& item : linkage.functions)
             summaries_.emplace(item.symbol, &item);
         for (const auto& edge : linkage.calls)
@@ -93,8 +113,11 @@ public:
         const auto outputs = invoke(linked.roots.front(), {}, {}, {});
         if (outputs.empty())
             fail("expected a tensor output");
-        for (const auto& output : outputs)
+        for (const auto& output : outputs) {
             consume(output);
+            if (auto& detail = schedule_.projection)
+                detail->graph.outputs.push_back(detail->ports.at(output.port));
+        }
         // Allocate before releasing final operands. The order is fixed by
         // the program; only the sizes change with the workload.
         std::vector<std::vector<Slot>> events(2 * (schedule_.stages + 1));
@@ -167,9 +190,111 @@ private:
         return it->second;
     }
 
-    TensorWork&
-    coefficient(Slot slot) {
-        return schedule_.measures[slot].coefficient;
+    void charge(Slot slot, double TensorWork::*quantity, double factor) {
+        schedule_.measures[slot].coefficient.*quantity += factor;
+        if (auto& detail = schedule_.projection; detail && quantity != &TensorWork::parameters && quantity != &TensorWork::buffers)
+            detail->costs.back().push_back({slot,quantity,factor});
+    }
+
+    Extents dimensions(const ValueType& type) {
+        Extents indices;
+        for (const auto& dim : *type.shape)
+            indices.push_back(measure(dim));
+        return indices;
+    }
+
+    static Attributes options(const Function& fn, const Term& term, const std::unordered_map<Id, TensorFacts>& facts) {
+        Attributes result = term.attributes;
+        for (const auto key : parameter_names(term)) {
+            const auto index = option_slot(term, key);
+            if (!index || *index >= term.inputs.size())
+                continue;
+            const auto id = term.inputs[*index];
+            if (const auto* operand = selection::find(fn,id)) {
+                if (auto value = literal(*operand)) {
+                    result[std::string(key)] = *value;
+                    continue;
+                }
+            }
+            if (auto it = facts.find(id); it != facts.end() && it->second.scalar)
+                result[std::string(key)] = *it->second.scalar;
+        }
+        for (auto key : {"is_causal","enable_gqa","dropout_p","scale","dim","eps","epsilon","alpha","beta","keepdim","approximate"})
+            if (auto value = find_option(term,key))
+                result.try_emplace(key,*value);
+        return result;
+    }
+
+    void port(Value& value, const ValueType& type, std::string kind, std::string name,
+              const Term& term, bool output = false, std::optional<Slot> alias = {}) {
+        auto& detail = *schedule_.projection;
+        TensorValue item{dimensions(type),type.dtype,kind,std::move(name),{},
+            alias ? detail.ports.at(*alias).storage : detail.storage++};
+        if (output) {
+            auto& site = detail.graph.sites.back();
+            item.producer = site.id;
+            site.output = item;
+        } else {
+            const auto grad = option(term,"requires_grad");
+            item.trainable = kind == "parameter" && grad != "False" && grad != "false";
+            (kind == "argument" ? detail.graph.inputs : detail.graph.state).push_back(item);
+        }
+        value.port = detail.ports.size();
+        detail.ports.push_back(std::move(item));
+    }
+
+    void view(Value& value, const ValueType& type, const Term& term, const Function& fn,
+              const std::unordered_map<Id, TensorFacts>& facts) {
+        if (auto& detail = schedule_.projection) {
+            TensorValue item = detail->ports.at(value.port);
+            item.shape = dimensions(type);
+            if (!type.dtype.empty()) item.dtype = type.dtype;
+            item.views.push_back({term.op,options(fn,term,facts),item.shape});
+            value.port = detail->ports.size();
+            detail->ports.push_back(std::move(item));
+        }
+    }
+
+    void site(const Function& fn,const std::string& receiver,const Term& term, const Values& values,
+              const std::unordered_map<Id, TensorFacts>& facts, double visits, bool copy) {
+        auto& detail = *schedule_.projection;
+        auto& sites = detail.graph.sites;
+        TensorSite& item = sites.emplace_back();
+        item.id = sites.size()-1;
+        item.term = term.id;
+        item.function = fn.symbol;
+        item.receiver = receiver.empty() ? "" : receiver.substr(0,receiver.size()-1);
+        item.op = term.op;
+        const auto cls = classify_operator(term.op);
+        item.kind = cls == OperatorClass::Product ? "gemm" : cls == OperatorClass::Attention ? "sdpa" :
+              convolution_kind(term.op) || term.op=="convolution" ? "conv" :
+              term.op.ends_with("_norm") ? "norm" :
+              cls == OperatorClass::Reduction || pooling_kind(term.op) || term.op.ends_with("softmax") ? "reduction" :
+              copy ? "copy" : "pointwise";
+        if (!option(term,"trace.kind").empty()) item.kind = option(term,"trace.kind");
+        item.attributes = options(fn,term,facts);
+        item.visits = visits;
+        item.work.stages = visits;
+        auto dependency = [&](const TensorValue& port) {
+            if (port.producer && !std::ranges::contains(item.parents,*port.producer))
+                item.parents.push_back(*port.producer);
+        };
+        for (Slot i=0; i<term.inputs.size(); ++i) {
+            const auto it = values.find(term.inputs[i]);
+            if (it == values.end()) continue;
+            auto& input = item.inputs.emplace_back(detail.ports.at(it->second.port));
+            for (auto role : parameter_names(term)) {
+                if (option_slot(term,role)==i) {
+                    input.role=role;
+                    break;
+                }
+            }
+            dependency(input);
+        }
+        for (const Id id : term.dependencies)
+            if (auto it = values.find(id); it != values.end())
+                dependency(detail.ports.at(it->second.port));
+        detail.costs.emplace_back();
     }
 
     Value
@@ -218,6 +343,7 @@ private:
     // as source analyze. Composite modules expand into ordinary operations.
     void
     price(
+        const Function& fn,
         const Term& term,
         const TensorFacts& result,
         const Attributes& bindings,
@@ -230,7 +356,8 @@ private:
         const Text name = option(term, "name");
         for (const auto& constraint : result.constraints)
             measure(workload::substitute(constraint, bindings), true);
-        if (!result.type.shape) {
+        const bool observed = schedule_.projection && term.attributes.contains("trace.W_fwd");
+        if (!result.type.shape && !observed) {
             // Python indexing passes slice descriptors built from scalar
             // bounds. The getitem, not its index tuple, owns the view.
             if (op == "slice"
@@ -256,7 +383,8 @@ private:
                 fail("missing tensor shape; supply --input " + std::string(name) + "=B,T,width");
             fail("unknown output shape; bind inputs and state, or provide a complete trace");
         }
-        const auto type = workload::specialize(result.type, bindings);
+        auto type = workload::specialize(result.type, bindings);
+        if (!type.shape) type.shape = Shape{"0"};
         // A product can hide two negative extents or a bad axis behind
         // a zero-sized axis. Arithmetic dimensions are checked separately.
         for (const auto& dim : *type.shape)
@@ -266,8 +394,10 @@ private:
         if (op == "argument" || op == "parameter" || op == "buffer") {
             if (term.alias && values.contains(*term.alias)) {
                 values[term.id] = values.at(*term.alias).view(size);
+                view(values.at(term.id), type, term,fn,facts);
             } else if (op == "argument") {
                 values[term.id] = allocate(size, true);
+                if (schedule_.projection) port(values.at(term.id),type,"argument",std::string(name),term);
             } else {
                 const auto key = name.empty() ? "%" + std::to_string(term.id) : std::string(name);
                 const auto [it, fresh] =
@@ -275,13 +405,14 @@ private:
                 if (fresh) {
                     const auto axes = schedule_.measures[size].formula.names();
                     if (op == "parameter")
-                        coefficient(size).parameters += visits;
+                        charge(size,&TensorWork::parameters,visits);
                     else if (std::ranges::any_of(axes, [](Text n) {
                                  return one_of(n, {"B", "T", "S"});
                              }))
                         it->second = allocate(size, true);
                     else
-                        coefficient(size).buffers += visits;
+                        charge(size,&TensorWork::buffers,visits);
+                    if (schedule_.projection) port(it->second,type,op,it->first,term);
                 }
                 values[term.id] = it->second;
             }
@@ -322,53 +453,59 @@ private:
             if (!values.contains(base))
                 fail("unresolved storage of view");
             values[term.id] = values.at(base).view(size);
+            view(values.at(term.id),type,term,fn,facts);
             return;
         }
-        if (option(term, "operand_scope") == "dependencies")
+        if (!observed && option(term, "operand_scope") == "dependencies")
             fail("trace needs ordered tensor operands, not only dependencies");
+        if (schedule_.projection) site(fn,receiver,term,values,facts,visits,copy);
         const auto kind = classify_operator(op);
         const bool tensor = kind == OperatorClass::Product
                             || kind == OperatorClass::Attention
                             || op == "convolution"
                             || convolution_kind(op)
                             || one_of(option(term, "trace.kind"), {"gemm", "conv", "sdpa"});
-        if (!result.flops.empty()) {
+        if (observed) {
+            const auto trace = number(option(term, "trace.W_fwd"));
+            if (!trace || *trace < 0) fail("invalid observed work");
+            charge(measure("1"), tensor ? &TensorWork::tensor_flops : &TensorWork::scalar_flops,*trace);
+        } else if (!result.flops.empty()) {
             const Slot work = measure(workload::substitute(result.flops, bindings));
             if (tensor)
-                coefficient(work).tensor_flops += visits;
+                charge(work,&TensorWork::tensor_flops,visits);
             else
-                coefficient(work).scalar_flops += visits;
+                charge(work,&TensorWork::scalar_flops,visits);
             // The product equation counts multiply-accumulates only.
             const auto bias = option_slot(term, "bias");
             if (op == "addmm"
                 || op == "baddbmm"
                 || (bias && *bias < term.inputs.size() && values.contains(term.inputs[*bias])))
-                coefficient(size).scalar_flops += visits;
+                charge(size,&TensorWork::scalar_flops,visits);
         } else if (kind == OperatorClass::Pointwise) {
-            coefficient(size).scalar_flops += visits;
+            charge(size,&TensorWork::scalar_flops,visits);
         } else if (
             one_of(
                 op,
                 {"layer_norm", "group_norm", "batch_norm", "rms_norm", "softmax", "log_softmax"}
             )
         ) {
-            coefficient(size).scalar_flops += visits * (op == "rms_norm" ? 4 : 5);
+            charge(size,&TensorWork::scalar_flops,visits * (op == "rms_norm" ? 4 : 5));
         } else if (kind == OperatorClass::Reduction || pooling_kind(op)) {
             if (term.inputs.empty() || !values.contains(term.inputs.front()))
                 fail("missing reduction operand");
-            coefficient(values.at(term.inputs.front()).elements).scalar_flops += visits;
+            charge(values.at(term.inputs.front()).elements,&TensorWork::scalar_flops,visits);
         } else if (!copy) {
             const auto trace = number(option(term, "trace.W_fwd"));
             if (!trace || *trace <= 0)
                 fail("unknown operator work; supply a complete tensor trace with forward work");
             const Slot unit = measure("1");
             if (tensor)
-                coefficient(unit).tensor_flops += visits * *trace;
+                charge(unit,&TensorWork::tensor_flops,visits * *trace);
             else
-                coefficient(unit).scalar_flops += visits * *trace;
+                charge(unit,&TensorWork::scalar_flops,visits * *trace);
         }
 
-        if (kind == OperatorClass::Attention) {
+        if (!observed && kind == OperatorClass::Attention) {
             // The semantic FLOPs cover QK and PV. Softmax also processes
             // the score matrix, even if a fused kernel never stores it.
             const auto key = option_slot(term, "key");
@@ -379,8 +516,7 @@ private:
                 fail("expected attention key shape [...,S,D]");
             Shape scores = *result.type.shape;
             scores.back() = (*shape)[shape->size() - 2];
-            coefficient(measure(workload::substitute(product(scores), bindings))).scalar_flops +=
-                visits * 5;
+            charge(measure(workload::substitute(product(scores), bindings)),&TensorWork::scalar_flops,visits * 5);
         }
         ++schedule_.stages;
         schedule_.invocations += visits;
@@ -391,17 +527,19 @@ private:
             const Value& value = input->second;
             consume(value);
             if (value.activation)
-                coefficient(value.elements).activation_traffic += visits;
+                charge(value.elements,&TensorWork::activation_traffic,visits);
             else if (value.buffer)
-                coefficient(value.elements).buffer_reads += visits;
+                charge(value.elements,&TensorWork::buffer_reads,visits);
             else
-                coefficient(op == "embedding" ? size : value.elements).weight_reads += visits;
+                charge(op == "embedding" ? size : value.elements,&TensorWork::weight_reads,visits);
         }
-        coefficient(size).activation_traffic += visits;
-        if (term.alias && term.effect == Effect::Write && values.contains(*term.alias))
-            values[term.id] = values.at(*term.alias).view(size);
-        else
-            values[term.id] = allocate(size);
+        charge(size,&TensorWork::activation_traffic,visits);
+        const bool alias = term.alias && term.effect == Effect::Write && values.contains(*term.alias);
+        values[term.id] = alias ? values.at(*term.alias).view(size) : allocate(size);
+        if (schedule_.projection) {
+            Value& output = values.at(term.id);
+            port(output,type,"activation","",term,true,alias ? std::optional{output.port} : std::nullopt);
+        }
     }
 
     std::vector<Value>
@@ -492,16 +630,20 @@ private:
                     path += std::string(child) + ".";
                 }
                 const auto& target = *summaries_.at(edge.target);
-                auto outputs = invoke(
-                    edge.target,
-                    path,
-                    edge_bindings(target, edge, bindings),
-                    actuals,
-                    visits * count
-                );
-                if (outputs.size() != 1)
-                    fail("expected one tensor result from " + edge.target);
-                values.emplace(term.id, outputs.front());
+                const auto bound = edge_bindings(target,edge,bindings);
+                const Slot repeats = schedule_.projection ? static_cast<Slot>(count) : 1;
+                Value output{};
+                for (Slot i=0; i<repeats; ++i) {
+                    std::string child = path;
+                    if (const auto pos = child.rfind("[*]"); pos != child.npos && schedule_.projection)
+                        child.replace(pos,3,"["+std::to_string(i)+"]");
+                    if (i) actuals[names.front()] = output;
+                    auto outputs = invoke(edge.target,child,bound,actuals,visits*count/repeats);
+                    if (outputs.size() != 1)
+                        fail("expected one tensor result from " + edge.target);
+                    output = outputs.front();
+                }
+                values.emplace(term.id, output);
                 continue;
             }
             // The Python call has one aggregate operand; the mathematical
@@ -511,13 +653,13 @@ private:
                 if (one_of(group.op, {"list", "tuple"})) {
                     Term concat = term;
                     concat.inputs = group.inputs;
-                    price(concat, result, bindings, receiver, values, visits, facts);
+                    price(*fn,concat, result, bindings, receiver, values, visits, facts);
                     continue;
                 }
             }
             const auto expanded = computation.expand(term);
             if (expanded.empty()) {
-                price(term, result, bindings, receiver, values, visits, facts);
+                price(*fn,term, result, bindings, receiver, values, visits, facts);
                 continue;
             }
             for (const auto& step : expanded) {
@@ -526,7 +668,7 @@ private:
                     operands.push_back(facts.at(id));
                 auto inferred = infer_tensor(step, operands);
                 facts[step.id] = inferred;
-                price(step, inferred, bindings, receiver, values, visits, facts);
+                price(*fn,step, inferred, bindings, receiver, values, visits, facts);
             }
         }
         active_.erase(symbol);
@@ -547,8 +689,9 @@ private:
 
 struct TensorProgram::Data : Schedule {};
 
-TensorProgram::TensorProgram(const semantics::Linkage& linked)
-    : data_(std::make_shared<Data>(Data{Lowering(linked).lower(linked)})) {}
+TensorProgram::TensorProgram(const semantics::Linkage& linked) : TensorProgram(linked,false) {}
+TensorProgram::TensorProgram(const semantics::Linkage& linked,bool retain_sites)
+    : data_(std::make_shared<Data>(Data{Lowering(linked,retain_sites).lower(linked)})) {}
 
 bool
 TensorProgram::depends_on(std::string_view dimension) const {
@@ -574,17 +717,17 @@ TensorProgram::growth(std::string_view dimension) const {
     return it == data_->growth.end() ? Growth::Constant : it->second;
 }
 
-TensorWork
-TensorProgram::evaluate(const Dimensions& dimensions) const {
+namespace {
+TensorWork evaluate_schedule(const Schedule& data,const Dimensions& dimensions, std::vector<double>& sizes) {
     std::vector<double> inputs;
-    inputs.reserve(data_->columns.size());
-    for (Slot i = 0; i < data_->columns.size(); ++i) {
-        const auto& name = data_->columns[i];
+    inputs.reserve(data.columns.size());
+    for (Slot i = 0; i < data.columns.size(); ++i) {
+        const auto& name = data.columns[i];
         const auto it = dimensions.find(name);
         if (it == dimensions.end())
             throw std::invalid_argument(
                 "tensor work at "
-                + data_->column_sites[i]
+                + data.column_sites[i]
                 + ": missing dimension; supply --bind "
                 + name
                 + "=<integer>"
@@ -593,17 +736,17 @@ TensorProgram::evaluate(const Dimensions& dimensions) const {
         if (!std::isfinite(n) || n < 0 || std::trunc(n) != n)
             throw std::invalid_argument(
                 "tensor work at "
-                + data_->column_sites[i]
+                + data.column_sites[i]
                 + ": expected nonnegative integral dimension for "
                 + name
             );
         inputs.push_back(n);
     }
     TensorWork result{};
-    result.stages = data_->invocations;
-    std::vector<double> sizes;
-    sizes.reserve(data_->measures.size());
-    for (const auto& m : data_->measures) {
+    result.stages = data.invocations;
+
+    sizes.reserve(data.measures.size());
+    for (const auto& m : data.measures) {
         double n;
         try {
             n = m.formula.evaluate(inputs);
@@ -624,9 +767,47 @@ TensorProgram::evaluate(const Dimensions& dimensions) const {
         result.activation_traffic += m.coefficient.activation_traffic * n;
     }
     double live = 0;
-    for (const auto& event : data_->events) {
+    for (const auto& event : data.events) {
         live += event.allocate ? sizes[event.elements] : -sizes[event.elements];
         result.peak_activations = std::max(live, result.peak_activations);
+    }
+    return result;
+}
+} // namespace
+
+TensorWork TensorProgram::evaluate(const Dimensions& dimensions) const {
+    std::vector<double> sizes;
+    return evaluate_schedule(*data_,dimensions,sizes);
+}
+
+TensorInvocation TensorProgram::invocation(const Dimensions& dimensions) const {
+    if (!data_->projection)
+        throw std::logic_error("construct TensorProgram with retain_sites for site projection");
+    const auto& detail = *data_->projection;
+    TensorInvocation result = detail.graph;
+    std::vector<double> sizes;
+    result.work = evaluate_schedule(*data_, dimensions, sizes);
+    const auto resolve = [&](Extents& shape) {
+        for (auto& dim: shape) {
+            const double n = sizes.at(dim);
+            if (n >= double(std::numeric_limits<std::uint64_t>::max()))
+                throw std::overflow_error("tensor extent exceeds the supported range");
+            dim = static_cast<std::uint64_t>(n);
+        }
+    };
+    const auto concrete = [&](TensorValue& item) {
+        resolve(item.shape);
+        item.elements = 1.;
+        for (auto dim:item.shape) item.elements *= dim;
+        for (auto& view : item.views) resolve(view.shape);
+    };
+    for (auto* values : {&result.inputs,&result.state,&result.outputs})
+        for (auto& value : *values) concrete(value);
+    for (auto& site : result.sites) {
+        for (auto& value:site.inputs) concrete(value);
+        concrete(site.output);
+        for (const auto& charge:detail.costs.at(site.id))
+            site.work.*charge.quantity += sizes.at(charge.measure) * charge.factor;
     }
     return result;
 }

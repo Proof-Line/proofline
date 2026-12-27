@@ -221,6 +221,9 @@ def required_batches(search: Search, blocks: int, attention: bool) -> list[int]:
 def evaluate(
     target: Target, workload: Training | Generation, strategy: Strategy
 ) -> Estimate: ...
+def recommend_fixed(
+    target: Target, workload: Training, search: Search
+) -> Recommendation: ...
 def recommend(
     target: Target, workload: Training | Generation, search: Search
 ) -> Recommendation: ...

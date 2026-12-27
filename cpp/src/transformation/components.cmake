@@ -1,4 +1,5 @@
 proofline_primitives(transformation discovery precision monoids compiler)
+proofline_service(transformation semantic_search)
 proofline_service(transformation advice HEADERS include/proofline/transformation/waterfall.hpp)
 proofline_service(transformation alternatives HEADERS include/proofline/transformation/projections.hpp)
 proofline_service(transformation assessment)

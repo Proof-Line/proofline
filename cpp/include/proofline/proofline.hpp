@@ -3,6 +3,8 @@
 // Preferred entry points for an embedded application. Specialized consumers
 // may include just the context header they need. The original kernel headers
 // remain independently usable.
+#include <proofline/application/cluster_ir.hpp>
+#include <proofline/application/decoder_graph.hpp>
 #include <proofline/application/engine.hpp>
 #include <proofline/application/source.hpp>
 #include <proofline/application/source_publication.hpp>
@@ -24,4 +26,5 @@
 #include <proofline/transformation/graph_fusion.hpp>
 #include <proofline/transformation/layout_study.hpp>
 #include <proofline/transformation/selection.hpp>
+#include <proofline/transformation/semantic_search.hpp>
 #include <proofline/transformation/train_memory.hpp>

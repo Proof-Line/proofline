@@ -107,6 +107,15 @@ PrecisionSession::PrecisionSession(
     std::span<const double> budgets,
     PrecisionPolicy policy
 )
+    : PrecisionSession(std::move(layers), recipe_count, budgets, policy, {}) {}
+
+PrecisionSession::PrecisionSession(
+    std::vector<PrecisionLayer> layers,
+    std::size_t recipe_count,
+    std::span<const double> budgets,
+    PrecisionPolicy policy,
+    Edges edges
+)
     : layers_(std::move(layers)),
       policy_(policy),
       by_recipe_(recipe_count) {
@@ -115,6 +124,18 @@ PrecisionSession::PrecisionSession(
         || !std::isfinite(policy.cast_traffic_ratio)
         || policy.cast_traffic_ratio < 0) {
         throw std::invalid_argument("Invalid precision cast bandwidth or traffic ratio");
+    }
+    if (edges) {
+        if (policy.verify)
+            throw std::invalid_argument(
+                "Detached precision selection requires analytical evaluation"
+            );
+        for (const PrecisionEdge& edge : *edges)
+            if (edge.producer >= layers_.size()
+                || edge.consumer >= layers_.size()
+                || !std::isfinite(edge.elements)
+                || edge.elements < 0.)
+                throw std::invalid_argument("Invalid precision graph edge");
     }
     std::vector<precision::Layer> costs;
     for (std::size_t i = 0; i < layers_.size(); ++i) {
@@ -157,7 +178,7 @@ PrecisionSession::PrecisionSession(
             }
         }
     }
-    advance();
+    advance(edges);
 }
 
 void
@@ -173,7 +194,7 @@ PrecisionSession::accept_uniform(std::optional<double> rms) {
 }
 
 void
-PrecisionSession::advance() {
+PrecisionSession::advance(Edges edges) {
     if (phase_ == Phase::Uniform) {
         for (; cursor_ < by_recipe_.size(); ++cursor_) {
             if (by_recipe_[cursor_].size() != layers_.size())
@@ -199,22 +220,29 @@ PrecisionSession::advance() {
             continue;
         if (policy_.verify)
             return;
-        assess_mixed(true);
+        assess_mixed(true, edges);
     }
     phase_ = Phase::Done;
 }
 
 double
-PrecisionSession::cast_cost(const precision::Assignment& assignment) const {
+PrecisionSession::cast_cost(const precision::Assignment& assignment, Edges edges) const {
     double us = 0;
-    for (std::size_t i = 1; i < layers_.size(); ++i) {
-        const CalibratedRecipe& previous = layers_[i - 1].options[assignment[i - 1]];
-        const CalibratedRecipe& current = layers_[i].options[assignment[i]];
+    const auto charge = [&](std::size_t src, std::size_t dst, double elements) {
+        const CalibratedRecipe& previous = layers_[src].options[assignment[src]];
+        const CalibratedRecipe& current = layers_[dst].options[assignment[dst]];
         if (previous.recipe == current.recipe)
-            continue;
-        const double bytes = layers_[i - 1].output_elements
-                             * std::max(previous.activation_bytes, current.activation_bytes);
+            return;
+        const double bytes =
+            elements * std::max(previous.activation_bytes, current.activation_bytes);
         us += (policy_.cast_traffic_ratio * bytes / std::max(1., policy_.bandwidth)) * 1e6;
+    };
+    if (edges) {
+        for (const PrecisionEdge& edge : *edges)
+            charge(edge.producer, edge.consumer, edge.elements);
+    } else {
+        for (std::size_t i = 1; i < layers_.size(); ++i)
+            charge(i - 1, i, layers_[i - 1].output_elements);
     }
     return us;
 }
@@ -251,10 +279,10 @@ PrecisionSession::upgrade(BudgetAllocation& plan) const {
 }
 
 void
-PrecisionSession::assess_mixed(bool passed) {
+PrecisionSession::assess_mixed(bool passed, Edges edges) {
     BudgetAllocation& plan = allocations_[cursor_];
     const Charges price = charges(layers_, *plan.assignment);
-    plan.cast_us = cast_cost(*plan.assignment);
+    plan.cast_us = cast_cost(*plan.assignment, edges);
     plan.latency_us = price.latency_us + plan.cast_us;
     plan.predicted_error = price.error;
     plan.feasible = passed;

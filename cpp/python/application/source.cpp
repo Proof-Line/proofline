@@ -473,6 +473,22 @@ bind_source(pybind11::module_& module) {
         .def("clear", &source::Session::clear)
         .def_property_readonly("reused_query", &source::Session::reused_query)
         .def_property_readonly("stats", &source::Session::stats);
+    module.def("normalize_link", [](const pybind11::dict& options) {
+        namespace py = pybind11;
+        using namespace pybind11::literals;
+        py::dict args = options.attr("copy")();
+        args["stage"] = "link";
+        const source::Options query(args);
+        const auto& link = query.request.link;
+        const auto types = [](const semantics::InputTypes& values) {
+            py::dict result;
+            for (const auto& [key, value] : values)
+                result[py::str(key)] = source::value_type(value);
+            return result;
+        };
+        return py::dict("entry"_a=link.entry, "inputs"_a=types(link.inputs),
+                        "members"_a=types(link.members), "bindings"_a=link.bindings);
+    });
     module.def("build", &source::build);
     module.def("project", &source::project);
 }

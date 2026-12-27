@@ -45,4 +45,5 @@ def start(
     cast_traffic_ratio: float,
     verify: bool,
     tighten: bool,
+    edges: Sequence[tuple[int, int, float]] | None = None,
 ) -> PrecisionSession: ...

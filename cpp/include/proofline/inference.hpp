@@ -75,6 +75,15 @@ struct Estimate {
     Limiter prefill_limiter, decode_limiter;
 };
 
+// The resource interpreter needs the work on each channel before the max
+// reduction. Unpack work is in tensor-equivalent FLOPs, outside network math.
+// Keeping this separate preserves the Estimate ABI and its reported totals.
+struct PhaseDemand {
+    Estimate estimate;
+    Demand prefill, decode;
+    double unpack_flops{};
+};
+
 // A batch grid is chosen by the caller. The kernel evaluates it in one pass,
 // returning raw values before any rounding, ranking or service-level policy.
 struct Replica {
@@ -95,6 +104,7 @@ struct Plan {
     Request request;
 
     [[nodiscard]] Estimate evaluate(Count batch) const;
+    [[nodiscard]] PhaseDemand demand(Count batch) const;
     [[nodiscard]] std::vector<Demand> decode_steps(Count batch) const;
     [[nodiscard]] std::vector<BatchPoint>
     sweep(Replica replica, std::span<const Count> batches) const;

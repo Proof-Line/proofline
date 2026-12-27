@@ -34,13 +34,33 @@ consider(
 }
 
 training::BatchFit
-fit_curve(const Request& r, double storage, const Timing& time) {
+fit_curve(const Request& r, double storage, const Timing& time, std::optional<double> fixed) {
     const Scaling& s = r.scaling;
     if (s.batches.empty()) {
         throw std::invalid_argument("training saturation requires candidate batches");
     }
     const double keep =
         std::max(s.keep_min, std::min(s.keep_max, 1. / std::sqrt(std::max(2., r.step.stages))));
+    if (fixed) {
+        const double batch = r.step.batch;
+        const double free = r.capacity.vram_budget - storage;
+        const bool fits = *fixed <= free;
+        const bool remat = *fixed * keep <= free;
+        const double pass = std::max({
+            r.step.work * s.remat_work_ratio / r.compute_rate,
+            r.one.traffic * (keep + s.remat_extra_traffic) / r.capacity.hbm_rate,
+            r.critical_steps * r.capacity.graph_step,
+        });
+        return {
+            *fixed / batch,
+            0.,
+            fits ? batch : 0.,
+            remat ? batch : 0.,
+            batch,
+            fits ? batch / std::max(time.compiled, 1.e-12) : 0.,
+            remat ? batch / std::max(pass + time.clip + time.optimizer, 1.e-12) : 0.
+        };
+    }
     return training::fit_batches(
         r.one,
         r.two,
@@ -289,23 +309,30 @@ pack(
     return plan;
 }
 
+namespace {
 Plan
-analyze(const Request& r) {
+plan(const Request& r, std::optional<double> saved, bool fixed) {
     Actions actions{};
     const Timing timing = account_step(r, actions);
     const double storage = static_bytes(r.load, r.update);
-    const training::BatchFit fit = fit_curve(r, storage, timing);
-    const double total = storage + fit.activation_intercept + r.step.batch * fit.activation_slope;
-    const bool remat = r.step.batch > fit.store_limit
-                       || (fit.store_limit < fit.saturation
-                           && fit.remat_rate > fit.store_rate * (1. + r.scaling.remat_min_gain));
+    const training::BatchFit fit = fit_curve(r, storage, timing, fixed ? saved : std::nullopt);
+    const double total =
+        storage + saved.value_or(fit.activation_intercept + r.step.batch * fit.activation_slope);
+    const bool locked = fixed || r.loop.locked_batch;
+    const bool gains = fit.store_limit < fit.saturation
+                       && fit.remat_rate > fit.store_rate * (1. + r.scaling.remat_min_gain);
+    // A real invocation exposes its activation footprint. A checkpoint
+    // cannot rescue a step whose optimizer state alone exceeds capacity.
+    const bool remat = saved ? (total > r.capacity.vram_budget
+                                    ? fit.remat_limit >= r.step.batch
+                                    : !locked && gains && fit.remat_limit > fit.store_limit)
+                             : r.step.batch > fit.store_limit || gains;
     PackingPlan packing = pack(r.capacity, r.seed, r.step.batch, false, r.packing);
-    if (!r.loop.locked_batch && r.step.batch < fit.saturation && fit.store_limit > r.step.batch)
+    if (!locked && r.step.batch < fit.saturation && fit.store_limit > r.step.batch)
         actions.target_batch = std::min(fit.store_limit, fit.saturation);
-    actions.checkpoint = remat && !r.loop.locked_batch;
-    actions.pack_seeds =
-        packing.packed.jobs > 1
-        && (r.loop.locked_batch || timing.compiled_mfu_pct < r.overheads.packing_threshold_pct);
+    actions.checkpoint = remat && !locked;
+    actions.pack_seeds = packing.packed.jobs > 1
+                         && (locked || timing.compiled_mfu_pct < r.overheads.packing_threshold_pct);
     return {
         timing,
         fit,
@@ -317,4 +344,20 @@ analyze(const Request& r) {
         actions
     };
 }
+} // namespace
+
+Plan
+analyze(const Request& request) {
+    return plan(request, std::nullopt, false);
+}
+
+Plan
+analyze_invocation(const Request& request, double saved_activations, bool fixed_batch) {
+    if (!(request.step.batch > 0. && saved_activations >= 0.))
+        throw std::invalid_argument(
+            "training requires a positive batch and nonnegative activation storage"
+        );
+    return plan(request, saved_activations, fixed_batch);
+}
+
 } // namespace proofline::planning::saturation

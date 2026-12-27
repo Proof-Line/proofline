@@ -18,7 +18,21 @@ close(double a, double b) {
 void
 compare(const Plan& plan, Count batch) {
     const Estimate estimate = plan.evaluate(batch);
-    double time = 0, bytes = 0, work = 0;
+    const PhaseDemand phases = plan.demand(batch);
+    assert(phases.estimate.prefill_time == estimate.prefill_time);
+    assert(phases.estimate.decode_time == estimate.decode_time);
+    assert(close(phases.prefill.tensor_flops + phases.prefill.scalar_flops, estimate.prefill_flops));
+    assert(close(phases.prefill.traffic_bytes, estimate.prefill_bytes));
+    assert(close(
+        std::max({
+            (phases.prefill.tensor_flops + phases.unpack_flops) / plan.device.tensor_rate,
+            phases.prefill.scalar_flops / plan.device.scalar_rate,
+            phases.prefill.traffic_bytes / plan.device.bandwidth,
+            phases.prefill.stages * plan.device.launch_seconds
+        }),
+        estimate.prefill_time
+    ));
+    double time = 0, bytes = 0, work = 0, tensor = 0, scalar = 0, stages = 0;
     Count step = 0;
     for (const Demand& demand : plan.decode_steps(batch)) {
         const double duration = std::max({
@@ -36,11 +50,18 @@ compare(const Plan& plan, Count batch) {
         time += duration;
         bytes += demand.traffic_bytes;
         work += demand.tensor_flops + demand.scalar_flops;
+        tensor += demand.tensor_flops;
+        scalar += demand.scalar_flops;
+        stages += demand.stages;
     }
     assert(step == plan.request.generated);
     assert(close(time, estimate.decode_time));
     assert(close(bytes, estimate.decode_bytes));
     assert(close(work, estimate.decode_flops));
+    assert(close(tensor, phases.decode.tensor_flops));
+    assert(close(scalar, phases.decode.scalar_flops));
+    assert(close(stages, phases.decode.stages));
+    assert(close(bytes, phases.decode.traffic_bytes));
 }
 
 } // namespace

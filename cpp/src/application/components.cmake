@@ -1,3 +1,6 @@
+proofline_service(application semantic_graph)
+proofline_service(application decoder_graph NO_BINDING)
+proofline_service(application cluster_ir)
 proofline_service(application serving_ir)
 proofline_service(application source_decoder NO_BINDING)
 proofline_service(application engine HEADERS include/proofline/proofline.hpp)

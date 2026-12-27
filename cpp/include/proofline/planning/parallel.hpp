@@ -101,4 +101,8 @@ required_batches(const Search& search, Count blocks, bool attention);
 evaluate(const Target& target, const Workload& workload, const Strategy& strategy);
 [[nodiscard]] Recommendation
 recommend(const Target& target, const Workload& workload, const Search& search);
+// A fixed Semantic IR or observed trace can only execute its original
+// microbatch. Restrict the search domain instead of relabeling its costs.
+[[nodiscard]] Recommendation
+recommend_fixed(const Target& target, const Workload& workload, const Search& search);
 } // namespace proofline::planning::parallel

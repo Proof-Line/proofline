@@ -532,8 +532,9 @@ evaluate(const Target& t, const Workload& w, const Strategy& s) {
     return evaluate_batch(t, w, s, 0);
 }
 
+namespace {
 Recommendation
-recommend(const Target& t, const Workload& w, const Search& search) {
+select_layout(const Target& t, const Workload& w, const Search& search, Count fixed_batch) {
     if (!search.world || !search.batch)
         throw std::invalid_argument("world_size and global_batch_size must be positive integers");
     const auto* generation = std::get_if<Generation>(&w);
@@ -551,8 +552,8 @@ recommend(const Target& t, const Workload& w, const Search& search) {
         attention = blocks >= model.mixer.attention_period;
     } else {
         const auto& profiles = training->profiles;
-        auto probe = std::find_if(profiles.begin(), profiles.end(), [](const Microbatch& p) {
-            return p.samples == 1;
+        auto probe = std::find_if(profiles.begin(), profiles.end(), [&](const Microbatch& p) {
+            return p.samples == (fixed_batch ? fixed_batch : 1);
         });
         if (probe == profiles.end())
             throw std::invalid_argument("parallel search requires a one-sample profile");
@@ -576,7 +577,13 @@ recommend(const Target& t, const Workload& w, const Search& search) {
             training && training->training && base.dp > 1 ? search.zero_stages : replicated;
         const auto& sequence = base.tp > 1 ? search.sequence_options : unsharded;
         for (Count zero : stages)
-            for (std::size_t idx = begin; idx < end; ++idx)
+            for (std::size_t idx = begin; idx < end; ++idx) {
+                if (fixed_batch
+                    && (search.batch % base.dp
+                        || search.batch / base.dp % candidates[idx].microbatches
+                        || local_batch(search.batch, base.dp, candidates[idx].microbatches)
+                               != fixed_batch))
+                    continue;
                 for (bool sp : sequence)
                     for (bool sym : search.symmetric_options) {
                         if (sym && !t.fabric.symmetric_memory)
@@ -600,6 +607,7 @@ recommend(const Target& t, const Workload& w, const Search& search) {
                         if (row.fits)
                             fitting.push_back(std::move(row));
                     }
+            }
         begin = end;
     }
     result.fitting = fitting.size();
@@ -648,7 +656,7 @@ recommend(const Target& t, const Workload& w, const Search& search) {
         alternative.sequence = !best.sequence;
         result.toggled = evaluate_layout(alternative);
     }
-    if (best.pp > 1) {
+    if (best.pp > 1 && !fixed_batch) {
         for (Count micro : divisors(ceil_div(search.batch, best.dp))) {
             if (micro <= best.microbatches)
                 continue;
@@ -659,5 +667,19 @@ recommend(const Target& t, const Workload& w, const Search& search) {
         }
     }
     return result;
+}
+} // namespace
+
+Recommendation
+recommend(const Target& t, const Workload& w, const Search& search) {
+    return select_layout(t, w, search, 0);
+}
+
+Recommendation
+recommend_fixed(const Target& t, const Workload& w, const Search& search) {
+    const auto* training = std::get_if<Training>(&w);
+    if (!training || training->profiles.size() != 1 || !training->profiles.front().samples)
+        throw std::invalid_argument("fixed parallel search requires one positive microbatch");
+    return select_layout(t, w, search, training->profiles.front().samples);
 }
 } // namespace proofline::planning::parallel

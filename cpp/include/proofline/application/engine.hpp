@@ -1,5 +1,6 @@
 #pragma once
 
+#include <proofline/application/semantic_graph.hpp>
 #include <proofline/application/serving_ir.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
 #include <proofline/performance/analysis.hpp>
@@ -107,6 +108,24 @@ public:
         const graph::Plan& plan,
         std::string_view format,
         graph::Phase phase = graph::Phase::Forward,
+        double sram_ratio = performance::builtin_sram_ratio()
+    ) const;
+
+    // Bind one original definition or reuse a linked program across machines.
+    [[nodiscard]] performance::Analysis analyze(
+        const application::semantic_graph::Program& program,
+        std::string_view format,
+        const performance::Dimensions& dimensions = {},
+        graph::Phase phase = graph::Phase::Forward,
+        double sram_ratio = performance::builtin_sram_ratio()
+    ) const;
+
+    [[nodiscard]] performance::Analysis analyze(
+        const semantics::Program& program,
+        std::string_view format,
+        const performance::Dimensions& dimensions = {},
+        graph::Phase phase = graph::Phase::Forward,
+        semantics::LinkRequest link = {},
         double sram_ratio = performance::builtin_sram_ratio()
     ) const;
 

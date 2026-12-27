@@ -9,6 +9,7 @@ namespace {
 using namespace transformation;
 using Rating = std::pair<std::optional<double>, double>;
 using Recipe = std::tuple<std::size_t, double, double, double>;
+using Edge = std::tuple<std::size_t, std::size_t, double>;
 using Layer = std::pair<double, std::vector<Recipe>>;
 
 RecipeSelection
@@ -29,7 +30,8 @@ start(
     double bandwidth,
     double cast_traffic_ratio,
     bool verify,
-    bool tighten
+    bool tighten,
+    const std::optional<std::vector<Edge>>& boundaries
 ) {
     std::vector<PrecisionLayer> layers;
     layers.reserve(input.size());
@@ -40,11 +42,18 @@ start(
         for (const Recipe& row : rows)
             layer.options.push_back(std::make_from_tuple<CalibratedRecipe>(row));
     }
+    std::vector<PrecisionEdge> edges;
+    if (boundaries) {
+        edges.reserve(boundaries->size());
+        for (const auto& boundary : *boundaries)
+            edges.push_back(std::make_from_tuple<PrecisionEdge>(boundary));
+    }
     return PrecisionSession(
         std::move(layers),
         recipe_count,
         budgets,
-        {buckets, bandwidth, cast_traffic_ratio, verify, tighten}
+        {buckets, bandwidth, cast_traffic_ratio, verify, tighten},
+        boundaries ? PrecisionSession::Edges{edges} : std::nullopt
     );
 }
 } // namespace
@@ -97,6 +106,7 @@ bind_precision_selection(py::module_& m) {
         py::arg("cast_traffic_ratio"),
         py::arg("verify"),
         py::arg("tighten"),
+        py::arg("edges") = py::none(),
         py::call_guard<py::gil_scoped_release>()
     );
 }

@@ -67,6 +67,31 @@ Engine::analyze(
     return performance::analyze(plan, performance::dag_target(target(), format), phase, sram_ratio);
 }
 
+performance::Analysis
+Engine::analyze(
+    const application::semantic_graph::Program& program,
+    std::string_view format,
+    const performance::Dimensions& dimensions,
+    graph::Phase phase,
+    double sram_ratio
+) const {
+    const std::string key = constraints_.canonical_format(format);
+    return analyze(program.plan(constraints_, key, dimensions), key, phase, sram_ratio);
+}
+
+performance::Analysis
+Engine::analyze(
+    const semantics::Program& program,
+    std::string_view format,
+    const performance::Dimensions& dimensions,
+    graph::Phase phase,
+    semantics::LinkRequest link,
+    double sram_ratio
+) const {
+    return analyze(application::semantic_graph::Program(program, std::move(link)),
+                   format, dimensions, phase, sram_ratio);
+}
+
 performance::TraceCheck
 Engine::check(
     const stages::Trace& trace,

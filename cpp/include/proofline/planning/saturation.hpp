@@ -258,4 +258,9 @@ struct Plan {
 
 [[nodiscard]] Plan analyze(const Request& request);
 
+// An IR entry can fix the entire batch shape. Use its observed storage at
+// the query point, and only extrapolate when the batch axis can be rebound.
+[[nodiscard]] Plan
+analyze_invocation(const Request& request, double saved_activations, bool fixed_batch);
+
 } // namespace proofline::planning::saturation

@@ -1,6 +1,6 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
-from . import analysis, emission, graph, profile, specialization
+from . import analysis, emission, graph, profile, semantic_graph, specialization
 from .constraints import ConstraintIR
 
 class Workload:
@@ -32,6 +32,10 @@ class Engine:
     def target(self) -> profile.ResourceProfile: ...
     def analyze(
         self, plan: graph.Plan, format: str, phase: graph.Phase, sram_ratio: float
+    ) -> analysis.Analysis: ...
+    def analyze_program(
+        self, program: semantic_graph.Program, format: str, dimensions: Mapping[str,float],
+        phase: graph.Phase = ..., sram_ratio: float = ...,
     ) -> analysis.Analysis: ...
     def compile(
         self,

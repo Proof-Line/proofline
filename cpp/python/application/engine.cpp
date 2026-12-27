@@ -42,13 +42,19 @@ bind_engine(py::module_& module) {
         )
         .def(
             "analyze",
-            &Engine::analyze,
+            py::overload_cast<const graph::Plan&, std::string_view, graph::Phase, double>(&Engine::analyze, py::const_),
             py::arg("plan"),
             py::arg("format"),
             py::arg("phase"),
             py::arg("sram_ratio"),
             py::call_guard<py::gil_scoped_release>()
         )
+        .def("analyze_program",
+             py::overload_cast<const application::semantic_graph::Program&, std::string_view,
+                 const performance::Dimensions&, graph::Phase, double>(&Engine::analyze, py::const_),
+             py::arg("program"), py::arg("format"), py::arg("dimensions"),
+             py::arg("phase")=graph::Phase::Forward, py::arg("sram_ratio")=performance::builtin_sram_ratio(),
+             py::call_guard<py::gil_scoped_release>())
         .def(
             "compile",
             [](const Engine& self,

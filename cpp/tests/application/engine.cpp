@@ -17,6 +17,20 @@ main() {
     assert(engine.target().revision() == resources::builtin_target("H100").revision());
     assert(!resources::builtin_targets().empty());
 
+    semantics::Function projection{.symbol="linear",.parameters={"x"},.blocks={{0,0,"entry"}}};
+    projection.terms = {
+        {.id=0,.op="argument",.type={semantics::Shape{"B","16"}},.attributes={{"name","x"}}},
+        {.id=1,.op="parameter",.type={semantics::Shape{"16","8"}},.attributes={{"name","w"}}},
+        {.id=2,.op="matmul",.inputs={0,1}}
+    };
+    projection.outputs = {2};
+    const semantics::Program semantic{.functions={projection}};
+    const application::semantic_graph::Program linked(semantic);
+    const auto one = engine.analyze(semantic, "bf16", {{"B",1}});
+    const auto two = engine.analyze(linked, "bfloat16", {{"B",2}});
+    assert(one.estimate.work == 256 && two.estimate.work == 512);
+    assert(engine.analyze(linked,"bf16",{{"B",2}}).estimate.floor == two.estimate.floor);
+
     const kernels::KernelProgram program{
         kernels::KernelFamily::Pointwise,
         1,
