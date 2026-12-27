@@ -26,12 +26,21 @@ struct Work {
 MoePlan select(const MoeSearch& request, Work work, std::size_t top_k);
 
 MoeDomain domain(const MoeSearch&, const ProductSpace&, Count rows, Count columns, Count depth);
+
+struct Team {
+    Count warps;
+    occupancy::Count register_limit;
+    bool counted{};
+};
+
+std::vector<Team> teams(const MoeSearch&, const MoeDomain&);
 std::optional<MoeChoice> admit(
     const MoeSearch&,
     const ProductSpace&,
     Count m,
     Count n,
-    std::span<const Count> depths,
+    std::span<Team> teams,
+    Count k,
     Count depth,
     MoePlan&
 );
@@ -112,8 +121,10 @@ project(
     // an independent witness for each strategy under the stable tie rule.
     const bool monotone = q.block_m.empty() && q.block_n.empty() && q.block_k.empty();
     std::vector<std::size_t> prefix(axes.block_n.size());
-    const std::size_t group =
-        !q.triton_bytes && q.block_k.empty() && q.stages.empty() ? axes.block_k.size() : 1;
+    std::vector<Team> candidates = teams(q, axes);
+    const bool derive = q.block_k.empty() && q.stages.empty();
+    const std::size_t visits =
+        derive ? std::min<std::size_t>(1, axes.block_k.size()) : axes.block_k.size();
     for (const Count m : axes.block_m) {
         Integer grouped(0);
         std::vector<Integer> per_expert;
@@ -135,9 +146,12 @@ project(
             const Count n = axes.block_n[i];
             const bool dominated = monotone && prefix[i] + admitted >= top_k;
             bool seen = false;
-            for (std::size_t j = 0; j < axes.block_k.size(); j += group) {
-                const auto depths = std::span<const Count>(axes.block_k).subspan(j, group);
-                const auto allocation = admit(q, space, m, n, depths, depth, work.plan);
+            if (!derive)
+                for (auto& team : candidates)
+                    team.counted = false;
+            for (std::size_t j = 0; j < visits; ++j) {
+                const auto allocation =
+                    admit(q, space, m, n, candidates, axes.block_k[j], depth, work.plan);
                 if (!allocation)
                     continue;
                 const Count k = allocation->block_k;

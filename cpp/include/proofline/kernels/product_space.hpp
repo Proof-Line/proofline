@@ -57,6 +57,15 @@ public:
     [[nodiscard]] occupancy::Count max_rows(occupancy::Count columns, occupancy::Count depth) const;
     [[nodiscard]] occupancy::Count max_columns(occupancy::Count rows, occupancy::Count depth) const;
     [[nodiscard]] occupancy::Count max_depth(occupancy::Count rows, occupancy::Count columns) const;
+    // Largest register-admissible K for a non-specialized team. The caller
+    // can reuse its raw grant across all panels; intersect with max_depth()
+    // separately for staging, exchange and tensor-memory constraints.
+    [[nodiscard]] occupancy::Count register_depth(
+        occupancy::Count rows,
+        occupancy::Count columns,
+        occupancy::Count warps,
+        occupancy::Count raw_grant
+    ) const;
     [[nodiscard]] ProductWindow window(
         ProductPanel panel,
         occupancy::Count warps,

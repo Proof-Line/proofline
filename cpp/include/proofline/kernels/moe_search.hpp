@@ -32,6 +32,9 @@ struct MoeDomain {
     occupancy::Capacity capacity{};
     nongemm::Count max_stages{};
     std::size_t admitted_tiles{}, priced_tiles{};
+    // Nonempty (M,N,warps) and (M,N,warps,K) fibers, before the three
+    // interchangeable strategy labels multiply the launch count.
+    std::size_t team_windows{}, stage_windows{};
 };
 
 enum class MoeStrategy : std::size_t { Grouped, Padded, Loop };

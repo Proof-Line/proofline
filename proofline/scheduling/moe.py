@@ -289,6 +289,24 @@ def _solve_moe_grouped_gemm_schedule_impl(
 
     if pointer_bytes:
         isa_note = f"Persistent Triton tl.dot with {pointer_bytes}-byte dense pointers"
+    domain: dict[str, Any] = plan.domain
+    empty_reason: str = restriction
+    if not plan.feasible and not restriction:
+        if rej_hist:
+            empty_reason = ", ".join(f"{key}={value}" for key, value in rej_hist.items())
+        elif not domain["warps"]:
+            empty_reason = f"No eligible warp team within {domain['max_warps_per_cta']} warps/CTA."
+        elif not all(domain[axis] for axis in ("block_m", "block_n", "block_k")):
+            empty_reason = (
+                f"No eligible product panel within {domain['shared_bytes_per_cta']} B shared/CTA "
+                "at the requested tile and instruction grains."
+            )
+        else:
+            empty_reason = (
+                "No team can own the output and stage a K panel within "
+                f"{min(max_regs_i, cap.max_regs_per_thread_hw)} registers/thread "
+                f"({policy.register_reserve} reserved) and {domain['shared_bytes_per_cta']} B shared/CTA."
+            )
     report: dict[str, Any] = {
         "target": tgt_str,
         "op_family": "moe_grouped_gemm",
@@ -340,7 +358,8 @@ def _solve_moe_grouped_gemm_schedule_impl(
         },
         "pipeline_isa_note": isa_note,
         "domain": {
-            **plan.domain,
+            **domain,
+            "empty_reason": empty_reason,
             "backend": backend,
             "operand_bytes": pointer_bytes or b_act,
             "weight_operand_bytes": pointer_bytes or b_w,

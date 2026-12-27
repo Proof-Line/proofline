@@ -13,7 +13,20 @@ main() {
     assert(domain.block_n.back() == 1024 && domain.block_k.back() == 512);
     assert(domain.max_stages == 32);
     assert(domain.priced_tiles > 0 && domain.priced_tiles < domain.admitted_tiles);
-    assert(grouped.feasible <= grouped.attempted());
+    assert(grouped.feasible == 8436 && grouped.feasible == grouped.attempted());
+    auto dense = kernels::builtin_moe(h100);
+    dense.triton_bytes = 2;
+    const auto emitted = kernels::search_moe(dense, problem, 3);
+    assert(emitted.feasible == 7926 && emitted.feasible == emitted.attempted());
+    assert(emitted.domain.team_windows <= domain.team_windows);
+    assert(emitted.domain.stage_windows < domain.stage_windows);
+    // Materializing K restores the independent per-tile forward test.
+    dense.block_k = emitted.domain.block_k;
+    const auto replay = kernels::search_moe(dense, problem, 3);
+    assert(replay.feasible == emitted.feasible && replay.attempted() == 8964);
+    assert(replay.register_rejections == 840 && replay.residency_rejections == 198);
+    assert(replay.domain.team_windows == emitted.domain.team_windows);
+    assert(replay.domain.stage_windows == emitted.domain.stage_windows);
     assert(grouped.choices.size() == 3);
     const auto& best = grouped.choices.front();
     assert(best.block_m == 16 && best.block_n == 16 && best.block_k == 16);

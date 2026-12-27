@@ -170,6 +170,8 @@ bind_moe_search(py::module_& m) {
                 result["max_warps_per_cta"] = d.capacity.warps;
                 result["admitted_tiles"] = d.admitted_tiles;
                 result["priced_tiles"] = d.priced_tiles;
+                result["team_windows"] = d.team_windows;
+                result["stage_windows"] = d.stage_windows;
                 return result;
             }
         )

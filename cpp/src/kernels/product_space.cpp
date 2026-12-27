@@ -134,6 +134,28 @@ ProductSpace::max_depth(Count rows, Count columns) const {
     });
 }
 
+Count
+ProductSpace::register_depth(Count rows, Count columns, Count warps, Count raw_grant) const {
+    if (rows <= 0 || columns <= 0 || warps <= 0)
+        throw std::invalid_argument("Invalid product panel or warp team");
+    const auto& costs = layout_.registers;
+    if (layout_.tmem)
+        return costs.tmem > 0 && costs.tmem <= raw_grant ? largest : 0;
+    const double threads = double(warps) * limits_.warp_size;
+    const double available = raw_grant - std::ceil(double(rows) * columns / threads) - costs.base;
+    if (available < 0.)
+        return 0;
+    if (costs.fragment_k == 0)
+        return largest;
+    const double row = rows * layout_.left_bytes + columns * layout_.right_bytes;
+    const double bytes_per_word = threads * sizeof(float);
+    const auto fits = [&](Count k) { return std::ceil(row * k / bytes_per_word) <= available; };
+    // A capped fragment that fits at saturation imposes no K ceiling.
+    if (fits(costs.fragment_k))
+        return largest;
+    return extent(available * bytes_per_word / row, fits);
+}
+
 ProductWindow
 ProductSpace::window(ProductPanel panel, Count warps, bool specialized, Count max_registers) const {
     if (panel.m <= 0 || panel.n <= 0 || panel.k <= 0 || panel.padding < 0 || warps <= 0)

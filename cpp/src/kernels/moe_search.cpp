@@ -113,15 +113,43 @@ moe::domain(const MoeSearch& q, const ProductSpace& space, Count rows, Count col
     return out;
 }
 
-// Warps and stages affect admission alone. Count every legal choice but
-// evaluate occupancy only for the first witness of the stable price tie.
+std::vector<moe::Team>
+moe::teams(const MoeSearch& q, const MoeDomain& domain) {
+    std::vector<Team> result;
+    result.reserve(domain.warps.size());
+    const bool derive = q.block_k.empty() && q.stages.empty();
+    for (const Count warps : domain.warps) {
+        if (warps > static_cast<Count>(q.limits.max_threads / q.limits.warp_size))
+            continue;
+        Limit limit = std::min(q.register_cap, q.limits.max_registers_per_thread);
+        if (derive) {
+            // The register grant belongs to the team, independent of M,N,K.
+            // Triton enforces a quantized cap; the model caps raw registers.
+            limit = std::min(
+                limit,
+                occupancy::register_capacity(
+                    q.limits,
+                    clip(warps),
+                    1,
+                    q.triton_bytes ? q.register_cap : occupancy::unbounded_registers
+                )
+            );
+            if (limit <= q.register_reserve)
+                continue;
+        }
+        result.push_back({warps, limit});
+    }
+    return result;
+}
+
 std::optional<MoeChoice>
 moe::admit(
     const MoeSearch& q,
     const ProductSpace& space,
     Count m,
     Count n,
-    std::span<const Count> depths,
+    std::span<Team> candidates,
+    Count k,
     Count depth,
     MoePlan& plan
 ) {
@@ -129,51 +157,97 @@ moe::admit(
     MoeDomain& domain = plan.domain;
     std::optional<MoeChoice> first;
     constexpr std::size_t strategies = 3;
-    const Count k = depths.front();
     const ProductPanel panel{clip(m), clip(n), clip(k)};
-    Count count = q.stages.size();
-    Count accepted_depths = 1;
-    Count peak_stages = 0;
-    if (q.stages.empty()) {
-        // Batch K intervals only when register demand is K-independent.
-        // For Triton the caller visits each K with its full operand cost.
-        const Count budget = static_cast<Count>(space.max_depth(panel.m, panel.n));
-        accepted_depths = 0;
-        for (const Count bk : depths) {
-            const Count panels = q.async_copy ? 1 + (depth - 1) / bk : 1;
-            const Count end = std::min(panels, budget / bk);
-            if (!end)
-                break;
-            ++accepted_depths;
-            count += end;
-            peak_stages = std::max(peak_stages, end);
-        }
-        if (!count)
+    const Count warp_limit = q.triton_bytes || q.warps.empty()
+                                 ? static_cast<Count>(dot_warp_limit(panel.m, panel.n))
+                                 : static_cast<Count>(l.max_threads / l.warp_size);
+    const auto witness = [&](Count warps, Count stages, const ProductWindow& window) {
+        const double bytes = std::ceil(window.shared_bytes(clip(stages)));
+        const auto threads = clip(warps) * l.warp_size;
+        const occupancy::Result r = occupancy::evaluate(l, {window.registers, threads, bytes});
+        first = MoeChoice{
+            m,
+            n,
+            k,
+            MoeStrategy::Grouped,
+            warps,
+            stages,
+            window.registers,
+            r.resident_ctas,
+            bytes,
+            r.occupancy_pct,
+            0,
+            0,
+            0,
+            0
+        };
+    };
+    const Count storage =
+        q.stages.empty() ? static_cast<Count>(space.max_depth(panel.m, panel.n)) : 0;
+    const auto stages_for = [&](Count bk) {
+        return std::min(storage / bk, q.async_copy ? 1 + (depth - 1) / bk : Count{1});
+    };
+    if (q.stages.empty() && q.block_k.empty()) {
+        if (storage < k)
             return {};
+        // Legal dyadic K values form a prefix per team. Stage capacity
+        // depends only on K and the panel, so extend its cumulative counts
+        // once, lazily up to the farthest register-admissible endpoint.
+        std::array<Count, std::numeric_limits<Count>::digits + 1> prefix;
+        prefix[0] = 0;
+        std::size_t reached = 0;
+        for (const Team& team : candidates) {
+            if (team.warps > warp_limit)
+                continue;
+            const Count granted = static_cast<Count>(
+                space.register_depth(panel.m, panel.n, clip(team.warps), team.register_limit)
+            );
+            const std::size_t levels = std::min<std::size_t>(
+                domain.block_k.size(),
+                std::bit_width(std::min(storage, granted) / k)
+            );
+            if (!levels)
+                continue;
+            while (reached < levels) {
+                prefix[reached + 1] = prefix[reached] + stages_for(domain.block_k[reached]);
+                ++reached;
+            }
+            ++domain.team_windows;
+            domain.stage_windows += levels;
+            plan.feasible += strategies * prefix[levels];
+            if (!first) {
+                // All intervals begin at the same K and stage one. Preserve
+                // the earliest requested team, including non-sorted policies.
+                witness(team.warps, 1, space.window(panel, clip(team.warps)));
+                domain.max_stages = std::max(domain.max_stages, prefix[1]);
+            }
+        }
+        domain.admitted_tiles += reached;
+        return first;
     }
-    for (const Count warps : domain.warps) {
-        if (warps > static_cast<Count>(l.max_threads / l.warp_size))
-            continue;
-        // The dyadic warp-dot family assigns at least one 16x8 output
-        // fragment to every warp. Explicit launch axes retain their own ABI.
-        if ((q.triton_bytes || q.warps.empty())
-            && warps > static_cast<Count>(dot_warp_limit(panel.m, panel.n)))
+
+    // Explicit K or stage requests retain their original ordering and
+    // rejection accounting, including out-of-budget launches.
+    const Count count = q.stages.empty() ? stages_for(k) : q.stages.size();
+    if (!count)
+        return {};
+    for (Team& team : candidates) {
+        const Count warps = team.warps;
+        if (warps > warp_limit)
             continue;
         const ProductWindow window = space.window(
             panel,
-            static_cast<Limit>(warps),
+            clip(warps),
             false,
             q.triton_bytes ? q.register_cap : occupancy::unbounded_registers
         );
-        const auto threads = static_cast<Limit>(warps) * l.warp_size;
-        const Limit registers = window.registers;
-        if (registers > std::min(q.register_cap, l.max_registers_per_thread)) {
+        if (window.registers > team.register_limit) {
             plan.register_rejections += strategies * count;
             continue;
         }
+        bool admitted = false;
         const auto record = [&](Count stages, Count multiplicity) {
-            const double bytes = std::ceil(window.shared_bytes(clip(stages)));
-            if (bytes > l.smem_per_cta) {
+            if (std::ceil(window.shared_bytes(clip(stages))) > l.smem_per_cta) {
                 plan.shared_rejections += strategies * multiplicity;
                 return;
             }
@@ -182,26 +256,18 @@ moe::admit(
                 return;
             }
             plan.feasible += strategies * multiplicity;
-            domain.max_stages = std::max(domain.max_stages, std::max(stages, peak_stages));
+            domain.max_stages = std::max(domain.max_stages, std::max(stages, multiplicity));
+            if (!admitted) {
+                ++domain.stage_windows;
+                admitted = true;
+            }
+            if (!team.counted) {
+                ++domain.team_windows;
+                team.counted = true;
+            }
             if (!first) {
-                domain.admitted_tiles += accepted_depths;
-                const occupancy::Result r = occupancy::evaluate(l, {registers, threads, bytes});
-                first = MoeChoice{
-                    m,
-                    n,
-                    k,
-                    MoeStrategy::Grouped,
-                    warps,
-                    stages,
-                    registers,
-                    r.resident_ctas,
-                    bytes,
-                    r.occupancy_pct,
-                    0,
-                    0,
-                    0,
-                    0
-                };
+                ++domain.admitted_tiles;
+                witness(warps, stages, window);
             }
         };
         if (q.stages.empty())
