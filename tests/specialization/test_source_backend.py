@@ -272,6 +272,42 @@ assert _launch_layer((constant,), 1024, 4).count_nonzero().item() == 0
     subprocess.run([sys.executable, str(replay)], env=env, check=True)
 
 
+def test_product_pricing_uses_captured_width_and_per_sample_overrides() -> None:
+    source: str = """import torch
+
+class Product(torch.nn.Module):
+    def forward(self, x, weight):
+        return torch.relu(x @ weight.T)
+"""
+    target: ConstraintIR = compile_constraints("h100")
+
+    def price(width: int, observations: list[tuple[int, int]]) -> float:
+        rows: list[dict[str, Any]] = [
+            {"shape": [4, 32, 4096], "output_columns": n, "weight": weight}
+            for n, weight in observations
+        ]
+        program: Lowered = lower_regions(
+            source,
+            "Product",
+            None,
+            ((4, 32, 4096), (width, 4096)),
+            target=target,
+            backend="triton",
+            specialize="aot",
+            dynamic=True,
+            mode="inference",
+            semantics="numerical",
+            profile={"shapes": rows} if rows else None,
+        )
+        (decision,) = program.decisions
+        return float(decision["estimated_reference_us"])
+
+    small: float = price(96, [])
+    large: float = price(4096, [])
+    assert small < large
+    assert price(128, [(96, 3), (4096, 1)]) == pytest.approx((3 * small + large) / 4)
+
+
 def test_fitted_product_replays_both_static_and_bucket_launches(tmp_path: Path) -> None:
     pytest.importorskip("triton", minversion="3.3")
     source: str = """import torch
@@ -299,8 +335,18 @@ class Product(torch.nn.Module):
     (decision,) = program.decisions
     assert decision["constraint_revision"] == target.revision()
     ((helper, kernel),) = program.helpers.items()
-    # One 32x32 FP32 panel pair fits after the 1 KiB CTA reservation.
-    assert "num_stages=1," in kernel
+    schedule: dict[str, Any] = decision["schedule"]
+    # Every dynamic row bucket, including the tail, must fit in the
+    # 8 KiB that remains after the H100's per-CTA reservation.
+    domain: dict[str, Any] = schedule["domain"]
+    assert domain["max_shared_bytes"] == 8192
+    assert domain["candidates"] >= 1
+    assert f"num_stages={schedule['stages']}," in kernel
+    for bucket in schedule["buckets"]:
+        width: int = schedule.get("columns", bucket["block"])
+        panel_bytes: int = (bucket["block"] + width) * schedule["depth"] * 4
+        assert panel_bytes * schedule["stages"] <= domain["max_shared_bytes"]
+        assert 0 < bucket["warps"] <= domain["max_warps"]
     (tmp_path / helper).write_text(kernel, encoding="utf-8")
     replay: Path = tmp_path / "replay.py"
     replay.write_text(
@@ -309,11 +355,14 @@ class Product(torch.nn.Module):
 torch.manual_seed(7)
 model = Product().eval()
 dispatch = {Path(helper).stem}.dispatch_{decision["site"]}
+buckets = {schedule["buckets"]!r}
 with torch.no_grad():
     for rows, path in [(41, "static"), (11, "bucket"), (73, "bucket")]:
         x, w = torch.randn(rows, 29), torch.randn(29, 37)
         torch.testing.assert_close(model(x, w), torch.relu(x @ w))
-        assert dispatch.last.startswith("triton_interpreter:" + path), dispatch.last
+        bucket = next(b for b in buckets if b["limit"] >= rows)
+        tile = str(bucket["block"]) + "x" + str(bucket["warps"])
+        assert dispatch.last == "triton_interpreter:" + path + ":" + tile, dispatch.last
 """,
         encoding="utf-8",
     )

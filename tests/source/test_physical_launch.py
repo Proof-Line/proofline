@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from proofline._native import emission, engine, specialization
 from proofline.config import use_config
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.source import compile_files
@@ -90,6 +91,64 @@ def test_shared_carveout_reaches_the_emitted_pipeline(tmp_path: Path, kib: int) 
     assert f"num_stages={schedule['stages']}," in helper
     assert f"tl.cdiv(k, {schedule['depth']})" in helper
     assert f"tl.cdiv(n, {schedule['columns']})" in helper
+
+
+def _live_gemm(
+    target: ConstraintIR, backend: str, dtype: str, m: int, k: int, n: int
+) -> engine.Compilation:
+    # Timings let the live dispatcher select this implementation over
+    # its reference. They have no say in which geometries can run.
+    sample: specialization.Scenario = specialization.Scenario(
+        [m, k], reference_us=10, kernel_us=1, output_columns=n
+    )
+    workload: engine.Workload = engine.Workload([sample], 0.0, 0.0, 1, 1, 1)
+    kernel: emission.KernelProgram = emission.KernelProgram(
+        "gemm", 2, [("relu", [0], None)]
+    )
+    return engine.Engine(target).compile(
+        [("gate", kernel, 0)], [workload], backend, dtype, "numerical", "aot", False
+    )
+
+
+@pytest.mark.parametrize("backend", ["cuda", "triton"])
+@pytest.mark.parametrize("limit", [None, 64])
+def test_register_ceiling_reaches_the_device_compiler(
+    tmp_path: Path, backend: str, limit: int | None
+) -> None:
+    # Register estimates choose the tile. The backend still controls
+    # allocation, so a caller-supplied ceiling must reach ptxas as well.
+    config: Record = {}
+    if limit is not None:
+        config = {
+            "catalogs": {"architectures": {"sm90": {"max_regs_per_thread_hw": limit}}}
+        }
+    with use_config(config):
+        target: ConstraintIR = compile_constraints("h100")
+        report: Record = _publish(
+            tmp_path,
+            rows=257,
+            width=521,
+            columns=65,
+            dtype="bf16",
+            backend=backend,
+            dispatch="static",
+            profile={"eager": True},
+        )
+    compiled: engine.Compilation = _live_gemm(target, backend, "bf16", 257, 521, 65)
+    (decision,) = compiled.decisions
+    schedule: Record = _fusion(report)["launches"][0]["schedule"]
+    assert schedule == decision.schedule
+    assert schedule["domain"].get("max_registers_per_thread") == limit
+    (companion,) = (tmp_path / "export").glob("_proofline_gpu*.py")
+    for launcher in (companion.read_text(encoding="utf-8"), compiled.source):
+        assert launcher
+        if limit is None:
+            assert "maxnreg" not in launcher
+        else:
+            option: str = (
+                f"maxnreg={limit}" if backend == "triton" else f"__maxnreg__({limit})"
+            )
+            assert option in launcher
 
 
 @pytest.mark.parametrize(("backend", "columns"), [("cuda", 65), ("triton", 16)])
@@ -173,6 +232,54 @@ def test_below_ptxas_register_floor_keeps_the_reference(
     assert "ABI minimum of 24 registers per thread" in issue
     assert not report["deployment"]["device_regions"]
     assert not report["deployment"]["companions"]
+
+
+@pytest.mark.parametrize(
+    ("backend", "kib", "threads", "expected"),
+    [
+        # Two 16x16 panels fill exactly 2 KiB; the third KiB is reserved.
+        ("triton", 3, 32, 1),
+        # CUDA uses eight thread rows. A 24x24 tile is a third candidate
+        # beyond the 8x8 and 16x16 cases; 32x32 needs 8 KiB plus reserve.
+        ("cuda", 6, 1024, 3),
+        ("cuda", 6, 128, 2),
+    ],
+)
+def test_static_and_live_enumerate_the_same_emitter_domain(
+    tmp_path: Path, backend: str, kib: int, threads: int, expected: int
+) -> None:
+
+    with use_config(
+        {
+            "catalogs": {
+                "devices": {"h100": {"smem_per_sm_kb": kib}},
+                "architectures": {"sm90": {"max_threads_per_cta": threads}},
+            }
+        }
+    ):
+        target: ConstraintIR = compile_constraints("h100")
+        report: Record = _publish(
+            tmp_path, backend=backend, dispatch="static", profile={"eager": True}
+        )
+    (launch,) = _fusion(report)["launches"]
+    schedule: Record = launch["schedule"]
+    assert schedule["domain"]["candidates"] == expected
+    assert schedule["domain"]["max_warps"] == threads // 32
+    compiled: engine.Compilation = _live_gemm(target, backend, "fp32", 256, 1024, 64)
+    (decision,) = compiled.decisions
+    assert decision.schedule == schedule
+    (variant,) = decision.variants
+    tile: Record = next(b for b in schedule["buckets"] if b["limit"] >= 256)
+    assert (variant.block, variant.warps) == (tile["block"], tile["warps"])
+    if backend == "triton":
+        assert (
+            variant.block,
+            schedule["columns"],
+            schedule["depth"],
+            schedule["stages"],
+        ) == (16, 16, 16, 1)
+    else:
+        assert variant.block in range(8, min(threads // 8, 24) + 1, 8)
 
 
 @pytest.mark.parametrize(("kib", "rows"), [(3, [16]), (4, [16, 32])])

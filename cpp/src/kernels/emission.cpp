@@ -368,6 +368,13 @@ validate_key(const std::string& key) {
 } // namespace
 
 std::string
+emit_dispatch_alias(const std::string& key, const std::string& owner) {
+    validate_key(key);
+    validate_key(owner);
+    return "dispatch_" + key + " = dispatch_" + owner + ".for_site('" + key + "')\n";
+}
+
+std::string
 emit_launcher(const KernelProgram& program, Backend backend, const std::string& key) {
     check_program(program);
     validate_key(key);

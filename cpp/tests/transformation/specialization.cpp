@@ -88,6 +88,27 @@ main() {
     assert(large_fused.variants.empty() && !large_fused.reason.empty());
     assert(*large_fused.baseline_us > *bare_plan.baseline_us);
 
+    // The launcher sees a left-shape dispatch key, but the workload can
+    // price several output widths sharing that key. Keep all their weights.
+    const Scenario narrow{{128, 4096}, 3., {}, {}, 96};
+    const Scenario square{{128, 4096}, 1., {}, {}, 4096};
+    const auto price = [&](std::span<const Scenario> samples) {
+        return *plan_specializations(fused_gemm, samples, zero_overhead, &h100).front().baseline_us;
+    };
+    const double small = price({&narrow, 1});
+    const double large = price({&square, 1});
+    assert(large == *large_fused.baseline_us && small < large);
+    assert(std::abs(price(std::array{narrow, square}) - (3 * small + large) / 4) < 1.e-9);
+
+    const Scenario fits{{8, 16, 4096}, 1., 10., 2., 96};
+    const Scenario exceeds{{8, 16, 4096}, 1., 10., 2., 1048576};
+    const auto sample = fits.launch_sample(true);
+    assert(sample && sample->m == 128 && sample->n == 96 && sample->k == 4096);
+    assert(!exceeds.launch_sample(true) && exceeds.launch_sample(false));
+    const auto shared_key =
+        plan_specializations(fused_gemm, std::array{fits, exceeds}, zero_overhead, &h100).front();
+    assert(shared_key.baseline_us == 10. && shared_key.expected_us == 6.);
+
     // Small launch-bound GEMM + epilogue (where fusing removes a full 10us launch) IS accepted.
     const std::array small_gemm_shape{Scenario{{16, 64}, 1.}};
     const Portfolio small_fused =

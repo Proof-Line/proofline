@@ -128,7 +128,8 @@ def lower(
     dtype: str,
 ) -> Lowered:
     constraints: ConstraintIR = compile_constraints(target)
-    dtype = constraints.canonical_format(dtype)
+    spelling: str = str(dtype)
+    dtype = constraints.canonical_format(spelling)
     if backend == "python":
         return Lowered(source, {}, [])
     if backend not in {"auto", "cuda", "triton"}:
@@ -159,7 +160,7 @@ def lower(
         example,
         target=constraints,
         backend=backend,
-        dtype=dtype,
+        dtype=spelling,
         semantics=semantics,
         mode=specialize,
         dynamic=dynamic,
@@ -203,6 +204,8 @@ def lower(
             "estimated_reference_us": plan.baseline_us,
             "estimated_dispatch_total_us": plan.expected_us,
         }
+        if (schedule := plan.schedule) is not None:
+            decision["schedule"] = schedule
         decisions.append(decision)
         if plan.reason:
             continue

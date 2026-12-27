@@ -1,4 +1,5 @@
 #include "proofline/transformation/specialization.hpp"
+#include "launch_schedule.hpp"
 #include "mode.hpp"
 
 #include <pybind11/pybind11.h>
@@ -12,11 +13,18 @@ bind_specialization(py::module_& m) {
     using namespace proofline::transformation;
     py::class_<Scenario>(m, "Scenario")
         .def(
-            py::init<InputShape, double, std::optional<double>, std::optional<double>>(),
+            py::init<
+                InputShape,
+                double,
+                std::optional<double>,
+                std::optional<double>,
+                std::size_t
+            >(),
             py::arg("shape"),
             py::arg("weight") = 1.,
             py::arg("reference_us") = py::none(),
-            py::arg("kernel_us") = py::none()
+            py::arg("kernel_us") = py::none(),
+            py::arg("output_columns") = 0
         );
     py::class_<Variant>(m, "Variant")
         .def_readonly("shape", &Variant::shape)
@@ -24,6 +32,17 @@ bind_specialization(py::module_& m) {
         .def_property_readonly("block", [](const Variant& v) { return v.guard.block; })
         .def_property_readonly("warps", [](const Variant& v) { return v.guard.warps; });
     py::class_<Portfolio>(m, "Portfolio")
+        .def_property_readonly(
+            "schedule",
+            [](const Portfolio& plan) -> py::object {
+                if (!plan.schedule)
+                    return py::none();
+                auto result = launch_schedule(plan.schedule->domain, plan.schedule->geometry);
+                if (!plan.schedule->adjustment.empty())
+                    result["adjustment"] = plan.schedule->adjustment;
+                return result;
+            }
+        )
         .def_readonly("variants", &Portfolio::variants)
         .def_readonly("excluded_shapes", &Portfolio::excluded_shapes)
         .def_readonly("baseline_us", &Portfolio::baseline_us)

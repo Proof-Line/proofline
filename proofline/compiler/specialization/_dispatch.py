@@ -10,6 +10,7 @@ import threading
 from collections import Counter, OrderedDict
 from collections.abc import Callable
 from contextlib import nullcontext
+from copy import copy as _pl_copy
 from functools import lru_cache
 from importlib import import_module
 from math import prod
@@ -207,6 +208,17 @@ class _Dispatch:
         self.excluded: frozenset[_Shape] = frozenset(excluded)
         self.hot_threshold: int = hot_threshold
         self.capacity: int = capacity
+        self._register(key)
+
+    def for_site(self, key: str) -> "_Dispatch":
+        # The launcher, immutable buckets and exclusions can travel together.
+        # Keep the mutable exact-shape table and all observations site-local.
+        site: _Dispatch = _pl_copy(self)
+        site.static = self.static.copy()
+        site._register(key)
+        return site
+
+    def _register(self, key: str) -> None:
         self.lock: threading.Lock = threading.Lock()
         self.pending: OrderedDict[_Shape, int] = OrderedDict()
         self.admitted: dict[_Shape, _Tile] = {}

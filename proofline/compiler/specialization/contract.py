@@ -77,6 +77,8 @@ class Site:
     shape_hint: tuple[int, ...] = ()
     replacement_prefix: str = ""
     guard: str = ""
+    # GEMM pricing uses the logical output width even for a transposed weight.
+    output_columns: int = 0
 
     @property
     def symbol(self) -> str:

@@ -1,9 +1,10 @@
 #pragma once
 
-#include "proofline/kernels/codegen.hpp"
+#include "proofline/transformation/launch_fit.hpp"
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -18,6 +19,11 @@ struct Scenario {
     double weight{1};
     std::optional<double> reference_us;
     std::optional<double> kernel_us;
+    // The logical N of a matrix product. A zero value keeps legacy left-only
+    // samples open. A shape observation prices a launch, never narrows its ABI.
+    std::size_t output_columns{};
+
+    [[nodiscard]] std::optional<LaunchSample> launch_sample(bool product) const;
 };
 
 enum class Specialize { Aot, Jit, Hybrid };
@@ -39,6 +45,12 @@ struct Variant {
     kernels::Guard guard;
 };
 
+struct LaunchSchedule {
+    LaunchSpace domain;
+    kernels::MatrixSchedule geometry;
+    std::string adjustment;
+};
+
 struct Portfolio {
     std::vector<Variant> variants;
     std::vector<InputShape> excluded_shapes;
@@ -48,6 +60,8 @@ struct Portfolio {
     std::size_t hot_threshold;
     bool adaptive;
     std::size_t max_variants;
+    // Occurrences can share the physical solution but have distinct dispatchers.
+    std::shared_ptr<const LaunchSchedule> schedule{};
 };
 
 // One portfolio per region, in request order. Each shape keys a mutually
@@ -59,6 +73,15 @@ struct Portfolio {
     std::span<const Scenario> scenarios,
     const DispatchPolicy& policy,
     const resources::ResourceProfile* target = nullptr
+);
+
+// Price the geometry selected by fit_launch against the same physical
+// snapshot. Standalone price-only clients can still pass a rate profile.
+[[nodiscard]] std::vector<Portfolio> plan_fitted_specializations(
+    std::span<const kernels::KernelSpec> kernels,
+    std::span<const Scenario> scenarios,
+    const DispatchPolicy& policy,
+    const machine::Target& target
 );
 
 } // namespace proofline::transformation

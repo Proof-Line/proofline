@@ -246,6 +246,10 @@ struct LaunchDomain {
     const std::string& launcher_key
 );
 
+// An identical fitted program and portfolio may reuse the emitted
+// configuration. The new site still owns its runtime admission state.
+[[nodiscard]] std::string emit_dispatch_alias(const std::string& key, const std::string& owner);
+
 [[nodiscard]] KernelArtifact emit_site(
     const KernelProgram& program,
     Backend backend,
