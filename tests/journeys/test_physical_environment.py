@@ -228,6 +228,43 @@ def test_one_live_trace_replays_storage_layouts_per_target_in_order() -> None:
     assert small["Q_fused_MB"] * 4 == original["Q_fused_MB"]
 
 
+def test_module_optimizer_uses_the_same_detached_domain_as_the_direct_query() -> None:
+    import torch
+
+    from examples.physical.model import Projection
+
+    overlay: Record = {
+        "catalogs": {
+            "architectures": {"sm90": {"max_smem_per_cta_kb": 16}},
+            "formats": {"fp32": {"aliases": ["local_float", "float32"]}},
+        }
+    }
+    ir: pl.ConstraintIR = pl.compile_constraints("h100", config=overlay)
+    with pl.use_config(
+        {"catalogs": {"formats": {"bf16": {"aliases": ["local_float"]}}}}
+    ):
+        report: Record = pl.optimize_module(
+            Projection().eval(),
+            (torch.randn(256, 1024), torch.randn(1024, 64)),
+            gpu=ir,
+            dtype="local_float",
+            depth="kernel",
+            emit_triton=True,
+        )
+        assert pl.format_spec("local_float") == pl.FORMATS["bf16"]
+    direct: Record = pl.solve_gemm_schedule(256, 64, 1024, device=ir, dtype="fp32")
+    (schedule,) = report["kernel_schedules"]
+    assert report["workload_identity"]["dtype_canonical"] == "fp32"
+    assert (
+        report["constraint_revision"]
+        == schedule["constraint_revision"]
+        == ir.revision()
+    )
+    assert schedule["n_feasible"] == direct["n_feasible"] > 0
+    assert schedule["rejection_histogram"] == direct["rejection_histogram"]
+    assert "expected_output_dtype = torch.float32" in report["triton_scaffold"]
+
+
 def test_corrupt_physical_input_fails_at_the_cli_boundary(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from torch import nn
 
     from proofline.export.api import SourcePlan
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -170,19 +171,14 @@ def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
         inp: Any
         with _suppress_faketensor_logs():
             prepared: SourcePlan | None = None
-            gpu: GPU
+            gpu: GPU | ConstraintIR
             model: nn.Module
             if exporting:
                 prepared = prepare_export(a, target.spec, target.inputs)
                 gpu, model, inp = prepared.device, prepared.model, prepared.example_inputs
             else:
                 inp = parse_input_spec(target.inputs, default_dtype=a.dtype)
-                if a.constraints is not None:
-                    from proofline.hardware.devices import DeviceSelection
-
-                    gpu = DeviceSelection.resolve(a.constraints).gpu
-                else:
-                    gpu = _parse_single_gpu_spec(a.gpu, command="proofline optimize")
+                gpu = a.constraints or _parse_single_gpu_spec(a.gpu, command="proofline optimize")
                 _, model = _instantiate_model(target.spec, meta_init=True)
             rep: dict[str, Any] = optimize_module(
                 model,
