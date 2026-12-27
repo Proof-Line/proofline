@@ -76,7 +76,7 @@ struct StepDemand {
     double t_compute_us{};
     std::array<double, 4> tier_t_us{};
     double t_span_us{};
-    double t_reduction_us{};
+    double t_reduction_us{}; // Serial reduction work, including pipeline prologue.
     double launches{1.0};
     double launch_base_us{1.0};
     double triton_wrapper_us{};
@@ -139,6 +139,14 @@ struct Comparison {
     double effective_min_gain{};
     DecisionAction action{DecisionAction::Reject};
 };
+
+// Persistent bytes per domain, including the inner caches which feed it.
+[[nodiscard]] std::vector<double>
+persistent_capacities(const resources::MemoryHierarchy& hierarchy);
+
+// Rank a physical step before constructing the winning program. Uses the
+// same forward model as predict(), without gradients or uncertainty.
+[[nodiscard]] double step_price_us(const CalibratedProfile& model, const StepDemand& step);
 
 // Construct a K-tier StepDemand directly from a unified MemoryHierarchy.
 // Applies conservative cumulative capacities, set-associative residency

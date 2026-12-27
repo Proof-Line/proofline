@@ -144,7 +144,6 @@ gemm_segment_ratio(
     const double b_a = std::max(d.b_a, 1e-12);
     const double b_b = std::max(d.b_b, 1e-12);
     const double b_c = std::max(d.b_c, 1e-12);
-    const double b_prod = std::sqrt(b_a * b_b * b_c);
     const double w_mul = mult * d.batch * d.m * d.n * d.k;
     const double L = m_domain + s_bytes;
     const bool materialized = backward || (d.output_materialized && !force_unmaterialized);
@@ -157,11 +156,12 @@ gemm_segment_ratio(
             const double f_seg = (2.0 * std::sqrt(2.0) / (b_x * std::sqrt(b_c))) * std::pow(L / 3.0, 1.5);
             return f_seg > 0. ? w_mul / f_seg : 0.;
         }
-        const double f_seg = (1.0 / b_prod) * std::pow(L / 3.0, 1.5);
+        const double f_seg = gemm_f_seg_exact(L, b_a, b_b, b_c);
         return f_seg > 0. ? w_mul / f_seg : 0.;
     }
 
     // Theorem 2.4: unmaterialized GEMM with nonlinear epilogue over K.
+    const double b_prod = std::sqrt(b_a * b_b * b_c);
     const double part_mult = d.aliased_ab ? 2.0 : 1.0;
     const double comp_mult = d.aliased_ab ? 4.0 : 1.0;
     const double f_part = part_mult * std::pow((m_domain + L) / 3.0, 1.5) / b_prod;
@@ -316,6 +316,13 @@ sdpa_active_counts(double n_q, double n_k, bool causal, bool bottom_right) noexc
         return {n_q * n_k - 0.5 * n_q * (n_q - 1.0), n_q, n_k};
     }
     return {0.5 * n_k * (n_k + 1.0), n_k, n_k};
+}
+
+double
+gemm_f_seg_exact(double L, double b_a, double b_b, double b_c) noexcept {
+    if (!(L > 0. && std::isfinite(L) && b_a > 0. && b_b > 0. && b_c > 0.))
+        return 0.;
+    return (1. / std::sqrt(b_a * b_b * b_c)) * std::pow(L / 3., 1.5);
 }
 
 double

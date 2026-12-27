@@ -170,6 +170,8 @@ struct Estimate {
 [[nodiscard]] SdpaActiveCounts
 sdpa_active_counts(double n_q, double n_k, bool causal, bool bottom_right = false) noexcept;
 
+// Materialized product with distinct inputs, for L bytes of accessible data.
+[[nodiscard]] double gemm_f_seg_exact(double L, double b_a, double b_b, double b_c) noexcept;
 [[nodiscard]] double sdpa_f_seg_exact(double L, double d_out, double d_eff_sq) noexcept;
 
 [[nodiscard]] double gemm_compulsory_fwd(const GemmDesc& desc) noexcept;

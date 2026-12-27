@@ -230,6 +230,7 @@ struct StepEval {
     std::array<double, kDim> d_theta{};
 };
 
+template <bool derivatives = true>
 StepEval
 eval_step(const CalibratedProfile& model, const StepDemand& st) {
     const double a_comp = std::exp(model.theta[0]);
@@ -247,6 +248,17 @@ eval_step(const CalibratedProfile& model, const StepDemand& st) {
 
     const std::array<double, 4> mem_terms{t_oc, t_l2, t_dr, t_ho};
     const double tm = lp_norm(mem_terms, model.p_mem);
+
+    const std::array<double, 3> body_terms{tc, tm, ts};
+    const double tb = lp_norm(body_terms, model.p_cm);
+    const double launch_scaled = a_launch * std::max(0.0, st.launches) * std::max(0.0, st.launch_base_us);
+    const double wrap = std::max(0.0, st.triton_wrapper_us);
+    const double red = std::max(0.0, st.t_reduction_us);
+
+    StepEval out;
+    out.us = tb + launch_scaled + wrap + red;
+    if constexpr (!derivatives)
+        return out;
 
     // Analytic derivatives d(tm)/d(theta_1), d(tm)/d(theta_2)
     double dtm_d1 = 0.0;
@@ -267,8 +279,6 @@ eval_step(const CalibratedProfile& model, const StepDemand& st) {
         }
     }
 
-    const std::array<double, 3> body_terms{tc, tm, ts};
-    const double tb = lp_norm(body_terms, model.p_cm);
     double w_c = 0.0, w_m = 0.0, w_s = 0.0;
     if (tb > 0.0) {
         if (model.p_cm >= 50.0) {
@@ -286,12 +296,6 @@ eval_step(const CalibratedProfile& model, const StepDemand& st) {
         }
     }
 
-    const double launch_scaled = a_launch * std::max(0.0, st.launches) * std::max(0.0, st.launch_base_us);
-    const double wrap = std::max(0.0, st.triton_wrapper_us);
-    const double red = std::max(0.0, st.t_reduction_us);
-
-    StepEval out;
-    out.us = tb + launch_scaled + wrap + red;
     out.d_theta[0] = tb * w_c;
     out.d_theta[1] = (tm > 0.0) ? (tb * w_m * (dtm_d1 / tm)) : 0.0;
     out.d_theta[2] = (tm > 0.0) ? (tb * w_m * (dtm_d2 / tm)) : 0.0;
@@ -716,38 +720,8 @@ classify(std::span<const Candidate> points) {
     return result;
 }
 
-StepDemand
-step_from_hierarchy(
-    const resources::MemoryHierarchy& hierarchy,
-    double t_compute_us,
-    double requested_bytes,
-    double step_working_set_bytes,
-    double program_working_set_bytes,
-    double active_units,
-    double launches,
-    double launch_base_us,
-    double k_steps,
-    double streams,
-    double grid_waves,
-    double hong_kung_outer_bytes,
-    double t_reduction_us,
-    double triton_wrapper_us,
-    LaunchRegime regime,
-    resources::CacheRegime cache_regime,
-    double kappa
-) {
-    StepDemand out;
-    out.t_compute_us = std::max(0.0, t_compute_us);
-    out.t_reduction_us = std::max(0.0, t_reduction_us);
-    out.launches = std::max(0.0, launches);
-    out.launch_base_us = std::max(0.0, launch_base_us);
-    out.triton_wrapper_us = std::max(0.0, triton_wrapper_us);
-    out.regime = regime;
-
-    if (hierarchy.empty() || requested_bytes <= 0.0) {
-        return out;
-    }
-
+std::vector<double>
+persistent_capacities(const resources::MemoryHierarchy& hierarchy) {
     // Compute persistent cumulative cache capacities (excluding non-persistent scratchpads
     // such as GPU SMEM/register files) so residency h_l reflects actual cross-launch capacity
     // while still respecting inclusive vs. non-inclusive multi-level cache hierarchies.
@@ -783,6 +757,47 @@ step_from_hierarchy(
         }
     }
 
+    return persistent_cap;
+}
+
+double
+step_price_us(const CalibratedProfile& model, const StepDemand& step) {
+    return eval_step<false>(model, step).us;
+}
+
+StepDemand
+step_from_hierarchy(
+    const resources::MemoryHierarchy& hierarchy,
+    double t_compute_us,
+    double requested_bytes,
+    double step_working_set_bytes,
+    double program_working_set_bytes,
+    double active_units,
+    double launches,
+    double launch_base_us,
+    double k_steps,
+    double streams,
+    double grid_waves,
+    double hong_kung_outer_bytes,
+    double t_reduction_us,
+    double triton_wrapper_us,
+    LaunchRegime regime,
+    resources::CacheRegime cache_regime,
+    double kappa
+) {
+    StepDemand out;
+    out.t_compute_us = std::max(0.0, t_compute_us);
+    out.t_reduction_us = std::max(0.0, t_reduction_us);
+    out.launches = std::max(0.0, launches);
+    out.launch_base_us = std::max(0.0, launch_base_us);
+    out.triton_wrapper_us = std::max(0.0, triton_wrapper_us);
+    out.regime = regime;
+
+    if (hierarchy.empty() || requested_bytes <= 0.0) {
+        return out;
+    }
+
+    const std::vector<double> persistent_cap = persistent_capacities(hierarchy);
     const double k_exp = (std::isfinite(kappa) && kappa > 0.0) ? kappa : 4.0;
     const auto hit_prob = [&](double ws, double cap) -> double {
         if (ws <= 0.0 || !std::isfinite(cap) || cap <= 0.0)
