@@ -60,7 +60,8 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
     _finite_pos(cfg.get("min_expected_speedup_x"), "config.min_expected_speedup_x")
     _finite_pos(cfg.get("min_remaining_headroom_x"), "config.min_remaining_headroom_x")
     if cfg.get("memory_budget_mb") is not None:
-        _finite_pos(cfg.get("memory_budget_mb"), "config.memory_budget_mb")
+        validate_budget = _finite_nonneg if cfg.get("eval_mode", True) else _finite_pos
+        validate_budget(cfg.get("memory_budget_mb"), "config.memory_budget_mb")
     if not isinstance(data.get("history"), list) or any(not isinstance(h_it, dict) for h_it in data["history"]):
         raise ValueError(f"Corrupted OptimizationSession file (invalid history): {p}")
     if "failure_blacklist" not in data or data["failure_blacklist"] is None:

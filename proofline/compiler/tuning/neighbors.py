@@ -26,6 +26,8 @@ from proofline.compiler.tuning.search import (
     _row_choices,
     _row_config,
     _safe_stability_dtype,
+    _workspace_ceiling,
+    _workspace_fields,
     schedule_coordinates,
 )
 from proofline.discovery.alg_discover import check_algebraic_stability
@@ -47,7 +49,7 @@ def _schedule_moves(
     precision: str = seed.get("dtype") or dtype
     schedule: dict[str, Any]
     if family == "reduction" and triton:
-        for index, row in enumerate(_row_choices(shape, device, precision, budget)):
+        for index, row in enumerate(_row_choices(shape, device, precision, budget, seed)):
             yield f"panel{index}", _row_config(seed, row)
         return
     if family in ("gemm", "fused_mlp"):
@@ -67,6 +69,7 @@ def _schedule_moves(
             allow_split_k=_allows_split_k(family, seed, shape),
             epilogue_ops=shape.get("epilogue_ops") or (["silu"] if family == "fused_mlp" else []),
             max_regs_per_thread=budget,
+            max_workspace_bytes=_workspace_ceiling(shape, seed),
             top_k=policy.autotune_limit,
         )
     elif family == "attention":
@@ -79,6 +82,7 @@ def _schedule_moves(
             budget,
             seed["backend"],
             policy.autotune_limit,
+            max_workspace_bytes=_workspace_ceiling(shape, seed),
         )
     elif family == "moe":
         from proofline.scheduling.moe import solve_moe_grouped_gemm_schedule
@@ -114,6 +118,7 @@ def _schedule_moves(
             else "any",
             device=device,
             max_regs_per_thread=budget,
+            max_workspace_bytes=_workspace_ceiling(shape, seed),
             top_k=policy.autotune_limit,
         )
     for index, row in enumerate(
@@ -141,6 +146,10 @@ def _moves(
     split: bool = _allows_split_k(family, seed, shape) or (
         family == "attention" and seed["backend"] == "triton"
     )
+    if family == "attention" and "persistent" in seed:
+        # Legacy sessions carried a stand-alone flag. Actual paired attention
+        # ownership is represented by schedule_order and the associated tile.
+        seed = {key: value for key, value in seed.items() if key != "persistent"}
     if matrix and not split and int(seed.get("split_k") or 1) > 1:
         # Keep a legacy trial intact while projecting its descendants onto
         # the currently implemented emitter family.
@@ -180,8 +189,10 @@ def _moves(
         ),
     )
     for knob, value, reset in moves:
-        if knob == tuning.Parameter.PERSISTENT and seed["backend"] == "cuda":
-            # The scalar strip assigns exactly one CTA to each output tile.
+        if knob == tuning.Parameter.PERSISTENT and (
+            seed["backend"] == "cuda" or family == "attention"
+        ):
+            # Neither the scalar CUDA strip nor attention has this switch.
             continue
         if family == "reduction" and knob not in (
             tuning.Parameter.REGISTERS,
@@ -284,10 +295,15 @@ def merge_configs(
         merged[split_k] = splits
     if "max_regs_per_thread" in merged:
         merged["max_regs_per_thread"] = regs
-    if persistent or "persistent" in left or "persistent" in right:
+    if family == "attention":
+        merged.pop("persistent", None)
+    elif persistent or "persistent" in left or "persistent" in right:
         merged["persistent"] = persistent
     if fast_math or "fast_math_sfu" in left or "fast_math_sfu" in right:
         merged["fast_math_sfu"] = fast_math
+    workspace: int | None = _workspace_ceiling(ancestor, left, right)
+    if workspace is not None:
+        merged["max_workspace_bytes"] = workspace
     merged["strategy"] = "pareto_three_way_merge"
     if family == "reduction":
         # Pick an entire owner's geometry instead of merging dependent axes
@@ -380,6 +396,7 @@ def _materialize_candidate(
         "launch_mode": str(cfg.get("launch_mode") or lp["recommended_regime"]),
         "predicted_wall_us": round(pred_wall, 4),
         "smem_kb": smem_kb,
+        **_workspace_fields(sc, spec, cfg),
         "regs_per_thread": regs,
         "requested_max_regs": sc["requested_max_regs"],
         "maxnreg": sc["maxnreg"],

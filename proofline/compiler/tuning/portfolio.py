@@ -31,6 +31,7 @@ from proofline.compiler.tuning.search import (
     _resolve_spec,
     _safe_stability_dtype,
     _step_down_reg_cliff,
+    _workspace_fields,
     schedule_coordinates,
 )
 from proofline.config import effective_settings, use_config
@@ -187,6 +188,7 @@ def _family_offer(
         "launch_mode": launch,
         "predicted_wall_us": round(wall, 4),
         "smem_kb": schedule["shared_bytes"] / 1024,
+        **_workspace_fields(scaffold, spec, config),
         "regs_per_thread": schedule["est_regs_per_thread"],
         "stability": check_algebraic_stability("direct", _safe_stability_dtype(dtype)),
         "ast_valid": bool(scaffold["static_audit"]["ast_syntax_valid"]),
@@ -475,6 +477,7 @@ def _portfolio(
                     "launch_mode": p_launch,
                     "predicted_wall_us": round(p_wall, 4),
                     "smem_kb": p_smem,
+                    **_workspace_fields(sc_p, spec_clean, rec_ov),
                     "regs_per_thread": p_regs,
                     "stability": {
                         **check_algebraic_stability("direct", _safe_stability_dtype(rec_dtype)),

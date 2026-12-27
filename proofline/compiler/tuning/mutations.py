@@ -25,6 +25,8 @@ from proofline.compiler.tuning.search import (
     _resolve_spec,
     _row_choices,
     _row_config,
+    _workspace_ceiling,
+    _workspace_fields,
 )
 from proofline.config import effective_settings, use_config
 from proofline.hardware.constraints import ConstraintIR, host_configuration
@@ -97,6 +99,7 @@ def _bound_row(
         dtype=cfg.get("dtype") or dtype,
         device=dev,
         max_regs_per_thread=_register_budget(cfg),
+        max_workspace_bytes=_workspace_ceiling(spec, cfg),
         coordinates=coordinates,
     )
     if current is None or cfg.get("regime", current["regime"]) != current["regime"]:
@@ -167,7 +170,7 @@ def _row_feedback(
     # second dispatch. Compare admitted choices rather than doubling split_k.
     wave: bool = not parity and Action.SPLIT in actions
     if wave or decision.deterministic_reduction or budget < original_budget:
-        choices: list[dict[str, Any]] = _row_choices(spec, dev, precision, budget)
+        choices: list[dict[str, Any]] = _row_choices(spec, dev, precision, budget, cfg)
         selected: dict[str, Any] | None = None
         if decision.deterministic_reduction:
             selected = next((row for row in choices if row["split_row"] == 1), None)
@@ -225,6 +228,7 @@ def prepare_mutation(
     fam: str = str(spec.get("family", options["family"])).strip().lower()
 
     row_trial: bool = mode == "family" and fam == "reduction"
+    eager: bool = mode == "family" and cur_cfg.get("backend") == "pytorch_eager"
     current: dict[str, Any] | None = None
     chain: int = int(
         spec.get("recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"]))
@@ -267,7 +271,8 @@ def prepare_mutation(
             decision, it, cur_cfg, current, spec, dev, dtype
         )
 
-    for step in () if row_trial else decision.steps:
+    # The eager observation is calibration data, not a Triton template.
+    for step in () if row_trial or eager else decision.steps:
         action: Action = step.action
         if action in (Action.NUMERICS, Action.LOCATE):
             mutated_cfg.update(fp32_accum=True, allow_tf32=False)
@@ -283,7 +288,7 @@ def prepare_mutation(
         elif action == Action.LAUNCH:
             rec_mode: str = it["launch_plan"]["recommended_regime"]
             mutated_cfg["launch_mode"] = rec_mode
-            if decision.persistent:
+            if decision.persistent and fam != "attention":
                 mutated_cfg["persistent"] = True
             applied_changes.append(f"upgraded launch_mode {cur_launch} -> {rec_mode}")
         elif action in (Action.COMPILED_SPILL, Action.LOCAL_SPILL):
@@ -345,7 +350,7 @@ def prepare_mutation(
         "code": None,
     }
 
-    if row_trial and current is None:
+    if eager or (row_trial and current is None):
         if cur_cfg.get("backend", "triton") == "triton":
             res.update(status="unplaced", reason="The recorded row is outside the executable domain.")
         return Mutation(decision, res)
@@ -399,6 +404,7 @@ def prepare_mutation(
             )
             return Mutation(decision, res)
         bs_m: dict[str, Any] = sc_m["schedule_summary"]
+        res.update(_workspace_fields(sc_m, spec, mutated_cfg))
         lp_m: dict[str, Any] = sc_m["launch_plan"]
         if row_trial:
             mutated_cfg = _row_config(mutated_cfg, bs_m)

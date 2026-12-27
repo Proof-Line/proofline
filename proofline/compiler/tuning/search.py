@@ -19,6 +19,7 @@ from proofline.config import (
 )
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, DeviceSelection
+from proofline.scheduling.defaults import workspace_budget
 
 AUTOOPT_MODES: tuple[str, ...] = ("family", "einsum", "egraph", "semiring")
 
@@ -26,6 +27,7 @@ AUTOOPT_MODES: tuple[str, ...] = ("family", "einsum", "egraph", "semiring")
 _SCAFFOLD_KWARGS: frozenset[str] = frozenset(
     {
         "static_shapes",
+        "max_workspace_bytes",
         "m",
         "n",
         "k",
@@ -158,6 +160,8 @@ def _resolve_spec(spec: Mapping[str, Any], *, legacy: bool = False) -> dict[str,
         family: str = (
             str(result.setdefault("family", defaults["family"])).strip().lower()
         )
+        if "max_workspace_bytes" in result:
+            result["max_workspace_bytes"] = workspace_budget(result["max_workspace_bytes"])
         counts = result.get("routing_counts")
         if family == "moe" and counts is not None and not isinstance(counts, (str, bytes)):
             result["routing_counts"] = list(counts)
@@ -205,6 +209,7 @@ _CONFIG_SIG_KEYS: tuple[str, ...] = (
     "backend",
     "launch_mode",
     "max_regs_per_thread",
+    "max_workspace_bytes",
     *SCHEDULE_COORDINATES,
     "persistent",
     "warp_specialized",
@@ -241,6 +246,7 @@ def _row_config(
         "backend",
         "launch_mode",
         "max_regs_per_thread",
+        "max_workspace_bytes",
         "dtype",
         "recipe_id",
         "quant_mode",
@@ -253,13 +259,30 @@ def _row_config(
     }
 
 
+def _workspace_ceiling(*sources: Mapping[str, Any]) -> int | None:
+    """A local trial may tighten the pinned experiment, never relax it."""
+    caps: list[int] = [
+        cap for source in sources
+        if (cap := workspace_budget(source.get("max_workspace_bytes"))) is not None
+    ]
+    return min(caps, default=None)
+
+
+def _workspace_fields(scaffold: Mapping[str, Any], spec: Mapping[str, Any], cfg: Mapping[str, Any]) -> dict[str, Any]:
+    resources: Mapping[str, Any] = scaffold.get("override_resources", scaffold["schedule_summary"])
+    return {
+        "max_workspace_bytes": _workspace_ceiling(spec, cfg),
+        "workspace_bytes": resources.get("workspace_bytes"),
+    }
+
+
 def _allowed_row_team(row: Mapping[str, Any]) -> bool:
     policy: Tuning = TUNING["default"]
     return policy.warps == "derive" or row["num_warps"] in policy.warps
 
 
 def _row_choices(
-    spec: Mapping[str, Any], dev: GPU, dtype: str, budget: int
+    spec: Mapping[str, Any], dev: GPU, dtype: str, budget: int, controls: Mapping[str, Any]
 ) -> list[dict[str, Any]]:
     """Include the best of each executable ownership regime, even at top_k=1."""
     from proofline.scheduling.reduction import solve_fused_reduction_schedule
@@ -292,6 +315,7 @@ def _row_choices(
             device=dev,
             lowering="triton",
             max_regs_per_thread=budget,
+            max_workspace_bytes=_workspace_ceiling(spec, controls),
             top_k=policy.autotune_limit,
         )
     choices: list[dict[str, Any]] = list(report["top_candidates"])

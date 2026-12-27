@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
+from proofline.compiler.tuning.search import _workspace_ceiling
 from proofline.config import effective_settings
 from proofline.hardware.devices import GPU
 
@@ -139,6 +140,8 @@ def _synthesize_scaffold_with_overrides(
     backend = options["backend"] if backend is None else backend
     if max_regs_per_thread is None and config_overrides:
         max_regs_per_thread = config_overrides.get("max_regs_per_thread")
+    if config_overrides and "max_workspace_bytes" in config_overrides:
+        shape_kw["max_workspace_bytes"] = _workspace_ceiling(shape_kw, config_overrides)
     try:
         sc = synthesize_kernel_scaffold(
             family,

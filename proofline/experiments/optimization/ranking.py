@@ -21,6 +21,7 @@ from proofline.experiments.optimization.memory import (
 from proofline.experiments.optimization.policy import option
 from proofline.experiments.optimization.residuals import OnlineResidualCalibrator
 from proofline.experiments.optimization.runtime import (
+    _finite_nonneg,
     _finite_pos,
     _normalize_bound_label,
     _resolve_gpu_device,
@@ -139,7 +140,7 @@ def rank_candidates(
     max_regs_per_thread = _strict_int(max_regs_per_thread, "max_regs_per_thread", min_val=1, max_val=255)
     min_sp = _finite_pos(min_expected_speedup_x, "min_expected_speedup_x")
     if memory_budget_mb is not None:
-        memory_budget_mb = _finite_pos(memory_budget_mb, "memory_budget_mb")
+        memory_budget_mb = _finite_nonneg(memory_budget_mb, "memory_budget_mb")
     ratios: Mapping[str, Any] = settings("workload_match")
     _parse_dtype(dtype)
     gpu_obj = _resolve_gpu_device(device_spec)
@@ -271,7 +272,7 @@ def rank_candidates(
         cand_mem_budget: float | None
         raw_cand_mem = raw_cand.get("memory_budget_mb")
         if raw_cand_mem is not None:
-            raw_cand_mem = _finite_pos(raw_cand_mem, f"candidates[{cid}].memory_budget_mb")
+            raw_cand_mem = _finite_nonneg(raw_cand_mem, f"candidates[{cid}].memory_budget_mb")
             cand_mem_budget = min(memory_budget_mb, raw_cand_mem) if memory_budget_mb is not None else raw_cand_mem
         else:
             cand_mem_budget = memory_budget_mb

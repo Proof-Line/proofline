@@ -591,6 +591,8 @@ class OperatorOptSession:
                     "regs_per_thread": int(mut.get("regs_per_thread", cand.get("regs_per_thread", 64))),
                     "requested_max_regs": mut.get("requested_max_regs", cand.get("requested_max_regs")),
                     "maxnreg": mut.get("maxnreg", cand.get("maxnreg")),
+                    "max_workspace_bytes": mut.get("max_workspace_bytes", cand.get("max_workspace_bytes")),
+                    "workspace_bytes": mut.get("workspace_bytes", cand.get("workspace_bytes")),
                     "stability": check_algebraic_stability(
                         "direct",
                         _safe_stability_dtype(mut["mutated_config"].get("dtype") or state["dtype"]),

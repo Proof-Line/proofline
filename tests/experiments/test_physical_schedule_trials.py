@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +14,10 @@ from proofline import (
     prune_and_rank_candidates,
     use_config,
 )
-from proofline.experiments.optimization.schedules import _extract_schedule_ws_mb
+from proofline.experiments.optimization.schedules import (
+    _extract_schedule_ws_mb,
+    _workspace_limit,
+)
 
 Record = dict[str, Any]
 _SLOW: Path = Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
@@ -144,6 +148,12 @@ def test_masked_deep_and_high_split_trials_pay_for_their_complete_storage() -> N
         ir, "triton_config", {**problem, "K": 4096}, {**config, "SPLIT_K": 65}, limit=size
     )
     assert split["feasible"] and split["metrics"]["workspace_bytes"] == size
+    tight: Record = _offer(
+        ir, "triton_config", {**problem, "K": 4096}, {**config, "SPLIT_K": 65}, limit=size - 1
+    )
+    assert tight["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
+    assert tight["metrics"]["workspace_limit_bytes"] == size - 1
+    assert tight["metrics"]["workspace_bytes"] == size
 
 
 @pytest.mark.parametrize(
@@ -233,3 +243,101 @@ def test_explicit_schedule_policy_keeps_its_team_restriction() -> None:
             },
         )
     assert row["prune_reason"] == "PRUNED_UNMATCHED_OR_INFEASIBLE_CONFIG"
+
+
+@pytest.mark.parametrize("size", [5, 64, 160, 249, 119537, 1 << 40])
+def test_decimal_workspace_integer_boundary(size: int) -> None:
+    mb: float = size / 1e6
+    assert _workspace_limit(math.nextafter(mb, 0), {}) == size - 1
+    assert _workspace_limit(mb, {}) == size
+    assert _workspace_limit(math.nextafter(mb, math.inf), {}) == size
+    assert _workspace_limit(mb, {"max_workspace_bytes": 0}) == 0
+
+
+def test_reselection_intersects_global_candidate_and_exact_byte_allowances() -> None:
+    target: ConstraintIR = compile_constraints("h100", config=_SLOW)
+    problem: Record = {"num_rows": 4, "hidden_dim": 16384, "op_kind": "rmsnorm"}
+    candidates: list[Record] = [
+        {
+            "id": name,
+            "kind": "reduction",
+            "problem": problem,
+            "standalone_kernel": True,
+            "memory_budget_mb": mb,
+            "config": {"lowering": "triton", **pins},
+        }
+        for name, mb, pins in [
+            ("global", 1.0, {"max_workspace_bytes": 1024}),
+            ("local", math.nextafter(64 / 1e6, 0), {}),
+            ("integer", 1.0, {"max_workspace_bytes": 48}),
+            ("zero", 0.0, {}),
+            ("pinned", 1.0, {"split_row": 10}),
+        ]
+    ]
+    with use_config({"defaults": {"optimization_tiles": {"selector_pool_size": 1}}}):
+        report: Record = prune_and_rank_candidates(
+            {"T_stage_fwd_us": 100.0},
+            candidates,
+            gpu=target,
+            dtype="bf16",
+            memory_budget_mb=64 / 1e6,
+            top_k=10,
+        )
+        keep: dict[str, Record] = {row["id"]: row for row in report["kept"]}
+        assert keep["global"]["est_latency_us"] == 2.706
+        for name, maximum, owners, allocated in [
+            ("global", 64, 4, 64),
+            ("local", 63, 3, 48),
+            ("integer", 48, 3, 48),
+            ("zero", 0, 1, 0),
+        ]:
+            metrics: Record = keep[name]["metrics"]
+            assert (
+                metrics["max_workspace_bytes"],
+                metrics["split_row"],
+                metrics["workspace_bytes"],
+            ) == (maximum, owners, allocated)
+        (rejected,) = report["pruned"]
+        assert rejected["id"] == "pinned"
+        assert rejected["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
+        assert rejected["metrics"]["split_row"] == 10
+        assert rejected["metrics"]["workspace_bytes"] == 160
+        assert report["constraint_revision"] == target.revision()
+
+
+@pytest.mark.parametrize(
+    ("kind", "problem", "axis", "unit", "open_split"),
+    [
+        ("gemm", {"M": 64, "N": 128, "K": 65536}, "split_k", 32768, 4),
+        (
+            "attention",
+            {
+                "q_len": 1,
+                "kv_len": 32768,
+                "head_dim": 128,
+                "num_q_heads": 1,
+                "num_kv_heads": 1,
+                "causal": False,
+            },
+            "split_kv",
+            516,
+            8,
+        ),
+    ],
+)
+def test_solver_owns_budget_not_displayed_shortlist(
+    kind: str, problem: Record, axis: str, unit: int, open_split: int
+) -> None:
+    target: ConstraintIR = compile_constraints("h100")
+    cfg: Record = {"backend": "triton"}
+    with use_config({"defaults": {"optimization_tiles": {"selector_pool_size": 1}}}):
+        for size, owners in [(None, open_split), (3 * unit, 3), (3 * unit - 1, 2), (0, 1)]:
+            trial: Record = _offer(target, kind, problem, cfg, limit=size)
+            assert trial["feasible"], trial
+            metrics: Record = trial["metrics"]
+            assert metrics[axis] == owners and metrics["workspace_bytes"] == (
+                unit * owners if owners > 1 else 0
+            )
+        fixed: Record = _offer(target, kind, problem, {**cfg, axis: 3}, limit=3 * unit - 1)
+        assert fixed["prune_reason"] == "PRUNED_EXCEEDS_MEMORY_BUDGET"
+        assert fixed["metrics"][axis] == 3 and fixed["metrics"]["workspace_bytes"] == 3 * unit

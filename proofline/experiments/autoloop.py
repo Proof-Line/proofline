@@ -66,6 +66,7 @@ from proofline.experiments.optimization.residuals import (
     calibrate_for_autoloop as calibrate_for_autoloop,
 )
 from proofline.experiments.optimization.runtime import (
+    _finite_nonneg,
     _finite_pos,
     _resolve_gpu_device,
     _sanitize_json,
@@ -197,7 +198,8 @@ class OptimizationSession(SessionStore):
         min_sp = _finite_pos(min_expected_speedup_x, "min_expected_speedup_x")
         min_hr = _finite_pos(min_remaining_headroom_x, "min_remaining_headroom_x")
         if memory_budget_mb is not None:
-            memory_budget_mb = _finite_pos(memory_budget_mb, "memory_budget_mb")
+            validate_budget = _finite_nonneg if eval_mode else _finite_pos
+            memory_budget_mb = validate_budget(memory_budget_mb, "memory_budget_mb")
 
         # Planning can retrace a canonical graph even after the initial trace
         # succeeds. Publish the baseline estimates and plan as one unit.
