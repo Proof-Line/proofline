@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from proofline.source import compile_files
+from proofline.source import Backend, compile_files
 
 Record = dict[str, Any]
 
@@ -26,7 +26,9 @@ class Feed(nn.Module):
 """
 
 
-def _plan(path: Path, body: str, budget: int = 0) -> Record:
+def _plan(
+    path: Path, body: str, budget: int = 0, *, backend: Backend = "auto"
+) -> Record:
     source: Path = path / "model.py"
     source.write_text(_MODEL.format(body=body), encoding="utf-8")
     report: Record = compile_files(
@@ -35,6 +37,7 @@ def _plan(path: Path, body: str, budget: int = 0) -> Record:
         entry="Feed",
         inputs={"x": [53, 17]},
         inference=True,
+        backend=backend,
         semantics="numerical",
         memory_budget=budget,
     )
@@ -85,10 +88,22 @@ def test_partial_fusion_keeps_the_projection_boundary(
     assert 0 < memory["peak_bytes"] == selected["peak_bytes"] < 53 * 47 * 4
     assert memory["priced_regions"] == 1 and memory["unpriced_regions"] == 0
 
-    # With one bridge tensor available, the joint plan can consume the
-    # pointwise activation in a GEMM tile and retire the full stream quote.
+    # One bridge tensor leaves room for a streamed library implementation.
+    # Apply the budget to the whole region, including Python bindings.
     bridge: int = 53 * 47 * 4
-    tiled: Record = _plan(tmp_path, body, budget=bridge)
+    automatic: Record = _plan(tmp_path, body, budget=bridge)
+    assert not automatic["device_regions"]
+    assert automatic["memory"]["feasible"]
+    assert 0 < automatic["memory"]["peak_bytes"] <= bridge
+    (installed,) = [
+        row for row in automatic["decisions"] if row["selected"] != "original"
+    ]
+    assert installed["rule"] == "row_stream"
+    assert installed["selected"].startswith("rows_")
+
+    # An explicit device provider can consume the activation in a GEMM
+    # tile and retire the full stream quote.
+    tiled: Record = _plan(tmp_path, body, budget=bridge, backend="triton")
     assert tiled["device_regions"]
     assert tiled["memory"]["feasible"]
     assert tiled["memory"]["peak_bytes"] == bridge

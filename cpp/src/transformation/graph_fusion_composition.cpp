@@ -40,9 +40,25 @@ projection_cost(const Pricing& pricing, const Options& options, const Projection
 // the producer writes it and while the tile reads it. Both individual
 // prices exclude the interface tensor; account for this edge once.
 std::optional<Cost>
-packed_tile(const machine::ProjectionCost& producers, const std::optional<Cost>& tile) {
+packed_tile(
+    const machine::ProjectionCost& producers,
+    const std::optional<Cost>& tile,
+    const Candidate& candidate
+) {
     if (!tile || !tile->work)
         return {};
+    if (candidate.strategy == Strategy::PackLibraryGemm) {
+        // The gate overlaps its one-channel output with the packed input.
+        // Once it returns, the framework product can reuse the released
+        // pack; its workspace and the gate's output are in the suffix peak.
+        Cost prefix = producers.packed;
+        if (prefix.peak_bytes) {
+            const double gate = producers.activation_bytes / candidate.pack->projections.size();
+            *prefix.peak_bytes = producers.activation_bytes
+                                 + std::max(*prefix.peak_bytes, prefix.retained_bytes + gate);
+        }
+        return machine::sequence(std::move(prefix), *tile);
+    }
     Cost composed = machine::sequence(producers.packed, *tile);
     if (composed.peak_bytes)
         *composed.peak_bytes += producers.activation_bytes;
@@ -247,7 +263,7 @@ by_invocation(
             auto quote = multi ? pricing.emitted(candidate.launches.front(), choice.outputs)
                                : pricing.mixed(candidate);
             if (candidate.pack)
-                quote = producers ? packed_tile(*producers, quote) : std::nullopt;
+                quote = producers ? packed_tile(*producers, quote, candidate) : std::nullopt;
             check_storage(candidate, choice, terms, pricing, limit);
             alternatives[i].add(quote, visit);
         }
@@ -283,7 +299,7 @@ price_projection_pack(
             continue;
         if (candidate.pack) {
             if (producers)
-                candidate.cost = packed_tile(*producers, candidate.cost);
+                candidate.cost = packed_tile(*producers, candidate.cost, candidate);
             else if (state && candidate.cost) {
                 const Cost& tile = *candidate.cost;
                 candidate.cost = Cost{
@@ -336,6 +352,10 @@ BindingStorage::peaks(const Choice& choice, const Options& options) const {
             auto temporary = cost ? cost->peak_bytes : std::nullopt;
             if (temporary)
                 *temporary += candidate.cost->retained_bytes - cost->retained_bytes;
+            // A packed activation is internal to the outlined invocation.
+            // Source locals can extend its output, not shorten its peak.
+            if (candidate.pack && temporary && candidate.cost->peak_bytes)
+                temporary = std::max(*temporary, *candidate.cost->peak_bytes);
             peaks.alternatives.push_back(temporary);
         }
         return peaks;

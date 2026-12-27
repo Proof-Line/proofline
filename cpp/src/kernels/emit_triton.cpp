@@ -289,7 +289,16 @@ elementwise(
     launch.dynamic_stream = body == RowBody::Dynamic;
     if (kernel.family == KernelFamily::Pointwise) {
         const std::string size = mapped ? std::to_string(addressing.elements) : "size";
-        if (!mapped) {
+        if (addressing.panels() > 1) {
+            const auto panels = std::to_string(addressing.panels());
+            launch.parameters = ", size, width";
+            launch.setup = "    size: int = args[0].numel() // "
+                           + panels
+                           + "\n"
+                             "    width: int = args[0].shape[-1] // "
+                           + panels
+                           + "\n";
+        } else if (!mapped) {
             launch.parameters = ", size";
             launch.setup = "    size: int = args[0].numel()\n";
         }
@@ -298,6 +307,13 @@ elementwise(
             "        mask = offsets < "
             + size
             + "\n";
+        if (addressing.panels() > 1) {
+            // Divide once per output lane, not once per input. The packed
+            // allocation already passed the signed element-count guard.
+            launch.body += "        panel = offsets + (offsets.to(tl.int32) // width) * ("
+                           + std::to_string(addressing.panels() - 1)
+                           + " * width)\n";
+        }
         if (!tiles.empty())
             launch.setup += "    block, warps = " + launch_tile(tiles, size) + "\n";
         launch.setup += "    grid: tuple[int] = (triton.cdiv(" + size + ", block),)\n";
@@ -323,7 +339,9 @@ elementwise(
                                         : "args[0].numel() // " + width;
         launch.setup += "    grid: tuple[int] = (" + rows + ",)\n";
     }
-    if (!addressing.strides.empty())
+    if (addressing.panels() > 1)
+        launch.allocation = "args[0].new_empty((*args[0].shape[:-1], width))";
+    else if (!addressing.strides.empty())
         launch.allocation =
             "args[0].new_empty_strided(" + addressing.shape + ", " + addressing.strides + ")";
     else if (mapped)
@@ -344,7 +362,9 @@ elementwise(
         std::string address = "offsets";
         // Broadcast axes surround one contiguous run of varying dimensions.
         // Divide out repetitions of each scalar, then wrap at the operand size.
-        if (addressing.mapped(i))
+        if (addressing.panels() > 1)
+            address = "panel + " + index + " * width";
+        else if (addressing.mapped(i))
             address = addressing.offset(i, Backend::Triton, "offsets");
         else if (std::ranges::find(kernel.broadcast_inputs, i) != kernel.broadcast_inputs.end())
             address = "((offsets // span_" + index + ") % n_" + index + ")";
@@ -362,7 +382,7 @@ elementwise(
         launch.body += "        "
                        + slot(i)
                        + " = tl.load(x"
-                       + index
+                       + (addressing.panels() > 1 ? "0" : index)
                        + " + "
                        + address
                        + ", mask=mask, other=0.0)\n";
@@ -727,7 +747,9 @@ generate(
                                     tiles
                                 );
     const std::size_t inputs =
-        kernel.input_count + (prefix && !packed ? prefix->input_count - 1 : 0);
+        addressing.panels() > 1
+            ? 1
+            : kernel.input_count + (prefix && !packed ? prefix->input_count - 1 : 0);
     std::string source;
     const bool dynamic_k = kernel.family == KernelFamily::Gemm
                            && !product.k
@@ -739,16 +761,19 @@ generate(
         source += "x" + std::to_string(i) + ", ";
     // Specialize the tiled product on the reduction dimension of the weight.
     // Its tile count stays a Python integer in the Triton interpreter, too.
-    source += "out"
-              + launch.parameters
-              + (!product.k && (form == TritonForm::TiledGemm || packed) ? ": tl.constexpr" : "")
-              + (layout ? ", LAYOUT: tl.constexpr" : "")
-              + ", BLOCK: tl.constexpr"
-              + (launch.dynamic_stream ? ", STREAM: tl.constexpr" : "")
-              + "):\n"
-                "        simulate_bf16: tl.constexpr = _triton_interpret and out.dtype.element_ty "
-                "== tl.bfloat16\n"
-              + launch.body;
+    source +=
+        "out"
+        + launch.parameters
+        + (addressing.panels() > 1 || (!product.k && (form == TritonForm::TiledGemm || packed))
+               ? ": tl.constexpr"
+               : "")
+        + (layout ? ", LAYOUT: tl.constexpr" : "")
+        + ", BLOCK: tl.constexpr"
+        + (launch.dynamic_stream ? ", STREAM: tl.constexpr" : "")
+        + "):\n"
+          "        simulate_bf16: tl.constexpr = _triton_interpret and out.dtype.element_ty "
+          "== tl.bfloat16\n"
+        + launch.body;
     source = triton_definition(std::move(source), mode, key);
     if (mode == LaunchMode::Legacy)
         source.insert(0, legacy_imports);

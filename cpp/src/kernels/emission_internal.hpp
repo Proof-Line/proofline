@@ -29,6 +29,10 @@ struct InputMap {
     };
 
     std::vector<Axis> broadcast{};
+
+    // One dense [..., P*K] projection supplies P logical [..., K]
+    // inputs to a pointwise program. Width remains a runtime shape fact.
+    std::size_t packed_panels{1};
 };
 
 [[nodiscard]] inline std::string
@@ -50,6 +54,11 @@ struct Addressing {
     std::vector<std::pair<std::string, std::string>> broadcast_parameters;
 
     explicit Addressing(std::span<const InputMap> inputs, const InputMap& result = {});
+
+    [[nodiscard]] std::size_t
+    panels() const {
+        return ports.empty() ? 1 : ports.front().packed_panels;
+    }
 
     [[nodiscard]] bool
     mapped(std::size_t port) const {

@@ -202,8 +202,11 @@ An unspecified placement can produce a portable, guarded implementation
 without importing a tensor framework or initializing a device.
 
 An ordinary framework call remains an implementation in its own right.
-The automatic policy compares it with a named library routine, hybrid
-library/generated schedules and completely generated cuts where available.
+The automatic policy is library-first. A target can change packing,
+fusion boundaries and the geometry of generated work while a matrix
+product remains a framework call. Estimates for fully generated cuts
+remain available to explicit queries. Paired observations can compare
+the alternatives at the same program boundary.
 Preserving the reduction, activation mode and intermediate precision
 comes before comparing implementations. For example, the
 [cuBLASLt GELU epilogue](https://docs.nvidia.com/cuda/cublas/index.html#cublasltepilogue-t)

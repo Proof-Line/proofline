@@ -2,6 +2,8 @@
 #include "deployment_claims.hpp"
 #include "deployment_portfolio.hpp"
 #include "deployment_profile.hpp"
+#include "graph_fusion_runtime.hpp"
+#include "provider_policy.hpp"
 #include "train_timeline.hpp"
 
 #include <algorithm>
@@ -189,7 +191,13 @@ price(const Analysis& context, const Family& family, std::string_view suffix) {
         // different from a true zero-cost elimination of the original.
         variants.back().modeled =
             choice.cost && !choice.time_unknown && (choice.devices.empty() || choice.cost->us > 0.);
-        variants.back().set_library(choice.library_call, !context.settings.prefer_generated());
+        variants.back().set_provider(
+            choice.library_call,
+            !context.settings.prefer_generated(),
+            std::ranges::any_of(choice.devices, [](const auto& site) {
+                return site->kernel.replaces_primitive();
+            })
+        );
         if (choice.strategy)
             variants.back().physical_name = graph_fusion::name(*choice.strategy);
         if (!family.choice_ids.empty() || !choice.devices.empty() || choice.library_call)
@@ -500,19 +508,22 @@ schedule(const Analysis& context, Families& families, Plan& plan) {
                               + " after the common prefix";
         const auto& base = decision.variants.front();
         const auto reference = machine::peak(base);
-        const bool library = !pressure && decision.variants[decision.selected].prefers_library();
+        const machine::ProviderPolicy providers(
+            decision.variants,
+            extension || machine::has_paired_times(decision.variants),
+            extension || pressure ? nullptr : &decision.variants[decision.selected]
+        );
         const bool compare_storage =
             pressure && std::ranges::any_of(decision.variants, [](const auto& v) {
                 return v.legal && machine::peak(v);
             });
         for (Index j = 1; j < decision.variants.size(); ++j) {
             const auto& variant = decision.variants[j];
-            // The one-call provider is already a complete realization of
-            // this cut. Keep it ahead of unpriced generated siblings when
-            // the portfolio reconciles overlapping source alternatives.
-            if (!variant.legal
-                || (extension && &variant != extension)
-                || (library && !variant.prefers_library()))
+            // A joint search can choose a sibling of the local winner,
+            // including when the original won locally. Apply the same
+            // provider preference before comparing overlapping rewrites.
+            const bool displaced = !providers.preferred(variant);
+            if (!variant.legal || (extension && &variant != extension) || (displaced && !pressure))
                 continue;
             const auto bytes = machine::peak(variant);
             if (compare_storage && !bytes)
@@ -546,6 +557,7 @@ schedule(const Analysis& context, Families& families, Plan& plan) {
             // Quotes describe one visit. A persistent cache buys the
             // saving at every use of its receiver, including nested uses.
             offers.push_back({i, j, gain * result.calls, {}});
+            offers.back().storage_only = displaced;
             if (decision.selected || (!pressure && !base.score_us))
                 result.reason = pressure ? "joint storage and latency choice across source regions"
                                          : "another selected region covers this computation";

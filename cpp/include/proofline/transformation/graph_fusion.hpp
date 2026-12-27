@@ -31,6 +31,8 @@ struct Kernel {
     // original [N,K] state read, shared by preparation and fallback.
     std::optional<Id> prepared_weight{};
 
+    [[nodiscard]] bool replaces_primitive() const noexcept;
+
     [[nodiscard]] std::string_view
     effective_dtype(std::string_view fallback) const {
         return dtype.empty() ? semantics::element_name(fallback) : std::string_view(dtype);
@@ -68,7 +70,8 @@ enum class Strategy {
     NamedLibrary,
     PrepackEpilogue,
     PrepackTile,
-    PrepackJoint
+    PrepackJoint,
+    PackLibraryGemm
 };
 
 // Each member projects the same input. Projections are ordered by the

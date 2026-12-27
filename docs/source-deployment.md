@@ -148,14 +148,25 @@ paired measurements, explicit pins and budgets apply at their own boundaries.
 The [target matrix](../tests/source/test_source_targets.py) exercises these
 cases independently of runtime GPU availability.
 
-For an unpriced region, **prefer one library operation over generating a
-kernel for the same operation**. For example, a complete RMS normalization
-can become a named library call; the difference between two estimates of
-internal statistics traffic alone does not justify a custom kernel. A
-larger fusion can eliminate additional reads or launches. A budget can
-also make a smaller temporary decisive, and measured latency can reverse
-an unpriced choice. Explicit `--backend triton` and `--backend cuda`
-remain useful for requesting concrete implementations.
+**Automatic deployment is library-first, with or without a machine
+profile.** If the whole operation has a compatible library implementation,
+compare that implementation with the original. Preserve library matrix
+products even when the expression around them has no single library
+equivalent. A cost estimate describes a candidate; it does not authorize
+replacing a framework GEMM. For example, a frozen gated MLP can use one
+packed input `linear`, a generated pointwise gate and the original output
+`linear`. On CUDA the framework owns both matrix calls and chooses their
+library implementations. A `triton.pack_library_gemm` label names the
+provider of the gate.
+
+The [provider policy](../cpp/src/transformation/provider_policy.hpp) applies
+at the physical cut and when reconciling overlapping source edits. An
+explicit provider or site choice, paired execution measurements or a
+storage requirement can select a generated implementation. A latency
+query with a budget first tries a library-preserving plan that fits the
+whole program. The memory objective still compares peak storage directly.
+Use `--backend triton` or `--backend cuda` to study concrete kernels; see
+the [whole-model rank experiment](../benchmarks/community/README.md#rank-a-generated-projection-in-the-full-transformer).
 
 The distinction between [target-specific lowering and host execution](https://mlir.llvm.org/docs/Dialects/GPU/)
 and the [Collage approach to competing backend placements](https://arxiv.org/abs/2111.00655)

@@ -104,6 +104,10 @@ values(const KernelProgram& kernel, const std::string& indent, const Addressing&
         const std::size_t inputs = kernel.input_count - kernel.affine_inputs();
         for (std::size_t i = 0; i < inputs; ++i) {
             const std::string id = std::to_string(i);
+            if (addressing.panels() > 1) {
+                code += "float v" + id + " = decode(x0[panel + " + id + " * width])" + sep;
+                continue;
+            }
             const auto& broadcasts = kernel.broadcast_inputs;
             const std::string index = addressing.mapped(i)
                                           ? addressing.offset(i, Backend::Cuda, "idx")
@@ -135,9 +139,9 @@ values(const KernelProgram& kernel, const std::string& indent, const Addressing&
 }
 
 std::string
-signature(const KernelProgram& kernel, const std::string& dims) {
+signature(const KernelProgram& kernel, const std::string& dims, bool packed = false) {
     std::string code = cuda_entry(kernel);
-    for (std::size_t i = 0; i < kernel.input_count; ++i)
+    for (std::size_t i = 0; i < (packed ? 1 : kernel.input_count); ++i)
         code += "const scalar* x" + std::to_string(i) + ", ";
     return code + "scalar* out" + dims + ") {";
 }
@@ -171,6 +175,26 @@ struct Broadcast {
 
 Region
 pointwise(const KernelProgram& kernel, const Addressing& addressing) {
+    if (addressing.panels() > 1) {
+        const auto panels = std::to_string(addressing.panels());
+        return {
+            signature(kernel, ", int n, int width", true)
+                + "\n    unsigned idx = blockIdx.x * blockDim.x + threadIdx.x;\n"
+                  "    if (idx >= n) return;\n"
+                  "    unsigned panel = idx + (idx / width) * ("
+                + std::to_string(addressing.panels() - 1)
+                + " * width);\n    "
+                + values(kernel, "    ", addressing)
+                + "\n    out[idx] = encode(value);\n}\n",
+            "    n: int = x.numel() // "
+                + panels
+                + "\n"
+                  "    width: int = x.shape[-1] // "
+                + panels
+                + "\n",
+            "(*x.shape[:-1], width), (n, width), (n + block - 1) // block, block)"
+        };
+    }
     const Broadcast broadcast(kernel, addressing);
     const bool mapped = !addressing.shape.empty();
     const std::string size = mapped ? std::to_string(addressing.elements) : "n";

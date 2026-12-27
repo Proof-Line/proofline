@@ -123,9 +123,10 @@ struct Cost {
 [[nodiscard]] Cost
 gemm(const Target& target, std::size_t m, std::size_t k, std::size_t n, std::size_t batch = 1);
 
-// Availability is a property of the implementation; preference is a
-// property of the query. A forced provider can still use a library.
-enum class Library { None, Available, Preferred };
+// A mixed cut can retain the original GEMM and generate the surrounding
+// pointwise work. That differs from replacing the product itself, and
+// from a single library primitive that implements the entire cut.
+enum class Library { None, Available, Preferred, ReplacesPrimitive };
 
 struct Variant {
     std::string name;
@@ -143,12 +144,16 @@ struct Variant {
     std::optional<double> effective_min_gain;
     // Relative to the reference on this cut only; never a time estimate.
     std::optional<double> structural_gain;
-    // Eligible single-call implementations outrank untimed replacements
-    // of the very same cut when automatic provider selection is requested.
+    // Provider preference is independent of the physical cost and legality.
     Library library{};
     // A published implementation can have an established site-specific
     // name while its strategy is addressed independently of the frontend.
     std::string physical_name{};
+
+    [[nodiscard]] bool
+    library_call() const {
+        return library == Library::Available || library == Library::Preferred;
+    }
 
     [[nodiscard]] bool
     prefers_library() const {
@@ -160,6 +165,14 @@ struct Variant {
         library = !single_call ? Library::None
                   : automatic  ? Library::Preferred
                                : Library::Available;
+    }
+
+    void
+    set_provider(bool single_call, bool automatic, bool replaces_primitive) {
+        if (automatic && replaces_primitive)
+            library = Library::ReplacesPrimitive;
+        else
+            set_library(single_call, automatic);
     }
 };
 

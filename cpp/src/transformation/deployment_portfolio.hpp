@@ -31,6 +31,7 @@ struct Offer {
     Indices conflicts;
     bool interval{};
     const SlotRange* slots{}; // Borrowed from the immutable alternative being ranked.
+    bool storage_only{};      // A storage requirement can override automatic provider preference.
 };
 
 struct Portfolio {

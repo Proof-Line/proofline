@@ -376,6 +376,18 @@ state_pack(fusion::Options settings) {
     assert(combined.pack && combined.pack->input == 0 && combined.pack->bias);
     assert(combined.pack->projections == Ids({5, 7}));
     assert(combined.cost && combined.cost->launches == 2);
+    const auto& library = *std::ranges::find(
+        tile.alternatives,
+        fusion::Strategy::PackLibraryGemm,
+        &fusion::Candidate::strategy
+    );
+    assert(library.pack && library.pack->projections == combined.pack->projections);
+    assert(library.launches.size() == 1 && library.launches.front().root == 8);
+    assert(library.launches.front().kernel.program.family == kernels::KernelFamily::Pointwise);
+    assert(library.library == Ids({9}) && library.library_prefix == 0);
+    assert(library.cost && library.cost->launches == 3);
+    assert(library.cost->retained_bytes == combined.cost->retained_bytes);
+    assert(library.cost->peak_bytes == *combined.cost->peak_bytes + 128 * 64 * sizeof(float));
     const auto prepared = std::ranges::find(
         tile.alternatives,
         fusion::Strategy::PrepackJoint,
@@ -630,8 +642,11 @@ sfu_approx_planning() {
         const auto choices = plan(body, {1}, untimed);
         assert(choices.size() == 1);
         const auto& choice = choices.front();
-        const auto approx =
-            std::ranges::find(choice.alternatives, fusion::Strategy::FuseApprox, &fusion::Candidate::strategy);
+        const auto approx = std::ranges::find(
+            choice.alternatives,
+            fusion::Strategy::FuseApprox,
+            &fusion::Candidate::strategy
+        );
         assert(approx != choice.alternatives.end());
         assert(approx->launches.front().kernel.program.approx_sfu);
         const machine::Target unpriced;
@@ -657,8 +672,8 @@ sfu_approx_planning() {
         assert(decision.selected == 0);
     }
 
-    // SFU-bound target: dropping sfu_ops to zero strictly reduces latency and
-    // causes the unified physical planner to select fuse_sfu_fma automatically.
+    // An estimated SFU bottleneck alone cannot replace a framework
+    // sigmoid. An explicit provider can still exploit the lower quote.
     {
         machine::Target sfu_bound;
         sfu_bound.peak_flops = 1e14;
@@ -673,13 +688,19 @@ sfu_approx_planning() {
         const auto choices = plan(body, {1}, opts);
         assert(choices.size() == 1);
         const auto& choice = choices.front();
-        const auto approx =
-            std::ranges::find(choice.alternatives, fusion::Strategy::FuseApprox, &fusion::Candidate::strategy);
+        const auto approx = std::ranges::find(
+            choice.alternatives,
+            fusion::Strategy::FuseApprox,
+            &fusion::Candidate::strategy
+        );
         assert(approx != choice.alternatives.end());
         assert(choice.original && choice.original->sfu_ops > 0.);
         assert(approx->cost && approx->cost->sfu_ops == 0.);
         assert(approx->cost->us < choice.original->us);
-        const auto decision = fusion::assess(choice, sfu_bound, choice.id);
+        assert(fusion::assess(choice, sfu_bound, choice.id).selected == 0);
+        opts.prefer_generated = true;
+        const auto generated = plan(body, {1}, opts);
+        const auto decision = fusion::assess(generated.front(), sfu_bound, choice.id);
         assert(decision.variants.at(decision.selected).name == "fuse_sfu_fma");
     }
 
@@ -703,6 +724,7 @@ sfu_approx_planning() {
         const machine::Target sm89_like = make_target(0.0625);
 
         fusion::Options o75;
+        o75.prefer_generated = true;
         o75.target = &sm75_like;
         o75.numerics = Policy::Numerical;
         const auto c75 = plan(body, {1}, o75);
@@ -710,6 +732,7 @@ sfu_approx_planning() {
         assert(fusion::assess(c75.front(), sm75_like, c75.front().id).selected == 0);
 
         fusion::Options o89;
+        o89.prefer_generated = true;
         o89.target = &sm89_like;
         o89.numerics = Policy::Numerical;
         const auto c89 = plan(body, {1}, o89);

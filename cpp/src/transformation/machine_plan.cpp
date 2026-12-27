@@ -2,6 +2,7 @@
 
 #include "proofline/resources/catalog.hpp"
 #include "proofline/semantics/semantic_program.hpp"
+#include "provider_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -429,6 +430,7 @@ choose(
         }
     }
     const bool paired = has_paired_times(variants);
+    const ProviderPolicy providers(variants, paired);
     const bool modeled = variants.front().modeled && variants.front().cost.us > 0.;
     for (std::size_t i = 0; i < variants.size(); ++i) {
         Variant& variant = variants[i];
@@ -480,6 +482,14 @@ choose(
             return weight(a) < weight(b);
         if (fits && a.feasible.value_or(false) != b.feasible.value_or(false))
             return a.feasible.value_or(false);
+        // Keep library ownership separate from numerical prices. The
+        // reference also preserves the framework's implementation, and
+        // remains eligible when a rewrite would not pay for itself.
+        const auto preferred = [&](const Variant& v) {
+            return &v == variants.data() || providers.preferred(v);
+        };
+        if (!minimize_peak && preferred(a) != preferred(b))
+            return preferred(a);
         if (a.score_us
             && a.score_us == b.score_us
             && a.prefers_library() != b.prefers_library()
@@ -572,7 +582,10 @@ choose(
     } else if (!paired && !selected && !minimize_peak) {
         std::size_t best_alt = 0;
         for (std::size_t i = 1; i < variants.size(); ++i) {
-            if (variants[i].legal && variants[i].action && variants[i].score_us) {
+            if (variants[i].legal
+                && providers.preferred(variants[i])
+                && variants[i].action
+                && variants[i].score_us) {
                 if (!best_alt || *variants[i].score_us < *variants[best_alt].score_us)
                     best_alt = i;
             }
@@ -615,6 +628,14 @@ choose(
     else if (!requested && constrained)
         reason =
             structural ? "structural choice within memory budget" : "fastest within memory budget";
+    else if (!requested && modeled && !paired && variants[selected].prefers_library())
+        reason = "automatic provider: one library call covers the region";
+    else if (
+        !requested
+        && providers.retain_primitives
+        && (!selected || providers.preferred(variants[selected]))
+    )
+        reason = "automatic provider: retain framework primitives";
     else if (!requested && structural && variants[selected].prefers_library())
         reason = "structural choice: one library call covers the unpriced region";
     else if (!requested && structural)

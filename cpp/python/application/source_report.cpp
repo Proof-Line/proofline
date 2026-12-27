@@ -282,7 +282,7 @@ decision(const machine::Decision& value) {
         py::dict row = record(
             "name"_a = variant.name,
             "legal"_a = variant.legal,
-            "library_call"_a = variant.library != machine::Library::None,
+            "library_call"_a = variant.library_call(),
             "library_preferred"_a = variant.prefers_library(),
             "reason"_a = variant.reason,
             "score_us"_a = variant.score_us,
@@ -325,7 +325,7 @@ decision(const machine::Decision& value) {
     py::dict out = record(
         "site"_a = value.site,
         "selected"_a = selected.name,
-        "library_call"_a = selected.library != machine::Library::None,
+        "library_call"_a = selected.library_call(),
         "peak_saving_bytes"_a = saved_bytes,
         "latency_saving_us"_a = saved_time,
         "alternatives"_a = choices,

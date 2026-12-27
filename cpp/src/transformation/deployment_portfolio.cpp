@@ -339,17 +339,32 @@ public:
                     work.originals.push_back(i);
             }
         }
-        Frontier frontier = solve(work);
-        for (auto& plan : frontier) {
-            plan.add(fixed);
-            plan.price_tape(timeline_);
-        }
         const auto rank = [&](const Schedule& plan) {
             const double bytes = plan.storage.peak_bytes();
             const double pressure = memory_ ? bytes : budget_ ? std::max(0., bytes - *budget_) : 0.;
             return std::tuple{plan.missing, pressure, -plan.gain, bytes};
         };
-        Schedule& best = *std::ranges::min_element(frontier, {}, rank);
+        const auto optimize = [&](const Problem& problem) {
+            Frontier frontier = solve(problem);
+            for (auto& plan : frontier) {
+                plan.add(fixed);
+                plan.price_tape(timeline_);
+            }
+            return std::move(*std::ranges::min_element(frontier, {}, rank));
+        };
+        if (budget_ && !memory_ && std::ranges::any_of(work.offers, [&](Index i) {
+                return offers_[i].storage_only;
+            })) {
+            // The budget applies to the whole program. A cheaper kernel
+            // estimate cannot replace a library when a library-preserving
+            // schedule fits, including snapshots and the upstream peak.
+            Problem preferred = work;
+            std::erase_if(preferred.offers, [&](Index i) { return offers_[i].storage_only; });
+            Schedule plan = optimize(preferred);
+            if (!plan.missing && plan.storage.peak_bytes() <= *budget_)
+                return std::move(plan.members);
+        }
+        Schedule best = optimize(work);
         return std::move(best.members);
     }
 

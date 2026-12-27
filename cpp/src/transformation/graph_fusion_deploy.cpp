@@ -43,6 +43,9 @@ description(gpu::Strategy strategy) {
         return "Recompute pointwise values inside each output-column tile of the matrix product";
     case gpu::Strategy::PackTileRecompute:
         return "Read packed projection columns directly inside the output tile";
+    case gpu::Strategy::PackLibraryGemm:
+        return "Pack input projections, fuse the pointwise gate and keep the framework matrix "
+               "product";
     case gpu::Strategy::LibraryGemm:
         return "Fuse the pointwise producer and retain the library matrix product";
     case gpu::Strategy::LibraryEpilogue:

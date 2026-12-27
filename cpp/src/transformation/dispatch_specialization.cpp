@@ -126,7 +126,7 @@ PortFacts::inspect(const DeviceSite& site, std::size_t port) const {
     if (site.packed && port == 0) {
         // Adjacent projections multiply the pitch but preserve the number
         // of rows. The logical panel's other facts do not describe the pack.
-        out.packed_rows = elements(out.invariant, true);
+        out.packed_rows = elements(out.invariant, site.kernel.program.family == KernelFamily::Gemm);
         out.invariant = {};
         out.invariant.contiguous = true;
         out.workload.contiguous = true;
@@ -451,6 +451,13 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
     if (library())
         return; // Torch accepts the factor shapes directly and owns layout adaptation.
     tile = select_tile(site(), facts.front(), runtime);
+    if (site().packed && program.family == KernelFamily::Pointwise) {
+        // The physical operand is one fresh contiguous projection, not
+        // the P logical panels in the semantic expression.
+        maps.emplace_back().packed_panels = program.input_count;
+        program.broadcast_inputs.clear();
+        return;
+    }
     if (!site().rotary && elements(type(0))) {
         std::erase_if(program.broadcast_inputs, [&](std::size_t n) {
             return type(0).type.shape == type(n).type.shape;
@@ -460,8 +467,9 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
     const bool dense_inputs = std::ranges::all_of(facts, [](const auto& item) {
         return item.invariant.contiguous == true;
     });
-    strided = !runtime.autograd
-              && (site().rotary || (pointwise && runtime.triton && !runtime.direct && !dense_inputs));
+    strided =
+        !runtime.autograd
+        && (site().rotary || (pointwise && runtime.triton && !runtime.direct && !dense_inputs));
     if (runtime.direct && !runtime.autograd) {
         if (site().rotary) {
             rotary = rotary_axes(facts);
@@ -526,7 +534,7 @@ KernelCall::launcher(
             tiles
         );
     }
-    const auto form = source.packed                                   ? TritonForm::PackedGemm
+    const auto form = source.packed && source.prelude                 ? TritonForm::PackedGemm
                       : source.kernel.dynamic_epsilon()               ? TritonForm::DynamicNorm
                       : program.family == kernels::KernelFamily::Gemm ? TritonForm::TiledGemm
                                                                       : TritonForm::Standard;

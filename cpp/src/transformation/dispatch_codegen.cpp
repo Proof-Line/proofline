@@ -46,11 +46,16 @@ struct Geometry {
 };
 
 std::string
+pointwise_extent(const DeviceSite& site, const std::string& elements) {
+    return site.packed ? elements + " // " + to_string(site.kernel.program.input_count) : elements;
+}
+
+std::string
 tile_table(const DeviceSite& site, const Geometry& x) {
     const auto family = site.kernel.program.family;
     std::string key = family == KernelFamily::Gemm ? x.count + " // " + x.shape + "[-1]"
                       : family == KernelFamily::Pointwise
-                          ? x.count
+                          ? pointwise_extent(site, x.count)
                           : kernels::emission::row_width_expression(site.kernel.program, x.shape);
     // The target table is finite. Select at a miss, never on a warm launch.
     Strings bounds, tiles;
@@ -603,6 +608,16 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
             geometry["v" + i] = {shape, "(" + count + ")", input.rank};
             return;
         }
+        if (site.packed) {
+            const auto panels = to_string(program.input_count);
+            fail(input.rank + " == 0 or " + input.shape + "[-1] % " + panels + " != 0", "shape");
+            geometry["v" + i] = {
+                "(" + input.shape + "[:-1] + (" + input.shape + "[-1] // " + panels + ",))",
+                "(" + pointwise_extent(site, input.count) + ")",
+                input.rank
+            };
+            return;
+        }
         const Geometry output{input.shape, input.count, input.rank};
         if (site.rotary) {
             geometry["v" + i + "[0]"] = output;
@@ -833,7 +848,7 @@ def _strides(shape: tuple[int, ...]) -> tuple[int, ...]:
                             call.program.family == KernelFamily::Gemm ? "x0.numel() // x0.shape[-1]"
                             : call.site().guard.max_width
                                 ? kernels::emission::row_width_expression(call.program, "x0.shape")
-                                : "x0.numel()"
+                                : pointwise_extent(call.site(), "x0.numel()")
                         )
                     );
                 observe(0, false);

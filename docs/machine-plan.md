@@ -49,6 +49,17 @@ then charge `dispatch_us` on a replacement. A measured and a modeled time
 never compete directly. A positive `minimum_gain` is a fractional margin
 for modeled improvements over the original only.
 
+Provider selection is a query policy, distinct from physical feasibility.
+In `auto` a named library implementation or the original framework
+primitive takes precedence over an estimated replacement. This includes
+GEMMs inside fused kernels. The compiler can still generate a multi-op
+gate between two library products. A lower `score_us` on a custom product
+remains visible alongside its allocation and Pareto status; selecting the
+library leaves the physical evidence intact. Explicit backend requests,
+pins and paired reference/alternative measurements can change the choice.
+The [same rule](../cpp/src/transformation/provider_policy.hpp) applies
+when composing the final source program.
+
 An unpriced physical plan uses the [same graph ranking](../cpp/src/transformation/graph_fusion.cpp)
 for the IR and the source selector. A fused pair replaces two launches with
 one. Where both traffic estimates are available, the normalized reduction
@@ -87,8 +98,10 @@ win under a loose memory budget and avoids charging launch or dispatch
 overhead twice.
 
 * `objective="memory"` chooses the least peak, then the fastest plan at that peak.
-* `memory_budget` alone chooses the fastest plan that fits. When no known plan
-  fits, the selector reports the shortfall and picks the least peak.
+* `memory_budget` alone first seeks the fastest fitting plan under the
+  provider policy. If necessary the joint search also considers replacing
+  library operations to stay within budget. When no known plan fits, the
+  selector reports the shortfall and picks the least peak.
 * `pareto` indicates that no comparable legal alternative improves one metric
   without worsening the other. The flag is independent of budget feasibility.
 * `profile.choices[site]` pins a legal alternative for a reproducible experiment.

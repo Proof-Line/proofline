@@ -125,16 +125,22 @@ the operation in the graph from the implementation of its accumulator:
 | `x @ w + b`, vector bias | `named_library`: one linear call | One matrix product with a column bias |
 | Biased product + supported activation | `library_epilogue`: one ATen call | A generated epilogue, optionally with a prepared weight |
 | Gating + product | `library_gemm`: fuse the pointwise producer, retain the matrix library | Compute the gate inside the product, optionally pack the upstream projections or prepare the downstream weight |
+| Parallel frozen projections + gate + product | `pack_library_gemm`: one packed library projection, a generated gate, then the original library product | `pack_tile_recompute` or `prepack_joint` moves the gate into a generated downstream product |
 
-With comparable timing evidence the alternatives compete on their actual
-boundary. Otherwise automatic selection gives an equivalent single-call
-library implementation precedence. A generated matrix program may also
-remove intermediate writes and reads that the available library sequence
-requires. For an untimed, transposed IEEE FP32 product or a tiled prelude,
-the planner compares those saved elements with the extra panel requests
-from the selected grid. Panel requests express reuse across thread blocks;
-cache hits and elapsed time require a target. The memory objective can
-still favor a cut which uses less temporary storage.
+Automatic selection gives equivalent library operations precedence, even
+when the hardware model quotes a cheaper generated kernel. In a composite
+expression, inspect **every** launch: the `pipeline` table above illustrates
+why retaining only the second matrix product is insufficient. A mixed
+schedule can retain all products without being a single library call.
+Paired execution evidence, explicit provider requests and binding storage
+requirements enter at the [machine decision](machine-plan.md#read-a-decision).
+
+For `pack_library_gemm` the gate reads logical channel `p` from row `r` at
+`(r * P + p) * K + column` in the contiguous `[..., P*K]` library output.
+It writes `[..., K]`. No contiguous split copies are needed. Both buffers
+are live while computing the gate. The packed buffer dies before the
+downstream product, whose workspace is a separate peak. Weight snapshots
+retain the original receiver and invalidation semantics.
 
 Frozen FP32 state adds a second physical orientation. A
 `prepack_epilogue`, `prepack_tile` or `prepack_joint` retains the source
@@ -142,10 +148,9 @@ weight ID in the launch ABI. `prepared_weight` identifies that port and
 the physical product reads its contiguous `[K,N]` snapshot. The joint
 case also coalesces upstream projections. Snapshot storage, its read and
 write at setup, and the steady-state matrix schedule enter the same quote.
-For unpriced execution, count one use unless the query supplies reuse;
-prefer the prepared layout only when the removed intermediate traffic
-covers preparation and the row tile is populated. A user can still compare
-the implementations under another profile without re-extracting the model.
+For unpriced execution, count one use unless the query supplies reuse.
+These generated-product alternatives remain available to explicit queries
+using the same semantic definition.
 
 The [native cases](../cpp/tests/transformation/graph_fusion.cpp) exercise
 selection with and without a library provider, independently selected row,
@@ -251,8 +256,8 @@ Python bindings. The library implementation and generated implementation
 share the lexical binder and preserve external reads and hook fallbacks.
 
 A framework operation appears as a `named_library` alternative with the
-same choice ID, a library output and zero generated launches. An unpriced
-automatic deployment prefers this one-call implementation. A fusion that
+same choice ID, a library output and zero generated launches. Automatic
+deployment prefers this one-call implementation. A fusion that
 also consumes a producer, a measured time or memory advantage, or an
 explicit backend choice can justify emitting device code instead. A
 framework-only implementation (for example a reduction wider than the
