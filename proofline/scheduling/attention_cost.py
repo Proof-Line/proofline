@@ -266,6 +266,7 @@ class Tile:
             "cta_causal_imbalance_x": round(imbalance, 3),
             "sfu_mma_overlap_modeled": row["sfu_mma_overlap_modeled"],
             "paged_kv_aligned": batch.page_aligned(self.bc),
+            "workspace_bytes": row["workspace"],
             "split_kv_workspace_mib": round(row["workspace"] / (1024.0**2), 4),
             "total_hbm_mb": round(row["traffic"] / 1e6, 4),
             "t_mma_us": round(row["tensor"] * 1e6, 3),

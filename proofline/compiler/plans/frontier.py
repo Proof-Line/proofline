@@ -9,7 +9,7 @@ from proofline._native.selection import PlanKind
 from proofline._utils import opt_finite_nonneg
 from proofline.compiler.plans.constraints import _round_preserve_pos
 from proofline.compiler.plans.persistent import publish_persistent
-from proofline.compiler.plans.schedules import Schedules
+from proofline.compiler.plans.schedules import Schedules, selected_launches
 
 
 def _display(value: float | None, digits: int = 3) -> float | None:
@@ -99,14 +99,18 @@ def _blueprint_annotations(
             f"Solved {coverage['feasible_unique_shapes']} unique GEMM/1x1-Conv shape(s) "
             f"across {coverage['feasible_assigned_gemm_nodes']} feasible instance(s)"
         )
-    workspace: float | None = max(
+    # This is the largest single local launch workspace. Overlapping
+    # lifetimes and the whole-program peak belong to the memory plan.
+    peak_bytes: float | None = max(
         (
-            value * (1024.0**2 / 1e6)
-            for item in schedules.schedule_assignments
-            if item.get("feasible") and (value := opt_finite_nonneg(item.get("split_k_workspace_mib"))) is not None
+            row["workspace_bytes"]
+            for _, row in selected_launches(
+                schedules.kernel_schedules, schedules.non_gemm_schedules
+            )
         ),
         default=None,
     )
+    workspace: float | None = peak_bytes / 1e6 if peak_bytes is not None else None
     return {
         "title": (
             "Custom Fusion Blueprint (single-model blueprint cost; local GEMM schedules reported separately)"
@@ -117,6 +121,7 @@ def _blueprint_annotations(
         "activation_budget_satisfied": decision.budget_satisfied,
         "saved_activations_planned_mb": _display(decision.planned_mb, 4),
         "saved_activations_planned_mb_raw": decision.planned_mb,
+        "peak_schedule_workspace_bytes": peak_bytes,
         "peak_schedule_workspace_mb": _display(workspace, 4),
         "peak_schedule_workspace_mb_raw": workspace,
         "upstream_speedup_conflict": decision.speedup_conflict,
@@ -133,7 +138,7 @@ def _row(
     return {
         "plan_id": plan_id,
         "phase_scope": phase,
-        "effort_rank": int(plan.kind),
+        "effort_rank": plan.kind.value,
         "effort": _LABELS[plan.kind][1],
         "structurally_feasible": plan.structural,
         "feasible": plan.feasible,

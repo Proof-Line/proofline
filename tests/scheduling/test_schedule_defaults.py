@@ -189,3 +189,61 @@ def test_latency_certificate_admission_policy() -> None:
         assert solve_gemm_schedule()["best_schedule"]["occupancy_pct"] < 100
         assert prove_schedule_z3()["status"] == "UNSAT"
         assert prove_schedule_z3(min_occupancy_pct=0)["status"] == "SAT"
+
+
+def test_physical_schedule_text_gives_exact_scratch_and_partial_counts(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    query: list[str] = [
+        "schedule",
+        "reduction",
+        "--op",
+        "rmsnorm",
+        "--gpu",
+        "h100",
+        "--rows",
+        "4",
+        "--hidden",
+        "16384",
+        "--dtype",
+        "bf16",
+        "--lowering",
+        "triton",
+        "--top-k",
+        "1",
+    ]
+    with use_config({"catalogs": {"devices": {"h100": {"BW": 1e12}}}}):
+        main(query)
+    row: str = capsys.readouterr().out
+    assert "split_row=10 iteration=128 grids=40+40 CTAs" in row
+    assert "shared=8 B workspace=160 B" in row
+    main([*query, "--max-regs", "28"])
+    reason: str = capsys.readouterr().out
+    assert "feasible=0/0" in reason and "at most 24 registers/thread" in reason
+    main(
+        [
+            "schedule",
+            "attention",
+            "--gpu",
+            "a10g",
+            "--backend",
+            "triton",
+            "--heads",
+            "8",
+            "--kv-heads",
+            "1",
+            "--head-dim",
+            "64",
+            "--q-len",
+            "1",
+            "--kv-len",
+            "32769",
+            "--dtype",
+            "fp16",
+            "--no-causal",
+            "--top-k",
+            "1",
+        ]
+    )
+    attention: str = capsys.readouterr().out
+    assert "split_kv=7" in attention and "workspace=14560 B" in attention

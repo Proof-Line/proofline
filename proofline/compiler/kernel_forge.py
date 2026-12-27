@@ -304,8 +304,8 @@ def synthesize_kernel_scaffold(
             reasons = f"{reasons}; {detail}" if reasons else detail
         elif family == "attention" and not reasons:
             reasons = "; ".join(sched["alerts"])
-        elif family == "moe" and not reasons:
-            reasons = sched["domain"]["triton_unavailable_reason"]
+        elif family in ("moe", "reduction", "recurrent_megakernel") and not reasons:
+            reasons = sched["domain"]["empty_reason"]
         report["reason"] = (
             f"No feasible {family} schedule for {dev.name} ({cap.arch}) "
             f"in the requested domain: {attempts} evaluated; "

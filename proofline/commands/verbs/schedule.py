@@ -179,6 +179,13 @@ def solve_schedule(
     raise ValueError(f"Unknown schedule family: {family!r}")
 
 
+def _bytes(value: float) -> str:
+    # Keep the byte boundary visible even for large workspaces and for
+    # analytical formats with a fractional byte price.
+    amount: int | float = int(value) if isinstance(value, float) and value.is_integer() else value
+    return f"{amount} B"
+
+
 def _print_gemm_domain(domain: dict[str, Any]) -> None:
     physical: dict[str, Any] = domain["physical"]
     window: dict[str, Any] = domain["slice"]
@@ -232,16 +239,27 @@ def _print_family_domain(family: str, report: dict[str, Any]) -> None:
         scope: str = f"{len(domain['windows'])} tile windows, up to {domain['max_stages']} stages"
     elif family == "moe":
         scope = f"{domain['admitted_tiles']} admitted tiles, {domain['priced_tiles']} priced"
+        if domain["stage_windows"]:
+            scope += (
+                f" | {domain['team_windows']} team windows, "
+                f"{domain['stage_windows']} stage windows"
+            )
     else:
-        scope = f"{len(domain['threads'])} thread counts, {len(domain['splits'])} row partitions"
+        scope = f"threads={domain['threads']}, {len(domain['splits'])} row partitions"
     print(f"  Domain [{lowering}]: {scope} | derived: {', '.join(domain['derived']) or 'none'}")
     print(
         f"  CTA budget: {domain['shared_bytes_per_cta']} B usable shared memory, "
-        f"{domain['max_warps_per_cta']} warps"
+        f"max warps={domain['max_warps_per_cta']}"
     )
     if domain.get("triton_unavailable_reason"):
         print(f"  Triton unavailable: {domain['triton_unavailable_reason']}")
     if not report["best_schedule"]:
+        if (
+            domain.get("empty_reason")
+            and not domain.get("triton_unavailable_reason")
+            and not report["rejection_histogram"]
+        ):
+            print(f"  {domain['empty_reason']}")
         for reason in report.get("alerts", ()):
             print(f"  {reason}")
         for limit, count in report["rejection_histogram"].items():
@@ -334,28 +352,31 @@ def _cmd_schedule(argv: list[str]) -> None:
             f"roofline_floor={z3c.get('abs_roofline_floor_us')} us"
         )
     for c in rep.get("top_candidates") or []:
+        tile: str
         if a.family == "gemm":
-            print(
-                f"  - {c['schedule_kind']} {c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} "
-                f"warps={c['num_warps']} stages={c['num_stages']} split_k={c['split_k']} group_m={c['group_m']} "
-                f"shared={c['shared_bytes']:g} B regs/thread={c['est_regs_per_thread']} "
-                f"est={c['est_effective_us']} us"
+            tile = (
+                f"{c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} stages={c['num_stages']} "
+                f"split_k={c['split_k']} group_m={c['group_m']}"
             )
+        elif a.family == "attention":
+            tile = (
+                f"{c['Br']}x{c['Bc']} packed_heads={c['gqa_packed_heads']} "
+                f"split_kv={c['split_kv']} stages={c['num_stages']}"
+            )
+        elif a.family == "moe":
+            tile = f"{c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} stages={c['num_stages']}"
         else:
-            if a.family == "attention":
-                tile: str = (
-                    f"{c['Br']}x{c['Bc']} packed_heads={c['gqa_packed_heads']} "
-                    f"split_kv={c['split_kv']} stages={c['num_stages']}"
-                )
-            elif a.family == "moe":
-                tile = f"{c['BLOCK_M']}x{c['BLOCK_N']}x{c['BLOCK_K']} stages={c['num_stages']}"
-            else:
-                tile = (
-                    f"{c['regime']} chunk={c['chunk_hidden_dim']} "
-                    f"vector={c['vector_load_bytes']} B split_row={c['split_row']}"
-                )
-            print(
-                f"  - {c['schedule_kind']} {tile} warps={c['num_warps']} "
-                f"shared={c['staged_smem_kb']:g} KiB regs/thread={c['est_regs_per_thread']} "
-                f"est={c['est_effective_us']} us"
+            tile = (
+                f"chunk={c['chunk_hidden_dim']} vector={c['vector_load_bytes']} B "
+                f"split_row={c['split_row']}"
             )
+            if "iteration_elements" in c:
+                tile += f" iteration={c['iteration_elements']}"
+            if c.get("merge_cta_count"):
+                tile += f" grids={c['cta_count']}+{c['merge_cta_count']} CTAs"
+        workspace: str = f" workspace={_bytes(c['workspace_bytes'])}" if "workspace_bytes" in c else ""
+        print(
+            f"  - {c['schedule_kind']} {tile} warps={c['num_warps']} "
+            f"shared={_bytes(c['shared_bytes'])}{workspace} regs/thread={c['est_regs_per_thread']} "
+            f"est={c['est_effective_us']} us"
+        )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -52,6 +52,21 @@ class Schedules:
     kernel_schedules: list[dict[str, Any]]
     non_gemm_schedules: dict[str, Any] | None
     schedule_assignments: list[dict[str, Any]]
+
+
+def selected_launches(
+    products: list[dict[str, Any]], other: dict[str, Any] | None
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Local launch witnesses in the planner's display order, one per signature."""
+    for family, schedules in (
+        ("gemm", products),
+        ("attention", (other or {}).get("attention") or ()),
+        ("reduction", (other or {}).get("reduction") or ()),
+    ):
+        for schedule in schedules:
+            best: dict[str, Any] | None = schedule.get("best_schedule")
+            if best is not None:
+                yield str(schedule.get("target") or family), best
 
 
 def _target(node: OpNode) -> str:
@@ -197,6 +212,7 @@ def plan_schedules(
                     "feasible": selected is not None,
                     "best_schedule_kind": selected["schedule_kind"] if selected else None,
                     "est_effective_us": selected["est_effective_us"] if selected else None,
+                    "workspace_bytes": selected["workspace_bytes"] if selected else None,
                     "split_k_workspace_mib": selected["split_k_workspace_mib"] if selected else None,
                 }
             )

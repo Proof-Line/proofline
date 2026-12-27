@@ -37,6 +37,7 @@ def schedule_diagnostics(
                     "target": ks["target"],
                     "tile": [best["BLOCK_M"], best["BLOCK_N"], best["BLOCK_K"]],
                     "smem_swizzle": best["smem_swizzle"],
+                    "shared_bytes": best["shared_bytes"],
                     "staged_smem_kb": best["staged_smem_kb"],
                     "smem_limit_per_cta_kb": best["smem_limit_per_cta_kb"],
                     "xor_swizzle_conflict_free": best["smem_bank_audit"]["xor_swizzle_conflict_free"],

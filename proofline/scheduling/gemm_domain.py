@@ -207,6 +207,7 @@ def _describe(
     ws: bool = row["schedule_kind"] == "warp_specialized_persistent"
     audit: Report = audits[bk]
     workspace: float = row["_raw_ws_alloc_b"]
+    dram: float = row.pop("_dram_bytes")
     shared_bytes: float = row.pop("_smem_bytes")
     smem_kb: float = shared_bytes / 1024.0
     cliff: int | None = row["next_reg_cliff_down"] or None
@@ -234,10 +235,12 @@ def _describe(
         next_reg_cliff_down=cliff if row["occupancy_limiter"] == "registers" else None,
         latency_hidden=None,
         est_l2_reuse_ratio=round(row.pop("_reuse"), 3),
+        workspace_bytes=workspace,
+        est_dram_traffic_bytes=dram,
         split_k_workspace_mib=round(workspace / 2**20, 3),
         workspace_io_mib=round(2 * workspace / 2**20, 3),
         workspace_vs_weights_pct=round(100.0 * workspace / max(weights, 1.0), 1),
-        est_dram_traffic_mib=round(row.pop("_dram_bytes") / 2**20, 3),
+        est_dram_traffic_mib=round(dram / 2**20, 3),
         est_reduce_us=round(row.pop("_reduction_us"), 3),
         est_effective_us=round(row["_raw_est_us"], 3),
     )

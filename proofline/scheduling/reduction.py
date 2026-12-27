@@ -277,6 +277,7 @@ def _solve_fused_reduction_schedule_impl(
     exponential: bool = operation.pattern == "exponential"
     machine: nongemm.Machine = nongemm.Machine(_f_tc, f_fp32, f_sfu, bw, tau_g_s, n_sm)
     workspace: float = ir.profile.usable_vram_bytes()
+    register_cap: int = min(max_regs_i, cap.max_regs_per_thread_hw)
     request: reduction_search.Request = reduction_search.Request(
         machine,
         limits,
@@ -284,7 +285,7 @@ def _solve_fused_reduction_schedule_impl(
         policy,
         b_elem,
         l2_b,
-        min(max_regs_i, cap.max_regs_per_thread_hw),
+        register_cap,
         min(top_k_i, _U64_MAX),
         lowering,
         dk,
@@ -424,6 +425,26 @@ def _solve_fused_reduction_schedule_impl(
         for name, c in zip(regime_keys, plan.winners, strict=True)
     }
     t_lb_us: float = plan.floor_seconds * 1e6
+    empty_reason: str = ""
+    if not plan.feasible:
+        if plan.rejections:
+            empty_reason = ", ".join(
+                f"{key}={value}" for key, value in plan.rejections.items()
+            )
+        elif not plan.domain["max_warps_per_cta"]:
+            empty_reason = f"No CTA can accommodate one {limits.warp_size}-thread warp."
+        else:
+            available: int | None = ir.register_capacity(
+                1, max_quantized_registers=register_cap if executable else None
+            )
+            ceiling: int = (
+                register_cap if available is None else min(available, register_cap)
+            )
+            empty_reason = (
+                f"No {lowering} row partition fits the selected policy and target: "
+                f"register cap {register_cap}, at most {ceiling} registers/thread "
+                f"after allocation, {plan.domain['shared_bytes_per_cta']} B shared/CTA."
+            )
     report: dict[str, Any] = {
         "target": tgt_str,
         "op_family": "fused_reduction",
@@ -433,6 +454,7 @@ def _solve_fused_reduction_schedule_impl(
         "arch": cap.arch,
         "domain": {
             "lowering": lowering,
+            "empty_reason": empty_reason,
             "derived": [
                 axis
                 for axis in ("threads", "splits")

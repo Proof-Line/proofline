@@ -168,12 +168,7 @@ def _decompose_family_features(
 
     if fam in ("gemm", "fused_mlp"):
         product, machine = _product(fam, spec, dev, rates, policy)
-        traffic_mib: Any = bs.get("est_dram_traffic_mib")
-        dram: float = (
-            float(traffic_mib) * 1024**2
-            if isinstance(traffic_mib, numbers.Real) and not isinstance(traffic_mib, bool)
-            else 0.0
-        )
+        dram: float = float(bs["est_dram_traffic_bytes"])
         return timing.matrix(
             budget,
             product,

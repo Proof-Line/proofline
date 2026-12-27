@@ -267,7 +267,7 @@ def emit_forward(
                 best_gs = gs.get("best_schedule")
                 if best_gs is not None:
                     cublas_regs = int(best_gs["est_regs_per_thread"])
-                    cublas_smem_kb = float(best_gs["staged_smem_kb"])
+                    cublas_smem_kb = float(best_gs["shared_bytes"]) / 1024
                     cublas_occ_pct = float(best_gs["occupancy_pct"])
                     cublas_tile_cfg.update(
                         {
@@ -279,6 +279,8 @@ def emit_forward(
                             "BLOCK_K": best_gs["BLOCK_K"],
                             "num_warps": best_gs["num_warps"],
                             "num_stages": best_gs["num_stages"],
+                            "shared_bytes": best_gs["shared_bytes"],
+                            "workspace_bytes": best_gs["workspace_bytes"],
                             "split_k": best_gs["split_k"],
                             "group_m": best_gs["group_m"],
                             "schedule_kind": best_gs["schedule_kind"],
