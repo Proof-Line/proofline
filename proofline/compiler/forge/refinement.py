@@ -19,6 +19,7 @@ from proofline.compiler.forge.launches import plan_launch_strategy
 from proofline.compiler.forge.policy import LAUNCH, TUNING
 from proofline.config import effective_settings
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
 
@@ -461,7 +462,7 @@ def _render_steps(
 def refine_kernel(
     seed: Mapping[str, Any],
     kernel_floor_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     measured_us: float | None = None,
     current_launch_mode: str | None = None,
@@ -588,6 +589,7 @@ def refine_kernel(
     return decision, _sanitize_json(
         {
             "kind": "kernel_forge_iterate",
+            "constraint_revision": launch_plan["constraint_revision"],
             "device": dev.name,
             "arch": cap.arch,
             "verdict": verdict,

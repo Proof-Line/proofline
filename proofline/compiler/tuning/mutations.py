@@ -181,6 +181,19 @@ def prepare_mutation(
             mutated_cfg["fast_math_sfu"] = True
             applied_changes.append("replaced slow libm exp/rsqrt with fast-math SFU / exp2 approximations")
 
+    res: dict[str, Any] = {
+        "kind": "operator_evidence_mutation",
+        "verdict": it["verdict"],
+        "should_stop": bool(it["should_stop"]),
+        "forge_iteration": it,
+        "previous_config": cur_cfg,
+        "mutated_config": mutated_cfg,
+        "config_signature": _config_signature(mutated_cfg),
+        "applied_changes": [],
+        "predicted_wall_us": None,
+        "code": None,
+    }
+
     # Re-synthesize executable scaffold when mode=='family' and changes were made
     mutated_code: str | None = None
     mutated_pred_us: float = float(it["launch_plan"]["recommended_wall_us"])
@@ -209,6 +222,9 @@ def prepare_mutation(
             fallback_dtype=dtype,
             **shape_kw,
         )
+        if sc_m["launch_plan"] is None:
+            res.update(status="unplaced", reason=sc_m["reason"], proposed_changes=applied_changes)
+            return Mutation(decision, res)
         mutated_code = sc_m["code"]
         bs_m: dict[str, Any] = sc_m["schedule_summary"]
         lp_m: dict[str, Any] = sc_m["launch_plan"]
@@ -220,18 +236,7 @@ def prepare_mutation(
             fam, spec, dev, eff_dt, bs_m, lp_m, m_launch, mutated_pred_us, mutated_cfg
         )
 
-    res: dict[str, Any] = {
-        "kind": "operator_evidence_mutation",
-        "verdict": it["verdict"],
-        "should_stop": bool(it["should_stop"]),
-        "forge_iteration": it,
-        "previous_config": cur_cfg,
-        "mutated_config": mutated_cfg,
-        "config_signature": _config_signature(mutated_cfg),
-        "applied_changes": applied_changes,
-        "predicted_wall_us": round(mutated_pred_us, 4),
-        "code": mutated_code,
-    }
+    res.update(applied_changes=applied_changes, predicted_wall_us=round(mutated_pred_us, 4), code=mutated_code)
     if mutated_smem_kb is not None:
         res["smem_kb"] = mutated_smem_kb
     if mutated_regs is not None:

@@ -191,6 +191,8 @@ def auto_optimize_operator(
         shape_kw = {k: v for k, v in spec_clean.items() if k in _SCAFFOLD_KWARGS}
         # Primary optimal scaffold
         sc_opt = synthesize_kernel_scaffold(fam, dev, dtype=dtype, backend="triton", include_launch_wrapper=True, **shape_kw)
+        if sc_opt["launch_plan"] is None:
+            raise ValueError(sc_opt["reason"])
         lp = sc_opt["launch_plan"]
         reg_map = {r["regime"]: float(r["total_wall_us"]) for r in lp["regimes"]}
         baseline_wall_us = reg_map["eager_triton_python"]
@@ -262,42 +264,43 @@ def auto_optimize_operator(
         sc_rc = synthesize_kernel_scaffold(
             fam, dev, dtype=dtype, backend="triton", include_launch_wrapper=True, max_regs_per_thread=cap_regs, **shape_kw
         )
-        bs_rc = sc_rc["schedule_summary"]
-        rc_launch = str(sc_rc["launch_plan"]["recommended_regime"])
-        rc_wall = float(sc_rc["launch_plan"]["recommended_wall_us"])
-        rc_cfg = {
-            "strategy": "register_capped_high_occupancy",
-            "backend": "triton",
-            "launch_mode": rc_launch,
-            "max_regs_per_thread": cap_regs,
-            "BLOCK_M": bs_rc.get("BLOCK_M"),
-            "BLOCK_N": bs_rc.get("BLOCK_N"),
-            "BLOCK_K": bs_rc.get("BLOCK_K"),
-            "num_warps": bs_rc.get("num_warps", 4),
-            "num_stages": bs_rc.get("num_stages", 2),
-            "split_k": bs_rc.get("split_k", 1),
-            "swizzle_xor": True,
-            "fp32_accum": True,
-        }
-        c_rc = {
-            "candidate_id": f"{fam}_triton_regcap{cap_regs}",
-            "strategy": "register_capped_high_occupancy",
-            "backend": "triton",
-            "launch_mode": rc_launch,
-            "predicted_wall_us": round(rc_wall, 4),
-            "smem_kb": round(float(bs_rc.get("staged_smem_kb", bs_rc.get("smem_kb", 12.0))), 2),
-            "regs_per_thread": min(cap_regs, int(bs_rc.get("est_regs_per_thread", cap_regs))),
-            "stability": check_algebraic_stability("direct", stab_dtype),
-            "ast_valid": bool(sc_rc["static_audit"]["ast_syntax_valid"]),
-            "static_audit": sc_rc["static_audit"],
-            "config": rc_cfg,
-            "code": sc_rc["code"],
-        }
-        _attach_physical_features(
-            c_rc,
-            *_decompose_family_features(fam, spec_clean, dev, dtype, bs_rc, sc_rc["launch_plan"], rc_launch, rc_wall, rc_cfg),
-        )
-        candidates_raw.append(c_rc)
+        if sc_rc["launch_plan"] is not None:
+            bs_rc = sc_rc["schedule_summary"]
+            rc_launch = str(sc_rc["launch_plan"]["recommended_regime"])
+            rc_wall = float(sc_rc["launch_plan"]["recommended_wall_us"])
+            rc_cfg = {
+                "strategy": "register_capped_high_occupancy",
+                "backend": "triton",
+                "launch_mode": rc_launch,
+                "max_regs_per_thread": cap_regs,
+                "BLOCK_M": bs_rc.get("BLOCK_M"),
+                "BLOCK_N": bs_rc.get("BLOCK_N"),
+                "BLOCK_K": bs_rc.get("BLOCK_K"),
+                "num_warps": bs_rc.get("num_warps", 4),
+                "num_stages": bs_rc.get("num_stages", 2),
+                "split_k": bs_rc.get("split_k", 1),
+                "swizzle_xor": True,
+                "fp32_accum": True,
+            }
+            c_rc = {
+                "candidate_id": f"{fam}_triton_regcap{cap_regs}",
+                "strategy": "register_capped_high_occupancy",
+                "backend": "triton",
+                "launch_mode": rc_launch,
+                "predicted_wall_us": round(rc_wall, 4),
+                "smem_kb": round(float(bs_rc.get("staged_smem_kb", bs_rc.get("smem_kb", 12.0))), 2),
+                "regs_per_thread": min(cap_regs, int(bs_rc.get("est_regs_per_thread", cap_regs))),
+                "stability": check_algebraic_stability("direct", stab_dtype),
+                "ast_valid": bool(sc_rc["static_audit"]["ast_syntax_valid"]),
+                "static_audit": sc_rc["static_audit"],
+                "config": rc_cfg,
+                "code": sc_rc["code"],
+            }
+            _attach_physical_features(
+                c_rc,
+                *_decompose_family_features(fam, spec_clean, dev, dtype, bs_rc, sc_rc["launch_plan"], rc_launch, rc_wall, rc_cfg),
+            )
+            candidates_raw.append(c_rc)
 
         # Candidate 3: CUDA / CuTe PDL-chained C++ scaffold (respecting regime feasibility!)
         sc_cu = synthesize_kernel_scaffold(fam, dev, dtype=dtype, backend="cuda", include_launch_wrapper=True, **shape_kw)
@@ -423,6 +426,8 @@ def auto_optimize_operator(
                     fallback_dtype=dtype,
                     **shape_kw,
                 )
+                if sc_p["launch_plan"] is None:
+                    continue
                 bs_p = sc_p["schedule_summary"]
                 lp_p = sc_p["launch_plan"]
                 p_launch = str(lp_p["recommended_regime"])
@@ -711,22 +716,23 @@ def auto_optimize_operator(
                     "code": None,
                 }
             )
-            candidates_raw.append(
-                {
-                    "candidate_id": "nonlinear_persistent_megakernel",
-                    "strategy": "persistent_megakernel",
-                    "backend": "triton",
-                    "launch_mode": str(lp_nl["recommended_regime"]),
-                    "predicted_wall_us": round(model_floor_us, 4),
-                    "smem_kb": 32.0,
-                    "regs_per_thread": 64,
-                    "stability": check_algebraic_stability("direct", stab_dtype),
-                    "ast_valid": bool(sc_nl["static_audit"]["ast_syntax_valid"]),
-                    "static_audit": sc_nl["static_audit"],
-                    "config": {"strategy": "persistent_megakernel", "launch_mode": str(lp_nl["recommended_regime"]), "fp32_accum": True},
-                    "code": sc_nl["code"],
-                }
-            )
+            if sc_nl["launch_plan"] is not None:
+                candidates_raw.append(
+                    {
+                        "candidate_id": "nonlinear_persistent_megakernel",
+                        "strategy": "persistent_megakernel",
+                        "backend": "triton",
+                        "launch_mode": str(lp_nl["recommended_regime"]),
+                        "predicted_wall_us": round(model_floor_us, 4),
+                        "smem_kb": 32.0,
+                        "regs_per_thread": 64,
+                        "stability": check_algebraic_stability("direct", stab_dtype),
+                        "ast_valid": bool(sc_nl["static_audit"]["ast_syntax_valid"]),
+                        "static_audit": sc_nl["static_audit"],
+                        "config": {"strategy": "persistent_megakernel", "launch_mode": str(lp_nl["recommended_regime"]), "fp32_accum": True},
+                        "code": sc_nl["code"],
+                    }
+                )
         else:
             alg_map = {a["algorithm"]: a for a in sem_rep["algorithms"]}
             baseline_wall_us = float(alg_map["sequential_eager"]["wall_us"])

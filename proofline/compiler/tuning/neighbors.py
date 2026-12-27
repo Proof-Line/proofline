@@ -214,6 +214,8 @@ def _materialize_candidate(
         )
     except ValueError:
         return None
+    if sc["launch_plan"] is None:
+        return None
     code: str = sc["code"]
     if eff_backend == "triton":
         try:
@@ -281,9 +283,9 @@ def generate_merged_candidates(
     # Fallback root ancestor when two initial portfolio roots are complementary Pareto winners.
     default_root_id: str = ""
     default_root_cfg: Mapping[str, Any] = {}
-    for cid, row in cands.items():
+    for root_id, row in cands.items():
         if not row.get("parent_id") and row.get("backend") in ("triton", "cuda"):
-            default_root_id = cid
+            default_root_id = root_id
             default_root_cfg = row.get("config") or {}
             break
 

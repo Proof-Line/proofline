@@ -93,7 +93,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_s.add_argument("--top-k-experts", type=_parse_cli_pos_int, setting="top_k_experts")
     p_s.add_argument("--ffn", type=_parse_cli_pos_int, setting="ffn")
     p_s.add_argument("--skew", type=_parse_cli_ge1_float, setting="skew")
-    p_s.add_argument("--out", type=_parse_cli_nonempty_str, default=None, help="Write generated kernel code to file")
+    p_s.add_argument(
+        "--out",
+        type=_parse_cli_nonempty_str,
+        default=None,
+        help="Write generated kernel code when a schedule fits the target",
+    )
     p_s.add_argument("--json", action="store_true")
 
     p_i: CommandParser = sub.add_parser(
@@ -227,7 +232,7 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
             ffn_dim=a.ffn,
             skew_factor=a.skew,
         )
-        if a.out:
+        if a.out and rep["code"] is not None:
             out_p: str = os.path.abspath(a.out)
             if os.path.isdir(out_p):
                 raise ValueError(f"--out points to an existing directory: {a.out!r}")
@@ -308,3 +313,7 @@ def _forge(a: argparse.Namespace, gpu_o: GPU) -> None:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_forge_report(rep))
+    # A domain query can legitimately have an empty result. A shell pipeline
+    # requesting a file must be able to tell if this run actually wrote it.
+    if a.forge_action == "scaffold" and a.out and rep["code"] is None:
+        raise SystemExit(1)

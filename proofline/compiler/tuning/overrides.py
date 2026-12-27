@@ -160,6 +160,8 @@ def _synthesize_scaffold_with_overrides(
             config_overrides=config_overrides,
             **shape_kw,
         )
+    if sc["code"] is None:
+        return sc
     sc = dict(sc)
     sc["code"] = _apply_override_code_reflectors(
         str(sc["code"]),

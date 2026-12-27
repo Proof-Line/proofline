@@ -18,6 +18,7 @@ def _render_cuda_cute_scaffold(
     config_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     ov = dict(config_overrides or {})
+    tile_label: str = "Starter" if ov else "Solved"
     swizzle = str(bs.get("smem_swizzle", "CuTe Swizzle<3,3,3>"))
     regs = int(ov.get("max_regs_per_thread") or bs.get("est_regs_per_thread", 128))
     bm = int(ov.get("BLOCK_M") or bs.get("BLOCK_M", bs.get("Br", 128)))
@@ -43,7 +44,7 @@ def _render_cuda_cute_scaffold(
         mma_isa = "tcgen05.mma.cta_group::2.kind::mxf4nvf4.block_scale" if is_fp4 else "tcgen05.mma.cta_group::2.kind::f16"
         return (
             f"// Proofline Forge Blackwell CuTe/CUTLASS-4 Warp-Specialized Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
-            f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+            f"// {tile_label} tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
             "#include <cuda_runtime.h>\n"
             "#include <cuda_bf16.h>\n"
             "#include <cuda/barrier>\n"
@@ -96,7 +97,7 @@ def _render_cuda_cute_scaffold(
         n_threads = max(128, min(512, int(ov.get("num_warps") or bs.get("num_warps", 4)) * 32))
         return (
             f"// Proofline Forge GeForce/Workstation Blackwell (sm120) CuTe TMA + mma.sync Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
-            f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+            f"// {tile_label} tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
             "// Arch profile: 100 KiB SMEM/SM (99 KiB/CTA opt-in), 48 warps/SM, 24 CTAs/SM, register-file accumulator\n"
             "#include <cuda_runtime.h>\n"
             "#include <cuda_bf16.h>\n"
@@ -131,7 +132,7 @@ def _render_cuda_cute_scaffold(
         # Hopper architecture: Producer/Consumer Warp-Specialized TMA + wgmma.mma_async + setmaxnreg ping-pong
         return (
             f"// Proofline Forge Hopper CuTe/CUTLASS-3 Warp-Specialized Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
-            f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+            f"// {tile_label} tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
             "#include <cuda_runtime.h>\n"
             "#include <cuda_bf16.h>\n"
             "#include <cuda/barrier>\n"
@@ -163,7 +164,7 @@ def _render_cuda_cute_scaffold(
     # Ampere / Ada / Generic CUDA: cp.async multi-stage ring buffer + CuTe Swizzle + mma.sync
     return (
         f"// Proofline Forge CUDA/CuTe Pipelined Kernel | family={family} | arch={arch} | dtype={dtype}{sfu_tag}\n"
-        f"// Solved tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
+        f"// {tile_label} tile: BM={bm}, BN={bn}, BK={bk}, stages={stages}, swizzle={swizzle}, max_regs={regs}, accum={acc_type}\n"
         "#include <cuda_runtime.h>\n"
         "#include <cuda_bf16.h>\n"
         "#include <cute/tensor.hpp>\n\n"

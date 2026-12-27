@@ -21,7 +21,13 @@ fresh directory:
 proofline forge scaffold gemm --m 2048 --n 32 --k 32 --gpu h100 --dtype bf16 --backend triton --out proj.py --json
 ```
 
-Inspect `static_audit`, `schedule_summary` and `falsification_checklist`.
+To reuse a [compiled physical environment](constraints.md), replace
+`--gpu h100` with `--constraints build/target.json`. Inspect `status` and
+`constraint_revision`. An `unplaced` result includes rejection counts;
+`code` and `launch_plan` are null. With `--out` the command leaves the
+destination untouched and exits 1. A report-only query exits 0.
+
+For a scheduled result inspect `static_audit`, `schedule_summary` and `falsification_checklist`.
 Parsing the generated source and estimating shared memory establish only
 static properties. Compile it with the target backend, compare outputs
 against a trusted reference including boundary shapes, then benchmark

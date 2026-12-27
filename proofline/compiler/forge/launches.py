@@ -20,8 +20,15 @@ from proofline.compiler.forge.policy import (
     Host,
     LaunchPolicy,
 )
-from proofline.config import current_config, effective_settings, load_config, to_plain
+from proofline.config import (
+    current_config,
+    effective_settings,
+    load_config,
+    to_plain,
+    use_config,
+)
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.hardware.constraints import ConstraintIR, host_configuration
 from proofline.hardware.devices import GPU, GPU_PRESETS
 
 
@@ -101,7 +108,7 @@ _STACK_BARRIERS: dict[str, str | None] = {
 
 def compare_host_device_stacks(
     kernel_est_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_kernels_in_chain: int | None = None,
     static_shapes: bool = True,
@@ -128,7 +135,9 @@ def compare_host_device_stacks(
     size = 0 if work_bytes is None else _strict_float(work_bytes, "work_bytes", min_val=0.0)
     ops = 0 if work_flops is None else _strict_float(work_flops, "work_flops", min_val=0.0)
     policy: LaunchPolicy = LAUNCH["default"]
-    cpu = GPU_PRESETS[policy.cpu_preset]
+    with use_config(host_configuration(dev)):
+        cpu: GPU = GPU_PRESETS[policy.cpu_preset]
+        cpu_peak: float = cpu.peak_flops(dtype)
     pairs, catalog = (
         _select_stacks(stacks) if stacks is not None else current_config().memoize(_stack_options)
     )
@@ -143,7 +152,7 @@ def compare_host_device_stacks(
         dev.BW,
         dev.peak_flops(dtype),
         cpu.BW,
-        cpu.peak_flops(dtype),
+        cpu_peak,
     )
     rows: list[dict[str, Any]] = []
     finite: bool = True
@@ -175,6 +184,7 @@ def compare_host_device_stacks(
     report: dict[str, Any] = {
         "kind": "host_device_stack_comparison",
         "device": dev.name,
+        "constraint_revision": dev.constraint_ir().revision(),
         "arch": dev.arch,
         "provenance": "ESTIMATED_WITH_CALIBRATION_ANCHORS",
         "calibration_anchors": to_plain(policy.anchors),
@@ -324,7 +334,7 @@ def _reason(
 
 def plan_launch_strategy(
     kernel_est_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_kernels_in_chain: int | None = None,
     static_shapes: bool = True,
@@ -411,6 +421,7 @@ def plan_launch_strategy(
     report: dict[str, Any] = {
         "kind": "kernel_launch_plan",
         "device": dev.name,
+        "constraint_revision": dev.constraint_ir().revision(),
         "arch": cap.arch,
         "num_kernels_in_chain": n_k,
         "kernel_exec_floor_us": total,

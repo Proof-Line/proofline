@@ -48,7 +48,8 @@ from proofline.compiler.forge.specialized import (
 )
 from proofline.config import effective_settings
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 
 
 class _Heads(Enum):
@@ -58,7 +59,7 @@ class _Heads(Enum):
 
 def synthesize_kernel_scaffold(
     family: str,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     backend: str | None = None,
@@ -92,7 +93,12 @@ def synthesize_kernel_scaffold(
     skew_factor: float | None = None,
     hbl_tile_hint: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Solve optimal microarch + launch schedule and emit an AST-verified executable kernel scaffold."""
+    """Emit a starter for an admitted schedule, or report its rejected domain.
+
+    Explicit config_overrides edit the starter even without a winner. In that
+    case the result has code but no launch plan. Prices always refer to the
+    selected base schedule, never to the user's edits.
+    """
     options: dict[str, Any] = effective_settings("forge")
     dtype = options["dtype"] if dtype is None else dtype
     backend = options["backend"] if backend is None else backend
@@ -122,16 +128,11 @@ def synthesize_kernel_scaffold(
     _strict_bool(include_launch_wrapper, "include_launch_wrapper")
     _strict_bool(static_shapes, "static_shapes")
     max_regs = _strict_int(max_regs_per_thread, "max_regs_per_thread", min_val=1, max_val=255)
-    dev = _resolve_gpu(gpu)
+    dev: GPU = _resolve_gpu(gpu)
+    target: ConstraintIR = dev.constraint_ir()
     cap = get_arch_capability(dev)
-
-    n_chain = 1
-    homog_batch = False
-    can_mega = False
-    smem_u: float | None = None
-    regs_u: int | None = None
-    autotune_cfgs: list[dict[str, Any]] = []
-    fn_label = "ProoflineKernel"
+    ep_ops: list[str] = list(epilogue_ops) if epilogue_ops else (["silu"] if family == "fused_mlp" else [])
+    sched: dict[str, Any]
 
     if family in ("gemm", "fused_mlp"):
         from proofline.scheduling.schedule_solver import solve_gemm_schedule
@@ -139,25 +140,8 @@ def synthesize_kernel_scaffold(
         n_i = _strict_int(n, "n", min_val=1)
         k_i = _strict_int(k, "k", min_val=1)
         b_i = _strict_int(batch, "batch", min_val=1)
-        ep_ops = list(epilogue_ops) if epilogue_ops else (["silu"] if family == "fused_mlp" else [])
         sched = solve_gemm_schedule(
-            m_i, n_i, k_i, batch=b_i, dtype=dtype, device=dev, epilogue_ops=ep_ops, max_regs_per_thread=max_regs
-        )
-        bs = sched.get("best_schedule") or {}
-        autotune_cfgs = list(sched.get("triton_autotune_configs") or [])
-        k_est_us = float(bs.get("est_effective_us", 10.0))
-        n_chain = 2 if (int(bs.get("split_k", 1)) > 1 or family == "fused_mlp") else 1
-        k_est_us = k_est_us / float(n_chain)
-        smem_u = float(bs.get("staged_smem_kb", 16.0))
-        regs_u = int(bs.get("est_regs_per_thread", 128))
-        fn_label = "FusedMlp" if family == "fused_mlp" else "FusedGemm"
-        code = (
-            _render_gemm_triton(
-                m_i, n_i, k_i, dtype, bs, autotune_cfgs, ep_ops, include_launch_wrapper,
-                cap=cap, sm_count=dev.sm_count, config_overrides=config_overrides,
-            )
-            if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap, bs, dtype=dtype, config_overrides=config_overrides)
+            m_i, n_i, k_i, batch=b_i, dtype=dtype, device=target, epilogue_ops=ep_ops, max_regs_per_thread=max_regs
         )
     elif family == "attention":
         from proofline.scheduling.non_gemm_solvers import solve_attention_schedule
@@ -176,22 +160,8 @@ def synthesize_kernel_scaffold(
             causal=_strict_bool(causal, "causal"),
             dtype=dtype,
             kv_dtype=None,
-            device=dev,
+            device=target,
             max_regs_per_thread=max_regs,
-        )
-        bs = sched.get("best_schedule") or {}
-        k_est_us = float(bs.get("est_effective_us", 10.0))
-        n_chain = 2 if int(bs.get("split_kv", 1)) > 1 else 1
-        k_est_us = k_est_us / float(n_chain)
-        smem_u = float(bs.get("staged_smem_kb", 16.0))
-        regs_u = int(bs.get("est_regs_per_thread", 64))
-        fn_label = "FlashAttn"
-        if config_overrides:
-            bs = {**bs, **{k_o: v_o for k_o, v_o in config_overrides.items() if k_o in ("Br", "Bc", "num_warps", "num_stages", "split_kv") and v_o is not None}}
-        code = (
-            _render_attention_triton(sched["problem"], bs, include_launch_wrapper, config_overrides=config_overrides)
-            if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap, bs, dtype=dtype, config_overrides=config_overrides)
         )
     elif family == "reduction":
         from proofline.scheduling.non_gemm_solvers import solve_fused_reduction_schedule
@@ -200,22 +170,7 @@ def synthesize_kernel_scaffold(
         nr = _strict_int(num_rows, "num_rows", min_val=1)
         hd = _strict_int(hidden_dim, "hidden_dim", min_val=1)
         sched = solve_fused_reduction_schedule(
-            op_kind=op_kind, num_rows=nr, hidden_dim=hd, dtype=dtype, device=dev, max_regs_per_thread=max_regs
-        )
-        bs = sched.get("best_schedule") or {}
-        k_est_us = float(bs.get("est_effective_us", 2.0))
-        n_chain = 2 if int(bs.get("split_row", 1)) > 1 else 1
-        k_est_us = k_est_us / float(n_chain)
-        can_mega = True
-        smem_u = float(bs.get("staged_smem_kb", 4.0))
-        regs_u = int(bs.get("est_regs_per_thread", 32))
-        fn_label = "FusedReduction"
-        if config_overrides:
-            bs = {**bs, **{k_o: v_o for k_o, v_o in config_overrides.items() if k_o in ("num_warps", "regime") and v_o is not None}}
-        code = (
-            _render_reduction_triton(op_kind, hd, bs, include_launch_wrapper, config_overrides=config_overrides)
-            if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap, bs, dtype=dtype, config_overrides=config_overrides)
+            op_kind=op_kind, num_rows=nr, hidden_dim=hd, dtype=dtype, device=target, max_regs_per_thread=max_regs
         )
     elif family == "moe":
         from proofline.scheduling.non_gemm_solvers import (
@@ -231,33 +186,20 @@ def synthesize_kernel_scaffold(
             dtype=dtype,
             weight_dtype=None,
             gated_mlp=True,
-            device=dev,
+            device=target,
             max_regs_per_thread=max_regs,
-        )
-        bs = sched.get("best_schedule") or {}
-        e_act = max(2, int(sched["problem"]["active_experts"]))
-        k_est_us = float(bs.get("est_effective_us", 100.0)) / float(e_act)
-        n_chain = e_act  # Compare E separate expert launches vs 1 grouped persistent launch!
-        homog_batch = True
-        smem_u = float(bs.get("staged_smem_kb", 16.0))
-        regs_u = int(bs.get("est_regs_per_thread", 64))
-        fn_label = "PersistentMoE"
-        if config_overrides:
-            bs = {**bs, **{k_o: v_o for k_o, v_o in config_overrides.items() if k_o in ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "num_stages") and v_o is not None}}
-        code = (
-            _render_moe_triton(sched["problem"], bs, include_launch_wrapper, config_overrides=config_overrides)
-            if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap, bs, dtype=dtype, config_overrides=config_overrides)
         )
     else:  # recurrent_megakernel
         nr = _strict_int(num_rows, "num_rows", min_val=1)
         hd = _strict_int(hidden_dim, "hidden_dim", min_val=1)
         st = _strict_int(recurrent_steps, "recurrent_steps", min_val=2, max_val=256)
-        bpe = float(dtype_bytes(dtype))
+        bpe: float = target.profile.storage_bytes(target.canonical_format(str(dtype)))
         step_bytes = float(nr * hd) * bpe * 2.0 + float(hd) * bpe
         step_us = max((step_bytes / float(dev.BW)) * 1e6, float(dev.tau_graph) * 1e6)
         nw = 8 if hd >= 2048 else 4
-        bs = {
+        threads: int = nw * target.limits.warp_size
+        registers: int = min(96, max(32, math.ceil(hd / threads) * 4 + 24))
+        bs: dict[str, Any] = {
             "schedule_kind": "persistent_recurrent_megakernel",
             "recurrent_steps": st,
             "num_rows": nr,
@@ -265,66 +207,148 @@ def synthesize_kernel_scaffold(
             "num_warps": nw,
             "est_effective_us": round(step_us * float(st), 3),
             "staged_smem_kb": round((float(hd) * 4.0) / 1024.0, 2),
-            "est_regs_per_thread": min(96, max(32, int(math.ceil(hd / (nw * 32.0))) * 4 + 24)),
+            "est_regs_per_thread": registers,
         }
-        sched = {"op_family": "recurrent_megakernel", "device": dev.name, "arch": cap.arch, "best_schedule": bs}
-        k_est_us = step_us
-        n_chain = st
-        can_mega = True
-        smem_u = float(bs["staged_smem_kb"])
-        regs_u = int(bs["est_regs_per_thread"])
-        fn_label = "PersistentRecurrentLoop"
-        nw = int((config_overrides or {}).get("num_warps") or nw)
-        code = (
-            _render_recurrent_megakernel_triton(hd, st, nw, include_launch_wrapper, config_overrides=config_overrides)
-            if backend == "triton"
-            else _render_cuda_cute_scaffold(family, cap, bs, dtype=dtype, config_overrides=config_overrides)
+        allocation = target.evaluate_launch(
+            threads=threads, registers=registers,
+            shared_bytes=hd * 4.0,
         )
+        barrier: str | None = (
+            allocation["limiters"][0] if allocation["feasible"] is False
+            else "max_regs_cap" if registers > max_regs else None
+        )
+        sched = {
+            "problem": {"num_rows": nr, "hidden_dim": hd, "recurrent_steps": st},
+            "n_candidates_evaluated": 1,
+            "n_feasible": int(barrier is None),
+            "rejection_histogram": {barrier: 1} if barrier else {},
+            "best_schedule": bs if barrier is None else None,
+        }
 
-    launch_plan = plan_launch_strategy(
-        k_est_us,
-        dev,
-        num_kernels_in_chain=n_chain,
-        static_shapes=static_shapes,
-        homogeneous_batch_launches=homog_batch,
-        can_fuse_megakernel=can_mega,
-        smem_union_kb=smem_u,
-        regs_union=regs_u,
-        fn_name=fn_label,
-    )
-    static_audit = (
+    # Launch estimates describe the solver's selected schedule. Editing a
+    # scaffold is a separate operation: never manufacture a price for it.
+    best: dict[str, Any] | None = sched["best_schedule"]
+    rejected: dict[str, int] = sched["rejection_histogram"]
+    attempts: int = sched["n_candidates_evaluated"]
+    status: str = "override" if config_overrides else "scheduled" if best else "unplaced"
+    report: dict[str, Any] = {
+        "kind": "kernel_forge_scaffold",
+        "status": status,
+        "family": family,
+        "backend": backend,
+        "device": dev.name,
+        "arch": cap.arch,
+        "constraint_revision": target.revision(),
+        "dtype": dtype,
+        "problem": sched["problem"],
+        "n_candidates_evaluated": attempts,
+        "n_feasible": sched["n_feasible"],
+        "rejection_histogram": rejected,
+        "schedule_summary": best or {},
+        "hbl_tile_hint": dict(hbl_tile_hint) if isinstance(hbl_tile_hint, Mapping) else None,
+        "narrowed_autotune_configs": sched.get("triton_autotune_configs", []),
+        "launch_plan": None,
+        "estimate_scope": "base_schedule" if best else None,
+        "static_audit": {"ast_syntax_valid": None, "smem_within_cta_cap": None},
+        "code": None,
+    }
+    if best is None:
+        reasons: str = ", ".join(f"{key}={value}" for key, value in sorted(rejected.items()))
+        report["reason"] = (
+            f"No feasible {family} schedule for {dev.name} ({cap.arch}) "
+            f"in the requested domain: {attempts} evaluated; "
+            f"{reasons or 'no candidate matches the selected policy and target'}"
+        )
+        if status == "unplaced":
+            return _sanitize_json(report)
+
+    bs = dict(best or {})
+    if config_overrides:
+        report["config_overrides"] = dict(config_overrides)
+        fields: tuple[str, ...] = {
+            "attention": ("Br", "Bc", "num_warps", "num_stages", "split_kv"),
+            "reduction": ("num_warps", "regime"),
+            "moe": ("BLOCK_M", "BLOCK_N", "BLOCK_K", "num_warps", "num_stages"),
+        }.get(family, ())
+        bs.update({key: config_overrides[key] for key in fields if config_overrides.get(key) is not None})
+        if best:
+            report["schedule_summary"] = bs
+
+    if backend == "cuda":
+        code: str = _render_cuda_cute_scaffold(
+            family, cap, bs, dtype=target.canonical_format(str(dtype)), config_overrides=config_overrides
+        )
+    elif family in ("gemm", "fused_mlp"):
+        code = _render_gemm_triton(
+            m_i, n_i, k_i, dtype, bs, report["narrowed_autotune_configs"], ep_ops, include_launch_wrapper,
+            cap=cap, sm_count=dev.sm_count, config_overrides=config_overrides,
+        )
+    elif family == "attention":
+        code = _render_attention_triton(sched["problem"], bs, include_launch_wrapper, config_overrides=config_overrides)
+    elif family == "reduction":
+        code = _render_reduction_triton(op_kind, hd, bs, include_launch_wrapper, config_overrides=config_overrides)
+    elif family == "moe":
+        code = _render_moe_triton(sched["problem"], bs, include_launch_wrapper, config_overrides=config_overrides)
+    else:
+        nw = int((config_overrides or {}).get("num_warps") or nw)
+        code = _render_recurrent_megakernel_triton(hd, st, nw, include_launch_wrapper, config_overrides=config_overrides)
+
+    smem_u: float | None = None
+    if best is not None:
+        n_chain: int = 1
+        if family in ("gemm", "fused_mlp"):
+            n_chain = 2 if int(best.get("split_k", 1)) > 1 or family == "fused_mlp" else 1
+        elif family == "attention":
+            n_chain = 2 if int(best.get("split_kv", 1)) > 1 else 1
+        elif family == "reduction":
+            n_chain = 2 if int(best.get("split_row", 1)) > 1 else 1
+        elif family == "moe":
+            n_chain = max(2, int(sched["problem"]["active_experts"]))
+        else:
+            n_chain = st
+        labels: dict[str, str] = {
+            "gemm": "FusedGemm", "fused_mlp": "FusedMlp", "attention": "FlashAttn",
+            "reduction": "FusedReduction", "moe": "PersistentMoE",
+            "recurrent_megakernel": "PersistentRecurrentLoop",
+        }
+        smem_u = float(best["staged_smem_kb"])
+        report["launch_plan"] = plan_launch_strategy(
+            step_us if family == "recurrent_megakernel" else float(best["est_effective_us"]) / n_chain,
+            dev,
+            num_kernels_in_chain=n_chain,
+            static_shapes=static_shapes,
+            homogeneous_batch_launches=family == "moe",
+            can_fuse_megakernel=family in ("reduction", "recurrent_megakernel"),
+            smem_union_kb=smem_u,
+            regs_union=int(best["est_regs_per_thread"]),
+            fn_name=labels[family],
+        )
+    if config_overrides:
+        marker: str = "#" if backend == "triton" else "//"
+        code = f"{marker} Explicit starter overrides: launch resources require verification.\n" + code
+    audit: dict[str, Any] = (
         _audit_generated_triton_source(code, smem_kb=smem_u, smem_cap_kb=cap.max_smem_per_cta_kb)
         if backend == "triton"
-        else {"ast_syntax_valid": True, "has_launch_optimization_wrapper": ("cudaGraph" in code or "cudaLaunchKernelEx" in code), "smem_within_cta_cap": (smem_u is None) or (smem_u <= cap.max_smem_per_cta_kb)}
+        else {"ast_syntax_valid": True, "has_launch_optimization_wrapper": ("cudaGraph" in code or "cudaLaunchKernelEx" in code), "smem_within_cta_cap": smem_u is not None and smem_u <= cap.max_smem_per_cta_kb}
     )
-
-    return _sanitize_json(
-        {
-            "kind": "kernel_forge_scaffold",
-            "family": family,
-            "backend": backend,
-            "device": dev.name,
-            "arch": cap.arch,
-            "dtype": dtype,
-            "schedule_summary": bs,
-            "hbl_tile_hint": dict(hbl_tile_hint) if isinstance(hbl_tile_hint, Mapping) else None,
-            "narrowed_autotune_configs": autotune_cfgs,
-            "launch_plan": launch_plan,
-            "static_audit": static_audit,
-            "code": code,
-            "falsification_checklist": [
-                "Run FP32 numerical parity check (`proofline locate-error` if parity fails) before benchmarking speed.",
-                "Verify compiled `ptxas --verbose` reports 0 spill stores and register count <= occupancy cliff.",
-                "Benchmark with `proofline bench` (interleaved A/B-B/A, L2 flush, 95% CI) using the recommended launch regime.",
-            ],
-            "provenance": "DERIVED_AND_ESTIMATED",
-        }
+    if config_overrides:
+        audit["smem_within_cta_cap"] = None
+    report.update(
+        code=code,
+        static_audit=audit,
+        falsification_checklist=[
+            "Run FP32 numerical parity check (`proofline locate-error` if parity fails) before benchmarking speed.",
+            "Verify compiled `ptxas --verbose` reports 0 spill stores and register count <= occupancy cliff.",
+            "Benchmark with `proofline bench` (interleaved A/B-B/A, L2 flush, 95% CI) using the recommended launch regime.",
+        ],
+        provenance="UNVERIFIED_OVERRIDE" if config_overrides else "DERIVED_AND_ESTIMATED",
     )
+    return _sanitize_json(report)
 
 
 def forge_iterate(
     kernel_floor_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     measured_us: float | None = None,
     current_launch_mode: str | None = None,
@@ -392,8 +416,19 @@ def format_forge_report(report: Mapping[str, Any]) -> str:
     if kind == "kernel_forge_scaffold":
         lp = report["launch_plan"]
         sa = report["static_audit"]
+        heading: str = (
+            f"[Kernel Forge Scaffold] family={report['family']} backend={report['backend']} "
+            f"on {report['device']} ({report['arch']}, {report['dtype']})"
+        )
+        if lp is None:
+            detail: str = f"{heading}\n  {report['reason']}"
+            if report["code"] is not None:
+                detail += f"\n  Explicit starter override (unverified)\n{report['code']}"
+            return detail
+        if report.get("status") == "override":
+            heading += "\n  Explicit starter override (unverified); estimates refer to the base schedule."
         lines = [
-            f"[Kernel Forge Scaffold] family={report['family']} backend={report['backend']} on {report['device']} ({report['arch']}, {report['dtype']})",
+            heading,
             f"  Schedule   : {report['schedule_summary'].get('schedule_kind')} | exec_floor={lp['kernel_exec_floor_us']:.2f} us | "
             f"launch={lp['recommended_regime']} ({lp['recommended_wall_us']:.2f} us, {lp['recommended_speedup_vs_eager_x']:.2f}x vs eager)",
             f"  Static Gate: syntax_ok={sa.get('ast_syntax_valid')} | masked={sa.get('has_masked_memory_ops')} | "

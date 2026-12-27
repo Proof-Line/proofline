@@ -55,7 +55,8 @@ def _render_gemm_triton(
             }
         )
     limit: int = TUNING["default"].autotune_limit
-    for c in (cfgs[:limit] or [bs.get("triton_config", {})]):
+    # An unplaced explicit starter has no solver-selected alternate tile.
+    for c in cfgs[:limit] or ([bs.get("triton_config", {})] if bs or not raw_cfgs else []):
         raw_cfgs.append(
             {
                 "BLOCK_SIZE_M": int(c.get("BLOCK_SIZE_M", bs.get("BLOCK_M", 128))),
