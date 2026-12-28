@@ -467,22 +467,24 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
     const bool dense_inputs = std::ranges::all_of(facts, [](const auto& item) {
         return item.invariant.contiguous == true;
     });
-    strided =
-        !runtime.autograd
-        && (site().rotary || (pointwise && runtime.triton && !runtime.direct && !dense_inputs));
-    if (runtime.direct && !runtime.autograd) {
+    strided = site().rotary
+              || (!runtime.autograd && pointwise && runtime.triton && !runtime.direct
+                  && !dense_inputs);
+    if (runtime.direct) {
         if (site().rotary) {
             rotary = rotary_axes(facts);
             strided = !rotary;
         }
-        layout(*this);
-        if (summary && site().result && (pointwise || program.family == KernelFamily::RmsNorm)) {
-            const auto* value = summary->refinements.value(*site().result);
-            if (value && value->dense_input_strides) {
-                const auto shape = concrete(*value);
-                const auto& strides = *value->dense_input_strides;
-                if (shape && shape->size() == strides.size() && !dense(*shape, strides))
-                    output = {*shape, strides};
+        if (!runtime.autograd) {
+            layout(*this);
+            if (summary && site().result && (pointwise || program.family == KernelFamily::RmsNorm)) {
+                const auto* value = summary->refinements.value(*site().result);
+                if (value && value->dense_input_strides) {
+                    const auto shape = concrete(*value);
+                    const auto& strides = *value->dense_input_strides;
+                    if (shape && shape->size() == strides.size() && !dense(*shape, strides))
+                        output = {*shape, strides};
+                }
             }
         }
     }
@@ -509,8 +511,11 @@ KernelCall::launcher(
     const auto tiles = direct && tile.dynamic
                            ? std::span<const kernels::LaunchBucket>(source.guard.buckets)
                            : std::span<const kernels::LaunchBucket>{};
-    if (source.rotary)
+    if (source.rotary) {
+        if (runtime.autograd && backend == kernels::Backend::Triton)
+            return kernels::emission::rotary_autograd_launcher(program, key, direct, rotary, tiles);
         return kernels::emission::rotary_launcher(program, key, backend, direct, rotary, tiles);
+    }
     if (backend == kernels::Backend::Cuda)
         return kernels::emission::cuda_graph_launcher(
             program,
