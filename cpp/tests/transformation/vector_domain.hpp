@@ -25,7 +25,9 @@ test_vector_domain() {
     // A logical row can exceed both the single-CTA storage limit and
     // the historical one-pass width. Rebuild the demand at both sides
     // of each mode switch, including merged single-warp buckets.
-    constexpr std::size_t widths[] = {17, 33, 960, 1025, 8193, 16384, 24000, 30100, 128256};
+    static constexpr std::size_t widths[] = {
+        17, 33, 960, 1025, 8193, 16384, 24000, 30100, 128256
+    };
     const auto verify = [&](Backend backend, int threads, int bytes, KernelFamily family) {
         limits.max_threads = threads;
         limits.smem_per_sm = limits.smem_reservation + bytes;

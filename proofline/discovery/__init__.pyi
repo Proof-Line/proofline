@@ -93,6 +93,16 @@ from proofline.discovery.sfu_approx import (
     compare_scalar_approx_on_gpu as compare_scalar_approx_on_gpu,
 )
 from proofline.discovery.sfu_approx import (
+    emit_cuda_approx_expr as emit_cuda_approx_expr,
+)
+from proofline.discovery.sfu_approx import emit_hip_approx_expr as emit_hip_approx_expr
+from proofline.discovery.sfu_approx import (
+    emit_metal_approx_expr as emit_metal_approx_expr,
+)
+from proofline.discovery.sfu_approx import (
+    emit_native_approx_expr as emit_native_approx_expr,
+)
+from proofline.discovery.sfu_approx import (
     emit_triton_approx_expr as emit_triton_approx_expr,
 )
 from proofline.discovery.sfu_approx import eval_approx_scalar as eval_approx_scalar

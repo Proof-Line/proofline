@@ -3,9 +3,10 @@
 #include "proofline/semantics/linkage.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cmath>
-#include <initializer_list>
+#include <span>
 #include <stdexcept>
 #include <type_traits>
 #include <variant>
@@ -37,8 +38,8 @@ struct Field {
 struct Operation {
     const char* op;
     Effect effect;
-    std::initializer_list<std::size_t> operands;
-    std::initializer_list<Field> fields;
+    std::span<const std::size_t> operands;
+    std::span<const Field> fields;
 };
 
 // One definition of both the producer and consumer. Operand numbers are
@@ -47,72 +48,73 @@ struct Operation {
 // select distinct layer parameters/state on each iteration. A dense layer
 // uses the identity route. Only the mixer carries sequence state.
 using S = ModelShape;
+constexpr std::array<std::size_t, 1> ops_embed{0};
+constexpr std::array<std::size_t, 1> ops_mixer{1};
+constexpr std::array<std::size_t, 1> ops_router{2};
+constexpr std::array<std::size_t, 2> ops_ffn{2, 3};
+constexpr std::array<std::size_t, 2> ops_repeat{1, 4};
+constexpr std::array<std::size_t, 1> ops_logits{5};
+
+constexpr std::array<Field, 8> fields_embed{{
+    {"d_model", &S::d_model},
+    {"vocab_size", &S::vocab_size},
+    {"vision_tokens_per_image", &S::vision_tokens_per_image},
+    {"vision_params", &S::vision_params},
+    {"vision_flops_per_image", &S::vision_flops_per_image},
+    {"ngram_params", &S::ngram_params},
+    {"ngram_lookup_rows_per_tok", &S::ngram_lookup_rows_per_tok},
+    {"unquantized_embeddings", &DecoderIR::unquantized_embeddings},
+}};
+constexpr std::array<Field, 18> fields_mixer{{
+    {"n_q_heads", &S::n_q_heads},
+    {"n_kv_heads", &S::n_kv_heads},
+    {"d_head", &S::d_head},
+    {"d_head_v", &S::d_head_v},
+    {"kv_lora_rank", &S::kv_lora_rank},
+    {"q_lora_rank", &S::q_lora_rank},
+    {"qk_nope_head_dim", &S::qk_nope_head_dim},
+    {"qk_rope_head_dim", &S::qk_rope_head_dim},
+    {"mla_rope_default", &S::mla_rope_default},
+    {"sliding_window", &S::sliding_window},
+    {"sliding_window_pattern", &S::sliding_window_pattern},
+    {"num_sliding_layers", &S::num_sliding_layers},
+    {"num_full_layers", &S::num_full_layers},
+    {"full_attention_interval", &S::full_attention_interval},
+    {"ssm_state_size", &S::ssm_state_size},
+    {"ssm_heads", &S::ssm_heads},
+    {"ssm_inner_size", &S::ssm_inner_size},
+    {"sparse_attn_kv_budget", &S::sparse_attn_kv_budget},
+}};
+constexpr std::array<Field, 5> fields_router{{
+    {"n_routed_experts", &S::n_routed_experts},
+    {"top_k", &S::top_k},
+    {"n_shared_experts", &S::n_shared_experts},
+    {"first_k_dense_replace", &S::first_k_dense_replace},
+    {"moe_layer_freq", &S::moe_layer_freq},
+}};
+constexpr std::array<Field, 3> fields_ffn{{
+    {"d_ff", &S::d_ff},
+    {"mlp_matrices", &S::mlp_matrices},
+    {"d_expert", &S::d_expert},
+}};
+constexpr std::array<Field, 1> fields_repeat{{
+    {"n_layers", &S::n_layers},
+}};
+constexpr std::array<Field, 4> fields_logits{{
+    {"tie_word_embeddings", &S::tie_word_embeddings},
+    {"prefill_full_logits", &S::prefill_full_logits},
+    {"mtp_params", &S::mtp_params},
+    {"unquantized_lm_head", &DecoderIR::unquantized_lm_head},
+}};
+
 constexpr Operation graph[] = {
     {"argument", Effect::Pure, {}, {}},
-    {"decoder.embedding",
-     Effect::Pure,
-     {0},
-     {
-         {"d_model", &S::d_model},
-         {"vocab_size", &S::vocab_size},
-         {"vision_tokens_per_image", &S::vision_tokens_per_image},
-         {"vision_params", &S::vision_params},
-         {"vision_flops_per_image", &S::vision_flops_per_image},
-         {"ngram_params", &S::ngram_params},
-         {"ngram_lookup_rows_per_tok", &S::ngram_lookup_rows_per_tok},
-         {"unquantized_embeddings", &DecoderIR::unquantized_embeddings},
-     }},
-    {"decoder.mixer",
-     Effect::State,
-     {1},
-     {
-         {"n_q_heads", &S::n_q_heads},
-         {"n_kv_heads", &S::n_kv_heads},
-         {"d_head", &S::d_head},
-         {"d_head_v", &S::d_head_v},
-         {"kv_lora_rank", &S::kv_lora_rank},
-         {"q_lora_rank", &S::q_lora_rank},
-         {"qk_nope_head_dim", &S::qk_nope_head_dim},
-         {"qk_rope_head_dim", &S::qk_rope_head_dim},
-         {"mla_rope_default", &S::mla_rope_default},
-         {"sliding_window", &S::sliding_window},
-         {"sliding_window_pattern", &S::sliding_window_pattern},
-         {"num_sliding_layers", &S::num_sliding_layers},
-         {"num_full_layers", &S::num_full_layers},
-         {"full_attention_interval", &S::full_attention_interval},
-         {"ssm_state_size", &S::ssm_state_size},
-         {"ssm_heads", &S::ssm_heads},
-         {"ssm_inner_size", &S::ssm_inner_size},
-         {"sparse_attn_kv_budget", &S::sparse_attn_kv_budget},
-     }},
-    {"decoder.router",
-     Effect::Pure,
-     {2},
-     {
-         {"n_routed_experts", &S::n_routed_experts},
-         {"top_k", &S::top_k},
-         {"n_shared_experts", &S::n_shared_experts},
-         {"first_k_dense_replace", &S::first_k_dense_replace},
-         {"moe_layer_freq", &S::moe_layer_freq},
-     }},
-    {"decoder.ffn",
-     Effect::Pure,
-     {2, 3},
-     {
-         {"d_ff", &S::d_ff},
-         {"mlp_matrices", &S::mlp_matrices},
-         {"d_expert", &S::d_expert},
-     }},
-    {"decoder.repeat", Effect::Pure, {1, 4}, {{"n_layers", &S::n_layers}}},
-    {"decoder.logits",
-     Effect::Pure,
-     {5},
-     {
-         {"tie_word_embeddings", &S::tie_word_embeddings},
-         {"prefill_full_logits", &S::prefill_full_logits},
-         {"mtp_params", &S::mtp_params},
-         {"unquantized_lm_head", &DecoderIR::unquantized_lm_head},
-     }},
+    {"decoder.embedding", Effect::Pure, ops_embed, fields_embed},
+    {"decoder.mixer", Effect::State, ops_mixer, fields_mixer},
+    {"decoder.router", Effect::Pure, ops_router, fields_router},
+    {"decoder.ffn", Effect::Pure, ops_ffn, fields_ffn},
+    {"decoder.repeat", Effect::Pure, ops_repeat, fields_repeat},
+    {"decoder.logits", Effect::Pure, ops_logits, fields_logits},
 };
 
 template <typename Model, typename Member>

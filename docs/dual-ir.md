@@ -160,7 +160,7 @@ The installed CLI includes a self-contained example: `proofline skill paired`.
 | [Training and fleet](fleet.md#replay-a-saved-model-and-site) | `plan`, `cluster(model, action="train")` | `plan` / `target`; `cluster` / `model`; device or system image |
 | [Resource program](program.md#price-a-saved-invocation) | `compile_program`, `solve` | `solve [COST_FILE] --ir FILE` / `ir`, optional `program` |
 | [Rewrites and publication](compiler.md#compile-two-saved-images) | `compile`, `optimize`, `blueprint` | Same verbs / `target` |
-| [Scheduling](scheduling.md) and [implementation](forge.md#forge-from-saved-images) | `schedule`, `forge` | `schedule`, `forge` / `ir`; FX codegen uses `target` |
+| [Scheduling](scheduling.md) and [implementation](forge.md#forge-from-saved-images) | `schedule`, `forge` (`scaffold`, `launch`, `iterate`, `microkernel`, `audit_kernel`) | `schedule`, `forge` / `ir`; FX codegen uses `target` |
 | [Algebra](discovery.md#discover-a-region-in-a-saved-program) and [precision](precision.md#plan-precision-from-a-saved-graph) | `discover`, `pareto` | `discover`, `pareto op` / `ir`; `pareto module` / `target` |
 | [Operators and model tuning](experiments.md#tune-and-replay-two-saved-images) | `autoopt`, `operator_session`, `rank`, `diagnose`, `autoloop` | `autoopt` / `ir`; `autoloop` / `baseline` or `candidate`, then saved session |
 | [Runtime evidence](experiments.md#measure-two-saved-programs) | `bench`, `locate_error`, `gap` | `bench`, `locate-error` / `baseline`, `candidate`; `gap` / reconcile: `target` |

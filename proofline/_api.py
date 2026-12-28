@@ -92,6 +92,10 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "TARGET_FUNCTIONS",
         "compare_scalar_approx_on_accelerator",
         "compare_scalar_approx_on_gpu",
+        "emit_cuda_approx_expr",
+        "emit_hip_approx_expr",
+        "emit_metal_approx_expr",
+        "emit_native_approx_expr",
         "emit_triton_approx_expr",
         "eval_approx_scalar",
         "eval_approx_torch",
@@ -326,6 +330,12 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "microarch_report",
         "print_hardware_compare",
     ),
+    "scheduling.microkernel": (
+        "MICROKERNEL_FAMILIES",
+        "compare_microkernel_targets",
+        "format_microkernel_report",
+        "plan_microkernel_squeeze",
+    ),
     "scheduling.non_gemm_solvers": (
         "solve_attention_schedule",
         "solve_fused_reduction_schedule",
@@ -337,6 +347,10 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "precision_pareto_sweep",
         "precision_sweep",
         "print_precision_sweep",
+    ),
+    "evidence.kernel_source_audit": (
+        "audit_microkernel_source",
+        "format_microkernel_audit_report",
     ),
     "evidence.ptx_perf": (
         "audit_ptx_performance",

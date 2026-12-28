@@ -35,6 +35,38 @@ rates, `--kernels` for a different launch count, or explicit per-kernel
 model in `semantic_chain` alongside the timing source. `--measured-us`
 remains a separate observation.
 
+## Cross-vendor micro-kernel contracts and source audits
+
+For hand-tuned or agent-authored CUDA, HIP, Metal, and accelerator kernels
+whose inner loops embed non-standard scans or backward identities (such as
+Stick-Breaking Attention, GLA, or Mamba-2 SSD), `forge microkernel` and
+`forge audit-kernel` run on the same paired Semantic IR + Constraint IR path
+($A = Q(S, \Phi)$) alongside `proofline skill microkernel`:
+
+```sh
+proofline forge microkernel stick_breaking \
+  --ir model.json --entry Projection --region 0 --constraints target.json --training
+proofline forge microkernel stick_breaking \
+  --compare-gpus a100,rtx4090,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured \
+  --dtype bf16 --head-dim 64 --q-len 2048 --phase training
+proofline forge audit-kernel path/to/kernel.cu \
+  --ir model.json --region 0 --constraints target.json --training
+```
+
+In Python, call `engine.forge(model, action="microkernel", family="stick_breaking", region=0)`
+or `engine.forge(model, action="audit_kernel", source="path/to/kernel.cu", region=0)`.
+In MCP, `proofline_forge` accepts `action="microkernel"` and `action="audit_kernel"`
+with the same inline `ir` and `constraints` fields as `scaffold`.
+
+`microkernel` maps each target's Constraint IR to its matrix/fragment
+ownership contract, multi-stage ring-buffer sizing, 4-unit cycle breakdown
+(`mma` / `sfu` / `fma` / `hbm`), and certified 0-SFU Estrin FMA replacements
+(`emit_native_approx_expr` for CUDA/HIP/Metal/Triton). `audit-kernel`
+statically flags ISA/wavefront traps (such as `wgmma`/`tcgen05` on `sm120` or
+32-lane masks on AMD CDNA wave64), single-buffered async staging, dense inner
+barriers, FMA-blocking `__fmul_rn`/`__fadd_rn` intrinsics in low-precision
+paths, and offloadable SFU chains.
+
 For MCP, use `proofline_forge` with `action` equal to `scaffold`, `launch`
 or `iterate` and the same inline `ir`, `constraints` and binding fields as
 `proofline_schedule`. With `action="fx_codegen"`, pass the inline entry as
