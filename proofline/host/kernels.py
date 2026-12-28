@@ -444,6 +444,7 @@ def _project_microkernel_site(
             kv_len=int(dims.get("kv_len", dims.get("q_len", 1))),
             head_dim=int(dims.get("head_dim", 64)),
             causal=bool(dims.get("causal", True)),
+            causal_alignment=str(dims.get("causal_alignment") or "bottom_right"),
         )
     elif site_fam in ("gemm", "fused_mlp"):
         derived.update(
@@ -462,6 +463,7 @@ def _project_microkernel_site(
             kv_len=int(dims.get("num_rows", 64)),
             head_dim=int(dims.get("hidden_dim", 64)),
             causal=False,
+            op_kind=str(dims.get("op_kind") or site.get("op") or ""),
         )
     else:
         shapes = site.get("input_shapes") or ()
@@ -624,6 +626,8 @@ def forge_ir(
                         "kv_len",
                         "head_dim",
                         "causal",
+                        "causal_alignment",
+                        "op_kind",
                         "emit_sfu_offload",
                         "sfu_max_abs_err",
                         "top_k",
@@ -649,6 +653,8 @@ def forge_ir(
                                     "kv_len",
                                     "head_dim",
                                     "causal",
+                                    "causal_alignment",
+                                    "op_kind",
                                     "emit_sfu_offload",
                                     "sfu_max_abs_err",
                                 )
@@ -721,6 +727,8 @@ def forge_ir(
                     "kv_len",
                     "head_dim",
                     "causal",
+                    "causal_alignment",
+                    "op_kind",
                     "emit_sfu_offload",
                     "sfu_max_abs_err",
                     "top_k",
@@ -729,7 +737,6 @@ def forge_ir(
             }
             if compare_targets is not None:
                 call_kwargs.pop("top_k", None)
-                call_kwargs.pop("sfu_max_abs_err", None)
                 return compare_microkernel_targets(
                     compare_targets, mk_family, training=include_bwd, **call_kwargs
                 )
@@ -778,6 +785,8 @@ def forge_ir(
                     kv_len=int(derived["kv_len"]) if "kv_len" in derived else None,
                     head_dim=int(derived["head_dim"]) if "head_dim" in derived else None,
                     causal=bool(derived.get("causal", True)),
+                    causal_alignment=str(derived.get("causal_alignment") or "bottom_right"),
+                    op_kind=str(derived["op_kind"]) if derived.get("op_kind") else None,
                     training=include_bwd,
                 )
                 rep.update(identity)
@@ -795,6 +804,8 @@ def forge_ir(
                 kv_len=int(opts["kv_len"]) if opts.get("kv_len") is not None else None,
                 head_dim=int(opts["head_dim"]) if opts.get("head_dim") is not None else None,
                 causal=bool(opts.get("causal", True)),
+                causal_alignment=str(opts.get("causal_alignment") or "bottom_right"),
+                op_kind=str(opts["op_kind"]) if opts.get("op_kind") else None,
                 training=include_bwd,
             )
 

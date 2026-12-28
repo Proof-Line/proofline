@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 110" width="600" height="220" role="img" aria-label="Zero-GPU PTX/Z3 race verification, causal FP32 layer swap error localization, and L2-flushed 95% CI bench" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <rect x="0.5" y="0.5" width="299" height="109" rx="6" fill="#FDFCFA" stroke="#E6E2D8"/>
+  <text x="12" y="16" font-size="8" font-weight="600" fill="#64748B">verify-ptx · locate-error · bench</text>
+  <rect x="12" y="28" width="28" height="36" rx="3" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="26" y="49" text-anchor="middle" font-size="7.5" fill="#0F766E">L1</text>
+  <rect x="46" y="28" width="28" height="36" rx="3" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="60" y="49" text-anchor="middle" font-size="7.5" fill="#0F766E">L2</text>
+  <rect x="80" y="28" width="28" height="36" rx="3" fill="#FEF2F2" stroke="#DC2626" stroke-width="1.5"/>
+  <text x="94" y="49" text-anchor="middle" font-size="7.5" font-weight="700" fill="#DC2626">L3!</text>
+  <rect x="114" y="28" width="28" height="36" rx="3" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="128" y="49" text-anchor="middle" font-size="7.5" fill="#D97706">L4</text>
+  <text x="156" y="40" font-size="7.6" font-weight="700" fill="#DC2626">Causal FP32 swap</text>
+  <text x="156" y="52" font-size="7.2" fill="#64748B">TF32 vs FP16 vs bug</text>
+  <text x="156" y="64" font-size="7.2" fill="#2563EB">PTX HB + Z3 int32</text>
+  <rect x="12" y="76" width="276" height="22" rx="3" fill="#F0FDFA"/>
+  <text x="150" y="90" text-anchor="middle" font-size="7.5" font-weight="600" fill="#0F766E">2x L2 flush · A/B-B/A 95% CI · 0-GPU CI gate</text>
+</svg>

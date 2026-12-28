@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 110" width="600" height="220" role="img" aria-label="Semantic IR and Constraint IR compile once and feed check, fit, solve, schedule, compile, and forge" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <rect x="0.5" y="0.5" width="299" height="109" rx="6" fill="#FDFCFA" stroke="#E6E2D8"/>
+  <text x="12" y="16" font-size="8" font-weight="600" fill="#64748B">A = Q(S, Phi) · paired IR replay</text>
+  <rect x="10" y="26" width="90" height="30" rx="4" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="55" y="39" text-anchor="middle" font-size="7.4" font-weight="700" fill="#2563EB">Semantic IR (S)</text>
+  <text x="55" y="50" text-anchor="middle" font-size="6.4" fill="#64748B">PyTorch/HF/ONNX</text>
+  <rect x="10" y="64" width="90" height="30" rx="4" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="55" y="77" text-anchor="middle" font-size="7.4" font-weight="700" fill="#D97706">Constraint IR</text>
+  <text x="55" y="88" text-anchor="middle" font-size="6.2" fill="#64748B">38+ GPUs · 8 vendors</text>
+  <path d="M100 41 C114 41, 114 60, 124 60" fill="none" stroke="#2563EB" stroke-width="1.5"/>
+  <path d="M100 79 C114 79, 114 60, 124 60" fill="none" stroke="#D97706" stroke-width="1.5"/>
+  <rect x="124" y="45" width="48" height="30" rx="4" fill="#0F172A"/>
+  <text x="148" y="63" text-anchor="middle" font-size="8" font-weight="700" fill="#F8FAFC">C++23 Q</text>
+  <path d="M172 60 L188 60" stroke="#1E293B" stroke-width="1.5"/>
+  <rect x="190" y="25" width="100" height="72" rx="4" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="240" y="40" text-anchor="middle" font-size="7.0" font-weight="600" fill="#0F766E">check · fit · solve</text>
+  <text x="240" y="55" text-anchor="middle" font-size="7.0" font-weight="600" fill="#0F766E">schedule · compile</text>
+  <text x="240" y="70" text-anchor="middle" font-size="7.0" font-weight="600" fill="#0F766E">forge · autoopt</text>
+  <text x="240" y="86" text-anchor="middle" font-size="6.4" fill="#64748B">CLI = SDK = MCP</text>
+</svg>

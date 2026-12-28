@@ -158,6 +158,95 @@ scalar_expression(const Instruction& instruction, const Tanh& tanh) {
     throw std::invalid_argument("Unknown scalar instruction");
 }
 
+[[nodiscard]] inline std::string
+torch_slot(std::size_t index) {
+    return "_v" + std::to_string(index);
+}
+
+[[nodiscard]] inline std::string
+torch_expression(
+    const Instruction& instruction,
+    std::string_view device_expr,
+    std::string_view dtype_expr
+) {
+    if (instruction.op == Op::Constant) {
+        return "torch.tensor(" + scalar(instruction.literal.value()) + ", device="
+               + std::string(device_expr) + ", dtype=" + std::string(dtype_expr) + ")";
+    }
+    const std::string x = torch_slot(instruction.inputs.at(0));
+    const auto bin = [&](const char* op) {
+        return "(" + x + " " + op + " " + torch_slot(instruction.inputs.at(1)) + ")";
+    };
+    switch (instruction.op) {
+    case Op::Constant:
+        break;
+    case Op::Add:
+        return bin("+");
+    case Op::Sub:
+        return bin("-");
+    case Op::Mul:
+        return bin("*");
+    case Op::Div:
+        return bin("/");
+    case Op::Gt:
+        return bin(">");
+    case Op::Ge:
+        return bin(">=");
+    case Op::Lt:
+        return bin("<");
+    case Op::Le:
+        return bin("<=");
+    case Op::Eq:
+        return bin("==");
+    case Op::Ne:
+        return bin("!=");
+    case Op::Maximum:
+        return "torch.maximum(" + x + ", " + torch_slot(instruction.inputs.at(1)) + ")";
+    case Op::Minimum:
+        return "torch.minimum(" + x + ", " + torch_slot(instruction.inputs.at(1)) + ")";
+    case Op::Where:
+        return "torch.where(" + x + ", " + torch_slot(instruction.inputs.at(1)) + ", "
+               + torch_slot(instruction.inputs.at(2)) + ")";
+    case Op::Neg:
+        return "(-" + x + ")";
+    case Op::Abs:
+        return "torch.abs(" + x + ")";
+    case Op::Square:
+        return "(" + x + " * " + x + ")";
+    case Op::Sqrt:
+        return "torch.sqrt(" + x + ")";
+    case Op::Rsqrt:
+        return "torch.rsqrt(" + x + ")";
+    case Op::Relu:
+        return "torch.nn.functional.relu(" + x + ")";
+    case Op::Silu:
+        return "torch.nn.functional.silu(" + x + ")";
+    case Op::Gelu:
+        return "torch.nn.functional.gelu(" + x + ")";
+    case Op::GeluTanh:
+        return "torch.nn.functional.gelu(" + x + ", approximate='tanh')";
+    case Op::Sigmoid:
+        return "torch.sigmoid(" + x + ")";
+    case Op::Tanh:
+        return "torch.tanh(" + x + ")";
+    case Op::Exp:
+        return "torch.exp(" + x + ")";
+    case Op::Log:
+        return "torch.log(" + x + ")";
+    case Op::Sin:
+        return "torch.sin(" + x + ")";
+    case Op::Cos:
+        return "torch.cos(" + x + ")";
+    case Op::Hardswish:
+        return "torch.nn.functional.hardswish(" + x + ")";
+    case Op::Hardsigmoid:
+        return "torch.nn.functional.hardsigmoid(" + x + ")";
+    case Op::Relu6:
+        return "torch.nn.functional.relu6(" + x + ")";
+    }
+    throw std::invalid_argument("Unknown scalar instruction");
+}
+
 template <Backend backend>
 [[nodiscard]] std::string
 native_tanh(const std::string& x) {

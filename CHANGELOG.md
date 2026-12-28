@@ -2,18 +2,25 @@
 
 All notable changes to Proofline are documented here.
 
-## Unreleased — paired engine replay
+## v3.0.0 — Unified Dual-IR Execution, Training Autograd & Cross-Vendor Micro-Kernel Co-Design
 
-- [Existing calls and saved programs share execution](docs/architecture.md#one-execution-path-per-question).
+### Added & Unified
+
+- **Unified Dual-IR execution ($A = Q(S, \Phi)$)**:
+  [Existing calls and saved programs share execution](docs/architecture.md#one-execution-path-per-question).
   Combined reports observe a stateful model once per invocation. In-memory
   stages, comparisons, rewrites and kernel trials reuse that observation.
   Physical views retain their resolved ISA and private format aliases.
+- **Training-mode Triton autograd emission & fused RoPE**:
+  `proofline compile --mode training` emits fused `torch.autograd.Function`
+  forward + backward Triton kernels for pointwise chains, RMSNorm, LayerNorm,
+  Softmax (including resident and wide-row streaming paths), and RoPE,
+  eliminating `reference:grad` fallback regressions under `requires_grad=True`.
 - [Reuse a capture](docs/dual-ir.md#keep-existing-calls-reuse-the-observation)
   through `Engine.analyze`, or supply direct kernel dimensions to `schedule`
   and `forge`. Explicit operator specifications and linked sites use the
   same AutoOpt portfolio. New model sessions retain their observation for
   detached ranking and retargeting. Older sessions keep their replay contract.
-
 - [Bind a saved semantic program and a physical environment](docs/dual-ir.md)
   once. Reuse them in the SDK, CLI and MCP for analysis, generation,
   training, system planning, compilation, search, tuning and evidence.
@@ -32,21 +39,39 @@ All notable changes to Proofline are documented here.
   auditor, and agent co-design skill**: `proofline forge microkernel`
   (`plan_microkernel_squeeze`, `compare_microkernel_targets`) derives
   Constraint-IR-grounded fragment ownership contracts, multi-stage async rings,
-  4-unit cycle budgets, and certified 0-SFU Estrin FMA offloads (`log2_1p`,
-  CUDA/HIP/Metal/Triton via `emit_native_approx_expr`) across NVIDIA
-  (`sm70..sm120`), AMD (`cdna3/cdna4`), Apple Metal, Intel Xe-HPC, TPU,
-  Ascend, and Gaudi3; `proofline forge audit-kernel`
-  (`audit_microkernel_source`) statically catches ISA/wavefront traps,
-  single-buffered async staging, barrier density, FMA-blocking `_rn`
-  intrinsics, and SFU congestion; `proofline skill microkernel` codifies
-  the Tool + Agent co-design workflow for L1 numerical identities and L2
-  vendor-native micro-kernels.
+  4-unit cycle budgets, and tolerance-certified 0-SFU Estrin FMA offloads
+  (`log2_1p`, `exp2`, `sigmoid`; CUDA/HIP/Metal/Triton via
+  `emit_native_approx_expr`) across NVIDIA (`sm70..sm120`), AMD
+  (`cdna3/cdna4`), Apple Metal, Intel Xe-HPC, TPU, Ascend, and Gaudi3;
+  `proofline forge audit-kernel` (`audit_microkernel_source`) statically
+  catches ISA/wavefront traps, single-buffered async staging, barrier density,
+  FMA-blocking `_rn` intrinsics, and SFU congestion; `proofline skill microkernel`
+  codifies the Tool + Agent co-design workflow for L1 numerical identities and
+  L2 vendor-native micro-kernels.
+- Added `proofline/__main__.py` so `python -m proofline ...` invokes the CLI
+  directly alongside the `proofline` console script.
+
+### Fixed
+
 - Fixed cross-platform CI issues from #25: replaced dangling
   `std::initializer_list` members in `decoder_ir.cpp` with `std::span` over
   `std::array` (Windows MSVC Debug segfaults), fixed `vector_domain.hpp`
   MSVC lambda capture, added 1e-12 tolerance for ARM64 FMA contraction in
   `schedule.cpp`, and preserved positional `__setstate__` on Python 3.10
   slotted dataclasses.
+- Hardened `proofline forge microkernel`, `audit-kernel`, and autograd emitters before v3.0.0:
+  switched `gemm` SMEM staging from full `K` to K-tile `BK` (and corrected
+  `gemm`/`fused_reduction` HBM, CTA wave, and non-causal accounting), enforced
+  strict `meets_eps` certification, `--no-sfu-offload` zero-speedup parity,
+  out-of-domain safety (removing unbounded `[-10, 0]` `exp2` offload from
+  `flash_attention`/`mamba2_ssd` and restricting `fused_reduction` SiLU offload
+  to actual SiLU/SwiGLU ops), non-CUDA backend emitter guard, exact rectangular
+  `top_left`/`bottom_right` causal counting, fractional FP4/NVFP4/MXFP4 byte
+  widths, `compare_gpus` tolerance forwarding, `NUM_STAGES=1` and wave64
+  `0xffffffffffffffffULL` / `0xFFFFFFFFu` auditor fixes, LRU-cached Estrin
+  synthesis (50x-100x faster sweeps), full CLI/MCP `audit_kernel` geometry
+  options, and differentiable higher-order (`create_graph=True`) backward
+  preservation for fused Triton pointwise/norm/softmax/RoPE autograd kernels.
 
 ## v2.3.0 — Native engine and editable PyTorch source
 

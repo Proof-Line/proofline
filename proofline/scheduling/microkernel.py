@@ -24,6 +24,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from proofline.discovery.sfu_approx import (
@@ -39,6 +40,11 @@ from proofline.hardware.arch_specs import (
 )
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.host.ir import physical
+from proofline.scheduling.causal_tiles import (
+    _causal_qblock_kv_counts,
+    _exact_causal_active_pairs,
+    attention_grid,
+)
 from proofline.scheduling.layout_analyzer import analyze_smem_bank_conflicts
 
 if TYPE_CHECKING:
@@ -510,14 +516,14 @@ _FAMILIES: dict[str, _FamilySpec] = {
         scan_kind="online_safe_softmax_max_sum_reduction",
         fwd_gemms_per_tile=2,
         bwd_gemms_per_tile=5,
-        fwd_sfu_ops_per_elem=1.0,  # exp2(z - m)
+        fwd_sfu_ops_per_elem=1.0,  # exp2(z - m) over (-inf, 0]; keep hardware ex2.approx or range-reduced 2^k*2^f
         bwd_sfu_ops_per_elem=1.0,  # exp2(z - lse)
         fwd_fma_ops_per_elem=4.0,
         bwd_fma_ops_per_elem=8.0,
-        sfu_offload_function="exp2",
-        sfu_offload_domain=(-10.0, 0.0),
-        sfu_offload_saved_fwd=1.0,
-        sfu_offload_saved_bwd=1.0,
+        sfu_offload_function=None,
+        sfu_offload_domain=None,
+        sfu_offload_saved_fwd=0.0,
+        sfu_offload_saved_bwd=0.0,
         bwd_passes=1,
         checkpoint_bytes_per_q_per_kblock=0,  # only O(S) LSE, not O(S * num_kb)
         est_regs_fwd=96,
@@ -564,10 +570,10 @@ _FAMILIES: dict[str, _FamilySpec] = {
         bwd_sfu_ops_per_elem=1.0,
         fwd_fma_ops_per_elem=4.0,
         bwd_fma_ops_per_elem=8.0,
-        sfu_offload_function="exp2",
-        sfu_offload_domain=(-10.0, 0.0),
-        sfu_offload_saved_fwd=1.0,
-        sfu_offload_saved_bwd=1.0,
+        sfu_offload_function=None,
+        sfu_offload_domain=None,
+        sfu_offload_saved_fwd=0.0,
+        sfu_offload_saved_bwd=0.0,
         bwd_passes=1,
         checkpoint_bytes_per_q_per_kblock=0,
         est_regs_fwd=96,
@@ -693,7 +699,7 @@ def _compute_smem_bytes(
     bm: int,
     bn: int,
     hd: int,
-    elem_bytes: int,
+    elem_bytes: float,
     num_stages: int,
     num_warps: int,
     family: _FamilySpec,
@@ -701,18 +707,20 @@ def _compute_smem_bytes(
     training: bool,
 ) -> int:
     if family.family == "fused_reduction":
-        raw = bm * hd * elem_bytes + num_warps * 64
+        chunk_w = min(hd, 64 if elem_bytes >= 4.0 else 128)
+        raw = math.ceil(bm * chunk_w * elem_bytes) + num_warps * 64
         return _align_up(raw + cap.smem_reserved_per_cta_bytes, cap.smem_alloc_granularity_bytes)
     if family.family == "gemm":
-        raw = num_stages * (bm + bn) * hd * elem_bytes
+        bk = min(hd, 64 if elem_bytes <= 2.0 else 32)
+        raw = math.ceil(num_stages * (bm + bn) * bk * elem_bytes)
         return _align_up(raw + cap.smem_reserved_per_cta_bytes, cap.smem_alloc_granularity_bytes)
 
     # Attention / scan families: K + V staged across `num_stages`, Q loaded once (can reuse stage-0 if stages==1)
-    kv_ring = num_stages * 2 * bn * hd * elem_bytes
-    q_init = bm * hd * elem_bytes
+    kv_ring = math.ceil(num_stages * 2 * bn * hd * elem_bytes)
+    q_init = math.ceil(bm * hd * elem_bytes)
     main_buf = max(kv_ring, q_init)
     # 2-pass backward needs warp-private transpose pad + doc_id / warp-max scratch
-    transpose_pad = (num_warps * 16 * bn * elem_bytes) if (training and family.bwd_passes >= 2) else 0
+    transpose_pad = math.ceil(num_warps * 16 * bn * elem_bytes) if (training and family.bwd_passes >= 2) else 0
     meta = bn * 8 + num_warps * 16 + 64
     raw = main_buf + transpose_pad + meta
     return _align_up(raw + cap.smem_reserved_per_cta_bytes, cap.smem_alloc_granularity_bytes)
@@ -752,50 +760,104 @@ def _swizzle_summary(bn: int, hd: int, elem_bytes: int, dev: GPU, cap: ArchCapab
     }
 
 
+@lru_cache(maxsize=64)
+def _cached_estrin_approx(
+    fn_name: str,
+    domain: tuple[float, float],
+    tol: float,
+    max_degree: int = 7,
+) -> dict[str, Any] | None:
+    """Cached Estrin-only scalar approximation lookup (skips slow VarPro families)."""
+    synth = synthesize_scalar_approx(
+        fn_name,
+        domain=domain,
+        max_abs_err=tol,
+        max_degree=max_degree,
+        families=("estrin_poly",),
+    )
+    estrin = synth.get("best_by_family", {}).get("estrin_poly")
+    return dict(estrin) if isinstance(estrin, dict) else None
+
+
 def _synthesize_offload_bundle(
     spec: _FamilySpec,
     prof: _ArchMicrokernelProfile,
     dtype: str,
     max_abs_err: float | None,
-) -> dict[str, Any] | None:
+    op_kind: str | None = None,
+) -> tuple[dict[str, Any] | None, str, str | None, dict[str, Any] | None]:
+    if spec.family == "fused_reduction":
+        kind = (op_kind or "").strip().lower()
+        if not any(tok in kind for tok in ("silu", "swiglu")):
+            return None, "not_applicable", None, None
     if spec.sfu_offload_function is None or spec.sfu_offload_domain is None:
-        return None
+        return None, "not_applicable", None, None
     tol = max_abs_err
     if tol is None:
         d = dtype.lower()
-        tol = 5e-5 if d in ("bf16", "fp16", "fp8", "fp8_e4m3", "fp8_e5m2") else 1e-6
-    synth = synthesize_scalar_approx(
+        tol = 5e-5 if d in ("bf16", "fp16", "fp8", "fp8_e4m3", "fp8_e5m2", "fp4", "nvfp4", "mxfp4") else 1e-6
+    estrin = _cached_estrin_approx(
         spec.sfu_offload_function,
-        domain=spec.sfu_offload_domain,
-        max_abs_err=tol,
-        max_degree=7,
+        spec.sfu_offload_domain,
+        float(tol),
+        7,
     )
-    estrin = synth.get("best_by_family", {}).get("estrin_poly")
     if not isinstance(estrin, dict):
-        return None
-    emit_backend = prof.native_backend if prof.native_backend in ("cuda", "hip", "metal", "triton") else "cuda"
-    fn_name = f"proofline_estrin_{spec.sfu_offload_function}"
-    code = emit_native_approx_expr(estrin, backend=emit_backend, var="u", fn_name=fn_name)
-    return {
+        return None, "unavailable", None, None
+    scalar_fit: dict[str, Any] = {
         "function": spec.sfu_offload_function,
         "domain": list(spec.sfu_offload_domain),
-        "backend": emit_backend,
-        "fn_name": fn_name,
         "fma_count": int(estrin["fma_ops"]),
         "dep_depth": int(estrin["dep_depth"]),
         "sfu_count": int(estrin["sfu_ops"]),
         "max_abs_err": float(estrin["max_abs_err"]),
         "target_max_abs_err": float(tol),
-        "sfu_saved_fwd_per_elem": spec.sfu_offload_saved_fwd,
-        "sfu_saved_bwd_per_elem": spec.sfu_offload_saved_bwd,
-        "sfu_reduction_fwd_pct": round(
-            100.0 * spec.sfu_offload_saved_fwd / max(spec.fwd_sfu_ops_per_elem, 1e-9), 1
-        ),
-        "sfu_reduction_bwd_pct": round(
-            100.0 * spec.sfu_offload_saved_bwd / max(spec.bwd_sfu_ops_per_elem, 1e-9), 1
-        ),
-        "code": code,
+        "meets_eps": bool(estrin.get("meets_eps", False)),
     }
+    if not scalar_fit["meets_eps"]:
+        err = scalar_fit["max_abs_err"]
+        note = (
+            f"SFU offload for '{spec.sfu_offload_function}' on {list(spec.sfu_offload_domain)} "
+            f"rejected: best Estrin max_abs_err={err:.2e} exceeds tol={float(tol):.2e}; "
+            "keeping hardware SFU."
+        )
+        return None, "rejected_tolerance", note, scalar_fit
+    if prof.native_backend not in ("cuda", "hip", "metal", "triton"):
+        note = (
+            f"Scalar Estrin fit for '{spec.sfu_offload_function}' meets tol={float(tol):.2e} "
+            f"(err={scalar_fit['max_abs_err']:.2e}), but no native code emitter exists for "
+            f"backend '{prof.native_backend}'; keeping baseline SFU model."
+        )
+        return None, "unsupported_backend", note, scalar_fit
+    emit_backend = prof.native_backend
+    fn_name = f"proofline_estrin_{spec.sfu_offload_function}"
+    code = emit_native_approx_expr(estrin, backend=emit_backend, var="u", fn_name=fn_name)
+    return (
+        {
+            "function": spec.sfu_offload_function,
+            "domain": list(spec.sfu_offload_domain),
+            "backend": emit_backend,
+            "fn_name": fn_name,
+            "certified": True,
+            "fma_count": int(estrin["fma_ops"]),
+            "dep_depth": int(estrin["dep_depth"]),
+            "sfu_count": int(estrin["sfu_ops"]),
+            "max_abs_err": float(estrin["max_abs_err"]),
+            "target_max_abs_err": float(tol),
+            "sfu_saved_fwd_per_elem": spec.sfu_offload_saved_fwd,
+            "sfu_saved_bwd_per_elem": spec.sfu_offload_saved_bwd,
+            "sfu_reduction_fwd_pct": round(
+                100.0 * spec.sfu_offload_saved_fwd / max(spec.fwd_sfu_ops_per_elem, 1e-9), 1
+            ),
+            "sfu_reduction_bwd_pct": round(
+                100.0 * spec.sfu_offload_saved_bwd / max(spec.bwd_sfu_ops_per_elem, 1e-9), 1
+            ),
+            "code": code,
+        },
+        "certified",
+        None,
+        scalar_fit,
+    )
 
 
 def plan_microkernel_squeeze(
@@ -809,6 +871,8 @@ def plan_microkernel_squeeze(
     kv_len: int | None = None,
     head_dim: int = 64,
     causal: bool = True,
+    causal_alignment: str = "bottom_right",
+    op_kind: str | None = None,
     training: bool = True,
     emit_sfu_offload: bool = True,
     sfu_max_abs_err: float | None = None,
@@ -824,8 +888,11 @@ def plan_microkernel_squeeze(
     kv_l = int(q_len if kv_len is None else kv_len)
     if min(int(batch), int(num_heads), int(q_len), kv_l, int(head_dim)) <= 0:
         raise ValueError("batch, num_heads, q_len, kv_len, and head_dim must be positive")
+    if causal_alignment not in ("top_left", "bottom_right"):
+        raise ValueError("causal_alignment must be 'top_left' or 'bottom_right'")
     d_str = str(dtype).strip().lower()
-    eb = max(1, int(round(dtype_bytes(d_str))))
+    eb_f = max(0.125, float(dtype_bytes(d_str)))
+    swizzle_eb = max(1, math.ceil(eb_f))
 
     with physical(target) as bound:
         dev: GPU = bound.gpu
@@ -860,11 +927,27 @@ def plan_microkernel_squeeze(
     )
     bw_bytes_s = max(1.0, float(ir.profile.bandwidth()))
     sm_count = max(1, int(getattr(dev, "sm_count", 1) or 1))
-    causal_frac = 0.5 if causal else 1.0
-    active_pairs = float(batch) * float(num_heads) * float(q_len) * float(kv_l) * causal_frac
+    effective_causal = bool(causal) if fam_key not in ("gemm", "fused_reduction") else False
+    logical_pairs_per_head: int | None = None
+    if fam_key == "fused_reduction":
+        active_elems = float(batch) * float(num_heads) * float(q_len) * float(head_dim)
+    elif fam_key == "gemm":
+        active_elems = float(batch) * float(num_heads) * float(q_len) * float(kv_l)
+    else:
+        logical_pairs_per_head, _ = _exact_causal_active_pairs(
+            q_len, kv_l, effective_causal, causal_alignment
+        )
+        active_elems = float(batch) * float(num_heads) * float(logical_pairs_per_head)
+    gemm_bk = min(int(head_dim), 64 if eb_f <= 2.0 else 32) if fam_key == "gemm" else None
 
-    offload = _synthesize_offload_bundle(spec, prof, d_str, sfu_max_abs_err) if emit_sfu_offload else None
-    offload_fma_cost = float(offload["fma_count"]) if offload is not None else 0.0
+    if emit_sfu_offload:
+        offload, offload_status, offload_note, scalar_fit = _synthesize_offload_bundle(
+            spec, prof, d_str, sfu_max_abs_err, op_kind=op_kind
+        )
+    else:
+        offload, offload_status, offload_note, scalar_fit = None, "disabled", None, None
+    offload_applied = offload is not None
+    offload_fma_cost = float(offload["fma_count"]) if offload_applied else 0.0
 
     # Enumerate physical tile x warp x stage domain
     min_st, max_st = prof.recommended_stages_range
@@ -887,7 +970,7 @@ def plan_microkernel_squeeze(
                         bm=bm,
                         bn=bn,
                         hd=head_dim,
-                        elem_bytes=eb,
+                        elem_bytes=eb_f,
                         num_stages=num_stages,
                         num_warps=num_warps,
                         family=spec,
@@ -924,25 +1007,49 @@ def plan_microkernel_squeeze(
                         occ_pct = round(100.0 * min(1.0, active_ctas / max(1, cap.max_ctas_per_sm)), 1)
                         occ_limiter = "sram_capacity"
 
-                    # Wave quantization across Q-blocks
+                    # Wave quantization & per-family geometry
                     n_q_blocks = math.ceil(q_len / bm)
-                    n_k_blocks = math.ceil(kv_len / bn) if kv_len is not None else math.ceil(q_len / bn)
-                    total_ctas = batch * num_heads * n_q_blocks
+                    visited_kv_tiles: int | None = None
+                    valid_kv_pos_per_head = 0.0
+                    if fam_key == "gemm":
+                        assert gemm_bk is not None
+                        n_n_blocks = math.ceil(kv_l / bn)
+                        n_k_blocks = math.ceil(head_dim / max(1, gemm_bk))
+                        total_ctas = batch * num_heads * n_q_blocks * n_n_blocks
+                        iters_per_cta = max(1.0, float(n_k_blocks))
+                    elif fam_key == "fused_reduction":
+                        n_k_blocks = math.ceil(head_dim / max(1, bn))
+                        total_ctas = batch * num_heads * n_q_blocks
+                        iters_per_cta = max(1.0, float(n_k_blocks))
+                    else:
+                        eff_kv, prune_grid = attention_grid(
+                            q_len, kv_l, effective_causal, causal_alignment
+                        )
+                        qblk_stats = _causal_qblock_kv_counts(
+                            q_len, eff_kv, bm, bn, prune_grid
+                        )
+                        visited_kv_tiles = int(qblk_stats["total_tiles"])
+                        active_q_blocks = max(1, int(qblk_stats["active_q_blocks"]))
+                        valid_kv_pos_per_head = float(qblk_stats["valid_kv_positions_per_group"])
+                        total_ctas = batch * num_heads * active_q_blocks
+                        iters_per_cta = max(1.0, float(visited_kv_tiles) / float(active_q_blocks))
                     slots = sm_count * active_ctas
                     wave_eff = total_ctas / (math.ceil(total_ctas / slots) * slots)
 
                     # 4-unit time breakdown (us) for full step (fwd + optional bwd)
                     gemms = spec.fwd_gemms_per_tile + (spec.bwd_gemms_per_tile if training else 0)
-                    mma_flops = 2.0 * active_pairs * float(head_dim) * float(gemms)
+                    mma_flops = 2.0 * active_elems * float(head_dim) * float(gemms) if gemms > 0 else 0.0
                     mma_us = (mma_flops / max(f_mma, 1.0)) * 1e6
 
-                    sfu_ops_base = active_pairs * (
+                    sfu_ops_base = active_elems * (
                         spec.fwd_sfu_ops_per_elem + (spec.bwd_sfu_ops_per_elem if training else 0.0)
                     )
-                    sfu_ops_offload = active_pairs * (
-                        max(0.0, spec.fwd_sfu_ops_per_elem - spec.sfu_offload_saved_fwd)
+                    saved_fwd = spec.sfu_offload_saved_fwd if offload_applied else 0.0
+                    saved_bwd = spec.sfu_offload_saved_bwd if offload_applied else 0.0
+                    sfu_ops_offload = active_elems * (
+                        max(0.0, spec.fwd_sfu_ops_per_elem - saved_fwd)
                         + (
-                            max(0.0, spec.bwd_sfu_ops_per_elem - spec.sfu_offload_saved_bwd)
+                            max(0.0, spec.bwd_sfu_ops_per_elem - saved_bwd)
                             if training
                             else 0.0
                         )
@@ -950,31 +1057,44 @@ def plan_microkernel_squeeze(
                     sfu_us_base = (sfu_ops_base / max(sfu_rate, 1.0)) * 1e6
                     sfu_us_offload = (sfu_ops_offload / max(sfu_rate, 1.0)) * 1e6
 
-                    fma_ops_base = active_pairs * (
+                    fma_ops_base = active_elems * (
                         spec.fwd_fma_ops_per_elem + (spec.bwd_fma_ops_per_elem if training else 0.0)
                     )
-                    fma_ops_offload = fma_ops_base + active_pairs * offload_fma_cost * (2.0 if training else 1.0)
+                    fma_ops_offload = fma_ops_base + (
+                        active_elems * offload_fma_cost * (2.0 if training else 1.0)
+                        if offload_applied
+                        else 0.0
+                    )
                     fma_us_base = (fma_ops_base / max(fma_rate, 1.0)) * 1e6
                     fma_us_offload = (fma_ops_offload / max(fma_rate, 1.0)) * 1e6
 
-                    # HBM traffic: Q/O/dO read-write + K/V re-read per Q-block + 2-pass backward + block checkpoints
-                    q_o_bytes = float(batch) * float(num_heads) * float(q_len) * float(head_dim) * eb
-                    kv_stream_bytes = (
-                        float(batch) * float(num_heads) * float(n_q_blocks) * float(kv_l) * float(head_dim) * 2.0 * eb
-                        * causal_frac
-                    )
-                    pass_mult = (1.0 + float(spec.bwd_passes)) if training else 1.0
-                    ckpt_bytes = (
-                        float(batch) * float(num_heads) * float(q_len) * float(n_k_blocks)
-                        * float(spec.checkpoint_bytes_per_q_per_kblock) * 2.0  # write + read
-                        if training
-                        else 0.0
-                    )
-                    hbm_bytes = q_o_bytes * (2.0 + (6.0 if training else 0.0)) + kv_stream_bytes * pass_mult + ckpt_bytes
+                    # HBM traffic by kernel family
+                    if fam_key == "gemm":
+                        a_b = float(batch) * float(num_heads) * float(q_len) * float(head_dim) * eb_f
+                        b_b = float(batch) * float(num_heads) * float(head_dim) * float(kv_l) * eb_f
+                        c_b = float(batch) * float(num_heads) * float(q_len) * float(kv_l) * eb_f
+                        ckpt_bytes = 0.0
+                        hbm_bytes = (a_b + b_b + c_b) * (3.0 if training else 1.0)
+                    elif fam_key == "fused_reduction":
+                        ckpt_bytes = 0.0
+                        hbm_bytes = active_elems * eb_f * (5.0 if training else 2.0)
+                    else:
+                        assert visited_kv_tiles is not None
+                        q_o_bytes = float(batch) * float(num_heads) * float(q_len) * float(head_dim) * eb_f
+                        kv_stream_bytes = (
+                            float(batch) * float(num_heads) * valid_kv_pos_per_head * float(head_dim) * 2.0 * eb_f
+                        )
+                        pass_mult = (1.0 + float(spec.bwd_passes)) if training else 1.0
+                        ckpt_bytes = (
+                            float(batch) * float(num_heads) * float(visited_kv_tiles) * float(min(bm, q_len))
+                            * float(spec.checkpoint_bytes_per_q_per_kblock) * 2.0  # write + read
+                            if training
+                            else 0.0
+                        )
+                        hbm_bytes = q_o_bytes * (2.0 + (6.0 if training else 0.0)) + kv_stream_bytes * pass_mult + ckpt_bytes
                     hbm_us = (hbm_bytes / bw_bytes_s) * 1e6
 
                     # Exposed K-fetch latency & barrier tax when single-buffered on async-capable HW
-                    iters_per_cta = max(1.0, n_k_blocks * causal_frac)
                     barrier_ns = 35.0 * (4.0 if num_stages == 1 else 2.0) * iters_per_cta
                     exposed_dram_ns = (
                         cap.est_dram_latency_ns * iters_per_cta * (0.45 if num_stages == 1 else 0.05)
@@ -1004,39 +1124,47 @@ def plan_microkernel_squeeze(
                     units_after = {**units, "sfu": sfu_us_offload, "fma": fma_us_offload}
                     dominant_after = max(units_after, key=units_after.__getitem__)
 
-                    candidates.append(
-                        {
-                            "BM": bm,
-                            "BN": bn,
-                            "HD": head_dim,
-                            "num_warps": num_warps,
-                            "threads_per_cta": threads,
-                            "num_stages": num_stages,
-                            "smem_bytes": smem_b,
-                            "smem_kb": round(smem_b / 1024.0, 2),
-                            "smem_util_pct": round(100.0 * smem_b / max(1, smem_cap_bytes), 1),
-                            "est_regs_per_thread": est_regs,
-                            "active_ctas_per_sm": active_ctas,
-                            "occupancy_pct": round(occ_pct, 1),
-                            "occupancy_limiter": occ_limiter,
-                            "wave_efficiency": round(wave_eff, 3),
-                            "checkpoint_hbm_mb": round(ckpt_bytes / (1024.0 * 1024.0), 2),
-                            "est_base_us": round(est_base_us, 2),
-                            "est_with_sfu_offload_us": round(est_offload_us, 2),
-                            "sfu_offload_est_speedup": round(est_base_us / max(est_offload_us, 1e-9), 3),
-                            "unit_us": {k: round(v, 2) for k, v in units.items()},
-                            "unit_us_after_offload": {k: round(v, 2) for k, v in units_after.items()},
-                            "dominant_unit": dominant_base,
-                            "dominant_unit_after_offload": dominant_after,
-                        }
-                    )
+                    cand: dict[str, Any] = {
+                        "BM": bm,
+                        "BN": bn,
+                        "HD": head_dim,
+                        "num_warps": num_warps,
+                        "threads_per_cta": threads,
+                        "num_stages": num_stages,
+                        "smem_bytes": smem_b,
+                        "smem_kb": round(smem_b / 1024.0, 2),
+                        "smem_util_pct": round(100.0 * smem_b / max(1, smem_cap_bytes), 1),
+                        "est_regs_per_thread": est_regs,
+                        "active_ctas_per_sm": active_ctas,
+                        "occupancy_pct": round(occ_pct, 1),
+                        "occupancy_limiter": occ_limiter,
+                        "wave_efficiency": round(wave_eff, 3),
+                        "checkpoint_hbm_mb": round(ckpt_bytes / (1024.0 * 1024.0), 2),
+                        "est_base_us": round(est_base_us, 2),
+                        "est_with_sfu_offload_us": round(est_offload_us, 2),
+                        "sfu_offload_est_speedup": round(est_base_us / max(est_offload_us, 1e-9), 3),
+                        "unit_us": {k: round(v, 2) for k, v in units.items()},
+                        "unit_us_after_offload": {k: round(v, 2) for k, v in units_after.items()},
+                        "dominant_unit": dominant_base,
+                        "dominant_unit_after_offload": dominant_after,
+                    }
+                    if gemm_bk is not None:
+                        cand["BK"] = gemm_bk
+                    if visited_kv_tiles is not None:
+                        cand["visited_kv_tiles"] = visited_kv_tiles
+                    candidates.append(cand)
 
     candidates.sort(key=lambda r: (r["est_with_sfu_offload_us"], r["est_base_us"], -r["occupancy_pct"]))
     best = candidates[0] if candidates else None
+    swizzle_cols = (
+        gemm_bk
+        if gemm_bk is not None
+        else (min(head_dim, 64 if eb_f >= 4.0 else 128) if fam_key == "fused_reduction" else head_dim)
+    )
     swizzle = _swizzle_summary(
         best["BN"] if best else 32,
-        head_dim,
-        eb,
+        swizzle_cols,
+        swizzle_eb,
         dev,
         cap,
     )
@@ -1078,7 +1206,16 @@ def plan_microkernel_squeeze(
             "q_len": int(q_len),
             "kv_len": kv_l,
             "head_dim": int(head_dim),
-            "causal": bool(causal),
+            "causal": bool(effective_causal),
+            **(
+                {
+                    "causal_alignment": causal_alignment,
+                    "logical_active_pairs_per_head": int(logical_pairs_per_head),
+                }
+                if logical_pairs_per_head is not None
+                else {}
+            ),
+            **({"op_kind": op_kind} if op_kind else {}),
         },
         "hardware_envelope": {
             "sm_count": sm_count,
@@ -1120,6 +1257,9 @@ def plan_microkernel_squeeze(
         "best_schedule": best,
         "top_candidates": candidates[: max(1, int(top_k))],
         "pipeline_staging_comparison": pipeline_gain,
+        "sfu_offload_status": offload_status,
+        "sfu_offload_note": offload_note,
+        "sfu_scalar_fit": scalar_fit,
         "sfu_offload": offload,
         "tool_vs_agent_handoff": {
             "skill_topic": "proofline skill microkernel",
@@ -1154,8 +1294,11 @@ def compare_microkernel_targets(
     kv_len: int | None = None,
     head_dim: int = 64,
     causal: bool = True,
+    causal_alignment: str = "bottom_right",
+    op_kind: str | None = None,
     training: bool = True,
     emit_sfu_offload: bool = True,
+    sfu_max_abs_err: float | None = None,
 ) -> dict[str, Any]:
     """Compare micro-kernel squeeze plans across multiple GPU vendors and generations."""
     if not targets:
@@ -1171,8 +1314,11 @@ def compare_microkernel_targets(
             kv_len=kv_len,
             head_dim=head_dim,
             causal=causal,
+            causal_alignment=causal_alignment,
+            op_kind=op_kind,
             training=training,
             emit_sfu_offload=emit_sfu_offload,
+            sfu_max_abs_err=sfu_max_abs_err,
             top_k=3,
         )
         for t in targets
@@ -1261,6 +1407,8 @@ def format_microkernel_report(report: Mapping[str, Any]) -> str:
             f"FMA={off['fma_count']}, SFU={off['sfu_count']}, max_err={off['max_abs_err']:.2e}, "
             f"fwd -{off['sfu_reduction_fwd_pct']}% / bwd -{off['sfu_reduction_bwd_pct']}% SFU)"
         )
+    elif report.get("sfu_offload_note"):
+        lines.append(f"  SFU Offload: none ({report['sfu_offload_note']})")
     for w in report.get("dtype_warnings", ()):
         lines.append(f"  [WARN] {w}")
     for t in report.get("generation_traps", ()):

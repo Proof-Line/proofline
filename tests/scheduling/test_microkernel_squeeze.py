@@ -307,6 +307,8 @@ def test_dual_ir_convergence_for_microkernel_and_audit(tmp_path: Path) -> None:
         "kv_len": 2048,
         "head_dim": 64,
         "causal": True,
+        "causal_alignment": "top_left",
+        "logical_active_pairs_per_head": 2048 * 2049 // 2,
     }
     assert py_5090["fragment_contract"]["native_backend"] == "cuda"
     assert py_amd["fragment_contract"]["native_backend"] == "hip"
@@ -430,3 +432,237 @@ def test_dual_ir_convergence_for_microkernel_and_audit(tmp_path: Path) -> None:
     assert mcp_audit["semantic_revision"] == py_audit["semantic_revision"]
     assert mcp_audit["constraint_revision"] == py_audit["constraint_revision"]
     assert mcp_audit["findings"] == py_audit["findings"]
+
+
+def test_release_regression_guards(tmp_path: Path) -> None:
+    """Guard against gemm K-staging OOM, disabled/uncertified SFU fake speedups, MCP geometry drops, and __main__."""
+    # 1. --no-sfu-offload (emit_sfu_offload=False) must NOT subtract SFU cost or claim speedup
+    no_off = plan_microkernel_squeeze(
+        "rtx5090_measured",
+        "stick_breaking",
+        dtype="bf16",
+        q_len=2048,
+        head_dim=64,
+        training=True,
+        emit_sfu_offload=False,
+    )
+    assert no_off["sfu_offload"] is None
+    assert no_off["sfu_offload_status"] == "disabled"
+    best_no_off = no_off["best_schedule"]
+    assert best_no_off is not None
+    assert best_no_off["est_with_sfu_offload_us"] == best_no_off["est_base_us"]
+    assert best_no_off["sfu_offload_est_speedup"] == 1.0
+    assert best_no_off["unit_us_after_offload"] == best_no_off["unit_us"]
+
+    # 2. Uncertified Estrin approximation (sigmoid FP32 tol=1e-6 has err ~9.13e-6 > 1e-6) must be rejected, not emitted
+    fp32_gla = plan_microkernel_squeeze(
+        "h100",
+        "gla_decay",
+        dtype="fp32",
+        q_len=1024,
+        head_dim=64,
+        training=False,
+        emit_sfu_offload=True,
+    )
+    assert fp32_gla["sfu_offload"] is None
+    assert fp32_gla["sfu_offload_status"] == "rejected_tolerance"
+    assert fp32_gla["sfu_offload_note"]
+    assert fp32_gla["best_schedule"]["sfu_offload_est_speedup"] == 1.0
+    assert fp32_gla["best_schedule"]["est_with_sfu_offload_us"] == fp32_gla["best_schedule"]["est_base_us"]
+
+    # Meanwhile log2_1p on [0, 1] certifies cleanly even at FP32 tol=1e-6
+    fp32_sb = plan_microkernel_squeeze(
+        "h100",
+        "stick_breaking",
+        dtype="fp32",
+        q_len=1024,
+        head_dim=64,
+        training=False,
+        emit_sfu_offload=True,
+    )
+    assert fp32_sb["sfu_offload"] is not None
+    assert fp32_sb["sfu_offload"]["certified"] is True
+    assert fp32_sb["sfu_offload"]["max_abs_err"] <= 1e-6
+
+    # 3. GEMM with large K=1024 stages BK slice (not full K) -> feasible across NVIDIA/AMD/Apple
+    for dev_key, dt, exp_bk in (
+        ("rtx5090_measured", "bf16", 64),
+        ("rtx5090_measured", "fp32", 32),
+        ("apple_m4_pro_measured", "fp32", 32),
+    ):
+        g = plan_microkernel_squeeze(
+            dev_key,
+            "gemm",
+            dtype=dt,
+            batch=1,
+            num_heads=1,
+            q_len=256,
+            kv_len=64,
+            head_dim=1024,
+            causal=True,  # GEMM must ignore causal
+            training=False,
+        )
+        assert g["n_feasible"] >= 1
+        assert g["best_schedule"] is not None
+        assert g["best_schedule"]["BK"] == exp_bk
+        assert g["workload"]["causal"] is False
+
+    # 4. Wide fused_reduction (hidden_dim=8192) streams chunked SMEM and scales with rows*hidden, not rows^2
+    red_small = plan_microkernel_squeeze(
+        "rtx5090_measured", "fused_reduction", dtype="bf16", batch=1, num_heads=1, q_len=512, kv_len=512, head_dim=8192, training=False
+    )
+    red_big = plan_microkernel_squeeze(
+        "rtx5090_measured", "fused_reduction", dtype="bf16", batch=1, num_heads=1, q_len=1024, kv_len=1024, head_dim=8192, training=False
+    )
+    assert red_small["n_feasible"] >= 1 and red_big["n_feasible"] >= 1
+    ratio = red_big["best_schedule"]["unit_us"]["hbm"] / max(red_small["best_schedule"]["unit_us"]["hbm"], 1e-9)
+    assert 1.9 <= ratio <= 2.1, f"Expected linear O(rows*hidden) HBM scaling ~2x, got {ratio}"
+
+    # 5. MCP audit_kernel forwards all explicit geometry parameters
+    ak_geo = mcp_forge.invoke(
+        {
+            "action": "audit_kernel",
+            "source_code": "__global__ void flash_sb_fwd() { cp_async_commit(); }",
+            "gpu": "rtx5090_measured",
+            "dtype": "bf16",
+            "batch": 8,
+            "num_q_heads": 16,
+            "q_len": 4096,
+            "kv_len": 1024,
+            "head_dim": 128,
+            "causal": False,
+            "phase": "inference",
+        }
+    )
+    wl = ak_geo["target_squeeze_plan"]["workload"]
+    assert wl == {
+        "batch": 8,
+        "num_heads": 16,
+        "q_len": 4096,
+        "kv_len": 1024,
+        "head_dim": 128,
+        "causal": False,
+        "causal_alignment": "bottom_right",
+        "logical_active_pairs_per_head": 4096 * 1024,
+    }
+    assert ak_geo["target_squeeze_plan"]["training"] is False
+
+    # 6. Clean 2-stage TMA kernel on RTX 5090 produces zero false positives
+    clean_tma = (
+        "static constexpr int BM = 64;\nstatic constexpr int BN = 64;\nstatic constexpr int HD = 64;\n"
+        "static constexpr int NUM_STAGES = 2;\n"
+        "__global__ void clean_tma_kernel() {\n"
+        "    __shared__ uint4 smem_k[NUM_STAGES][BN * 8];\n"
+        "    tma_load(smem_k[0]);\n"
+        "    __syncthreads();\n"
+        "    (void)smem_k;\n"
+        "}\n"
+    )
+    rep_clean = audit_microkernel_source(clean_tma, "rtx5090_measured", dtype="bf16")
+    assert rep_clean["n_findings"] == 0, rep_clean["findings"]
+
+    # 7. python -m proofline entry point works directly
+    r_mod = subprocess.run(
+        [sys.executable, "-B", "-m", "proofline", "skill", "microkernel", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(r_mod.stdout)["topic"] == "microkernel"
+
+
+def test_astra_pre_v3_regression_guards(tmp_path: Path) -> None:
+    """Verify all 7 Python/scheduling/audit findings from gpt-6.2-astra review."""
+    from proofline.source import compile_files
+
+    # 1. FlashAttention & Mamba-2 must NOT emit unbounded [-10, 0] exp2 polynomial offload (which blows up at z=-20)
+    for fam in ("flash_attention", "mamba2_ssd"):
+        rep = plan_microkernel_squeeze("h100", fam, dtype="bf16", q_len=1024, head_dim=64)
+        assert rep["sfu_offload"] is None
+        assert rep["sfu_offload_status"] == "not_applicable"
+        assert rep["best_schedule"]["sfu_offload_est_speedup"] == 1.0
+
+    # GLA sigmoid offload MUST clamp out-of-domain inputs (e.g. -20 -> 0.0, +20 -> 1.0)
+    gla_synth = synthesize_scalar_approx("sigmoid", domain=(-10.0, 10.0), max_abs_err=5e-5, max_degree=7, families=("estrin_poly",))
+    gla_estrin = gla_synth["best_by_family"]["estrin_poly"]
+    assert eval_approx_scalar(gla_estrin, -20.0) == 0.0
+    assert eval_approx_scalar(gla_estrin, 20.0) == 1.0
+    assert abs(eval_approx_scalar(gla_estrin, -10.0) - (1.0 / (1.0 + math.exp(10.0)))) <= 5e-5
+
+    # 2. compare_gpus MUST honor explicit sfu_max_abs_err identically to single-target calls
+    single_strict = pl.Engine("h100", "bf16").forge(
+        None, action="microkernel", family="stick_breaking", sfu_max_abs_err=1e-12
+    )
+    cmp_strict = pl.Engine("h100", "bf16").forge(
+        None, action="microkernel", family="stick_breaking", compare_gpus=["h100"], sfu_max_abs_err=1e-12
+    )
+    assert single_strict["sfu_offload"] is None
+    assert single_strict["sfu_offload_status"] == "rejected_tolerance"
+    assert cmp_strict["plans"][0]["sfu_offload"] is None
+    assert cmp_strict["plans"][0]["sfu_offload_status"] == "rejected_tolerance"
+    assert cmp_strict["plans"][0]["sfu_scalar_fit"]["target_max_abs_err"] == 1e-12
+
+    # 3. Rectangular causal attention exact logical pairs & visited KV tiles for top_left vs bottom_right
+    tl_decode = plan_microkernel_squeeze(
+        "h100", "flash_attention", dtype="bf16", batch=1, num_heads=1, q_len=1, kv_len=4096, head_dim=64, causal=True, causal_alignment="top_left", training=False
+    )
+    br_decode = plan_microkernel_squeeze(
+        "h100", "flash_attention", dtype="bf16", batch=1, num_heads=1, q_len=1, kv_len=4096, head_dim=64, causal=True, causal_alignment="bottom_right", training=False
+    )
+    tl_tall = plan_microkernel_squeeze(
+        "h100", "flash_attention", dtype="bf16", batch=1, num_heads=1, q_len=4096, kv_len=1, head_dim=64, causal=True, causal_alignment="top_left", training=False
+    )
+    br_tall = plan_microkernel_squeeze(
+        "h100", "flash_attention", dtype="bf16", batch=1, num_heads=1, q_len=4096, kv_len=1, head_dim=64, causal=True, causal_alignment="bottom_right", training=False
+    )
+    assert tl_decode["workload"]["logical_active_pairs_per_head"] == 1
+    assert tl_decode["best_schedule"]["visited_kv_tiles"] == 1
+    assert br_decode["workload"]["logical_active_pairs_per_head"] == 4096
+    assert br_decode["best_schedule"]["visited_kv_tiles"] == math.ceil(4096 / br_decode["best_schedule"]["BN"])
+    assert tl_tall["workload"]["logical_active_pairs_per_head"] == 4096
+    assert br_tall["workload"]["logical_active_pairs_per_head"] == 1
+    assert br_tall["best_schedule"]["visited_kv_tiles"] == 1
+
+    # 4. Non-CUDA backends (TPU/Ascend/CPU) must NOT get CUDA __device__ code or fake SFU speedup
+    for non_cuda_dev in ("tpu_v6e", "ascend_910c", "cpu_epyc_9654"):
+        nc = plan_microkernel_squeeze(non_cuda_dev, "stick_breaking", dtype="bf16", q_len=1024, head_dim=64)
+        assert nc["sfu_offload"] is None
+        assert nc["sfu_offload_status"] == "unsupported_backend"
+        assert nc["sfu_scalar_fit"] is not None and nc["sfu_scalar_fit"]["meets_eps"] is True
+        assert nc["best_schedule"]["sfu_offload_est_speedup"] == 1.0
+
+    # 5. Softmax / LayerNorm Semantic IR sites must NOT get suggested SiLU offload
+    sm_py = tmp_path / "sm_only.py"
+    sm_py.write_text(
+        "import torch.nn as nn\nimport torch.nn.functional as F\n"
+        "class SM(nn.Module):\n    def forward(self, x):\n        return F.softmax(x, dim=-1)\n",
+        encoding="utf-8",
+    )
+    sm_ir = compile_files(sm_py)
+    sm_sub = pl.SemanticInput(sm_ir, entry="SM", inputs={"x": {"shape": [64, 1024], "dtype": "bf16"}})
+    sm_rep = pl.Engine("h100", "bf16").forge(sm_sub, action="microkernel", region=0, sfu_max_abs_err=1e-3)
+    assert sm_rep["family"] == "fused_reduction"
+    assert sm_rep["sfu_offload"] is None
+    assert sm_rep["sfu_offload_status"] == "not_applicable"
+
+    # 6. FP4 fractional storage width (0.5 B/elem) must NOT round to 1 B/elem (HBM ~0.5x FP8)
+    fp8_g = plan_microkernel_squeeze("b200", "gemm", dtype="fp8", batch=1, num_heads=1, q_len=2048, kv_len=2048, head_dim=2048, training=False)
+    fp4_g = plan_microkernel_squeeze("b200", "gemm", dtype="fp4", batch=1, num_heads=1, q_len=2048, kv_len=2048, head_dim=2048, training=False)
+    hbm_ratio = fp4_g["best_schedule"]["unit_us"]["hbm"] / max(fp8_g["best_schedule"]["unit_us"]["hbm"], 1e-9)
+    assert 0.45 <= hbm_ratio <= 0.55, f"Expected FP4 HBM ~0.5x FP8, got {hbm_ratio}"
+
+    # 7. Source auditor: NUM_STAGES=1 MUST flag single-buffered; 0xffffffffffffffffULL must NOT flag wave32, 0xFFFFFFFFu MUST flag wave32
+    s1_cu = (
+        "static constexpr int NUM_STAGES = 1;\n"
+        "__global__ void k() { cp_async_commit(); }\n"
+    )
+    rep_s1 = audit_microkernel_source(s1_cu, "rtx5090_measured", dtype="bf16")
+    assert "SINGLE_BUFFERED_ASYNC_PIPELINE" in {f["id"] for f in rep_s1["findings"]}
+
+    amd_ok = "__global__ void k() { unsigned long long m = 0xffffffffffffffffULL; (void)m; }\n"
+    rep_amd_ok = audit_microkernel_source(amd_ok, "mi300x", dtype="bf16")
+    assert "AMD_WAVE64_WARP32_ASSUMPTION" not in {f["id"] for f in rep_amd_ok["findings"]}
+
+    amd_bad = "__global__ void k() { unsigned m = 0xFFFFFFFFu; (void)m; }\n"
+    rep_amd_bad = audit_microkernel_source(amd_bad, "mi300x", dtype="bf16")
+    assert "AMD_WAVE64_WARP32_ASSUMPTION" in {f["id"] for f in rep_amd_bad["findings"]}

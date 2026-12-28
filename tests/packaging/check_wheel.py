@@ -285,6 +285,39 @@ def main() -> None:
         assert checked["W_GFLOP"] == 2 * 2 * 8 * 16 * 256 / 1e9
         assert compiled["optimization"]["target"]["bandwidth"] == h100.BW / 2
         assert blueprint["n_ops_unfused"] == 2
+        # Verify v3 microkernel planner, static source auditor, lazy root exports, and python -m proofline
+        assert callable(proofline.plan_microkernel_squeeze)
+        assert callable(proofline.compare_microkernel_targets)
+        assert callable(proofline.audit_microkernel_source)
+        mk_ir: dict[str, Any] = study_ir.forge(subject, action="microkernel", region=0)
+        assert mk_ir["constraint_revision"] == environment["revision"]
+        assert mk_ir["semantic_revision"] == graph_fit["semantic_revision"]
+        assert mk_ir["binding_revision"] == subject.binding_revision
+        assert mk_ir["n_feasible"] >= 1 and mk_ir["best_schedule"] is not None
+        mk_cli: dict[str, Any] = run_cli(
+            work, "forge", "microkernel", "stick_breaking", "--constraints", "env.json"
+        )
+        assert mk_cli["constraint_revision"] == environment["revision"]
+        assert mk_cli["sfu_offload"]["certified"] is True
+        sample_cu: Path = work / "sample.cu"
+        sample_cu.write_text(
+            "__global__ void k() { float z = __fmul_rn(1.0f, 2.0f); (void)z; }\n",
+            encoding="utf-8",
+        )
+        ak_cli: dict[str, Any] = run_cli(
+            work, "forge", "audit-kernel", sample_cu.name, "--constraints", "env.json", "--dtype", "bf16"
+        )
+        assert ak_cli["constraint_revision"] == environment["revision"]
+        assert "LOW_PREC_FMA_BLOCKED_BY_RN_INTRINSICS" in {f["id"] for f in ak_cli["findings"]}
+        mod_proc: subprocess.CompletedProcess[str] = subprocess.run(
+            [sys.executable, "-I", "-m", "proofline", "skill", "microkernel", "--json"],
+            cwd=work,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert mod_proc.returncode == 0, mod_proc.stderr
+        assert json.loads(mod_proc.stdout)["topic"] == "microkernel"
         image: dict[str, Any] = run_cli(
             work,
             "source",
