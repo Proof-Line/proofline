@@ -430,3 +430,131 @@ def test_dual_ir_convergence_for_microkernel_and_audit(tmp_path: Path) -> None:
     assert mcp_audit["semantic_revision"] == py_audit["semantic_revision"]
     assert mcp_audit["constraint_revision"] == py_audit["constraint_revision"]
     assert mcp_audit["findings"] == py_audit["findings"]
+
+
+def test_release_regression_guards(tmp_path: Path) -> None:
+    """Guard against gemm K-staging OOM, disabled/uncertified SFU fake speedups, MCP geometry drops, and __main__."""
+    # 1. --no-sfu-offload (emit_sfu_offload=False) must NOT subtract SFU cost or claim speedup
+    no_off = plan_microkernel_squeeze(
+        "rtx5090_measured",
+        "stick_breaking",
+        dtype="bf16",
+        q_len=2048,
+        head_dim=64,
+        training=True,
+        emit_sfu_offload=False,
+    )
+    assert no_off["sfu_offload"] is None
+    assert no_off["sfu_offload_status"] == "disabled"
+    best_no_off = no_off["best_schedule"]
+    assert best_no_off is not None
+    assert best_no_off["est_with_sfu_offload_us"] == best_no_off["est_base_us"]
+    assert best_no_off["sfu_offload_est_speedup"] == 1.0
+    assert best_no_off["unit_us_after_offload"] == best_no_off["unit_us"]
+
+    # 2. Uncertified Estrin approximation (exp2 FP32 tol=1e-6 has err ~1.07e-6 > 1e-6) must be rejected, not emitted
+    fp32_fa = plan_microkernel_squeeze(
+        "h100",
+        "flash_attention",
+        dtype="fp32",
+        q_len=1024,
+        head_dim=64,
+        training=False,
+        emit_sfu_offload=True,
+    )
+    assert fp32_fa["sfu_offload"] is None
+    assert fp32_fa["sfu_offload_status"] == "rejected_tolerance"
+    assert fp32_fa["sfu_offload_note"]
+    assert fp32_fa["best_schedule"]["sfu_offload_est_speedup"] == 1.0
+    assert fp32_fa["best_schedule"]["est_with_sfu_offload_us"] == fp32_fa["best_schedule"]["est_base_us"]
+
+    # Meanwhile log2_1p on [0, 1] certifies cleanly even at FP32 tol=1e-6
+    fp32_sb = plan_microkernel_squeeze(
+        "h100",
+        "stick_breaking",
+        dtype="fp32",
+        q_len=1024,
+        head_dim=64,
+        training=False,
+        emit_sfu_offload=True,
+    )
+    assert fp32_sb["sfu_offload"] is not None
+    assert fp32_sb["sfu_offload"]["certified"] is True
+    assert fp32_sb["sfu_offload"]["max_abs_err"] <= 1e-6
+
+    # 3. GEMM with large K=1024 stages BK slice (not full K) -> feasible across NVIDIA/AMD/Apple
+    for dev_key, dt, exp_bk in (
+        ("rtx5090_measured", "bf16", 64),
+        ("rtx5090_measured", "fp32", 32),
+        ("apple_m4_pro_measured", "fp32", 32),
+    ):
+        g = plan_microkernel_squeeze(
+            dev_key,
+            "gemm",
+            dtype=dt,
+            batch=1,
+            num_heads=1,
+            q_len=256,
+            kv_len=64,
+            head_dim=1024,
+            causal=True,  # GEMM must ignore causal
+            training=False,
+        )
+        assert g["n_feasible"] >= 1
+        assert g["best_schedule"] is not None
+        assert g["best_schedule"]["BK"] == exp_bk
+        assert g["workload"]["causal"] is False
+
+    # 4. Wide fused_reduction (hidden_dim=8192) streams chunked SMEM and scales with rows*hidden, not rows^2
+    red_small = plan_microkernel_squeeze(
+        "rtx5090_measured", "fused_reduction", dtype="bf16", batch=1, num_heads=1, q_len=512, kv_len=512, head_dim=8192, training=False
+    )
+    red_big = plan_microkernel_squeeze(
+        "rtx5090_measured", "fused_reduction", dtype="bf16", batch=1, num_heads=1, q_len=1024, kv_len=1024, head_dim=8192, training=False
+    )
+    assert red_small["n_feasible"] >= 1 and red_big["n_feasible"] >= 1
+    ratio = red_big["best_schedule"]["unit_us"]["hbm"] / max(red_small["best_schedule"]["unit_us"]["hbm"], 1e-9)
+    assert 1.9 <= ratio <= 2.1, f"Expected linear O(rows*hidden) HBM scaling ~2x, got {ratio}"
+
+    # 5. MCP audit_kernel forwards all explicit geometry parameters
+    ak_geo = mcp_forge.invoke(
+        {
+            "action": "audit_kernel",
+            "source_code": "__global__ void flash_sb_fwd() { cp_async_commit(); }",
+            "gpu": "rtx5090_measured",
+            "dtype": "bf16",
+            "batch": 8,
+            "num_q_heads": 16,
+            "q_len": 4096,
+            "kv_len": 1024,
+            "head_dim": 128,
+            "causal": False,
+            "phase": "inference",
+        }
+    )
+    wl = ak_geo["target_squeeze_plan"]["workload"]
+    assert wl == {"batch": 8, "num_heads": 16, "q_len": 4096, "kv_len": 1024, "head_dim": 128, "causal": False}
+    assert ak_geo["target_squeeze_plan"]["training"] is False
+
+    # 6. Clean 2-stage TMA kernel on RTX 5090 produces zero false positives
+    clean_tma = (
+        "static constexpr int BM = 64;\nstatic constexpr int BN = 64;\nstatic constexpr int HD = 64;\n"
+        "static constexpr int NUM_STAGES = 2;\n"
+        "__global__ void clean_tma_kernel() {\n"
+        "    __shared__ uint4 smem_k[NUM_STAGES][BN * 8];\n"
+        "    tma_load(smem_k[0]);\n"
+        "    __syncthreads();\n"
+        "    (void)smem_k;\n"
+        "}\n"
+    )
+    rep_clean = audit_microkernel_source(clean_tma, "rtx5090_measured", dtype="bf16")
+    assert rep_clean["n_findings"] == 0, rep_clean["findings"]
+
+    # 7. python -m proofline entry point works directly
+    r_mod = subprocess.run(
+        [sys.executable, "-B", "-m", "proofline", "skill", "microkernel", "--json"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert json.loads(r_mod.stdout)["topic"] == "microkernel"

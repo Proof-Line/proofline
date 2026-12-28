@@ -22,10 +22,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.discovery.sfu_approx import (
-    emit_native_approx_expr,
-    synthesize_scalar_approx,
-)
+from proofline.discovery.sfu_approx import emit_native_approx_expr
 from proofline.hardware.arch_specs import (
     ArchCapability,
     device_smem_limit_kb,
@@ -35,6 +32,7 @@ from proofline.hardware.devices import GPU
 from proofline.host.ir import physical
 from proofline.scheduling.microkernel import (
     MICROKERNEL_FAMILIES,
+    _cached_estrin_approx,
     plan_microkernel_squeeze,
 )
 
@@ -302,15 +300,15 @@ def audit_microkernel_source(
         offload_summary: dict[str, Any] | None = None
         if has_log2_1p_branch:
             tol = 5e-5 if d_str in ("bf16", "fp16") else 1e-6
-            synth = synthesize_scalar_approx("log2_1p", domain=(0.0, 1.0), max_abs_err=tol, max_degree=7)
-            estrin = synth.get("best_by_family", {}).get("estrin_poly")
-            if isinstance(estrin, dict):
+            estrin = _cached_estrin_approx("log2_1p", (0.0, 1.0), float(tol), 7)
+            if isinstance(estrin, dict) and bool(estrin.get("meets_eps", False)):
                 emit_b = lang if lang in ("cuda", "hip", "metal", "triton") else "cuda"
                 offload_code = emit_native_approx_expr(
                     estrin, backend=emit_b, var="u_sp", fn_name="proofline_estrin_log2_1p"
                 )
                 offload_summary = {
                     "function": "log2_1p",
+                    "certified": True,
                     "fma_count": int(estrin["fma_ops"]),
                     "sfu_count": int(estrin["sfu_ops"]),
                     "max_abs_err": float(estrin["max_abs_err"]),

@@ -225,7 +225,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     add_kernel_input(p_ak)
     p_ak.add_argument("--dtype", setting="dtype")
     p_ak.add_argument("--family", choices=MICROKERNEL_FAMILIES, default=None)
+    p_ak.add_argument("--batch", type=_parse_cli_pos_int, default=4)
+    p_ak.add_argument("--heads", type=_parse_cli_pos_int, default=12)
     p_ak.add_argument("--q-len", type=_parse_cli_pos_int, default=2048)
+    p_ak.add_argument("--kv-len", type=_parse_cli_pos_int, default=None)
+    p_ak.add_argument("--head-dim", type=_parse_cli_pos_int, default=None)
+    p_ak.add_argument("--causal", action=argparse.BooleanOptionalAction, default=True)
     p_ak.add_argument(
         "--phase",
         choices=("training", "inference"),
@@ -315,7 +320,12 @@ def _forge(a: argparse.Namespace, target: GPU | ConstraintIR) -> None:
             source=a.source,
             family=a.family,
             dtype=a.dtype,
+            batch=a.batch,
+            num_q_heads=a.heads,
             q_len=a.q_len,
+            kv_len=a.kv_len,
+            head_dim=a.head_dim,
+            causal=a.causal,
             phase=a.phase,
         )
         if a.json:
