@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 300 110" width="600" height="220" role="img" aria-label="Cross-vendor fragment contracts, multi-stage async rings, and certified 0-SFU Estrin FMA offload" font-family="IBM Plex Mono, ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">
+  <rect x="0.5" y="0.5" width="299" height="109" rx="6" fill="#FDFCFA" stroke="#E6E2D8"/>
+  <text x="12" y="16" font-size="8" font-weight="600" fill="#64748B">forge microkernel · audit-kernel</text>
+  <rect x="12" y="26" width="84" height="22" rx="3" fill="#EFF6FF" stroke="#BFDBFE"/>
+  <text x="54" y="40" text-anchor="middle" font-size="7.2" font-weight="600" fill="#2563EB">sm70..sm120</text>
+  <rect x="104" y="26" width="84" height="22" rx="3" fill="#FFFBEB" stroke="#FDE68A"/>
+  <text x="146" y="40" text-anchor="middle" font-size="7.2" font-weight="600" fill="#D97706">CDNA3/4 w64</text>
+  <rect x="196" y="26" width="92" height="22" rx="3" fill="#F0FDFA" stroke="#99F6E4"/>
+  <text x="242" y="40" text-anchor="middle" font-size="7.2" font-weight="600" fill="#0F766E">Metal/TPU/NPU</text>
+  <rect x="12" y="55" width="276" height="44" rx="4" fill="#F8FAFC" stroke="#E6E2D8"/>
+  <text x="20" y="69" font-size="7.4" font-weight="600" fill="#1E293B">0-SFU Estrin FMA: log2(1+u) err=1.27e-5 (CUDA/HIP/MSL)</text>
+  <text x="20" y="81" font-size="7.2" fill="#DC2626">Audit: sm120 wgmma · wave64 mask · 1-buf · _rn</text>
+  <text x="20" y="93" font-size="7.2" fill="#0F766E">Paired with `proofline skill microkernel`</text>
+</svg>

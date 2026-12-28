@@ -1,517 +1,186 @@
 English · [简体中文](README.zh-CN.md)
 
-# Proofline
+<p align="center">
+  <img src="docs/assets/readme/proofline-mark.svg" alt="Proofline" width="84">
+</p>
 
-**Describe a workload, change the machine or the schedule, and compare the resulting costs on a CPU.**
-Proofline is an analytical profiler and optimization planner for PyTorch, Hugging Face, GGUF and ONNX.
-Its C++23 engine analyzes workloads, selects transformations and emits editable source and specialized kernels.
-Python supplies syntax trees for static projects or connects live framework objects to the engine.
-Use vLLM, SGLang, llama.cpp or 1CatRT to run inference.
+<h1 align="center">Proofline</h1>
 
-[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](pyproject.toml)
-[![CI](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg)](https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml)
+<p align="center"><strong>Zero-GPU Roofline, C++23 Compiler &amp; Micro-Kernel Planner for PyTorch, LLMs &amp; Coding Agents.</strong></p>
 
-**Working with a coding agent?** Ask it to run `proofline skill`, then read
-one workflow such as `proofline skill compile` or `proofline skill fit`.
-The [skill](proofline/skills/proofline/SKILL.md) ships with the CLI.
-`proofline skill --list` lists the available topics.
+<p align="center">
+  Describe a model or kernel once on a CPU, bind it to any GPU or 10k-GPU cluster, and emit verified PyTorch patches,
+  autograd Triton/CUDA kernels, and cross-vendor micro-kernel plans — before burning GPU hours.
+</p>
 
-## Native engine and editable workloads
+<p align="center">
+  <a href="#use-with-an-ai-agent"><b>Use with an AI Agent</b></a> ·
+  <a href="#install--quickstart"><b>Install</b></a> ·
+  <a href="#measured-results"><b>Benchmarks</b></a> ·
+  <a href="docs/commands.md"><b>Docs</b></a> ·
+  <a href="proofline/skills/proofline/SKILL.md"><b>Skill Guide</b></a>
+</p>
 
-From the repository root, install in a fresh Python 3.10+ environment with a
-C++23 compiler. Pip supplies the CMake build backend and pybind11. The native
-engine runs on a CPU.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
+  <a href="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml"><img src="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-3.0.0-0f766e.svg" alt="v3.0.0"></a>
+</p>
+
+## Use with an AI Agent
+
+Most users never read a 500-line profiler manual — hand this prompt directly to **Claude Code, Codex, Cursor, or Antigravity**:
+
+```text
+Install Proofline, run `proofline skill`, and use it to profile my workload on CPU,
+diagnose the bottleneck, and produce a verified PyTorch patch or kernel before running on GPU.
+```
+
+- **Progressive disclosure via CLI (`proofline skill`)**: 32 focused Markdown playbooks ship inside the package (`proofline skill --list`). Agents pull only the exact workflow they need (`compile`, `fit`, `paired`, `forge`, `microkernel`, `locate-error`) without loading a giant manual into context.
+- **Native MCP server (`proofline mcp`)**: exposes **21 JSON-RPC tools** sharing the exact same C++23 engine and Dual-IR contracts as the CLI and Python SDK ([MCP guide](docs/mcp.md)).
+- **Machine-first output**: every command supports `--json`, deterministic revision hashes (`semantic_revision`, `binding_revision`, `constraint_revision`), and zero-GPU CI exit gates (`--fail-on-regression`).
+
+## Core Capabilities
+
+<table>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="docs/source-deployment.md"><img src="docs/assets/readme/card-01-compiler.svg" alt="Source-to-Patch Compiler" width="100%"></a><br>
+      <b>01 · Source-to-Patch Compiler</b><br>
+      Static Python AST → C++23 IR → editable <code>.py</code> + <code>git apply</code> patch. <b>6.8× faster</b> than <code>torch.compile</code> on Cora (<b>−97.8%</b> peak scratch), zero PyTorch at compile time.
+    </td>
+    <td width="33%" valign="top">
+      <a href="docs/dual-ir.md"><img src="docs/assets/readme/card-02-dual-ir.svg" alt="Unified Dual-IR Engine" width="100%"></a><br>
+      <b>02 · Dual-IR Engine (A = Q(S, Φ))</b><br>
+      Compile model (<code>Semantic IR</code>) and hardware (<code>Constraint IR</code>) once; replay <code>check</code>, <code>fit</code>, <code>solve</code>, <code>schedule</code>, <code>compile</code>, and <code>forge</code> offline across 38+ presets.
+    </td>
+    <td width="33%" valign="top">
+      <a href="docs/serving.md"><img src="docs/assets/readme/card-03-sizing.svg" alt="Zero-Weight LLM and Cluster Sizing" width="100%"></a><br>
+      <b>03 · Zero-Weight LLM &amp; Cluster Sizing</b><br>
+      Parse HF <code>config.json</code>, <code>.safetensors</code>, <code>.gguf</code>, or <code>.onnx</code> with 0 weights loaded → VRAM, <code>$/1M tok</code>, 1k–10k GPU ETTR, and ready <code>vLLM</code> / <code>SGLang</code> commands.
+    </td>
+  </tr>
+  <tr>
+    <td width="33%" valign="top">
+      <a href="docs/compare-training.md"><img src="docs/assets/readme/card-04-training.svg" alt="Training Autograd and Memory Frontier" width="100%"></a><br>
+      <b>04 · Training Autograd &amp; Memory Frontier</b><br>
+      Emit fused <code>torch.autograd.Function</code> Triton fwd+bwd kernels (RMSNorm, LayerNorm, Softmax, RoPE, higher-order safe) &amp; checkpoint schedules (<b>−64.9%</b> training peak VRAM).
+    </td>
+    <td width="33%" valign="top">
+      <a href="docs/forge.md"><img src="docs/assets/readme/card-05-microkernel.svg" alt="Cross-Vendor Micro-Kernel Squeeze" width="100%"></a><br>
+      <b>05 · Cross-Vendor Micro-Kernel Squeeze</b><br>
+      Fragment ownership contracts, async rings, static <code>.cu/.hip/.metal/.py</code> audits, and certified 0-SFU Estrin FMA offload across NVIDIA <code>sm70..sm120</code>, AMD <code>cdna3/4</code>, Apple Metal, TPU &amp; Ascend.
+    </td>
+    <td width="33%" valign="top">
+      <a href="docs/evidence.md"><img src="docs/assets/readme/card-06-verify.svg" alt="PTX Audit, Error Locator and Paired Bench" width="100%"></a><br>
+      <b>06 · PTX Audit, Error Locator &amp; Bench</b><br>
+      Static PTX/Triton race &amp; Z3 counterexample checks, causal FP32 layer swaps (<code>locate-error</code>), and L2-flushed A/B-B/A 95% CI benchmarking (<code>bench</code>).
+    </td>
+  </tr>
+</table>
+
+## Measured Results
+
+All numbers below come from reproducible paired benchmarks in this repository or linked upstream PRs (with exact hardware, driver, and PyTorch versions recorded in each report):
+
+| Workload / Benchmark | Hardware | Baseline | Proofline Result | Source |
+| --- | --- | --- | --- | --- |
+| **CleanJepa** I-JEPA Predictor (PR #258, BF16 AMP) | RTX 5090 | Eager upstream | **−4.61%** paired fwd+bwd (95% CI 2.69–6.60%), **−309.4 MiB** peak training VRAM | [CleanJepa #258](https://github.com/HappyFox001/CleanJepa/pull/258) |
+| **Cora** GNN Projection (`(A@X)@W → A@(X@W)`) | RTX 3070 Ti | `torch.compile` (`2,491 µs`, 15.4 MiB scratch) | **`367 µs` (6.8× faster)**, **339 KiB scratch (−97.8%)** | [compare-forward](docs/compare-forward.md) |
+| **7 Upstream Models (13 shapes)** paired geomean | RTX 3070 Ti | Default `torch.compile` | **1.177×** standalone (`P`), **1.210×** combined (`P+C`), **1.472×** CUDA Graph replay | [compare-forward](docs/compare-forward.md) |
+| **MLP 8,192-row Training** checkpoint frontier | RTX 3070 Ti | Default `torch.compile` (738.3 MiB) | **259.3 MiB peak VRAM (−64.9%)** at +16.2% step time (`P+C`) | [compare-training](docs/compare-training.md) |
+| **Datasheet vs. Measured Scorecard** (7 workloads) | RTX 5090 / M4 Pro / M3 | Datasheet spec | **85.1%** mean attainment; gap closed by 15s `proofline calibrate --measure` | [calibration](#hardware-presets--model-scope) |
+
+> **What Proofline does and does not claim:** Analytical estimates hold inside an explicit idealized roofline and scheduling model (declared DAG trace, compulsory work/I/O, hardware constants). Static PTX/source audits verify rule sets and Z3 bounds, not full silicon simulation. Proofline does not claim to invent novel backward mathematical identities automatically — for non-standard scans (e.g. Stick-Breaking Attention, GLA), pair `proofline forge microkernel` + `audit-kernel` with `proofline skill microkernel` for Tool + Agent co-design, and gate every speedup with `proofline bench`.
+
+<a id="native-engine-and-editable-workloads"></a>
+## Install & Quickstart
+
+Install a prebuilt wheel from [GitHub Releases](https://github.com/kongtou20070406/proofline/releases) or build from a checkout with Python 3.10+ and a C++23 compiler (for CPU-only PyTorch, install your preferred `torch` wheel first):
 
 ```bash
-python -m pip install -e .
-proofline skill
-proofline check llama3-8b --gpu h100 --json
+python -m pip install -e .                 # core C++23 engine + CLI + 21 MCP tools + 32 skills
+python -m pip install ".[formal]"          # optional: Z3 SMT counterexamples + SymPy formulas
 ```
 
-Use the bundled examples to change the model, hardware or schedule:
-
-```bash
-proofline config validate examples/lab.toml
-proofline --config examples/lab.toml check
-proofline --config examples/lab.toml fit
-proofline --config examples/lab.toml schedule gemm --policy lab
-proofline solve examples/lab.toml --set m=1024
-proofline solve examples/offload.toml --frontier --json
-proofline solve examples/checkpoint.toml
-```
-
-[One editable file](examples/lab.toml) defines a machine, model, input, tile search space and
-cost program. [The offload example](examples/offload.toml) adds a host link and overlapping
-stages, then optimizes throughput, memory and price across devices and formats.
-[Checkpoint storage](examples/checkpoint.toml) compares writer counts across
-three service tiers with different prices and rates, independently of any GPU.
-The [configuration guide](docs/configuration.md) explains inheritance and scoped overrides;
-the [program language](docs/program.md) explains how to add resources, formulas and objectives.
-See the [architecture and API map](docs/architecture.md) and [host benchmarks](docs/performance.md).
-
-### Optimize Python files directly
-
-Pass files or directories to the [static frontend](docs/source-ir.md).
-CPython parses them; C++ resolves inheritance and calls, optimizes the graph
-and [writes the edited project and Git patch](docs/source-deployment.md).
-This path needs neither PyTorch nor model initialization at build time.
-The [physical planning guide](docs/physical-planning.md) follows the same
-computation from standalone IR through library and kernel selection to a
-portable project, including builds on a host with no accelerator.
-
-```bash
-proofline source extract examples/source_ir
-proofline source optimize examples/source_ir --entry Projection --input x=256,16:fp32 \
-  --semantics algebraic --project-root examples --emit-source build/optimized \
-  --emit-patch build/static.patch -o build/static.json
-git apply --check --directory=examples build/static.patch
-```
-
-Open `build/optimized/source_ir/model.py`. The [original caller](examples/source_ir/model.py)
-delegates the first product to a helper. The edited one computes `x @ (self.up @ self.down)`.
-The original files stay in place. [Change the input to eight rows](docs/tensor-ir.md#when-doing-more-work-lowers-the-peak)
-and add `--objective memory`: 3.125% more arithmetic shrinks the intermediate
-from 8 KiB to 1 KiB. Use `--memory-budget 1KiB` instead to favor speed within
-that allowance.
-
-To [retarget a saved model](docs/constraint-ir.md), compile the physical
-environment separately. A preset, a TOML overlay and a measured device
-file all produce the same kind of **Constraint IR**. In this example,
-lowering the per-block limit from 227 to 16 KiB changes the fused
-Triton domain from 3,875 to 196 legal geometries. The selected K
-panel goes from 256 to 128 elements and the pipeline from three
-stages to one. The **Semantic IR** stays the same.
-
-```bash
-proofline source compile examples/physical/model.py -o build/projection.json
-proofline --config examples/physical/target.toml constraints -o build/target.json
-proofline source optimize --from ir build/projection.json --constraints build/target.json \
-  --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
-  --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
-```
-
-Use [the same two files across engines](docs/dual-ir.md). From a worker
-with only these files and Proofline installed, bind a shape once and compare
-graph work, resource demand and the dimensions of one implementation:
-
-```python
-from pathlib import Path
-import proofline as pl
-
-engine = pl.Engine(Path("build/target.json"), dtype="fp32")
-model = pl.SemanticInput(Path("build/projection.json"), entry="Projection",
-                         inputs=["x=256,1024:fp32", "weight=1024,64:fp32"])
-check = engine.check(model).payload()
-cost = engine.solve(model)
-tile = engine.schedule(model, family="gemm", region=0)
-assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic_revision"]
-print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
-```
-
-Existing calls use [the same engines](docs/architecture.md#one-execution-path-per-question).
-For a live PyTorch model, `captured = engine.capture(layer, inputs)`
-samples one path. Reuse `captured.semantic` for analysis, optimization and
-hardware comparison, or [send it to another worker](docs/dual-ir.md#keep-existing-calls-reuse-the-observation).
-
-Ask a narrower question about the matrix product alone. How many pipeline
-stages fit a `32 × 32 × 32` tile at four warps? The [schedule query](docs/scheduling.md)
-reports the allocation and work limits for that tile alongside the global
-winner. Replace `--constraints build/target.json` with `--gpu h100` to
-compare the original device.
-
-```bash
-proofline schedule gemm --constraints build/target.json \
-  --m 256 --n 64 --k 1024 --dtype fp32 --inspect 32 32 32 4 --top-k 1
-```
-
-Capacity and rate play different roles. For [RMSNorm on four wide rows](docs/non-gemm.md#separate-a-capacity-change-from-a-rate-change),
-changing just the bandwidth leaves 1,688 Triton schedules feasible and
-changes the preferred split from one to ten. Limiting each block to one
-warp leaves 627 schedules. [Compile the same model on both targets](docs/constraint-ir.md#compile-a-wide-row)
-to see which row chunks a fused kernel actually processes.
-
-- **Generation:** `--decode-steps 16` prices 16 new tokens after the prompt
-  and implies inference. Compare [prefix replay and request-local K/V](docs/source-decode.md),
-  including [CUDA graph replay](docs/decode-graph.md). Within one forward,
-  [last-row demand](docs/row-demand.md) can narrow the final query.
-- **Memory:** compare [image strips](docs/source-spatial.md) for inference or
-  `--training` for [activation recomputation](docs/train-memory.md).
-  A [measured step budget](docs/train-programs.md) includes more than activations.
-- **Repeated queries:** reuse a [`SourceSession`](docs/source-incremental.md)
-  to compare targets and objectives against one checkout.
-
-Live PyTorch analysis instead imports the selected factory and executes a forward path
-on virtual tensors. Those estimates depend on the trace, machine and cost model. On an incomplete trace,
-`check` exits 1 with diagnostics and `diff` withholds the comparison. Inspect
-`trace_assumptions` for data-dependent branches and inferred operations.
-
-## From a PyTorch model to editable code
-
-The [example](examples/source_export.py) branches on the sign of a tensor sum.
-An estimate describes the sampled path. The exported program keeps **both**
-branches. The positive branch can fuse pointwise operations into a Triton
-kernel. The negative branch can change the order of two matrix products:
-for a 256×16 input, 4,194,304 FLOPs become 262,144. A runtime guard checks
-the actual operands before using a specialization.
-
-```python
-import proofline as pl
-from examples.source_export import DynamicProjection
-
-model = DynamicProjection().eval()
-program = pl.capture(model, (256, 16), target="h100")
-print(program.region.assumptions, program.estimate().binding)
-plan = program.optimize(backend="triton", semantics="algebraic", specialize="hybrid")
-print(plan.plan_id, plan.explain()["decisions"])
-optimized = plan.compile()
-assert optimized.up is model.up
-plan.export("build/projection", patch="build/projection.patch")
-```
-
-To produce the same artifacts from the shell, choose the CLI route instead:
-
-```bash
-proofline compile examples/source_export.py:DynamicProjection \
-  --gpu h100 --input 256,16 --dtype fp32 --backend triton \
-  --semantics algebraic --specialize hybrid \
-  --output build/projection --emit-patch build/projection.patch
-git apply --check build/projection.patch
-python build/projection/validation.py --device cpu
-```
-
-The package imports independently of Proofline. It includes a manifest,
-validation and paired benchmarking scripts. Use `--backend cuda` for CUDA
-source or `--backend python` for portable rewrites. The default `exact`
-policy preserves operation order for products; `algebraic` opts into
-reassociation and its possible floating-point differences. For training,
-the [checkpoint example](docs/source-export.md) shows how a saved-activation
-budget selects blocks for recomputation.
-
-See [source export](docs/source-export.md), [guarded specialization](docs/specialization.md)
-and the [seven domain boundaries](docs/domain-map.md). A native application
-can link [`proofline::engine`](docs/architecture.md#c-without-python) and
-generate kernels from typed programs without initializing Python.
-
-## Quickstart
-
-**1. Size GPUs, compare `$/1M output tokens`, and emit launch commands (zero weight download):**
+**1. Size an LLM fleet & emit launch commands (0 weights loaded):**
 
 ```bash
 proofline fit deepseek-v3 --gpu 8xb200 --quant fp8 --compare-gpus 8xh200,8xb200,8xmi355x
 ```
 
-Actual output (exact MLA `kv_lora_rank=512+64` + 3 dense / 58 MoE layers):
-
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
-  Batch/replica=4446 | TTFT=17.86 ms | TPOT=29.125 ms
-  Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (fleet $44.00/hr)
-
-[Serving Economics Ranking]
-Device               GPUs   SLO?       Mode   Out(tok/s)     $/1M out
-----------------------------------------------------------------------
-MI355X                  8    yes  colocated   149150.4       0.0670
-B200                    8    yes  colocated   152649.7       0.0801
-H200                    8    yes  colocated    63492.8       0.1190
-
-[Ready-to-Run Commands]
-  vLLM     : vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --max-num-seqs 4446 --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill --quantization fp8 --kv-cache-dtype fp8 --enable-expert-parallel
-  SGLang   : python -m sglang.launch_server --model-path deepseek-v3 --tp 8 --context-length 4608 --mem-fraction-static 0.88 --chunked-prefill-size 8192 --quantization fp8 --kv-cache-dtype fp8_e5m2 --ep-size 8
-  llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
+  Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (MI355X $0.0670 · H200 $0.1190)
+  vLLM: vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --quantization fp8 --enable-expert-parallel
 ```
 
-Save [both IRs](docs/serving.md#fit-two-saved-images) to change the fleet, tariff or deadline independently:
-
-```sh
-proofline source compile --from llm llama3-8b -o build/fit-ir/model.json
-proofline constraints --gpu h100 -o build/fit-ir/h100.json
-proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
-  --hourly-usd 2.80 --tpot-slo-ms 10 --html build/fit-ir/report.html
-```
-
-**2. Check traceable PyTorch modules, HuggingFace `config.json`, `.gguf`, or `.onnx`. Optimize a PyTorch module:**
+**2. Optimize a Python project statically into an editable patch (no PyTorch or GPU needed):**
 
 ```bash
-proofline check examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --advise --html report.html
-proofline optimize examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --depth warp --emit-triton
-proofline check ./my-model/config.json --gpu h200 --quant fp8
-proofline check ./model.onnx --gpu rtx5090_measured
+proofline source optimize examples/source_ir --entry Projection --input x=256,16:fp32 \
+  --semantics algebraic --project-root examples --emit-source build/opt --emit-patch build/opt.patch
+git apply --check --directory=examples build/opt.patch
 ```
 
-**3. Gate architecture/kernel PRs on CPU CI (`exit 1` on regression > 5%):**
+**3. Squeeze a custom kernel across GPU vendors & audit existing CUDA/HIP/Metal/Triton source:**
 
 ```bash
-proofline diff examples/quickstart_models.py:mlp_block examples/quickstart_models.py:transformer_block \
-  --input 1,256,512 --gpu rtx5090_measured --markdown --fail-on-regression 5
-```
-
-**Two performance investigations you can reproduce on CPU**
-
-Run these examples from a checkout after `python -m pip install -e .`.
-
-```bash
-python -m examples.expert_roofline --rows 144 192 800
-proofline diff examples/mask_variants.py:MaskedFill examples/mask_variants.py:Where --input 1,32,2048,2048 --dtype bf16 --markdown
-```
-
-- **Same expert, different bottlenecks.** At 192 rows the [BF16 expert](examples/expert_roofline.py) needs 181.89 FLOP/B under the cold-weight model. The sustained rates [reported for two RTX PRO 6000 variants](https://github.com/EfficientMoE/MoE-Infinity/issues/307#issuecomment-6730700148) put this case on the compute side for Max-Q and the bandwidth side for Server. These are estimates for a single expert, excluding routing, launch overhead and intermediate traffic.
-- **Same modeled time, different runtime.** [These masks](examples/mask_variants.py) can tie in the stage model. Some eager implementations of out-of-place `masked_fill` also copy the input ([PyTorch example](https://github.com/pytorch/pytorch/issues/207404)). The check and diff reports flag this possibility without adding a fixed penalty.
-
-If you have a Chrome trace exported by `torch.profiler`, run `proofline gap --from-trace trace.json`. In `device_to_device_copies`, busy time is the union of explicitly labelled GPU DtoD transfers. Exclusive time removes overlap with other observed GPU work. Both are per step and already included in GPU busy time. Event counts and payload bytes cover the entire selected window. Bytes are null for incomplete events or missing sizes. Check the timeline to identify the originating operation. Kernel-based copies may have no memcpy event.
-
-**Python API:**
-
-```python
-from proofline import (
-    GPU_PRESETS,
-    analyze,
-    analyze_lora_training,
-    compare_serving_economics,
-    deepseek_v3_config,
-    emit_launch_configs,
-    load_hf_config,
-    prove_lower_bound_z3,
-    dag_from_torch_module,
-)
-from examples.quickstart_models import transformer_block
-
-gpu = GPU_PRESETS["rtx5090_measured"]
-rep = analyze(transformer_block(), (1, 256, 512), gpu, dtype="bf16")
-z3_cert = prove_lower_bound_z3(dag_from_torch_module(transformer_block(), (1, 256, 512), dtype="bf16", gpu=gpu), gpu)
-econ = compare_serving_economics(deepseek_v3_config(), ["8xh200", "8xb200", "8xmi355x"], quant="fp8")
-cmds = emit_launch_configs(deepseek_v3_config(), "8xh200", quant="fp8")
-```
-
-## Real-world optimizations
-
-### CleanJepa · Which tokens need the last MLP?
-
-In [CleanJepa’s I-JEPA predictor](https://github.com/HappyFox001/CleanJepa/blob/97e4fd019b5c19a0cd86b15426fa566746a8821e/cleanjepa/models/masked_predictor.py#L186-L209), each of four target blocks attends to the same context. After the last attention residual, only the target rows contribute to the loss. The patch skips the final MLP on the context rows and avoids copying the context before concatenation.
-
-| Measurement | Result |
-| --- | --- |
-| Predictor forward, Proofline estimate | 1,108.2 → 1,030.5 GFLOP |
-| Predictor forward + backward, RTX 5090 | Median paired time reduction of 4.61% (100 pairs, 95% CI 2.69–6.60%) |
-| Full training step, RTX 5090 | 309.4 MiB less peak allocated memory in both run orders |
-
-The [benchmark in PR #258](https://github.com/HappyFox001/CleanJepa/pull/258) uses BF16 AMP, batch size 128, 64 context tokens and 32 tokens per target block. Full-step timing varied with run order. The 4.61% figure applies only to the predictor.
-
-<details>
-<summary>Reproduce the forward FLOP estimates on CPU</summary>
-
-With Proofline and CleanJepa's dependencies installed, run this from the CleanJepa checkout at [97e4fd0](https://github.com/HappyFox001/CleanJepa/commit/97e4fd019b5c19a0cd86b15426fa566746a8821e) and [56acea8](https://github.com/HappyFox001/CleanJepa/commit/56acea83009b092171c91e208c8393de5b07d950).
-
-```python
-import torch
-from cleanjepa.models import MaskedPredictor
-from proofline import GPU_PRESETS, analyze
-
-model = MaskedPredictor(
-    num_tokens=196, enc_dim=768, pred_dim=384, depth=6, heads=12,
-    pos_embed_type="sincos", norm_eps=1e-6, independent_targets=True,
-)
-ctx = torch.empty(128, 64, 768)
-ctx_idx = torch.arange(64).expand(128, -1)
-targets = torch.arange(64, 192).reshape(1, 4, 32).expand(128, -1, -1)
-report = analyze(model, (ctx, ctx_idx, targets), GPU_PRESETS["rtx5090_measured"], dtype="bf16")
-assert report["ok"], report["error"]
-print(round(report["W_GFLOP"], 1))
-```
-
-</details>
-
-## Task Commands & Frontends
-
-Proofline provides [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
-
-| Command | Purpose | Supported Targets |
-| --- | --- | --- |
-| `proofline skill [topic]` | Print bundled agent workflow guides (`--list`, `--json`, `--path`), including `compile`, `paired`, `forge`, and `microkernel` | Local installation (zero model/GPU required) |
-| `proofline config <show\|validate>` | Inspect an effective field and its origin, or check a complete configuration | TOML, JSON, current configuration |
-| `proofline constraints` | Inspect or save a [physical environment](docs/constraint-ir.md) for compilation and scheduling | Device selector, measured JSON, saved Constraint IR |
-| `proofline solve [program]` | Compile, sweep inputs and report the feasible Pareto frontier | [Resource programs](docs/program.md) |
-| `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | Extract model classes with locations, link definitions, analyze work, optimize tensor SSA and [export a project or patch](docs/source-deployment.md) | [Python files, named model specs, traces and saved IR](docs/source-ir.md) |
-| `proofline pareto` | Compare cost and error tradeoffs across precision recipes | [Operators and mixed precision](docs/precision.md) |
-| `proofline check <target>` | One-shot latency floor, VRAM, bottleneck, `--advise` (`--backward` for PyTorch), `--formal-z3`, `--html` | PyTorch `file.py:Class(k=v)`, HF `config.json`/dir/repo (`--online`), LLM preset, `.gguf`, `.onnx` |
-| `proofline fit <target>` | GPU sizing (`4xh200`), quant sweep, MoE offload, SLO Goodput, `$/1M tok`, PD split & launch commands | LLM preset, HF `config.json`/dir/repo, Semantic IR + Constraint IR |
-| `proofline diff <A> <B>` | Side-by-side model or hardware diff (`--gpu-b`), PR Markdown table, `--fail-on-regression PCT` | Any `check` target |
-| `proofline gap [target]` | Calibration scorecard (`--scorecard`), TorchInductor fusion diff (`--inductor-code`), Chrome trace attribution (`--from-trace`), and predicted-vs-measured reconciliation (`--ncu-csv`, `--sass`, `--inductor-cache`, `--ptxas-log`) | PyTorch model / profiler JSON / NCU CSV / SASS / Inductor cache |
-| `proofline plan <target>` | `--mode lora` (LoRA/QLoRA), `grpo` (RLVR post-training), `diffusion` (multi-step DiT/CFG), `train` (6-stage saturation), `parallel` (6D search), `fuse` (fusion blueprint, `--backward`) | PyTorch module, LLM preset, HF `config.json` |
-| `proofline cluster <numbers\|train\|recommend-train\|serve\|reconcile>` | 1k–10k+ GPU cluster latency hierarchy (`numbers`, Jeff-Dean-style AI-cluster ladder), 4-tier NVL72/Clos training with DualPipe/DeepEP/straggler/ETTR & Z3 (`train`, `recommend-train`), PD-disaggregated serving with KV transfer fabric, P99 G/G/c queuing & adaptive-depth batching (`serve`), and NCCL/Flight-Recorder/training/serving telemetry reconciliation (`reconcile`), all with `--html` | LLM presets, HF `config.json`, Kineto/NCCL JSON, Flight Recorder dumps, CSV/JSONL logs |
-| `proofline discover <egraph\|expr\|einsum\|semiring\|fx\|recurrence-fx>` | Algorithmic discovery & multi-level I/O bounds: DAG-aware Tensor E-Graph equality saturation for presets & arbitrary user expressions (`egraph`, `expr`) with FP16/BF16 condition-number gate, optimal Einsum contraction tree + exact rational Shearer/HBL multi-level I/O bounds, AI ceiling & runnable kernel synthesis (`einsum --out`), semiring associativity / Blelloch scan / Chunkwise SSD Dual (`semiring`), multi-consumer PyTorch FX lowering (`fx`), and automatic FX recurrence classification (`recurrence-fx`) | E-Graph presets, arbitrary tensor expressions, Einsum equations, recurrence specs, or traceable PyTorch `nn.Module` |
-| `proofline forge <launch\|scaffold\|fx-codegen\|iterate\|microkernel\|audit-kernel>` | Launch-aware executable kernel synthesizer, cross-vendor micro-kernel squeeze planner & static source auditor: prices 6 launch/dispatch regimes, emits AST-verified Triton/CUDA scaffolds, lowers PyTorch FX modules (`fx-codegen`), derives per-vendor/per-gen fragment contracts + multi-stage async rings + certified 0-SFU Estrin FMA offloads (`microkernel`), statically audits `.cu`/`.hip`/`.metal`/`.py` kernels against Constraint IR (`audit-kernel`), and maps hardware/parity evidence to priority-ordered kernel mutations (`iterate`) | `gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`, `stick_breaking`, `flash_attention`, `gla_decay`, `mamba2_ssd`, Semantic IR + Constraint IR, or kernel sources |
-| `proofline autoopt <plan\|init\|mutate\|propose\|next\|observe\|record\|harness\|status\|export>` | Assisted autonomous operator optimizer: chains algorithmic discovery, 4-gate zero-GPU pruning (AST, SMEM/reg occupancy, stability, Pareto), runnable L2-flushed paired benchmark + FP32 parity harness, online LOO residual calibration, evidence-driven Triton/CUDA kernel mutation (`ptxas`/SASS/NCU/parity), and 4-state stopping oracle | Operator families (`gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`), Einsum equations, E-Graph presets/exprs, or recurrences |
-| `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner: 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), `--backward` joint Fwd+Bwd `dX`/`dW` separation & Checkmate rematerialization, `--html` interactive report, Mermaid & paired `torch.autograd.Function` prompt | Traceable PyTorch `nn.Module` (`file.py:Class`) |
-| `proofline compile <target> --output DIR` | [Editable PyTorch package and Git patch](docs/source-export.md), guarded Triton/CUDA variants, validation and benchmark scripts | Python file, module factory or @recipe |
-| `proofline optimize <target> --input SHAPE` | Multi-layer low-level GPU optimization planner (`--depth graph\|kernel\|warp\|instruction`): tensor stride/16B vectorization & 32B warp coalescing, 32-bank SMEM padding & CuTe XOR swizzle, competitive GEMM/1x1-Conv + Attention/Reduction schedules, inter-kernel boundary & persistent megakernel analyzer (`P0..P4`), register-cliff occupancy, `--html` visualizer, `--z3`, `--emit-triton`, plus `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` reconciliation | Traceable PyTorch `nn.Module` (`file.py:Class`) |
-| `proofline schedule <family>` | Direct zero-GPU low-level schedule solver for `attention` (FA/GQA/MLA/Paged-KV/split-KV + SFU `exp2` ratio), `moe` (Grouped GEMM routing skew), `reduction` (RMSNorm/LayerNorm/Softmax/CE persistent vs 2-pass crossover), or `gemm` | Standalone operator shape & routing specs |
-| `proofline bench <A> <B> --input SHAPE` | Optional paired idle-GPU (or CPU) benchmark: pre-timing same-dtype + FP32 numerical parity gate, `2x L2` flush, interleaved A/B-B/A 95% bootstrap CI (`--fail-on-regression PCT`) | Any two materialized PyTorch modules/callables |
-| `proofline autoloop <init\|prune\|diagnose\|eval>` | General-purpose automated optimization loop: zero-GPU feasibility pruning & Pareto candidate ranking, online residual latency calibration, Roofline gap/stopping diagnosis, and stateful paired-bench promotion sessions | PyTorch baseline/candidate specs & schedule JSONs |
-| `proofline locate-error <A> <B> --input SHAPE` | Operator numerical error locator: exact witness diff, hook divergence trace, causal FP32 & counterfactual quantized-input substitution, TF32/nonfinite/nondeterminism/semantic root-cause probes, and optional PTX ULP cross-check | Any two materialized PyTorch modules/callables (`--ptx` optional) |
-| `proofline verify-ptx <target>` | Static/symbolic PTX & Triton audit: HB barriers, SMEM/TMA/`wgmma` races, divergence deadlocks, Z3 int32/loop/TMA counterexamples, inductive FP error bounds, plus `--perf` static PTX performance & `--ptxas-log` compiled register/spill audit (`--strict`, `--json`) | `.ptx` file or `@triton.jit` (`file.py:kernel`) |
-| `proofline lint-triton <fn>` | Pre-GPU static Roofline, SM-wave fill, SMEM limit, pow2, atomic & mask audit | `@triton.jit` kernel (`file.py:kernel`) |
-| `proofline calibrate` | `--measure` 15-second live benchmark, `--inspect <json>`, `--submit <json>` for community profiles | Local CUDA / MPS / CPU |
-| `proofline mcp` | [JSON-RPC over stdio](docs/mcp.md), including program execution through `proofline_solve` | MCP clients |
-
-Example fusion blueprint, layered optimizer, non-GEMM schedule, paired bench, autoloop, and error-localization runs:
-
-```bash
-proofline blueprint examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --html bp.html
-proofline optimize examples/quickstart_models.py:transformer_block --input 1,256,512 --gpu rtx5090_measured --depth instruction --z3 --emit-triton --html opt.html
-proofline schedule attention --batch 1 --heads 32 --kv-heads 8 --q-len 1 --kv-len 8192 --head-dim 128 --gpu rtx5090_measured
-proofline schedule moe --experts 64 --tokens 128 --top-k-experts 8 --hidden 4096 --ffn 14336 --skew 2.5 --gpu h200
-proofline gap --ncu-csv ncu.csv --sass kernel.sass --inductor-cache .triton/cache
-proofline bench baseline.py:Model candidate.py:Model --input 1,256,512 --dtype bf16 --fail-on-regression 2
-proofline autoloop prune --baseline baseline.py:Model --candidates cand1.py:Model cand2.py:Model --input 1,256,512 --gpu rtx5090_measured
-proofline locate-error baseline.py:Model candidate.py:Model --input 4,128,512 --dtype bf16
-proofline cluster numbers --gpu gb200 --world-size 2048 --html cluster_ladder.html
-proofline cluster train deepseek-v3 --gpu gb200 --world-size 2048 --tp 1 --pp 16 --ep 64 --quant fp8 --schedule dualpipe --deepep --z3
-proofline cluster serve deepseek-v3 --gpu gb200 --world-size 1024 --decode-ep 64 --loop-depth-dist 1:0.7,4:0.2,8:0.08,16:0.02
-proofline discover egraph mla_decode --gpu h100 --dtype bf16
-proofline discover expr "RMSNorm(X, g) @ W1 + RMSNorm(X, g) @ W2" --tensors '{"X":{"shape":[64,512]},"g":{"shape":[512],"const":true},"W1":{"shape":[512,512],"const":true},"W2":{"shape":[512,512],"const":true}}' --gpu h100
-proofline discover einsum "ijk,jr,kr->ir" --dims i=256,j=256,k=256,r=64 --gpu h100 --verify-z3 --out einsum_opt.py
-proofline discover semiring mamba2 --gpu h100 --seq-len 4096 --out ssd_dual.py
-proofline forge scaffold reduction --gpu h100 --op-kind rmsnorm_residual_rope --rows 128 --hidden 4096 --out fused_norm.py
-proofline forge launch --exec-us 1.5 --gpu h100 --kernels 8 --megakernel
-proofline forge microkernel stick_breaking --compare-gpus a100,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured
-proofline forge audit-kernel my_kernel.cu --gpu rtx5090_measured --dtype bf16
+proofline forge microkernel stick_breaking \
+  --compare-gpus a100,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured --dtype bf16
+proofline forge audit-kernel path/to/kernel.cu --gpu rtx5090_measured --dtype bf16
 proofline skill microkernel
-proofline autoopt plan --mode family --family gemm --gpu h100 --harness-out bench_gemm.py
-proofline autoopt init --state gemm_opt.json --mode family --family gemm --gpu h100
-proofline verify-ptx kernel.ptx --arch sm_120 --perf --ptxas-log ptxas.log --strict
 ```
 
-Pure-stdlib frontends require **zero extra packages**:
-- **HuggingFace `config.json` & `safetensors`** (`load_hf_config`, `inspect_safetensors_header`): parses local `config.json`, model folders, local HF cache, or Hub repos (`--online`), plus `.safetensors` / `.index.json` headers with zero tensor loading — supporting Dense/GQA, **MLA** (DeepSeek-V2/V3/R1, Kimi-K2), **Hybrid Dense+MoE** (`first_k_dense_replace`, `moe_layer_freq`), **Sliding Window** (Gemma 2/3, Mistral), Hybrid SSM/DeltaNet, and **VLMs** (`vision_config` + `text_config`).
-- **Pure-Python ONNX** (`inspect_onnx_file`, `analyze_onnx_file`): decodes ONNX binary protobuf wire format directly (no `onnx` package needed) into a `ComputeDAG` with full Roofline + microarch bounds.
-- **GGUF** (`inspect_gguf_header`, `analyze_gguf_generation`, `advise_gguf_graph`): zero-load binary GGUF header parser with per-tensor GGML quantization accounting.
+**4. Compile a PyTorch module with guarded Triton/CUDA kernels or replay Dual-IR in Python:**
 
-## What Proofline Computes
+```python
+from pathlib import Path
+import proofline as pl
 
-Proofline reports three hardware lower bounds assuming unchanged mathematics and numerical precision:
+engine = pl.Engine(Path("build/target.json"), dtype="bf16")
+model = pl.SemanticInput(Path("build/projection.json"), entry="Projection",
+                         inputs=["x=256,1024:bf16", "weight=1024,64:bf16"])
+check = engine.check(model).payload()
+tile = engine.schedule(model, family="gemm", region=0)
+squeeze = engine.forge(model, action="microkernel", region=0)
+assert check["semantic_revision"] == tile["semantic_revision"] == squeeze["semantic_revision"]
+```
 
-| Bound | Formula / Model | Optimization Target It Represents |
+## Command, Skill & MCP Index
+
+All 26 CLI subcommands (`proofline <verb>` or `python -m proofline <verb>`) and 21 MCP tools (`proofline mcp`) route through one shared engine ([full command reference](docs/commands.md)):
+
+| Workflow | CLI Commands | Key Capabilities & Guides |
 | --- | --- | --- |
-| `T_abs_floor` | $\max(W_{\text{tot}}/F_{\text{eff}},\, Q_{\min}/B,\, S_{\text{crit}}\tau_{\text{graph}})$ | Cross-layer persistent kernel / SRAM-resident lower bound (Hong–Kung I/O + critical path) under the explicit `(F_eff, B, tau)` roofline/scheduling axioms and fixed `(W, Q)` (for algebraic rewrites, see `--canonical` and `--rewrite-opt`). |
-| `T_stage_fwd` / `T_stage_train` | $\sum_{\ell} \max(W_\ell/F_{\text{eff}},\, Q_\ell/B,\, \tau_{\text{graph}})$ | Well-tuned Triton / `torch.compile` + CUDA Graph execution fusing pointwise/residual chains while respecting tensor dependencies. |
-| `T_eager` | Stage time $+ N_{\text{kernels}} \cdot \tau_{\text{eager}}$ | Unfused eager PyTorch dispatch reference line; the gap to `T_stage` shows how much kernel fusion headroom remains. |
+| **Agent & Config** | `skill`, `config`, `constraints`, `solve`, `mcp` | 32 bundled task skills, TOML/JSON overlays ([config](docs/configuration.md)), custom cost programs ([program](docs/program.md)), [Constraint IR](docs/constraint-ir.md), [21 MCP tools](docs/mcp.md) |
+| **Static & Live Source Compiler** | `source`, `compile`, `pareto` | Static Python AST → tensor SSA → editable project & `git apply` patch ([source-ir](docs/source-ir.md), [deployment](docs/source-deployment.md)), guarded Triton/CUDA autograd & checkpoint exports ([source-export](docs/source-export.md)), [Dual-IR replay](docs/dual-ir.md) |
+| **Workload & Fleet Sizing** | `check`, `fit`, `diff`, `plan`, `cluster` | PyTorch / HF `config.json` / `.safetensors` / `.gguf` / `.onnx`, MLA/MoE/VLM, LoRA/GRPO/Diffusion, 1k–10k GPU NVL72/Clos ETTR & PD-disaggregated serving, offline `--html` reports, [CPU CI gate](.github/actions/proofline-gate/action.yml) |
+| **Algorithmic & Fusion Discovery** | `discover`, `blueprint`, `optimize`, `schedule` | DAG-aware Tensor E-Graph, exact Shearer/HBL multi-level I/O bounds, semiring/Blelloch/SSD dual, joint fwd+bwd fusion & rematerialization, 32-bank SMEM CuTe XOR swizzle, [GEMM/Attention/MoE/Reduction schedules](docs/scheduling.md) |
+| **Kernel Forge & AutoOpt** | `forge`, `autoopt`, `autoloop` | 6 launch regimes, AST-verified Triton/CUDA scaffolds, FX lowering, cross-vendor `microkernel` squeeze + certified 0-SFU Estrin FMA offload, static `audit-kernel` ([forge guide](docs/forge.md)), LOO-calibrated optimization loops |
+| **Verification & Calibration** | `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | PTX/Triton HB barrier & Z3 `int32`/TMA audit, causal FP32 error localization, Chrome trace/NCU/SASS/Inductor reconciliation, L2-flushed paired 95% CI bench, 15s live hardware calibration |
 
-Pure metadata view ops (`view`, `reshape`, `permute`, `transpose`, `slice`, `unfold`, `chunk`) contribute `0 FLOP`, `0 B`, and `0` kernel launches, while non-contiguous copy-triggering reshapes are detected automatically.
+## Hardware Presets & Model Scope
 
-Each bottleneck tag maps directly to an actionable engineering knob:
-- **`compute`**: Reduce FLOPs or raise arithmetic intensity; faster Tensor Cores / FP8 directly help.
-- **`memory`**: Fuse operators and tile activations in SRAM; reducing MACs alone helps little.
-- **`serial`**: Shorten sequential depth or fuse across recurrent steps; upgrading raw TFLOP/s barely moves runtime.
+The [editable device catalog](proofline/config/data/devices.json) ships **38 built-in profiles** across 8 vendors (use `Nx` prefixes like `8xb200` for fleets, or pass any calibrated JSON):
 
-## Installation
+| Family | Included Presets (Selected) | Notes |
+| --- | --- | --- |
+| **NVIDIA** (`sm70..sm120`) | `rtx5090_measured`, `rtx5090`, `rtx_pro_6000`, `rtx5080`, `b300`, `gb200`, `b200`, `h200`, `h100`, `l40s`, `a100`, `l4`, `t4`, `v100` | `rtx5090` (`sm120`, 170 SMs, 32 GiB, 1,792 GB/s GDDR7): **209.5 TF** dense BF16/FP16 with FP32 accum (`rtx5090_measured`: 195.7 TF / 1,508 GB/s) and **419.0 TF** FP16 accum or dense FP8 (`838.0 TF` NVFP4) |
+| **AMD** (`cdna3/4`) | `mi355x`, `mi325x`, `mi300x` | Wavefront=64 MFMA, 64–160 KiB LDS, FNUZ (`cdna3`) vs OCP (`cdna4`) FP8/MXFP4 |
+| **Apple Silicon** (`metal`) | `apple_m4_pro_measured`, `apple_m3_measured`, `m4_ultra`, `m4_max`, `m3_ultra`, `apple_m4` | Measured profiles in [`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json) (213.5 GB/s, 5.99 TF BF16) and [`profiles/apple-m3.json`](profiles/apple-m3.json) (85.8 GB/s, 2.53 TF BF16), unified memory (0 PCIe H2D) |
+| **TPU / NPU / Intel / CPU** | `tpu_v6e`, `tpu_v5p`, `ascend_910c`, `ascend_910b`, `gaudi3`, `xe_hpc`, `cpu_epyc_9654`, `cpu_xeon_8592` | 128×128 MXU, DaVinci Cube+Vector UB, SIMD16 Xe-HPC, AVX-512/AMX |
 
-Install a platform wheel directly, or build this checkout using a C++23 compiler. For
-CPU-only PyTorch, install your preferred torch wheel before installing the project.
-
-```bash
-python -m pip install .
-```
-
-Include optional Z3 SMT constraint/counterexample search + SymPy symbolic formulas:
-
-```bash
-python -m pip install ".[formal]"
-```
-
-## Hardware Presets & Calibration Scorecard
-
-The [editable device catalog](proofline/config/data/devices.json) has 38 built-in entries.
-Use a single device for `check`, a calibrated JSON file, or an `Nx` prefix such as `4xh200` for fleet commands:
-
-| Preset | Vendor / Arch | SMs/Cores | VRAM | L2 / Cache | BF16 / FP32 Peak | Mem BW | Status |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| `rtx5090_measured` | NVIDIA `sm120` | 170 | 32 GiB | 96 MB | 195.7 / 95.0 TF | 1,508 GB/s | **Measured** |
-| `rtx5090` | NVIDIA `sm120` | 170 | 32 GiB | 96 MB | 209.5\* / 104.8 TF | 1,792 GB/s | Spec |
-| `rtx_pro_6000` / `rtx5080` | NVIDIA `sm120` | 188 / 84 | 96 / 16 GiB | 128 / 64 MB | 252.0 / 112.5 TF | 1,792 / 960 GB/s | Spec |
-| `h200` / `h100` | NVIDIA `sm90` | 132 | 141 / 80 GiB | 50 MB | 989.4 / 67.0 TF | 4,800 / 3,350 GB/s | Spec |
-| `b300` / `gb200` / `b200` | NVIDIA `sm100` | 160 / 148 | 288 / 192 GiB | 128 MB | 2,500 / 2,250 TF | 8,000 GB/s | Spec |
-| `l40s` / `a100` / `l4` / `a10g` / `t4` | NVIDIA | 142–40 | 48–16 GiB | 96–4 MB | 362–65 TF | 2,039–300 GB/s | Spec |
-| `mi355x` / `mi325x` / `mi300x` | AMD `cdna4`/`3` | 256 / 304 | 288 / 256 / 192 GiB | 256 MB | 2,500 / 1,307 TF | 8,000 / 6,000 / 5,300 GB/s | Spec |
-| `ascend_910c` / `ascend_910b` | Huawei DaVinci | 48 / 24 | 128 / 64 GiB | 64 / 32 MB | 800 / 320 TF | 3,200 / 1,200 GB/s | Spec |
-| `tpu_v6e` / `tpu_v5p` | Google TPU | 2 / 8 MXUs | 31.25 / 95 GiB | 64 / 128 MB | 918 / 459 TF | 1,638 / 2,765 GB/s | Spec |
-| `apple_m4_pro_measured` | Apple `apple_m4` | 16 | 24 GiB | 24 MB | 5.99 / 5.26 TF | 213.5 GB/s | **Measured** ([`profiles/apple-m4-pro.json`](profiles/apple-m4-pro.json)) |
-| `apple_m3_measured` | Apple `apple_m3` | 10 | 16 GiB | 8 MB | 2.53 / 2.32 TF | 85.8 GB/s | **Measured** ([`profiles/apple-m3.json`](profiles/apple-m3.json)) |
-| `m4_ultra` / `m3_ultra` / `m4_max` / `apple_m4` | Apple Silicon | 80 / 40 / 10 | 256–16 GiB | 96–12 MB | 33.2–4.1 TF | 819–120 GB/s | Spec |
-| `cpu_epyc_9654` / `cpu_xeon_8592` | x86 AVX-512/AMX | 96 / 64 | 512 GiB | 384 / 320 MB | 5.5 / 4.8 TF | 460 / 307 GB/s | Spec |
-
-> *\*RTX 5090 theoretical datasheet peaks (`sm120`, 170 SMs @ 2.41 GHz, 100 KiB SMEM/SM / 99 KiB opt-in/CTA, 48 warps/SM, 24 CTAs/SM, TMA + `mma.sync.aligned`, 512-bit 28 Gbps GDDR7 = 1,792 GB/s): dense BF16/FP16 Tensor Core is **209.5 TF** with FP32 accumulation (PyTorch/cuBLAS default; `rtx5090_measured` reaches 195.7 TF = 93.4%, FP32 95.0/104.8 TF = 90.6%, GDDR7 1,508/1,792 GB/s = 84.2%) and **419.0 TF** with FP16 accumulation or dense FP8 (`838.0 TF` dense NVFP4 / 2:4 sparse FP8).*
-
-**Datasheet Roofline vs. Measured Hardware Scorecard** (`proofline gap --scorecard`, mean datasheet attainment **85.1%**, gap closed by 15s `proofline calibrate --measure`):
-
-| Workload | Device | Spec Floor (us) | Calibrated (us) | Measured (us) | Attainment |
-| --- | --- | ---: | ---: | ---: | ---: |
-| GEMM (`4096^3`, bf16) | RTX5090 | 656.0 | 702.3 | 702.3 | 93.4% |
-| GEMM (`4096^3`, fp32) | RTX5090 | 1,311.4 | 1,446.7 | 1,446.7 | 90.7% |
-| GDDR7 STREAM Copy (512 MB) | RTX5090 | 571.4 | 679.0 | 679.0 | 84.2% |
-| GEMM (`4096^3`, bf16) | Apple-M4-Pro | 21,144.5 | 22,956.2 | 22,956.0 | 92.1% |
-| Unified Memory Copy (256 MB) | Apple-M4-Pro | 1,875.5 | 2,398.3 | 2,398.3 | 78.2% |
-| GEMM (`4096^3`, bf16) | Apple-M3 | 38,715.2 | 54,216.6 | 54,217.0 | 71.4% |
-| Unified Memory Copy (256 MB) | Apple-M3 | 5,120.0 | 5,967.4 | 5,967.4 | 85.8% |
-
-Contribute your hardware profile in two commands:
-
-```bash
-proofline calibrate --measure --out profiles/my-gpu.json
-proofline calibrate --submit profiles/my-gpu.json
-```
-
-## LLM, MoE, MLA, Serving Economics & Post-Training
-
-- **Autoregressive Prefill + Decode, MLA, Sliding Window & Hybrid MoE** (`proofline/serving/llm_moe.py`): Models dense GQA/MQA/MHA, **MLA** (`kv_lora_rank + qk_rope_head_dim` compressed KV cache — cutting DeepSeek-V3 KV memory ~57× vs. naive MHA), **Sliding Window** (`Gemma-3` alternating global/local KV caps), **Hybrid Dense+MoE** (`first_k_dense_replace`, `moe_layer_freq`), 3:1 Gated-DeltaNet + QSA sparse attention (`Qwen3.8-Flash-Next`, `Qwen3.5-122B-A10B`), VLMs (`num_images`), and Top-$K$ MoE skew / tiered GPU-VRAM + Host-DDR5 offload (`-ot ".ffn_.*_exps.=CPU"`).
-- **Continuous Batching, Prefix Cache, PD Disaggregation & `$/1M tok`** (`analyze_serving_slo`, `compare_serving_economics`): Searches `(TP, DP)` layouts and active batch sizes under `(TTFT, TPOT)` SLOs with KV pool fragmentation and prefix/radix cache hits, compares Colocated vs. Prefill/Decode disaggregation, ranks hardware fleets by `$/1M output tokens`, and emits copy-pasteable `vllm`, `sglang`, `llama-server`, and `torchrun` commands (`emit_launch_configs`).
-- **LoRA / QLoRA, GRPO Post-Training & Multi-Step Diffusion** (`proofline/fleet/training_and_concurrency.py`): Models frozen quantized base weights (`nf4`/`fp8`/`bf16`) + low-rank adapter states (`analyze_lora_training`), 3-phase GRPO/RLVR steps (`Rollout Gen + Ref Logprob + Policy Update`, `analyze_grpo_step`), and multi-step CFG Diffusion/Video pipelines (`analyze_diffusion_generation`).
-
-## CI Performance Gate, HTML Reports & MCP Server
-
-- **Zero-GPU GitHub Actions PR Regression Gate** ([`.github/actions/proofline-gate/action.yml`](.github/actions/proofline-gate/action.yml)): Runs on standard free CPU runners in seconds, posts a Markdown delta table to `$GITHUB_STEP_SUMMARY`, and exits non-zero when latency floor regresses beyond `max-regression-pct`.
-- **Single-File Offline HTML Reports (`--html report.html`)**: Supported on `check`, `fit`, `diff`, `optimize`, `blueprint`, and `cluster` — zero external CDN dependencies, embedding interactive SVG Log-Log Roofline scatter plots, AI-cluster latency ladders, register-occupancy cliff curves, 32-bank SMEM naive vs. CuTe XOR-swizzle grids, Sequential-vs-Persistent-Megakernel boundary timelines, counterfactual Pareto bars, fused kernel timelines, and hardware/cluster reconciliation tables.
-- **[MCP server](docs/mcp.md)**: `proofline mcp` exposes 21 tools over stdio, including `proofline_compile`, `proofline_pareto` and `proofline_solve`. The transport shares the CLI’s application and configuration layers.
-- **Unified Dual-IR Replay, Training Autograd & Cross-Vendor Micro-Kernel Co-Design (`proofline forge microkernel`, `proofline forge audit-kernel`, `proofline skill microkernel`, v3.0.0)**: Unifies CLI, SDK, and MCP queries under one paired Semantic IR + Constraint IR ($A = Q(S, \Phi)$) execution path with live training autograd Triton kernel compilation (`torch.autograd.Function` forward+backward dispatch for pointwise, RMSNorm, LayerNorm, Softmax, and RoPE); adds cross-vendor/cross-generation micro-kernel squeeze planning (`plan_microkernel_squeeze`, `compare_microkernel_targets`) across NVIDIA (`sm70..sm120`), AMD (`cdna3/cdna4`), Apple Metal, Intel Xe-HPC, TPU, Ascend, and Gaudi3 with certified 0-SFU Estrin FMA offload synthesis (`log2_1p`, `exp2`, `sigmoid`, emitting CUDA/HIP/Metal/Triton), static kernel source auditing (`audit_microkernel_source`), and the bundled `proofline skill microkernel` Tool + Agent co-design playbook.
-- **Assisted Autonomous Operator Optimizer (`proofline autoopt`, `proofline_autoopt` MCP, v2.2.0)**: Closes the end-to-end operator optimization loop for coding agents and CLI workflows (`proofline/compiler/op_autoopt.py`, zero NumPy required) — chaining algorithmic discovery (`family`, `einsum`, `egraph`, `semiring`) into a multi-candidate portfolio pruned by 4 zero-GPU gates (AST validity, SMEM/register occupancy, numerical stability, Pareto/dedup), emitting a runnable L2-flushed interleaved paired benchmark + FP32 parity harness (`emit_operator_bench_harness`), translating `ptxas`/SASS/NCU/PTX/`locate-error` evidence into concrete mutated Triton/CUDA configs & re-synthesized scaffolds (`mutate_kernel_from_evidence`), and persisting multi-round online LOO-calibrated sessions with parity-before-speedup promotion and a 4-state stopping oracle (`OperatorOptSession`: `STOP_NEAR_MODEL_FLOOR`, `STOP_DIMINISHING_RETURNS`, `STOP_BUDGET_REACHED`, `CONTINUE`).
-- **Algorithmic Discovery & Multi-Level HBL I/O Bounds (`proofline discover`, `proofline_discover` MCP, v2.2.0)**: Sits upstream of `proofline forge` to find mathematically faster exact algorithms before writing kernels (`proofline/discovery/alg_discover.py`, zero NumPy required) — combining a pure-Python **DAG-aware Tensor E-Graph equality saturation engine** (`discover_egraph_rewrites` & arbitrary expression parser `discover_egraph_from_expr`: deduplicating shared subexpressions across MLA weight absorption, LoRA/distributive factoring, RMSNorm/LayerNorm affine absorption, Softmax scale absorption, Kronecker-vec, and Woodbury solves, guarded by a **numerical condition-number & FP16/BF16 stability gate** that rejects high-order Winograd, catastrophic one-pass variance, and sub-crossover Strassen), an **exact rational Shearer/HBL multi-level Red-Blue Pebble I/O lower-bound, AI ceiling, Einsum contraction & kernel synthesis solver** (`solve_einsum_and_hbl_io` / `synthesize_einsum_kernel`: primal/dual-certified Register/SMEM/L2 bounds, GPU ridge classification, runnable `run_optimal_einsum` + HBL-tiled Triton kernel, and FlashAttention `O(N^2 d^2 / M)` derivation via `atomic_dims`), **semiring recurrence parallelization, executable Blelloch scan & online monoids** (`analyze_semiring_and_recurrence` / `detect_recurrence_semiring_in_module`: Blelloch $O(\log T)$ scan vs. Chunkwise SSD Dual with optimal chunk size $C^*$ + AST-verified Triton/PyTorch scaffold, automatic FX nonlinear-blocker detection, plus explicit nonlinear falsification), and **multi-consumer live PyTorch FX algebraic lowering** with CPU FP32 parity witnesses (`discover_fx_rewrites`: shared Norm→QKV/Gate+Up absorption, MLA Q/K & V/O absorption, scale absorption, FLOP-beneficial linear chain collapse, and residual identity folding).
-- **Launch-Aware Executable Kernel Forge (`proofline forge`, `proofline_forge` MCP, v2.2.0)**: Prices inner-kernel FLOP/HBM bounds jointly with 6 real dispatch regimes (`eager_triton_python`, `eager_cpp_aot_launcher`, `cuda_graph_capture`, Hopper/Blackwell `pdl_cuda_graph_chain`, `grouped_single_launch`, and `persistent_megakernel`), synthesizes AST-verified runnable Triton & CUDA/CuTe scaffolds with solved tiles and launch wrappers (`synthesize_kernel_scaffold`), and closes the loop from static PTX, `ptxas`, SASS, NCU, numerical parity (`locate-error`), and `bench` evidence into priority-ordered kernel/launch mutations (`forge_iterate`).
-- **1k–10k+ GPU Cluster-Scale Training, Serving & Telemetry Reconciliation (`proofline cluster`, `proofline_cluster` MCP, v2.2.0)**: Scales Proofline from single nodes to production multi-thousand-GPU clusters (`proofline/fleet/cluster_scale.py`, zero NumPy required) — featuring a parametric **AI-cluster "Numbers Everyone Should Know" latency hierarchy** (`cluster_latency_numbers`, spanning sub-nanosecond registers through NVL72, Leaf/Spine Clos, NVMe/Lustre checkpoints, WAN RTT, and cluster MTBF), **4-tier congestion-aware collectives** (`analyze_cluster_collective` with NVL72/XGMI/ICI scale-up domains, Clos oversubscription, ECMP hash polarization, PFC penalties, and concurrent EP+DP spine sharing), **production training goodput & ETTR** (`analyze_cluster_training` / `recommend_cluster_training` / `prove_cluster_training_z3` modeling `1F1B`/`Interleaved`/`Zero-Bubble`/`DualPipe`, DeepEP overlap, extreme-value straggler tails, Young–Daly checkpoint intervals, and ranked ROI levers), **disaggregated inference at scale** (`analyze_cluster_inference` / `analyze_adaptive_depth_batching` modeling Prefill→Decode KV-cache RDMA/NIXL transfer latency & fabric saturation, G/G/c P50/P95/P99 queuing, distributed prefix-cache router decay, and variable-depth looped transformer step-length stragglers), and **production trace reconciliation** (`reconcile_cluster_evidence` for Kineto/NCCL Chrome traces, PyTorch Flight Recorder dumps, and training/serving telemetry logs).
-- **Automated Optimization Loop & Operator Error Locator (`proofline autoloop`, `proofline locate-error`, v2.1.0)**: Turns Roofline bounds into a general-purpose closed-loop optimization harness (`proofline/experiments/autoloop.py`) — pruning infeasible candidates on CPU, adapting analytical estimates online with leave-one-out residual calibration (`OnlineResidualCalibrator`), attributing measured-vs-floor gaps with stopping criteria (`diagnose_optimization_gap`), and promoting verified speedups inside stateful `OptimizationSession` runs; paired with an operator-level numerical debugger (`proofline/experiments/error_locator.py`) that isolates culprit layers via forward hook traces, causal FP32 & counterfactual quantized-input substitution, controlled root-cause probes (TF32 truncation, non-finite overflow, precision/accumulation loss, nondeterminism, formula bugs), and optional static PTX/ULP cross-checks.
-- **Layered Low-Level GPU Optimizer & Hardware Reconciliation (`proofline optimize`, `proofline schedule`, `proofline bench`, v2.0.0)**: Bridges graph-level bounds to kernel/warp/instruction design via per-architecture ISA & occupancy modeling (`proofline/hardware/arch_specs.py`), tensor stride/16B alignment/32B warp-sector & 32-bank SMEM padding + CuTe XOR swizzle (`proofline/scheduling/layout_analyzer.py`), competitive GEMM/1x1-Conv (`proofline/scheduling/schedule_solver.py`) plus **Attention/GQA/MLA/Paged-KV**, **MoE Grouped GEMM**, and **Row-wise Fused Reduction** solvers (`proofline/scheduling/non_gemm_solvers.py`), **Inter-Kernel Boundary & Persistent Megakernel analysis** (`proofline/compiler/megakernel.py` — launch, grid-drain, tail-wave, and `Store || Load` overlap vs. SMEM/register-union walls), real **Nsight Compute CSV + SASS disassembly + TorchInductor/Triton cache reconciliation** (`proofline/evidence/hw_evidence.py`), and optional **interleaved L2-flushed paired benchmarking with FP32 numerical parity & 95% CI** (`proofline/experiments/bench.py`). Every plan tags per-claim evidence provenance (`STATIC` / `DERIVED` / `ESTIMATED` / `COMPILED` / `MEASURED`, keeping paired candidate speedups `UNMEASURED` until verified).
-- **Roofline Kernel Fusion Blueprint (`proofline blueprint`, `plan_fusion_blueprint`, v1.9.0)**: Automatically partitions traceable PyTorch `nn.Module` graphs into heuristic fused kernels with PipeLink-style SM resource contracts (SMEM + register-pressure occupancy guard), 2D overlapped SRAM halo tiling (`k=0..3` rolled loops), Min-Cut L2-resident coarse edges (`BilinearUp` fused into consumer), `eval, no_grad` static weight caching (`Cached 2D FFT`), **Online-Softmax FlashAttention / Split-KV FlashDecoding + GQA** tiling (`Br, Bc, split_kv, causal/softcap/bias` fused on-the-fly), and **Joint Forward + Backward Rematerialization (`--backward`, `--recompute auto|store_all|recompute_cheap`, `--mem-budget-mb` demotion under `auto`)** — computing `save_to_hbm` vs. `recompute_in_bwd` activation budgets (saving compact `LSE` instead of $N^2$ attention matrices), separating critical-path `dX` from parallel `dW` / 2-stage deterministic DWConv `dW` reductions, fusing residual gradient fan-in, and emitting a joint `Forward`/`Backward` Mermaid diagram and paired `torch.autograd.Function` implementation prompt.
-- **TorchInductor Fusion-Break Diff & `@triton.jit` Pre-Flight Linter**: `analyze_inductor_gap` parses TorchInductor `output_code.py` to count extra launches and intermediate HBM spills vs. canonical $G^*$; `proofline lint-triton` statically flags SM wave starvation, SMEM overflow, non-power-of-two `BLOCK_*` dims, global atomics, and unmasked loads before launching on GPU.
-
-### Static & Symbolic PTX / Triton Pre-GPU Audit (`proofline verify-ptx`)
-
-`proofline/evidence/ptx_verify.py` and `proofline/evidence/ptx_perf.py` (`proofline verify-ptx` and MCP `proofline_verify_ptx`) run a **static and symbolic pre-GPU rule & performance audit** on `.ptx` assembly and `@triton.jit` kernels:
-- **Scope**: Static happens-before barrier/sync/race/deadlock rules (missing `bar.sync`, Hopper `mbarrier`/`wgmma`/`cp.async.bulk` ordering, divergent barriers, cyclic waits), Z3 counterexample search (`int32` offset overflow, loop wraparound, unaligned TMA overwrites — uses optional `proofline[formal]` / `z3-solver` with deterministic pure-Python `static_fallback` when absent), inductive floating-point round-off bounds (`infer_fp_error_bound`), plus `--perf` / `--ptxas-log` static PTX instruction-mix, per-basic-block RAW chains, and matched `ptxas --verbose` register/spill/occupancy diagnostics. For `file.py:kernel` targets, Proofline imports the trusted Python module and audits any attached `.asm["ptx"]`. `pass` indicates that the executed rule set reported no issues—it is **not** a full automated PTX theorem prover or hardware simulator.
-
-## Microarchitecture, Precision, Graph Advisor & Multi-GPU Parallelism
-
-- **5-Wall Microarchitecture & Cross-Hardware Compare (`--compare-gpus --microarch`)**: Models SM wave quantization / TPU MXU padding, three-unit execution roofs (`Tensor Core` / `FP32 ALU` / `SFU`), 3-level memory hierarchy (`SMEM+TMEM` / `L2` / `HBM`), grid/cluster sync barriers, and pigeonhole VRAM offload (`--kv-cache-gb`).
-- **Precision Sweeps, L2 Residency & Exact Rewrites (`--precision-sweep`, `--rewrite-opt`, `--canonical`)**: Sweeps `FP32`/`BF16`/`FP8`/`INT8`/`INT4` + 2:4 sparsity while keeping norm/softmax ops in high precision; normalizes models into implementation-invariant canonical optimal DAG $G^*$ (zero/identity cleanup, CSE, MatMul assoc DP, sibling GEMM fusion, FlashAttention collapse, `Conv+BN` folding) and emits executable `torch.fx.GraphModule`s via `optimize_fx_module`.
-- **Zero-Config Custom CUDA/Triton Synthesis (`proofline/graph/auto_custom.py`)**: Automatically traces unseen `@triton.jit` kernels (via Python AST + grid evaluation), `torch.autograd.Function` extensions (sibling pure-PyTorch ref discovery or signature synthesis), and `TORCH_LIBRARY` ops without manual registration.
-- **Computation-Graph Optimization Waterfall & Training/Concurrency (`--advise`, `--train-saturate`, `--pack-jobs`, `--dist`, `--recommend-parallel`)**: Ranks graph rewrites by saved microseconds, detects recurrent L2 weight reuse (`B_free`), attributes offline `torch.profiler` Chrome traces into 4 buckets, plans 6-stage training saturation + multi-job packing, and models 6D distributed parallelism (`DP`/`ZeRO`/`FSDP`, `TP+SP`, `CP`, `PP`, `EP`) with Ring/Tree vs. NCCL 2.27/2.28 symmetric-memory collectives ([Every Microsecond Matters, arXiv:2607.16100](https://arxiv.org/abs/2607.16100)).
-
-## Explicit Model Assumptions & Constraint Checks
-
-Proofline's lower bounds and optimization plans operate inside an **explicit idealized roofline and scheduling model**. Constraint checks verify arithmetic and logical consistency under the model's axioms—they do not independently verify real silicon microcode, driver behavior, or compiler passes. Every bound rests on three explicit assumption layers:
-1. **DAG trace fidelity**: `FakeTensorMode` / FX / ONNX / HF config parsing faithfully captures runtime ops, tensor shapes, and dependencies (untraced Python side effects or dynamic data-dependent control flow fall outside the trace).
-2. **Compulsory work & I/O ($W, Q$)**: accounted FLOPs and memory traffic are unavoidable under the fixed algorithm, precision, or declared exact rewrite family $\mathcal{R}_{\text{exact}}$.
-3. **Idealized hardware model**: abstract machine constants ($F_{\text{eff}}, B, \text{L2}, N_{\text{SM}}, \tau$) and scheduling/cache/fusion axioms match the target hardware and compiler regime.
-
-Within that explicit model:
-- **Z3 constraint-conflict & counterexample finder (`prove_lower_bound_z3`, `prove_microarch_bound_z3`, `prove_schedule_z3`, `prove_rewrite_family_z3`, `prove_distributed_step_z3`, `prove_concurrent_makespan_z3`)**: Encodes per-unit resource conservation, DAG precedence, finite discrete GEMM schedule domains, and pigeonhole VRAM spill constraints, pinpointing which constraint (`unsat_core`) blocks a target latency or returning a concrete feasible `SAT` witness (plus `int32`/loop/TMA bug counterexamples in `verify-ptx`).
-- **SymPy symbolic formulas (`derive_symbolic_bounds`)**: Emits closed-form `W_fwd`, `W_train`, Hong–Kung tiled `Q_hk`, and compute-bound critical arithmetic intensity (`F / BW`).
-- **Optional algebraic model reference (`proofs/`)**: Self-contained Lean 4 files under [`proofs/`](proofs/OperationalBounds.lean) (not required at runtime) cross-check the arithmetic consistency of the idealized roofline, pebbling, MoE, concurrency, and distributed inequalities inside the abstract model.
+Contribute a 15-second hardware calibration in two commands: `proofline calibrate --measure --out profiles/my-gpu.json && proofline calibrate --submit profiles/my-gpu.json`. Optional standalone Lean 4 algebraic model checks live in [`proofs/OperationalBounds.lean`](proofs/OperationalBounds.lean) (not required at runtime); architectural details and C++ library embedding live in [docs/architecture.md](docs/architecture.md) and [docs/release.md](docs/release.md).
 
 ## Contributing & License
 
-Contributions, hardware calibration profiles (`proofline calibrate --measure --out profiles/<device>.json`), and issue reports are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md). Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
+Contributions, hardware calibration profiles, and reproducible benchmarks are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), and [benchmarks/community/README.md](benchmarks/community/README.md).
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
 
 ### Contributors
 
-- **[@UmocxZzZ](https://github.com/UmocxZzZ)** — Tesla V100 (`sm70`) presets, `microarch.py` FP16 fallback bugfix, PCIe 3.0 / NVLink 2.0 presets, real `2× V100-SXM2-16GB` calibration & `1CatRT` reference benchmarks ([#4](https://github.com/kongtou20070406/proofline/pull/4), [#5](https://github.com/kongtou20070406/proofline/issues/5), [#6](https://github.com/kongtou20070406/proofline/issues/6), [#7](https://github.com/kongtou20070406/proofline/issues/7)).
-- **[@konradha](https://github.com/konradha)** — Apple M3 ([#1](https://github.com/kongtou20070406/proofline/pull/1)) and NVIDIA RTX PRO 6000 Blackwell Server Edition, B300, B200 and L40S calibration profiles.
+- **[@UmocxZzZ](https://github.com/UmocxZzZ)** — Tesla V100 (`sm70`) presets, FP16 fallback fix, PCIe 3.0 / NVLink 2.0 presets, `2× V100-SXM2-16GB` calibration & `1CatRT` benchmarks ([#4](https://github.com/kongtou20070406/proofline/pull/4), [#5](https://github.com/kongtou20070406/proofline/issues/5), [#6](https://github.com/kongtou20070406/proofline/issues/6), [#7](https://github.com/kongtou20070406/proofline/issues/7)).
+- **[@konradha](https://github.com/konradha)** — Apple M3 ([#1](https://github.com/kongtou20070406/proofline/pull/1)), RTX PRO 6000 Blackwell Server Edition, B300, B200, and L40S calibration profiles.
