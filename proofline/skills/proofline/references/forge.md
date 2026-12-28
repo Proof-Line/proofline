@@ -36,6 +36,9 @@ multiple measured candidates.
 
 Choose `forge fx-codegen` for a traceable PyTorch graph; for editable
 model source preserving Python branches, read `proofline skill compile`.
+For hand-tuned multi-vendor / multi-generation CUDA, HIP, Metal, or TPU
+micro-kernels (`forge microkernel` and `forge audit-kernel`), read
+`proofline skill microkernel`.
 
 ## Derive a scaffold from the program
 

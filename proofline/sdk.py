@@ -564,7 +564,7 @@ class Engine:
         dtype: str | None = None,
         **options: Any,
     ) -> dict[str, Any]:
-        """Generate a kernel, lower a graph or study the launch chain."""
+        """Generate a kernel, lower a graph, study a launch chain, plan micro-kernels, or audit a kernel."""
         from proofline.host.kernels import forge_ir
 
         with use_config(self._fit_config):

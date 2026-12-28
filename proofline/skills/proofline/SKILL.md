@@ -24,6 +24,8 @@ for the installed flags.
 | Specialize dynamic paths or reduce saved activations | [dispatch](references/dispatch.md), [training](references/training.md) |
 | Size a deployment, training run or fleet | [fit](references/fit.md), [plan](references/plan.md), [cluster](references/cluster.md) |
 | Choose an algorithm, precision or kernel | [discover](references/discover.md), [pareto](references/pareto.md), [schedule](references/schedule.md), [forge](references/forge.md) |
+| Co-design extreme vendor/gen-specific micro-kernels (CUDA/HIP/Metal/TPU) | [microkernel](references/microkernel.md) |
+| Co-design extreme vendor/gen-specific micro-kernels (CUDA/HIP/Metal/TPU) | [microkernel](references/microkernel.md) |
 | Tune one operator or iterate on a model | [autoopt](references/autoopt.md), [autoloop](references/autoloop.md) |
 | Measure a change, explain a trace or calibrate | [bench](references/bench.md), [gap](references/gap.md), [calibrate](references/calibrate.md) |
 | Investigate kernel code or numerical drift | [lint-triton](references/lint-triton.md), [verify-ptx](references/verify-ptx.md), [locate-error](references/locate-error.md) |

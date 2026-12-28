@@ -4,11 +4,23 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from proofline._compat import preserve_record_paths
 from proofline.config import effective_settings
 from proofline.host.analysis import Report
+
+_RecordT = TypeVar("_RecordT")
+
+
+def _positional_setstate(cls: type[_RecordT]) -> type[_RecordT]:
+    """Install positional __setstate__ after dataclass(slots=True) (Python 3.10 overwrites it)."""
+
+    def __setstate__(self: Any, state: list[Any]) -> None:
+        type(self).__init__(self, *state)
+
+    setattr(cls, "__setstate__", __setstate__)
+    return cls
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -18,6 +30,7 @@ if TYPE_CHECKING:
     from proofline.serving.models import LLMConfig
 
 
+@_positional_setstate
 @dataclass(frozen=True, slots=True)
 class FitRequest:
     target: ServingInput | SemanticInput
@@ -51,6 +64,7 @@ class FitRequest:
         type(self).__init__(self, *state)
 
 
+@_positional_setstate
 @dataclass(frozen=True, slots=True)
 class ServingPlan:
     gpu: GPU

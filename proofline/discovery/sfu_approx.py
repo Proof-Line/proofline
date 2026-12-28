@@ -63,6 +63,8 @@ _FUNCTIONS: dict[str, Callable[[float], float]] = {
     "ln": math.log,
     "log": math.log,
     "log2": math.log2,
+    "log1p": math.log1p,
+    "log2_1p": lambda x: math.log2(1.0 + x),
     "sqrt": math.sqrt,
     "rsqrt": lambda x: 1.0 / math.sqrt(x),
     "reciprocal": lambda x: 1.0 / x,
@@ -98,6 +100,8 @@ _DEFAULTS: dict[str, tuple[tuple[float, float], str, str]] = {
     "ln": ((0.5, 2.0), "none", "none"),
     "log": ((0.5, 2.0), "none", "none"),
     "log2": ((0.5, 2.0), "none", "none"),
+    "log1p": ((0.0, 1.0), "none", "none"),
+    "log2_1p": ((0.0, 1.0), "none", "none"),
     "atan": ((-4.0, 4.0), "odd", "none"),
     "rsqrt": ((0.25, 4.0), "none", "none"),
     "sqrt": ((0.25, 4.0), "none", "none"),
@@ -119,6 +123,8 @@ _BASELINE_COSTS: dict[str, tuple[int, int, int, int]] = {
     "ln": (2, 2, 1, 1),         # libm log vs fast log2*ln2
     "log": (2, 2, 1, 1),
     "log2": (0, 1, 0, 1),
+    "log1p": (2, 1, 2, 1),      # add + log2*ln2
+    "log2_1p": (1, 1, 1, 1),    # add + lg2.approx (e.g. Logistic SB softplus)
     "atan": (6, 2, 5, 1),       # libm atan polynomial + div
     "rsqrt": (0, 2, 0, 1),      # IEEE rsqrt vs rsqrt.approx
     "sqrt": (0, 2, 0, 1),
@@ -1648,3 +1654,149 @@ def emit_triton_approx_expr(
     if p.tail_clamp == "relu_linear":
         return f"tl.where({x} < {lo!r}, 0.0, tl.where({x} > {hi!r}, {x}, {core}))"
     return core
+
+
+def _c_f32_lit(val: float) -> str:
+    """Format a finite binary32 constant as an exact C/CUDA/HIP/MSL float literal."""
+    v = _f32(float(val))
+    s = repr(v)
+    if "." not in s and "e" not in s and "E" not in s:
+        s += ".0"
+    return s + "f"
+
+
+def _native_estrin_expr(level: list[str], t: str, fma_fn: str) -> str:
+    """Mirror the scalar Estrin tree with explicit single-rounding native FMA."""
+    while len(level) > 1:
+        level = [
+            f"{fma_fn}({level[i + 1]}, {t}, {level[i]})" if i + 1 < len(level) else level[i]
+            for i in range(0, len(level), 2)
+        ]
+        if len(level) > 1:
+            t = f"({t} * {t})"
+    return level[0]
+
+
+def emit_native_approx_expr(
+    plan: ApproxPlan | Mapping[str, Any],
+    *,
+    backend: str = "cuda",
+    var: str = "x",
+    fn_name: str | None = None,
+) -> str:
+    """Emit a native scalar expression or inline device function for CUDA, HIP, Metal, or Triton.
+
+    Uses exact single-rounding FP32 FMA (`fmaf` on CUDA/HIP, `metal::fma` on Metal,
+    `tl.fma` on Triton) and branch-free conditional selection for 2-piece plans.
+    """
+    b = str(backend).strip().lower()
+    if b == "rocm":
+        b = "hip"
+    elif b in ("msl", "apple"):
+        b = "metal"
+    if b == "triton":
+        expr = emit_triton_approx_expr(plan, var=var)
+        if fn_name:
+            return (
+                "@triton.jit\n"
+                f"def {fn_name}({var}):\n"
+                f"    return {expr}\n"
+            )
+        return expr
+    if b not in ("cuda", "hip", "metal"):
+        raise ValueError(f"Unsupported backend {backend!r}; expected cuda, hip, metal, or triton")
+
+    p = _as_plan(plan)
+    fma_fn = "metal::fma" if b == "metal" else "fmaf"
+    min_fn = "metal::min" if b == "metal" else "fminf"
+    max_fn = "metal::max" if b == "metal" else "fmaxf"
+    abs_fn = "metal::abs" if b == "metal" else "fabsf"
+    lo_s, hi_s = _c_f32_lit(p.domain[0]), _c_f32_lit(p.domain[1])
+    x = f"({var})"
+    xc = f"{min_fn}({max_fn}({x}, {lo_s}), {hi_s})" if p.tail_clamp != "none" else x
+
+    if p.symmetry == "none":
+        u = xc
+    elif p.family == "estrin_poly" and p.symmetry != "even":
+        u = f"{abs_fn}({xc})"
+    else:
+        u = f"({xc} * {xc})"
+
+    if p.family == "estrin_poly":
+        def select(a: float, b_val: float) -> str:
+            if p.knot is None:
+                return _c_f32_lit(a)
+            return f"(({u} >= {_c_f32_lit(p.knot)}) ? {_c_f32_lit(b_val)} : {_c_f32_lit(a)})"
+
+        scale = select(p.scale, p.scale2)
+        bias = select(-_f32(p.center * p.scale), -_f32(p.center2 * p.scale2))
+        t = f"{fma_fn}({u}, {scale}, {bias})"
+        coeffs = [
+            select(a, b_val)
+            for a, b_val in zip(p.coeffs_p, p.coeffs_p2 or p.coeffs_p, strict=True)
+        ]
+        v = _native_estrin_expr(coeffs, t, fma_fn)
+    elif p.family == "pade_1div":
+        t = f"{fma_fn}({u}, {_c_f32_lit(p.scale)}, {_c_f32_lit(-_f32(p.center * p.scale))})"
+        num = _native_estrin_expr([_c_f32_lit(c) for c in p.coeffs_p], t, fma_fn)
+        den = _native_estrin_expr([_c_f32_lit(c) for c in p.coeffs_q], t, fma_fn)
+        v = f"({num} / {den})"
+    elif p.family == "partial_fraction_varpro":
+        terms = [_c_f32_lit(p.constant)] + [
+            f"({_c_f32_lit(a)} / ({u} + {_c_f32_lit(b_val)}))"
+            for a, b_val in zip(p.residues, p.poles, strict=True)
+        ]
+        v = _tree_sum(terms, lambda a, b_val: f"({a} + {b_val})")
+    else:
+        raise ValueError(f"Unknown approximation family {p.family!r}")
+
+    if p.symmetry == "odd":
+        core = f"({xc} * {v})"
+    elif p.symmetry == "half_plus_odd":
+        core = f"{fma_fn}({xc}, {v}, 0.5f)"
+    elif p.symmetry == "x_half_plus_odd":
+        core = f"{fma_fn}({xc}, ({xc} * {v}), (0.5f * {xc}))"
+    else:
+        core = v
+
+    if p.tail_clamp == "unit_signed":
+        expr = f"(({x} < {lo_s}) ? -1.0f : (({x} > {hi_s}) ? 1.0f : {core}))"
+    elif p.tail_clamp == "unit_01":
+        expr = f"(({x} < {lo_s}) ? 0.0f : (({x} > {hi_s}) ? 1.0f : {core}))"
+    elif p.tail_clamp == "relu_linear":
+        expr = f"(({x} < {lo_s}) ? 0.0f : (({x} > {hi_s}) ? {x} : {core}))"
+    else:
+        expr = core
+
+    if not fn_name:
+        return expr
+
+    qual = "static inline float" if b == "metal" else "__device__ __forceinline__ float"
+    return (
+        f"// Proofline 0-SFU/bounded scalar approx ({p.function}, {p.family}, "
+        f"max_abs_err={p.max_abs_err:.3e}, fma={p.fma_ops}, sfu={p.sfu_ops})\n"
+        f"{qual} {fn_name}(float {var}) {{\n"
+        f"    return {expr};\n"
+        "}\n"
+    )
+
+
+def emit_cuda_approx_expr(
+    plan: ApproxPlan | Mapping[str, Any], var: str = "x", *, fn_name: str | None = None
+) -> str:
+    """Emit a CUDA FP32 scalar expression or inline __device__ helper."""
+    return emit_native_approx_expr(plan, backend="cuda", var=var, fn_name=fn_name)
+
+
+def emit_hip_approx_expr(
+    plan: ApproxPlan | Mapping[str, Any], var: str = "x", *, fn_name: str | None = None
+) -> str:
+    """Emit a ROCm/HIP FP32 scalar expression or inline __device__ helper."""
+    return emit_native_approx_expr(plan, backend="hip", var=var, fn_name=fn_name)
+
+
+def emit_metal_approx_expr(
+    plan: ApproxPlan | Mapping[str, Any], var: str = "x", *, fn_name: str | None = None
+) -> str:
+    """Emit an Apple Metal (MSL) FP32 scalar expression or static inline helper."""
+    return emit_native_approx_expr(plan, backend="metal", var=var, fn_name=fn_name)

@@ -181,7 +181,66 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p_fx.add_argument("--json", action="store_true")
 
+    from proofline.scheduling.microkernel import MICROKERNEL_FAMILIES
+
+    p_mk: CommandParser = sub.add_parser(
+        "microkernel",
+        help="Derive cross-vendor/cross-gen fragment contract, multi-stage pipeline, and 0-SFU Estrin offload (supports --ir + --constraints)",
+        allow_abbrev=False,
+    )
+    p_mk.add_argument("family", nargs="?", choices=MICROKERNEL_FAMILIES)
+    add_physical_target(p_mk, default=effective_settings("forge")["gpu"])
+    add_kernel_input(p_mk)
+    p_mk.add_argument(
+        "--compare-gpus",
+        type=_parse_cli_nonempty_str,
+        default=None,
+        help="Comma-separated GPU/accelerator targets for side-by-side matrix (e.g. a100,rtx5090_measured,h100,mi300x,mi355x)",
+    )
+    p_mk.add_argument("--dtype", setting="dtype")
+    p_mk.add_argument("--batch", type=_parse_cli_pos_int, default=4)
+    p_mk.add_argument("--heads", type=_parse_cli_pos_int, default=12)
+    p_mk.add_argument("--q-len", type=_parse_cli_pos_int, default=2048)
+    p_mk.add_argument("--kv-len", type=_parse_cli_pos_int, default=None)
+    p_mk.add_argument("--head-dim", type=_parse_cli_pos_int, default=64)
+    p_mk.add_argument("--causal", action=argparse.BooleanOptionalAction, default=True)
+    p_mk.add_argument(
+        "--phase",
+        choices=("training", "inference"),
+        default=None,
+        help="Optimize for full training (fwd+bwd) or inference only",
+    )
+    p_mk.add_argument("--no-sfu-offload", action="store_true")
+    p_mk.add_argument("--sfu-max-abs-err", type=_parse_cli_pos_float, default=None)
+    p_mk.add_argument("--top-k", type=_parse_cli_pos_int, default=5)
+    p_mk.add_argument("--json", action="store_true")
+
+    p_ak: CommandParser = sub.add_parser(
+        "audit-kernel",
+        help="Audit a CUDA/HIP/Metal/Triton kernel source against a Semantic IR + Constraint IR pair",
+        allow_abbrev=False,
+    )
+    p_ak.add_argument("source", type=_parse_cli_nonempty_str, help="Path to .cu/.hip/.metal/.py kernel file")
+    add_physical_target(p_ak, default=effective_settings("forge")["gpu"])
+    add_kernel_input(p_ak)
+    p_ak.add_argument("--dtype", setting="dtype")
+    p_ak.add_argument("--family", choices=MICROKERNEL_FAMILIES, default=None)
+    p_ak.add_argument("--q-len", type=_parse_cli_pos_int, default=2048)
+    p_ak.add_argument(
+        "--phase",
+        choices=("training", "inference"),
+        default=None,
+        help="Audit for full training (fwd+bwd) or inference only",
+    )
+    p_ak.add_argument("--json", action="store_true")
+
     args: argparse.Namespace = p.parse_args(argv)
+    if args.forge_action == "microkernel":
+        if args.ir is None and args.family is None:
+            p_mk.error("supply a microkernel family or --ir")
+        return args
+    if args.forge_action == "audit-kernel":
+        return args
     if args.forge_action == "fx-codegen":
         if args.frontend == "original" and not args.inputs:
             p_fx.error("--input is required for a live FX module")
@@ -217,6 +276,53 @@ def _forge(a: argparse.Namespace, target: GPU | ConstraintIR) -> None:
             if a.forge_action in ("launch", "iterate") and a.dtype is not None:
                 params["dtype"] = a.dtype
         return forge_ir(subject, target, a.forge_action, **params)
+
+    if a.forge_action == "microkernel":
+        from proofline.scheduling.microkernel import format_microkernel_report
+
+        cmp_list = (
+            [s.strip() for s in a.compare_gpus.split(",") if s.strip()]
+            if a.compare_gpus
+            else None
+        )
+        rep = query(
+            family=a.family,
+            compare_gpus=cmp_list,
+            dtype=a.dtype,
+            batch=a.batch,
+            num_q_heads=a.heads,
+            q_len=a.q_len,
+            kv_len=a.kv_len,
+            head_dim=a.head_dim,
+            causal=a.causal,
+            phase=a.phase,
+            emit_sfu_offload=not a.no_sfu_offload,
+            sfu_max_abs_err=a.sfu_max_abs_err,
+            top_k=a.top_k,
+        )
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            print(format_microkernel_report(rep))
+        return
+
+    if a.forge_action == "audit-kernel":
+        from proofline.evidence.kernel_source_audit import format_microkernel_audit_report
+
+        if not os.path.isfile(a.source):
+            raise ValueError(f"Kernel source file not found: {a.source!r}")
+        rep = query(
+            source=a.source,
+            family=a.family,
+            dtype=a.dtype,
+            q_len=a.q_len,
+            phase=a.phase,
+        )
+        if a.json:
+            print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
+        else:
+            print(format_microkernel_audit_report(rep))
+        return
 
     rep: dict[str, Any]
     if a.forge_action == "launch":

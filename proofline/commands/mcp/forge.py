@@ -34,6 +34,7 @@ from proofline.commands.mcp.schema import (
 )
 from proofline.config import effective_settings
 from proofline.host.kernels import forge_ir
+from proofline.scheduling.microkernel import MICROKERNEL_FAMILIES
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -106,15 +107,24 @@ def description() -> dict[str, Any]:
         "fuse_fp8_epilogue": _b("Fuse blockwise FP8 quantization epilogue into GEMM kernels", default=False),
         "verify_cpu": _b("Verify lowered fused execution sequence against FP32 module on CPU", default=True),
         "out_path": _ns("Optional output file path to write combined runnable Triton Python module"),
+        "microkernel_family": _s(enum=list(MICROKERNEL_FAMILIES)),
+        "compare_gpus": {"type": "array", "items": _ns(), "minItems": 1},
+        "phase": _s(enum=["training", "inference"]),
+        "emit_sfu_offload": _b(default=True),
+        "sfu_max_abs_err": _n(gt=0.0),
+        "top_k": _i(1, 32, default=5),
+        "source_path": _ns("Path to CUDA/HIP/Metal/Triton kernel source file to audit"),
+        "source_code": _ns("Inline CUDA/HIP/Metal/Triton kernel source code to audit"),
+        "filename": _ns("Optional virtual filename hint for language detection"),
     }
 
     return {
         "description": (
-            "Launch-aware executable kernel synthesizer & closed-loop refinement engine: "
-            "compare 6 dispatch regimes including CUDA Graph/PDL/grouped/megakernel ('launch'), "
-            "synthesize AST-verified Triton/CUDA scaffolds with solved tiles + launch wrappers ('scaffold'), "
-            "lower PyTorch FX modules into fused runnable Triton kernels with CPU parity ('fx_codegen'), "
-            "or run a closed-loop mutation step from PTX/ptxas/SASS/NCU/parity/bench evidence ('iterate')."
+            "Launch-aware executable kernel synthesizer, multi-vendor microkernel planner & source auditor: "
+            "compare 6 dispatch regimes ('launch'), synthesize AST-verified Triton/CUDA scaffolds ('scaffold'), "
+            "lower PyTorch FX modules ('fx_codegen'), run closed-loop evidence mutations ('iterate'), "
+            "derive cross-vendor/cross-gen fragment & multi-stage pipeline contracts with 0-SFU Estrin offload ('microkernel'), "
+            "or statically audit a CUDA/HIP/Metal/Triton kernel against Constraint IR ('audit_kernel')."
         ),
         "inputSchema": {
             "type": "object",
@@ -227,6 +237,46 @@ def description() -> dict[str, Any]:
                         "then": {"required": ["input_shape"]},
                         "else": {"not": {"required": ["input_shape"]}},
                     },
+                ),
+                _act_branch(
+                    "microkernel",
+                    properties,
+                    [
+                        *region,
+                        "microkernel_family",
+                        "gpu",
+                        "constraints",
+                        "compare_gpus",
+                        "dtype",
+                        "batch",
+                        "num_q_heads",
+                        "q_len",
+                        "kv_len",
+                        "head_dim",
+                        "causal",
+                        "phase",
+                        "emit_sfu_offload",
+                        "sfu_max_abs_err",
+                        "top_k",
+                    ],
+                    extra={"anyOf": [{"required": ["microkernel_family"]}, {"required": ["ir"]}]},
+                ),
+                _act_branch(
+                    "audit_kernel",
+                    properties,
+                    [
+                        *region,
+                        "source_path",
+                        "source_code",
+                        "filename",
+                        "microkernel_family",
+                        "gpu",
+                        "constraints",
+                        "dtype",
+                        "q_len",
+                        "phase",
+                    ],
+                    extra={"oneOf": [{"required": ["source_path"]}, {"required": ["source_code"]}]},
                 ),
             ],
             "additionalProperties": False,
@@ -374,11 +424,66 @@ def _fx_codegen(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, A
     return forge_ir(subject, target, "fx_codegen", **workload, **options)
 
 
+def _microkernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
+    policy: dict[str, Any] = effective_settings("forge")
+    fam: str | None = _opt_nonempty_str(args, "microkernel_family")
+    if fam is None and "ir" not in args:
+        raise ValueError("proofline_forge(microkernel) requires 'microkernel_family' or 'ir'")
+    cmp_gpus = args.get("compare_gpus")
+    if cmp_gpus is not None:
+        if not isinstance(cmp_gpus, list) or not cmp_gpus or not all(isinstance(g, str) and g.strip() for g in cmp_gpus):
+            raise ValueError("compare_gpus must be a non-empty array of device names")
+    return _query(
+        args,
+        target,
+        family=fam,
+        compare_gpus=cmp_gpus,
+        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
+        batch=_req_strict_int(args, "batch", 4, min_val=1),
+        num_q_heads=_req_strict_int(args, "num_q_heads", 12, min_val=1),
+        q_len=_req_strict_int(args, "q_len", 2048, min_val=1),
+        kv_len=_req_strict_int(args, "kv_len", 2048, min_val=1) if "kv_len" in args else None,
+        head_dim=_req_strict_int(args, "head_dim", 64, min_val=1),
+        causal=_req_strict_bool(args, "causal", True),
+        phase=_opt_nonempty_str(args, "phase"),
+        emit_sfu_offload=_req_strict_bool(args, "emit_sfu_offload", True),
+        sfu_max_abs_err=_req_strict_float(args, "sfu_max_abs_err", 5e-5, min_val=0.0, exclusive_min=True)
+        if "sfu_max_abs_err" in args
+        else None,
+        top_k=_req_strict_int(args, "top_k", 5, min_val=1, max_val=32),
+    )
+
+
+def _audit_kernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
+    from pathlib import Path
+
+    policy: dict[str, Any] = effective_settings("forge")
+    src_path = _opt_nonempty_str(args, "source_path")
+    src_code = _opt_nonempty_str(args, "source_code")
+    if bool(src_path) == bool(src_code):
+        raise ValueError("proofline_forge(audit_kernel) requires exactly one of 'source_path' or 'source_code'")
+    source_obj: Path | str = Path(src_path) if src_path is not None else str(src_code)
+    if isinstance(source_obj, Path) and not source_obj.is_file():
+        raise ValueError(f"source_path not found: {src_path!r}")
+    return _query(
+        args,
+        target,
+        source=source_obj,
+        family=_opt_nonempty_str(args, "microkernel_family"),
+        filename=_opt_nonempty_str(args, "filename"),
+        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
+        q_len=_req_strict_int(args, "q_len", 2048, min_val=1),
+        phase=_opt_nonempty_str(args, "phase"),
+    )
+
+
 _ACTIONS: dict[str, Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]]] = {
     "launch": _launch,
     "scaffold": _scaffold,
     "iterate": _iterate,
     "fx_codegen": _fx_codegen,
+    "microkernel": _microkernel,
+    "audit_kernel": _audit_kernel,
 }
 
 

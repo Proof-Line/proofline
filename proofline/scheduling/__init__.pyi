@@ -14,6 +14,18 @@ from proofline.scheduling.layout_analyzer import (
 from proofline.scheduling.layout_analyzer import (
     max_legal_vector_width as max_legal_vector_width,
 )
+from proofline.scheduling.microkernel import (
+    MICROKERNEL_FAMILIES as MICROKERNEL_FAMILIES,
+)
+from proofline.scheduling.microkernel import (
+    compare_microkernel_targets as compare_microkernel_targets,
+)
+from proofline.scheduling.microkernel import (
+    format_microkernel_report as format_microkernel_report,
+)
+from proofline.scheduling.microkernel import (
+    plan_microkernel_squeeze as plan_microkernel_squeeze,
+)
 from proofline.scheduling.non_gemm_solvers import (
     solve_attention_schedule as solve_attention_schedule,
 )

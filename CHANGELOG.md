@@ -28,6 +28,25 @@ All notable changes to Proofline are documented here.
 - [Replay tuning sessions and measurements](docs/experiments.md) with
   semantic, binding, workload and physical identities. Retargeting keeps
   recorded wall time distinct from the new modeled estimate.
+- **Cross-vendor & cross-generation micro-kernel squeeze engine, static source
+  auditor, and agent co-design skill**: `proofline forge microkernel`
+  (`plan_microkernel_squeeze`, `compare_microkernel_targets`) derives
+  Constraint-IR-grounded fragment ownership contracts, multi-stage async rings,
+  4-unit cycle budgets, and certified 0-SFU Estrin FMA offloads (`log2_1p`,
+  CUDA/HIP/Metal/Triton via `emit_native_approx_expr`) across NVIDIA
+  (`sm70..sm120`), AMD (`cdna3/cdna4`), Apple Metal, Intel Xe-HPC, TPU,
+  Ascend, and Gaudi3; `proofline forge audit-kernel`
+  (`audit_microkernel_source`) statically catches ISA/wavefront traps,
+  single-buffered async staging, barrier density, FMA-blocking `_rn`
+  intrinsics, and SFU congestion; `proofline skill microkernel` codifies
+  the Tool + Agent co-design workflow for L1 numerical identities and L2
+  vendor-native micro-kernels.
+- Fixed cross-platform CI issues from #25: replaced dangling
+  `std::initializer_list` members in `decoder_ir.cpp` with `std::span` over
+  `std::array` (Windows MSVC Debug segfaults), fixed `vector_domain.hpp`
+  MSVC lambda capture, added 1e-12 tolerance for ARM64 FMA contraction in
+  `schedule.cpp`, and preserved positional `__setstate__` on Python 3.10
+  slotted dataclasses.
 
 ## v2.3.0 — Native engine and editable PyTorch source
 

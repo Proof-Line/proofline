@@ -11,6 +11,12 @@ from proofline.evidence.hw_evidence import parse_sass_dump as parse_sass_dump
 from proofline.evidence.hw_evidence import (
     reconcile_hardware_evidence as reconcile_hardware_evidence,
 )
+from proofline.evidence.kernel_source_audit import (
+    audit_microkernel_source as audit_microkernel_source,
+)
+from proofline.evidence.kernel_source_audit import (
+    format_microkernel_audit_report as format_microkernel_audit_report,
+)
 from proofline.evidence.ptx_perf import audit_ptx_performance as audit_ptx_performance
 from proofline.evidence.ptx_perf import (
     inspect_inductor_kernels as inspect_inductor_kernels,

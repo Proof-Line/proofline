@@ -173,6 +173,16 @@ from proofline.discovery.sfu_approx import (
     compare_scalar_approx_on_gpu as compare_scalar_approx_on_gpu,
 )
 from proofline.discovery.sfu_approx import (
+    emit_cuda_approx_expr as emit_cuda_approx_expr,
+)
+from proofline.discovery.sfu_approx import emit_hip_approx_expr as emit_hip_approx_expr
+from proofline.discovery.sfu_approx import (
+    emit_metal_approx_expr as emit_metal_approx_expr,
+)
+from proofline.discovery.sfu_approx import (
+    emit_native_approx_expr as emit_native_approx_expr,
+)
+from proofline.discovery.sfu_approx import (
     emit_triton_approx_expr as emit_triton_approx_expr,
 )
 from proofline.discovery.sfu_approx import eval_approx_scalar as eval_approx_scalar
@@ -200,6 +210,12 @@ from proofline.evidence.hw_evidence import parse_ncu_csv as parse_ncu_csv
 from proofline.evidence.hw_evidence import parse_sass_dump as parse_sass_dump
 from proofline.evidence.hw_evidence import (
     reconcile_hardware_evidence as reconcile_hardware_evidence,
+)
+from proofline.evidence.kernel_source_audit import (
+    audit_microkernel_source as audit_microkernel_source,
+)
+from proofline.evidence.kernel_source_audit import (
+    format_microkernel_audit_report as format_microkernel_audit_report,
 )
 from proofline.evidence.ptx_perf import audit_ptx_performance as audit_ptx_performance
 from proofline.evidence.ptx_perf import (
@@ -533,6 +549,18 @@ from proofline.scheduling.layout_analyzer import (
 )
 from proofline.scheduling.layout_analyzer import (
     max_legal_vector_width as max_legal_vector_width,
+)
+from proofline.scheduling.microkernel import (
+    MICROKERNEL_FAMILIES as MICROKERNEL_FAMILIES,
+)
+from proofline.scheduling.microkernel import (
+    compare_microkernel_targets as compare_microkernel_targets,
+)
+from proofline.scheduling.microkernel import (
+    format_microkernel_report as format_microkernel_report,
+)
+from proofline.scheduling.microkernel import (
+    plan_microkernel_squeeze as plan_microkernel_squeeze,
 )
 from proofline.scheduling.non_gemm_solvers import (
     solve_attention_schedule as solve_attention_schedule,

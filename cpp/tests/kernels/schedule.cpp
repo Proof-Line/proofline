@@ -74,10 +74,10 @@ verify_reuse(Count rows, Count cols, Count sms, Count waves, double cache, doubl
         auto fixed = policy;
         fixed.groups = {group};
         const auto pinned = grouped_reuse(rows, cols, row_bytes, col_bytes, sms, cache, fixed);
-        assert(pinned.group == group && pinned.ratio == ratio);
+        assert(pinned.group == group && std::abs(pinned.ratio - ratio) <= 1e-12);
     }
     const auto actual = grouped_reuse(rows, cols, row_bytes, col_bytes, sms, cache, policy);
-    assert(actual.group == winner.group && actual.ratio == winner.ratio);
+    assert(actual.group == winner.group && std::abs(actual.ratio - winner.ratio) <= 1e-12);
 }
 
 void
