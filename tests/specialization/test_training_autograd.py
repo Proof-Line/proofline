@@ -986,41 +986,54 @@ def test_higher_order_create_graph_and_first_order_dispatch(tmp_dir: Path):
     (ggs_ref,) = torch.autograd.grad((gs_ref * gs_ref).sum(), (xs_ref,))
     torch.testing.assert_close(ggs, ggs_ref, atol=1e-5, rtol=1e-5)
 
-    # 4. Normal 1st-order dispatched training on square still uses Triton autograd
-    src_file = tmp_dir / "ho_sq_mod.py"
+    # 4. Dispatched multi-op module (x*x + x): verify BOTH higher-order create_graph=True (d2/dx2 == 2.0)
+    #    AND that normal 1st-order training still runs triton_interpreter:autograd: (not reference:grad).
+    proj = tmp_dir / "ho_sq_proj"
+    proj.mkdir()
+    src_file = proj / "ho_sq_mod.py"
     src_file.write_text(
-        "import torch\nclass SqMod(torch.nn.Module):\n    def forward(self, x):\n        return x * x\n",
+        "import torch\nclass SqPlusMod(torch.nn.Module):\n    def forward(self, x):\n        return (x * x) + x\n",
         encoding="utf-8",
     )
     out_dir = tmp_dir / "ho_sq_out"
-    compile_files(
+    rep_ho = compile_files(
         src_file,
-        project_root=tmp_dir,
+        project_root=proj,
         stage="optimize",
-        entry="SqMod",
-        inputs={"x": {"shape": [4, 16], "dtype": "fp32", "device": "cuda"}},
+        entry="SqPlusMod",
+        inputs={"x": {"shape": [4, 16], "dtype": "fp32"}},
         training=True,
         backend="triton",
+        instrument_dispatch=True,
         emit_source=out_dir,
     )
-    sys.path.insert(0, str(out_dir))
-    try:
-        sp = importlib.util.spec_from_file_location("ho_sq_opt", out_dir / "ho_sq_mod.py")
-        m_opt = importlib.util.module_from_spec(sp)
-        sp.loader.exec_module(m_opt)
-        mod = m_opt.SqMod()
-        xt = torch.randn(4, 16, requires_grad=True)
-        yt = mod(xt)
-        yt.sum().backward()
-        torch.testing.assert_close(xt.grad, 2.0 * xt.detach(), atol=1e-5, rtol=1e-5)
-        helper_mod = next(
-            v for k, v in list(sys.modules.items())
-            if hasattr(v, "proofline_dispatch_stats") and getattr(v, "__file__", "").startswith(str(out_dir))
-        )
-        stats = helper_mod.proofline_dispatch_stats()
-        assert any(any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]) for row in stats.values()), stats
-    finally:
-        sys.path.remove(str(out_dir))
+    assert len(rep_ho["deployment"]["device_regions"]) == 1
+    sp = importlib.util.spec_from_file_location("ho_sq_opt", out_dir / "ho_sq_mod.py")
+    assert sp and sp.loader
+    m_opt = importlib.util.module_from_spec(sp)
+    sp.loader.exec_module(m_opt)
+    gpu_helper = getattr(m_opt, "_proofline_gpu")
+    mod = m_opt.SqPlusMod()
+
+    # Higher-order through full dispatched module
+    xho = torch.randn(4, 16, requires_grad=True)
+    yho = mod(xho)
+    (g_ho,) = torch.autograd.grad(yho.sum(), (xho,), create_graph=True)
+    (gg_ho,) = torch.autograd.grad(g_ho.sum(), (xho,))
+    torch.testing.assert_close(g_ho, 2.0 * xho + 1.0, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(gg_ho, torch.full_like(xho, 2.0), atol=1e-5, rtol=1e-5)
+
+    # Normal 1st-order training step executes Triton autograd
+    gpu_helper.reset_proofline_dispatch_stats()
+    xt = torch.randn(4, 16, requires_grad=True)
+    yt = mod(xt)
+    yt.sum().backward()
+    torch.testing.assert_close(xt.grad, 2.0 * xt.detach() + 1.0, atol=1e-5, rtol=1e-5)
+    stats = gpu_helper.proofline_dispatch_stats()
+    assert len(stats) == 1
+    (row,) = stats.values()
+    assert "reference:grad" not in row["counts"], row
+    assert any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]), row
 
 
 if __name__ == "__main__":
