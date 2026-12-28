@@ -109,6 +109,8 @@ def audit_microkernel_source(
     kv_len: int | None = None,
     head_dim: int | None = None,
     causal: bool = True,
+    causal_alignment: str = "bottom_right",
+    op_kind: str | None = None,
     training: bool = True,
 ) -> dict[str, Any]:
     """Audit a CUDA, HIP, Metal, or Triton kernel source file against a Constraint IR target."""
@@ -177,17 +179,21 @@ def audit_microkernel_source(
     has_small_u_branch = bool(re.search(r"<\s*1e-[345]f?\b", clean))
     has_triton_assoc_scan = "tl.associative_scan" in clean
     has_warp32_mask = bool(
-        re.search(r"0xffffffffu?|\b(?:lane\s*&\s*31|tid\s*>>\s*5)\b", clean)
-    )
-    has_multistage_ring = bool(
-        n_stages_declared and n_stages_declared >= 2
-    ) or bool(
         re.search(
-            r"double_buf|ring_buf|stage_idx|NUM_STAGES|(?:smem_k|k_smem|smem_kv)\s*\[\s*(?:[2-9]|STAGES|NUM_STAGES)\s*\]\s*\[",
+            r"\b0x[fF]{8}(?:[uU](?:[lL]{0,2})?)?(?![0-9a-fA-F])|\b(?:lane\s*&\s*31|tid\s*>>\s*5)\b",
             clean,
-            re.I,
         )
     )
+    if n_stages_declared is not None:
+        has_multistage_ring = n_stages_declared >= 2
+    else:
+        has_multistage_ring = bool(
+            re.search(
+                r"\b(?:double_buf|ring_buf|stage_idx)\b|(?:smem_k|k_smem|smem_kv)\s*\[\s*(?:[2-9]|STAGES|NUM_STAGES)\s*\]\s*\[",
+                clean,
+                re.I,
+            )
+        )
 
     findings: list[dict[str, Any]] = []
 
@@ -350,6 +356,8 @@ def audit_microkernel_source(
             kv_len=kv_len,
             head_dim=head_dim if head_dim is not None else (hd or 64),
             causal=causal,
+            causal_alignment=causal_alignment,
+            op_kind=op_kind,
             training=training,
             emit_sfu_offload=True,
             top_k=3,

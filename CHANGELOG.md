@@ -59,13 +59,19 @@ All notable changes to Proofline are documented here.
   MSVC lambda capture, added 1e-12 tolerance for ARM64 FMA contraction in
   `schedule.cpp`, and preserved positional `__setstate__` on Python 3.10
   slotted dataclasses.
-- Hardened `proofline forge microkernel` and `audit-kernel` before v3.0.0:
+- Hardened `proofline forge microkernel`, `audit-kernel`, and autograd emitters before v3.0.0:
   switched `gemm` SMEM staging from full `K` to K-tile `BK` (and corrected
   `gemm`/`fused_reduction` HBM, CTA wave, and non-causal accounting), enforced
-  strict `meets_eps` certification and `--no-sfu-offload` zero-speedup parity
-  in SFU offload accounting, added LRU-cached Estrin-only synthesis (50x-100x
-  faster sweeps), and wired full geometry options (`batch`, `num_q_heads`,
-  `kv_len`, `head_dim`, `causal`) through CLI and MCP `audit_kernel`.
+  strict `meets_eps` certification, `--no-sfu-offload` zero-speedup parity,
+  out-of-domain safety (removing unbounded `[-10, 0]` `exp2` offload from
+  `flash_attention`/`mamba2_ssd` and restricting `fused_reduction` SiLU offload
+  to actual SiLU/SwiGLU ops), non-CUDA backend emitter guard, exact rectangular
+  `top_left`/`bottom_right` causal counting, fractional FP4/NVFP4/MXFP4 byte
+  widths, `compare_gpus` tolerance forwarding, `NUM_STAGES=1` and wave64
+  `0xffffffffffffffffULL` / `0xFFFFFFFFu` auditor fixes, LRU-cached Estrin
+  synthesis (50x-100x faster sweeps), full CLI/MCP `audit_kernel` geometry
+  options, and differentiable higher-order (`create_graph=True`) backward
+  preservation for fused Triton pointwise/norm/softmax/RoPE autograd kernels.
 
 ## v2.3.0 — Native engine and editable PyTorch source
 

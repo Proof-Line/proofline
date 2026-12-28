@@ -522,7 +522,33 @@ triton_rotary_autograd(
                 "        in_shapes = ctx.in_shapes\n"
                 "        in_dtypes = ctx.in_dtypes\n"
                 "        need_0, need_1, need_2, need_3 = bool(needs[0]), bool(needs[1]), bool(needs[2]), bool(needs[3])\n"
-                "        load_0: bool = " + load_cond(0, "need_") + "\n"
+                "        if torch.is_grad_enabled():\n"
+                "            _v0 = s0 if s0 is not None else torch.zeros(in_shapes[0], device=ref_g.device, dtype=in_dtypes[0], requires_grad=need_0)\n"
+                "            _v1 = s1 if s1 is not None else torch.zeros(in_shapes[1], device=ref_g.device, dtype=in_dtypes[1], requires_grad=need_1)\n"
+                "            _v2 = s2 if s2 is not None else torch.zeros(in_shapes[2], device=ref_g.device, dtype=in_dtypes[2], requires_grad=need_2)\n"
+                "            _v3 = s3 if s3 is not None else torch.zeros(in_shapes[3], device=ref_g.device, dtype=in_dtypes[3], requires_grad=need_3)\n";
+    for (std::size_t p = 0; p < program.program.size(); ++p) {
+        source += "            _v" + std::to_string(program.input_count + p) + " = "
+                  + torch_expression(program.program[p], "ref_g.device", "out_dtype") + "\n";
+    }
+    const std::string ho_r = "_v" + std::to_string(program.input_count + program.program.size() - 2);
+    const std::string ho_i = "_v" + std::to_string(program.input_count + program.program.size() - 1);
+    source += "            _ho_outs, _ho_gouts = [], []\n"
+              "            if has_dr:\n"
+              "                _ho_outs.append(" + ho_r + ")\n"
+              "                _ho_gouts.append(dr)\n"
+              "            if has_di:\n"
+              "                _ho_outs.append(" + ho_i + ")\n"
+              "                _ho_gouts.append(di)\n"
+              "            _ho_targets, _ho_keys = [], []\n"
+              "            for _idx, (_need, _t) in enumerate(((need_0, _v0), (need_1, _v1), (need_2, _v2), (need_3, _v3))):\n"
+              "                if _need:\n"
+              "                    _ho_targets.append(_t)\n"
+              "                    _ho_keys.append(_idx)\n"
+              "            _ho_map = dict(zip(_ho_keys, torch.autograd.grad(_ho_outs, _ho_targets, _ho_gouts, create_graph=True, allow_unused=True))) if _ho_targets else {}\n"
+              "            return (_ho_map.get(0), _ho_map.get(1), _ho_map.get(2), _ho_map.get(3), None, None"
+              + std::string(ranked ? ")\n" : ", None)\n")
+              + "        load_0: bool = " + load_cond(0, "need_") + "\n"
                 "        load_1: bool = " + load_cond(1, "need_") + "\n"
                 "        load_2: bool = " + load_cond(2, "need_") + "\n"
                 "        load_3: bool = " + load_cond(3, "need_") + "\n";

@@ -937,6 +937,92 @@ def test_source_optimize_training_rotary(tmp_dir: Path):
             assert any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]), row
 
 
+def test_higher_order_create_graph_and_first_order_dispatch(tmp_dir: Path):
+    # 1. Fused square: y = x^2 -> first derivative 2x, second derivative 2.0
+    sq_prog = emission.KernelProgram("pointwise", 1, [("square", [0], None)])
+    sq_src = emission.emit_autograd_launcher(sq_prog, "ho_sq")
+    sq_ns: dict[str, Any] = {}
+    exec(sq_src, sq_ns)
+    x = torch.tensor([3.0, -4.0, 1.5, 0.25], requires_grad=True)
+    y = sq_ns["_launch_ho_sq"]((x,), 16, 1)
+    (gx,) = torch.autograd.grad(y.sum(), (x,), create_graph=True)
+    (ggx,) = torch.autograd.grad(gx.sum(), (x,))
+    torch.testing.assert_close(gx, 2.0 * x, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(ggx, torch.full_like(x, 2.0), atol=1e-5, rtol=1e-5)
+
+    # 2. Fused RMSNorm double backward vs PyTorch reference
+    rms_prog = emission.KernelProgram("rmsnorm", 2, [], epsilon=1e-5, bias=True)
+    rms_src = emission.emit_autograd_launcher(rms_prog, "ho_rms")
+    rms_ns: dict[str, Any] = {}
+    exec(rms_src, rms_ns)
+    xr = torch.randn(4, 16, requires_grad=True)
+    wr = torch.randn(16, requires_grad=True)
+    yr = rms_ns["_launch_ho_rms"]((xr, wr), 16, 1)
+    gr, gw = torch.autograd.grad(yr.pow(2).sum(), (xr, wr), create_graph=True)
+    ggr, ggw = torch.autograd.grad((gr.sum() + gw.sum()), (xr, wr))
+
+    xr_ref = xr.detach().clone().requires_grad_(True)
+    wr_ref = wr.detach().clone().requires_grad_(True)
+    yr_ref = F.rms_norm(xr_ref, (16,), wr_ref, 1e-5)
+    gr_ref, gw_ref = torch.autograd.grad(yr_ref.pow(2).sum(), (xr_ref, wr_ref), create_graph=True)
+    ggr_ref, ggw_ref = torch.autograd.grad((gr_ref.sum() + gw_ref.sum()), (xr_ref, wr_ref))
+    torch.testing.assert_close(ggr, ggr_ref, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(ggw, ggw_ref, atol=1e-4, rtol=1e-4)
+
+    # 3. Fused Softmax double backward (still saving only `out`)
+    sm_prog = emission.KernelProgram("softmax", 1, [])
+    sm_src = emission.emit_autograd_launcher(sm_prog, "ho_sm")
+    sm_ns: dict[str, Any] = {}
+    exec(sm_src, sm_ns)
+    xs = torch.randn(4, 16, requires_grad=True)
+    ys = sm_ns["_launch_ho_sm"]((xs,), 16, 1)
+    coeff = torch.arange(16, dtype=xs.dtype)
+    (gs,) = torch.autograd.grad((ys * coeff).sum(), (xs,), create_graph=True)
+    (ggs,) = torch.autograd.grad((gs * gs).sum(), (xs,))
+
+    xs_ref = xs.detach().clone().requires_grad_(True)
+    ys_ref = F.softmax(xs_ref, dim=-1)
+    (gs_ref,) = torch.autograd.grad((ys_ref * coeff).sum(), (xs_ref,), create_graph=True)
+    (ggs_ref,) = torch.autograd.grad((gs_ref * gs_ref).sum(), (xs_ref,))
+    torch.testing.assert_close(ggs, ggs_ref, atol=1e-5, rtol=1e-5)
+
+    # 4. Normal 1st-order dispatched training on square still uses Triton autograd
+    src_file = tmp_dir / "ho_sq_mod.py"
+    src_file.write_text(
+        "import torch\nclass SqMod(torch.nn.Module):\n    def forward(self, x):\n        return x * x\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_dir / "ho_sq_out"
+    compile_files(
+        src_file,
+        project_root=tmp_dir,
+        stage="optimize",
+        entry="SqMod",
+        inputs={"x": {"shape": [4, 16], "dtype": "fp32", "device": "cuda"}},
+        training=True,
+        backend="triton",
+        emit_source=out_dir,
+    )
+    sys.path.insert(0, str(out_dir))
+    try:
+        sp = importlib.util.spec_from_file_location("ho_sq_opt", out_dir / "ho_sq_mod.py")
+        m_opt = importlib.util.module_from_spec(sp)
+        sp.loader.exec_module(m_opt)
+        mod = m_opt.SqMod()
+        xt = torch.randn(4, 16, requires_grad=True)
+        yt = mod(xt)
+        yt.sum().backward()
+        torch.testing.assert_close(xt.grad, 2.0 * xt.detach(), atol=1e-5, rtol=1e-5)
+        helper_mod = next(
+            v for k, v in list(sys.modules.items())
+            if hasattr(v, "proofline_dispatch_stats") and getattr(v, "__file__", "").startswith(str(out_dir))
+        )
+        stats = helper_mod.proofline_dispatch_stats()
+        assert any(any(k.startswith("triton_interpreter:autograd:") for k in row["counts"]) for row in stats.values()), stats
+    finally:
+        sys.path.remove(str(out_dir))
+
+
 if __name__ == "__main__":
     root = Path(sys.argv[1])
     test_all_pointwise_ops()
@@ -948,6 +1034,7 @@ if __name__ == "__main__":
     test_source_streamed_training_suffix(root)
     test_broadcast_identity_and_shared_grad()
     test_source_optimize_training_rotary(root)
+    test_higher_order_create_graph_and_first_order_dispatch(root)
     print("ALL_AUTOGRAD_INTERPRET_TESTS_PASSED")
 '''
 

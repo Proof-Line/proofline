@@ -1360,6 +1360,8 @@ triton_autograd(
     if (saved_count > 0)
         source += "        ctx.save_for_backward(" + saved_list + ")\n";
     source += "        ctx.out_dtype = x0.dtype\n";
+    if (is_norm && dynamic_epsilon)
+        source += "        ctx.eps = eps\n";
     if (plan.kernel_bwd_needed) {
         source += "        ctx.block = block\n"
                   "        ctx.warps = warps\n";
@@ -1450,6 +1452,128 @@ triton_autograd(
         source += "        need_weight: bool = bool(needs[" + std::to_string(weight_port) + "])\n";
     if (has_bias)
         source += "        need_bias: bool = bool(needs[" + std::to_string(bias_port) + "])\n";
+
+    // Preserve higher-order autograd graphs (create_graph=True) with zero overhead on 1st-order training.
+    if (plan.kernel_bwd_needed) {
+        const std::size_t norm_axes =
+            kernel.normalized_shape.empty() ? kernel.dynamic_axes : kernel.normalized_shape.size();
+        const std::string norm_dims = "tuple(range(-" + std::to_string(norm_axes) + ", 0))";
+        source += "        if torch.is_grad_enabled():\n";
+        for (std::size_t i = 0; i < data_inputs; ++i) {
+            const std::string idx = std::to_string(i);
+            const bool diff = std::ranges::find(plan.diff_inputs, i) != plan.diff_inputs.end();
+            if (plan.slot_read_by_bwd[i]) {
+                source += "            _v" + idx + " = x" + idx + "\n";
+            } else if (diff && !plan.identity_input[i] && !plan.identity_broadcast[i]) {
+                if (plan.is_broadcast[i]) {
+                    source += "            _v" + idx + " = torch.zeros(shape_" + idx
+                              + ", device=dy.device, dtype=dtype_" + idx + ", requires_grad=True)\n";
+                } else {
+                    source += "            _v" + idx
+                              + " = torch.zeros(dy.shape, device=dy.device, dtype=dy.dtype, requires_grad=True)\n";
+                }
+            } else {
+                source += "            _v" + idx + " = torch.zeros((), device=dy.device, dtype=dy.dtype)\n";
+            }
+        }
+        for (std::size_t p = 0; p < kernel.program.size(); ++p) {
+            source += "            _v" + std::to_string(kernel.input_count + p) + " = "
+                      + torch_expression(kernel.program[p], "dy.device", "dy.dtype") + "\n";
+        }
+        const std::string ho_u = "_v" + std::to_string(plan.out_slot);
+        if (is_softmax) {
+            source += "            _ho_nd = " + norm_dims + "\n"
+                      "            _ho_ysm = out_t.float()\n"
+                      "            _ho_dy32 = dy.float()\n"
+                      "            _ho_g_in = (_ho_ysm * (_ho_dy32 - (_ho_dy32 * _ho_ysm).sum(dim=_ho_nd, keepdim=True))).to(dy.dtype)\n";
+            if (!kernel.program.empty())
+                source += "            _ho_y = " + ho_u + "\n";
+        } else if (is_rmsnorm) {
+            const std::string ho_eps =
+                dynamic_epsilon ? "ctx.eps"
+                : kernel.epsilon ? scalar(*kernel.epsilon)
+                                 : "torch.finfo(dy.dtype).eps";
+            source += "            _ho_nd = " + norm_dims + "\n"
+                      "            _ho_u32 = " + ho_u + ".float()\n"
+                      "            _ho_y = (_ho_u32 * torch.rsqrt(_ho_u32.pow(2).mean(dim=_ho_nd, keepdim=True) + "
+                      + ho_eps + ")).to(dy.dtype)\n";
+            if (has_weight)
+                source += "            _ho_y = _ho_y * w_t\n";
+            source += "            _ho_g_in = dy\n";
+        } else if (is_layernorm) {
+            const std::string ho_eps =
+                dynamic_epsilon ? "ctx.eps"
+                : kernel.epsilon ? scalar(*kernel.epsilon)
+                                 : "1e-5";
+            source += "            _ho_nd = " + norm_dims + "\n"
+                      "            _ho_u32 = " + ho_u + ".float()\n"
+                      "            _ho_m = _ho_u32.mean(dim=_ho_nd, keepdim=True)\n"
+                      "            _ho_var = (_ho_u32 - _ho_m).pow(2).mean(dim=_ho_nd, keepdim=True)\n"
+                      "            _ho_y = ((_ho_u32 - _ho_m) * torch.rsqrt(_ho_var + "
+                      + ho_eps + ")).to(dy.dtype)\n";
+            if (has_weight)
+                source += "            _ho_y = _ho_y * w_t\n";
+            source += "            _ho_g_in = dy\n";
+        } else {
+            source += "            _ho_y = " + ho_u + "\n"
+                      "            _ho_g_in = dy\n";
+        }
+        if (is_softmax && kernel.program.empty()) {
+            source += "            _ho_dx0 = _ho_g_in if need_0 else None\n"
+                      "            return (_ho_dx0, None, None)\n";
+        } else {
+            source += "            _ho_targets = []\n"
+                      "            _ho_keys = []\n";
+            for (const std::size_t i : plan.diff_inputs) {
+                if (plan.identity_input[i] || plan.identity_broadcast[i])
+                    continue;
+                const std::string idx = std::to_string(i);
+                source += "            if need_" + idx + ":\n"
+                          "                _ho_targets.append(_v" + idx + ")\n"
+                          "                _ho_keys.append(" + idx + ")\n";
+            }
+            if (has_weight) {
+                source += "            if need_weight:\n"
+                          "                _ho_targets.append(w_t)\n"
+                          "                _ho_keys.append(-1)\n";
+            }
+            source += "            _ho_map = dict(zip(_ho_keys, torch.autograd.grad(_ho_y, _ho_targets, _ho_g_in, create_graph=True, allow_unused=True))) if _ho_targets else {}\n";
+            for (std::size_t i = 0; i < data_inputs; ++i) {
+                const std::string idx = std::to_string(i);
+                const bool diff = std::ranges::find(plan.diff_inputs, i) != plan.diff_inputs.end();
+                if (!diff) {
+                    source += "            _ho_dx" + idx + " = None\n";
+                } else if (plan.identity_input[i]) {
+                    source += "            _ho_dx" + idx + " = dy if need_" + idx + " else None\n";
+                } else if (plan.identity_broadcast[i]) {
+                    source += "            if need_" + idx + ":\n"
+                              "                if span_" + idx + " == 1 and n_" + idx + " == size:\n"
+                              "                    _ho_dx" + idx + " = dy.reshape(shape_" + idx + ").to(dtype_" + idx + ")\n"
+                              "                else:\n"
+                              "                    _ho_dx" + idx + " = dy.reshape(size // (n_" + idx + " * span_" + idx
+                              + "), n_" + idx + ", span_" + idx
+                              + ").sum(dim=(0, 2), dtype=torch.float32).reshape(shape_" + idx + ").to(dtype_"
+                              + idx + ")\n"
+                              "            else:\n"
+                              "                _ho_dx" + idx + " = None\n";
+                } else {
+                    source += "            _ho_dx" + idx + " = _ho_map.get(" + idx + ")\n";
+                }
+            }
+            if (has_weight)
+                source += "            _ho_dw = _ho_map.get(-1)\n";
+            if (has_bias)
+                source += "            _ho_db = dy.reshape(-1, *ctx.bias_shape).sum(dim=0, dtype=torch.float32).to(ctx.bias_dtype) if need_bias else None\n";
+            source += "            return (";
+            for (std::size_t i = 0; i < data_inputs; ++i)
+                source += "_ho_dx" + std::to_string(i) + ", ";
+            if (has_weight)
+                source += "_ho_dw, ";
+            if (has_bias)
+                source += "_ho_db, ";
+            source += dynamic_epsilon ? "None, None, None)\n" : "None, None)\n";
+        }
+    }
 
     // Allocate deduplicated buffers for kernel-computed outputs
     for (const std::size_t leader : plan.kernel_outputs) {
