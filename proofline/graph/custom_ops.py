@@ -286,7 +286,8 @@ def _make_op_wrapper(spec: CustomOpSpec, orig_callable: Any = None) -> Callable[
             with pause_active_tracer():
                 return spec.meta_fn(*args, **kwargs)
 
-        if should_decompose_custom_refs() and spec.ref_fn is not None:
+        capture_call = getattr(tracer, "record_custom_call", None)
+        if capture_call is None and should_decompose_custom_refs() and spec.ref_fn is not None:
             return spec.ref_fn(*args, **kwargs)
 
         in_tensors = list(_iter_tensors((args, kwargs)))
@@ -300,6 +301,8 @@ def _make_op_wrapper(spec: CustomOpSpec, orig_callable: Any = None) -> Callable[
             cost = spec.cost_fn(*args, out=out, **kwargs)
 
         tracer.record_custom_op(cost, in_tensors, out)
+        if capture_call is not None and cost.kernels:
+            capture_call(args, kwargs, in_tensors, spec.ref_fn if should_decompose_custom_refs() else None)
         return out
 
     setattr(_wrapped, "__proofline_wrapped__", True)
@@ -317,7 +320,10 @@ def _make_module_forward_wrapper(spec: CustomModuleSpec, mod: nn.Module, orig_fo
         with pause_active_tracer():
             out = spec.meta_fn(mod, args, kwargs)
             cost = spec.cost_fn(mod, args, kwargs, out)
-        tracer.record_custom_op(cost, [*in_tensors, *param_tensors], out)
+        operands: list[torch.Tensor] = [*in_tensors, *param_tensors]
+        tracer.record_custom_op(cost, operands, out)
+        if cost.kernels and (capture_call := getattr(tracer, "record_custom_call", None)) is not None:
+            capture_call(args, kwargs, operands, None)
         return out
 
     setattr(_wrapped_forward, "__proofline_wrapped__", True)

@@ -9,14 +9,21 @@ import math
 import sys
 from typing import TYPE_CHECKING, Any
 
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
+from proofline.config import effective_settings
 from proofline.host.analysis import (
     _parse_single_gpu_spec,
     _suppress_faketensor_logs,
 )
-from proofline.commands.options import CommandParser
 from proofline.host.targets import Target, resolve_target
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -34,15 +41,25 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         prog="proofline blueprint",
         description="Zero-GPU Roofline kernel fusion partitioner (2D SRAM Halo, FlashAttention/Decode, Min-Cut L2, Backward & Remat, Mermaid & D2K prompt).",
     )
-    p.add_argument("target", help="PyTorch module spec ('file.py:Class(k=v)' or 'module:factory')")
-    p.add_argument("--input", help="Input shape/spec, e.g. '2,64,128,128' or '1,1024,512'")
-    p.add_argument("--gpu", setting="gpu")
+    p.add_argument(
+        "target", help="PyTorch module selector or saved Semantic IR (--from ir)"
+    )
+    add_ir_input(p)
+    add_physical_target(p, default=effective_settings("blueprint")["gpu"])
+    p.add_argument("--batch-size", type=int, help="Bind B on a saved program")
+    p.add_argument("--prompt-len", type=int, help="Bind T on a saved program")
+    p.add_argument("--context-len", type=int, help="Bind S on a saved program")
     p.add_argument("--dtype", setting="dtype")
     p.add_argument(
-        "--train", action="store_true", help="plan in training mode (disables eval-only static weight cache)"
+        "--train",
+        action="store_true",
+        help="plan in training mode (disables eval-only static weight cache)",
     )
     p.add_argument(
-        "--eval", dest="force_eval", action="store_true", help="force eval_mode=True even when --backward is set"
+        "--eval",
+        dest="force_eval",
+        action="store_true",
+        help="force eval_mode=True even when --backward is set",
     )
     p.add_argument(
         "--backward",
@@ -62,14 +79,43 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="saved-activation memory budget in MB (> 0) for --backward",
     )
     p.add_argument(
-        "--max-regs", type=int, setting="max_regs", help="per-thread register ceiling before cutting a fused kernel"
+        "--max-regs",
+        type=int,
+        setting="max_regs",
+        help="per-thread register ceiling before cutting a fused kernel",
     )
-    p.add_argument("--mermaid", action="store_true", help="print only the Mermaid flowchart")
-    p.add_argument("--d2k", action="store_true", help="print the D2K-Bench L1/L2/L3 coding-agent kernel prompt")
-    p.add_argument("--emit-tensorlean", action="store_true", help="emit Lean 4 TensorLean-style KernelSpec skeleton")
-    p.add_argument("--html", default=None, help="write standalone interactive HTML blueprint report to path")
+    p.add_argument(
+        "--mermaid", action="store_true", help="print only the Mermaid flowchart"
+    )
+    p.add_argument(
+        "--d2k",
+        action="store_true",
+        help="print the D2K-Bench L1/L2/L3 coding-agent kernel prompt",
+    )
+    p.add_argument(
+        "--emit-tensorlean",
+        action="store_true",
+        help="emit Lean 4 TensorLean-style KernelSpec skeleton",
+    )
+    p.add_argument(
+        "--html",
+        default=None,
+        help="write standalone interactive HTML blueprint report to path",
+    )
     p.add_argument("--json", action="store_true")
-    return p.parse_args(argv)
+    args: argparse.Namespace = p.parse_args(argv)
+    if args.frontend == "original" and any(
+        (
+            args.entry,
+            args.members,
+            args.bindings,
+            args.batch_size is not None,
+            args.prompt_len is not None,
+            args.context_len is not None,
+        )
+    ):
+        p.error("Semantic bindings require --from ir")
+    return args
 
 
 def _cmd_blueprint(argv: list[str]) -> None:
@@ -77,15 +123,19 @@ def _cmd_blueprint(argv: list[str]) -> None:
 
 
 def _run_blueprint(a: argparse.Namespace) -> None:
-    from proofline.host.models import _instantiate_model, parse_input_spec
     from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
+    from proofline.host.ir import SemanticInput
 
     if a.max_regs < 1 or a.max_regs > 255:
         raise ValueError(f"--max-regs must be in [1, 255], got {a.max_regs}")
     mem_budget_mb: float | None = _validate_mem_budget_mb(a.mem_budget_mb)
     if not a.backward and (a.recompute is not None or mem_budget_mb is not None):
         raise ValueError("--recompute and --mem-budget-mb require --backward")
-    fmt_flags: list[str] = [nm for nm, flag in (("--json", a.json), ("--mermaid", a.mermaid), ("--d2k", a.d2k)) if flag]
+    fmt_flags: list[str] = [
+        nm
+        for nm, flag in (("--json", a.json), ("--mermaid", a.mermaid), ("--d2k", a.d2k))
+        if flag
+    ]
     if len(fmt_flags) > 1:
         raise ValueError(f"conflicting output format flags: {', '.join(fmt_flags)}")
     if a.emit_tensorlean and (a.mermaid or a.d2k):
@@ -98,13 +148,30 @@ def _run_blueprint(a: argparse.Namespace) -> None:
         raise ValueError("--train and --eval cannot be combined")
     eff_bp_eval: bool = True if a.force_eval else (not (a.train or a.backward))
     recompute_policy: str = a.recompute or "auto"
-    gpu: GPU = _parse_single_gpu_spec(a.gpu, command="proofline blueprint")
-    target: Target = resolve_target(a.target, a.input)
-    if not target.inputs:
-        raise ValueError("--input or an input shape in the target recipe is required")
-    inp: Any = parse_input_spec(target.inputs, default_dtype=a.dtype)
+    gpu: GPU | ConstraintIR = getattr(a, "constraints", None) or _parse_single_gpu_spec(
+        a.gpu, command="proofline blueprint"
+    )
+    subject: SemanticInput | None = (
+        ir_input(a, a.target) if a.frontend == "ir" else None
+    )
     with contextlib.redirect_stdout(sys.stderr), _suppress_faketensor_logs():
-        _lbl, mod = _instantiate_model(target.spec, meta_init=True)
+        mod: Any = subject
+        inp: Any = None
+        if subject is None:
+            from proofline.config import use_config
+            from proofline.hardware.constraints import host_configuration
+            from proofline.host.models import _instantiate_model, parse_input_spec
+
+            target: Target = resolve_target(
+                a.target, a.inputs[-1] if a.inputs else None
+            )
+            if not target.inputs:
+                raise ValueError(
+                    "--input or an input shape in the target recipe is required"
+                )
+            with use_config(host_configuration(gpu)):
+                inp = parse_input_spec(target.inputs, default_dtype=a.dtype)
+                _lbl, mod = _instantiate_model(target.spec, meta_init=True)
         bp: dict[str, Any] = plan_fusion_blueprint(
             mod,
             inp,
@@ -116,9 +183,20 @@ def _run_blueprint(a: argparse.Namespace) -> None:
             recompute_policy=recompute_policy,
             memory_budget_mb=mem_budget_mb,
             emit_tensorlean=bool(a.emit_tensorlean),
+            batch_size=1 if getattr(a, "batch_size", None) is None else a.batch_size,
+            prompt_len=1 if getattr(a, "prompt_len", None) is None else a.prompt_len,
+            context_len=getattr(a, "context_len", None),
         )
+    _render_blueprint(a, bp)
+
+
+def _render_blueprint(a: argparse.Namespace, bp: dict[str, Any]) -> None:
+    recompute_policy: str = a.recompute or "auto"
     if bp.get("trace_error"):
-        print(f"error: fusion blueprint trace failed: {bp['trace_error']}", file=sys.stderr)
+        print(
+            f"error: fusion blueprint trace failed: {bp['trace_error']}",
+            file=sys.stderr,
+        )
         raise SystemExit(2)
     if a.html:
         from proofline.presentation.reporting import render_blueprint_html_report
@@ -141,7 +219,9 @@ def _run_blueprint(a: argparse.Namespace) -> None:
     )
     if bp["eval_cached_subgraphs"]:
         ec: dict[str, Any] = bp["eval_cached_subgraphs"][0]
-        print(f"  [Eval Cache] hoist {', '.join(ec['op_names'])} (saves {ec['saved_HBM_MB']:.2f} MB/step)")
+        print(
+            f"  [Eval Cache] hoist {', '.join(ec['op_names'])} (saves {ec['saved_HBM_MB']:.2f} MB/step)"
+        )
     for kc in bp["kernels"]:
         inf_tag: str = " [INFEASIBLE]" if kc.get("infeasible") else ""
         print(
@@ -153,14 +233,18 @@ def _run_blueprint(a: argparse.Namespace) -> None:
         bwd_kernels: list[dict[str, Any]] = bp.get("backward_kernels") or []
         saved_acts: list[dict[str, Any]] = bp.get("saved_activations") or []
         tsum: dict[str, Any] | None = bp.get("training_step_summary")
-        acyclic_flag: bool = tsum.get("all_kernels_acyclic", True) if isinstance(tsum, dict) else True
+        acyclic_flag: bool = (
+            tsum.get("all_kernels_acyclic", True) if isinstance(tsum, dict) else True
+        )
         print(
             f"\n[Backward Blueprint] {len(bwd_kernels)} kernels (recompute={recompute_policy}, acyclic={acyclic_flag})"
         )
         for bk in bwd_kernels:
             role: str = bk.get("bwd_role", "bwd")
             crit: str = "crit" if bk.get("critical_path", True) else "parallel"
-            ov: str = f" || {bk['overlappable_with']}" if bk.get("overlappable_with") else ""
+            ov: str = (
+                f" || {bk['overlappable_with']}" if bk.get("overlappable_with") else ""
+            )
             inf_tag = " [INFEASIBLE]" if bk.get("infeasible") else ""
             print(
                 f"  {bk['kernel_id']:<10} [{bk['backend']:<22}] {bk['title']} ({role}, {crit}{ov}){inf_tag} | "
@@ -171,7 +255,9 @@ def _run_blueprint(a: argparse.Namespace) -> None:
             budget_str: str = ""
             b_val: float | None = tsum.get("memory_budget_mb")
             if b_val is not None:
-                b_fmt: str = f"{b_val:.2f}" if float(b_val) >= 0.01 else f"{float(b_val):.4g}"
+                b_fmt: str = (
+                    f"{b_val:.2f}" if float(b_val) >= 0.01 else f"{float(b_val):.4g}"
+                )
                 budget_str = f" | budget={b_fmt} MB (exceeded={tsum.get('memory_budget_exceeded', False)})"
             print(
                 f"  [Saved Activations] store_all={tsum['saved_activations_store_all_mb']:.3f} MB -> "
@@ -182,7 +268,9 @@ def _run_blueprint(a: argparse.Namespace) -> None:
             for sa in saved_acts:
                 sh: str = "x".join(str(d) for d in (sa.get("shape") or ())) or "scalar"
                 mb: float = float(sa.get("bytes", 0.0)) / 1e6
-                print(f"    - {sa['tensor_id']} [{sh}] ({mb:.3f} MB): {sa['decision']} ({sa.get('reason', '')})")
+                print(
+                    f"    - {sa['tensor_id']} [{sh}] ({mb:.3f} MB): {sa['decision']} ({sa.get('reason', '')})"
+                )
             print(
                 f"  [Joint Step Summary] HBM {tsum['total_hbm_unfused_mb']:.2f} -> {tsum['total_hbm_fused_mb']:.2f} MB "
                 f"({tsum['total_hbm_reduction_x']:.2f}x) | "

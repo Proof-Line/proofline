@@ -1,6 +1,7 @@
 #pragma once
 
 #include "proofline/semantics/region.hpp"
+#include "proofline/semantics/source_span.hpp"
 #include "proofline/transformation/edit_policy.hpp"
 
 namespace proofline::transformation::machine {
@@ -78,6 +79,26 @@ struct ProductOrders {
     std::vector<semantics::Id> members;
     std::size_t decision{};
     std::vector<compiler::ChainPlan> plans;
+};
+
+enum class ChainObjective { Target, Work };
+
+// A source guard must use the exact slot order that was costed, even for
+// repeated operands. The selected tree and the original are both executable.
+struct ProductAssessment {
+    semantics::Id term;
+    semantics::SourceSpan location;
+    std::vector<semantics::Id> operands;
+    std::vector<std::vector<std::int64_t>> shapes;
+    std::vector<compiler::Edge> original;
+    ProductChoice choice;
+};
+
+// Separate per-query evidence keeps the published policy, product study,
+// and tensor function value types independent of reporting requirements.
+struct ChainQuery {
+    ChainObjective objective{ChainObjective::Target};
+    std::vector<std::vector<ProductAssessment>> functions;
 };
 
 // Price the complete product forest before committing to any edit, including

@@ -23,8 +23,15 @@ trailing_axis(const RefinedType& facts, std::size_t offset) {
 }
 
 Number
-width(const RefinedType& facts) {
-    return trailing_axis(facts, 1);
+width(const RefinedType& facts, std::size_t axes) {
+    std::int64_t span = 1;
+    for (std::size_t i = 1; i <= axes; ++i) {
+        const auto axis = trailing_axis(facts, i);
+        if (!axis || *axis <= 0 || *axis > kernels::Guard::max_elements / span)
+            return {};
+        span *= *axis;
+    }
+    return span;
 }
 
 ShapeMatch
@@ -119,7 +126,7 @@ PortFacts::inspect(const DeviceSite& site, std::size_t port) const {
     if (site.packed && port == 0) {
         // Adjacent projections multiply the pitch but preserve the number
         // of rows. The logical panel's other facts do not describe the pack.
-        out.packed_rows = elements(out.invariant, true);
+        out.packed_rows = elements(out.invariant, site.kernel.program.family == KernelFamily::Gemm);
         out.invariant = {};
         out.invariant.contiguous = true;
         out.workload.contiguous = true;
@@ -177,18 +184,37 @@ reachable(const Context& ctx, const PortFacts& ports, const DeviceSite& site) {
             && (n == 0 || n >= program.input_count - program.affine_inputs())
             && row_shape(value, program.normalized_shape, n != 0) == ShapeMatch::Incompatible)
             return excluded("has axes incompatible with the normalized shape");
+        if (direct
+            && program.normalized_shape.empty()
+            && n >= program.input_count - program.affine_inputs()) {
+            // A direct site can fold the width, but two distinct suffixes
+            // with the same product are different affine contracts.
+            if ((value.rank && *value.rank != program.dynamic_axes)
+                || (value.type.shape && value.type.shape->size() != program.dynamic_axes))
+                return excluded("has the wrong rank for the normalized suffix");
+            const auto activation = ports.inspect(site, 0).workload;
+            for (std::size_t axis = 1; axis <= program.dynamic_axes; ++axis) {
+                const auto a = trailing_axis(activation, axis);
+                const auto b = trailing_axis(value, axis);
+                if (a && b && *a != *b)
+                    return excluded("does not match the activation's normalized suffix");
+            }
+        }
         if (n == 0) {
             if (value.rank && kernel.rank && value.rank != kernel.rank)
                 return excluded("has a different rank than the launch domain");
             if (site.guard.max_width && program.normalized_shape.empty()) {
-                if (value.rank == 0)
-                    return excluded("is scalar and requires no row reduction");
-                // One-block reductions require the whole row. A static
-                // program with a free trailing axis keeps the library's
-                // general reduction instead of truncating a wide input.
-                if (direct && !kernel.width && !width(value) && !width(facts.invariant))
+                if (value.rank && *value.rank < program.dynamic_axes)
+                    return excluded("has fewer dimensions than the normalized suffix");
+                // A portable one-pass row needs a fixed width in direct
+                // mode. A physical row table covers the streaming tail.
+                if (direct
+                    && program.vector_buckets.empty()
+                    && !kernel.width
+                    && !width(value, program.dynamic_axes)
+                    && !width(facts.invariant, program.dynamic_axes))
                     return excluded("requires a row width for static rendering");
-                if (const auto w = width(value);
+                if (const auto w = width(value, program.dynamic_axes);
                     w
                     && (*w > site.guard.max_width || (kernel.width && *w != Number(*kernel.width))))
                     return excluded("has a row width outside the launch domain");
@@ -210,7 +236,8 @@ select_tile(const DeviceSite& site, const Evidence& first, const Runtime& runtim
             return elements(facts, true);
         if (const auto flattened = site.kernel.program.width())
             return Number(*flattened);
-        return site.kernel.width ? Number(*site.kernel.width) : width(facts);
+        return site.kernel.width ? Number(*site.kernel.width)
+                                 : width(facts, site.kernel.program.dynamic_axes);
     };
 
     const auto fixed = site.packed ? first.packed_rows : size(first.invariant);
@@ -221,8 +248,11 @@ select_tile(const DeviceSite& site, const Evidence& first, const Runtime& runtim
     // one-shape contract still emits literal launch arguments.
     const bool row = site.guard.max_width != 0;
     const bool product = family == KernelFamily::Gemm;
+    const bool direct_table = product
+                                  ? runtime.triton || !site.kernel.program.matrix.buckets.empty()
+                                  : !site.kernel.program.vector_buckets.empty();
     const bool variable = runtime.direct
-                              ? runtime.triton && product && (runtime.phased || !preferred)
+                              ? direct_table && (runtime.phased || !preferred)
                               : runtime.adaptive || !preferred || row || product || site.rotary;
     const bool dynamic = !fixed && variable && site.guard.buckets.size() > 1;
     const auto limit = fixed ? fixed : preferred;
@@ -284,6 +314,32 @@ project(const Dims& output, const Dims& input, const Dims& strides) {
     return result;
 }
 
+// A direct kernel has no runtime admission fallback. A repeated middle
+// axis between two varying runs (e.g. [1,M,1,D] → [B,M,H,D]) cannot be
+// represented by a contiguous span. Keep those live stride coordinates.
+std::optional<InputMap>
+live_broadcast(const RefinedType& output, const RefinedType& input) {
+    if (!input.type.shape || input.type.shape->size() < 3)
+        return {};
+    const auto rank = input.type.shape->size();
+    bool varying = false, gap = false, separated = false;
+    InputMap map;
+    for (std::size_t axis = 1; axis <= rank; ++axis) {
+        const auto peer = trailing_axis(input, axis);
+        const auto full = trailing_axis(output, axis);
+        const bool repeat = peer == 1 || full == 1;
+        if (!repeat && gap)
+            separated = true;
+        if (varying && full != 1 && (!peer || peer == 1))
+            gap = true;
+        varying |= !repeat;
+        map.broadcast.push_back({std::size_t(full.value_or(0)), repeat});
+    }
+    if (!separated)
+        return {};
+    return map;
+}
+
 void
 layout(KernelCall& call) {
     const auto& site = call.site();
@@ -315,8 +371,10 @@ layout(KernelCall& call) {
                 index = InputMap{*dims, *strides};
             } else if (full && dims && (affine || !view)) {
                 index = project(*full, *dims, affine ? *strides : row_major(*dims));
+            } else if (broadcast && !product) {
+                index = live_broadcast(call.facts.front().workload, facts);
             }
-            if (index && !index->shape.empty()) {
+            if (index && (!index->shape.empty() || !index->broadcast.empty())) {
                 if (call.maps.empty())
                     call.maps.resize(call.count());
                 call.maps[n] = std::move(*index);
@@ -370,9 +428,9 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
         if (!fixed_width)
             fixed_width = site().kernel.width;
         if (!fixed_width)
-            fixed_width = width(facts.front().invariant);
-        if (!fixed_width && runtime.direct)
-            fixed_width = width(facts.front().workload);
+            fixed_width = width(facts.front().invariant, program.dynamic_axes);
+        if (!fixed_width && runtime.direct && !runtime.phased)
+            fixed_width = width(facts.front().workload, program.dynamic_axes);
     }
     if (program.family == KernelFamily::Gemm) {
         // The first SSA input denotes one logical panel even if several
@@ -393,6 +451,13 @@ KernelCall::KernelCall(const RegionLaunch& source, const PortFacts& ports, const
     if (library())
         return; // Torch accepts the factor shapes directly and owns layout adaptation.
     tile = select_tile(site(), facts.front(), runtime);
+    if (site().packed && program.family == KernelFamily::Pointwise) {
+        // The physical operand is one fresh contiguous projection, not
+        // the P logical panels in the semantic expression.
+        maps.emplace_back().packed_panels = program.input_count;
+        program.broadcast_inputs.clear();
+        return;
+    }
     if (!site().rotary && elements(type(0))) {
         std::erase_if(program.broadcast_inputs, [&](std::size_t n) {
             return type(0).type.shape == type(n).type.shape;
@@ -443,10 +508,13 @@ KernelCall::launcher(
         const std::optional<std::size_t> rank = shape ? std::optional{shape->size()} : std::nullopt;
         return kernels::emission::library_epilogue(program, key, mode, rank, product);
     }
+    const auto tiles = direct && tile.dynamic
+                           ? std::span<const kernels::LaunchBucket>(source.guard.buckets)
+                           : std::span<const kernels::LaunchBucket>{};
     if (source.rotary) {
         if (runtime.autograd && backend == kernels::Backend::Triton)
-            return kernels::emission::rotary_autograd_launcher(program, key, direct, rotary);
-        return kernels::emission::rotary_launcher(program, key, backend, direct, rotary);
+            return kernels::emission::rotary_autograd_launcher(program, key, direct, rotary, tiles);
+        return kernels::emission::rotary_launcher(program, key, backend, direct, rotary, tiles);
     }
     if (backend == kernels::Backend::Cuda)
         return kernels::emission::cuda_graph_launcher(
@@ -457,7 +525,8 @@ KernelCall::launcher(
             maps,
             output,
             product,
-            source.kernel.dynamic_epsilon()
+            source.kernel.dynamic_epsilon(),
+            tiles
         );
     if (runtime.autograd) {
         return kernels::emission::triton_autograd(
@@ -466,10 +535,11 @@ KernelCall::launcher(
             source.kernel.dynamic_epsilon(),
             direct ? kernels::emission::LaunchMode::Direct
                    : kernels::emission::LaunchMode::Prepared,
-            fixed_width
+            fixed_width,
+            tiles
         );
     }
-    const auto form = source.packed                                   ? TritonForm::PackedGemm
+    const auto form = source.packed && source.prelude                 ? TritonForm::PackedGemm
                       : source.kernel.dynamic_epsilon()               ? TritonForm::DynamicNorm
                       : program.family == kernels::KernelFamily::Gemm ? TritonForm::TiledGemm
                                                                       : TritonForm::Standard;
@@ -485,15 +555,14 @@ KernelCall::launcher(
         output,
         strided && !direct,
         product,
-        direct && tile.dynamic ? std::span<const kernels::LaunchBucket>(source.guard.buckets)
-                               : std::span<const kernels::LaunchBucket>{}
+        tiles
     );
 }
 
 bool
 KernelCall::broadcast() const {
     return !site().rotary && std::ranges::any_of(program.broadcast_inputs, [&](std::size_t n) {
-        return maps.empty() || maps.at(n).shape.empty();
+        return maps.empty() || (maps.at(n).shape.empty() && maps.at(n).broadcast.empty());
     });
 }
 

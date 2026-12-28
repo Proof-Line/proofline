@@ -6,17 +6,98 @@ import re
 from typing import Any
 
 from proofline.experiments.measurement.device import _gpu_devices_match
-from proofline.experiments.measurement.workload import (
-    _parse_bench_dtype_strict,
-)
 
-from .contracts import _BOUND_MODULE_IDENTITY_KINDS
+from .contracts import _BOUND_MODULE_IDENTITY_KINDS, benchmark_dtype_name
 from .records import (
     Binding,
     Environment,
     Record,
     Validation,
 )
+
+
+def semantic_differences(
+    report: Record, expected: Record, side: str, *, allow_legacy: bool = False
+) -> list[str]:
+    """Bind one semantic call to the protocol's validated runtime identity."""
+    run: Any = report.get(side)
+    if not isinstance(run, dict):
+        return [f"{side} semantic identity"]
+    env: Record = report["environment"]
+    wi: Record = report["workload_identity"]
+    fields: Record = {
+        "dtype": env["dtype_canonical"],
+        "eval_mode": env["eval_mode"],
+        "constraint_revision": report.get("constraint_revision"),
+        "label": report[f"label_{side}"],
+        "seed": env["seed"],
+        "input_shape_digest": wi["input_shape_digest"],
+        "input_layout_digest": wi["input_layout_digest"],
+    }
+    # Pre-migration pair reports carry the axes individually but lack a
+    # workload hash and the per-side copies of the runtime digests.
+    if allow_legacy and "workload_revision" not in run:
+        for key in ("input_shape_digest", "input_layout_digest"):
+            fields.pop(key)
+    differences: list[str] = [
+        key for key, value in fields.items() if run.get(key) != value
+    ]
+    for key in (
+        "semantic_revision",
+        "binding_revision",
+        "constraint_revision",
+        "workload_revision",
+        "batch_size",
+        "prompt_len",
+        "context_len",
+        "eval_mode",
+        "dtype",
+    ):
+        if allow_legacy and key == "workload_revision" and key not in run:
+            continue
+        if key == "constraint_revision" and key not in expected:
+            continue
+        value: Any = expected.get(key)
+        if (
+            value is None
+            or type(run.get(key)) is not type(value)
+            or run.get(key) != value
+        ):
+            differences.append(key)
+    return list(dict.fromkeys(differences))
+
+
+def _semantic_binding(
+    report: Record, plan: Record, identity: Binding
+) -> Binding | Validation:
+    """Semantic plans bind definitions rather than reconstructed Python objects."""
+    if plan.get("phase_scope") != "fwd":
+        return False, "UNMATCHED_WORKLOAD", "phase_scope_mismatch"
+    if not plan.get("constraint_revision"):
+        return False, "UNMATCHED_WORKLOAD", "missing_constraint_revision"
+    differences: list[str] = semantic_differences(report, plan, "baseline")
+    if differences:
+        return (
+            False,
+            "UNMATCHED_WORKLOAD",
+            "different baseline." + ", ".join(differences),
+        )
+    candidate: Record = {
+        key: plan["candidate_" + key]
+        for key in ("semantic_revision", "binding_revision", "workload_revision")
+        if "candidate_" + key in plan
+    }
+    if candidate:
+        if len(candidate) != 3:
+            return False, "UNMATCHED_WORKLOAD", "incomplete_candidate_semantic_identity"
+        differences = semantic_differences(report, {**plan, **candidate}, "candidate")
+        if differences:
+            return (
+                False,
+                "UNMATCHED_WORKLOAD",
+                "different candidate." + ", ".join(differences),
+            )
+    return Binding(identity.bound, identity.unbound_workload, not candidate)
 
 
 def binding(
@@ -37,8 +118,8 @@ def binding(
     baseline_only_bound = False
     if expected_dtype is not None:
         try:
-            _, canon_exp_dk = _parse_bench_dtype_strict(expected_dtype)
-        except Exception:
+            _, canon_exp_dk = benchmark_dtype_name(str(expected_dtype))
+        except ValueError:
             canon_exp_dk = str(expected_dtype).strip().lower()
         if canon_env_dk != canon_exp_dk:
             return False, "UNMATCHED_WORKLOAD", f"bench dtype {canon_env_dk!r} != plan dtype {canon_exp_dk!r}"
@@ -130,6 +211,10 @@ def binding(
     if expected_workload is not None:
         if not isinstance(expected_workload, dict):
             return False, "UNMATCHED_WORKLOAD", "invalid_expected_workload"
+        if "semantic_revision" in expected_workload and "schema" not in expected_workload:
+            return _semantic_binding(
+                bench_rep, expected_workload, Binding(internal_workload_bound, unbound_workload, True)
+            )
         if "schema" in expected_workload and expected_workload.get("schema") != "proofline.workload.v2":
             return (
                 False,

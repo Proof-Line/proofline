@@ -8,6 +8,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import torch
@@ -21,8 +22,10 @@ def _reject_nonfinite(tok: str) -> None:
     raise ValueError(f"Non-finite JSON constant not allowed: {tok!r}")
 
 
-def _strict_json_loads(raw: str) -> object:
-    return json.loads(raw, parse_constant=_reject_nonfinite)
+def _strict_json_loads(raw: str) -> dict[str, Any]:
+    result: object = json.loads(raw, parse_constant=_reject_nonfinite)
+    assert isinstance(result, dict)
+    return result
 
 
 def _read_pyproject_version() -> str:
@@ -120,6 +123,7 @@ def test_version_validation_backcompat_and_mlp_joint_backward() -> None:
     assert tuple(int(x) for x in pkg_ver.split(".")[:2]) >= (1, 9)
     assert proofline.__version__ == pkg_ver
     r_init = handle_mcp_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    assert r_init is not None
     assert r_init["result"]["serverInfo"]["version"] == pkg_ver
 
     for bad_pol in ("invalid", "", "STORE_ALL", None):
@@ -717,13 +721,17 @@ def test_round1_autodiff_remat_gemm_halo_and_roofline_regressions() -> None:
 
     bp_sdw = plan_fusion_blueprint(_StridedDW(), (1, 8, 64, 64), "rtx5090_measured", dtype="bf16", eval_mode=False, include_backward=True)
     sdw_dx = next(bk for bk in bp_sdw["backward_kernels"] if bk["bwd_role"] == "dx")
-    assert sdw_dx["tile_config"]["IN_TILE_H"] == 17 and sdw_dx["tile_config"]["IN_TILE_W"] == 17
+    # A stride-2, 3x3 stencil needs ceil((dX + 2) / 2) output-gradient
+    # cells per axis, clipped to dY. The optimal dX tile is target-dependent.
+    sdw_tile = sdw_dx["tile_config"]
+    for axis in ("H", "W"):
+        assert sdw_tile[f"IN_TILE_{axis}"] == min(32, (sdw_tile[f"BLOCK_{axis}"] + 3) // 2)
     assert any(inp.startswith("W (") for inp in sdw_dx["inputs"])
 
     class _LN2D(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.ln = nn.LayerNorm((8, 8))
+            self.ln = nn.LayerNorm(torch.Size([8, 8]))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             return self.ln(x)

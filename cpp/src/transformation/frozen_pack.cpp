@@ -177,14 +177,25 @@ cost(
         const auto [m, k] = *activation;
         std::vector<std::size_t> widths;
         widths.reserve(calls.size());
+        std::vector<unsigned char> biased;
         for (const auto& use : calls) {
             const auto y = matrix(*use.term, actuals);
             if (!y || y->rows != m)
                 return {};
             widths.push_back(y->cols);
+            biased.push_back(use.ports.bias.has_value());
         }
-        const auto quote =
-            machine::price_projections(target, m, k, widths, bias, copies, concatenated);
+        const auto quote = machine::price_projections(
+            target,
+            m,
+            k,
+            widths,
+            bias,
+            copies,
+            concatenated,
+            analysis.settings.dtype,
+            biased
+        );
         if (!quote)
             return {};
         return Estimate{quote->baseline, quote->packed};

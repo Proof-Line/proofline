@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import ast
 import math
+import sys
+from collections.abc import Callable
 from typing import TYPE_CHECKING, TypeVar
+
+from proofline._native import codegen
 
 from .contract import Instruction, Kernel
 
@@ -96,7 +100,13 @@ def _param(
 
 
 class _Expression:
-    def __init__(self, names: dict[str, str], model: nn.Module | None) -> None:
+    def __init__(
+        self,
+        names: dict[str, str],
+        model: nn.Module | None,
+        sample: Callable[[str], tuple[int, ...]] | None,
+    ) -> None:
+        self.sample: Callable[[str], tuple[int, ...]] | None = sample
         self.names: dict[str, str] = names
         self.model: nn.Module | None = model
         self.inputs: list[str] = []
@@ -120,6 +130,7 @@ class _Expression:
                 "softmax",
                 "linear",
                 "rms_norm",
+                "layer_norm",
                 "tanh",
                 "sigmoid",
             }:
@@ -133,6 +144,10 @@ class _Expression:
                 and self.model is not None
             ):
                 return path, node.args, kwargs
+            # Normalization is a torch function, not a tensor method.
+            # An unrelated object's method can implement another contract.
+            if node.func.attr in {"layer_norm", "rms_norm"}:
+                raise _OutsideRegion
             return node.func.attr, [node.func.value, *node.args], kwargs
         raise _OutsideRegion
 
@@ -201,15 +216,7 @@ class _Expression:
         return -1
 
     def _module(self, name: str, kind: type[_Module]) -> _Module:
-        torch_name: str | None = next(
-            (k for k, v in self.names.items() if v == "torch"), None
-        )
-        if (
-            self.model is None
-            or self.inputs
-            or name.count(".") != 1
-            or torch_name is None
-        ):
+        if self.model is None or self.inputs or name.count(".") != 1:
             raise _OutsideRegion
         from ._dispatch import _pl_member
 
@@ -219,7 +226,7 @@ class _Expression:
         # The same class may have different hooks and submodules by the time
         # an emitted artifact is instantiated. Probe registries, not getattr.
         self.guards.append(
-            f"_runtime._pl_plain(_runtime._pl_member(self, {name[5:]!r}), {torch_name}.nn.{kind.__name__})"
+            f"_runtime._pl_plain(_runtime._pl_member(self, {name[5:]!r}), _runtime._pl_torch.nn.{kind.__name__})"
         )
         return layer
 
@@ -392,80 +399,193 @@ class _Expression:
                 raise _OutsideRegion
         return core.left, epsilon, weight
 
-    def _rms_call(
-        self, op: str, args: list[ast.expr], kw: dict[str, ast.expr]
-    ) -> Kernel:
-        # A declared normalized_shape is part of the call contract. Preserve
-        # PyTorch's shape error (or multi-axis behavior) outside this width.
-        if not args or not isinstance(args[0], ast.Name):
+    def _row_prefix(self, node: ast.expr) -> None:
+        self._visit(node)
+        if not self.inputs or self.product is not None:
             raise _OutsideRegion
-        x: ast.Name = args[0]
-        width: int | None = None
-        epsilon: float | None = None
-        weighted: bool = False
-        if op.startswith("self.") and len(args) == 1 and not kw:
-            from torch import nn
 
-            if not hasattr(nn, "RMSNorm"):
-                raise _OutsideRegion
-            module: nn.RMSNorm = self._module(op, nn.RMSNorm)
-            if len(module.normalized_shape) != 1:
-                raise _OutsideRegion
-            width = module.normalized_shape[0]
-            epsilon = module.eps
-            if epsilon is not None and (
-                type(epsilon) not in (float, int) or not math.isfinite(epsilon)
+    def _suffix(self, dims: ast.expr, data_inputs: int) -> tuple[tuple[int, ...], int]:
+        """A literal fixes the suffix; a shape read fixes only its rank."""
+        owner: str = next(
+            (
+                name
+                for name in self.inputs[:data_inputs]
+                if not name.startswith("self.")
+            ),
+            "",
+        )
+        axes: int
+        if isinstance(dims, (ast.List, ast.Tuple)) and dims.elts:
+            literal: tuple[int, ...] = tuple(
+                d.value
+                for d in dims.elts
+                if isinstance(d, ast.Constant) and type(d.value) is int
+            )
+            if len(literal) == len(dims.elts):
+                return literal, 1
+            axes = len(dims.elts)
+            for i, d in enumerate(dims.elts, -axes):
+                if ast.unparse(d) not in {f"{owner}.shape[{i}]", f"{owner}.size({i})"}:
+                    raise _OutsideRegion
+        elif (
+            isinstance(dims, ast.Subscript)
+            and isinstance(dims.slice, ast.Slice)
+            and ast.unparse(dims.value) in {f"{owner}.shape", f"{owner}.size()"}
+            and dims.slice.lower
+            and dims.slice.upper is None
+            and dims.slice.step is None
+        ):
+            start: ast.expr = dims.slice.lower
+            if not (
+                isinstance(start, ast.UnaryOp)
+                and isinstance(start.op, ast.USub)
+                and isinstance(start.operand, ast.Constant)
+                and type(start.operand.value) is int
+                and start.operand.value > 0
             ):
                 raise _OutsideRegion
-            weighted = module.weight is not None
+            axes = start.operand.value
+        else:
+            # When the suffix comes from an affine operand, the dispatch
+            # guard checks every live axis against the data tensor. A
+            # sample supplies rank only; the operand can change extents.
+            source: str = ast.unparse(dims)
+            for operand in self.inputs[data_inputs:]:
+                if source in {f"{operand}.shape", f"{operand}.size()"} and self.sample:
+                    axes = len(self.sample(operand))
+                    break
+            else:
+                raise _OutsideRegion
+        if not 0 < axes <= sys.maxsize:
+            raise _OutsideRegion
+        return (), axes
+
+    def _normalization(
+        self, op: str, args: list[ast.expr], kw: dict[str, ast.expr]
+    ) -> Kernel:
+        x: ast.expr = _param(args, kw, 0, "input")
+        shape: tuple[int, ...]
+        dynamic_axes: int = 1
+        epsilon: float | None
+        layer: bool
+        scale: bool
+        shift: bool
+        if op.startswith("self.") and len(args) <= 1 and not set(kw) - {"input"}:
+            from torch import nn
+
+            module: nn.LayerNorm | nn.RMSNorm
+            try:
+                module = self._module(op, nn.LayerNorm)
+                layer = True
+            except _OutsideRegion:
+                if not hasattr(nn, "RMSNorm"):
+                    raise
+                module = self._module(op, nn.RMSNorm)
+                layer = False
+            if type(module.normalized_shape) not in (tuple, list):
+                raise _OutsideRegion
+            shape = tuple(module.normalized_shape)
+            epsilon = module.eps
+            if (
+                not shape
+                or any(type(d) is not int for d in shape)
+                or epsilon is not None
+                and type(epsilon) not in (float, int)
+            ):
+                raise _OutsideRegion
+            self._row_prefix(x)
+            scale = module.weight is not None
+            shift = layer and module.bias is not None
             self.guards.extend(
-                (
-                    f"{op}.normalized_shape == ({width},)",
-                    f"{op}.eps == {epsilon!r}",
-                    f"({op}.weight is {'not ' if weighted else ''}None)",
-                )
+                (f"{op}.normalized_shape == {shape!r}", f"{op}.eps == {epsilon!r}")
             )
-            self._operand(x)
-            if weighted:
-                self._input(f"{op}.weight")
-        elif (
-            op == "rms_norm"
-            and len(args) <= 4
-            and not set(kw) - {"normalized_shape", "weight", "eps"}
-        ):
-            dims: ast.expr = _param(args, kw, 1, "normalized_shape")
-            if not isinstance(dims, (ast.List, ast.Tuple)) or len(dims.elts) != 1:
+            for name, enabled in (("weight", scale), ("bias", shift)):
+                if name == "bias" and not layer:
+                    continue
+                tag: str = f"{op}.{name}"
+                self.guards.append(f"({tag} is {'not ' if enabled else ''}None)")
+                if enabled:
+                    self._input(tag)
+        elif op in {"rms_norm", "layer_norm"}:
+            layer = op == "layer_norm"
+            fields: tuple[str, ...] = (
+                ("input", "normalized_shape", "weight", "bias", "eps")
+                if layer
+                else ("input", "normalized_shape", "weight", "eps")
+            )
+            if len(args) > len(fields) or set(kw).difference(fields):
                 raise _OutsideRegion
-            dim: ast.expr = dims.elts[0]
-            if isinstance(dim, ast.Constant) and type(dim.value) is int:
-                width = dim.value
-            elif ast.unparse(dim) != f"{x.id}.shape[-1]":
-                raise _OutsideRegion
-            self._operand(x)
-            if len(args) > 2 or "weight" in kw:
-                weight: ast.expr = _param(args, kw, 2, "weight")
-                if not (isinstance(weight, ast.Constant) and weight.value is None):
-                    if self._operand(weight) != -2:
-                        raise _OutsideRegion
-                    weighted = True
-            if len(args) > 3 or "eps" in kw:
-                eps: ast.expr = _param(args, kw, 3, "eps")
-                if not (isinstance(eps, ast.Constant) and eps.value is None):
-                    epsilon = _literal(eps)
-                    if epsilon is None:
-                        raise _OutsideRegion
+            self._row_prefix(x)
+            data_inputs: int = len(self.inputs)
+
+            def optional(name: str) -> ast.expr | None:
+                index: int = fields.index(name)
+                return (
+                    _param(args, kw, index, name)
+                    if len(args) > index or name in kw
+                    else None
+                )
+
+            def affine(name: str) -> bool:
+                operand: ast.expr | None = optional(name)
+                if (
+                    operand is None
+                    or isinstance(operand, ast.Constant)
+                    and operand.value is None
+                ):
+                    return False
+                slot: int = len(self.inputs)
+                if self._operand(operand) != -1 - slot:
+                    raise _OutsideRegion
+                return True
+
+            scale = affine("weight")
+            shift = layer and affine("bias")
+            shape, dynamic_axes = self._suffix(
+                _param(args, kw, 1, "normalized_shape"), data_inputs
+            )
+            eps: ast.expr | None = optional("eps")
+            epsilon = 1e-5 if layer else None
+            if eps is not None and (
+                layer or not isinstance(eps, ast.Constant) or eps.value is not None
+            ):
+                epsilon = _literal(eps)
+                if epsilon is None:
+                    raise _OutsideRegion
         else:
             raise _OutsideRegion
-        if width is not None:
-            self.guards.append(f"{x.id}.shape[-1:] == ({width},)")
-        return Kernel("rmsnorm", tuple(self.inputs), (), epsilon=epsilon, bias=weighted)
+        if shape and (
+            any(type(d) is not int or d <= 0 for d in shape)
+            or math.prod(shape) > codegen.MAX_ELEMENTS
+        ):
+            raise _OutsideRegion
+        if epsilon is None:
+            if layer:
+                raise _OutsideRegion
+            from ._dispatch import _RMS_OPMATH
+
+            # The legacy launcher default uses the storage dtype.
+            # Modern torch computes the default in the accumulation type.
+            if _RMS_OPMATH:
+                epsilon = 2.0**-23
+            self.guards.append(f"_runtime._RMS_OPMATH is {_RMS_OPMATH}")
+        elif not (0 <= epsilon <= 3.402823466e38):
+            raise _OutsideRegion
+        return Kernel(
+            "layernorm" if layer else "rmsnorm",
+            tuple(self.inputs),
+            self._program(),
+            epsilon=epsilon,
+            normalized_shape=shape,
+            dynamic_axes=dynamic_axes,
+            weight=layer and scale,
+            bias=shift if layer else scale,
+        )
 
     def reduction(self, node: ast.expr) -> Kernel:
         if isinstance(node, ast.BinOp):
             x, epsilon, weight = self._rms(node)
-            self._visit(x)
-            if not self.inputs or self.product is not None:
-                raise _OutsideRegion
+            self._row_prefix(x)
             if weight is not None:
                 slot: int = len(self.inputs)
                 if self._operand(weight) != -1 - slot:
@@ -479,14 +599,12 @@ class _Expression:
             )
         op, args, kw = self._call(node)
         if op != "softmax":
-            return self._rms_call(op, args, kw)
-        if not args or len(args) > 2 or set(kw) - {"dim"}:
+            return self._normalization(op, args, kw)
+        if len(args) > 2 or set(kw) - {"input", "dim"}:
             raise _OutsideRegion
-        if _literal(_param(args, kw, 1, "dim")) != -1:
+        if ast.unparse(_param(args, kw, 1, "dim")) != "-1":
             raise _OutsideRegion
-        self._visit(args[0])
-        if not self.inputs or self.product is not None:
-            raise _OutsideRegion
+        self._row_prefix(_param(args, kw, 0, "input"))
         return Kernel("softmax", tuple(self.inputs), self._program())
 
     def expression(self, node: ast.expr) -> Kernel:
@@ -505,10 +623,13 @@ class _Expression:
 
 
 def translate(
-    node: ast.expr, names: dict[str, str], model: nn.Module | None
+    node: ast.expr,
+    names: dict[str, str],
+    model: nn.Module | None,
+    sample: Callable[[str], tuple[int, ...]] | None = None,
 ) -> tuple[Kernel, str] | None:
     for builder in (_Expression.reduction, _Expression.expression):
-        emitter: _Expression = _Expression(names, model)
+        emitter: _Expression = _Expression(names, model, sample)
         try:
             return builder(emitter, node), " and ".join(emitter.guards)
         except _OutsideRegion:

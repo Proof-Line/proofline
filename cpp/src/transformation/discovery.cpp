@@ -154,7 +154,8 @@ public:
         const std::vector<std::string>& operands,
         const std::string& output,
         const std::unordered_map<char, double>& dimensions,
-        Machine rates
+        Machine rates,
+        std::span<const double> operand_bytes
     )
         : machine(rates) {
         if (operands.empty()
@@ -164,6 +165,8 @@ public:
             || !(rates.step_seconds >= 0)) {
             throw std::invalid_argument("Invalid contraction inputs or machine rates");
         }
+        if (!operand_bytes.empty() && operand_bytes.size() != operands.size())
+            throw std::invalid_argument("Expected one element width per contraction operand");
         for (const std::string& sub : operands) {
             Axes mask = 0;
             double volume = 1;
@@ -184,7 +187,11 @@ public:
                 volume *= dimensions.at(name);
             }
             // Read the entire operand even when extracting a diagonal.
-            inputs.push_back({mask, volume * machine.element_bytes, sub});
+            const double width =
+                operand_bytes.empty() ? machine.element_bytes : operand_bytes[inputs.size()];
+            if (!(width > 0 && std::isfinite(width)))
+                throw std::invalid_argument("Invalid contraction operand width");
+            inputs.push_back({mask, volume * width, sub});
         }
         for (char name : output) {
             if (bit(name) == 0 || (target.axes & bit(name)) != 0) {
@@ -223,7 +230,7 @@ public:
                     const Cost unary = cost(elements(original.axes), original.bytes + sub.bytes);
                     cell.optima.fill({unary, 0});
                 } else {
-                    sub.order = original.order;
+                    sub = original;
                 }
                 continue;
             }
@@ -341,7 +348,19 @@ contract(
     Machine machine,
     bool exact
 ) {
-    const Contractions problem(operands, output, dimensions, machine);
+    return contract_with_widths(operands, output, dimensions, machine, exact, {});
+}
+
+std::array<Path, 3>
+contract_with_widths(
+    const std::vector<std::string>& operands,
+    const std::string& output,
+    const std::unordered_map<char, double>& dimensions,
+    Machine machine,
+    bool exact,
+    std::span<const double> operand_bytes
+) {
+    const Contractions problem(operands, output, dimensions, machine, operand_bytes);
     Path baseline = problem.fold(std::nullopt);
     if (operands.size() <= 2) {
         return {baseline, baseline, baseline};

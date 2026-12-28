@@ -19,6 +19,7 @@ from proofline.experiments.measurement.aliases import (
 )
 from proofline.experiments.measurement.contracts import (
     _require_bool,
+    benchmark_dtype_name,
 )
 from proofline.experiments.measurement.copy_policy import (
     _EXACT_STD_DICT_CONTAINERS,
@@ -838,37 +839,16 @@ def _parse_bench_dtype_strict(dtype: Any) -> tuple[torch.dtype, str]:
     """Canonical strict parser for benchmark float dtypes; rejects None and non-float dtypes cleanly."""
     if dtype is None:
         raise ValueError("Unsupported benchmark dtype=None; specify one of fp32, bf16, fp16, fp64.")
-    _MAP: dict[Any, tuple[torch.dtype, str]] = {
-        torch.float32: (torch.float32, "fp32"),
-        torch.bfloat16: (torch.bfloat16, "bf16"),
-        torch.float16: (torch.float16, "fp16"),
-        torch.float64: (torch.float64, "fp64"),
-    }
     if isinstance(dtype, torch.dtype):
-        if dtype not in _MAP:
+        try:
+            _, key = benchmark_dtype_name(str(dtype))
+        except ValueError as exc:
             raise ValueError(
                 f"Unsupported torch.dtype={dtype!r} for benchmark; expected float32/bfloat16/float16/float64."
-            )
-        return _MAP[dtype]
-    if not isinstance(dtype, str) or not dtype.strip():
-        raise ValueError(f"Unsupported benchmark dtype={dtype!r}; expected fp32/bf16/fp16/fp64.")
-    s = dtype.strip().lower().removeprefix("torch.")
-    _STR_MAP: dict[str, tuple[torch.dtype, str]] = {
-        "fp32": (torch.float32, "fp32"),
-        "float32": (torch.float32, "fp32"),
-        "float": (torch.float32, "fp32"),
-        "bf16": (torch.bfloat16, "bf16"),
-        "bfloat16": (torch.bfloat16, "bf16"),
-        "fp16": (torch.float16, "fp16"),
-        "float16": (torch.float16, "fp16"),
-        "half": (torch.float16, "fp16"),
-        "fp64": (torch.float64, "fp64"),
-        "float64": (torch.float64, "fp64"),
-        "double": (torch.float64, "fp64"),
-    }
-    if s not in _STR_MAP:
-        raise ValueError(f"Unsupported benchmark dtype={dtype!r}; expected fp32/bf16/fp16/fp64.")
-    return _STR_MAP[s]
+            ) from exc
+        return dtype, key
+    name, key = benchmark_dtype_name(dtype)
+    return getattr(torch, name.removeprefix("torch.")), key
 
 
 def build_workload_identity(

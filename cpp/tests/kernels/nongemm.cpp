@@ -6,6 +6,20 @@
 int
 main() {
     using namespace proofline::nongemm;
+    // A partial second warp still allocates two warp slots. The 61-word
+    // row budget is raw (64 allocated), and only 7 whole SMEM quanta fit.
+    const proofline::occupancy::Limits
+        limits{32, 8, 4, 63, 255, 4096, 4096, 2, 256, 128, 96, 2048, 1023, true};
+    const Capacity row = capacity(limits, 63, 61, 28, 37, 16, 1.5);
+    assert(row.register_elements == (61 - 28) * 63);
+    assert(row.shared_elements == 522);
+    assert(capacity(limits, 63, 255, 28, 65, 16, 1.5).shared_elements == 0);
+    assert(capacity(limits, 64, 255, 28, 37, 16, 1.5).register_elements == 0);
+    assert(capacity(limits, 32, 255, 28, 37, 801, 1.5).register_elements == 0);
+    proofline::occupancy::Limits fractional = limits;
+    fractional.smem_per_cta = 41.5;
+    assert(capacity(fractional, 32, 61, 28, 37, 8.5, 1.1).shared_elements == 30);
+
     const Machine machine{100., 100., 100., 100., 0., 1.};
     const Overlap score = overlap(machine, {100., 300., 200., 200., 1., 1., 0.5});
     assert(score.scalar == 3. && score.tensor == 2. && score.seconds == 4.);

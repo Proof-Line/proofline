@@ -14,10 +14,6 @@ from proofline.experiments.measurement.contracts import (
     _OFFICIAL_BOOTSTRAP_SEED,
     _VALID_EVIDENCE_TIERS,
 )
-from proofline.experiments.measurement.workload import (
-    _module_structure_fingerprint,
-    _parse_bench_dtype_strict,
-)
 
 from .records import _finite_nonneg_num as _finite_nonneg_num
 from .records import _finite_num as _finite_num
@@ -82,7 +78,15 @@ def validate_bench_report(
     par = bench_rep.get("parity")
     wi = bench_rep.get("workload_identity")
     raw_s = bench_rep.get("raw_samples_us")
-    if not all(isinstance(x, dict) for x in (env, bu, cu, pc, par, wi, raw_s)):
+    if not (
+        isinstance(env, dict)
+        and isinstance(bu, dict)
+        and isinstance(cu, dict)
+        and isinstance(pc, dict)
+        and isinstance(par, dict)
+        and isinstance(wi, dict)
+        and isinstance(raw_s, dict)
+    ):
         return False, "UNMEASURED", "incomplete_bench_report_schema_or_missing_raw_samples"
 
     machine = environment(env, wi)
@@ -182,7 +186,39 @@ def attach_bench_to_plan(
 
     exp_wl = copy.deepcopy(out.get("workload_identity")) if isinstance(out.get("workload_identity"), dict) else None
     candidate_plan_conflict: str | None = None
-    if exp_wl is not None and expected_candidate is not None:
+    if (
+        exp_wl is not None
+        and expected_candidate is not None
+        and "semantic_revision" in exp_wl
+        and "schema" not in exp_wl
+    ):
+        from proofline.host.ir import SemanticInput
+
+        candidate: SemanticInput = SemanticInput.coerce(expected_candidate)
+        candidate_identity: dict[str, str] = {
+            "candidate_semantic_revision": candidate.revision,
+            "candidate_binding_revision": candidate.binding_revision,
+            "candidate_workload_revision": candidate.workload_revision(
+                batch_size=exp_wl["batch_size"],
+                prompt_len=exp_wl["prompt_len"],
+                context_len=exp_wl["context_len"],
+                dtype=exp_wl["dtype"],
+                eval_mode=exp_wl["eval_mode"],
+            ),
+        }
+        if any(
+            key in exp_wl and exp_wl[key] != value
+            for key, value in candidate_identity.items()
+        ):
+            candidate_plan_conflict = "expected_candidate_conflicts_with_semantic_plan"
+        else:
+            exp_wl.update(candidate_identity)
+    elif exp_wl is not None and expected_candidate is not None:
+        from proofline.experiments.measurement.workload import (
+            _module_structure_fingerprint,
+            _parse_bench_dtype_strict,
+        )
+
         _, dk_plan = _parse_bench_dtype_strict(out.get("dtype") or exp_wl.get("dtype_canonical") or "fp32")
         c_dig, c_cnt, c_kind = _module_structure_fingerprint(expected_candidate, dk_plan)
         c_cls = type(expected_candidate).__qualname__
@@ -291,6 +327,19 @@ def format_bench_report(rep: dict[str, Any]) -> str:
         f"  Candidate (↓): median={_fmt_us(c_med)} | mean={_fmt_us(c_mean)} | p95={_fmt_us(c.get('p95_us'))} | worst={_fmt_us(c.get('worst_us'))}",
         perf_line,
     ]
+    if rep.get("execution_scope") == "live_host":
+        for key in ("baseline", "candidate"):
+            side: dict[str, Any] = rep[key]
+            prediction: dict[str, Any] = side.get("prediction", {})
+            cost: str = (
+                _fmt_us(prediction["T_stage_fwd_us"])
+                if "T_stage_fwd_us" in prediction
+                else side.get("prediction_error", "unavailable")
+            )
+            lines.append(
+                f"  Modeled {key} on {rep['prediction_device']} ({side['requested_dtype']}): "
+                f"{cost} | live input: {side['materialization']} ({side['dtype']})"
+            )
     if par.get("checked"):
         sd = par.get("same_dtype") or {}
         f32 = par.get("fp32_reference") or {}

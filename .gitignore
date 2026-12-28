@@ -11,6 +11,7 @@ venv/
 .lake/
 tmp_*/
 .temp/
+/.team/
 .ruff_cache/
 proofline/_native*.so
 proofline/_native*.pyd

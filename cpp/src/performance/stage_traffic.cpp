@@ -93,12 +93,14 @@ struct Access {
 
 using AccessMap = std::unordered_map<StorageKey, Access>;
 
-} // namespace
-
-StageTraffic
-account_stages(std::span<const StageRead> reads, std::span<const StorageBytes> returned) {
+void
+accumulate(
+    StageTraffic& result,
+    std::span<ByteCount> parameter_reads,
+    std::span<const StageRead> reads,
+    std::span<const StorageBytes> returned
+) {
     const std::size_t size = returned.size();
-    StageTraffic result;
     result.reads.resize(size);
     result.traffic.resize(size);
     result.cache_hits.resize(size);
@@ -149,6 +151,8 @@ account_stages(std::span<const StageRead> reads, std::span<const StorageBytes> r
         for (const auto& entry : writes[i])
             traffic += entry.second;
         result.traffic[i] = traffic;
+        if (!parameter_reads.empty())
+            parameter_reads[i] = parameters;
         result.peak_activations = std::max(result.peak_activations, traffic - parameters);
     }
     for (const auto& [storage, observed] : history) {
@@ -164,6 +168,21 @@ account_stages(std::span<const StageRead> reads, std::span<const StorageBytes> r
             result.unique_parameters += pos->second;
         }
     }
+}
+} // namespace
+
+StageTraffic
+account_stages(std::span<const StageRead> reads, std::span<const StorageBytes> returned) {
+    StageTraffic result;
+    accumulate(result, {}, reads, returned);
+    return result;
+}
+
+StageBreakdown
+stage_breakdown(std::span<const StageRead> reads, std::span<const StorageBytes> returned) {
+    StageBreakdown result;
+    result.parameter_reads.resize(returned.size());
+    accumulate(result, result.parameter_reads, reads, returned);
     return result;
 }
 } // namespace proofline::performance

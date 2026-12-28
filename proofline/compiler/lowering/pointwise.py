@@ -5,28 +5,23 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from proofline._native.codegen import fx_pointwise_launch
+from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
-from proofline.compiler.lowering.types import _prod, _safe_ident
-from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU
+from proofline.compiler.lowering.types import _safe_ident
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _emit_pointwise_dag_kernel(
     group: Mapping[str, Any],
     kernel_id: str,
-    dev: GPU,
+    cap: ConstraintIR,
     prec: Mapping[str, Any],
 ) -> dict[str, Any]:
-    import torch.fx as fx
-
     shape = tuple(int(d) for d in group["shape"])
     last_dim = int(shape[-1]) if shape else 1
-    n_elem = _prod(shape) if shape else 1
-    block_size, num_warps = fx_pointwise_launch(n_elem)
+    block_size, num_warps = group["launch"]
     fast_sfu = bool(prec["fast_math_sfu"])
     eff_dtype = str(prec["dtype"])
-    cap = get_arch_capability(dev)
 
     ext_inputs: list[tuple[Any, str]] = list(group["ext_inputs"])
     out_nodes: list[Any] = list(group["out_nodes"])
@@ -56,7 +51,7 @@ def _emit_pointwise_dag_kernel(
     sig_out_ptrs = [f"out{i}_ptr" for i in range(len(out_nodes))]
 
     def _ref(arg: Any) -> str:
-        if isinstance(arg, fx.Node):
+        if arg in in_var_map:
             return in_var_map[arg]
         return repr(float(arg))
 
@@ -129,7 +124,7 @@ def _emit_pointwise_dag_kernel(
             f"    {kfn}[grid](",
             f"        {', '.join(call_in + call_out)},",
             "        n_elements,",
-            f"        LAST_DIM={last_dim}, BLOCK_SIZE={block_size}, num_warps={num_warps},",
+            f"        LAST_DIM={last_dim}, BLOCK_SIZE={block_size}, num_warps={num_warps}{_register_option(group.get('maxnreg'))},",
             "    )",
         ]
     )

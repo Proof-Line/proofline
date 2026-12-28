@@ -1,6 +1,11 @@
 from collections.abc import Sequence
+from typing import overload
 
-from .gemm_search import GemmPlanner
+from .constraints import ConstraintIR
+from .gemm_search import FxGemmPlanner, GemmPlanner
+from .occupancy import Limits
+
+MAX_ELEMENTS: int
 
 class KernelSpec:
     def __init__(
@@ -12,6 +17,7 @@ class KernelSpec:
         ops: Sequence[str],
         constants: Sequence[float] = (),
         normalized_shape: Sequence[int] = (),
+        dynamic_axes: int = 1,
     ) -> None: ...
     @property
     def family(self) -> str: ...
@@ -27,6 +33,8 @@ class KernelSpec:
     def constants(self) -> list[float]: ...
     @property
     def normalized_shape(self) -> list[int]: ...
+    @property
+    def dynamic_axes(self) -> int: ...
 
 class Guard:
     @property
@@ -47,6 +55,15 @@ class Guard:
     def buckets(self) -> list[tuple[int, int, int]]: ...
 
 def plan_kernel(spec: KernelSpec, shape: Sequence[int]) -> Guard: ...
+def fx_vector_launch(
+    target: ConstraintIR, family: str, extent: int, rows: int, requested: int | None = None
+) -> tuple[int, int, int, str]: ...
+def emitted_register_limit(limits: Limits, warps: int, requested: int | None, /) -> int: ...
+def fit_warps(limits: Limits, preferred: int, /) -> int: ...
+def fit_triton_row_warps(limits: Limits, preferred: int, /) -> int: ...
+def fx_target_restriction(
+    target: ConstraintIR, dtype: str, product: bool, tf32: bool, fp8_epilogue: bool, /
+) -> str: ...
 def fx_pointwise_launch(elements: int) -> tuple[int, int]: ...
 def fx_reduction_launch(width: int) -> tuple[int, int]: ...
 
@@ -63,6 +80,30 @@ class FxGemmLaunch:
     @property
     def stages(self) -> int: ...
 
+class FxGemmSchedule(FxGemmLaunch):
+    @property
+    def group_m(self) -> int: ...
+
+def fx_gemm_schedule(
+    planner: FxGemmPlanner,
+    m: int,
+    n: int,
+    k: int,
+    max_registers: int,
+    fp8_epilogue: bool,
+    /,
+) -> FxGemmSchedule: ...
+@overload
+def fx_gemm_launch(
+    planner: FxGemmPlanner,
+    m: int,
+    n: int,
+    k: int,
+    max_registers: int,
+    fp8_epilogue: bool,
+    /,
+) -> FxGemmLaunch: ...
+@overload
 def fx_gemm_launch(
     planner: GemmPlanner | None,
     m: int,

@@ -86,6 +86,11 @@ ClusterTraining::estimate(const Layout& l, const Step& s) const {
 
 TrainingEstimate
 ClusterTraining::analyze(Layout l) const {
+    return evaluate_layout(l, 0.);
+}
+
+TrainingEstimate
+ClusterTraining::evaluate_layout(Layout l, double vocabulary_delta) const {
     const fleet::Recovery r = checkpoint();
     Count width = 1;
     for (const Count degree : {l.tp, l.pp, l.cp}) {
@@ -133,22 +138,42 @@ ClusterTraining::analyze(Layout l) const {
                 + std::to_string(static_cast<Count>(model.experts))
             );
     }
-    return estimate(l, fleet::train(model, device, network, run, r, {&l, 1}).front());
+    return estimate(
+        l,
+        fleet::train_projected(model, device, network, run, r, {&l, 1}, vocabulary_delta).front()
+    );
 }
 
 std::pair<TrainingEstimate, std::vector<TrainingImpact>>
 ClusterTraining::analyze(Layout layout, const std::optional<TrainingChanges>& changes) const {
-    const TrainingEstimate result = analyze(layout);
-    return {result, changes ? compare_changes(result, *changes) : std::vector<TrainingImpact>{}};
+    return analyze_projected(layout, changes, 0.);
+}
+
+std::pair<TrainingEstimate, std::vector<TrainingImpact>>
+ClusterTraining::analyze_projected(
+    Layout layout,
+    const std::optional<TrainingChanges>& changes,
+    double vocabulary_delta
+) const {
+    const TrainingEstimate result = evaluate_layout(layout, vocabulary_delta);
+    return {
+        result,
+        changes ? compare_changes(result, *changes, vocabulary_delta)
+                : std::vector<TrainingImpact>{}
+    };
 }
 
 std::vector<TrainingImpact>
-ClusterTraining::compare_changes(const TrainingEstimate& base, const TrainingChanges& p) const {
+ClusterTraining::compare_changes(
+    const TrainingEstimate& base,
+    const TrainingChanges& p,
+    double vocabulary_delta
+) const {
     std::vector<TrainingImpact> impacts;
     const Layout& l = base.layout;
     const auto assess =
         [&](TrainingChange change, const ClusterTraining& scenario, const Layout& layout) {
-            const TrainingEstimate candidate = scenario.analyze(layout);
+            const TrainingEstimate candidate = scenario.evaluate_layout(layout, vocabulary_delta);
             const double ratio = round_scaled(candidate.step.goodput(), 10)
                                  / std::max(round_scaled(base.step.goodput(), 10), 1e-9);
             const double saved = round_scaled(base.usd_per_trillion, 100)
@@ -268,6 +293,16 @@ ClusterTraining::recommend(
     std::size_t limit,
     const TrainingChanges& changes
 ) const {
+    return recommend_projected(search, limit, changes, 0.);
+}
+
+TrainingRanking
+ClusterTraining::recommend_projected(
+    const TrainingSearch& search,
+    std::size_t limit,
+    const TrainingChanges& changes,
+    double vocabulary_delta
+) const {
     const fleet::Recovery recovery = checkpoint();
     TrainingRanking result;
     std::vector<Layout> pending;
@@ -276,8 +311,15 @@ ClusterTraining::recommend(
     using Score = std::pair<double, double>;
     std::vector<Score> scores;
     const auto flush = [&] {
-        const std::vector<Step> steps =
-            fleet::train(model, device, network, run, recovery, pending);
+        const std::vector<Step> steps = fleet::train_projected(
+            model,
+            device,
+            network,
+            run,
+            recovery,
+            pending,
+            vocabulary_delta
+        );
         result.evaluated += steps.size();
         for (std::size_t i = 0; i < steps.size(); ++i) {
             const Step& s = steps[i];
@@ -311,7 +353,7 @@ ClusterTraining::recommend(
     if (!pending.empty())
         flush();
     if (!result.top.empty())
-        result.impacts = compare_changes(result.top.front(), changes);
+        result.impacts = compare_changes(result.top.front(), changes, vocabulary_delta);
     return result;
 }
 } // namespace proofline::planning

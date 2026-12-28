@@ -25,3 +25,16 @@ proofline optimize 'torch.nn:Linear(128,64)' --input 32,128 \
 
 A schedule choice is a hypothesis. Confirm parity and obtain paired
 timings before attributing a speedup (`proofline skill bench`).
+
+## Optimize a saved entry
+
+Use the files from `proofline skill paired`:
+
+```sh
+proofline optimize --from ir model.json --entry Projection --input x=256,128:bf16 \
+  --constraints gpu.json --dtype bf16 --depth kernel --json
+```
+
+Keep the graph plan and emitted artifacts tied to the same entry and
+input shapes. For kernel bundles and source publication use the output
+options in `proofline skill compile`.

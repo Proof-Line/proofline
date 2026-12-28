@@ -75,6 +75,62 @@ and add `--objective memory`: 3.125% more arithmetic shrinks the intermediate
 from 8 KiB to 1 KiB. Use `--memory-budget 1KiB` instead to favor speed within
 that allowance.
 
+To [retarget a saved model](docs/constraint-ir.md), compile the physical
+environment separately. A preset, a TOML overlay and a measured device
+file all produce the same kind of **Constraint IR**. In this example,
+lowering the per-block limit from 227 to 16 KiB changes the fused
+Triton domain from 3,875 to 196 legal geometries. The selected K
+panel goes from 256 to 128 elements and the pipeline from three
+stages to one. The **Semantic IR** stays the same.
+
+```bash
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline --config examples/physical/target.toml constraints -o build/target.json
+proofline source optimize --from ir build/projection.json --constraints build/target.json \
+  --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
+  --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
+```
+
+Use [the same two files across engines](docs/dual-ir.md). From a worker
+with only these files and Proofline installed, bind a shape once and compare
+graph work, resource demand and the dimensions of one implementation:
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("build/target.json"), dtype="fp32")
+model = pl.SemanticInput(Path("build/projection.json"), entry="Projection",
+                         inputs=["x=256,1024:fp32", "weight=1024,64:fp32"])
+check = engine.check(model).payload()
+cost = engine.solve(model)
+tile = engine.schedule(model, family="gemm", region=0)
+assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic_revision"]
+print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
+```
+
+Existing calls use [the same engines](docs/architecture.md#one-execution-path-per-question).
+For a live PyTorch model, `captured = engine.capture(layer, inputs)`
+samples one path. Reuse `captured.semantic` for analysis, optimization and
+hardware comparison, or [send it to another worker](docs/dual-ir.md#keep-existing-calls-reuse-the-observation).
+
+Ask a narrower question about the matrix product alone. How many pipeline
+stages fit a `32 × 32 × 32` tile at four warps? The [schedule query](docs/scheduling.md)
+reports the allocation and work limits for that tile alongside the global
+winner. Replace `--constraints build/target.json` with `--gpu h100` to
+compare the original device.
+
+```bash
+proofline schedule gemm --constraints build/target.json \
+  --m 256 --n 64 --k 1024 --dtype fp32 --inspect 32 32 32 4 --top-k 1
+```
+
+Capacity and rate play different roles. For [RMSNorm on four wide rows](docs/non-gemm.md#separate-a-capacity-change-from-a-rate-change),
+changing just the bandwidth leaves 1,688 Triton schedules feasible and
+changes the preferred split from one to ten. Limiting each block to one
+warp leaves 627 schedules. [Compile the same model on both targets](docs/constraint-ir.md#compile-a-wide-row)
+to see which row chunks a fused kernel actually processes.
+
 - **Generation:** `--decode-steps 16` prices 16 new tokens after the prompt
   and implies inference. Compare [prefix replay and request-local K/V](docs/source-decode.md),
   including [CUDA graph replay](docs/decode-graph.md). Within one forward,
@@ -150,6 +206,7 @@ Actual output (exact MLA `kv_lora_rank=512+64` + 3 dense / 58 MoE layers):
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
+  Batch/replica=4446 | TTFT=17.86 ms | TPOT=29.125 ms
   Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (fleet $44.00/hr)
 
 [Serving Economics Ranking]
@@ -163,6 +220,15 @@ H200                    8    yes  colocated    63492.8       0.1190
   vLLM     : vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --max-num-seqs 4446 --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill --quantization fp8 --kv-cache-dtype fp8 --enable-expert-parallel
   SGLang   : python -m sglang.launch_server --model-path deepseek-v3 --tp 8 --context-length 4608 --mem-fraction-static 0.88 --chunked-prefill-size 8192 --quantization fp8 --kv-cache-dtype fp8_e5m2 --ep-size 8
   llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
+```
+
+Save [both IRs](docs/serving.md#fit-two-saved-images) to change the fleet, tariff or deadline independently:
+
+```sh
+proofline source compile --from llm llama3-8b -o build/fit-ir/model.json
+proofline constraints --gpu h100 -o build/fit-ir/h100.json
+proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
+  --hourly-usd 2.80 --tpot-slo-ms 10 --html build/fit-ir/report.html
 ```
 
 **2. Check traceable PyTorch modules, HuggingFace `config.json`, `.gguf`, or `.onnx`. Optimize a PyTorch module:**
@@ -258,23 +324,24 @@ print(round(report["W_GFLOP"], 1))
 
 ## Task Commands & Frontends
 
-Proofline provides 24 [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
+Proofline provides [task commands](docs/commands.md) and retains the legacy `--model` / `--llm` syntax:
 
 | Command | Purpose | Supported Targets |
 | --- | --- | --- |
 | `proofline config <show\|validate>` | Inspect an effective field and its origin, or check a complete configuration | TOML, JSON, current configuration |
+| `proofline constraints` | Inspect or save a [physical environment](docs/constraint-ir.md) for compilation and scheduling | Device selector, measured JSON, saved Constraint IR |
 | `proofline solve [program]` | Compile, sweep inputs and report the feasible Pareto frontier | [Resource programs](docs/program.md) |
 | `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | Extract model classes with locations, link definitions, analyze work, optimize tensor SSA and [export a project or patch](docs/source-deployment.md) | [Python files, named model specs, traces and saved IR](docs/source-ir.md) |
 | `proofline pareto` | Compare cost and error tradeoffs across precision recipes | [Operators and mixed precision](docs/precision.md) |
 | `proofline check <target>` | One-shot latency floor, VRAM, bottleneck, `--advise` (`--backward` for PyTorch), `--formal-z3`, `--html` | PyTorch `file.py:Class(k=v)`, HF `config.json`/dir/repo (`--online`), LLM preset, `.gguf`, `.onnx` |
-| `proofline fit <target>` | GPU sizing (`4xh200`), quant sweep, MoE offload, SLO Goodput, `$/1M tok`, PD split & launch commands | LLM preset, HF `config.json`/dir/repo |
+| `proofline fit <target>` | GPU sizing (`4xh200`), quant sweep, MoE offload, SLO Goodput, `$/1M tok`, PD split & launch commands | LLM preset, HF `config.json`/dir/repo, Semantic IR + Constraint IR |
 | `proofline diff <A> <B>` | Side-by-side model or hardware diff (`--gpu-b`), PR Markdown table, `--fail-on-regression PCT` | Any `check` target |
 | `proofline gap [target]` | Calibration scorecard (`--scorecard`), TorchInductor fusion diff (`--inductor-code`), Chrome trace attribution (`--from-trace`), and predicted-vs-measured reconciliation (`--ncu-csv`, `--sass`, `--inductor-cache`, `--ptxas-log`) | PyTorch model / profiler JSON / NCU CSV / SASS / Inductor cache |
 | `proofline plan <target>` | `--mode lora` (LoRA/QLoRA), `grpo` (RLVR post-training), `diffusion` (multi-step DiT/CFG), `train` (6-stage saturation), `parallel` (6D search), `fuse` (fusion blueprint, `--backward`) | PyTorch module, LLM preset, HF `config.json` |
 | `proofline cluster <numbers\|train\|recommend-train\|serve\|reconcile>` | 1k–10k+ GPU cluster latency hierarchy (`numbers`, Jeff-Dean-style AI-cluster ladder), 4-tier NVL72/Clos training with DualPipe/DeepEP/straggler/ETTR & Z3 (`train`, `recommend-train`), PD-disaggregated serving with KV transfer fabric, P99 G/G/c queuing & adaptive-depth batching (`serve`), and NCCL/Flight-Recorder/training/serving telemetry reconciliation (`reconcile`), all with `--html` | LLM presets, HF `config.json`, Kineto/NCCL JSON, Flight Recorder dumps, CSV/JSONL logs |
 | `proofline discover <egraph\|expr\|einsum\|semiring\|fx\|recurrence-fx>` | Algorithmic discovery & multi-level I/O bounds: DAG-aware Tensor E-Graph equality saturation for presets & arbitrary user expressions (`egraph`, `expr`) with FP16/BF16 condition-number gate, optimal Einsum contraction tree + exact rational Shearer/HBL multi-level I/O bounds, AI ceiling & runnable kernel synthesis (`einsum --out`), semiring associativity / Blelloch scan / Chunkwise SSD Dual (`semiring`), multi-consumer PyTorch FX lowering (`fx`), and automatic FX recurrence classification (`recurrence-fx`) | E-Graph presets, arbitrary tensor expressions, Einsum equations, recurrence specs, or traceable PyTorch `nn.Module` |
 | `proofline forge <launch\|scaffold\|iterate>` | Launch-aware executable kernel synthesizer & closed-loop refinement engine: prices 6 launch/dispatch regimes (eager Triton, C++ AOT, CUDA Graph, Hopper/Blackwell PDL, grouped single-launch, persistent megakernel), emits AST-verified Triton/CUDA scaffolds with solved tiles + launch wrappers, and maps PTX/`ptxas`/SASS/NCU/parity evidence to priority-ordered kernel mutations | `gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel` + PTX/SASS/NCU/bench evidence |
-| `proofline autoopt <plan\|init\|propose\|record\|harness\|status\|export>` | Assisted autonomous operator optimizer: chains algorithmic discovery, 4-gate zero-GPU pruning (AST, SMEM/reg occupancy, stability, Pareto), runnable L2-flushed paired benchmark + FP32 parity harness, online LOO residual calibration, evidence-driven Triton/CUDA kernel mutation (`ptxas`/SASS/NCU/parity), and 4-state stopping oracle | Operator families (`gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`), Einsum equations, E-Graph presets/exprs, or recurrences |
+| `proofline autoopt <plan\|init\|mutate\|propose\|next\|observe\|record\|harness\|status\|export>` | Assisted autonomous operator optimizer: chains algorithmic discovery, 4-gate zero-GPU pruning (AST, SMEM/reg occupancy, stability, Pareto), runnable L2-flushed paired benchmark + FP32 parity harness, online LOO residual calibration, evidence-driven Triton/CUDA kernel mutation (`ptxas`/SASS/NCU/parity), and 4-state stopping oracle | Operator families (`gemm`, `attention`, `reduction`, `moe`, `fused_mlp`, `recurrent_megakernel`), Einsum equations, E-Graph presets/exprs, or recurrences |
 | `proofline blueprint <target> --input SHAPE` | Zero-GPU heuristic multi-kernel fusion planner: 2D SRAM Halo tiles, Min-Cut L2 coarse edges, FlashAttention/FlashDecoding (`Br, Bc, split_kv, GQA`), Eval Static Cache (`Cached 2D FFT`), `--backward` joint Fwd+Bwd `dX`/`dW` separation & Checkmate rematerialization, `--html` interactive report, Mermaid & paired `torch.autograd.Function` prompt | Traceable PyTorch `nn.Module` (`file.py:Class`) |
 | `proofline compile <target> --output DIR` | [Editable PyTorch package and Git patch](docs/source-export.md), guarded Triton/CUDA variants, validation and benchmark scripts | Python file, module factory or @recipe |
 | `proofline optimize <target> --input SHAPE` | Multi-layer low-level GPU optimization planner (`--depth graph\|kernel\|warp\|instruction`): tensor stride/16B vectorization & 32B warp coalescing, 32-bank SMEM padding & CuTe XOR swizzle, competitive GEMM/1x1-Conv + Attention/Reduction schedules, inter-kernel boundary & persistent megakernel analyzer (`P0..P4`), register-cliff occupancy, `--html` visualizer, `--z3`, `--emit-triton`, plus `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` reconciliation | Traceable PyTorch `nn.Module` (`file.py:Class`) |

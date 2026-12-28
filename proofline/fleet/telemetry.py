@@ -571,6 +571,17 @@ def reconcile_cluster_evidence(
             }
         )
 
+    # Keep evidence bound to the scored prediction, even after the images
+    # or catalogs are gone. A ranked study's actionable prediction is its winner.
+    identity: dict[str, Any] = {
+        key: prediction[key]
+        for key in ("semantic_revision", "binding_revision", "constraint_revision", "system_revision", "semantic_kind")
+        if prediction is not None and key in prediction
+    }
+    if prediction and prediction.get("kind") == "cluster_training_recommend":
+        winner: Any = prediction.get("best")
+        if isinstance(winner, Mapping):
+            prediction = winner
     pred_kind = str((prediction or {}).get("kind", ""))
 
     # 1. NCCL / Kineto trace reconciliation
@@ -775,6 +786,7 @@ def reconcile_cluster_evidence(
     return _sanitize_json(
         {
             "kind": "cluster_reconcile",
+            **identity,
             "overall_status": overall,
             "tolerance_pct": tol,
             "checks": checks,

@@ -19,17 +19,17 @@ proofline compile examples/source_export.py:DynamicProjection \
 
 A generated helper beside the model contains the kernels, launchers, guard
 tables, reference dispatch and counters. PyTorch is required; the analyzer
-is a build-time dependency. On NVIDIA, `auto` chooses the Triton source
-backend. Other target vendors retain Python. Install a matching Triton or,
+is a build-time dependency. For generated code install a matching Triton or,
 for `--backend cuda`, the NVIDIA CUDA Python bindings (`cuda-bindings`) with
 NVRTC and the CUDA driver. CUDA source is embedded and compiled by NVRTC
 for the actual device. An unsupported input or missing backend routes to
 the original expression before launching. A launch failure propagates.
 
-The runtime can also replay Triton on CPU with `TRITON_INTERPRET=1` set
-**before importing Triton** and FP32, FP16 or BF16 inputs. Counters report
-`triton_interpreter`. This checks control flow and arithmetic; use a device
-run for timings and device-specific math intrinsics.
+To replay the live dispatcher on CPU, use FP32 inputs and a plan compiled
+for FP32. Set `TRITON_INTERPRET=1` **before importing Triton**. Counters
+report `triton_interpreter` for executed kernels. FP16 and BF16 inputs take
+the framework fallback in this dispatcher. Use a device run for timings
+and device-specific math intrinsics.
 
 The [Triton interpreter](https://github.com/triton-lang/triton/blob/v3.6.0/python/triton/runtime/interpreter.py)
 represents BF16 storage as arrays of unsigned 16-bit integers. The generated
@@ -62,6 +62,31 @@ comparing shape mixes, reset counters with
 launches and admission history. Stats belong to the emitted module, shared
 by its instances. No GPU synchronization is added to record hits.
 
+## Which provider runs a live region?
+
+`proofline compile`, `plan_source`, and `CapturedProgram.optimize` share one
+[live policy](../cpp/src/application/engine.cpp). The default `python`
+performs portable rewrites. With `--backend auto`, the compiler keeps
+framework matrix products, including `nn.Linear` with an activation. It
+also keeps standalone pointwise calls, softmax, LayerNorm and RMSNorm.
+A handwritten RMS expression keeps its original PyTorch operations on
+this path. A multi-operation pointwise region or a reduction with a fused
+input such as `softmax(x + y)` can still earn a generated Triton launch.
+
+For a library-covered operation, each positive-weight observation sharing
+a dispatch shape must supply paired `reference_us` and `kernel_us` to
+replace the framework on that key. The measured candidate must fit the
+target and win after setup and dispatch. Other shapes keep the framework,
+including unseen shapes under dynamic dispatch. An explicit `triton` or
+`cuda` request instead permits model-based specialization and generic
+buckets under the requested dispatch policy.
+
+Read `requested_backend` and `selected_provider` on automatic specialization
+decisions. `backend` names the prospective emitter. A `selected_provider`
+of `torch` means the original expression runs directly. See the [live policy
+examples](../tests/specialization/test_library_first.py). The [static source
+compiler](source-deployment.md) also recognizes whole named patterns.
+
 ## What is eligible?
 
 - **Exact** permits pure pointwise arithmetic including add, subtract,
@@ -75,7 +100,8 @@ by its instances. No GPU synchronization is added to record hits.
   and shift, and matrix products or linear projections with optional bias
   and epilogue. Matrix launchers accept `[..., K]` against one shared
   rank-two factor: `[K]` yields `[N]` and `[B, T, K]` yields `[B, T, N]`.
-  A single-block row specialization has a width bound; the manifest records it.
+  A target-bound row can span several chunks in the same thread block.
+  The manifest distinguishes logical width from physical chunk size.
 - **Numerical** also admits division and elementary functions, including
   SiLU, GELU, exponentials and trigonometric operations. Compare against
   the original implementation at the requested precision and workload.
@@ -141,11 +167,54 @@ local, single-result expressions and eligible adjacent single-use bindings.
 A plain contiguous operand can broadcast over leading or trailing axes, e.g.
 a learned `[1,C,1,1]` scale on NCHW. The dispatcher checks the actual
 layout before launch and uses the reference for a mismatched domain.
-Inputs must have a common supported device and dtype; empty tensors,
-unsupported strides, active autograd inputs, unsupported backend capability
-and hook-sensitive module calls preserve their reference behavior. This is
-a forward-kernel backend: training with gradients uses PyTorch autograd.
-A portable transform can still apply on that path.
+Inputs must have a common supported device and dtype. Empty tensors,
+unsupported strides, missing backend capabilities and hook-sensitive
+module calls preserve their reference behavior. In inference mode, an
+active gradient request uses the reference path. Training can emit
+Triton forward and analytical backward kernels for eligible pointwise,
+softmax, RMSNorm and LayerNorm regions with equal-shape data operands.
+Matrix products and broadcast prefixes retain their PyTorch backward.
+
+### Follow a logical row through dispatch
+
+For example, consider these residual LayerNorm calls:
+
+```python
+F.layer_norm(x + y, x.shape[-1:], w, b)
+F.layer_norm(x + y, (3, 8195), w, b)
+```
+
+With a contiguous input of shape `(1, 3, 8195)`, the first expression
+produces three rows of width 8195. Its last dimension is live: a later
+call can use width 17 and a matching pair of affine vectors. The second
+expression produces one row of width 24585 and checks both trailing
+axes individually. A shape read such as `x.shape[-2:]` keeps both
+trailing dimensions live. When the expression uses `w.shape`, the
+observed affine rank selects how many trailing axes to normalize;
+the dispatcher checks those axes against the current parameters.
+A change to the affine rank runs the original call. Each decision records
+the literal `normalized_shape` or the live suffix rank `dynamic_axes`.
+When RMSNorm omits `eps`, the live path respects the switch from
+[storage-type epsilon through PyTorch 2.6](https://github.com/pytorch/pytorch/blob/v2.6.0/aten/src/ATen/native/layer_norm.cpp#L266-L276)
+to [FP32 computation-type epsilon in PyTorch 2.7](https://github.com/pytorch/pytorch/blob/v2.7.0/aten/src/ATen/native/layer_norm.cpp#L278-L287)
+for FP16, BF16 and FP32. An artifact replayed on the other side of that
+version boundary uses its original call.
+
+A target-bound `schedule.buckets` entry covers logical widths through
+its inclusive `limit`. The chosen `block` is the physical chunk size;
+`warps` describes its team. At width ≤ block the entire row stays
+resident. Otherwise that team makes repeated passes over masked chunks,
+recomputing the fused prefix. The forward cost model charges these reads
+and arithmetic on each pass and reads affine operands on the output pass.
+Inspect `schedule.row` (or `schedule.rows` for several observed widths)
+for the chunk count, input passes, scratch bytes and modeled residency.
+The complete tensor must still fit the launcher's signed indexing domain.
+An unbound, portable kernel query retains its 8192-element resident table.
+
+The [live replay](../tests/specialization/test_streaming_rows.py)
+constrains a target to one warp per block, checks both generated launch
+tables, and compares wide and short Triton paths against PyTorch, including
+gradients and a module hook installed after export.
 
 ## Selecting variants
 
@@ -178,6 +247,50 @@ comparison. Use `"sites": {"14:19": {...}}` for overrides by one-based
 source line and zero-based character column. A shape is the region's
 leading operand, not necessarily the shape passed to the entire model.
 
+### Fit a launch to observed products
+
+The [live compiler](../cpp/src/application/engine.cpp) passes the workload
+and pinned [physical environment](hardware.md) to the launch planner before
+pricing a candidate. For `x @ weight`, an observation of `x=[2,16,128]` and
+`weight=[128,768]` means $M=32$, $K=128$, $N=768$. Capture also reads the
+logical output width from a transposed right operand or a registered
+`nn.Linear.weight` of shape `[768,128]`. These are workload observations;
+the launcher checks current operands each time it runs.
+
+For example, the following profile describes two widths behind **one**
+left-shape dispatch key. The planner accounts for both when choosing
+geometry and aggregating expected savings.
+
+```json
+{
+  "shapes": [
+    {"shape": [2,16,128], "output_columns": 768, "weight": 4},
+    {"shape": [2,16,128], "output_columns": 128, "weight": 1}
+  ]
+}
+```
+
+An explicit `output_columns` takes precedence over the captured width.
+For a left-only sample with unknown $N$ (zero in the C++ `Scenario`), the
+legacy portfolio estimate uses $N=K$; the launch domain receives an open
+width. Zero-weight samples and tensors outside the indexing domain do
+not drive launch geometry.
+
+In the decision's `schedule`, inspect `domain` for the candidate count,
+scope and per-block resource ceilings. Each `buckets` row has an inclusive
+`limit`, a `block` and a warp count. The lookup axis is total elements for
+pointwise work, reduction width for rows and $M$ for products. Triton GEMM
+also records the shared output tile width (`columns`), reduction panel
+(`depth`) and pipeline depth (`stages`) when fixed across buckets.
+Compare this table with the selected `variants` and execution counters:
+a physical schedule can fit and still lose to the reference on latency.
+In particular, the [live selector](../cpp/src/transformation/specialization.cpp)
+keeps the incumbent matrix library for a bare product without timings.
+A direct `schedule gemm` study or an explicit `forge scaffold` request
+can explore the same dimensions independently of deployment.
+Identical sites under the same observations may reuse one fitted launcher;
+each site owns its admission history and counters.
+
 | Policy | On a profiled winner | On a new compatible shape |
 |---|---|---|
 | `aot` | Select static tile immediately | Use a preselected masked tile bucket |
@@ -199,7 +312,7 @@ The [native launch policy](../cpp/src/kernels/codegen.cpp) sizes the warp
 team **after** it knows the actual output tile. A warp processing an
 [`mma.m16n8k16` fragment](https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-fragment-mma-16816-float)
 has a 16×8 output. A 16×16 tile has two such fragments. The Triton
-launch table uses two warps for that tile and four for 32×32. FX launch
+launch table can therefore assign at most two warps to that tile. FX launch
 selection applies the same cap after resizing the output tile for FP8
 scale ownership. The CUDA emitter has a different layout: eight thread
 rows per tile, with each lane computing multiple outputs.

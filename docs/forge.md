@@ -5,6 +5,68 @@ The compiler lowers user policy to numeric problems. The same
 MCP and Python API. The C++ layer receives rates, costs, numeric search bounds
 and samples, never device names or Python callbacks.
 
+## Forge from saved images
+
+Use the [saved projection and physical image](scheduling.md#schedule-a-saved-call)
+to price a whole chain, specialize one starter, or lower a runnable entry.
+The original Python file can be removed after `source compile`.
+
+```sh
+proofline forge scaffold gemm --ir model.json --entry Projection --region 0 \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --out product.py
+proofline forge launch --ir model.json --entry Projection \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --json
+proofline forge iterate --ir model.json --entry Projection \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --measured-us 12 --json
+proofline forge fx-codegen --from ir model.json --entry Projection \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256 \
+  --constraints target.json --out projected.py --json
+```
+
+`launch` and `iterate` derive the chain length from visits and the execution
+floor by summing site rooflines. Each site charges the larger of tensor,
+scalar and transfer time. Repeated reads of shared weights each contribute
+traffic. Supply `--region` for one site, `--dtype` to reprice its storage and
+rates, `--kernels` for a different launch count, or explicit per-kernel
+`--exec-us` (launch) / chain `--floor-us` (iterate). The report records the
+model in `semantic_chain` alongside the timing source. `--measured-us`
+remains a separate observation.
+
+For MCP, use `proofline_forge` with `action` equal to `scaffold`, `launch`
+or `iterate` and the same inline `ir`, `constraints` and binding fields as
+`proofline_schedule`. With `action="fx_codegen"`, pass the inline entry as
+`target` and named `inputs` instead of a live factory and `input_shape`.
+Both emission actions support `out_path`. In Python, call
+`engine.forge(model, action="scaffold", family="gemm", region=0, batch_size=256)`
+or `engine.forge(model, action="fx_codegen", batch_size=256)`.
+
+A scaffold targets a kernel ABI. For example, a dense attention starter
+expects equal QK and V widths and zero dropout. An incompatible layout
+returns `status="unplaced"` with the reason and preserves any existing
+output file. Whole-entry lowering emits the state and input contract,
+and its CPU check uses seeded synthetic data when the source is detached.
+The report distinguishes that check from measurements on a real model.
+
+### What a live FX call contributes
+
+A live module supplies a traced graph, its state and sample tensors. A saved
+entry supplies an ordered tensor program and state slots. Both become the
+same [kernel program](../proofline/compiler/lowering/partition.py) before
+matching operations, assigning precision, finding fusion groups or choosing
+launches. A module attribute and an explicit weight tensor use the same dot
+geometry, but their launchers read the weight from different places.
+
+The live report identifies its FX graph by structure and records a separate
+binding revision for argument shapes, strides, dtypes and state signatures.
+Weights are runtime values: changing their contents can change observed
+parity or calibration while retaining the same graph identity. The saved
+report carries the linked program's original revision. Compare the resulting
+kernels by their dispatch geometry and workload, not by equating revisions
+from two different source dialects.
+
 ## Native launch application
 
 The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives
@@ -23,6 +85,198 @@ Initial replay preparation and steady-state launch are different costs.
 [CUDA Graphs](https://developer.nvidia.com/blog/getting-started-with-cuda-graphs/)
 amortize dispatch across a kernel sequence. The launch comparison estimates
 the repeated chain only; it excludes compilation, capture and data transfers.
+
+## What a generated launch represents
+
+A target is a [physical snapshot](architecture.md); a search policy and a
+lowering are query inputs. A GEMM report from `schedule` describes the model
+family by default. The ordinary Triton starter emits a data-parallel grid or
+a two-stage split reduction. It therefore searches the directly representable
+Triton family, with compiler-selected layout, actual pointer width and
+accumulator exchange. FX epilogues have one owner per output and use the
+data-parallel subset. A saved target can be passed directly to each API.
+These are explicit kernel-generation requests. In a plan that calls a
+matrix library, the library retains its own algorithm and dispatch.
+
+```bash
+proofline constraints --gpu h100 --output target.json
+proofline schedule gemm --constraints target.json --backend triton \
+  --m 1024 --n 4096 --k 4096 --inspect 64 128 32 8
+proofline forge scaffold gemm --constraints target.json --backend triton \
+  --m 1024 --n 4096 --k 4096 --out product.py
+```
+
+The [inspection interface](scheduling.md) explains the joint stage set at
+a chosen tile and team. It leaves ranking unchanged. The scaffold's
+`domain` records the lowering actually requested. Its `status` distinguishes:
+
+- `scheduled`: an admitted base schedule, generated code and launch estimate.
+- `unplaced`: a diagnostic including the exhausted resource or query
+  restriction. Code and launch estimates are null; the CLI preserves an
+  existing output file.
+- `override`: an explicit editable example. Read `estimate_scope`:
+  `base_schedule` prices the original schedule; `admitted_geometry` prices
+  the re-solved row trial. `override_in_domain` describes the membership
+  check when available. Timings are model outputs in both cases.
+
+An explicit `--max-regs` is a query restriction **and** a compiler limit on
+NVIDIA. An ordinary implicit estimator default (for example 128 for the module
+optimizer) only affects ranking and eligibility. The launch uses the smaller
+of the explicit request and the effective hardware grant for its team,
+after register allocation granularity and partitioning. For example, a
+request for 67 with 256-word allocation units and 32 lanes yields 64.
+The generated [Triton configuration](https://triton-lang.org/main/python-api/generated/triton.Config.html)
+then includes `maxnreg=64`. A CUDA starter uses
+[`__maxnreg__`](https://docs.nvidia.com/cuda/archive/12.8.2/cuda-c-programming-guide/index.html#maximum-number-of-registers-per-thread)
+instead of launch bounds; these qualifiers are mutually exclusive.
+A grant below the backend ABI floor yields a diagnostic before dispatch.
+
+For split factor S > 1 the [generated launcher](../proofline/compiler/forge/matmul.py)
+assigns K panels round-robin to S owners. Each owner writes its own FP32 plane;
+the second stage sums all planes. Workspace is
+`4 × S × batch × M × N` bytes. Each [Triton autotune trial](https://triton-lang.org/main/python-api/generated/triton.autotune.html)
+uses the same S and overwrites every plane. Nonlinear epilogues normally run
+on an unsplit grid. An explicit split edit applies the whole ordered epilogue
+after the sum. The column-bias launcher accepts a third input of shape `[N]`,
+`[...,N]` or `[...,1,N]`, including strided views. Repeated operations keep
+their order: `["relu", "bias", "relu", "bias"]` adds the offset twice,
+even on a three-way split.
+
+`--max-workspace-bytes` bounds the FP32 partials, independently of the
+input, output and shared-memory footprint. The planned shape runs one
+partial grid before the merge. If the launcher receives a larger output,
+it reuses one buffer across batch slices, then row or column rectangles as
+needed. Each rectangle keeps the same K partition. A shaped epilogue runs
+after all required partials have been combined. For example, the
+[live-shape test](../tests/compiler/test_forge_constraints.py) keeps all
+three planes inside 5,928 bytes while growing a two-sample batch to five
+and then exercising a row wider than the buffer.
+
+This is different from [Stream-K](https://arxiv.org/abs/2301.03598), which
+partitions the global stream of reduction steps rather than assigning a
+uniform number of owners to each output tile.
+
+### A portable CUDA product
+
+`proofline forge scaffold gemm --backend cuda` generates a runnable
+FP32, FP16 or BF16 kernel using explicit FP32 fused multiply-adds.
+`proofline schedule gemm --backend cuda` queries its geometry directly.
+For an output tile, the team cooperatively loads
+`(BM + BN) × BK × num_stages × sizeof(input)` bytes before a barrier,
+uses those operands, then reuses that storage. Rows of B are contiguous.
+Divisible tiles reuse both operands across a rectangular register tile;
+others use a flat mapping with masked stores. Aligned complete packets
+and guarded scalar copies share the same allocation. This follows the
+[CUDA shared-memory GEMM access pattern](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c-ab).
+
+Use `cuda.symbol`, `cuda.grid_blocks`, `cuda.threads` and
+`cuda.dynamic_shared_bytes` from the report. The generated signature
+accepts contiguous batched A, B and C plus M, N and K, with an additional
+bias pointer for a bias epilogue. See the [NVRTC and driver example](../tests/compiler/test_forge_cuda.py).
+Prices describe the geometry. The optional `PROOFLINE_CUTE_EXAMPLE`
+uses its own matrix-instruction schedule in `cuda.cute_example`.
+For packed formats the report labels the exercise `cute_skeleton`;
+non-product CUDA editing contracts are `family_skeleton`. In both cases
+`cuda.requires_device_body` is true. AutoOpt preserves these examples in
+`pruned_candidates` with reason `REQUIRES_DEVICE_BODY` and reserves trial
+slots for executable implementations. A portable FMA kernel can include
+a separate tutorial and still participate as a runnable candidate.
+
+### Execute a split row
+
+The [row solver](non-gemm.md#separate-a-capacity-change-from-a-rate-change)
+can use several CTAs for a wide row when there are few rows. Bind the
+same physical image to both commands:
+
+```sh
+proofline --config examples/physical_rows/low-bandwidth.toml constraints \
+  --gpu h100 -o build/slow.json
+proofline schedule reduction --constraints build/slow.json --lowering triton \
+  --op rmsnorm --rows 4 --hidden 16384 --dtype bf16 --top-k 1 --json
+proofline forge scaffold reduction --constraints build/slow.json --backend triton \
+  --op-kind rmsnorm --rows 4 --hidden 16384 --dtype bf16 --out build/rmsnorm.py --json
+```
+
+Here `split_row=10`. Each of 40 CTAs uses two warps and iterates over
+128 elements at a time. A two-element alignment gives nine cuts of
+1,640 elements and one of 1,624 per row. The first grid stores 40 FP32
+sums of squares in 160 bytes. In the next grid each output owner reads
+its row's ten sums and applies the same normalization to its own cut.
+Call `launch_proofline_reduction(x, w, eps)` from the saved module.
+The [emitter](../proofline/compiler/forge/reduction.py) handles strided
+inputs, shorter rows and tail shards. Extra rows can reuse the partial
+buffer in batches. The two grids execute in order on the launch stream.
+`launch_plan` separately compares host strategies for that dependency.
+
+Append `--max-workspace-bytes 64` to both commands to select four
+owners per row. The [row study](non-gemm.md#give-a-launch-a-workspace-budget)
+then contains 94 legal launches. A call with seven rows reuses the same
+64-byte statistics array in batches of four and three. The option
+`--max-workspace-bytes 0` selects a single grid and direct output.
+
+| Reduction | FP32 state per row and shard | Merge grid |
+|---|---|---|
+| RMSNorm; residual RMSNorm with RoPE | Sum of squares | One CTA per output shard |
+| LayerNorm | Mean and sum of squared deviations | One CTA per output shard |
+| Softmax | Maximum and rescaled denominator | One CTA per output shard |
+| Cross entropy | Maximum, rescaled denominator and target logit | One CTA per row |
+
+Centered statistics combine the population of each cut with its
+moments, preserving accuracy for rows with a large common offset. For
+exponential reductions the [online normalizer](https://arxiv.org/abs/1805.02867)
+rescales earlier terms when a later maximum increases. In the single-owner
+path one CTA performs the corresponding update locally. A recurrent step
+keeps that path (`lowering="streaming"`) to carry state in program order.
+The [execution tests](../tests/compiler/test_reduction_forge.py) exercise
+both paths, including a target index in a neighboring shard.
+
+To edit a trial, pass `config_overrides` to `synthesize_kernel_scaffold`.
+For example, `{"split_row": 3}` asks the planner to derive a compatible
+cut, tile and vector width for the selected team. A complete row trial
+binds `num_warps`, `split_row`, `chunk_hidden_dim`, `iteration_elements`
+and `vector_elems` together. Its `override_resources` identifies exact
+scratch and workspace bytes plus estimated registers per thread. The
+[portfolio](../tests/compiler/test_row_trials.py) consumes byte counts;
+`staged_smem_kb` is a rounded display value.
+
+## Replay a packed attention launch
+
+The [dense attention starter](../proofline/compiler/forge/attention.py) uses
+the [attention scheduler](non-gemm.md) with `backend="triton"`. Its two dots
+share a warp team. Each warp needs a distinct fragment in **both** QK and
+PV. A logical width of 96 therefore keeps 96 elements in the input and output
+tensors, but the emitter reserves a 128-element head tile. The physical
+pointer width governs that reservation even if a study changes traffic costs.
+The model-only query can additionally study asymmetric values, paged KV
+caches, mixed precision and latent attention.
+
+```bash
+proofline constraints --gpu a10g --output target.json
+proofline forge scaffold attention --constraints target.json --backend triton \
+  --dtype fp16 --batch 1 --heads 8 --kv-heads 1 --q-len 1 --kv-len 32769 \
+  --head-dim 64 --no-causal --max-regs 64 --out decode.py --json
+```
+
+With the shipped profile the first grid packs eight query heads over one KV
+head. Seven CTAs own 1,025 KV panels round-robin, at most 147 each. Each CTA
+writes normalized FP32 partials and a log-sum-exp per row. The second grid
+combines these with [log-sum-exp weighting](https://github.com/Dao-AILab/flash-attention/blob/main/hopper/flash_fwd_combine_kernel.h),
+one CTA per output head. The workspace holds `8 × 7 × (64 + 1) × 4 = 14,560`
+bytes. Both kernels receive the register cap. Import
+`launch_proofline_flash_attn(q, k, v)` from the generated module with inputs
+in batch, head, token, channel order.
+
+On causal workloads the mask aligns the final query with the final key.
+Empty shard prefixes take no workspace. For an unsplit paired schedule, a
+CTA processes a short and a long query block together, with one writer for
+an odd middle block. [Executable examples](../tests/compiler/test_attention_forge.py)
+compare strided inputs to a PyTorch reference using this alignment.
+
+For the example above, a 6,240-byte workspace fits three shards, while
+6,239 bytes fits two. With a live batch larger than the study, the launcher
+reuses the compact partial and log-sum-exp tensors across batch slices.
+When a single longer sequence exceeds the allowance, each query block
+processes its KV panels directly and stores the result in one grid.
 
 ## Override a host, backend and search domain
 
@@ -99,6 +353,17 @@ For alternative GEMM schedules the same allocation model prices occupancy
 before applying wave, pipeline and spill penalties. Neighbor trials reuse
 the selector with calibrated times.
 
+An empty domain applies to the specific emitter that produced it. With an
+SM90 profile limited to 1 KiB of shared memory per block and 64 registers
+per thread, the FP32 `64 × 64 × 128` dot has a first stage of 2,048 B.
+The CUDA scalar implementation can still use an `8 × 8` output, two warps
+and a strip of fifteen one-element panels for `(8 + 8) × 15 × 4 = 960` B.
+The [portfolio](../tests/compiler/test_operator_portfolio.py) returns the
+CUDA source and its launch record together with `unplaced_backends.triton`.
+Its model floor includes both kinds of executable offers when available.
+This only concerns explicit operator optimization; an ordinary model
+call through a matrix library keeps the library's dispatch.
+
 ## Ownership and measurement
 
 The Python API and command frontends read the same effective settings at each
@@ -129,7 +394,10 @@ The independent `fx_gpu` and `stack_gpu` preserve the historical target for
 FX lowering and host comparisons. For attention, an omitted KV-head count
 uses the `kv_heads` default, while an explicit Python `num_kv_heads=None`
 retains the solver's multi-head behavior. New sessions persist resolved
-family dimensions with their device and stopping criteria. Sessions created
+family dimensions, the selected solver and layout policies, launch assumptions,
+the complete physical snapshot and stopping criteria. Passing a saved
+`ConstraintIR` to `auto_optimize_operator` or `OperatorOptSession.create`
+preserves its formats, even on a host with different aliases. Sessions created
 before workload defaults were configurable recover omitted dimensions from the
 packaged defaults, so a change of project does not alter a saved workload.
 
@@ -139,10 +407,21 @@ packaged defaults, so a change of project does not alter a saved workload.
 - [Lowering](../proofline/compiler/lowering) translates FX patterns into typed
   requests and renders kernel and module source.
 - [Native tuning](../cpp/include/proofline/kernels/tuning.hpp) owns proposals,
-  promotion and the decision between median and four-factor calibration. Ladder
-  order controls neighboring proposals. The JSON checkpoint pins the tuning
-  catalog, including ladder values and solver parameters. Use the same launch
-  configuration when resuming. A standalone calibrator captures
+  promotion and the decision between median and four-factor calibration.
+  By default `tiles`, `attention_tiles`, `stages`, `warps`, `split_k` and `register_cliffs`
+  are `"derive"`. [Neighbors](../proofline/compiler/tuning/neighbors.py)
+  come from complete admitted schedules of the corresponding family,
+  keeping tile, reduction depth and team together. The explicit arrays in
+  the TOML example opt into ordered manual proposals. They are tuning
+  moves; use `catalogs.schedules` or `catalogs.nongemm` for restrictions
+  on the underlying solver. For a fixed team the register ladder inverts
+  each attainable number of resident CTAs. A fresh search that may change
+  teams uses the union of their grants. The requested cap, compiler limit
+  (`maxnreg`) and expected pressure (`regs_per_thread`) have distinct
+  fields. The JSON checkpoint pins the physical image, family workload
+  including expert routing, launch policy, layout and solver settings.
+  Older checkpoints retain their device records, trial identities and
+  saved tuning ladders. A standalone calibrator captures
   its bounds and convergence criteria at construction and persists them in
   `to_dict()`. C++ prices GEMM neighbors and fits
   `max(a·compute, b·DRAM + c·L2) + d·dispatch` by coordinate descent. Each
@@ -209,6 +488,14 @@ A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 
+For a bounded family study, include `max_workspace_bytes` in the operator
+specification. The allowance follows the session through discovery,
+feedback, merges and retries. A child trial can tighten that allowance.
+An executable proposal reports its own `workspace_bytes`, including the
+new compact layout of an edited attention tile. The eager reference is
+for calibration; executable neighbors start from an admitted geometry.
+See [session replay under conflicting settings](../tests/compiler/test_workspace_feedback.py).
+
 ```python
 from proofline import OperatorOptSession
 
@@ -260,9 +547,11 @@ prediction of measured speed.
 
 The single-block row specialization follows the [masked power-of-two
 tile](https://triton-lang.org/main/getting-started/tutorials/02-fused-softmax.html)
-pattern for widths through 8192; the older FX row emitter uses the same
-geometry through 4096 and handles larger widths in two passes. FX product
-emission reads the typed native GEMM winner directly. Its configured
-launch fallback, FP8 scale-column ownership and schedule are resolved before
-rendering. Repeated projections reuse immutable launches scoped to the
-configuration that supplied the ISA and search policy.
+pattern within the device's vector window. The [FX row emitter](../cpp/src/kernels/fx_vector.hpp)
+can stream across binary chunks when a full row would exceed the available
+register grant. FX product emission reads the typed native GEMM winner
+directly. Tile dimensions, team, pipeline, FP8 scale-column ownership and
+group height are resolved for each input type before rendering. Configure
+`fx_group_m` as an integer to pin the grouped traversal. Repeated projections
+reuse immutable launches scoped to the configuration that supplied the ISA
+and search policy.

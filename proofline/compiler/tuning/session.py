@@ -6,9 +6,10 @@ import dataclasses
 import json
 import os
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline import __version__
 from proofline._compat import publish_records
@@ -33,16 +34,71 @@ from proofline.compiler.tuning.observations import (
     frontier_report,
     key_fields,
 )
-from proofline.compiler.tuning.portfolio import auto_optimize_operator
+from proofline.compiler.tuning.portfolio import _portfolio
 from proofline.compiler.tuning.search import (
-    _resolve_gpu,
-    _resolve_gpu_from_state,
-    _resolve_spec,
     _safe_stability_dtype,
+    operator_target,
+    project_spec,
+    saved_target,
 )
-from proofline.config import effective_settings, use_config
+from proofline.compiler.tuning.semantic import (
+    TuningQuery,
+    identity,
+    tuning_query,
+    validate_replay,
+)
+from proofline.config import (
+    Configuration,
+    current_config,
+    effective_settings,
+    to_plain,
+    use_config,
+)
 from proofline.discovery.alg_discover import check_algebraic_stability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from proofline.host.ir import SemanticInput
+
+
+def _family_query(spec: Mapping[str, Any]) -> dict[str, Any]:
+    """Capture just the family policies that can produce follow-up trials."""
+    if str(spec.get("mode")).strip().lower() != "family":
+        return {}
+    family: str = str(spec["family"]).strip().lower()
+    solver: str = {"fused_mlp": "gemm", "recurrent_megakernel": "reduction"}.get(family, family)
+    config: Configuration = current_config()
+    key: str = f"{solver}_policy"
+    name: str = config.effective_settings("schedule")[key] or solver
+    catalog: str = "schedules" if solver == "gemm" else "nongemm"
+    names: list[str] = [name]
+    if solver == "reduction":
+        names.append(str(spec.get("op_kind", "rmsnorm")))
+    return {
+        "defaults": {
+            "schedule": {key: name},
+            "forge": {"max_regs": config.effective_settings("forge")["max_regs"]},
+        },
+        "catalogs": {
+            catalog: {item: to_plain(config.catalog(catalog)[item]) for item in names},
+            "layout": {"shared_memory": to_plain(config.catalog("layout")["shared_memory"])},
+            "launch_policy": {"default": to_plain(config.catalog("launch_policy")["default"])},
+        },
+    }
+
+
+@contextmanager
+def _trial_environment(state: Mapping[str, Any]) -> Iterator[TuningQuery]:
+    query: dict[str, Any] = state.get("family_query", {})
+    catalogs: dict[str, Any] = {
+        **query.get("catalogs", {}), "tuning": {"default": state["tuning_policy"]}
+    }
+    with use_config({**query, "catalogs": catalogs}):
+        with operator_target(saved_target(state)) as target:
+            # The persisted spec includes the selected geometry. Rebinding
+            # its original source here could change an in-flight trial.
+            yield TuningQuery.project(state["spec"], target, state["dtype"], attribution=identity(state))
 
 
 class OperatorOptSession:
@@ -56,10 +112,15 @@ class OperatorOptSession:
     def create(
         cls,
         state_path: str | Path,
-        spec: Mapping[str, Any],
-        gpu: str | GPU | None = None,
+        spec: Mapping[str, Any] | SemanticInput | Path,
+        gpu: str | GPU | ConstraintIR | None = None,
         *,
         dtype: str | None = None,
+        region: str | int | None = None,
+        family: str | None = None,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        context_len: int | None = None,
         target_efficiency: float | None = None,
         max_rounds: int | None = None,
         patience: int | None = None,
@@ -74,23 +135,18 @@ class OperatorOptSession:
     ) -> OperatorOptSession:
         options: dict[str, Any] = effective_settings("autoopt")
         gpu = options["gpu"] if gpu is None else gpu
-        dtype = options["dtype"] if dtype is None else dtype
         target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
         max_rounds = options["max_rounds"] if max_rounds is None else max_rounds
         patience = options["patience"] if patience is None else patience
         input_bound = options["input_bound"] if input_bound is None else input_bound
         outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
-        plan: dict[str, Any] = auto_optimize_operator(
-            spec,
-            gpu,
-            dtype=dtype,
-            target_efficiency=target_efficiency,
-            max_rel_error=max_rel_error,
-            min_sqnr_db=min_sqnr_db,
-            input_bound=input_bound,
-            outlier_ratio=outlier_ratio,
-        )
-        dev: GPU = _resolve_gpu(gpu)
+        with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
+            plan: dict[str, Any] = _portfolio(
+                query, target_efficiency=target_efficiency, max_rel_error=max_rel_error,
+                min_sqnr_db=min_sqnr_db, input_bound=input_bound, outlier_ratio=outlier_ratio,
+            )
+        dev: GPU = query.target.gpu
+        subject: SemanticInput | None = query.subject
         state: dict[str, Any] = {
             "session_id": uuid.uuid4().hex,
             "tuning_policy": dataclasses.asdict(TUNING["default"]),
@@ -98,7 +154,9 @@ class OperatorOptSession:
             "gpu": dev.name,
             "gpu_spec": str(gpu) if isinstance(gpu, str) else dev.name,
             "gpu_dict": dataclasses.asdict(dev),
-            "dtype": dtype,
+            "constraint_ir": query.target.constraints.to_dict(),
+            "family_query": _family_query(plan["spec"]),
+            "dtype": plan["dtype"],
             "spec": plan["spec"],
             "model_floor_us": plan["model_floor_us"],
             "baseline_wall_us": plan["baseline_wall_us"],
@@ -143,7 +201,10 @@ class OperatorOptSession:
                 "merge_pairs": [],
             },
             "bench_harness_code": plan["bench_harness_code"],
+            **({"unplaced_backends": plan["unplaced_backends"]} if plan.get("unplaced_backends") else {}),
         }
+        if subject is not None:
+            state.update(identity(plan), semantic_ir=subject.document, semantic_options=subject.options)
         sess: OperatorOptSession = cls(state_path, state)
         sess.save()
         return sess
@@ -161,7 +222,16 @@ class OperatorOptSession:
             or not isinstance(data.get("trials"), list)
         ):
             raise ValueError(f"Invalid AutoOpt session JSON: {str(p)!r}")  # noqa: TRY004 - legacy file format error
-        data["spec"] = _resolve_spec(data["spec"], legacy=True)
+        operation, controls = project_spec(data["spec"], legacy=True)
+        resolved: dict[str, Any] = {**controls, **operation.dimensions}
+        if resolved != data["spec"]:
+            # An in-flight worker signed the original sparse workload. Recover
+            # old defaults for planning without changing that worker's identity.
+            data.setdefault("trial_spec", data["spec"])
+            data["spec"] = resolved
+        if "semantic_ir" in data or "semantic_revision" in data:
+            with _trial_environment(data) as query:
+                validate_replay(data, query.target)
         return cls(p, data)
 
     def _commit(self, state: dict[str, Any]) -> None:
@@ -188,6 +258,11 @@ class OperatorOptSession:
             state["session_id"] = uuid.uuid4().hex
         if "tuning_policy" not in state:
             state["tuning_policy"] = dataclasses.asdict(TUNING["default"])
+        if "family_query" not in state:
+            state["family_query"] = _family_query(state["spec"])
+        if "constraint_ir" not in state:
+            with operator_target(saved_target(state)) as target:
+                state["constraint_ir"] = target.constraints.to_dict()
         return state
 
     def propose_next_batch(
@@ -217,14 +292,14 @@ class OperatorOptSession:
         pending: Pending = Pending(state)
         batch: tuning.Batch = pending.rank(size, preview)
         if explore_neighbors and batch.neighbor_slots:
-            with use_config({"catalogs": {"tuning": {"default": state["tuning_policy"]}}}):
+            with _trial_environment(state) as query:
                 slots_left: int = batch.neighbor_slots
                 if state.get("use_merge", False):
                     merge_budget: int = (
                         max(1, slots_left // 2) if slots_left > 1 else 1
                     )
                     merged: list[dict[str, Any]] = generate_merged_candidates(
-                        state, pending, merge_budget
+                        state, pending, merge_budget, query
                     )
                     if merged:
                         state["candidates"] = dict(state["candidates"])
@@ -238,7 +313,7 @@ class OperatorOptSession:
                         slots_left -= len(merged)
                 if slots_left > 0:
                     nbrs: list[dict[str, Any]] = generate_neighbors(
-                        state, pending, slots_left
+                        state, pending, slots_left, query
                     )
                     if nbrs:
                         state["candidates"] = dict(state["candidates"])
@@ -250,18 +325,23 @@ class OperatorOptSession:
                         added.extend(nbrs)
         if added:
             batch = pending.rank(size, preview)
-        if added or "session_id" not in self.state:
+        if added or state.keys() != self.state.keys():
             self._commit(state)
+        revision: str = state["constraint_ir"]["revision"]
         picked: list[dict[str, Any]] = [
             {
                 **state["candidates"][trial.key.candidate_id],
                 "calibrated_pred_us": trial.predicted_us,
+                **identity(state),
+                "constraint_revision": revision,
                 "trial_key": key_fields(trial.key),
             }
             for trial in batch.trials
         ]
         return {
             "kind": "operator_autoopt_proposal",
+            **identity(state),
+            "constraint_revision": revision,
             "round": state["round"],
             "stop_status": state["stop_status"],
             "calibration": state["calibration"],
@@ -313,6 +393,7 @@ class OperatorOptSession:
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
         return {
             "kind": "operator_autoopt_trial_result",
+            **identity(self.state),
             "trial": trial,
             "promoted": receipt["promoted"],
             "noisy_skip": receipt["noisy_skip"],
@@ -340,7 +421,7 @@ class OperatorOptSession:
         ):
             raise ValueError("observations must be a nonempty array")
         state: dict[str, Any] = self._checkpoint()
-        with use_config({"catalogs": {"tuning": {"default": state["tuning_policy"]}}}):
+        with _trial_environment(state) as query:
             snapshot: Snapshot = Snapshot(state)
             if legacy_id is not None:
                 observations = [
@@ -354,13 +435,18 @@ class OperatorOptSession:
                 for s in (state.get("heldout_shapes") or [])
                 if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
             )
+            for observation in observations:
+                if isinstance(observation, Mapping):
+                    for key, value in query.identity.items():
+                        if key in observation and observation[key] != value:
+                            raise ValueError(f"Observation {key} conflicts with the pinned operator")
             rows: list[Measurement] = [
                 Measurement.read(row, heldout_names=heldout_names) for row in observations
             ]
-            return self._commit_batch(state, snapshot, rows)
+            return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(
-        self, state: dict[str, Any], snapshot: Snapshot, rows: list[Measurement]
+        self, state: dict[str, Any], snapshot: Snapshot, rows: list[Measurement], query: TuningQuery
     ) -> dict[str, Any]:
         # Keep host-generated code out of the decision ledger. On retries
         # reuse the accepted evidence instead of regenerating a mutation.
@@ -379,11 +465,14 @@ class OperatorOptSession:
                     if not row.parity_passed:
                         evidence.setdefault("bench_report", {"verdict": "PARITY_FAILED"})
                     mutations[cid] = prepare_mutation(
-                        state["spec"],
+                        query,
                         state["candidates"][cid].get("config") or {},
-                        _resolve_gpu_from_state(state),
-                        dtype=state["dtype"],
-                        floor_us=state["model_floor_us"],
+                        # Row feedback derives the measured kernel chain's own
+                        # execution floor. The portfolio wall already includes dispatch.
+                        floor_us=(
+                            None if str(state["spec"].get("family")).strip().lower() == "reduction"
+                            else state["model_floor_us"]
+                        ),
                         measured_us=row.measured_us,
                         target_efficiency=state["target_efficiency"],
                         **evidence,
@@ -436,6 +525,7 @@ class OperatorOptSession:
             self._commit(state)
         return {
             "kind": "operator_autoopt_batch_result",
+            **identity(state),
             "session_id": snapshot.session_id,
             "accepted": accepted,
             "receipts": [
@@ -477,6 +567,7 @@ class OperatorOptSession:
         cand_feats: tuple[float, float, float, float] | None = _extract_physical_features(cand)
         is_noisy: bool = bool(decision.noisy_skip)
         trial_entry: dict[str, Any] = {
+            **identity(state),
             "round": decision.round,
             "candidate_id": cid,
             "trial_key": key_fields(row.key),
@@ -503,7 +594,10 @@ class OperatorOptSession:
 
         # Spawn concrete next-round mutated candidate if novel, non-noisy, and not stopping
         spawned_id: str | None = None
-        if not is_noisy and decision.stop == tuning.Stop.CONTINUE and mut["applied_changes"]:
+        if (
+            not is_noisy and decision.stop == tuning.Stop.CONTINUE and mut["applied_changes"]
+            and mut["predicted_wall_us"] is not None
+        ):
             sig: str = str(mut["config_signature"])
             if sig not in state["seen_signatures"]:
                 state["seen_signatures"].append(sig)
@@ -520,12 +614,11 @@ class OperatorOptSession:
                     ),
                     "predicted_wall_us": float(mut["predicted_wall_us"]),
                     "smem_kb": float(mut.get("smem_kb", cand.get("smem_kb", 16.0))),
-                    "regs_per_thread": int(
-                        mut.get(
-                            "regs_per_thread",
-                            mut["mutated_config"].get("max_regs_per_thread", cand.get("regs_per_thread", 64)),
-                        )
-                    ),
+                    "regs_per_thread": int(mut.get("regs_per_thread", cand.get("regs_per_thread", 64))),
+                    "requested_max_regs": mut.get("requested_max_regs", cand.get("requested_max_regs")),
+                    "maxnreg": mut.get("maxnreg", cand.get("maxnreg")),
+                    "max_workspace_bytes": mut.get("max_workspace_bytes", cand.get("max_workspace_bytes")),
+                    "workspace_bytes": mut.get("workspace_bytes", cand.get("workspace_bytes")),
                     "stability": check_algebraic_stability(
                         "direct",
                         _safe_stability_dtype(mut["mutated_config"].get("dtype") or state["dtype"]),
@@ -537,6 +630,8 @@ class OperatorOptSession:
                     "code": mut["code"] if mut["code"] is not None else cand.get("code"),
                     "status": "pending",
                 }
+                if "cuda" in mut:
+                    spawned_cand["cuda"] = mut["cuda"]
                 m_feats: tuple[float, float, float, float] | None = _extract_physical_features(mut)
                 if m_feats is not None:
                     _attach_physical_features(spawned_cand, *m_feats)
@@ -549,12 +644,17 @@ class OperatorOptSession:
     def status(self) -> dict[str, Any]:
         best_id: str | None = self.state.get("best_candidate_id")
         best_cand: dict[str, Any] | None = self.state["candidates"].get(best_id) if best_id else None
+        external: list[str] = [
+            cid for cid, row in self.state["candidates"].items() if row.get("requires_external_implementation")
+        ]
         base_us: float = float(self.state["baseline_wall_us"])
         best_us: float | None = self.state.get("best_measured_us")
         return {
             "kind": "operator_autoopt_status",
+            **identity(self.state),
             "state_path": str(self.state_path),
             "gpu": self.state["gpu"],
+            "constraint_revision": self.state.get("constraint_ir", {}).get("revision"),
             "dtype": self.state["dtype"],
             "round": int(self.state["round"]),
             "max_rounds": int(self.state["max_rounds"]),
@@ -583,6 +683,8 @@ class OperatorOptSession:
             "accuracy_pareto_summary": self.state.get("accuracy_pareto_summary"),
             "winning_config": best_cand.get("config") if best_cand else None,
             "winning_code_available": bool(best_cand and best_cand.get("code")),
+            **({"unplaced_backends": self.state["unplaced_backends"]} if self.state.get("unplaced_backends") else {}),
+            **({"external_candidate_ids": external} if external else {}),
         }
 
     def export_dispatch_table(
@@ -657,6 +759,7 @@ class OperatorOptSession:
         )
         return {
             "kind": "operator_autoopt_dispatch_table",
+            **identity(self.state),
             "gpu": self.state["gpu"],
             "dtype": self.state["dtype"],
             "min_specialization_gain": float(min_specialization_gain),
@@ -678,6 +781,7 @@ class OperatorOptSession:
         p.write_text(str(code), encoding="utf-8")
         return {
             "exported": True,
+            **identity(self.state),
             "candidate_id": best_id,
             "path": str(p),
             "measured_us": best_cand.get("measured_us"),

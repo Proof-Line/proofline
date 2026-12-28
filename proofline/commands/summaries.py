@@ -194,9 +194,14 @@ def _print_llm_summary(
             f"usable={rep['device_vram_GiB']:.2f} GiB | fits={rep['fits_vram_cleanly']}"
         )
         return
+    prompt: str = (
+        f"T={rep['prompt_len']}, S={rep['context_len']}, cached={rep['prefix_cached_tokens']}"
+        if "prefix_cached_tokens" in rep
+        else f"L0={rep['prompt_len']}"
+    )
     print(
         f"\n[LLM {phase} Floor] {rep['model']} on {rep['device']} "
-        f"(quant={rep['quant_label']}, B={rep['batch_size']}, L0={rep['prompt_len']}, gen={rep['gen_len']})"
+        f"(quant={rep['quant_label']}, B={rep['batch_size']}, {prompt}, gen={rep['gen_len']})"
     )
     print(
         f"  Params    : backbone={rep['backbone_params_B']:.2f}B | active/tok={rep['active_params_B']:.2f}B | "

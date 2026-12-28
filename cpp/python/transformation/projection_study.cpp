@@ -30,7 +30,8 @@ solve(
     std::size_t fill,
     std::size_t balance,
     double tolerance,
-    std::optional<std::size_t> exact_operand_limit
+    std::optional<std::size_t> exact_operand_limit,
+    const std::vector<double>& operand_bytes
 ) {
     const Problem input{operands, output, dimensions, atomic};
     const Target target{machine, capacities};
@@ -38,10 +39,10 @@ solve(
     try {
         return expose([&] {
             py::gil_scoped_release release;
-            return analyze(input, target, policy);
+            return analyze(input, target, policy, operand_bytes);
         }());
     } catch (const std::overflow_error&) {
-        return expose(analyze<WideArithmetic>(input, target, policy));
+        return expose(analyze<WideArithmetic>(input, target, policy, operand_bytes));
     }
 }
 } // namespace
@@ -76,6 +77,22 @@ bind_projection_study(py::module_& m) {
                 return "compute";
             }
         });
-    m.def("analyze", &solve);
+    m.def(
+        "analyze",
+        &solve,
+        py::arg("operands"),
+        py::arg("output"),
+        py::arg("dimensions"),
+        py::arg("atomic"),
+        py::arg("machine"),
+        py::arg("capacities"),
+        py::arg("pivots"),
+        py::arg("fill"),
+        py::arg("balance"),
+        py::arg("tolerance"),
+        py::arg("exact_operand_limit"),
+        py::arg("operand_bytes") = std::vector<double>{},
+        py::pos_only()
+    );
 }
 } // namespace proofline::bindings

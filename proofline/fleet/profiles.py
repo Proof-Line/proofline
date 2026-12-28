@@ -6,17 +6,21 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 from functools import cache, lru_cache
 from types import MappingProxyType
-from typing import Any, cast, get_type_hints
+from typing import TYPE_CHECKING, Any, cast, get_type_hints
 
 from proofline._compat import publish_records
 from proofline._native import fleet as kernel
-from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.config import Catalog, catalog, settings
 from proofline.fleet.training_policy import Optimizer, optimizers
 from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
+
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
+    from proofline.hardware.constraints import ConstraintIR
 
 _PIPELINE_SCHEDULES = ("1f1b", "interleaved_1f1b", "zero_bubble", "dualpipe")
 _CHECKPOINT_MODES = (
@@ -265,8 +269,8 @@ def _choices(name: str, value: Any, latency_vector: bool) -> None:
 
 
 @cache
-def _field_types(schema: type[Policy]) -> Mapping[str, Any]:
-    return get_type_hints(schema)
+def _field_types(key: str) -> Mapping[str, Any]:
+    return get_type_hints(_KINDS[key])
 
 
 def _decode_policy(key: str, row: Mapping[str, Any]) -> Policy:
@@ -282,7 +286,7 @@ def _decode_policy(key: str, row: Mapping[str, Any]) -> Policy:
             {_name(k, "checkpoint"): Activation(**v) for k, v in row["activation"].items()}
         )
     policy: Policy = _KINDS[key](**values)
-    types: Mapping[str, Any] = _field_types(type(policy))
+    types: Mapping[str, Any] = _field_types(key)
     for descriptor in fields(policy):
         name: str = descriptor.name
         if not descriptor.init or name == "rules" or (name == "activation" and key == "training"):
@@ -351,12 +355,6 @@ def latency() -> Latency:
 
 def roi() -> Roi:
     return cast(Roi, _POLICY["roi"])
-
-
-def _resolve_gpu(gpu: GPU | str | None) -> GPU:
-    if gpu is None:
-        gpu = settings("cluster")["gpu"] or settings("analysis")["gpu"]
-    return _resolve_gpu_shared(gpu, caller="cluster_scale")
 
 
 def _topology_default(name: str) -> Any:
@@ -556,12 +554,12 @@ def _network(topology: ClusterTopologySpec, wire: Wire) -> kernel.Network:
     return kernel.Network(topology, wire)
 
 
-def network(topology: ClusterTopologySpec) -> kernel.Network:
-    return _network(topology, cast(Wire, _POLICY["wire"]))
+def network(topology: ClusterTopologySpec, wire: Wire | None = None) -> kernel.Network:
+    return _network(topology, wire if wire is not None else cast(Wire, _POLICY["wire"]))
 
 
 def infer_cluster_topology(
-    gpu: GPU | str | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | str | None = None,
     topology: ClusterTopologySpec | str | None = None,
 ) -> ClusterTopologySpec:
     """Explicit names or specs win over ordered routing rules."""
@@ -578,13 +576,21 @@ def infer_cluster_topology(
                     f"unknown cluster topology {topology!r}; choose from {sorted(CLUSTER_TOPOLOGY_PRESETS)}"
                 ) from None
             return CLUSTER_TOPOLOGY_PRESETS[key]
-    g: GPU = _resolve_gpu(gpu)
-    policy: Routing = routing()
-    target: str = next((r.topology for r in policy.rules if r.matches(g)), policy.fallback)
-    return CLUSTER_TOPOLOGY_PRESETS[target]
+    from proofline.fleet.system import SystemIR
+
+    if isinstance(gpu, SystemIR):
+        return gpu.topology
+    with physical(settings("cluster")["gpu"] if gpu is None else gpu) as target:
+        policy: Routing = routing()
+        key = next((r.topology for r in policy.rules if r.matches(target.gpu)), policy.fallback)
+        return CLUSTER_TOPOLOGY_PRESETS[key]
 
 
-def infer_cluster_storage(storage: ClusterStorageSpec | str | None = None) -> ClusterStorageSpec:
+def infer_cluster_storage(storage: ClusterStorageSpec | SystemIR | str | None = None) -> ClusterStorageSpec:
+    from proofline.fleet.system import SystemIR
+
+    if isinstance(storage, SystemIR):
+        return storage.storage
     if isinstance(storage, ClusterStorageSpec):
         return storage
     name: str = storage.strip() if storage is not None else routing().storage

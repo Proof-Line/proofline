@@ -17,12 +17,14 @@ import torch
 from torch import nn
 
 from proofline._native import checkpoints
-from proofline.graph.autodiff_bounds import trace_torch_module
 from proofline.graph.bounds import compile_dag
+from proofline.graph.ir import ComputeDAG
 from proofline.graph.meta_inputs import cast_module_for_meta
 from proofline.graph.stage_checks import parse_dtype
-from proofline.graph.trace import PartialTrace
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.frontends import capture_input
+from proofline.host.ir import SemanticInput, physical
 from proofline.host.source import forwards
 
 from .rewrites import RewriteResult, _helpers
@@ -550,10 +552,16 @@ def _measure(
     chain: _Chain,
     examples: tuple[torch.Tensor | None, ...],
     dtype: str,
-    target: str | GPU,
+    target: str | GPU | ConstraintIR,
 ) -> tuple[list[checkpoints.Block], list[_Block], int]:
     """Capture saved-storage identity and estimate recompute time on the same input."""
-    gpu: GPU = parse_device_spec(target)[0]
+    with physical(target) as machine:
+        return _measure_bound(chain, examples, dtype, machine.gpu)
+
+
+def _measure_bound(
+    chain: _Chain, examples: tuple[torch.Tensor | None, ...], dtype: str, gpu: GPU
+) -> tuple[list[checkpoints.Block], list[_Block], int]:
     precision: torch.dtype = parse_dtype(dtype)
     needed_indices: set[int] = {0, *chain.extra_arg_indices}
     meta_inputs: dict[int, torch.Tensor] = {}
@@ -651,7 +659,7 @@ def _measure(
                         for s in all_shapes
                     )
                 )
-                trace = trace_torch_module(
+                subject: SemanticInput = capture_input(
                     module,
                     trace_input,
                     dtype=dtype,
@@ -660,9 +668,14 @@ def _measure(
                     eval_mode=False,
                     enable_grad=True,
                 )
-                if isinstance(trace, PartialTrace):
-                    raise ValueError(f"Incomplete block cost: {trace.error}")
-                overhead[key] = compile_dag(trace).estimate(gpu, "forward").stages
+                graph: ComputeDAG = subject.dag(
+                    dtype, training=True, input_requires_grad=True
+                )
+                if graph.notes.get("trace_error"):
+                    raise ValueError(
+                        f"Incomplete block cost: {graph.notes['trace_error']}"
+                    )
+                overhead[key] = compile_dag(graph).estimate(gpu, "forward").stages
             saved.clear()
             with torch.autograd.graph.saved_tensors_hooks(
                 record, lambda tensor: tensor
@@ -748,7 +761,7 @@ def checkpoint_source(
     model: nn.Module,
     examples: tuple[torch.Tensor | None, ...],
     *,
-    target: str | GPU,
+    target: str | GPU | ConstraintIR,
     dtype: str,
     memory_budget_mb: float | None,
     objective: str,

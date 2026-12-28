@@ -1,3 +1,4 @@
+#include "kernel_catalog_internal.hpp"
 #include <proofline/kernels/attention_catalog.hpp>
 #include <proofline/kernels/bank_repair.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
@@ -77,6 +78,31 @@ builtin_attention_defaults() {
 
 AttentionSchedule
 builtin_attention(const resources::ResourceProfile& profile, const AttentionProblem& p) {
+    return builtin_attention(resources::ConstraintIR(profile), p);
+}
+
+AttentionSchedule
+builtin_attention(const resources::ConstraintIR& constraints, const AttentionProblem& p) {
+    return builtin_attention(constraints, p, nongemm::AxisPolicy::Catalog);
+}
+
+AttentionSchedule
+builtin_attention(
+    const resources::ResourceProfile& profile,
+    const AttentionProblem& p,
+    nongemm::AxisPolicy selection
+) {
+    return builtin_attention(resources::ConstraintIR(profile), p, selection);
+}
+
+AttentionSchedule
+builtin_attention(
+    const resources::ConstraintIR& constraints,
+    const AttentionProblem& p,
+    nongemm::AxisPolicy selection
+) {
+    const AttentionPolicy& policy =
+        selection == nongemm::AxisPolicy::Legacy ? legacy_attention : catalog_attention;
     const bool latent = p.mla_kv_lora_rank.has_value();
     const Count kv_heads = latent ? 1 : p.num_kv_heads.value_or(p.num_q_heads);
     constexpr Count maximum = std::numeric_limits<Count>::max();
@@ -99,16 +125,19 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
         throw std::overflow_error("attention dimensions exceed the SDK integer range");
     const Count width = latent ? *p.mla_kv_lora_rank + p.mla_rope_dim : p.head_dim;
     const Count value = latent ? *p.mla_kv_lora_rank : p.v_head_dim.value_or(p.head_dim);
-    const KernelTarget target = builtin_kernel_target(profile, p.dtype);
+    const KernelTarget target = builtin_kernel_target(constraints, p.dtype);
     const nongemm::Machine& m = target.machine;
     const double q_bytes = target.element_bytes;
     const double kv_bytes =
-        p.kv_dtype ? builtin_kernel_target(profile, *p.kv_dtype).element_bytes : q_bytes;
+        p.kv_dtype ? catalog::rate(constraints, *p.kv_dtype).storage_bytes : q_bytes;
     if (!(q_bytes >= 1. && kv_bytes >= 1. && kv_bytes < 0x1p64 && std::floor(kv_bytes) == kv_bytes))
         throw std::invalid_argument("packed attention requires explicit dequantization");
     const bool decode = p.q_len <= policy.decode_max_rows;
     const bool async = target.architecture.has_tma || target.architecture.has_cp_async;
     const bool grouped = target.architecture.has_wgmma;
+    const auto& rows = decode ? policy.decode_rows : policy.rows;
+    const auto& columns = decode ? policy.decode_columns : policy.columns;
+    const auto& splits = decode ? policy.decode_splits : policy.splits;
     const AttentionDomain domain{
         decode && !grouped ? policy.decode_warps : policy.warps,
         async ? policy.async_stages : policy.sync_stages,
@@ -121,7 +150,10 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
         policy.kv_reload_fraction,
         policy.query_cache_fraction,
         p.paged_kv_block_size ? policy.aligned_page_factor : 1.,
-        p.paged_kv_block_size ? policy.unaligned_page_factor : 1.
+        p.paged_kv_block_size ? policy.unaligned_page_factor : 1.,
+        constraints.instruction(p.dtype.empty() ? builtin_kernel_dtype() : p.dtype).atom.k,
+        async,
+        rows.empty() || columns.empty() || splits.empty()
     };
 
     // The logical causal mask is suffix-aligned; empty query rows write
@@ -144,7 +176,7 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
         m,
         target.limits,
         domain,
-        profile.cache_capacity(),
+        constraints.profile().cache_capacity(),
         static_cast<double>(p.max_regs_per_thread),
         grouped || target.architecture.has_tcgen05,
         latent,
@@ -156,8 +188,13 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
         pairs,
         kv,
         output,
-        minimum
+        minimum,
+        {},
+        constraints.profile().usable_vram_bytes(),
+        p.max_workspace_bytes
     };
+    const AttentionAxes axes =
+        attention_axes(request, p.q_len, p.kv_len, p.num_q_heads / kv_heads, decode, rows, columns);
     const AttentionGeometry geometry{
         {p.q_len,
          p.kv_len,
@@ -167,16 +204,9 @@ builtin_attention(const resources::ResourceProfile& profile, const AttentionProb
          static_cast<Count>(m.processors),
          p.causal,
          decode},
-        decode ? policy.decode_rows : policy.rows,
-        decode ? policy.decode_splits : policy.splits,
-        layouts(
-            target,
-            p,
-            width,
-            value,
-            static_cast<Count>(kv_bytes),
-            decode ? policy.decode_columns : policy.columns
-        ),
+        axes.rows,
+        splits,
+        layouts(target, p, width, value, static_cast<Count>(kv_bytes), axes.columns),
         m.processors * policy.max_split_waves,
         policy.oversize_floor,
         policy.oversize_multiple

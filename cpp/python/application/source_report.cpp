@@ -1,5 +1,6 @@
 #include "application/source_report.hpp"
 #include "application/source_exchange.hpp"
+#include "application/source_options.hpp"
 #include "application/source_physical.hpp"
 
 #include <pybind11/stl.h>
@@ -281,7 +282,7 @@ decision(const machine::Decision& value) {
         py::dict row = record(
             "name"_a = variant.name,
             "legal"_a = variant.legal,
-            "library_call"_a = variant.library != machine::Library::None,
+            "library_call"_a = variant.library_call(),
             "library_preferred"_a = variant.prefers_library(),
             "reason"_a = variant.reason,
             "score_us"_a = variant.score_us,
@@ -324,7 +325,7 @@ decision(const machine::Decision& value) {
     py::dict out = record(
         "site"_a = value.site,
         "selected"_a = selected.name,
-        "library_call"_a = selected.library != machine::Library::None,
+        "library_call"_a = selected.library_call(),
         "peak_saving_bytes"_a = saved_bytes,
         "latency_saving_us"_a = saved_time,
         "alternatives"_a = choices,
@@ -344,12 +345,13 @@ namespace {
 
 py::dict
 machine_target(
-    const app::Request& request,
+    const Options& options,
     const deploy::Settings& settings,
     const machine::Target* local = nullptr
 ) {
+    const app::Request& request = options.request;
     py::dict row = record(
-        "gpu"_a = request.gpu,
+        "gpu"_a = options.target_label,
         "vendor"_a = settings.vendor,
         "dtype"_a = settings.dtype,
         "explicit_dtype"_a = settings.explicit_dtype,
@@ -370,6 +372,27 @@ machine_target(
         row["decode_steps"] = settings.decode_steps;
     if (target) {
         const auto& t = *target;
+        if (t.constraints) {
+            row["constraint_revision"] = t.constraints->revision();
+            row["architecture"] = t.constraints->architecture().arch;
+            const auto& profile = t.constraints->profile();
+            row["unified_memory"] = profile.device().unified_memory;
+            if (profile.vram_bytes() > 0)
+                row["usable_vram_bytes"] = profile.usable_vram_bytes();
+            const auto& overrides = options.physical_overrides;
+            if (!overrides.empty())
+                row["physical_overrides"] =
+                    std::vector<std::string>(overrides.begin(), overrides.end());
+            row["limits"] = record(
+                "occupancy_supported"_a = t.limits.supported,
+                "warp_size"_a = t.limits.warp_size,
+                "threads_per_cta"_a = t.limits.max_threads,
+                "register_words_per_sm"_a = t.limits.register_words,
+                "shared_bytes_per_sm"_a = t.limits.smem_per_sm,
+                "shared_bytes_per_cta"_a = t.limits.smem_per_cta,
+                "reserved_bytes_per_cta"_a = t.limits.smem_reservation
+            );
+        }
         row["peak_flops"] = t.peak_flops;
         row["bandwidth"] = t.bandwidth;
         row["launch_us"] = t.launch_us;
@@ -381,8 +404,13 @@ machine_target(
         row["cache_bandwidth"] = t.cache_bandwidth;
         row["shared_bytes"] = t.shared_bytes;
         row["scalar_flops"] = t.scalar_flops;
+        row["sfu_flops"] = t.sfu_flops;
         row["sms"] = t.sms;
-        row["element_bytes"] = t.element_bytes;
+        const auto storage = machine::storage(t, settings.dtype);
+        // Keep the historical rounded storage channel for older clients.
+        row["element_bytes"] = static_cast<std::size_t>(std::ceil(storage.weights));
+        row["weight_storage_bytes"] = storage.weights;
+        row["activation_bytes"] = storage.activations;
         row["reuse"] = t.reuse;
         row["dispatch_us"] = t.dispatch_us;
         row["dram_seconds"] = t.dram_seconds;
@@ -409,21 +437,22 @@ machine_target(
 py::dict
 program_choice(
     const app::ProgramChoice& choice,
-    const app::Request& request,
+    const Options& options,
     const deploy::Settings& settings
 ) {
+    const app::Request& request = options.request;
     const auto& selected = choice.decision.variants.at(choice.decision.selected);
     py::dict row = decision(choice.decision);
     row["scope"] = "program";
     row["peak_bytes"] = machine::peak(selected);
     row["score_us"] = selected.score_us;
     row["feasible"] = selected.feasible;
-    row["target"] = machine_target(request, settings);
-    auto options = row["alternatives"].cast<py::list>();
+    row["target"] = machine_target(options, settings);
+    auto alternatives = row["alternatives"].cast<py::list>();
     for (std::size_t i = 0; i < choice.decision.variants.size(); ++i) {
         const auto& recipe = request.programs.at(choice.decision.variants[i].name);
         if (i)
-            options[i].cast<py::dict>()["recipe"] = record(
+            alternatives[i].cast<py::dict>()["recipe"] = record(
                 "objective"_a =
                     recipe.objective == machine::Objective::Memory ? "memory" : "latency",
                 "memory_budget"_a = recipe.memory_budget,
@@ -434,7 +463,8 @@ program_choice(
 }
 
 py::dict
-deployment(const app::Study& result, const Locations& loc, const app::Request& request) {
+deployment(const app::Study& result, const Locations& loc, const Options& options) {
+    const app::Request& request = options.request;
     const deploy::Plan& plan = *result.deployment;
     py::list decisions, changes, companions;
     for (const auto& selection : plan.decisions) {
@@ -454,7 +484,7 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
         if (!selection.checkpoints.empty()) {
             const auto& variants = selection.decision.variants;
             const machine::Cost& ordinary = variants.front().cost;
-            auto options = row["alternatives"].cast<py::list>();
+            auto alternatives = row["alternatives"].cast<py::list>();
             for (std::size_t i = 0; i < variants.size(); ++i) {
                 const machine::Cost& priced = variants[i].cost;
                 py::list intervals;
@@ -463,7 +493,7 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
                     blocks += end - begin;
                     intervals.append(py::make_tuple(begin, end));
                 }
-                options[i].cast<py::dict>()["replay"] = record(
+                alternatives[i].cast<py::dict>()["replay"] = record(
                     "intervals"_a = intervals,
                     "blocks"_a = blocks,
                     "work"_a = priced.work - ordinary.work,
@@ -551,24 +581,51 @@ deployment(const app::Study& result, const Locations& loc, const app::Request& r
         "inference"_a = request.settings.inference,
         "frozen"_a = request.settings.frozen,
         "training"_a = request.settings.training,
-        "target"_a = machine_target(request, result.settings, local),
+        "target"_a = machine_target(options, result.settings, local),
         "memory"_a = memory,
         "decisions"_a = decisions,
         "changes"_a = changes,
         "companions"_a = companions
     );
     if (result.program_choice)
-        deployed["program"] = program_choice(*result.program_choice, request, result.settings);
+        deployed["program"] = program_choice(*result.program_choice, options, result.settings);
     return deployed;
 }
 
 py::dict
-optimization(const app::Study& result, const Locations& loc, const app::Request& request) {
+optimization(
+    const app::Study& result,
+    const Locations& loc,
+    const Options& options,
+    const app::ChainQuery& products
+) {
+    const app::Request& request = options.request;
     using transformation::rewrites::Numerics;
     const auto numerics = request.policy.numerics;
     py::list functions;
     for (const auto& fn : result.optimized->functions) {
-        py::list edits, inlines, blocks, scopes, decisions;
+        py::list edits, inlines, blocks, scopes, decisions, chains;
+        for (const auto& item : products.functions.at(functions.size())) {
+            const auto& choice = item.choice;
+            chains.append(record(
+                "term"_a = item.term,
+                "location"_a = loc(item.location),
+                "operands"_a = item.operands,
+                "shapes"_a = item.shapes,
+                "original_steps"_a = item.original,
+                "steps"_a = choice.candidate.steps,
+                "apply"_a = choice.verdict.apply,
+                "reason"_a = choice.verdict.reason,
+                "costs"_a = record(
+                    "flops_before"_a = choice.original_work,
+                    "flops_after"_a = choice.candidate.work,
+                    "written_elements_before"_a = choice.original_elements,
+                    "written_elements_after"_a = choice.candidate.written_elements,
+                    "score_before"_a = choice.original_score,
+                    "score_after"_a = choice.candidate_score
+                )
+            ));
+        }
         for (const auto& item : fn.decisions)
             decisions.append(decision(item));
         for (const auto& scope : fn.scopes)
@@ -612,6 +669,7 @@ optimization(const app::Study& result, const Locations& loc, const app::Request&
             "edits"_a = edits,
             "inlines"_a = inlines,
             "decisions"_a = decisions,
+            "matrix_chains"_a = chains,
             "gpu_choices"_a = gpu_choices(result.graph_plans.at(fn.symbol))
         ));
     }
@@ -628,7 +686,7 @@ optimization(const app::Study& result, const Locations& loc, const app::Request&
         "spatial_choices"_a = spatial_choices(result.plans.spatial),
         "training_choices"_a = training_choices(result.plans.training),
         "target"_a = machine_target(
-            request,
+            options,
             result.settings,
             result.program_choice ? &result.program_choice->replay : nullptr
         )
@@ -639,10 +697,19 @@ optimization(const app::Study& result, const Locations& loc, const app::Request&
 
 app::Image
 read_image(const py::dict& document) {
-    if (!document.contains("schema") || document["schema"].cast<std::string>() != schema)
+    if (!document.contains("schema")
+        || !py::isinstance<py::str>(document["schema"])
+        || document["schema"].cast<std::string>() != schema)
         throw std::invalid_argument("Expected a proofline.source.v1 document");
     if (!document.contains("program"))
         throw std::invalid_argument("Use source compile to save a semantic program");
+    for (const auto* key : {"files", "classes", "diagnostics"})
+        if (!document.contains(key)
+            || !py::isinstance<py::sequence>(document[key])
+            || py::isinstance<py::str>(document[key]))
+            throw std::invalid_argument(std::string("Expected a source image array: ") + key);
+    if (!py::isinstance<py::dict>(document["program"]))
+        throw std::invalid_argument("Expected a semantic program object");
     app::Image image;
     for (const py::handle row : document["files"]) {
         image.files.push_back(
@@ -678,7 +745,8 @@ read_image(const py::dict& document) {
 }
 
 py::dict
-report(const app::Study& result, const std::string& stage, const app::Request& request) {
+report(const app::Study& result, const Options& options, const app::ChainQuery& products) {
+    const app::Request& request = options.request;
     const ReportKeys keys;
     const app::Image& image = result.image;
     const Locations loc(image.files);
@@ -713,7 +781,7 @@ report(const app::Study& result, const std::string& stage, const app::Request& r
         ));
     py::dict output = record(
         "schema"_a = schema,
-        "stage"_a = stage,
+        "stage"_a = options.stage,
         "files"_a = files,
         "classes"_a = classes,
         "diagnostics"_a = diagnostics
@@ -725,12 +793,12 @@ report(const app::Study& result, const std::string& stage, const app::Request& r
     if (result.analysis)
         output["analysis"] = analysis(*result.analysis, request.dimensions);
     if (result.optimized)
-        output["optimization"] = optimization(result, loc, request);
+        output["optimization"] = optimization(result, loc, options, products);
     if (result.deployment)
-        output["deployment"] = deployment(result, loc, request);
+        output["deployment"] = deployment(result, loc, options);
     else if (result.program_choice)
         output["optimization"].cast<py::dict>()["program"] =
-            program_choice(*result.program_choice, request, result.settings);
+            program_choice(*result.program_choice, options, result.settings);
     return output;
 }
 
@@ -754,6 +822,68 @@ allocation(std::ostream& out, double bytes) {
             return;
         }
         bytes /= 1024.;
+    }
+}
+
+void
+launches(std::ostream& out, const fusion::Candidate& candidate) {
+    if (candidate.port_issue)
+        return;
+    for (const auto& launch : candidate.launches) {
+        const auto buckets = launch_buckets(launch);
+        if (buckets.empty())
+            continue;
+        const auto& matrix = launch.kernel.program.matrix;
+        out << "    " << name(candidate.strategy) << " %" << launch.root;
+        if (matrix.stages)
+            out << " stages=" << matrix.stages;
+        if (matrix.columns)
+            out << " N=" << matrix.columns;
+        if (matrix.depth)
+            out << " K=" << matrix.depth;
+        out << " (block x warps):";
+        for (const auto& [limit, block, warps] : buckets) {
+            if (limit == kernels::Guard::max_elements)
+                out << " tail";
+            else
+                out << " <=" << limit;
+            out << ":" << block << "x" << warps;
+        }
+        if (!launch.adjustment.empty())
+            out << "; adjusted for " << launch.adjustment;
+        if (!launch.domain.scope.empty())
+            out << "; domain=" << launch.domain.scope << ":" << launch.domain.candidates;
+        if (launch.domain.max_registers_per_thread)
+            out << "; max_registers_per_thread=" << launch.domain.max_registers_per_thread;
+        for (const auto& [warps, cap] : launch.domain.register_limits_by_warps)
+            out << "; " << warps << " warps: max_registers_per_thread=" << cap;
+        for (const auto& row : launch.domain.rows) {
+            out
+                << "; width="
+                << row.width
+                << " chunk="
+                << row.block
+                << "x"
+                << row.warps
+                << " chunks="
+                << row.resources.chunks
+                << " passes="
+                << row.resources.input_passes
+                << " shared=";
+            allocation(out, row.resources.shared_bytes);
+            out << " estimated_regs=" << row.estimated_registers_per_thread;
+            if (row.register_grant)
+                out
+                    << " register_grant="
+                    << *row.register_grant
+                    << " registers_for_residency="
+                    << *row.registers_for_residency;
+            if (row.row_count) {
+                out << " requested=";
+                allocation(out, row.requested_bytes);
+            }
+        }
+        out << '\n';
     }
 }
 
@@ -805,7 +935,9 @@ instruction(std::ostream& out, const Term& term) {
 } // namespace
 
 std::string
-render(const app::Study& result, const app::Request& request, bool diagnostics) {
+render(const app::Study& result, const Options& options) {
+    const app::Request& request = options.request;
+    const bool diagnostics = options.diagnostics;
     std::ostringstream out;
     out << std::setprecision(15);
     const app::View view = request.view;
@@ -831,6 +963,31 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                 out << cls.source << "\n\n";
         }
     } else if (result.optimized) {
+        if (diagnostics && request.target && request.target->constraints) {
+            const auto& environment = *request.target->constraints;
+            out
+                << "physical environment: "
+                << options.target_label
+                << " "
+                << environment.architecture().arch
+                << " ("
+                << environment.revision()
+                << ")\n";
+            const auto& limits = request.target->limits;
+            if (limits.supported) {
+                out << "  block: " << limits.max_threads << " threads, ";
+                allocation(out, limits.smem_per_cta);
+                out << " shared; per SM: ";
+                allocation(out, limits.smem_per_sm);
+                out << " shared, " << limits.register_words << " register words\n";
+            }
+            if (!options.physical_overrides.empty()) {
+                out << "  profile overrides:";
+                for (const auto& key : options.physical_overrides)
+                    out << ' ' << key;
+                out << '\n';
+            }
+        }
         if (diagnostics)
             out
                 << "workload: "
@@ -938,6 +1095,10 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                         out << ", " << alternative.port_issue->reason();
                     if (alternative.cost && alternative.cost->us > 0.)
                         out << ", " << alternative.cost->us << "us";
+                    if (diagnostics && alternative.cost && alternative.cost->scratch > 0.) {
+                        out << ", scratch=";
+                        allocation(out, alternative.cost->scratch);
+                    }
                     if (alternative.cost && alternative.cost->peak_bytes) {
                         out << ", peak=";
                         allocation(out, *alternative.cost->peak_bytes);
@@ -953,6 +1114,9 @@ render(const app::Study& result, const app::Request& request, bool diagnostics) 
                     operands(out, group.outputs);
                 }
                 out << '\n';
+                if (diagnostics)
+                    for (const auto& alternative : group.alternatives)
+                        launches(out, alternative);
             }
         }
         if (result.deployment) {

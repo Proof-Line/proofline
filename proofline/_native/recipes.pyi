@@ -1,6 +1,7 @@
 from collections.abc import Mapping, Sequence
 from typing import TypeAlias
 
+from .constraints import ConstraintIR
 from .expression import Expression
 
 def dependency_order(edges: Sequence[tuple[str, Sequence[str]]]) -> list[str]: ...
@@ -54,12 +55,27 @@ class OperatorRecipe:
         name: str,
         assignments: Sequence[tuple[str, Expression]],
         stages: Sequence[Stage],
+        bind_weight_width: bool = False,
         /,
     ) -> None: ...
     def variables(self, inputs: Inputs, /) -> list[float]: ...
     def instantiate(
         self, inputs: Inputs, /
     ) -> tuple[list[float], list[_StageRow], float, float, float]: ...
+    def project(
+        self,
+        target: ConstraintIR,
+        format: str,
+        ratio: float,
+        overrides: Mapping[str, float],
+        /,
+    ) -> tuple[
+        list[float],
+        list[tuple[_StageRow, dict[str, float | bool]]],
+        float,
+        float,
+        float,
+    ]: ...
 
 class AttentionAccounting:
     def __init__(

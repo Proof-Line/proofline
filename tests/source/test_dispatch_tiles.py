@@ -11,7 +11,9 @@ from typing import Any
 import pytest
 from test_decode_generation import _NET
 
-from proofline.source import compile_files
+from proofline._native import emission
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
+from proofline.source import compile_files, from_ir
 
 _GATE: str = """class Gate(nn.Module):
     def __init__(self):
@@ -26,8 +28,7 @@ _GATE: str = """class Gate(nn.Module):
 """
 
 
-def test_static_packed_tiles_follow_only_selected_row_changes(tmp_path: Path) -> None:
-    pytest.importorskip("triton", minversion="3.3")
+def _gated_decoder(tmp_path: Path) -> Path:
     project: Path = tmp_path / "source"
     project.mkdir()
     model: Path = project / "model.py"
@@ -37,6 +38,95 @@ def test_static_packed_tiles_follow_only_selected_row_changes(tmp_path: Path) ->
         ),
         encoding="utf-8",
     )
+    return model
+
+
+@pytest.mark.parametrize(
+    ("strategy", "panels"), [("materialize", 1), ("pack_tile_recompute", 2)]
+)
+def test_trial_installs_the_requested_frame_in_the_original_decoder(
+    tmp_path: Path, strategy: str, panels: int
+) -> None:
+    model: Path = _gated_decoder(tmp_path)
+    image: dict[str, Any] = compile_files(model)
+    target: ConstraintIR = compile_constraints(
+        "a10g",
+        config={"catalogs": {"architectures": {"sm86": {"max_smem_per_cta_kb": 12}}}},
+    )
+    program: emission.KernelProgram = emission.KernelProgram(
+        "gemm", 3, [], transpose_b=True, bias=True
+    )
+    rows: list[dict[str, Any]] = emission.triton_product_candidates(
+        program, target, "fp32", 40, 16, 39, lhs_panels=panels
+    )
+    site: str = "model.Gate.forward:gpu:6:tile_recompute"
+    pin: str = f"product:{site}:{strategy}:6"
+
+    def publish(name: str, trial: str = "") -> dict[str, Any]:
+        choices: dict[str, str] = {site: strategy}
+        if trial:
+            choices[pin] = trial
+        plan: dict[str, Any] = from_ir(
+            image,
+            project_root=model.parent,
+            stage="optimize",
+            entry="Net",
+            inputs={"tokens": {"shape": [8, 5], "dtype": "int64"}},
+            semantics="numerical",
+            backend="auto",
+            frozen=True,
+            inference=True,
+            constraints=target,
+            profile={"choices": choices},
+            emit_source=tmp_path / name,
+        )
+        cut: dict[str, Any] = next(
+            c
+            for f in plan["optimization"]["functions"]
+            for c in f["gpu_choices"]
+            if c["id"] == site
+        )
+        assert cut["decision"]["selected"] == strategy
+        route: dict[str, Any] = next(
+            a for a in cut["alternatives"] if a["name"] == strategy
+        )
+        launch: dict[str, Any] = next(l for l in route["launches"] if l["root"] == 6)
+        return launch["schedule"]
+
+    def files(name: str) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for p in (tmp_path / name).glob("*.py")}
+
+    baseline: dict[str, Any] = publish("default")
+    assert (
+        baseline["domain"]["candidates"]
+        == len(rows)
+        == len({row["trial"] for row in rows})
+    )
+    for i, row in enumerate(rows, 1):
+        assert row["model_rank"] == i
+    first: dict[str, Any] = publish("first", rows[0]["trial"])
+    assert first["buckets"] == baseline["buckets"]
+    assert files("first") == files("default")
+    last: dict[str, Any] = publish("last", rows[-1]["trial"])
+    actual: dict[str, Any] = next(b for b in last["buckets"] if b["limit"] >= 40)
+    assert (
+        actual["block"],
+        actual["warps"],
+        last["columns"],
+        last["depth"],
+        last["stages"],
+    ) == tuple(rows[-1][k] for k in ("bm", "warps", "bn", "bk", "stages"))
+    other: dict[str, Any] = emission.triton_product_candidates(
+        program, target, "fp32", 40, 16, 39, lhs_panels=3 - panels
+    )[0]
+    with pytest.raises(ValueError, match="outside this shape"):
+        publish("wrong_panels", other["trial"])
+
+
+def test_static_packed_tiles_follow_only_selected_row_changes(tmp_path: Path) -> None:
+    pytest.importorskip("triton", minversion="3.3")
+    model: Path = _gated_decoder(tmp_path)
+    project: Path = model.parent
     targets: list[str] = []
     for cache, rows in (
         ("original", "original"),

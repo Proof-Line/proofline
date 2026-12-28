@@ -107,12 +107,16 @@ from proofline.experiments.measurement.storage import (
 )
 from proofline.experiments.measurement.workload import _parse_bench_dtype_strict
 from proofline.experiments.policy import _DEFAULT, _Default
+from proofline.experiments.semantic import RuntimeCall, RuntimePair, execute_pair
 from proofline.graph.meter import materialize_meta_inputs
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget
 
 
 def locate_operator_error(
-    baseline: nn.Module | Callable[..., Any],
-    candidate: nn.Module | Callable[..., Any],
+    baseline: RuntimeCall | nn.Module | Callable[..., Any],
+    candidate: RuntimeCall | nn.Module | Callable[..., Any],
     example_input: Any,
     *,
     dtype: str | torch.dtype | _Default = _DEFAULT,
@@ -128,6 +132,10 @@ def locate_operator_error(
     fp_spec: str | list[dict[str, Any]] | None = None,
     allow_unisolated_callable: bool = False,
     allow_matching_nonfinite: bool = False,
+    target: str | GPU | ConstraintIR | BoundTarget | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Localize where and why a candidate operator/module diverges numerically from `baseline`.
 
@@ -140,18 +148,66 @@ def locate_operator_error(
     preserving NaN==NaN determinism; pass `allow_matching_nonfinite=True` for intentional
     masked `-inf`/NaN outputs.
     """
+    defaults: dict[str, Any] = effective_settings("locate_error")
+    if dtype is _DEFAULT:
+        dtype = defaults["dtype"]
+    resolved_seed: int = defaults["seed"] if isinstance(seed, _Default) else seed
+    return execute_pair(
+        _diagnose,
+        baseline,
+        candidate,
+        example_input,
+        target=target,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        context_len=context_len,
+        dtype=dtype,
+        backend=backend,
+        rtol=rtol,
+        atol=atol,
+        eval_mode=eval_mode,
+        seed=resolved_seed,
+        max_module_probes=max_module_probes,
+        causal_probes=causal_probes,
+        ptx_source=ptx_source,
+        triton_kernel=triton_kernel,
+        fp_spec=fp_spec,
+        allow_unisolated_callable=allow_unisolated_callable,
+        allow_matching_nonfinite=allow_matching_nonfinite,
+    )
+
+
+def _diagnose(
+    pair: RuntimePair,
+    *,
+    rtol: float | None,
+    atol: float | None,
+    max_module_probes: int | None,
+    causal_probes: int | None,
+    ptx_source: str | Path | None,
+    triton_kernel: Any | None,
+    fp_spec: str | list[dict[str, Any]] | None,
+    allow_unisolated_callable: bool,
+    allow_matching_nonfinite: bool,
+) -> dict[str, Any]:
+    baseline: Callable[..., Any] = pair.baseline.model
+    candidate: Callable[..., Any] = pair.candidate.model
+    backend: str | None = pair.backend
+    dtype: str | torch.dtype = pair.dtype
+    eval_mode: bool = pair.eval_mode
+    seed: int = pair.seed
+    example_input: Any = pair.inputs
 
     def _safe_arg_repr(v: Any) -> str:
-        if isinstance(v, int) and not isinstance(v, bool) and abs(v).bit_length() > 1000:
+        if (
+            isinstance(v, int)
+            and not isinstance(v, bool)
+            and abs(v).bit_length() > 1000
+        ):
             sign = "-" if v < 0 else ""
             return f"<{sign}int bit_length={abs(v).bit_length()}>"
         return repr(v)
 
-    defaults: dict[str, Any] = effective_settings("locate_error")
-    if dtype is _DEFAULT:
-        dtype = defaults["dtype"]
-    if seed is _DEFAULT:
-        seed = defaults["seed"]
     budgets: DiagnosisPolicy = policy()
     max_module_probes = budgets.max_module_probes if max_module_probes is None else max_module_probes
     causal_probes = budgets.causal_probes if causal_probes is None else causal_probes
@@ -304,6 +360,7 @@ def locate_operator_error(
         else float(case.vs_reference.summary["max_abs_diff"])
     )
     static_check = _run_ptx_static_error_check(
+        constraints=pair.device.constraints if pair.device is not None else None,
         ptx_source=ptx_source,
         triton_kernel=triton_kernel,
         fp_spec=fp_spec,
@@ -359,6 +416,12 @@ def format_error_localization_report(rep: Mapping[str, Any]) -> str:
             f", error_reduction={culprit['error_reduction_pct']}%" if "error_reduction_pct" in culprit else ""
         )
         lines.append(f"  Culprit Op   : {culprit.get('path')} ({culprit.get('source')}{extra})")
+        path: str = str(culprit.get("path"))
+        for side in ("baseline", "candidate"):
+            probes = section(section(rep.get(side)).get("site_probes"))
+            site = section(probes.get(path))
+            if site:
+                lines.append(f"    {side} site {site.get('id')}: {site.get('name')} ({site.get('op')})")
     elif ll.get("alignment_mode"):
         lines.append(
             f"  Layer Trace  : alignment={ll.get('alignment_mode')} (modules={ll.get('n_aligned_modules', 0)})"

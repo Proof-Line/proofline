@@ -266,5 +266,6 @@ bind_saturation(py::module_& m) {
     m.def("project", &project);
     m.def("pack", &pack, py::call_guard<py::gil_scoped_release>());
     m.def("analyze", &analyze, py::call_guard<py::gil_scoped_release>());
+    m.def("analyze_invocation", &analyze_invocation, py::call_guard<py::gil_scoped_release>());
 }
 } // namespace proofline::bindings

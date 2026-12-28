@@ -38,8 +38,11 @@ called the same child twice on named inputs `small[8,16]` and
 `(x @ self.u) @ self.d` with weights [16,256] and [256,16]. Reversing the
 two assignments while preserving the output tuple changed the sole
 matrix-chain decision from skipped (8 rows) to applied (256 rows).
-This is an opportunity-coverage issue: [region_samples](../proofline/export/capture.py)
-keeps the first hint and the generated guard restricts the edit.
+The former `region_samples` traversal kept the first hint, so the generated
+guard could only specialize that call. The [live publisher](../proofline/export/lexical.py)
+now uses the linked receivers, input facts and rewrite sites of the same
+study as detached compilation. A symbolic input retains its guarded reference
+path rather than adopting the first concrete shape that reached the child.
 
 The [native linker](../cpp/src/semantics/linkage.cpp) keeps the definition,
 receiver and call site distinct. It keeps both shapes on separate edges and
@@ -106,11 +109,23 @@ question:
 | A captured stage trace | `check` or `check_targets` | Eager dispatch, stage fusion, repeated parameter traffic and completion. |
 | A collection of captures | `check_models` | A stable metric ranking, with incomplete captures last and excluded from the reference. |
 
-`dag_target` and `stage_target` project the same immutable
-[resource profile](../cpp/include/proofline/resources/profile.hpp). The
-[native example](../cpp/tests/performance/analysis.cpp) runs independently
-of PyTorch. The legacy graph and stage kernels accept directly specified
-rates as well.
+`dag_target`, `tiered_target` and `stage_target` project the same immutable
+[resource profile](../cpp/include/proofline/resources/profile.hpp) from a
+Constraint IR. A compact `Cost` needs just rates and the chosen clock.
+An editable `ComputeDAG` freezes into a native `graph::Plan`; both
+`CompiledDAG.estimate` and `Engine::analyze` bind it with `tiered_target`.
+This includes explicit calibrated levels and their peer domains. A slow
+intermediate level can set the floor even when HBM is fast. The
+[machine replay tests](../tests/hardware/test_paired_machine.py) exercise
+that case with a device record, its saved image and a reopened host view.
+The [native example](../cpp/tests/performance/analysis.cpp) also shows how
+to request the flat projection directly.
+
+The [memory hierarchy](../cpp/include/proofline/resources/memory_tier.hpp)
+owns the capacity and interface rules shared by graph queries, certificates
+and CPU cache helpers. Residency and peer bypass remain query choices.
+The compact cost API's default dispatch time (`t`), a dependent graph step
+(`tau_graph`) and eager invocation time (`tau_eager`) are separate clocks.
 
 For PyTorch, the host records stage input reads, byte ranges, strided view
 identities and returned storage. [Native accounting](../cpp/include/proofline/performance/stage_traffic.hpp)
@@ -188,9 +203,20 @@ used to derive the per-operator tiled I/O, or when changing shapes, work
 conventions or trace assumptions. A compiled graph is a cost snapshot, not
 a mutable reference to configuration files. It retains the precision-to-rate
 policy used at compilation, even across nested configuration scopes or threads.
-`report_from_dag` can change
-storage formats sharing the same trace dtype. It uses captured stage data;
-use `compile_dag` for newly constructed or rewritten IR.
+For a mutable raw DAG, `report_from_dag` can change storage formats sharing
+the same execution dtype. A `SemanticInput` also supports retargeting the
+arithmetic width of a recorded path. The current trace keeps a typed stage
+ledger; a stage-only query can bind each target directly, without copying
+editable nodes or serializing the program. Use `compile_dag` for a newly
+constructed or rewritten cost graph.
+
+`analyze`, `report_from_dag` and `reports_from_dag` accept `batch_size`,
+`prompt_len` and `context_len` as keyword arguments to specialize symbolic
+declarations. An observation keeps the actual shapes, control flow and
+state of the sampled call. `subject.dag(dtype, input_requires_grad=...)`
+can rebind the differentiable input ports, including a sequence in call
+order. A detached view stays detached. Omitting that option preserves the
+recorded gradients and the recorded adjoint costs.
 
 ### Execution dtype and storage
 
@@ -212,6 +238,67 @@ that produces a 2.509 µs modeled floor in both views. The meta trace uses FP16:
 ```bash
 proofline check 'torch.nn:Linear(4096,4096,bias=False)' --gpu h100 --input 1,4096 --dtype w4a16 --formal-z3 --json
 ```
+
+### Replaying saved graphs at mixed precision
+
+A [SemanticInput](../proofline/host/ir.py) keeps ordered occurrences and
+storage identities separately. `subject.sites()` reports logical shapes and
+element counts. `subject.dag(dtype)` asks the [native graph
+projection](../cpp/src/application/semantic_graph.cpp) to price the same sites
+at the active target's physical widths. For a detached machine, use
+`Engine(machine).check(subject, dtype=...)` or call `subject.dag` inside
+`with physical(machine)` from `proofline.host.ir`. The latter returns an
+editable graph; `compile_dag` and `report_from_dag` honor its
+`notes["physical_storage"]` instead of scaling its bytes a second time.
+To change layouts, project the original semantic input again. Live Torch
+captures retain their arithmetic-width storage contract.
+
+For `factor = w @ w; y = (x @ factor) @ w`, a 5 × 5 parameter at 0.75
+bytes per element occupies 18.75 modeled bytes and contributes 56.25
+bytes of reads. The result of the first product uses activation precision.
+A blueprint can precompute it at weight load. The second product depends
+on the external argument `x` even though its only graph parent is static,
+so it stays in the runtime plan.
+
+The [tensor schedule](../cpp/src/performance/tensor_work.cpp) keeps
+non-floating inputs such as token IDs at their declared widths. For an
+INT64 lookup with three output channels followed by ReLU, the peak per
+token at activation width `a` is `max(8 + 3*a, 6*a)` bytes: allocate the
+lookup output before releasing the indices, then the ReLU output before
+releasing its input. The first stage dominates at FP16, the second at
+FP32. The solver and serving capacity calculation evaluate the same live
+sets. These are storage requirements for the linked order, separate from
+allocator overheads and any scheduling changes in a generated executable.
+
+### Replaying sampled stages and auxiliary results
+
+A sampled execution carries two complementary descriptions. The operator
+ledger records the actual work convention and the traffic of each unfused
+kernel. Its stage partition records which values escaped fusion. For example,
+a 32 × 128 BF16 layer normalization with a learned scale and bias reads or
+writes 16,896 bytes at the stage boundary. The original kernel also writes
+two 32-element FP32 statistics, for 17,152 unfused bytes. The latter is the
+traffic used by the resource solver. A captured GELU keeps its measured
+operation convention, while an authored tensor program uses its operator
+equations.
+
+The [shared stage accountant](../cpp/src/performance/stage_traffic.cpp)
+measures a storage **union** at each fused cut, separately from the ordered
+operand reads in `Q_unfused_MB`. For `x @ w + x`, with x = [32,64] and
+w = [64,64] in W4A16, the fused stage reads x once, reads w and writes the
+result: 4,096 + 2,048 + 4,096 = 10,240 bytes. Eager execution also reads
+x again and sends the intermediate through storage, reaching 22,528 bytes.
+Two operands of `w @ w` likewise share a single resident range across the
+cut, but both contribute to the operator's logical traffic. Two disjoint
+slices are separate reads. These cases are checked against live, serialized
+and authored paths in [the convergence tests](../tests/graph/test_graph_convergence.py).
+
+Token IDs, pooling indices and auxiliary statistics keep their own widths.
+Returning the indices of a max pool adds an observable output of the same
+site, rather than a second kernel. Likewise, a sliced or shared weight
+retains one resident allocation even when the first operand reveals only
+part of its storage. The [cross-engine replay tests](../tests/graph/test_semantic_storage.py)
+exercise private formats, historical trace data, aliasing and retargeting.
 
 ### Execution phases
 
@@ -325,6 +412,31 @@ in native code. `RecipeGraph::compile()` produces a graph plan. The
 and labels. `AttentionAccounting` binds the same named work convention for
 traced and inferred calls.
 
+For a named operator, `dag_from_op` binds the same native recipe with
+`OperatorRecipe::project(constraints, format, backward_ratio, overrides)`.
+This also accepts per-call geometry from an operator selected in a saved
+program. The machine supplies both storage widths and the fast-memory budget.
+A GEMM stores its right operand once by default, while the two activations
+scale with batch. A linked operator can put the parameter on either side or
+use two activations. Repeated reads of one allocation contribute to traffic
+separately. The editable DAG retains these roles for cache-tier evaluation.
+
+```python
+from proofline import compile_constraints, dag_from_op
+
+machine = compile_constraints("h100", config={
+    "catalogs": {"formats": {"w4a16": {"storage_bytes": 0.75, "aliases": ["ice4"]}}}
+})
+product = dag_from_op("gemm", machine, dtype="ice4", M=32, K=64, N=128)
+assert product.param_bytes == 6144
+assert product.nodes[0].Q_fwd == 4096 + 6144 + 8192
+```
+
+For `sdpa`, `N` counts queries and `N_kv` defaults to `N`. Set `N_kv`
+independently for cross-attention or cached decode. With `causal=True`,
+`bottom_right=True` selects decode alignment; the default aligns the first
+query and key.
+
 An entry in [graph_ops](../proofline/config/data/graph_ops.json) can describe
 either an aggregate cost (`let.work`, `let.traffic`, optional `let.steps`) or
 an explicit graph. The following example defines two parallel branches,
@@ -353,7 +465,10 @@ assert compile_dag(dag).estimate(GPU_PRESETS["h100"], "forward").steps == 4
 - `parameters` provides defaults; `let` derives other values. Expressions can
   reference other variables by name, including later declarations. They are
   compiled to the [numeric VM](expressions.md). Built-in variables include
-  `element_bytes`, `fast_bytes`, and `sdpa_backward_ratio`.
+  `element_bytes` (activation width), `weight_bytes` (parameter width),
+  `fast_bytes`, and `sdpa_backward_ratio`. A pre-existing local declaration
+  of `weight_bytes` still takes precedence. The uniform-width aggregate
+  frontend binds both widths to the supplied `element_bytes`.
 - `name` defaults to `kind`; `after` names predecessor stages. Omission means
   independently ready. Each repeat extends a chain, using the zero-based
   index `i`. Zero iterations preserve incoming edges. `label` accepts

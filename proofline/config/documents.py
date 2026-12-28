@@ -143,6 +143,9 @@ class Layer:
     defaults: Rows
     catalogs: Mapping[str, Rows]
     program: Table | None
+    # A resolved compiler input owns its entire namespace. User documents
+    # remain overlays, including when applied on top of a resolved input.
+    replaces_catalogs: bool = False
 
     @classmethod
     def read(cls, source: Source) -> Layer:

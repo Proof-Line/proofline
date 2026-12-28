@@ -90,7 +90,6 @@ def _verify_cpu_semantic_parity(
 ) -> dict[str, Any]:
     """Execute the exact lowered group sequence in PyTorch FP32 on CPU vs original `model(sample_input)`."""
     import torch
-    import torch.fx as fx
 
     # Check if inputs & model params are already float32; if mixed/bf16/fp16, compare in FP32 consistently
     has_lowp = any(t.is_floating_point() and t.dtype != torch.float32 for t in cpu_args) or any(
@@ -119,6 +118,23 @@ def _verify_cpu_semantic_parity(
             if torch.is_tensor(val):
                 val = val.detach().cpu().float() if val.is_floating_point() else val.detach().cpu()
             env[n] = val
+
+    with torch.no_grad():
+        try:
+            return _verify_group_sequence(list(gm.graph.nodes), groups, env, ref_out, ref_mod)
+        finally:
+            torch.random.set_rng_state(rng_after_ref)
+
+
+def _verify_group_sequence(
+    nodes: Sequence[Any],
+    groups: Sequence[Mapping[str, Any]],
+    env: dict[Any, Any],
+    ref_out: Any,
+    ref_mod: Any = None,
+) -> dict[str, Any]:
+    """Evaluate the same selected groups for FX and detached tensor programs."""
+    import torch
 
     def _to_fp32_tensor(x: Any) -> Any:
         if torch.is_tensor(x) and x.is_floating_point():
@@ -242,8 +258,8 @@ def _verify_cpu_semantic_parity(
                 for n in g["nodes"]:
                     desc = g["pw_descs"][n]
                     if desc["kind"] == "binary":
-                        lv = local_env[desc["lhs"]] if isinstance(desc["lhs"], fx.Node) else float(desc["lhs"])
-                        rv = local_env[desc["rhs"]] if isinstance(desc["rhs"], fx.Node) else float(desc["rhs"])
+                        lv = local_env[desc["lhs"]] if desc["lhs"] in local_env else float(desc["lhs"])
+                        rv = local_env[desc["rhs"]] if desc["rhs"] in local_env else float(desc["rhs"])
                         local_env[n] = _eval_pointwise_cpu(desc, lv, rv)
                     else:
                         local_env[n] = _eval_pointwise_cpu(desc, local_env[desc["x"]])
@@ -253,9 +269,13 @@ def _verify_cpu_semantic_parity(
 
             else:
                 node = g["node"]
+                if hasattr(node, "evaluate"):
+                    env[node] = node.evaluate(env)
+                    n_verified += int(not g.get("is_view"))
+                    continue
 
                 def _subst(obj: Any) -> Any:
-                    if isinstance(obj, fx.Node):
+                    if hasattr(obj, "all_input_nodes"):
                         return env[obj]
                     if isinstance(obj, tuple):
                         return tuple(_subst(x) for x in obj)
@@ -277,11 +297,10 @@ def _verify_cpu_semantic_parity(
                 if not g.get("is_view"):
                     n_verified += 1
 
-    torch.random.set_rng_state(rng_after_ref)
-    out_fx = next((n for n in gm.graph.nodes if n.op == "output"), None)
+    out_fx = next((n for n in nodes if n.op == "output"), None)
 
     def _subst_out(obj: Any) -> Any:
-        if isinstance(obj, fx.Node):
+        if hasattr(obj, "all_input_nodes"):
             return env[obj]
         if isinstance(obj, tuple):
             return tuple(_subst_out(x) for x in obj)

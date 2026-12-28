@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from proofline.compiler.forge.common import _register_option
 from proofline.compiler.plans.policy import current_policy
 from proofline.hardware.devices import GPU
 
@@ -26,7 +27,11 @@ def _emit_triton_autotune_scaffold(
     prob = gemm_plan["problem"]
     batch = int(prob["batch"])
     m, n, k = int(prob["M"]), int(prob["N"]), int(prob["K"])
+    domain: dict[str, Any] = gemm_plan.get("domain", {})
+    if domain and domain["backend"] != "triton":
+        raise ValueError("Triton emission requires solve_gemm_schedule(..., backend='triton')")
     configs = gemm_plan.get("triton_autotune_configs") or []
+    workspace: dict[int, int] = {}
     cfg_lines: list[str] = []
     for cfg in configs[: current_policy().search.scaffold_candidates]:
         bm = int(cfg["BLOCK_SIZE_M"])
@@ -34,11 +39,12 @@ def _emit_triton_autotune_scaffold(
         bk = int(cfg["BLOCK_SIZE_K"])
         gm = int(cfg.get("GROUP_SIZE_M", 1))
         sk = int(cfg.get("SPLIT_K", 1))
+        workspace[sk] = batch * m * n * 4 * sk if sk > 1 else 0
         st = int(cfg.get("num_stages", 3))
         nw = int(cfg.get("num_warps", 4))
         cfg_lines.append(
             f"    triton.Config({{'BLOCK_SIZE_M': {bm}, 'BLOCK_SIZE_N': {bn}, 'BLOCK_SIZE_K': {bk}, "
-            f"'GROUP_SIZE_M': {gm}, 'SPLIT_K': {sk}}}, num_stages={st}, num_warps={nw}),"
+            f"'GROUP_SIZE_M': {gm}, 'SPLIT_K': {sk}}}, num_stages={st}, num_warps={nw}{_register_option(cfg.get('maxnreg'))}),"
         )
     cfg_block = "\n".join(cfg_lines) if cfg_lines else "    # No feasible Triton config under device SMEM/reg cap"
 
@@ -90,6 +96,8 @@ def _emit_triton_autotune_scaffold(
         f"import math\n"
         f"import torch\n"
         f"import triton\n\n"
+        f"# Split-K uses one FP32 plane per partition and a separate reduction.\n"
+        f"PROOFLINE_SPLIT_K_WORKSPACE_BYTES = {workspace!r}\n"
         f"PROOFLINE_AUTOTUNE_CONFIGS = [\n"
         f"{cfg_block}\n"
         f"]\n\n"

@@ -5,28 +5,33 @@ from __future__ import annotations
 import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
-from proofline._native import launch_plan, routing
+from proofline._native import launch_plan, routing, serving_ir
 from proofline._utils import strict_float, strict_int
 from proofline.config import Catalog, settings
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.ir import SemanticInput, physical
 from proofline.serving.generation import (
     PREFILL_ONLY,
     ServingPolicy,
-    default_device,
     lower_target,
     selected,
     serving_policy,
 )
+from proofline.serving.ir import ModelInput, prepared_model
 from proofline.serving.models import (
     MODEL_FORMATS,
     LLMConfig,
     mlp_matrix_count,
-    native_shape,
 )
 from proofline.serving.quantization import LLMQuantSpec, _coerce_quant_spec
+
+if TYPE_CHECKING:
+    from proofline.serving.deployment import Offer
+    from proofline.serving.gguf import GGUFSnapshot
 
 _GIB: int = 1024**3
 
@@ -76,12 +81,18 @@ class MoELayerConfig:
     """Top-K layer dimensions resolved in the calling configuration scope."""
 
     name: str = "TopK-MoE-Layer"
-    d_model: int = field(default_factory=lambda: MODEL_FORMATS["native"]["defaults"]["d_model"])
-    d_expert: int = field(default_factory=lambda: MODEL_FORMATS["native"]["defaults"]["d_ff"])
+    d_model: int = field(
+        default_factory=lambda: MODEL_FORMATS["native"]["defaults"]["d_model"]
+    )
+    d_expert: int = field(
+        default_factory=lambda: MODEL_FORMATS["native"]["defaults"]["d_ff"]
+    )
     n_routed_experts: int = field(default_factory=lambda: routing_policy().experts)
     top_k: int = field(default_factory=lambda: routing_policy().top_k)
     n_shared_experts: int = 0
-    mlp_type: str = field(default_factory=lambda: MODEL_FORMATS["native"]["defaults"]["mlp_type"])
+    mlp_type: str = field(
+        default_factory=lambda: MODEL_FORMATS["native"]["defaults"]["mlp_type"]
+    )
     ep_degree: int = 1
     tile_m: int = field(default_factory=lambda: routing_policy().tile_m)
 
@@ -108,7 +119,7 @@ def _report(dist: routing.Distribution) -> dict[str, Any]:
 def analyze_moe_routing_bounds(
     cfg: MoELayerConfig,
     n_tokens: int,
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
     skew: float | None = None,
@@ -119,8 +130,9 @@ def analyze_moe_routing_bounds(
     The optional `observed` entry uses measured counts, not measured latencies.
     Expert order determines the contiguous rank shards used for all witnesses.
     """
-    device: GPU = gpu or default_device()
-    precision: LLMQuantSpec = _coerce_quant_spec(quant).for_device(device)
+    with physical(gpu) as target:
+        device: GPU = target.gpu
+        precision = lower_target(device, _coerce_quant_spec(quant))
     policy: RoutingPolicy = routing_policy()
     tokens: int = max(1, int(n_tokens))
     experts: int = max(1, int(cfg.n_routed_experts))
@@ -144,12 +156,12 @@ def analyze_moe_routing_bounds(
         gate_flops=policy.gate_flops,
     )
     rates: routing.Rates = routing.Rates(
-        tensor_flops=precision.tensor_core_flops(device),
-        scalar_flops=device.peak_flops("fp32"),
-        bandwidth=device.BW,
-        step_seconds=device.tau_graph,
-        weight_bytes=precision.weight_bytes_per_elem(),
-        activation_bytes=precision.act_bytes_per_elem(),
+        tensor_flops=precision.machine.tensor_rate,
+        scalar_flops=precision.machine.scalar_rate,
+        bandwidth=precision.machine.bandwidth,
+        step_seconds=precision.machine.launch_seconds,
+        weight_bytes=precision.weight_bytes,
+        activation_bytes=precision.activation_bytes,
     )
     result: routing.Envelope = routing.evaluate(
         layer, rates, policy.skew if skew is None else float(skew)
@@ -179,7 +191,8 @@ def analyze_moe_routing_bounds(
         "W_exact_GFLOP": uniform["W_exact_GFLOP"],
         "Q_weights_min_MB": collapsed["Q_weights_MB"],
         "Q_weights_max_MB": worst["Q_weights_MB"],
-        "weight_traffic_skew_ratio": worst["Q_weights_MB"] / max(collapsed["Q_weights_MB"], 1e-12),
+        "weight_traffic_skew_ratio": worst["Q_weights_MB"]
+        / max(collapsed["Q_weights_MB"], 1e-12),
         "T_optimistic_lb_us": optimistic,
         "T_balanced_uniform_us": uniform["T_lower_bound_us"],
         "T_parametric_us": parametric["T_lower_bound_us"],
@@ -221,7 +234,7 @@ def _state_elements(layers: int, heads: int, inner: int, state: int) -> int:
     return layers * heads * (inner // heads) * state if heads > 0 else 0
 
 
-def _gguf_layout(source: str | os.PathLike[str], kv_dtype: str) -> _GGUFLayout:
+def _gguf_layout(source: GGUFSnapshot, kv_dtype: str) -> _GGUFLayout:
     from proofline.serving.gguf import _ggml_kv_bytes_per_elem, inspect_gguf_header
 
     hdr: dict[str, Any] = inspect_gguf_header(source)
@@ -248,7 +261,7 @@ def _gguf_layout(source: str | os.PathLike[str], kv_dtype: str) -> _GGUFLayout:
         sliding_layers=0,
         window=0,
         budget=int(hdr.get("sparse_attn_kv_budget") or 0),
-        kv_bytes=kv_dimensions * _ggml_kv_bytes_per_elem(kv_dtype),
+        kv_bytes=kv_dimensions * _ggml_kv_bytes_per_elem(kv_dtype, source),
     )
 
 
@@ -272,7 +285,9 @@ class OffloadStudy:
             "n_routed_experts": layout.experts,
             "top_k": layout.top_k,
             "verify_tokens_M": verified,
-            "active_expert_fraction_M": round(result.active_fraction, 5) if generated else 0.0,
+            "active_expert_fraction_M": round(result.active_fraction, 5)
+            if generated
+            else 0.0,
             "pinned_backbone_and_kv_GiB": round(result.pinned_bytes / _GIB, 3),
             "routed_expert_pool_GiB": round(layout.expert_pool / _GIB, 3),
             "ngram_host_table_GiB": round(layout.host_table / _GIB, 3),
@@ -302,8 +317,8 @@ class OffloadStudy:
 
 
 def analyze_moe_offload_placement(
-    cfg_or_gguf: LLMConfig | str | os.PathLike[str],
-    gpu: GPU | None = None,
+    cfg_or_gguf: ModelInput | str | os.PathLike[str] | GGUFSnapshot,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
     gguf_kv_dtype: str | None = None,
@@ -338,8 +353,8 @@ def analyze_moe_offload_placement(
 
 
 def prepare_offload(
-    cfg_or_gguf: LLMConfig | str | os.PathLike[str],
-    gpu: GPU | None = None,
+    cfg_or_gguf: ModelInput | str | os.PathLike[str] | GGUFSnapshot,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
     gguf_kv_dtype: str | None = None,
@@ -350,69 +365,97 @@ def prepare_offload(
     host_bw_gbs: float | None = None,
     vram_reserve_gib: float | None = None,
     spec_tokens: int = 0,
+    offer: Offer | None = None,
 ) -> OffloadStudy:
     """Resolve host facts for either standalone placement or the fit application."""
     fit: Mapping[str, Any] = settings("fit")
     prompt_len = fit["prompt_len"] if prompt_len is None else prompt_len
     gen_len = fit["gen_len"] if gen_len is None else gen_len
     generated: int = max(0, int(gen_len))
-    device: GPU = gpu or default_device()
-    policy: RoutingPolicy = routing_policy()
-    serving: ServingPolicy = serving_policy()
-    reserve: float = policy.vram_reserve_gib if vram_reserve_gib is None else vram_reserve_gib
-    capacity: float = policy.host_ram_gib if host_ram_gb is None else host_ram_gb
-    bandwidth: float = policy.host_bandwidth_gbs if host_bw_gbs is None else host_bw_gbs
-    tiers: routing.Tiers = routing.Tiers(
-        unified=device.unified_memory,
-        device_bytes=device.usable_vram_bytes(reserve_gib=reserve),
-        host_bytes=capacity * _GIB,
-        device_bandwidth=device.BW,
-        host_bandwidth=max(1.0, bandwidth) * 1e9,
-        link_bandwidth=max(1.0, device.host_bw_gbs or serving.fallback_link_gbs) * 1e9,
-    )
+    from proofline.serving.gguf import packed_input
 
-    options: launch_plan.OffloadPolicy = launch_plan.OffloadPolicy(
-        policy.link_element_bytes,
-        policy.table_sync_rows,
-        serving.ssm_state_bytes,
-        serving.compressed_kv_stride,
-    )
-    batch: int = max(1, int(batch_size))
-    prompt: int = max(0, int(prompt_len))
-    if isinstance(cfg_or_gguf, LLMConfig):
-        if gguf_kv_dtype is not None:
-            raise ValueError("gguf_kv_dtype requires a GGUF file")
-        spec: LLMQuantSpec = _coerce_quant_spec(
-            fit["quant"] if quant is None else quant
-        ).for_device(device)
-        request: launch_plan.ExpertTiers = launch_plan.expert_tiers(
-            native_shape(cfg_or_gguf, cfg_or_gguf.mlp_matrix_count),
-            lower_target(device, spec).precision,
-            tiers,
-            options,
-            prompt,
-            generated,
-            batch,
-            max(0, int(spec_tokens)),
-        )
-        return OffloadStudy(cfg_or_gguf.name, device.name, spec.label, request)
-    # File headers carry measured storage sizes, including packing and shared weights.
-    kv_dtype: str
-    quant_label: str
-    if gguf_kv_dtype is not None:
-        kv_dtype = gguf_kv_dtype
-        quant_label = f"GGUF/KV-{gguf_kv_dtype.strip().upper()}"
+    semantic: serving_ir.Model | GGUFSnapshot
+    if isinstance(cfg_or_gguf, SemanticInput) and cfg_or_gguf.frontend == "gguf":
+        semantic = packed_input(cfg_or_gguf)
+    elif isinstance(cfg_or_gguf, (LLMConfig, serving_ir.Model, SemanticInput)):
+        semantic = prepared_model(cfg_or_gguf)
     else:
-        precision: LLMQuantSpec = _coerce_quant_spec(
-            fit["quant"] if quant is None else quant
-        ).for_device(device)
-        kv_dtype = precision.effective_kv_dtype
-        quant_label = precision.label
-    layout: _GGUFLayout = _gguf_layout(cfg_or_gguf, kv_dtype)
-    tiers_request: launch_plan.ExpertTiers = launch_plan.stored_tiers(
-        layout, tiers, options, prompt, generated, batch, max(0, int(spec_tokens))
-    )
-    return OffloadStudy(layout.name, device.name, quant_label, tiers_request)
+        semantic = packed_input(cfg_or_gguf)
+    with physical(gpu) as target:
+        device: GPU = target.gpu
+        policy: RoutingPolicy = routing_policy()
+        serving: ServingPolicy = serving_policy()
+        reserve: float = (
+            policy.vram_reserve_gib if vram_reserve_gib is None else vram_reserve_gib
+        )
+        capacity: float = policy.host_ram_gib if host_ram_gb is None else host_ram_gb
+        bandwidth: float = (
+            policy.host_bandwidth_gbs if host_bw_gbs is None else host_bw_gbs
+        )
+        tiers: routing.Tiers = routing.Tiers(
+            unified=device.unified_memory,
+            device_bytes=device.usable_vram_bytes(reserve_gib=reserve),
+            host_bytes=capacity * _GIB,
+            device_bandwidth=device.BW,
+            host_bandwidth=max(1.0, bandwidth) * 1e9,
+            link_bandwidth=max(1.0, device.host_bw_gbs or serving.fallback_link_gbs)
+            * 1e9,
+        )
+
+        options: launch_plan.OffloadPolicy = launch_plan.OffloadPolicy(
+            policy.link_element_bytes,
+            policy.table_sync_rows,
+            serving.ssm_state_bytes,
+            serving.compressed_kv_stride,
+        )
+        batch: int = max(1, int(batch_size))
+        prompt: int = max(0, int(prompt_len))
+        request: launch_plan.ExpertTiers
+        if isinstance(semantic, serving_ir.Model):
+            if gguf_kv_dtype is not None:
+                raise ValueError("gguf_kv_dtype requires a GGUF file")
+            shape = semantic.shape
+            if shape is None:
+                raise ValueError(
+                    "Expert placement needs a decoder and its selected precision"
+                )
+            if offer is None:
+                bound = lower_target(
+                    device,
+                    _coerce_quant_spec(fit["quant"] if quant is None else quant),
+                    semantic,
+                )
+                layout_precision, label = bound.precision, bound.label
+            else:
+                layout_precision, label = offer.request.precision, offer.label
+            request = launch_plan.expert_tiers(
+                shape,
+                layout_precision,
+                tiers,
+                options,
+                prompt,
+                generated,
+                batch,
+                max(0, int(spec_tokens)),
+            )
+            return OffloadStudy(semantic.name, device.name, label, request)
+        # File headers carry measured storage sizes, including packing and shared weights.
+        kv_dtype: str
+        quant_label: str
+        if gguf_kv_dtype is not None:
+            kv_dtype = gguf_kv_dtype
+            quant_label = f"GGUF/KV-{gguf_kv_dtype.strip().upper()}"
+        else:
+            selected_quant: LLMQuantSpec = _coerce_quant_spec(
+                fit["quant"] if quant is None else quant
+            ).for_device(device)
+            kv_dtype = selected_quant.effective_kv_dtype
+            quant_label = selected_quant.label
+        layout: _GGUFLayout = _gguf_layout(semantic, kv_dtype)
+        tiers_request: launch_plan.ExpertTiers = launch_plan.stored_tiers(
+            layout, tiers, options, prompt, generated, batch, max(0, int(spec_tokens))
+        )
+        return OffloadStudy(layout.name, device.name, quant_label, tiers_request)
 
 
 publish_records("proofline.llm_moe", MoELayerConfig)

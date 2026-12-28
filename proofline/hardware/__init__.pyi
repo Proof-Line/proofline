@@ -17,6 +17,9 @@ from proofline.hardware.arch_specs import (
 )
 from proofline.hardware.calibrate import load_profile as load_profile
 from proofline.hardware.calibrate import save_profile as save_profile
+from proofline.hardware.constraints import ConstraintIR as ConstraintIR
+from proofline.hardware.constraints import compile_constraints as compile_constraints
+from proofline.hardware.constraints import load_constraints as load_constraints
 from proofline.hardware.devices import GPU as GPU
 from proofline.hardware.devices import GPU_PRESETS as GPU_PRESETS
 from proofline.hardware.devices import Cost as Cost

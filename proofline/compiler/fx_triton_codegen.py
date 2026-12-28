@@ -14,20 +14,32 @@ Zero-NumPy and lazy-`torch` safe: importing this module does not import `torch` 
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
-from proofline._utils import resolve_gpu as _resolve_gpu_shared
+from proofline._native.codegen import (
+    fx_target_restriction,
+)
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
-from proofline.compiler.lowering.gemm import _emit_gemm_epilogue_kernel
+from proofline.compiler.forge.common import _maxnreg, _requested_registers
+from proofline.compiler.lowering.gemm import (
+    _bind_gemm_tiles,
+    _emit_gemm_epilogue_kernel,
+)
 from proofline.compiler.lowering.module import (
     _emit_combined_module,
     _emit_fx_expr_for_node,
 )
 from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
-from proofline.compiler.lowering.partition import _node_fx_inputs, _partition_fx_graph
+from proofline.compiler.lowering.partition import (
+    KernelProgram,
+    _node_fx_inputs,
+    partition_program,
+    reference_group,
+)
 from proofline.compiler.lowering.patterns import _extract_sample_args, _node_tensor_meta
 from proofline.compiler.lowering.pointwise import _emit_pointwise_dag_kernel
 from proofline.compiler.lowering.precision import (
@@ -39,19 +51,21 @@ from proofline.compiler.lowering.traffic import _estimate_group_hbm_and_launches
 from proofline.compiler.lowering.types import (
     LOWERING_PATTERNS,
     _check_ast_valid,
+    _prod,
     _resolve_dtype,
     _safe_ident,
 )
 from proofline.config import effective_settings
-from proofline.hardware.arch_specs import get_arch_capability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.scheduling.defaults import kernel_target
 
 
 def _describe_group_ops(group: Mapping[str, Any], prec: Mapping[str, Any]) -> list[str]:
     pat = group["pattern"]
     if pat == "fused_gemm_epilogue":
         g = group["gemm"]
-        ops = [f"{g['kind']}:{g['module_name']}" if g["module_name"] else str(g["kind"])]
+        ops: list[str] = [f"{g['kind']}:{g['module_name']}" if g["module_name"] else str(g["kind"])]
         if g["bias_kind"] is not None:
             ops.append("bias_add")
         ops.extend(str(st["desc"]["op"]) for st in group["epilogue"])
@@ -60,7 +74,7 @@ def _describe_group_ops(group: Mapping[str, Any], prec: Mapping[str, Any]) -> li
         return ops
     if pat == "fused_rowwise_reduction":
         r = group["reduction"]
-        ops: list[str] = []
+        ops = []
         if group["residual_node"] is not None:
             ops.append("residual_add")
         base = f"{r['red_kind']}:{r['module_name']}" if r["module_name"] else f"{r['red_kind']}{'_decomposed' if r['decomposed'] else ''}"
@@ -74,10 +88,78 @@ def _describe_group_ops(group: Mapping[str, Any], prec: Mapping[str, Any]) -> li
     return [f"{node.op}:{tgt}"]
 
 
+def _bind_launch(group: dict[str, Any], constraints: ConstraintIR) -> None:
+    pattern: str = group["pattern"]
+    if pattern == "unfused_fallback":
+        return
+    precision: dict[str, Any] = group["precision"]
+    product: bool = pattern == "fused_gemm_epilogue"
+    restriction: str = fx_target_restriction(
+        constraints, precision["dtype"], product, bool(precision["allow_tf32"]),
+        precision["fuse_fp8_epilogue"],
+    )
+    if restriction:
+        raise ValueError(f"{constraints.arch}: {restriction}")
+    requested: int | None = _requested_registers("schedule")
+    if product:
+        if requested is not None or constraints.limits.max_registers_per_thread < 255:
+            # Empty searches still deserve the ABI diagnostic rather than
+            # a generic absence of candidates.
+            _maxnreg(constraints, 1, requested)
+        group["launches"], group["sample_dispatch"] = _bind_gemm_tiles(
+            group["gemm"], precision, constraints
+        )
+        group["register_limits"] = {
+            key: _maxnreg(constraints, launch.warps, requested)
+            for key, launch in group["launches"].items()
+        }
+        return
+    from proofline._native.codegen import fx_vector_launch
+
+    if pattern == "fused_pointwise_dag":
+        family: str = "pointwise"
+        extent: int = _prod(group["shape"])
+        rows: int = 0
+    elif pattern == "fused_rowwise_reduction":
+        reduction: dict[str, Any] = group["reduction"]
+        family, extent, rows = reduction["red_kind"], reduction["hidden_dim"], reduction["rows"]
+    else:
+        return
+    block, warps, candidates, adjustment = fx_vector_launch(constraints, family, extent, rows, requested)
+    group["launch"] = block, warps
+    group["maxnreg"] = _maxnreg(constraints, warps, requested)
+    group["vector_domain"] = {"candidates": candidates, "adjustment": adjustment or None}
+
+
+def _launch_report(group: Mapping[str, Any]) -> dict[str, Any]:
+    """Describe the sample route separately from the launcher's live dtype domain."""
+    if "launches" in group:
+        return {
+            "launches": {
+                key: {
+                    "m": tile.m, "n": tile.n, "k": tile.k, "warps": tile.warps,
+                    "stages": tile.stages, "group_m": tile.group_m,
+                    "maxnreg": group["register_limits"][key],
+                }
+                for key, tile in group["launches"].items()
+            },
+            "sample_dispatch": group["sample_dispatch"],
+        }
+    route: str = "reference" if group["pattern"] == "unfused_fallback" else "triton"
+    sample: dict[str, Any] = {"dtype": str(_node_tensor_meta(group["out_node"])[1]), "route": route}
+    if "launch" in group:
+        sample["block"], sample["warps"] = group["launch"]
+        sample["maxnreg"] = group["maxnreg"]
+        return {"sample_dispatch": sample, "vector_domain": group["vector_domain"]}
+    if "fallback_reason" in group:
+        return {"fallback_reason": group["fallback_reason"], "sample_dispatch": sample}
+    return {"sample_dispatch": sample}
+
+
 def lower_fx_module_to_triton(
     model: Any,
     sample_input: Any,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     dtype: str | None = None,
     mixed_precision_plan: Mapping[str, Any] | None = None,
@@ -93,8 +175,8 @@ def lower_fx_module_to_triton(
         FX-traceable PyTorch module (weights are never mutated).
     sample_input : torch.Tensor | Sequence[torch.Tensor]
         Sample CPU input tensor(s) (or positive integer shape tuple) for ShapeProp & CPU parity check.
-    gpu : GPU | str
-        Target single-GPU preset name or `GPU` specification (default: `defaults.forge.fx_gpu`).
+    gpu : GPU | str | ConstraintIR
+        Target physical snapshot, GPU record or preset (default: `defaults.forge.fx_gpu`).
     dtype : str
         Default activation/compute precision (`"bf16"`, `"fp16"`, `"fp32"`, `"fp8_block"`, etc.).
     mixed_precision_plan : Mapping[str, Any] | None
@@ -109,48 +191,50 @@ def lower_fx_module_to_triton(
         If True, executes the exact lowered fused-group execution sequence in FP32 on CPU against
         `model(sample_input)` and reports `cpu_semantic_parity`.
     """
-    options: dict[str, Any] = effective_settings("forge")
-    gpu = options["fx_gpu"] if gpu is None else gpu
-    dtype = options["dtype"] if dtype is None else dtype
+    from proofline.host.kernels import forge_ir
+
+    cap: ConstraintIR = kernel_target(
+        effective_settings("forge")["fx_gpu"] if gpu is None else gpu, caller="fx_triton_codegen"
+    )
+    return forge_ir(
+        None, cap, "fx_codegen", live=LiveModule(model, sample_input),
+        dtype=dtype, mixed_precision_plan=mixed_precision_plan, max_rel_error=max_rel_error,
+        fuse_fp8_epilogue=fuse_fp8_epilogue, verify_cpu=verify_cpu,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class LiveModule:
+    model: Any
+    sample_input: Any
+
+
+@dataclass(frozen=True, slots=True)
+class KernelInvocation:
+    """Region plus concrete evidence and state binding capabilities for one invocation."""
+    program: KernelProgram
+    dtype: str
+    identity: dict[str, Any]
+    precision_subject: Any
+    verify: Callable[[Sequence[dict[str, Any]]], dict[str, Any]]
+    samples: Any = None
+    axes: Mapping[str, Any] | None = None
+
+
+def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelInvocation:
     import torch
     import torch.fx as fx
     import torch.nn as nn
     from torch.fx.passes.shape_prop import ShapeProp
 
-    # Strict validation (reject bool-as-int, NaN/Inf, <=0, multi-GPU)
-    dev = _resolve_gpu_shared(gpu, single_only=True, caller="fx_triton_codegen")
-    cap = get_arch_capability(dev)
-    base_dtype = _resolve_dtype(dtype)
-    _strict_bool(fuse_fp8_epilogue, "fuse_fp8_epilogue")
-    _strict_bool(verify_cpu, "verify_cpu")
-    eps_budget: float | None = None
-    if max_rel_error is not None:
-        eps_budget = _strict_float(max_rel_error, "max_rel_error", min_val=0.0, exclusive_min=True)
+    from proofline.host.ir import _revision, workload_revision
+
+    model, sample_input = live.model, live.sample_input
+    base_dtype: str = _resolve_dtype(effective_settings("forge")["dtype"] if dtype is None else dtype, cap)
     if not isinstance(model, nn.Module):
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
     cpu_args = tuple(t.detach().cpu() for t in raw_args)
-
-    # Optionally solve mixed precision automatically when `max_rel_error` is given
-    active_mp_plan = mixed_precision_plan
-    if active_mp_plan is None and eps_budget is not None:
-        try:
-            from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
-
-            mp_in: Any = cpu_args[0] if len(cpu_args) == 1 else cpu_args
-            active_mp_plan = solve_mixed_precision_pareto(
-                model,
-                mp_in,
-                gpu=dev,
-                error_budgets=[eps_budget],
-                max_rel_error=eps_budget,
-                verify_end_to_end_cpu=True,
-            )
-        except ValueError:
-            # Module has no Linear/Conv2d (e.g., pure RMSNorm or pointwise SwiGLU) -> keep default precision + SFU flag
-            active_mp_plan = None
-
-    layer_prec_map, mp_summary = _extract_layer_precision_map(active_mp_plan, eps_budget)
 
     # Trace a deep copy on CPU without mutating original model weights or buffers
     try:
@@ -165,7 +249,119 @@ def lower_fx_module_to_triton(
     with torch.no_grad():
         ShapeProp(gm).propagate(*cpu_args)
 
-    groups = _partition_fx_graph(gm)
+    program: KernelProgram = KernelProgram.capture(gm)
+    # The live dialect binds state by path. Value bytes and runtime object
+    # identities do not participate in a structural workload revision.
+    semantic: str = _revision("fx", {
+        "graph": gm.code,
+        "modules": {name: (type(mod).__qualname__, mod.extra_repr(), mod.training)
+                    for name, mod in gm.named_modules() if name},
+    })
+    binding: str = _revision("binding", {
+        "inputs": [(tuple(t.shape), str(t.dtype), tuple(t.stride())) for t in cpu_args],
+        "state": {key: (tuple(t.shape), str(t.dtype)) for key, t in
+                  (*gm.named_parameters(), *gm.named_buffers())},
+    })
+    identity: dict[str, Any] = {
+        "semantic_revision": semantic, "binding_revision": binding,
+        "workload_revision": workload_revision(semantic, binding, dtype=base_dtype, eval_mode=not model.training),
+    }
+    return KernelInvocation(
+        program, base_dtype, identity, model,
+        verify=lambda groups: _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups),
+        samples=cpu_args[0] if len(cpu_args) == 1 else cpu_args,
+    )
+
+
+def lower_program(
+    program: KernelProgram,
+    cap: ConstraintIR,
+    base_dtype: str,
+    *,
+    precision_subject: Any,
+    samples: Any = None,
+    axes: Mapping[str, Any] | None = None,
+    mixed_precision_plan: Mapping[str, Any] | None = None,
+    max_rel_error: float | None,
+    fuse_fp8_epilogue: bool,
+    verify_cpu: bool,
+    verify: Callable[[Sequence[dict[str, Any]]], dict[str, Any]],
+) -> dict[str, Any]:
+    """Plan precision and lower one ordered region with optional execution capabilities."""
+    _strict_bool(fuse_fp8_epilogue, "fuse_fp8_epilogue")
+    _strict_bool(verify_cpu, "verify_cpu")
+    if max_rel_error is not None:
+        max_rel_error = _strict_float(max_rel_error, "max_rel_error", min_val=0.0, exclusive_min=True)
+    plan: Mapping[str, Any] | None = mixed_precision_plan
+    if plan is None and max_rel_error is not None and any(
+        op.opcode in ("linear", "conv2d", "matmul", "addmm") for op in program.operations.values()
+    ):
+        from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
+
+        try:
+            plan = solve_mixed_precision_pareto(
+                precision_subject, samples, gpu=cap, max_rel_error=max_rel_error,
+                error_budgets=[max_rel_error], verify_end_to_end_cpu=samples is not None,
+                **(axes or {}),
+            )
+        except ValueError:
+            # Functional products need not correspond to calibratable module layers.
+            if samples is None:
+                raise
+    precision, summary = _extract_layer_precision_map(plan, max_rel_error)
+    if plan:
+        for layer in plan.get("layers", ()):
+            if isinstance(layer, Mapping) and layer.get("layer") in precision:
+                for site in layer.get("site_ids", ()):
+                    precision[f"site{site}"] = precision[layer["layer"]]
+    return _lower_partition(
+        program, partition_program(program), cap, base_dtype, precision, summary,
+        max_rel_error, fuse_fp8_epilogue, verify if verify_cpu else None,
+    )
+
+
+def _lower_partition(
+    program: KernelProgram,
+    partition: Sequence[dict[str, Any]],
+    cap: ConstraintIR,
+    base_dtype: str,
+    layer_prec_map: Mapping[str, Mapping[str, Any]],
+    mp_summary: Mapping[str, Any] | None,
+    eps_budget: float | None,
+    fuse_fp8_epilogue: bool,
+    verify: Callable[[Sequence[dict[str, Any]]], dict[str, Any]] | None,
+) -> dict[str, Any]:
+    """Bind the physical implementation once, regardless of graph frontend."""
+    nodes: list[Any] = program.nodes
+
+    def precision(group: Mapping[str, Any]) -> dict[str, Any]:
+        return _resolve_group_precision(
+            group.get("module_names") or (),
+            [node.name for node in group["nodes"]],
+            base_dtype,
+            layer_prec_map,
+            constraints=cap,
+            fuse_fp8_epilogue=fuse_fp8_epilogue,
+            is_gemm=group["pattern"] == "fused_gemm_epilogue",
+            is_reduction=group["pattern"] == "fused_rowwise_reduction",
+            max_rel_error=eps_budget,
+        )
+
+    # Bind launches before assigning kernel IDs. A declined group expands
+    # to its original framework operations, including external epilogue uses.
+    groups: list[dict[str, Any]] = []
+    for group in partition:
+        group["precision"] = precision(group)
+        try:
+            _bind_launch(group, cap)
+        except (ValueError, OverflowError) as issue:
+            for node in group["nodes"]:
+                original: dict[str, Any] = reference_group(node)
+                original["precision"] = precision(original)
+                original["fallback_reason"] = str(issue)
+                groups.append(original)
+        else:
+            groups.append(group)
 
     # Emit kernels, validate ASTs, and account HBM/launches
     kernel_entries: list[dict[str, Any]] = []
@@ -183,29 +379,20 @@ def lower_fx_module_to_triton(
         pattern_counts[pat] = pattern_counts.get(pat, 0) + 1
         kid = f"k{idx}_{pat}"
         fx_node_names = [n.name for n in g["nodes"]]
-        prec = _resolve_group_precision(
-            g.get("module_names") or (),
-            fx_node_names,
-            base_dtype,
-            layer_prec_map,
-            fuse_fp8_epilogue=fuse_fp8_epilogue,
-            is_gemm=(pat == "fused_gemm_epilogue"),
-            is_reduction=(pat == "fused_rowwise_reduction"),
-            max_rel_error=eps_budget,
-        )
+        prec: dict[str, Any] = g["precision"]
         if prec["source"] == "mixed_precision_plan":
             any_mp_applied = True
         if prec["fuse_fp8_epilogue"]:
             any_fp8_fused = True
 
         if pat == "fused_gemm_epilogue":
-            em = _emit_gemm_epilogue_kernel(g, kid, dev, prec)
+            em = _emit_gemm_epilogue_kernel(g, kid, cap, prec)
             code_str = em["standalone_code"]
         elif pat == "fused_rowwise_reduction":
-            em = _emit_rowwise_reduction_kernel(g, kid, dev, prec)
+            em = _emit_rowwise_reduction_kernel(g, kid, cap, prec)
             code_str = em["standalone_code"]
         elif pat == "fused_pointwise_dag":
-            em = _emit_pointwise_dag_kernel(g, kid, dev, prec)
+            em = _emit_pointwise_dag_kernel(g, kid, cap, prec)
             code_str = em["standalone_code"]
         else:
             node = g["node"]
@@ -226,7 +413,7 @@ def lower_fx_module_to_triton(
             em = {"standalone_code": code_str, "kernel_and_launcher_code": "", "launcher_name": f"run_{kid}"}
 
         ast_ok, ast_err = _check_ast_valid(code_str)
-        u_b, f_b, u_k, f_k = _estimate_group_hbm_and_launches(g, prec)
+        u_b, f_b, u_k, f_k = _estimate_group_hbm_and_launches(g, prec, cap, program)
         saved_b = max(0.0, u_b - f_b)
         total_unfused_b += u_b
         total_fused_b += f_b
@@ -238,6 +425,7 @@ def lower_fx_module_to_triton(
         kernel_entries.append(
             {
                 "kernel_id": kid,
+                **_launch_report(g),
                 "pattern": pat,
                 "fused_ops": _describe_group_ops(g, prec),
                 "fx_nodes": fx_node_names,
@@ -262,7 +450,7 @@ def lower_fx_module_to_triton(
     launch_red_x = (float(total_unfused_k) / float(total_fused_k)) if total_fused_k > 0 else 1.0
 
     summary: dict[str, Any] = {
-        "n_fx_nodes": len([n for n in gm.graph.nodes if n.op not in ("placeholder", "get_attr", "output")]),
+        "n_fx_nodes": len([n for n in nodes if n.op not in ("placeholder", "get_attr", "output")]),
         "n_groups": len(groups),
         "n_triton_kernels": sum(1 for k in kernel_entries if k["pattern"] != "unfused_fallback"),
         "n_fallback_ops": pattern_counts.get("unfused_fallback", 0),
@@ -280,14 +468,14 @@ def lower_fx_module_to_triton(
         "fp8_epilogue_fused": any_fp8_fused,
     }
 
-    combined_code = _emit_combined_module(gm, groups, emitted_records, dev, base_dtype, summary)
+    combined_code = _emit_combined_module(nodes, groups, emitted_records, cap, base_dtype, summary)
     comb_ok, comb_err = _check_ast_valid(combined_code)
     summary["combined_ast_valid"] = comb_ok
     if comb_err is not None:
         summary["combined_ast_error"] = comb_err
 
-    if verify_cpu:
-        parity = _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups)
+    if verify is not None:
+        parity = verify(groups)
         parity_verified = isinstance(parity, Mapping) and parity.get("verified") is True
         provenance = (
             "FX_TRITON_CODEGEN+CPU_FP32_VERIFIED"
@@ -306,7 +494,8 @@ def lower_fx_module_to_triton(
 
     result: dict[str, Any] = {
         "kind": "fx_triton_codegen",
-        "device": dev.name,
+        "device": cap.profile.name,
+        "constraint_revision": cap.revision(),
         "arch": cap.arch,
         "dtype": base_dtype,
         "unfused_kernels": summary["unfused_kernels"],

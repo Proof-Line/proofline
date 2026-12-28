@@ -19,7 +19,7 @@ import sys
 import time
 from pathlib import Path
 from statistics import median
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -98,9 +98,16 @@ def catalog(root: Path, previous: Path, control: Path) -> Record:
     return result
 
 
-def _models(case: Record, seed: int) -> tuple[Models, list[Tensor]]:
+def _models(
+    case: Record, seed: int, prepare_order: tuple[str, ...] = ()
+) -> tuple[Models, list[Tensor]]:
     key: str = case["key"]
     paths: dict[str, Path] = {k: Path(v) for k, v in case["paths"].items()}
+    if prepare_order:
+        # Rotating hot calls cannot exchange allocator addresses, private
+        # graph pools or library state acquired at first invocation. Keep
+        # route names stable while rotating publication slots across runs.
+        paths = {k: paths[k] for k in ("original", *prepare_order)} | paths
     models: Models = {}
     inputs: list[Tensor]
     if key == "projection":
@@ -132,7 +139,11 @@ def _models(case: Record, seed: int) -> tuple[Models, list[Tensor]]:
         candidate: nn.Module
         # A fresh comparison has only the current exports. Retain the
         # archived load order for studies with a previous publication.
-        first: str = "multiversion" if "multiversion" in paths else "default"
+        first: str = (
+            prepare_order[0]
+            if prepare_order
+            else ("multiversion" if "multiversion" in paths else "default")
+        )
         reference, candidate, inputs = deploy._models(w, paths[first], "cuda")
         models["original"] = reference
         known: dict[tuple[tuple[str, str], ...], nn.Module] = {
@@ -277,7 +288,7 @@ def _execute(name: str, case: Record, args: argparse.Namespace, seed: int) -> Re
         gc.collect()
         CUDA.empty_cache()
         with torch.inference_mode(False):
-            models, inputs = _models(case, args.seed)
+            models, inputs = _models(case, args.seed, tuple(args.prepare_order))
         # Cora and MNIST train at first load in a fresh checkout. Record
         # their actual checkpoints alongside the timed input identities.
         if "checkpoint" in case:
@@ -313,6 +324,7 @@ def _execute(name: str, case: Record, args: argparse.Namespace, seed: int) -> Re
             "all_inputs_sha256": compare_decode._prompt_digest(torch.cat(inputs)),
             "parameters": sum(p.numel() for p in models["original"].parameters()),
             "routes": {},
+            "preparation_order": list(models),
         }
         print("preparing", name, list(inputs[0].shape), list(models), flush=True)
 
@@ -329,8 +341,9 @@ def _execute(name: str, case: Record, args: argparse.Namespace, seed: int) -> Re
                 # a graph whose intermediate output slots can be overwritten.
                 compare_forward._prime(model, inputs[0])
             if label in COMPILED:
-                models[label] = torch.compile(
-                    model, backend="inductor", mode=COMPILED[label]
+                models[label] = cast(
+                    nn.Module,
+                    torch.compile(model, backend="inductor", mode=COMPILED[label]),
                 )
             fn: nn.Module = models[label]
             y: Tensor = fn(inputs[0])
@@ -431,6 +444,12 @@ def main() -> None:
     parser.add_argument("--out", type=Path)
     parser.add_argument("--models", nargs="+")
     parser.add_argument("--routes", nargs="+")
+    parser.add_argument(
+        "--prepare-order",
+        nargs="+",
+        default=[],
+        help="Initialize these published projects first, in order, after the reference",
+    )
     parser.add_argument("--rounds", type=int, default=128)
     parser.add_argument("--seed", type=int, default=1224)
     parser.add_argument(
@@ -468,9 +487,18 @@ def main() -> None:
     )
     if args.routes and "original" not in args.routes:
         parser.error("--routes must include original for paired comparisons")
+    if "original" in args.prepare_order or len(set(args.prepare_order)) != len(
+        args.prepare_order
+    ):
+        parser.error("--prepare-order takes distinct non-reference projects")
     rotation: int = args.seed if args.order_seed is None else args.order_seed
     args.out.mkdir(exist_ok=True, parents=True)
     for name in args.models or list(cases):
+        missing: set[str] = set(args.prepare_order).difference(cases[name]["paths"])
+        if missing:
+            parser.error(
+                f"{name}: unknown projects in --prepare-order: {sorted(missing)}"
+            )
         file: Path = args.out / (name + ".json")
         if args.resume and file.is_file():
             continue

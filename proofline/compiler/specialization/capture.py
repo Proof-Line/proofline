@@ -11,7 +11,7 @@ import ast
 import copy
 from collections import Counter
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from proofline.host.source import forwards
 
@@ -327,10 +327,29 @@ class _Capture(ast.NodeVisitor):
         )
         return replace(kernel, broadcast_inputs=repeated)
 
+    def _sample_shape(self, operand: str) -> tuple[int, ...]:
+        if self.model is None or not operand.startswith("self."):
+            return self.branch_shapes.get(operand, self.samples.get(operand, ()))
+
+        import torch
+
+        from ._dispatch import _pl_member
+
+        # Inspect the registered state, including nn.Linear.weight. Reading a
+        # Python descriptor here would evaluate an unobserved branch at compile time.
+        value: object = self.model
+        for field in operand.split(".")[1:]:
+            value = _pl_member(value, field)
+        if type(value) in (torch.Tensor, torch.nn.Parameter):
+            return tuple(cast(torch.Tensor, value).shape)
+        return ()
+
     def _match(
         self, expr: ast.expr, span: ast.expr | ast.stmt, prefix: str = ""
     ) -> bool:
-        result: tuple[Kernel, str] | None = translate(expr, self.names, self.model)
+        result: tuple[Kernel, str] | None = translate(
+            expr, self.names, self.model, self._sample_shape
+        )
         if result is None:
             return False
         kernel, guard = result
@@ -354,17 +373,12 @@ class _Capture(ast.NodeVisitor):
         # different row count from the model input. Record the observed
         # operand shape as a planning hint; runtime still checks actual sizes.
         if not hint:
-            first: str = kernel.inputs[0]
-            hint = self.samples.get(first, ())
-            if self.model is not None and first.startswith("self."):
-                import torch
-
-                name: str = first.removeprefix("self.")
-                value: torch.Tensor | None = self.model._parameters.get(
-                    name, self.model._buffers.get(name)
-                )
-                if value is not None and not torch.nn.parameter.is_lazy(value):
-                    hint = tuple(value.shape)
+            hint = self._sample_shape(kernel.inputs[0])
+        output_columns: int = 0
+        if kernel.family == "gemm":
+            right: tuple[int, ...] = self._sample_shape(kernel.inputs[1])
+            if len(right) == 2:
+                output_columns = right[0 if kernel.transpose_b else 1]
         self.sites.append(
             Site(
                 kernel=kernel,
@@ -376,6 +390,7 @@ class _Capture(ast.NodeVisitor):
                 shape_hint=hint,
                 replacement_prefix=prefix,
                 guard=guard,
+                output_columns=output_columns,
             )
         )
         return True

@@ -94,10 +94,16 @@ pair_program(const KernelProgram& kernel) {
 }
 
 std::string
-cuda_rotary(const KernelProgram& program, bool direct, const std::optional<RankedAccess>& ranked) {
+cuda_rotary(
+    const KernelProgram& program,
+    bool direct,
+    const std::optional<RankedAccess>& ranked,
+    std::span<const LaunchBucket> tiles
+) {
     std::string source = R"PY(
-_rotary_KEY = _cuda_storage + r"""
-extern "C" __global__ void region(
+_rotary_KEY = _cuda_storage + r""")PY"
+                         + cuda_entry(program)
+                         + R"PY(
     const scalar* x0, const scalar* x1, const scalar* x2, const scalar* x3,
     scalar* real, scalar* imag, int size)PY";
     if (ranked)
@@ -124,7 +130,9 @@ extern "C" __global__ void region(
 """
 
 
-def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int)PY";
+def _launch_KEY(args: tuple[torch.Tensor, ...])PY";
+    if (tiles.empty())
+        source += ", block: int, warps: int";
     if (!ranked)
         source += ",\n                layout: tuple[_Layout, ...]";
     source += direct ? ") -> tuple[torch.Tensor, torch.Tensor]:\n" : ") -> _CudaPrepared:\n";
@@ -138,6 +146,9 @@ def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int)PY";
         source = source.replace("INDEX" + str(port), address)
 )PY";
     source += "    size: int = args[0].numel()\n";
+    if (!tiles.empty())
+        source += "    block, warps = " + launch_tile(tiles, "size") + "\n";
+    source += bind_cuda_registers(program);
     if (direct)
         return source
                + "    real: torch.Tensor = args[0].new_empty(args[0].shape)\n"
@@ -157,7 +168,8 @@ std::string
 triton_rotary(
     const KernelProgram& program,
     bool direct,
-    const std::optional<RankedAccess>& ranked
+    const std::optional<RankedAccess>& ranked,
+    std::span<const LaunchBucket> tiles
 ) {
     std::string source = R"(    @triton.jit
     def _kernel_KEY(x0, x1, x2, x3, out_r, out_i, size)";
@@ -194,7 +206,9 @@ triton_rotary(
         source += "\n_bound_KEY: dict = {}\n";
     source += R"(
 
-def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int)";
+def _launch_KEY(args: tuple[torch.Tensor, ...])";
+    if (tiles.empty())
+        source += ", block: int, warps: int";
     if (!ranked)
         source += ",\n                layout: tuple[_Layout, ...]";
     source += ") -> ";
@@ -205,23 +219,25 @@ def _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int)";
         if (ranked)
             source += "    steps = (args[0].stride(), args[1].stride(), args[2].stride(), "
                       "args[3].stride())\n";
-        source += triton_direct_lookup(
-            "KEY",
-            4,
-            ranked ? ", block, warps, steps" : ", block, warps, layout"
-        );
+        std::string geometry = tiles.empty() ? ", block, warps" : "";
+        geometry += ranked ? ", steps" : ", layout";
+        source += triton_direct_lookup("KEY", 4, geometry);
         if (ranked)
             source += "    dims = tuple(args[0].shape[1:])\n";
     }
-    source += R"(    size: int = args[0].numel()
-    grid: tuple[int] = (triton.cdiv(size, block),)
+    source += "    size: int = args[0].numel()\n";
+    if (!tiles.empty())
+        source += "    block, warps = " + launch_tile(tiles, "size") + "\n";
+    source += R"(    grid: tuple[int] = (triton.cdiv(size, block),)
     out_r: torch.Tensor = torch.empty_like(args[0], memory_format=torch.contiguous_format)
     out_i: torch.Tensor = torch.empty_like(out_r)
 )";
     const std::string parameters = ranked ? ", dims, steps" : ", layout";
     source += "    compiled = _kernel_KEY[grid](*args, out_r, out_i, size"
               + parameters
-              + ", BLOCK=block, num_warps=warps, enable_fp_fusion=False)\n"
+              + ", BLOCK=block, "
+              + triton_team(program)
+              + ", enable_fp_fusion=False)\n"
                 "    run = _triton_runner(compiled, grid[0], args[0].device.index)\n"
                 "    if run is None:\n";
     source += direct ? "        return out_r, out_i\n"
@@ -270,7 +286,8 @@ std::string
 triton_rotary_autograd(
     const KernelProgram& program,
     bool direct,
-    const std::optional<RankedAccess>& ranked
+    const std::optional<RankedAccess>& ranked,
+    std::span<const LaunchBucket> tiles
 ) {
     if (program.input_count != 4 || program.program.size() < 2)
         throw std::invalid_argument("Rotary autograd requires a 4-input 2-output program");
@@ -579,11 +596,15 @@ triton_rotary_autograd(
               "        return _RotaryAutograd_KEY.apply(*args, block, warps" + layout_arg + ")\n"
               "    return _fwd_launch_KEY(args, block, warps" + layout_arg + ")\n";
 
-    source += "\n\ndef _launch_KEY(args: tuple[torch.Tensor, ...], block: int, warps: int"
-              + layout_param + ") -> ";
+    source += "\n\ndef _launch_KEY(args: tuple[torch.Tensor, ...]";
+    if (tiles.empty())
+        source += ", block: int, warps: int";
+    source += layout_param + ") -> ";
     if (direct) {
-        source += "tuple[torch.Tensor, torch.Tensor]:\n"
-                  "    return _run_KEY(args, block, warps" + layout_arg + ")\n";
+        source += "tuple[torch.Tensor, torch.Tensor]:\n";
+        if (!tiles.empty())
+            source += "    block, warps = " + launch_tile(tiles, "args[0].numel()") + "\n";
+        source += "    return _run_KEY(args, block, warps" + layout_arg + ")\n";
     } else {
         source += "tuple[tuple[torch.Tensor, torch.Tensor], Callable[[tuple[torch.Tensor, ...]], tuple[torch.Tensor, torch.Tensor]]]:\n"
                   "    out = _run_KEY(args, block, warps" + layout_arg + ")\n"
@@ -599,13 +620,14 @@ rotary_launcher(
     const std::string& shared_key,
     Backend backend,
     bool direct,
-    const std::optional<RotaryAxes>& axes
+    const std::optional<RotaryAxes>& axes,
+    std::span<const LaunchBucket> tiles
 ) {
     std::optional<RankedAccess> ranked;
     if (direct && axes)
         ranked.emplace(*axes, backend == Backend::Cuda);
-    std::string source = backend == Backend::Cuda ? cuda_rotary(program, direct, ranked)
-                                                  : triton_rotary(program, direct, ranked);
+    std::string source = backend == Backend::Cuda ? cuda_rotary(program, direct, ranked, tiles)
+                                                  : triton_rotary(program, direct, ranked, tiles);
     for (auto pos = source.find("KEY"); pos != source.npos;
          pos = source.find("KEY", pos + shared_key.size()))
         source.replace(pos, 3, shared_key);
@@ -617,12 +639,13 @@ rotary_autograd_launcher(
     const KernelProgram& program,
     const std::string& shared_key,
     bool direct,
-    const std::optional<RotaryAxes>& axes
+    const std::optional<RotaryAxes>& axes,
+    std::span<const LaunchBucket> tiles
 ) {
     std::optional<RankedAccess> ranked;
     if (direct && axes)
         ranked.emplace(*axes, false);
-    std::string source = triton_rotary_autograd(program, direct, ranked);
+    std::string source = triton_rotary_autograd(program, direct, ranked, tiles);
     for (auto pos = source.find("KEY"); pos != source.npos;
          pos = source.find("KEY", pos + shared_key.size()))
         source.replace(pos, 3, shared_key);

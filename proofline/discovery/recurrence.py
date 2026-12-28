@@ -17,10 +17,12 @@ from proofline.discovery.policies import ONLINE_MONOID_OPS as ONLINE_MONOID_OPS
 from proofline.discovery.policies import SEMIRING_KINDS as SEMIRING_KINDS
 from proofline.discovery.stability import (
     _norm_dtype,
-    _resolve_gpu,
     check_algebraic_stability,
 )
+from proofline.discovery.target import Target, study_target
 from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.host.ir import BoundTarget
+from proofline.host.operators import Operator
 
 if TYPE_CHECKING:
     from proofline._native import scans
@@ -130,7 +132,7 @@ def _render_chunkwise_ssd_triton(seq_len: int, hidden_dim: int, state_dim: int, 
 
 def analyze_semiring_and_recurrence(
     kind: str | None = None,
-    gpu: str | GPU | None = None,
+    gpu: Target = None,
     *,
     dtype: str | None = None,
     batch: int | None = None,
@@ -141,24 +143,42 @@ def analyze_semiring_and_recurrence(
     emit_scaffold: bool | None = None,
 ) -> dict[str, Any]:
     """Certify semiring associativity & derive parallel scan / chunkwise dual / online monoid algorithms."""
-    policy: Mapping[str, Any] = ALGEBRA["recurrence"]
     defaults: Mapping[str, Any] = settings("discover")
     if kind is None:
         kind = settings("discovery_api")["recurrence_kind"]
     k_norm = str(kind).strip().lower()
     if k_norm not in SEMIRING_KINDS:
         raise ValueError(f"kind must be one of {SEMIRING_KINDS}, got {kind!r}")
-    dev = _resolve_gpu(gpu)
-    dk = _norm_dtype(dtype)
-    b_elem = float(dtype_bytes(dk))
     bsz = _strict_int(defaults["batch"] if batch is None else batch, "batch", min_val=1)
-    t_len = _strict_int(defaults["seq_len"] if seq_len is None else seq_len, "seq_len", min_val=2)
+    t_len = _strict_int(
+        defaults["seq_len"] if seq_len is None else seq_len,
+        "seq_len", min_val=1 if k_norm == "online_monoid" else 2,
+    )
     d_hid = _strict_int(
         defaults["semiring_hidden"] if hidden_dim is None else hidden_dim, "hidden_dim", min_val=1
     )
     n_st = _strict_int(defaults["state_dim"] if state_dim is None else state_dim, "state_dim", min_val=1)
     emit_scaffold = api_flag("emit_scaffold", emit_scaffold)
 
+    with study_target(gpu) as target:
+        operation = Operator(k_norm, {
+            "batch":bsz, "seq_len": t_len, "hidden_dim":d_hid, "state_dim": n_st,
+            "op_kind": defaults["op_kind"] if op_kind is None else op_kind,
+        })
+        result: dict[str, Any] = evaluate_recurrence(operation, target, _norm_dtype(dtype), emit_scaffold)
+        result.update(target.identity())
+        return result
+
+
+def evaluate_recurrence(operation: Operator, target: BoundTarget, dk: str, emit_scaffold: bool) -> dict[str, Any]:
+    policy: Mapping[str, Any] = ALGEBRA["recurrence"]
+    k_norm: str = operation.family
+    dev: GPU = target.gpu
+    bsz: int = operation.dimensions["batch"]
+    t_len: int = operation.dimensions["seq_len"]
+    d_hid: int = operation.dimensions["hidden_dim"]
+    n_st: int = operation.dimensions["state_dim"]
+    b_elem: float = dtype_bytes(dk)
     f_eff = float(dev.peak_flops(dk))
     bw = float(dev.BW)
     inputs: tuple[float, ...] = (bsz, t_len, d_hid, n_st, b_elem)
@@ -168,12 +188,13 @@ def analyze_semiring_and_recurrence(
         traffic: float = model.traffic.evaluate(frame)
         overhead: float = model.overhead_us.evaluate(frame)
         if min(work, traffic, overhead) < 0:
-            raise ValueError(f"{kind}: work, traffic and overhead must be nonnegative")
+            raise ValueError(f"{k_norm}: work, traffic and overhead must be nonnegative")
         return score(work, traffic, 0, f_eff, bw, 0) * 1e6 + overhead
 
     # Branch A: Online reduction monoids (Softmax, Attention, Welford LayerNorm, LogSumExp)
     if k_norm == "online_monoid":
-        ok = str(defaults["op_kind"] if op_kind is None else op_kind).strip().lower()
+        op_kind: str = operation.dimensions["op_kind"]
+        ok = str(op_kind).strip().lower()
         if ok not in ONLINE_MONOID_OPS:
             raise ValueError(f"op_kind must be one of {ONLINE_MONOID_OPS}, got {op_kind!r}")
         # Concrete associativity witness for the monoid operator
@@ -206,12 +227,12 @@ def analyze_semiring_and_recurrence(
                 delta = mb - ma
                 return (nt, ma + delta * (nb / nt), m2a + m2b + delta * delta * (na * nb / nt))
 
-            e1, e2, e3 = [
+            left, middle, right = [
                 (float(rng.randint(2, 8)), rng.uniform(-5, 5), rng.uniform(0.5, 4.0)) for _ in range(3)
             ]
-            lhs = _op_wf(_op_wf(e1, e2), e3)
-            rhs = _op_wf(e1, _op_wf(e2, e3))
-            assoc_err = max(abs(lhs[i] - rhs[i]) for i in range(3))
+            left_fold = _op_wf(_op_wf(left, middle), right)
+            right_fold = _op_wf(left, _op_wf(middle, right))
+            assoc_err = max(abs(a - b) for a, b in zip(left_fold, right_fold, strict=True))
             monoid_formula = "(nA, μA, M2A) ⊕ (nB, μB, M2B) = (nA+nB, μA + δ·nB/n, M2A + M2B + δ²·nA·nB/n)"
             naive_passes, online_passes = (3, 1) if ok == "layernorm" else (2, 1)
             stab = check_algebraic_stability("welford_variance", dk)

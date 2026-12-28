@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 from typing import Any
 
-from proofline.config import settings
 from proofline.evidence.inductor.decorators import (
     _ALLOWED_TRITON_HEURISTICS_PREFIXES,
     _BLOCK_PARAM_NAMES,
@@ -30,13 +29,16 @@ from proofline.evidence.inductor.visitor import (
     _iter_kernel_body_nodes,
 )
 from proofline.evidence.ptx_policy import PTX_AUDIT
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.evidence.targets import artifact_device
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
 
 
 def inspect_inductor_kernels(
     source_or_path: str | Path,
     *,
-    device: GPU | None = None,
+    device: GPU | str | ConstraintIR | None = None,
 ) -> dict[str, Any]:
     """Statically inspect `@triton.jit` definitions in TorchInductor `output_code.py` source.
 
@@ -68,10 +70,11 @@ def inspect_inductor_kernels(
         text = str(source_or_path)
         src_label = "<inline>"
 
-    return inspect_definitions(
-        collect_definitions(text), device=device, src_label=src_label,
-        files_found=files_found, has_content=bool(text.strip()),
-    )
+    with artifact_device(device) as gpu:
+        return inspect_definitions(
+            collect_definitions(text), device=gpu, src_label=src_label,
+            files_found=files_found, has_content=bool(text.strip()),
+        )
 
 
 def inspect_definitions(
@@ -83,7 +86,8 @@ def inspect_definitions(
     has_content: bool,
 ) -> dict[str, Any]:
     """Project launch and instruction facts from already-resolved kernel definitions."""
-    dev: GPU = device or parse_device_spec(settings("analysis")["gpu"])[0]
+    with physical(device) as target:
+        dev: GPU = target.gpu
     kernels: list[dict[str, Any]] = []
     parse_error: str | None = definitions.parse_error
     embedded_parse_errors: list[str] = definitions.embedded_parse_errors
@@ -120,9 +124,9 @@ def inspect_definitions(
                     if iv is not None:
                         block_candidates.setdefault(arg_n.arg, set()).add(iv)
                         static_block_defaults.add(arg_n.arg)
-        for arg_n, def_v in zip(func_node.args.kwonlyargs, func_node.args.kw_defaults):
-            if arg_n.arg in _BLOCK_PARAM_NAMES and def_v is not None:
-                iv = _const_pos_int(def_v)
+        for arg_n, kw_default in zip(func_node.args.kwonlyargs, func_node.args.kw_defaults):
+            if arg_n.arg in _BLOCK_PARAM_NAMES and kw_default is not None:
+                iv = _const_pos_int(kw_default)
                 if iv is not None:
                     block_candidates.setdefault(arg_n.arg, set()).add(iv)
                     static_block_defaults.add(arg_n.arg)

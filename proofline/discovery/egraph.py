@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import equality
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.launches import _launch_inputs
-from proofline.config import current_config, settings
+from proofline.config import current_config, effective_settings, settings
 from proofline.discovery.policies import (
     ALGEBRA,
     AMPLIFICATION,
@@ -22,9 +22,9 @@ from proofline.discovery.policies import (
 from proofline.discovery.stability import (
     _budget,
     _norm_dtype,
-    _resolve_gpu,
     _stability_report,
 )
+from proofline.discovery.target import Target, study_target
 from proofline.discovery.tensor_expression import (
     EClassMeta,
     ENode,
@@ -35,7 +35,13 @@ from proofline.discovery.witnesses import (
     _run_pure_python_schwartz_zippel,
     check_extraction,
 )
+from proofline.evidence.formats import ALIASES
 from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.hardware.formats import NumericFormat, format_spec
+from proofline.host.ir import BoundTarget
+
+if TYPE_CHECKING:
+    from proofline._native.semantic_search import Projection
 
 
 class TensorEGraph:
@@ -178,7 +184,7 @@ def _rejections(result: equality.Discovery, budget: equality.ErrorBudget) -> lis
 
 def discover_egraph_rewrites(
     preset: str | None = None,
-    gpu: str | GPU | None = None,
+    gpu: Target = None,
     *,
     dtype: str | None = None,
     eval_mode: bool | None = None,
@@ -229,7 +235,7 @@ def discover_egraph_rewrites(
     tensors: dict[str, Any]
     attributes: dict[str, Any]
     tensors, attributes = template.instantiate(dimensions)
-    return _discover(
+    return _literal(
         template.expr,
         tensors,
         gpu,
@@ -246,7 +252,7 @@ def discover_egraph_rewrites(
 def discover_egraph_from_expr(
     expr: str,
     tensors: Mapping[str, Mapping[str, Any]],
-    gpu: str | GPU | None = None,
+    gpu: Target = None,
     *,
     dtype: str | None = None,
     eval_mode: bool | None = None,
@@ -262,48 +268,71 @@ def discover_egraph_from_expr(
 
     `tensors` maps identifier -> `{"shape": [M, K], "const": bool}` (or `[1]` for scalars).
     """
-    return _discover(expr, tensors, gpu, dtype, eval_mode, verify_numeric, max_rel_error_budget)
+    return _literal(expr, tensors, gpu, dtype, eval_mode, verify_numeric, max_rel_error_budget)
 
 
-def _discover(
+def _literal(
     expr: str,
     tensors: Mapping[str, Mapping[str, Any]],
-    gpu: str | GPU | None,
+    gpu: Target,
     dtype: str | None,
     eval_mode: bool | None,
     verify_numeric: bool | None,
     max_rel_error_budget: float | None,
     preset: str | None = None,
     attributes: Mapping[str, Any] | None = None,
-    allow_strassen: bool = False,
+    allow_strassen: bool = True,
 ) -> dict[str, Any]:
+    from proofline._native.semantic_search import Projection
+
+    parsed: TensorExpression = parse_expression(expr, tensors, attributes, allow_strassen)
+    projection: Projection = Projection(parsed.nodes, parsed.metadata, parsed.root)
+    with study_target(gpu) as target:
+        return evaluate_expression(
+            projection, target, tensors, dtype, eval_mode, verify_numeric, max_rel_error_budget,
+            preset=preset, source_text=expr,
+        )
+
+
+def evaluate_expression(
+    projection: Projection,
+    device: BoundTarget,
+    tensors: Mapping[str, Mapping[str, Any]],
+    dtype: str | None,
+    eval_mode: bool | None,
+    verify_numeric: bool | None,
+    max_rel_error_budget: float | None,
+    *,
+    preset: str | None = None,
+    source_text: str | None = None,
+) -> dict[str, Any]:
+    """Price a normalized expression; source text affects presentation only."""
     policy: Mapping[str, Any] = ALGEBRA["egraph"]
     if max_rel_error_budget is None:
         max_rel_error_budget = settings("discover")["max_rel_err"]
-    dev: GPU = _resolve_gpu(gpu)
-    dk: str = _norm_dtype(dtype)
-    b_elem: float = float(dtype_bytes(dk))
+    dev: GPU = device.gpu
+    if dtype is None:
+        dtype = effective_settings("discover")["dtype"]
+    layout: NumericFormat | None = format_spec(dtype)
+    dk: str = layout.name if layout is not None else _norm_dtype(dtype)
+    b_elem: float = layout.activation_bytes if layout is not None else dtype_bytes(dk)
+    # A packed storage codec need not be a binary arithmetic format. The
+    # stability model applies to dequantized arithmetic, never to the codec.
+    surrogate: bool = layout is not None and dk not in ALIASES
+    arithmetic: str = layout.trace_dtype if layout is not None and surrogate else dk
     eval_mode = api_flag("eval_mode", eval_mode)
     verify_numeric = api_flag("verify_numeric", verify_numeric)
     tol: float = _strict_float(
         max_rel_error_budget, "max_rel_error_budget", min_val=1e-15, exclusive_min=True
     )
 
-    original: TensorExpression = parse_expression(expr, tensors, attributes, allow_strassen)
+    original: TensorExpression = TensorExpression.from_selection(projection, tensors)
     max_nodes: int = policy["max_expression_nodes" if preset is None else "max_nodes"]
     search: equality.SearchPolicy = current_config().memoize(_search_policy)
-    budget: equality.ErrorBudget = _budget(dk, tol)
-    result: equality.Discovery = search.discover(
-        original.nodes,
-        original.metadata,
-        original.root,
-        budget,
-        eval_mode,
-        max_nodes,
-        dev.peak_flops(dk),
-        dev.BW,
-        b_elem,
-        *_launch_inputs(dev),
+    budget: equality.ErrorBudget = _budget(arithmetic, tol)
+    target = (dev.peak_flops(dk), dev.BW, b_elem, *_launch_inputs(dev))
+    result: equality.Discovery = projection.discover(
+        search, budget, eval_mode, max_nodes, *target, dtype_bytes(dk)
     )
     base: equality.Assessment = result.baseline
     opt: equality.Assessment = result.candidate
@@ -312,11 +341,42 @@ def _discover(
     if verify_numeric and preset and current_config().source_for("egraphs", preset).startswith("package:"):
         witness = _run_pure_python_schwartz_zippel(preset)
     elif verify_numeric and tensors:
-        witness = check_extraction(original, selected, tensors)
+        if any(len(spec["shape"]) > 2 for spec in tensors.values()):
+            # Native projection admits a common batch prefix or an unbatched
+            # operand. Every allowed rewrite acts independently on each slice.
+            sample: dict[str, dict[str, Any]] = {
+                name: {**spec, "shape": spec["shape"][-2:]} for name, spec in tensors.items()
+            }
+            witness = check_extraction(original, selected, sample)
+            witness["sample"] = "one batch slice"
+        else:
+            witness = check_extraction(original, selected, tensors)
+    expr: str = original.render(False) if source_text is None else source_text
+    if surrogate:
+        witness["arithmetic_dtype"] = arithmetic
+        witness["scope"] = "Synthetic identity for activation arithmetic only; excludes weight quantization error."
+    elif not preset:
+        witness["scope"] = "synthetic_tensor_identity"
 
     return {
         "kind": "egraph_algebraic_discovery",
-        "preset": preset or "custom_expr",
+        **device.identity(),
+        "storage": {"weight_bytes": dtype_bytes(dk), "activation_bytes": b_elem},
+        "arithmetic_dtype": arithmetic,
+        "stability_scope": "activation_arithmetic_only" if surrogate else "binary_arithmetic",
+        "preset": "semantic_ir" if source_text is None else preset or "custom_expr",
+        "selected_dag": {
+            "root": result.root,
+            "terms": [
+                {"op": op, "inputs": list(children), "symbol": symbol, "shape": list(shape), "constant": constant}
+                for op, children, symbol, shape, constant in result.terms
+            ],
+        },
+        "symbols": {
+            name: {"label": spec.get("label", name), "shape": list(spec["shape"]),
+                   "const": bool(spec.get("const", False))}
+            for name, spec in tensors.items()
+        },
         **({"input_expression": expr.strip()} if preset is None else {}),
         "device": dev.name,
         "dtype": dk,

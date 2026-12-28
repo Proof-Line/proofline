@@ -1,0 +1,204 @@
+# One model, one machine, many questions
+
+Save the **Semantic IR** (the program) separately from the **Constraint IR**
+(the device). Bind the entry, tensor shapes and operating assumptions when
+asking a question. A [System IR](fleet.md#replay-a-saved-model-and-site)
+adds fabric, storage and reliability to one device image. Price, replica
+count, world size and checkpoint policy belong to the query.
+
+## Start with two files
+
+From the repository root:
+
+```sh
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline constraints --gpu h100 -o build/machine.json
+```
+
+Copy just those files to the worker. From the directory containing them:
+
+```sh
+proofline check --from ir projection.json --constraints machine.json \
+  --entry Projection --input x=T,1024:fp32 --input weight=1024,64:fp32 \
+  --prompt-len 256 --dtype fp32 --stages --json
+proofline solve --from ir projection.json --constraints machine.json \
+  --entry Projection --input x=T,1024:fp32 --input weight=1024,64:fp32 \
+  --prompt-len 256 --dtype fp32 --json
+proofline schedule gemm --ir projection.json --constraints machine.json \
+  --entry Projection --input x=T,1024:fp32 --input weight=1024,64:fp32 \
+  --prompt-len 256 --dtype fp32 --region 0 --top-k 1 --json
+```
+
+The [model](../examples/physical/model.py) computes `relu(x @ weight)`.
+The matrix product costs 33,554,432 FLOPs and the activation adds 16,384
+scalar operations. The graph check covers both operations. The cost program
+exposes dependencies and separate resource demands. Scheduling uses the shape
+of the selected call, M=256, N=64, K=1024. It can include an eligible epilogue.
+Compare quantities with the same scope: the time of a selected implementation
+can differ from a lower bound for the graph.
+
+## Bind once in Python
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("machine.json"), dtype="fp32")
+model = pl.SemanticInput(
+    Path("projection.json"), entry="Projection",
+    inputs=["x=T,1024:fp32", "weight=1024,64:fp32"],
+)
+query = {"prompt_len": 256}
+check = engine.check(model, **query).payload(stages=True)
+cost = engine.solve(model, **query)
+tile = engine.schedule(model, region=0, family="gemm", **query)
+assert cost["workload_revision"] == check["workload_revision"]
+assert check["constraint_revision"] == tile["constraint_revision"]
+assert tile["region"]["dimensions"]["m"] == 256
+
+small = model.bind(inputs={"x": [8, 1024], "weight": [1024, 64]})
+assert small.revision == model.revision
+assert small.binding_revision != model.binding_revision
+assert engine.schedule(small, family="gemm")["region"]["dimensions"]["m"] == 8
+comparison = engine.diff(model, small, target_b="h200", counterfactual=True, **query)
+print(comparison.report["counterfactual"])
+```
+
+A `Path` selects a saved image. For a method that also accepts a model or
+hardware selector, a string keeps its original meaning. Use
+`pl.SemanticInput("projection.json")` to explicitly read a path string.
+The constructor also accepts a `proofline.source.v1` document or just its
+`program` member. The latter preserves definitions, without the file table
+needed for a source patch. Accessors return caller-owned dictionaries;
+`.bind()` shares the immutable definitions and prepares independent projections.
+An existing live `engine.capture(model, inputs)` exposes its observed path
+as `.semantic`. Its source-aware `.optimize()` still works from the original
+lexical capture, including branches outside that path.
+
+Use `inputs` for the tensor arguments, `members` for module state, and
+`bindings` for constructor values or other dimensions. CLI equivalents are
+repeatable `--input`, `--member` and `--bind`. Keep **B** (batch), **T**
+(new tokens) and **S** (total context) symbolic to specialize them with
+`batch_size`, `prompt_len` and `context_len`; S defaults to T. A fixed extent
+remains fixed. Supply these axes explicitly when comparing operations with
+different configured defaults. For a cached decoder invocation, using
+`prompt_len=1, context_len=4096` binds exactly 4,095 cached tokens in
+[check, solve and fit](serving.md#exact-cached-prefill).
+`engine.solve(..., inputs=...)` takes **resource** axes;
+bind the semantic arguments on the model first. [Compose an extra transfer
+stage](program.md#price-a-saved-invocation) after the generated `ir_done` join.
+
+## Keep existing calls, reuse the observation
+
+The original Python calls, CLI selectors and MCP requests are frontends to
+the [same execution paths](architecture.md#one-execution-path-per-question).
+You can keep supplying a factory, preset, in-memory module or explicit
+operator dimensions. Saving JSON is useful for handoff, not a prerequisite
+for running the engines.
+
+For example, sample a real module on the authoring machine. Each of the
+following analyses uses the same invocation, including the branch that
+Python took and the state it used.
+
+```python
+import json
+from pathlib import Path
+import torch
+import proofline as pl
+
+layer = torch.nn.Linear(32, 64, bias=False).eval()
+engine = pl.Engine("h100", "fp32")
+captured = engine.capture(layer, (8, 32))
+observed = captured.semantic
+assert captured.analyze() == engine.analyze(observed)
+assert captured.sweep(["h100", "v100"])[0] == captured.analyze()
+Path("observed.json").write_text(json.dumps(observed.document))
+Path("machine.json").write_text(json.dumps(engine.constraints.to_dict()))
+```
+
+On another worker, open those files with just the installed package:
+
+```python
+from pathlib import Path
+import proofline as pl
+
+model = pl.SemanticInput(Path("observed.json"))
+engine = pl.Engine(Path("machine.json"), "fp32")
+stages = engine.analyze(model)
+metrics = engine.solve(model)["rows"][0]["metrics"]
+assert metrics["ir_flops"] == 2 * 8 * 32 * 64
+assert round(stages["Q_unfused_MB"] * 1e6) == metrics["ir_traffic_bytes"]
+```
+
+A captured path records fixed shapes. For a family of inputs, start from
+symbolic definitions and specialize B/T/S on each request. When asking only
+about one kernel, its operator descriptor is itself a semantic input. For
+example, `engine.schedule(family="gemm", m=8, k=32, n=64, batch=1)` and
+`engine.schedule(model, region=0)` use the same search. Match operand
+roles, layout, epilogue, arithmetic and policy as well as dimensions when
+comparing their winners. See [the executable example](../tests/journeys/test_converged_execution.py).
+
+For source editing, the relevant program is the lexical definition, which
+includes unobserved branches. A [live source plan](source-export.md)
+exposes `.semantic_input` for that definition and `.source_plan` for the
+shared compiler result. Its materializer binds the result to the original
+weights and installs guards. The source and measured path intentionally
+have distinct scopes.
+
+## Choose a query
+
+CLI positional models use `--from ir FILE`; region tools use `--ir FILE`.
+Use `--constraints FILE` instead of `--gpu` for a saved machine.
+[MCP](mcp.md#send-a-physical-environment-with-a-request) takes inline objects.
+The installed CLI includes a self-contained example: `proofline skill paired`.
+
+| Question | On a Python Engine | CLI / MCP model fields |
+|---|---|---|
+| [Cost, advice, proof](analysis.md) | `check(...).payload()`, `advise` | `check`, `check --advise` / check or advise: `target` |
+| [Crossed comparison](analysis.md#crossed-comparisons) | `diff(a, b, target_b=...).report` | `diff` / `target_a`, `target_b` and optional per-side bindings |
+| [Capacity and price](serving.md#fit-two-saved-images) | `fit(...).slo` | `fit` / `target`, optional `compare_gpus` |
+| [Training and fleet](fleet.md#replay-a-saved-model-and-site) | `plan`, `cluster(model, action="train")` | `plan` / `target`; `cluster` / `model`; device or system image |
+| [Resource program](program.md#price-a-saved-invocation) | `compile_program`, `solve` | `solve [COST_FILE] --ir FILE` / `ir`, optional `program` |
+| [Rewrites and publication](compiler.md#compile-two-saved-images) | `compile`, `optimize`, `blueprint` | Same verbs / `target` |
+| [Scheduling](scheduling.md) and [implementation](forge.md#forge-from-saved-images) | `schedule`, `forge` | `schedule`, `forge` / `ir`; FX codegen uses `target` |
+| [Algebra](discovery.md#discover-a-region-in-a-saved-program) and [precision](precision.md#plan-precision-from-a-saved-graph) | `discover`, `pareto` | `discover`, `pareto op` / `ir`; `pareto module` / `target` |
+| [Operators and model tuning](experiments.md#tune-and-replay-two-saved-images) | `autoopt`, `operator_session`, `rank`, `diagnose`, `autoloop` | `autoopt` / `ir`; `autoloop` / `baseline` or `candidate`, then saved session |
+| [Runtime evidence](experiments.md#measure-two-saved-programs) | `bench`, `locate_error`, `gap` | `bench`, `locate-error` / `baseline`, `candidate`; `gap` / reconcile: `target` |
+| [Code inspection](evidence.md#replay-a-semantic-prediction) | `verify_ptx`, `verify_triton`, `lint_triton` | `verify-ptx`, `lint-triton` / kernel plus `ir` and `region` |
+
+## Interpret the identities
+
+- **semantic_revision** identifies definitions, independent of source locations,
+  launch references, target, linkage and query.
+- **binding_revision** identifies native-normalized entry and linkage facts.
+  Typed mappings and the corresponding CLI declarations agree. A recognized
+  source decoder can infer its omitted token input as int64 [B, T].
+- **workload_revision** includes the invocation axes and the relevant query
+  scope. Whole-graph demand sweeps compare shapes across formats. Kernel
+  trials also bind the site ID and canonical precision. Runtime pairs include
+  actual precision and evaluation mode. Compare revisions within their scope.
+- **constraint_revision** identifies a machine's effective resources and
+  format vocabulary. **system_revision** includes the site facts. A detached
+  device has no implicit price: supply `hourly_usd` for cost comparisons.
+  Devices with identical labels can have different revisions. Each side
+  of a comparison resolves its own aliases in the caller's original catalog.
+
+A site is an occurrence, not a storage allocation. For example, take two
+products `query @ w` and `context @ w` with shapes [3,5,128], [3,37,128]
+and a single [128,128] weight. At 0.75 bytes per weight and 2 bytes per
+activation, the [paired replay](../tests/journeys/test_paired_replay.py)
+uses 12,288 resident weight bytes, reads 24,576 weight bytes and transfers
+64,512 input/output bytes. Both check and solve account for **89,088 bytes**
+and **4,128,768 FLOPs**. Visit counts scale aggregate work, while a schedule
+uses the dimensions of one invocation.
+
+## What travels with an image?
+
+Static analysis uses the saved definitions and environment. A detached
+[generated package](compiler.md#compile-two-saved-images) takes state
+explicitly. A patch needs the matching source checkout. A real benchmark
+needs an executable runtime and tensors: a reconstructed program with
+generated state measures that implementation, not the original trained
+checkpoint. A saved observation retains its actual timing and device when
+the prediction is retargeted. See [evidence reconciliation](evidence.md)
+for workload checks and [calibration](hardware.md) for recording a device.

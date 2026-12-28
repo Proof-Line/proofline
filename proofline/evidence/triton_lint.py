@@ -6,16 +6,20 @@ import ast
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import hardware
 from proofline.config import Catalog, effective_settings, settings
 from proofline.evidence._shapes import _prod
 from proofline.evidence.triton_launch import launch_parameters
-from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
+from proofline.hardware.devices import GPU
 
 if TYPE_CHECKING:
     from proofline.engine.expression import Expression
+    from proofline.evidence.inspection import Inspection, TritonInvocation
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.host.ir import SemanticInput
 
 _COLUMNS: tuple[str, ...] = (
     "M",
@@ -93,14 +97,53 @@ def lint_triton_kernel(
     tensor_bytes_read: float | None = None,
     tensor_bytes_written: float | None = None,
     dtype: str | None = None,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
+    constraints: ConstraintIR | None = None,
+    ir: SemanticInput | Mapping[str, Any] | Path | None = None,
+    region: str | int | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     verify_symbolic: bool = True,
     max_dim: int | None = None,
 ) -> dict[str, Any]:
     """Static pre-GPU Roofline, SM-wave, SMEM-tile, coalescing, and optional Z3 symbolic safety audit for a `@triton.jit` kernel."""
-    from proofline.evidence.ptx.triton_lowering import _extract_triton_ast_unwrapped
+    from proofline.evidence.inspection import TritonInvocation, inspection
 
-    grid, block_sizes = launch_parameters(grid, block_sizes)
+    if gpu is not None and constraints is not None:
+        raise ValueError("Supply either gpu or constraints, not both")
+    defaults: Mapping[str, Any] = effective_settings("lint_triton")
+    with inspection(
+        constraints or gpu or defaults["gpu"],
+        ir,
+        region,
+        dtype,
+        defaults["dtype"],
+        batch_size,
+        prompt_len,
+        context_len,
+    ) as scope:
+        call: TritonInvocation = TritonInvocation.resolve(kernel_obj, grid, block_sizes)
+        return _lint_triton(
+            call,
+            scope=scope,
+            tensor_bytes_read=tensor_bytes_read,
+            tensor_bytes_written=tensor_bytes_written,
+            verify_symbolic=verify_symbolic,
+            max_dim=max_dim,
+        )
+
+
+def _lint_triton(
+    call: TritonInvocation,
+    *,
+    scope: Inspection,
+    tensor_bytes_read: float | None = None,
+    tensor_bytes_written: float | None = None,
+    verify_symbolic: bool = True,
+    max_dim: int | None = None,
+) -> dict[str, Any]:
+    """Cost the parsed kernel and its concrete launch on one pinned target."""
     if max_dim is None:
         max_dim = settings("verify_ptx")["max_dim"]
     if not isinstance(verify_symbolic, bool):
@@ -108,17 +151,9 @@ def lint_triton_kernel(
     if isinstance(max_dim, bool) or not isinstance(max_dim, int) or max_dim <= 0:
         raise ValueError(f"max_dim must be a positive integer, got {max_dim!r}")
 
-    defaults: Mapping[str, Any] = effective_settings("lint_triton")
-    if dtype is None:
-        dtype = defaults["dtype"]
-    device: GPU = parse_device_spec(gpu if gpu is not None else defaults["gpu"])[0]
-
-    # Always resolve source strictly from the unwrapped kernel `jf`, never an outer wrapper's `_src`! (#72 #6)
-    jf, meta_defaults, fn_def, parsed_fn_name = _extract_triton_ast_unwrapped(kernel_obj)
-
-    meta = dict(meta_defaults)
-    if block_sizes:
-        meta.update({str(k): int(v) for k, v in block_sizes.items()})
+    device: GPU = scope.target.gpu
+    dtype: str = scope.dtype
+    grid, meta, fn_def = call.grid, call.meta, call.function
 
     # Count static AST ops inside kernel body
     n_loads = 0
@@ -176,7 +211,7 @@ def lint_triton_kernel(
     bn: int = int(meta.get("BLOCK_N", meta.get("BLOCK_SIZE_N", model.block_n)))
     bk: int = int(meta.get("BLOCK_K", meta.get("BLOCK_SIZE_K", model.block_k)))
     num_stages: int = int(meta.get("num_stages", model.stages))
-    b_dt: float = float(dtype_bytes(dtype))
+    b_dt: float = scope.target.constraints.profile.storage_bytes(dtype)
     args: tuple[float, ...] = (
         bm,
         bn,
@@ -226,12 +261,33 @@ def lint_triton_kernel(
                 "message": f"Grid launches {n_programs} programs on {n_sm} SMs ({waves} wave(s), fill={wave_eff * 100:.1f}%); tune BLOCK sizes or add split-K to lift wave fill above {model.target_wave_fill:.0%}.",
             }
         )
-    if est_smem_kb > float(device.smem_per_sm_kb):
+    smem_limit: float = float(device.smem_per_sm_kb)
+    extras = scope.report()
+    constraints = scope.target.constraints
+    # The cost model describes a single CTA, not the entire SM.
+    cta: float = constraints.limits.smem_per_cta / 1024.0
+    if cta > 0:
+        smem_limit = min(smem_limit, cta) if smem_limit > 0 else cta
+    extras["smem_per_sm_kb"] = device.smem_per_sm_kb
+    extras["smem_per_cta_kb"] = cta
+    coverage = scope.tiles(bm, bn, n_programs, n_dots)
+    if coverage is not None:
+        extras["tile_coverage"] = coverage
+        if not coverage["covers_output"]:
+            warnings.append(
+                {
+                    "code": "TRITON-REGION-GRID",
+                    "severity": "medium",
+                    "message": f"Grid has {n_programs} programs; the selected region requires {coverage['required_programs']} assuming one output tile per program. Check the mapping for persistent kernels.",
+                }
+            )
+    if est_smem_kb > smem_limit:
+        level: str = "per-CTA"
         warnings.append(
             {
                 "code": "TRITON-SMEM",
                 "severity": "high",
-                "message": f"Estimated shared memory ({est_smem_kb:.1f} KB across num_stages={num_stages}) exceeds {device.name} per-SM limit ({device.smem_per_sm_kb:.0f} KB); lower BLOCK_K or num_stages.",
+                "message": f"Estimated shared memory ({est_smem_kb:.1f} KB across num_stages={num_stages}) exceeds {device.name} {level} limit ({smem_limit:.0f} KB); lower BLOCK_K or num_stages.",
             }
         )
     for k, v in meta.items():
@@ -260,11 +316,7 @@ def lint_triton_kernel(
             }
         )
 
-    kernel_name = (
-        parsed_fn_name
-        or getattr(jf, "__name__", None)
-        or getattr(kernel_obj, "__name__", "triton_kernel")
-    )
+    kernel_name: str = call.name
     symbolic_findings: list[dict[str, Any]] = []
     if not verify_symbolic:
         symbolic_status = "disabled"
@@ -328,7 +380,8 @@ def lint_triton_kernel(
             "reduces": n_reduce,
         },
         "est_smem_kb": round(est_smem_kb, 2),
-        "smem_limit_kb": float(device.smem_per_sm_kb),
+        "smem_limit_kb": smem_limit,
+        **extras,
         "arithmetic_intensity": round(ai, 2),
         "device_ridge_ai": round(ridge_ai, 2),
         "binding": binding,

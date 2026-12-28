@@ -35,8 +35,9 @@ A `pass` result indicates only that the executed static/symbolic rules reported 
 from __future__ import annotations
 
 import ast
+from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any
 
 from proofline.config import settings
 from proofline.evidence._fp_bounds import _CANON_DTYPE as _CANON_DTYPE
@@ -61,9 +62,11 @@ from proofline.evidence.ptx.tensorlean import (
 )
 from proofline.evidence.ptx.triton_lowering import (
     _ast_call_name,
-    _extract_triton_ast_unwrapped,
     _lower_triton_expr_to_fp_ops,
     _resolve_ptr_elem_dtype,
+)
+from proofline.evidence.ptx.triton_lowering import (
+    _extract_triton_ast_unwrapped as _extract_triton_ast_unwrapped,
 )
 from proofline.evidence.ptx.triton_symbolic import _audit_triton_ast_symbolic
 from proofline.evidence.ptx.witnesses import _try_import_z3
@@ -71,8 +74,12 @@ from proofline.evidence.ptx.witnesses import (
     _z3_check_loop_nonterm_s32 as _z3_check_loop_nonterm_s32,
 )
 from proofline.evidence.ptx_policy import allowed_architectures, default_architecture
-from proofline.evidence.triton_launch import launch_parameters
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from proofline.evidence.inspection import Inspection, TritonInvocation
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.host.ir import SemanticInput
 
 SCOPE_NOTE = (
     "Static and symbolic PTX/Triton audit inspired by TensorLean (arXiv:2612.05654). "
@@ -112,6 +119,16 @@ def verify_ptx_kernel(
     ptx_source: str | Path,
     *,
     arch: str | None = None,
+    dtype: str | None = None,
+    constraints: ConstraintIR | None = None,
+    ir: SemanticInput | Mapping[str, Any] | Path | None = None,
+    region: str | int | None = None,
+    kernel: str | None = None,
+    perf: bool = False,
+    ptxas_log: str | Path | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     spec_tol: dict[str, Any] | None = None,
     max_dim: int | None = None,
     use_z3: bool = True,
@@ -127,6 +144,100 @@ def verify_ptx_kernel(
     norm_tol = _validate_spec_tol(spec_tol)
 
     parsed = parse_program(ptx_source)
+    extras: dict[str, Any] = {}
+    if constraints is not None and arch is not None:
+        raise ValueError("Supply either arch or constraints")
+    if kernel is not None and ir is None:
+        raise ValueError("kernel correspondence requires a Semantic IR")
+    from contextlib import nullcontext
+
+    from proofline.evidence.inspection import inspection
+    from proofline.evidence.ptxas import _canon_ptx_arch, _resolve_device_for_arch
+
+    # A module can target an ISA without a corresponding device catalog row.
+    # Preserve its ISA-level diagnostics; a site needs an actual physical image.
+    selected: GPU | ConstraintIR | None = constraints
+    if selected is None:
+        selected, _, _ = _resolve_device_for_arch(
+            norm_arch or parsed["target"] or default_architecture()
+        )
+    if selected is None and (ir is not None or region is not None):
+        raise ValueError(
+            "Supply --constraints for a PTX architecture without a device profile"
+        )
+    binding = (
+        inspection(
+            selected,
+            ir,
+            region,
+            dtype,
+            settings("analysis")["dtype"],
+            batch_size,
+            prompt_len,
+            context_len,
+        )
+        if selected is not None
+        else nullcontext()
+    )
+    with binding as scope:
+        if scope is not None:
+            constraints = scope.target.constraints
+            extras = scope.report()
+            extras["device"] = scope.target.gpu.name
+            extras["module_ptx_target"] = parsed["target"]
+            if constraints.architecture.vendor.lower() != "nvidia":
+                raise ValueError(
+                    f"PTX requires an NVIDIA target, got {scope.target.gpu.name}"
+                )
+            # SM90a is a compilation target, while the H100 device is SM90.
+            # Preserve the source's suffix only for the matching base ISA.
+            physical_arch = _canon_ptx_arch(constraints.arch)
+            mod_arch = _canon_ptx_arch(parsed["target"])
+            if not norm_arch:
+                norm_arch = (
+                    mod_arch
+                    if mod_arch and mod_arch.removesuffix("a") == physical_arch
+                    else physical_arch
+                )
+            if ir is not None:
+                entries = [item["name"] for item in parsed["kernels"]]
+                if kernel is None and len(entries) > 1:
+                    raise ValueError(
+                        "Multiple PTX entries: select --kernel to bind the region"
+                    )
+                if kernel is not None and kernel not in entries:
+                    raise ValueError(
+                        f"Unknown PTX entry {kernel!r}; available: {entries}"
+                    )
+                extras["region"]["kernel"] = kernel or (entries[0] if entries else None)
+                extras["region"]["arithmetic"] = scope.arithmetic(in_bnd, norm_tol)
+        return _audit_module(
+            parsed,
+            scope,
+            extras,
+            norm_arch,
+            md,
+            in_bnd,
+            norm_tol,
+            use_z3,
+            perf,
+            ptxas_log,
+        )
+
+
+def _audit_module(
+    parsed: dict[str, Any],
+    scope: Inspection | None,
+    extras: dict[str, Any],
+    norm_arch: str | None,
+    md: int,
+    in_bnd: float,
+    norm_tol: dict[str, Any] | None,
+    use_z3: bool,
+    perf: bool,
+    ptxas_log: str | Path | None,
+) -> dict[str, Any]:
+    constraints = scope.target.constraints if scope is not None else None
     parse_errors = list(parsed.get("parse_errors", []))
     target_arch = norm_arch or (parsed["target"] or default_architecture())
 
@@ -171,6 +282,10 @@ def verify_ptx_kernel(
             use_z3=use_z3,
             input_bound=in_bnd,
         )
+        if constraints is not None:
+            from proofline.evidence.inspection import ptx_resources
+
+            ksum["target_resources"] = ptx_resources(k, constraints, kfind)
         kernel_summaries.append(ksum)
         all_findings.extend(kfind)
         if ksolv == "z3":
@@ -203,10 +318,20 @@ def verify_ptx_kernel(
         status = "pass"
         ok = True
 
+    if perf or ptxas_log:
+        from proofline.evidence.ptx_perf import _audit_parsed_ptx
+
+        extras["perf_audit"] = _audit_parsed_ptx(
+            parsed,
+            arch=norm_arch,
+            device=scope.target.gpu if scope is not None else None,
+            ptxas_log=ptxas_log,
+        )
     return _ensure_json_finite({
         "status": status,
         "ok": ok,
         "target_arch": target_arch,
+        **extras,
         "solver_backend": solver_backend,
         "analysis_complete": bool(all_complete and not parse_errors and parsed["n_kernels"] > 0),
         "budget_exhausted": bool(any_budget_exhausted),
@@ -229,18 +354,57 @@ def verify_triton_kernel(
     grid: int | tuple[int, ...] | None = None,
     block_sizes: dict[str, int] | None = None,
     dtype: str | None = None,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
+    constraints: ConstraintIR | None = None,
+    ir: SemanticInput | Mapping[str, Any] | Path | None = None,
+    region: str | int | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     max_dim: int | None = None,
     use_z3: bool = True,
     spec_tol: dict[str, Any] | None = None,
     input_bound: float | None = None,
 ) -> dict[str, Any]:
     """Symbolic safety, Z3 offset/loop/store, FP error bound, and optional compiled-PTX audit for a Triton kernel."""
-    from proofline.evidence.triton_lint import lint_triton_kernel
+    from proofline.evidence.inspection import TritonInvocation, inspection
+
+    if gpu is not None and constraints is not None:
+        raise ValueError("Supply either gpu or constraints, not both")
+    with inspection(
+        constraints or gpu,
+        ir,
+        region,
+        dtype,
+        settings("analysis")["dtype"],
+        batch_size,
+        prompt_len,
+        context_len,
+    ) as scope:
+        call: TritonInvocation = TritonInvocation.resolve(kernel_obj, grid, block_sizes)
+        return _verify_triton(
+            call,
+            scope=scope,
+            max_dim=max_dim,
+            use_z3=use_z3,
+            spec_tol=spec_tol,
+            input_bound=input_bound,
+        )
+
+
+def _verify_triton(
+    call: TritonInvocation,
+    *,
+    scope: Inspection,
+    max_dim: int | None,
+    use_z3: bool,
+    spec_tol: dict[str, Any] | None,
+    input_bound: float | None,
+) -> dict[str, Any]:
+    from proofline.evidence.triton_lint import _lint_triton
 
     policy: AnalysisPolicy = FP_ANALYSIS["default"]
-    grid, block_sizes = launch_parameters(grid, block_sizes)
-    dt: str = _normalize_fp_dtype(settings("analysis")["dtype"] if dtype is None else dtype, "dtype")
+    dt: str = _normalize_fp_dtype(scope.arithmetic_dtype, "dtype")
     md: int
     in_bnd: float
     md, in_bnd = _audit_limits(max_dim, input_bound)
@@ -248,68 +412,60 @@ def verify_triton_kernel(
         raise ValueError(f"use_z3 must be a bool, got {use_z3!r}")
     norm_tol = _validate_spec_tol(spec_tol)
 
-    device: GPU = parse_device_spec(gpu if gpu is not None else settings("analysis")["gpu"])[0]
-
-    # Always resolve AST strictly from the UNWRAPPED kernel `jf`, never an outer wrapper `_src`! (#72 #6)
-    jf, meta_defaults, fn_def, parsed_fn_name = _extract_triton_ast_unwrapped(kernel_obj)
-
-    kernel_name = parsed_fn_name or getattr(jf, "__name__", None) or getattr(kernel_obj, "__name__", "triton_kernel")
-    meta: dict[str, int] = {str(k): int(v) for k, v in meta_defaults.items() if isinstance(v, int) and not isinstance(v, bool)}
-    if block_sizes:
-        meta.update({str(k): int(v) for k, v in block_sizes.items()})
-
-    # Check if compiled PTX is attached on `.asm["ptx"]` (prefer unwrapped `jf` first)
-    attached_ptx: str | None = None
-    asm_obj = getattr(jf, "asm", None) or getattr(kernel_obj, "asm", None)
-    if isinstance(asm_obj, dict) and isinstance(asm_obj.get("ptx"), str) and asm_obj["ptx"].strip():
-        attached_ptx = asm_obj["ptx"]
+    device: GPU = scope.target.gpu
+    kernel_name, fn_def, grid = call.name, call.function, call.grid
+    meta: dict[str, int] = {
+        str(k): int(v)
+        for k, v in call.meta.items()
+        if isinstance(v, int) and not isinstance(v, bool)
+    }
+    attached_ptx: str | None = call.attached_ptx
+    extras: dict[str, Any] = scope.report()
+    if scope.site is not None:
+        extras["region"]["kernel"] = kernel_name
+        extras["region"]["arithmetic"] = scope.arithmetic(in_bnd, norm_tol)
 
     # Hard soundness gate (#51 #3, MATH-07): if BOTH AST and compiled PTX are unavailable, return parse_error!
     if fn_def is None and attached_ptx is None:
-        return _ensure_json_finite({
-            "status": "parse_error",
-            "ok": False,
-            "kernel": kernel_name,
-            "device": device.name,
-            "dtype": dt,
-            "input_bound": in_bnd,
-            "solver_backend": "not_run",
-            "lint_metrics": None,
-            "fp_error_bound": {
-                "status": "unavailable",
-                "reason": "no inspectable Triton Python AST or compiled .asm['ptx'] available",
-            },
-            "ptx_audit": None,
-            "findings": [
-                {
-                    "code": "TRITON-PARSE-UNAVAILABLE",
-                    "category": "parse_error",
-                    "severity": "high",
-                    "kernel": kernel_name,
-                    "line": 1,
-                    "message": f"Cannot audit target '{kernel_name}': neither Python AST source nor compiled `.asm['ptx']` is available.",
-                    "counterexample": None,
-                    "reference": "arXiv:2612.05654",
-                }
-            ],
-            "summary": {
-                "n_high": 1,
-                "n_medium": 0,
-                "n_low": 0,
-                "has_z3_counterexample": False,
-            },
-            "scope_note": SCOPE_NOTE,
-        })
+        return _ensure_json_finite(
+            {
+                "status": "parse_error",
+                "ok": False,
+                "kernel": kernel_name,
+                **extras,
+                "device": device.name,
+                "dtype": dt,
+                "input_bound": in_bnd,
+                "solver_backend": "not_run",
+                "lint_metrics": None,
+                "fp_error_bound": {
+                    "status": "unavailable",
+                    "reason": "no inspectable Triton Python AST or compiled .asm['ptx'] available",
+                },
+                "ptx_audit": None,
+                "findings": [
+                    {
+                        "code": "TRITON-PARSE-UNAVAILABLE",
+                        "category": "parse_error",
+                        "severity": "high",
+                        "kernel": kernel_name,
+                        "line": 1,
+                        "message": f"Cannot audit target '{kernel_name}': neither Python AST source nor compiled `.asm['ptx']` is available.",
+                        "counterexample": None,
+                        "reference": "arXiv:2612.05654",
+                    }
+                ],
+                "summary": {
+                    "n_high": 1,
+                    "n_medium": 0,
+                    "n_low": 0,
+                    "has_z3_counterexample": False,
+                },
+                "scope_note": SCOPE_NOTE,
+            }
+        )
 
-    lint_rep = lint_triton_kernel(
-        kernel_obj,
-        grid=grid,
-        block_sizes=block_sizes,
-        dtype=dt,
-        gpu=device,
-        verify_symbolic=False,
-        max_dim=md,
-    )
+    lint_rep = _lint_triton(call, scope=scope, verify_symbolic=False, max_dim=md)
 
     findings, solver_backend, ast_stats = _audit_triton_ast_symbolic(
         fn_def,
@@ -320,12 +476,25 @@ def verify_triton_kernel(
         grid=grid,
     )
 
+    for warning in lint_rep["warnings"]:
+        if warning["code"] in ("TRITON-SMEM", "TRITON-REGION-GRID"):
+            findings.append(
+                {
+                    **warning,
+                    "category": "target_estimate",
+                    "kernel": kernel_name,
+                    "line": 1,
+                    "counterexample": None,
+                    "reference": "Constraint IR",
+                }
+            )
+
     # Audit attached `.asm["ptx"]` forwarding `input_bound` & `spec_tol` (#51 #4)
     ptx_audit: dict[str, Any] | None = None
     if attached_ptx is not None:
         ptx_audit = verify_ptx_kernel(
             attached_ptx,
-            arch=device.arch if str(device.arch).startswith("sm") else None,
+            constraints=scope.target.constraints,
             spec_tol=norm_tol,
             max_dim=md,
             use_z3=use_z3,
@@ -490,6 +659,7 @@ def verify_triton_kernel(
                     continue
 
                 dst_dt, dst_err = _resolve_ptr_elem_dtype(srec.get("ptr_expr"), srec["bindings"], ssa_defs, dt)
+                low_err: str | None
                 if dst_err is not None or dst_dt is None:
                     op_list, ok_low, low_err = None, False, dst_err or "unresolved store pointer element dtype"
                 else:
@@ -700,6 +870,7 @@ def verify_triton_kernel(
         "dtype": dt,
         "input_bound": in_bnd,
         "solver_backend": solver_backend,
+        **extras,
         "lint_metrics": lint_rep,
         "fp_error_bound": fp_bound,
         "ptx_audit": ptx_audit,

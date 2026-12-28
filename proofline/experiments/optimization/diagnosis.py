@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 from proofline._native import autoloop as loop
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
-from proofline.compiler.optimizer import optimize_module
+from proofline.compiler.optimization_input import OptimizationInput
 from proofline.config import settings
 from proofline.evidence.hw_evidence import reconcile_hardware_evidence
 from proofline.evidence.ptx_perf import audit_ptx_performance, inspect_inductor_kernels
@@ -20,19 +21,27 @@ from proofline.experiments.optimization.runtime import (
     _normalize_bound_label,
     _resolve_gpu_device,
     _strict_int,
+    _with_target_formats,
     evidence_source,
+    validate_dtype,
 )
+from proofline.experiments.optimization.semantic import Invocation, as_subject
 from proofline.experiments.optimization.signals import _has_positive_hw_defect
-from proofline.graph.meter import _parse_dtype, analyze
 from proofline.graph.trace import require_complete_report
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.ir import SemanticInput
 
 
+@_with_target_formats
 def diagnose_optimization_gap(
     *,
-    model: nn.Module | None = None,
+    model: nn.Module | SemanticInput | Path | Mapping[str, Any] | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     example_input: Any = None,
-    gpu: GPU | str | Path | None = None,
+    gpu: GPU | ConstraintIR | str | Path | None = None,
     dtype: str | None = None,
     eval_mode: bool = True,
     opt_plan: Mapping[str, Any] | None = None,
@@ -50,7 +59,7 @@ def diagnose_optimization_gap(
     min_remaining_headroom_x: float | None = None,
 ) -> dict[str, Any]:
     """Decompose `T_measured - T_roofline_floor` (or static eager gap) into ranked actions + stopping decision."""
-    gpu = option("gpu", gpu)
+    device_spec: GPU | ConstraintIR | str | Path = gpu if gpu is not None else option("gpu", None)
     dtype = option("dtype", dtype)
     target_efficiency = option("target_efficiency", target_efficiency)
     patience_no_gain = option("patience", patience_no_gain)
@@ -66,28 +75,26 @@ def diagnose_optimization_gap(
     if measured_latency_us is not None:
         measured_latency_us = _finite_pos(measured_latency_us, "measured_latency_us")
 
-    gpu_obj = _resolve_gpu_device(gpu)
-    _parse_dtype(dtype)
+    gpu_obj: GPU = _resolve_gpu_device(device_spec)
+    validate_dtype(dtype)
 
-    if analysis is None and model is not None:
-        if example_input is None:
+    request: Invocation = Invocation(batch_size, prompt_len, context_len)
+    subject: SemanticInput | None = as_subject(model)
+    if model is not None and (analysis is None or opt_plan is None):
+        if subject is None and example_input is None:
             raise ValueError("example_input is required when model is provided")
-        analysis = analyze(model, example_input, gpu_obj, dtype=dtype, eval_mode=eval_mode)
+        source: OptimizationInput = OptimizationInput.bind(
+            subject if subject is not None else model, example_input, gpu=gpu_obj, dtype=dtype, eval_mode=eval_mode,
+            include_backward=not eval_mode,
+        )
+        subject = source.subject
+        if analysis is None:
+            analysis = request.analysis(subject, gpu_obj, dtype, eval_mode)
+        if opt_plan is None:
+            opt_plan = request.plan(source, gpu_obj, dtype, eval_mode)
     if analysis is not None:
         require_complete_report(analysis)
     attribution: Mapping[str, Any] = settings("gap_attribution")
-    if opt_plan is None and model is not None:
-        if example_input is None:
-            raise ValueError("example_input is required when model is provided")
-        opt_plan = optimize_module(
-            model,
-            example_input,
-            gpu=gpu_obj,
-            dtype=dtype,
-            depth="kernel",
-            eval_mode=eval_mode,
-            include_backward=not eval_mode,
-        )
 
     t_stage_opt: float | None = None
     t_eager_opt: float | None = None
@@ -505,7 +512,9 @@ def diagnose_optimization_gap(
     clean_buckets = [{k: v for k, v in b.items() if k != "_share_of_gap_pct_raw"} for b in buckets]
 
     return {
+        **(request.identity(subject, dtype, eval_mode) if subject else {}),
         "device": gpu_obj.name,
+        "constraint_revision": gpu_obj.constraint_ir().revision(),
         "arch": gpu_obj.arch,
         "dtype": dtype,
         "eval_mode": eval_mode,
@@ -516,7 +525,7 @@ def diagnose_optimization_gap(
             "modeled_abs_floor_us": round(t_abs_floor_us, 4) if t_abs_floor_us > 0.0 else None,
             "modeled_effective_floor_us": round(t_floor_us, 4) if has_modeled_floor else None,
             "modeled_eager_us": round(t_eager_opt, 4) if (t_eager_opt is not None and t_eager_opt > 0.0) else None,
-            "measured_latency_us": round(float(measured_latency_us), 4) if has_measured else None,
+            "measured_latency_us": round(measured_latency_us, 4) if measured_latency_us is not None else None,
             "reference_latency_us": round(ref_us, 4) if ref_us > 0.0 else None,
             "total_gap_us": round(total_gap_us, 4) if floor_trustworthy else None,
             "attributed_gap_us": round(attributed_us, 4) if floor_trustworthy else None,

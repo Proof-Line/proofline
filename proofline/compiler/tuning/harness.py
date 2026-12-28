@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
+from functools import lru_cache
 from typing import Any
 
 from proofline.compiler.forge.policy import harness_parameters
@@ -20,6 +21,7 @@ def emit_operator_bench_harness(
     l2_flush_mb: int | None = None,
     rtol: float | None = None,
     atol: float | None = None,
+    identity: Mapping[str, Any] | None = None,
 ) -> str:
     """Emit a self-contained runnable Python benchmark + FP32 parity harness script.
 
@@ -32,11 +34,11 @@ def emit_operator_bench_harness(
     wu, it, l2_mb, rtol, atol = harness_parameters(
         warmup, iters, l2_flush_mb, rtol, atol
     )
-    cand_ids = [
+    cand_ids: list[str] = [
         str(c.get("candidate_id", f"cand_{i}")) for i, c in enumerate(candidates)
     ]
 
-    code = (
+    header: str = (
         '"""Proofline AutoOpt Paired Benchmark & FP32 Parity Harness (L2-flushed, interleaved, 95% CI).\n'
         "Feed each JSON trial entry directly into `proofline autoopt record --state <session.json>`.\n"
         '"""\n'
@@ -47,8 +49,19 @@ def emit_operator_bench_harness(
         "import time\n"
         "import torch\n\n"
         f"OPERATOR_SPEC = {dict(spec)!r}\n"
+        f"OPERATOR_IDENTITY = {dict(identity or {})!r}\n"
         f"CANDIDATE_IDS = {cand_ids!r}\n"
         f"TARGET_DTYPE = {str(dtype)!r}\n\n"
+    )
+    ast.parse(header)
+    return header + _worker(wu, it, l2_mb, rtol, atol)
+
+
+@lru_cache(maxsize=32)
+def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
+    # Each worker body is a standalone module. Share its syntax check across
+    # a campaign, but keep request-specific identities and literal data local.
+    code: str = (
         "def _bootstrap_ci95(samples, seed=0, n_boot=400):\n"
         "    if len(samples) < 2:\n"
         "        m = float(samples[0]) if samples else 0.0\n"
@@ -99,6 +112,7 @@ def emit_operator_bench_harness(
         "    med_ref = float(statistics.median(ref_us))\n"
         "    med_cand = float(statistics.median(cand_us))\n"
         "    return {\n"
+        "        **OPERATOR_IDENTITY,\n"
         "        **({'trial_key': trial_key} if trial_key is not None else {}),\n"
         "        'ref_median_us': round(med_ref, 4),\n"
         "        'measured_us': round(med_cand, 4),\n"
@@ -109,7 +123,7 @@ def emit_operator_bench_harness(
         "        'max_rel_diff': None if not math.isfinite(max_rel) else float(f'{max_rel:.4e}'),\n"
         "    }\n\n"
         "if __name__ == '__main__':\n"
-        "    print(json.dumps({'spec': OPERATOR_SPEC, 'candidates': CANDIDATE_IDS, 'status': 'harness_ready'}, indent=2))\n"
+        "    print(json.dumps({**OPERATOR_IDENTITY, 'spec': OPERATOR_SPEC, 'candidates': CANDIDATE_IDS, 'status': 'harness_ready'}, indent=2))\n"
     )
     ast.parse(code)
     return code

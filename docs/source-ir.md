@@ -8,6 +8,8 @@ to save the original definitions or `source optimize` to [export an edited
 project and a Git patch](source-deployment.md) directly from source locations.
 The established [`proofline compile`](source-export.md) takes a live model
 or factory and packages its own replay and validation tools.
+To change launch geometry while preserving the original definitions, bind a
+[separately compiled physical environment](constraint-ir.md) at `source optimize`.
 The [source refinement guide](source-refinement.md) shows how a branch
 narrows a tensor at one read and how that differs from a workload binding.
 
@@ -35,6 +37,30 @@ the helper in the caller and changes `(x @ up) @ down` to `x @ (up @ down)`
 at 256 rows. At 8 rows the original product order wins. The default `exact`
 contract preserves the accumulation order; opt into `algebraic` to permit
 the floating-point rounding change. [Compare work and memory at both sizes](tensor-ir.md).
+
+Choosing a tree by arithmetic cost and choosing it by target latency are
+different queries. In Python, `compile_files` and `from_ir` accept
+`chain_objective="work"` to minimize contraction work plus the configured
+`write_cost` per written element. The default `"target"` uses the physical
+prices when available. Explicit implementation pins and memory restrictions
+take priority. A named `rewrite_policy` selects the same passes and costs as
+the [operator planner](compiler.md).
+
+The editable `plan_source` frontend preserves its historical `"work"`
+default. Pass the same `chain_objective` to compare its plan with
+`compile_files`, `from_ir` or `Engine.compile`. In `proofline compile`,
+use `--chain-objective work` or `--chain-objective target` on either input.
+
+Inspect `optimization.functions[i].matrix_chains` to see which concrete
+ordering the compiler considered. Each record links the original term and
+source location to operand occurrences, shapes, original and candidate
+steps, costs and the decision. For three operands, slots 0–2 are the
+inputs. Steps `[(1, 2), (0, 3)]` produce slot 3 from the two weights,
+then multiply the input by that slot. The guarded source writer consumes
+these same steps. For unresolved shapes, `optimization.product_choices`
+describes the shape-dependent selector. It can compare affine contraction
+costs at runtime; arbitrary custom formulas are evaluated on linked shapes.
+See the [source-to-worker replay](../tests/source/test_chain_evidence.py).
 
 Here the import root is `examples` because `source_ir` is a package.
 The saved paths start with `source_ir/`. Point `--project-root` at
@@ -188,6 +214,15 @@ int main() {
     std::cout << study.analysis->back().flops->value.value() << '\n'; // 4096
 }
 ```
+
+For an optimization query, `source::ChainQuery chains{source::ChainObjective::Work};`
+and `source::assess(image, request, &chains)` use the same planner as
+`source::study`, with caller-owned evidence. Each `chains.functions[i]`
+contains the ordered matrix-chain assessments for `study.optimized->functions[i]`.
+Reusing the sidecar replaces its evidence. For an incremental project,
+`source::AssessedRevision::query(request, objective)` returns both the study
+and its evidence as views valid until the next query. A change of objective
+can reuse linkage while selecting a different tree.
 
 ## Files, locations and symbol identity
 

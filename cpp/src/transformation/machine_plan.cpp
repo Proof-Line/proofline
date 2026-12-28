@@ -1,8 +1,8 @@
 #include "proofline/transformation/machine_plan.hpp"
 
-#include "proofline/resources/architecture.hpp"
 #include "proofline/resources/catalog.hpp"
 #include "proofline/semantics/semantic_program.hpp"
+#include "provider_policy.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -52,7 +52,9 @@ struct FormatTargets::Cache {
     // Measured observations and pins stay on the original decision site.
     explicit Cache(const Target& source, std::string_view primary) {
         for (const auto& [format, rate] : source.formats) {
-            if (format == primary || !(rate.peak_flops > 0.))
+            // A missing price leaves execution time open. The selected
+            // machine's physical limits still apply after a local cast.
+            if (format == primary || (!(rate.peak_flops > 0.) && !source.constraints))
                 continue;
             quotes.emplace(
                 format,
@@ -85,7 +87,8 @@ struct FormatTargets::Cache {
                     .triton_wrapper_us = source.triton_wrapper_us,
                     .uncertainty_z = source.uncertainty_z,
                     .q_half_bytes = source.q_half_bytes,
-                    .eager = source.eager
+                    .eager = source.eager,
+                    .constraints = source.constraints
                 }
             );
         }
@@ -110,15 +113,57 @@ FormatTargets::resolve(std::string_view dtype) const {
     return entry == cache_->quotes.end() ? nullptr : &entry->second;
 }
 
+ValueWidths
+storage(const Target& target, std::string_view dtype) {
+    const double fallback = target.element_bytes;
+    if (target.constraints
+        && !dtype.empty()
+        && (target.formats.empty() || target.formats.contains(semantics::element_name(dtype)))) {
+        const auto& layouts = target.constraints->layouts();
+        const auto it = layouts.find(semantics::element_name(dtype));
+        // A scalar width supplied by the caller overrides the whole layout.
+        if (it != layouts.end() && std::ceil(it->second.activation_bytes) == fallback)
+            return {
+                target.constraints->profile().storage_bytes(it->first),
+                it->second.activation_bytes
+            };
+    }
+    return {fallback, fallback};
+}
+
+namespace {
+std::size_t
+allocation_unit(const resources::ConstraintIR& constraints, std::string_view format) {
+    const auto& layouts = constraints.layouts();
+    const auto it = layouts.find(format);
+    const double width = it == layouts.end() ? constraints.profile().storage_bytes(format)
+                                             : it->second.activation_bytes;
+    return static_cast<std::size_t>(std::ceil(width));
+}
+} // namespace
+
 Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager) {
+    return from_constraints(resources::ConstraintIR(profile), dtype, eager);
+}
+
+namespace {
+Target
+physical_target(
+    const resources::ConstraintIR& constraints,
+    std::string_view spelling,
+    std::string_view format,
+    bool eager
+) {
+    const auto& profile = constraints.profile();
     const auto& device = profile.device();
-    const auto arch = resources::builtin_architecture(profile);
-    const std::string format(semantics::element_name(dtype.empty() ? "fp32" : dtype));
-    const auto& aliases = resources::builtin_formats().aliases;
-    const auto alias = aliases.find(format);
-    const auto& canonical = alias == aliases.end() ? format : alias->second;
+    const auto& arch = constraints.architecture();
     Target target;
+    target.constraints = constraints;
+    target.element_bytes = allocation_unit(constraints, format);
+    target.limits = constraints.limits();
+    target.shared_bytes =
+        target.limits.smem_per_sm > 0 ? target.limits.smem_per_sm : profile.device().shared_bytes;
     target.peak_flops = profile.peak_flops(format);
     target.bandwidth = profile.bandwidth();
     target.launch_us = (eager ? profile.eager_seconds() : profile.graph_seconds()) * 1e6;
@@ -128,14 +173,31 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
                                                              : profile.peak_flops("fp32");
     target.sfu_flops = profile.sfu_flops(arch.sfu_fp32_ratio);
     target.sms = static_cast<std::size_t>(std::max(1., device.sms));
-    target.element_bytes = static_cast<std::size_t>(std::ceil(profile.storage_bytes(format)));
-    target.limits = arch.carveout.supported && device.register_file_bytes > 0 ? arch.limits(profile)
-                                                                              : arch.carveout;
-    target.shared_bytes =
-        target.limits.smem_per_sm > 0 ? target.limits.smem_per_sm : device.shared_bytes;
-    target.atom = arch.isa.lookup(format, canonical).atom;
+    // The ISA may distinguish two spellings with the same quote and width.
+    target.atom = constraints.instruction(spelling).atom;
     target.dram_seconds = arch.est_dram_latency_ns * 1e-9;
+    target.eager = eager;
+    return target;
+}
+} // namespace
+
+Target
+launch_target(const resources::ConstraintIR& constraints, std::string_view dtype, bool eager) {
+    const std::string_view spelling = dtype.empty() ? "fp32" : dtype;
+    const auto canonical = constraints.canonical_format(spelling);
+    return physical_target(constraints, spelling, semantics::element_name(canonical), eager);
+}
+
+Target
+from_constraints(const resources::ConstraintIR& constraints, std::string_view dtype, bool eager) {
+    const auto& profile = constraints.profile();
+    const auto& device = profile.device();
+    const std::string_view spelling = dtype.empty() ? "fp32" : dtype;
+    const std::string canonical = constraints.canonical_format(spelling);
+    const std::string format(semantics::element_name(canonical));
+    Target target = physical_target(constraints, spelling, format, eager);
     target.memory_hierarchy = profile.memory_hierarchy(false);
+    target.explicit_hierarchy = !device.memory_tiers.empty();
     target.formats.emplace(format, Rate{target.peak_flops, target.element_bytes, target.atom});
     for (std::string_view other : accelerator_formats) {
         if (other == format)
@@ -145,13 +207,13 @@ from_profile(const resources::ResourceProfile& profile, std::string_view dtype, 
             key,
             Rate{
                 profile.peak_flops(other),
-                static_cast<std::size_t>(std::ceil(profile.storage_bytes(other))),
-                arch.isa.lookup(key, key).atom
+                allocation_unit(constraints, other),
+                constraints.instruction(key).atom
             }
         );
     }
     target.q_half_bytes = std::max(0., device.q_half_bytes);
-    target.eager = eager;
+    target.ktier_model = target.q_half_bytes > 0.;
     return target;
 }
 
@@ -397,6 +459,7 @@ choose(
         }
     }
     const bool paired = has_paired_times(variants);
+    const ProviderPolicy providers(variants, paired);
     const bool modeled = variants.front().modeled && variants.front().cost.us > 0.;
     for (std::size_t i = 0; i < variants.size(); ++i) {
         Variant& variant = variants[i];
@@ -448,6 +511,14 @@ choose(
             return weight(a) < weight(b);
         if (fits && a.feasible.value_or(false) != b.feasible.value_or(false))
             return a.feasible.value_or(false);
+        // Keep library ownership separate from numerical prices. The
+        // reference also preserves the framework's implementation, and
+        // remains eligible when a rewrite would not pay for itself.
+        const auto preferred = [&](const Variant& v) {
+            return &v == variants.data() || providers.preferred(v);
+        };
+        if (!minimize_peak && preferred(a) != preferred(b))
+            return preferred(a);
         if (a.score_us
             && a.score_us == b.score_us
             && a.prefers_library() != b.prefers_library()
@@ -540,7 +611,10 @@ choose(
     } else if (!paired && !selected && !minimize_peak) {
         std::size_t best_alt = 0;
         for (std::size_t i = 1; i < variants.size(); ++i) {
-            if (variants[i].legal && variants[i].action && variants[i].score_us) {
+            if (variants[i].legal
+                && providers.preferred(variants[i])
+                && variants[i].action
+                && variants[i].score_us) {
                 if (!best_alt || *variants[i].score_us < *variants[best_alt].score_us)
                     best_alt = i;
             }
@@ -583,6 +657,14 @@ choose(
     else if (!requested && constrained)
         reason =
             structural ? "structural choice within memory budget" : "fastest within memory budget";
+    else if (!requested && modeled && !paired && variants[selected].prefers_library())
+        reason = "automatic provider: one library call covers the region";
+    else if (
+        !requested
+        && providers.retain_primitives
+        && (!selected || providers.preferred(variants[selected]))
+    )
+        reason = "automatic provider: retain framework primitives";
     else if (!requested && structural && variants[selected].prefers_library())
         reason = "structural choice: one library call covers the unpriced region";
     else if (!requested && structural)

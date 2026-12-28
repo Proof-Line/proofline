@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace proofline::bindings::gemm_adapter {
 namespace py = pybind11;
@@ -12,10 +13,23 @@ using namespace proofline::schedule;
 using namespace py::literals;
 using schedule_adapter::field;
 
+template <class Axis>
+Axis
+axis(py::handle policy, const char* name, bool& derived) {
+    py::object values = policy.attr(name);
+    derived = py::isinstance<py::str>(values) && values.cast<std::string>() == "derive";
+    return derived ? Axis{} : values.cast<Axis>();
+}
+
 inline Locality
 locality(py::handle p) {
+    // Explicit group lists must be nonempty. Only the derived axis uses {}.
+    bool derived{};
+    auto groups = axis<std::vector<Count>>(p, "group_m", derived);
+    if (!derived && groups.empty())
+        throw std::invalid_argument("group_m requires at least one group height");
     return {
-        field<std::vector<Count>>(p, "group_m"),
+        std::move(groups),
         field<Count>(p, "sample_waves"),
         field<Count>(p, "fallback_group_m"),
         field<double>(p, "l2_capacity_fraction"),

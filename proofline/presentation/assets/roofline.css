@@ -24,6 +24,7 @@ h2 {
   font-size: 13px;
   color: var(--muted);
   min-height: 22px;
+  overflow-wrap: anywhere;
 }
 table {
   font-size: 13px;
@@ -48,4 +49,107 @@ pre.cmd {
   overflow-x: auto;
   font-size: 12px;
   color: #c9d1d9;
+}
+.batch {
+  position: relative;
+  max-height: 360px;
+  font-variant-numeric: tabular-nums;
+}
+.batch thead {
+  position: sticky;
+  top: 0;
+  background: var(--card);
+}
+.batch td {
+  text-align: right;
+}
+.batch td.rate {
+  background: linear-gradient(to right, #58a6ff38 var(--rate), transparent var(--rate));
+}
+.batch .selected {
+  color: var(--ok);
+  font-weight: 600;
+}
+.batch .miss td:last-child {
+  color: var(--warn);
+}
+.wrap:has(.fit-summary) {
+  color-scheme: dark;
+}
+.fit-summary {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  font-variant-numeric: tabular-nums;
+}
+.fit-summary .kpi-v {
+  font-size: clamp(18px, 2.3vw, 26px);
+}
+.fit-summary .kpi:first-child {
+  background: #152639;
+  border-color: #31577d;
+}
+.fit-summary .kpi:first-child .kpi-v {
+  color: #79c0ff;
+}
+.plan h2 {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+}
+.plan h2 span {
+  font-size: 13px;
+  font-weight: 500;
+  text-transform: none;
+}
+.plan .ok {
+  color: var(--ok);
+}
+.plan .warning {
+  color: var(--warn);
+}
+.plan dl {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  margin: 0;
+}
+.plan dt, .plan dd {
+  margin: 0;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--border);
+}
+.plan dt, .revision {
+  color: var(--muted);
+}
+.plan dd {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.revision {
+  margin-top: 12px;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.batch .selected td.rate {
+  background: linear-gradient(to right, #3fb95038 var(--rate), transparent var(--rate));
+}
+@media (max-width: 640px) {
+  .fit-summary {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .plan dl {
+    font-size: 13px;
+  }
+}
+.wrap:has(.fit-summary) th, .wrap:has(.fit-summary) td {
+  padding-inline: 8px;
+}
+.batch .selected th {
+  color: inherit;
+}
+@media (max-width: 640px) {
+  .wrap:has(.fit-summary) .batch th, .wrap:has(.fit-summary) .batch td {
+    padding-inline: 4px;
+    font-size: 11px;
+  }
 }

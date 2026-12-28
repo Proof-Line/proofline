@@ -7,9 +7,12 @@ import io
 import tokenize
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from proofline._native import source as _native
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
 
 __all__ = ["SourceSession", "compile_files", "from_ir", "from_spec", "from_trace"]
 
@@ -99,10 +102,45 @@ def _normalize_profile(profile: Mapping[str, object] | None) -> dict[str, object
     return out
 
 
+def _environment(
+    gpu: str, constraints: ConstraintIR | None, profile: dict[str, object]
+) -> tuple[str, ConstraintIR | None, dict[str, object]]:
+    """Keep structural queries open until the caller selects a physical target."""
+    if constraints is not None:
+        if gpu:
+            raise ValueError(
+                "Choose either gpu or constraints for one source optimization"
+            )
+        return "", constraints, profile
+    selector: object = gpu or profile.get("gpu")
+    if selector is None or selector == "":
+        if profile:
+            from proofline.hardware.profiles import split_device_readings
+
+            measured, profile = split_device_readings(profile)
+            if measured is not None:
+                return "", measured.constraint_ir(), profile
+        from proofline.config import Configuration, current_config
+
+        config: Configuration = current_config()
+        if not config.has_override("analysis", "gpu"):
+            return "", None, profile
+        selector = config.settings("analysis")["gpu"]
+    if not isinstance(selector, str):
+        raise TypeError("Expected a GPU preset or calibrated profile path for gpu")
+    from proofline.hardware.constraints import compile_constraints
+
+    label: str = (
+        Path(selector).name if "/" in selector or "\\" in selector else selector
+    )
+    return label, compile_constraints(selector), profile
+
+
 def _run(
     frontend: str,
     data: object,
     *,
+    parser: Callable[..., tuple[str, ast.Module, str, bytes]] | None = None,
     session: SourceSession | None = None,
     root: str | Path | None = None,
     stage: Stage = "compile",
@@ -112,11 +150,14 @@ def _run(
     members: Mapping[str, object] | Sequence[str] | None = None,
     bindings: Mapping[str, float | str] | Sequence[str] | None = None,
     semantics: str = "exact",
+    rewrite_policy: str | None = None,
+    chain_objective: Literal["target", "work"] = "target",
     backend: Backend = "auto",
     dispatch: Dispatch = "multiversion",
     instrument_dispatch: bool = False,
     cuda_graphs: bool = True,
     gpu: str = "",
+    constraints: ConstraintIR | None = None,
     dtype: str = "",
     cost_model: CostModel | None = None,
     profile: Mapping[str, object] | None = None,
@@ -133,6 +174,9 @@ def _run(
     text: bool = False,
     diagnostics: bool = False,
 ) -> _Document | str:
+    readings: dict[str, object] = _normalize_profile(profile)
+    if stage == "optimize":
+        gpu, constraints, readings = _environment(gpu, constraints, readings)
     options: _Document = {
         "stage": stage,
         "root": _path(root),
@@ -147,9 +191,10 @@ def _run(
         "instrument_dispatch": instrument_dispatch,
         "cuda_graphs": cuda_graphs,
         "gpu": gpu,
+        "constraints": constraints,
         "dtype": dtype,
         "cost_model": cost_model,
-        "profile": _normalize_profile(profile),
+        "profile": readings,
         "objective": objective,
         "memory_budget": memory_budget,
         "inference": inference,
@@ -163,6 +208,15 @@ def _run(
         "text": text,
         "diagnostics": diagnostics,
     }
+    if stage == "optimize":
+        options["chain_objective"] = chain_objective
+        if rewrite_policy is not None or chain_objective == "work":
+            from proofline.compiler.rewrite_policy import resolve_rewrite_policy
+            from proofline.compiler.source_plans import native_policy
+
+            options["rewrite_policy"] = native_policy(
+                resolve_rewrite_policy(rewrite_policy), semantics
+            )
     if frontend == "python":
         paths: Sequence[str | Path] = (
             [data]
@@ -175,7 +229,9 @@ def _run(
         return build(
             [Path(path) for path in paths],
             options["root"],
-            _parse,
+            # A SourceSession keys its syntax cache on the actual frontend
+            # object. Resolve the default per call, including after reload.
+            _parse if parser is None else parser,
             options,
         )
     if frontend == "ir" and stage == "optimize":
@@ -195,11 +251,14 @@ def compile_files(
     members: Mapping[str, object] | None = None,
     bindings: Mapping[str, float | str] | None = None,
     semantics: str = "exact",
+    rewrite_policy: str | None = None,
+    chain_objective: Literal["target", "work"] = "target",
     backend: Backend = "auto",
     dispatch: Dispatch = "multiversion",
     instrument_dispatch: bool = False,
     cuda_graphs: bool = True,
     gpu: str = "",
+    constraints: ConstraintIR | None = None,
     dtype: str = "",
     cost_model: CostModel | None = None,
     profile: Mapping[str, object] | None = None,
@@ -243,11 +302,18 @@ def compile_files(
     Input mappings can specify shape, dtype, device and layout independently,
     e.g. {"x": {"shape": [4, 128], "dtype": "fp16", "device": "cuda:0"}}.
     The equivalent CLI syntax is --input x=4,128:fp16@cuda:0. The device
-    describes execution; gpu and profile optionally price the workload.
+    describes execution. Pass constraints for a pinned physical environment,
+    or gpu for a preset or measured device. Otherwise profile["gpu"], a
+    complete device in profile and an explicit defaults.analysis.gpu apply
+    in order. A profile can overlay individual prices, observations or
+    choices on the selected environment.
     Auto multiversion can generate accelerated variants from the graph alone
     under the selected numerical contract (exact by default), preserving a
     portable path for CPU and gradient-enabled calls.
-    Training enables activation checkpoint planning.
+    Training enables activation checkpoint planning. A named rewrite_policy
+    selects the structural passes. Set chain_objective="work" to compare
+    contraction work plus write cost instead of predicted target latency.
+    Explicit variant choices and memory restrictions retain precedence.
     Use objective="memory" to minimize peak extra device storage, or supply
     memory_budget in bytes or as a size such as "4GiB". This covers extra
     persistent data, saved activations and workspace; shared model weights,
@@ -270,11 +336,14 @@ def compile_files(
             members=members,
             bindings=bindings,
             semantics=semantics,
+            rewrite_policy=rewrite_policy,
+            chain_objective=chain_objective,
             backend=backend,
             dispatch=dispatch,
             instrument_dispatch=instrument_dispatch,
             cuda_graphs=cuda_graphs,
             gpu=gpu,
+            constraints=constraints,
             dtype=dtype,
             cost_model=cost_model,
             profile=profile,

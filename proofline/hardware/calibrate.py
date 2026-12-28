@@ -368,23 +368,61 @@ def load_profile_calibration(
     tuple[MemoryTier, ...] | None,
 ]:
     """Load a hardware profile along with optional L2 calibration and K-tier memory hierarchy."""
-    contents = Path(path).read_bytes()
+    return decode_profile_extended(
+        _read_profile(Path(path).read_bytes(), path), source=str(path)
+    )
+
+
+def _read_profile(contents: bytes, path: str | Path) -> Any:
+    # decode_profile_extended validates the resulting object and units.
     try:
-        data: Any = json.loads(contents.decode("utf-8"))
+        return json.loads(contents.decode("utf-8-sig"))
     except ValueError as exc:
         raise ValueError(f"profile {path!r}: {exc}") from exc
-    return decode_profile_extended(data, source=str(path))
 
 
 def decode_profile_bytes(
     contents: bytes, path: str | Path
 ) -> tuple[GPU, float, dict[str, Any] | None]:
     """Decode the exact byte snapshot used for the request's provenance."""
-    try:
-        data: Any = json.loads(contents.decode("utf-8"))
-    except ValueError as exc:
-        raise ValueError(f"profile {path!r}: {exc}") from exc
-    return decode_profile(data, source=str(path))
+    return decode_profile(_read_profile(contents, path), source=str(path))
+
+
+def _publish_calibration(
+    gpu: GPU,
+    profile: dict[str, Any],
+    *,
+    contents: bytes,
+    measured: bool,
+    destination: Path | None,
+    as_json: bool,
+) -> None:
+    """Keep the original observations separate from the resolved physical facts."""
+    from hashlib import sha256
+
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.host.documents import write_report
+
+    target: ConstraintIR = gpu.constraint_ir()
+    image: dict[str, Any] = target.to_dict()
+    if destination:
+        write_report(
+            destination,
+            json.dumps(image, indent=2, ensure_ascii=False, allow_nan=False) + "\n",
+        )
+    if as_json:
+        report: dict[str, Any] = {
+            "schema": "proofline.calibration.v1",
+            "source": "live" if measured else "profile",
+            "profile_sha256": sha256(contents).hexdigest(),
+            "profile": profile,
+            "resource_revision": target.profile.revision(),
+            "constraint_revision": target.revision(),
+            "constraints": image,
+        }
+        print(json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False))
+    else:
+        print(f"Constraint IR: {target.revision()} -> {destination}")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -403,10 +441,15 @@ def main(argv: list[str] | None = None) -> None:
         help="run live hardware calibration (`measure_machine`) and optionally save via --out",
     )
     p.add_argument(
-        "--device", default=None, help="device override for --measure (cuda | mps | cpu)"
+        "--device",
+        default=None,
+        help="device override for --measure (cuda | mps | cpu)",
     )
     p.add_argument(
-        "--n", type=int, default=None, help="GEMM matrix dimension override for --measure"
+        "--n",
+        type=int,
+        default=None,
+        help="GEMM matrix dimension override for --measure",
     )
     p.add_argument(
         "--extended",
@@ -424,15 +467,41 @@ def main(argv: list[str] | None = None) -> None:
         action="store_true",
         help="with --measure, also sweep K-tier bandwidth hierarchy, Hockney Q_half, TF32, and Triton wrapper overhead",
     )
-    args = p.parse_args(argv)
+    p.add_argument(
+        "--constraints-out",
+        type=Path,
+        metavar="FILE",
+        help="compile the same measurement into a reusable physical Constraint IR file",
+    )
+    p.add_argument(
+        "--json",
+        action="store_true",
+        help="print a calibration report containing the input profile and compiled constraints",
+    )
+    args: argparse.Namespace = p.parse_args(argv)
+    publish: bool = bool(args.json or args.constraints_out)
+    if publish and bool(args.inspect) == args.measure:
+        p.error("calibration export requires exactly one of --measure or --inspect")
+    if args.constraints_out and any(
+        name and Path(name).resolve() == args.constraints_out.resolve()
+        for name in (args.out, args.inspect)
+    ):
+        p.error("choose separate files for calibration profiles and --constraints-out")
 
     if args.inspect:
-        gpu, a0, costs, l2_cal, tiers = load_profile_calibration(args.inspect)
-        usable_str = f" (usable {gpu.usable_vram_gb:.2f} GiB)" if gpu.usable_vram_gb else ""
-        print(
-            f"{gpu} | vendor={gpu.vendor} arch={gpu.arch} cores/SMs={gpu.sm_count} "
-            f"VRAM={gpu.vram_gb:.2f} GiB{usable_str} unified={gpu.unified_memory} a0={a0 * 1e3:.3f} ms"
+        contents: bytes = Path(args.inspect).read_bytes()
+        profile: dict[str, Any] = _read_profile(contents, args.inspect)
+        gpu, a0, costs, l2_cal, tiers = decode_profile_extended(
+            profile, source=args.inspect
         )
+        if not args.json:
+            usable_str: str = (
+                f" (usable {gpu.usable_vram_gb:.2f} GiB)" if gpu.usable_vram_gb else ""
+            )
+            print(
+                f"{gpu} | vendor={gpu.vendor} arch={gpu.arch} cores/SMs={gpu.sm_count} "
+                f"VRAM={gpu.vram_gb:.2f} GiB{usable_str} unified={gpu.unified_memory} a0={a0 * 1e3:.3f} ms"
+            )
         if args.out:
             save_profile(
                 gpu,
@@ -442,21 +511,34 @@ def main(argv: list[str] | None = None) -> None:
                 l2_calibration=l2_cal,
                 memory_tiers=tiers,
             )
-        return
-
-    if args.measure:
+    elif args.measure:
         from proofline.hardware.measure_machine import _run_measurement
 
-        _run_measurement(
+        profile, text = _run_measurement(
             args.device,
             args.n,
             args.out,
             extended=args.extended,
             include_hierarchy=args.hierarchy,
+            quiet=args.json,
         )
+        if not publish:
+            return
+        gpu = decode_profile(profile, source="live calibration")[0]
+        contents = text.encode("utf-8")
+    else:
+        p.print_help(sys.stdout)
         return
 
-    p.print_help(sys.stdout)
+    if publish:
+        _publish_calibration(
+            gpu,
+            profile,
+            contents=contents,
+            measured=not args.inspect,
+            destination=args.constraints_out,
+            as_json=args.json,
+        )
 
 
 if __name__ == "__main__":

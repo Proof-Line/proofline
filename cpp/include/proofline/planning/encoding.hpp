@@ -5,6 +5,14 @@
 
 #include <string>
 
+namespace proofline::resources {
+class ConstraintIR;
+}
+
+namespace proofline::planning {
+struct DecoderIR;
+}
+
 namespace proofline::planning::deployment {
 // Format conventions come from the configuration snapshot. Rate and storage
 // channels belong to R; precision choices projected to them belong to D.
@@ -24,6 +32,8 @@ struct Encoding {
     std::string head_format{};
     std::string embed_format{};
 
+    // Keep serving policy, replace the layout selected by the weight format.
+    void bind_layout(const resources::ConstraintIR& target);
     [[nodiscard]] double weight_bytes(double dense_bytes) const noexcept;
     [[nodiscard]] std::string effective_cache(bool bf16) const;
     [[nodiscard]] bool software(const resources::ResourceProfile& profile) const;
@@ -35,6 +45,23 @@ struct Encoding {
         double reserve_gib
     ) const;
 };
+
+// Physical layouts come exclusively from this target. The optional decoder
+// supplies unquantized output/input table hints below 16-bit weight precision.
+[[nodiscard]] Encoding resolve_encoding(
+    const resources::ConstraintIR& target,
+    Encoding encoding,
+    const DecoderIR* decoder = nullptr
+);
+
+[[nodiscard]] Offer target_offer(
+    const resources::ConstraintIR& target,
+    Encoding encoding,
+    Count devices,
+    double hourly_usd,
+    double reserve_gib,
+    const DecoderIR* decoder = nullptr
+);
 
 // Compare one scenario across alternative formats in caller order. Explicit
 // references let callers use a named BF16 baseline or a selected alternative.

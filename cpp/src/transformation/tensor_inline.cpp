@@ -172,7 +172,9 @@ optimize_calls(
     const semantics::Function& function,
     const Helpers& helpers,
     const rewrites::RewritePolicy& policy,
-    const machine::Target* target
+    const machine::Target* target,
+    std::string_view dtype,
+    rewrites::ChainQuery* chains
 ) {
     Sites selected;
     for (const Term& term : function.terms) {
@@ -183,7 +185,11 @@ optimize_calls(
             selected.insert(term.id);
     }
     const auto project = [&](const semantics::Function& body) {
-        Function result = detail::lower(body, policy, target);
+        // Each inlining trial replaces its predecessor. Only the accepted
+        // body's operand slots can be used to guard actual source edits.
+        if (chains)
+            chains->functions.back().clear();
+        Function result = detail::lower(body, policy, target, dtype, chains);
         detail::project(modules, function, result);
         return result;
     };
@@ -231,6 +237,27 @@ optimize(
     const rewrites::RewritePolicy& policy,
     const machine::Target* target
 ) {
+    return optimize(program, policy, target, {});
+}
+
+Module
+optimize(
+    const semantics::Program& program,
+    const rewrites::RewritePolicy& policy,
+    const machine::Target* target,
+    std::string_view dtype
+) {
+    return optimize(program, policy, target, dtype, nullptr);
+}
+
+Module
+optimize(
+    const semantics::Program& program,
+    const rewrites::RewritePolicy& policy,
+    const machine::Target* target,
+    std::string_view dtype,
+    rewrites::ChainQuery* chains
+) {
     Helpers helpers;
     for (const auto& function : program.functions)
         if (detail::leaf(function))
@@ -238,8 +265,17 @@ optimize(
     Module result;
     result.functions.reserve(program.functions.size());
     const semantics::Modules modules(program);
-    for (const auto& function : program.functions)
-        result.functions.emplace_back(optimize_calls(modules, function, helpers, policy, target));
+    if (chains) {
+        chains->functions.clear();
+        chains->functions.reserve(program.functions.size());
+    }
+    for (const auto& function : program.functions) {
+        if (chains)
+            chains->functions.emplace_back();
+        result.functions.emplace_back(
+            optimize_calls(modules, function, helpers, policy, target, dtype, chains)
+        );
+    }
     identify_patterns(modules, policy, result);
     return result;
 }

@@ -1,4 +1,5 @@
 #include "proofline/kernels/emission.hpp"
+#include "proofline/kernels/kernel_catalog.hpp"
 
 #include <array>
 #include <cassert>
@@ -26,6 +27,15 @@ compare_dispatch(const KernelSpec& spec, const std::int64_t extent) {
 
 int
 main() {
+    const auto target = proofline::resources::builtin_constraints("h100");
+    const auto fx = fx_gemm(target, "bf16", 2.5, builtin_gemm_policy(), builtin_bank_policy());
+    const auto derived = fx_gemm_schedule(fx, 512, 512, 32, 255, false);
+    const auto launch = fx_gemm_launch(fx, 512, 512, 32, 255, false);
+    const auto selected =
+        fx.physical.triton_candidate({512, 512, 32, 1, 255, 1}, false, fx.traffic_bytes);
+    assert(selected && derived.group_m == selected->group);
+    assert(derived.m == launch.m && derived.n == launch.n && derived.k == launch.k);
+    assert(derived.stages == launch.stages && derived.warps == launch.warps);
     const FxGemmLaunch default_tile{128, 128, 64, 4, 3};
     const FxGemmLaunch fallback = fx_gemm_launch(nullptr, 8, 64, 128, 255, default_tile, false);
     assert(fallback.m == 32 && fallback.n == 32 && fallback.k == 64);

@@ -15,6 +15,31 @@ emit_dispatch_site(
     const std::string& name,
     bool autograd
 ) {
+    return bind_dispatch_site(
+        program,
+        backend,
+        dtype,
+        semantics,
+        portfolio,
+        mode,
+        name,
+        autograd,
+        name
+    );
+}
+
+kernels::KernelArtifact
+bind_dispatch_site(
+    const kernels::KernelProgram& program,
+    kernels::Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    const Portfolio& portfolio,
+    Specialize mode,
+    const std::string& name,
+    bool autograd,
+    const std::string& launcher
+) {
     if (!portfolio.reason.empty()) {
         kernels::KernelArtifact skipped;
         skipped.guard.reason = portfolio.reason;
@@ -47,7 +72,9 @@ emit_dispatch_site(
         throw std::invalid_argument("Launch portfolio exceeds the concrete shape budget");
     domain.capacity =
         portfolio.max_variants - (mode == Specialize::Hybrid ? domain.shapes.size() : 0);
-    return kernels::emit_site(program, backend, dtype, semantics, domain, name);
+    if (name == launcher)
+        return kernels::emit_site(program, backend, dtype, semantics, domain, name);
+    return kernels::emit_binding(program, backend, dtype, semantics, domain, name, launcher);
 }
 
 kernels::KernelArtifact

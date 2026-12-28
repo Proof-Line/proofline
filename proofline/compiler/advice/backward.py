@@ -4,15 +4,12 @@ from __future__ import annotations
 
 from typing import Any
 
-from torch import nn
-
-from proofline.graph.autodiff_bounds import ComputeDAG, dag_from_torch_module
+from proofline.graph.ir import ComputeDAG
 from proofline.hardware.devices import GPU
 
 
 def advise_backward(
-    model: nn.Module,
-    example_input: Any,
+    dag_bwd: ComputeDAG,
     device: GPU,
     dtype: Any,
     eval_mode: bool,
@@ -25,22 +22,8 @@ def advise_backward(
     from proofline.compiler.fusion_blueprint import plan_fusion_blueprint
 
     dt_str: str = str(dtype).replace("torch.", "")
-    dag_bwd: ComputeDAG = dag_from_torch_module(
-        model,
-        example_input,
-        dtype=dtype,
-        gpu=device,
-        input_requires_grad=True,
-        eval_mode=bool(eval_mode),
-        enable_grad=True,
-    )
-    bwd_err: str | None = dag_bwd.notes.get("trace_error")
-    if bwd_err:
-        raise ValueError(f"Backward trace failed for {model.__class__.__name__}: {bwd_err}")
-
     bp_store: dict[str, Any] = plan_fusion_blueprint(
-        model,
-        example_input,
+        dag_bwd,
         gpu=device,
         dtype=dt_str,
         eval_mode=bool(eval_mode),
@@ -50,11 +33,10 @@ def advise_backward(
     )
     if bp_store.get("status") == "trace_error":
         raise ValueError(
-            f"Backward blueprint (store_all) trace failed for {model.__class__.__name__}: {bp_store.get('trace_error')}"
+            f"Backward blueprint (store_all) trace failed for {dag_bwd.name}: {bp_store.get('trace_error')}"
         )
     bp_remat: dict[str, Any] = plan_fusion_blueprint(
-        model,
-        example_input,
+        dag_bwd,
         gpu=device,
         dtype=dt_str,
         eval_mode=bool(eval_mode),
@@ -64,7 +46,7 @@ def advise_backward(
     )
     if bp_remat.get("status") == "trace_error":
         raise ValueError(
-            f"Backward blueprint (recompute_cheap) trace failed for {model.__class__.__name__}: "
+            f"Backward blueprint (recompute_cheap) trace failed for {dag_bwd.name}: "
             f"{bp_remat.get('trace_error')}"
         )
 

@@ -1,5 +1,6 @@
 #include "application/source_physical.hpp"
 #include "application/source_exchange.hpp"
+#include "transformation/launch_schedule.hpp"
 
 #include <pybind11/stl.h>
 
@@ -291,6 +292,17 @@ standard_patterns(const std::vector<transformation::tensor_ir::StandardPattern>&
     return rows;
 }
 
+void
+launch_geometry(py::dict& row, const fusion::Launch& launch) {
+    const auto buckets = launch_buckets(launch);
+    if (buckets.empty() && launch.domain.scope.empty())
+        return;
+    py::dict schedule = launch_schedule(launch.domain, launch.kernel.program.matrix, buckets);
+    if (!launch.adjustment.empty())
+        schedule["adjustment"] = launch.adjustment;
+    row["schedule"] = std::move(schedule);
+}
+
 py::list
 gpu_choices(const std::vector<fusion::Choice>& plans) {
     py::list choices;
@@ -299,7 +311,7 @@ gpu_choices(const std::vector<fusion::Choice>& plans) {
         for (const auto& variant : plan.alternatives) {
             py::list launches;
             for (const auto& op : variant.launches) {
-                launches.append(record(
+                py::dict launch = record(
                     "root"_a = op.root,
                     "dtype"_a = op.kernel.effective_dtype(plan.dtype),
                     "implementation"_a =
@@ -311,7 +323,9 @@ gpu_choices(const std::vector<fusion::Choice>& plans) {
                     "epsilon"_a = op.kernel.live_epsilon,
                     "metadata"_a = op.kernel.metadata,
                     "tile_prelude"_a = op.prelude.has_value()
-                ));
+                );
+                launch_geometry(launch, op);
+                launches.append(std::move(launch));
             }
             py::dict row = record(
                 "name"_a = name(variant.strategy),
@@ -328,7 +342,10 @@ gpu_choices(const std::vector<fusion::Choice>& plans) {
                     "bias"_a = pack.bias
                 );
             }
-            if (variant.port_issue) {
+            if (variant.port_issue
+                && variant.port_issue->kind == fusion::PortIssue::Kind::Resource) {
+                row["resource_issue"] = variant.port_issue->reason();
+            } else if (variant.port_issue) {
                 row["port_issue"] = variant.port_issue->reason();
                 row["operand"] = variant.port_issue->operand;
             }

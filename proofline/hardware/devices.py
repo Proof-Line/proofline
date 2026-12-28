@@ -22,23 +22,29 @@ from __future__ import annotations
 import math
 import os
 import re
+from collections.abc import Callable
 from dataclasses import MISSING, dataclass, field, fields, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from proofline._compat import publish_records
 from proofline._native import hardware
+from proofline._native.constraints import ConstraintIR
 from proofline._native.profile import ResourceProfile, usable_vram_bytes
 from proofline.config import Catalog, settings
+from proofline.hardware.formats import (
+    _Clocks,
+    _Rates,
+    _token,
+    peak_flops,
+    rates_for,
+    resource_profile,
+)
 from proofline.hardware.formats import _dtype_key as _dtype_key
 from proofline.hardware.formats import dtype_bytes as dtype_bytes
-from proofline.hardware.formats import peak_flops, resource_profile
-from proofline.hardware.memory_tier import (
-    MemoryTier,
-    cpu_cache_tiers,
-    default_unified_l1_smem_bytes,
-)
-from proofline.hardware.profiles import decode_device, format_rates
+from proofline.hardware.memory_tier import MemoryTier
+from proofline.hardware.profiles import decode_device, decode_memory_tiers, format_rates
 
 
 def _machine_default(key: str) -> Any:
@@ -107,8 +113,8 @@ class GPU:
     def __post_init__(self) -> None:
         if self.format_rates != ():
             object.__setattr__(self, "format_rates", format_rates(self.format_rates))
-        if self.memory_tiers is not None and not isinstance(self.memory_tiers, tuple):
-            object.__setattr__(self, "memory_tiers", tuple(self.memory_tiers))
+        if self.memory_tiers is not None:
+            object.__setattr__(self, "memory_tiers", decode_memory_tiers(self.memory_tiers))
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         _restore_state(self, state)
@@ -117,22 +123,15 @@ class GPU:
         """Pin the current physical profile, independent of the deployment tariff."""
         return resource_profile(self)
 
+    def constraint_ir(self) -> ConstraintIR:
+        """Bind this device to the current format and architecture catalogs."""
+        from proofline.hardware.constraints import _lower_device
+
+        return _lower_device(self)
+
     def sm_onchip_bytes(self) -> float:
         """Conservative per-SM / per-core on-chip fast storage (unified L1/SMEM + RF + TMEM)."""
-        if self.unified_l1_smem_per_sm_kb is not None and self.unified_l1_smem_per_sm_kb > 0.0:
-            l1_smem = float(self.unified_l1_smem_per_sm_kb) * 1024.0
-        elif self.vendor == "apple":
-            # Threadgroup memory + per-core L1 data cache (16 KiB conservative floor).
-            l1_smem = max(float(self.smem_per_sm_kb) * 1024.0, float(self.sm_sram_bytes)) + 16.0 * 1024.0
-        else:
-            l1_smem = default_unified_l1_smem_bytes(
-                self.arch, float(self.smem_per_sm_kb) * 1024.0, float(self.sm_sram_bytes)
-            )
-        return (
-            l1_smem
-            + max(0.0, float(self.regfile_per_sm_kb)) * 1024.0
-            + max(0.0, float(self.tmem_per_sm_kb)) * 1024.0
-        )
+        return self.resource_profile().sm_onchip_bytes()
 
     def memory_hierarchy(
         self,
@@ -142,152 +141,9 @@ class GPU:
         unified_spill_bps: float = 7e9,
     ) -> tuple[MemoryTier, ...]:
         """Construct the ordered innermost->outermost K-tier physical memory hierarchy."""
-        if self.memory_tiers is not None:
-            tiers = list(self.memory_tiers)
-            if not include_host_spill and tiers and tiers[-1].tier_class == "host_interconnect":
-                tiers.pop()
-            return tuple(tiers)
-
-        usable_mem = self.usable_vram_bytes(0.0, float(usable_fraction))
-        mem_cap = usable_mem if usable_mem > 0.0 else (self.vram_bytes() if self.vram_gb > 0.0 else math.inf)
-        p_sm = max(1, int(self.sm_count))
-
-        if self.vendor == "cpu":
-            low_name = self.name.lower()
-            is_epyc = "epyc" in low_name or "amd" in low_name
-            is_xeon = "xeon" in low_name or "amx" in self.arch.lower()
-            num_ccx = max(1, p_sm // 8) if is_epyc else 1
-            l1d_kb = 48.0 if is_xeon else 32.0
-            l2_kb = max(float(self.smem_per_sm_kb), 2048.0 if is_xeon else 1024.0)
-            l3_total = max(0.0, float(self.sram_bytes))
-            l3_per_ccx = l3_total / float(num_ccx) if l3_total > 0.0 else 0.0
-            reg_kb = float(self.regfile_per_sm_kb) if self.regfile_per_sm_kb > 0.0 else 16.0
-            return cpu_cache_tiers(
-                cores=p_sm,
-                regfile_per_core_bytes=reg_kb * 1024.0,
-                l1d_per_core_bytes=l1d_kb * 1024.0,
-                l1d_agg_bw_bps=float(p_sm) * 128e9,
-                l2_per_core_bytes=l2_kb * 1024.0,
-                l2_agg_bw_bps=float(p_sm) * 64e9,
-                l3_per_ccx_bytes=l3_per_ccx,
-                l3_agg_bw_bps=float(self.l2_bw_gbs or 0.0) * 1e9,
-                num_ccx=num_ccx,
-                dram_bytes=mem_cap,
-                dram_bw_bps=float(self.BW),
-                l2_inclusive=False,
-                l3_inclusive=False,
-                coherent_l3_bypass=True,
-                dram_q_half_bytes=max(0.0, float(self.q_half_bytes)),
-            )
-
-        tiers_out: list[MemoryTier] = []
-        on_chip = self.sm_onchip_bytes()
-        onchip_name = (
-            "core_onchip"
-            if self.vendor == "apple"
-            else "aicore_ub_l1"
-            if self.vendor == "huawei"
-            else "vmem"
-            if self.vendor == "google"
-            else "tpc_local"
-            if self.vendor == "habana"
-            else "sm_onchip"
+        return _memory_hierarchy(
+            self.constraint_ir(), include_host_spill, unified_spill_bps, usable_fraction
         )
-        shared_name = (
-            "l2_slc"
-            if self.vendor == "apple"
-            else "shared_sram"
-            if self.vendor in ("google", "habana")
-            else "l2"
-        )
-        shared_lat = (
-            45e-9
-            if self.vendor == "apple"
-            else 50e-9
-            if self.vendor == "google"
-            else 65e-9
-            if self.vendor == "habana"
-            else 70e-9
-            if self.vendor == "huawei"
-            else 120e-9
-        )
-        mem_lat = (
-            160e-9
-            if self.vendor == "apple"
-            else 220e-9
-            if self.vendor == "google"
-            else 260e-9
-            if self.vendor == "huawei"
-            else 270e-9
-            if self.vendor == "habana"
-            else 300e-9
-        )
-        if on_chip > 0.0:
-            tiers_out.append(
-                MemoryTier(
-                    level_name=onchip_name,
-                    capacity_per_domain_bytes=on_chip,
-                    bandwidth_bps=0.0,
-                    num_domains=p_sm,
-                    inclusive_with_inner=False,
-                    peer_group_size=1.0 if self.vendor == "apple" else max(1.0, float(self.cluster_max_sms)),
-                    persists_across_launches=False,
-                    non_inclusive_storage=True,
-                    tier_class="on_chip_local",
-                    latency_s=25e-9,
-                )
-            )
-        l2_bw = float(self.l2_bw_gbs or 0.0) * 1e9
-        if self.sram_bytes > 0.0:
-            tiers_out.append(
-                MemoryTier(
-                    level_name=shared_name,
-                    capacity_per_domain_bytes=float(self.sram_bytes),
-                    bandwidth_bps=l2_bw,
-                    num_domains=1,
-                    inclusive_with_inner=False,
-                    peer_group_size=1.0,
-                    persists_across_launches=True,
-                    non_inclusive_storage=False,
-                    tier_class="shared_cache",
-                    latency_s=shared_lat,
-                    sub_ports_per_domain=p_sm,
-                )
-            )
-        tiers_out.append(
-            MemoryTier(
-                level_name="unified_ram" if self.vendor == "apple" else "hbm",
-                capacity_per_domain_bytes=mem_cap,
-                bandwidth_bps=float(self.BW),
-                num_domains=1,
-                inclusive_with_inner=False,
-                peer_group_size=1.0,
-                persists_across_launches=True,
-                non_inclusive_storage=False,
-                tier_class="main_memory",
-                latency_s=mem_lat,
-                q_half_bytes=max(0.0, float(self.q_half_bytes)),
-            )
-        )
-        host_bw = float(self.host_bw_gbs) * 1e9 if self.host_bw_gbs > 0.0 else 0.0
-        if self.unified_memory and host_bw > 0.0:
-            host_bw = min(host_bw, float(unified_spill_bps))
-        if include_host_spill and host_bw > 0.0:
-            tiers_out.append(
-                MemoryTier(
-                    level_name="nvme_swap" if self.vendor == "apple" else "host",
-                    capacity_per_domain_bytes=math.inf,
-                    bandwidth_bps=host_bw,
-                    num_domains=1,
-                    inclusive_with_inner=False,
-                    peer_group_size=1.0,
-                    persists_across_launches=True,
-                    non_inclusive_storage=False,
-                    tier_class="host_interconnect",
-                    latency_s=1.5e-6,
-                )
-            )
-        return tuple(tiers_out)
 
     def vram_bytes(self) -> float:
         """Total device (or unified) memory capacity in bytes (`vram_gb` is binary GiB)."""
@@ -310,11 +166,8 @@ class GPU:
 
     def sfu_flops(self) -> float:
         """Special-function peak, falling back to the ISA's share of FP32 throughput."""
-        if self.F_sfu is not None:
-            return float(self.F_sfu)
-        from proofline.hardware.arch_specs import native_architecture
-
-        return resource_profile(self).sfu_flops(native_architecture(self).sfu_fp32_ratio)
+        ir: ConstraintIR = self.constraint_ir()
+        return ir.profile.sfu_flops(ir.architecture.sfu_fp32_ratio)
 
     def peak_flops(self, dtype: Any = None, sparse_24: bool = False) -> float:
         """Resolve the current numeric format and the device's available issue rates."""
@@ -341,6 +194,20 @@ class GPU:
 
 
 DeviceSpec = GPU
+
+
+@lru_cache(maxsize=256)
+def _memory_hierarchy(
+    constraints: ConstraintIR,
+    include_host_spill: bool,
+    unified_spill_bps: float,
+    usable_fraction: float,
+) -> tuple[MemoryTier, ...]:
+    # Only Python consumers cross the wire; native DAG queries retain the
+    # hierarchy in SI units. The cache key includes user-defined tiers.
+    return decode_memory_tiers(
+        constraints.memory_tiers(include_host_spill, unified_spill_bps, usable_fraction)
+    )
 
 
 def custom_device(
@@ -429,9 +296,19 @@ class DeviceSelection:
     profile_sha256: str | None = None
 
     @classmethod
-    def resolve(cls, spec: str | GPU | DeviceSelection) -> DeviceSelection:
-        if isinstance(spec, cls):
+    def resolve(cls, spec: str | GPU | DeviceSelection | ConstraintIR) -> DeviceSelection:
+        if isinstance(spec, DeviceSelection):
             return spec
+        if isinstance(spec, ConstraintIR):
+            from proofline.hardware.constraints import _host_device
+
+            source: str = spec.profile.source
+            label: str = (
+                source.removeprefix("catalog:")
+                if source.startswith("catalog:")
+                else spec.profile.name
+            )
+            return cls(_host_device(spec), 1, label)
         reference: GPU | Path
         count: int
         reference, count = _device_reference(spec)
@@ -450,19 +327,27 @@ class DeviceSelection:
     def label(self) -> str:
         return Path(self.selector).name if self.profile_sha256 else self.selector
 
+    def pinned(self) -> DeviceSelection:
+        """Bind the host vocabulary before crossing a configuration boundary.
 
-def parse_device_spec(spec: str | GPU | DeviceSelection) -> tuple[GPU, int]:
-    """Parse a preset, a calibrated profile, an optional fleet count or an existing target."""
-    if isinstance(spec, DeviceSelection):
-        return spec.gpu, spec.count
-    reference: GPU | Path
-    count: int
-    reference, count = _device_reference(spec)
-    if isinstance(reference, GPU):
-        return reference, count
-    from proofline.hardware.calibrate import load_profile
+        Selector parsing preserves the original GPU for legacy callers. A
+        retained study also needs its architecture and precision tables.
+        """
+        from proofline.hardware.constraints import _host_device, _HostDevice
 
-    return load_profile(reference)[0], count
+        if type(self.gpu) is not GPU:
+            # Keep custom callbacks and already compiled device views. A
+            # dataclasses.replace on a host view creates an unbound scenario.
+            if not isinstance(self.gpu, _HostDevice) or self.gpu._bound_constraints is not None:
+                return self
+        view: GPU = _host_device(self.gpu.constraint_ir(), hourly_usd=self.gpu.hourly_usd)
+        return replace(self, gpu=view)
+
+
+def parse_device_spec(spec: str | GPU | DeviceSelection | ConstraintIR) -> tuple[GPU, int]:
+    """Project the pinned selector onto the historical (device, count) tuple."""
+    selection: DeviceSelection = DeviceSelection.resolve(spec)
+    return selection.gpu, selection.count
 
 
 @dataclass(frozen=True)
@@ -477,33 +362,64 @@ class Cost:
         _restore_state(self, state)
 
 
-def score(c: Cost, g: GPU, use_graph_tau: bool = False) -> float:
-    """Single-number hardware floor in seconds. Smaller = theoretically faster."""
-    return hardware.score(
-        c.W, c.Q, c.S, g.peak_flops(c.dtype), g.BW, g.tau_graph if use_graph_tau else g.t
+@dataclass(frozen=True, slots=True)
+class _ExternalRates(_Clocks):
+    """Custom adapters can supply rate callbacks rather than a format catalog."""
+
+    peak: Callable[[Any], float]
+
+
+def uses_gpu_rates(device: object) -> bool:
+    """A custom peak callback is itself a specialized hardware adapter."""
+    return type(device) is GPU or (
+        isinstance(device, GPU) and type(device).peak_flops is GPU.peak_flops
     )
 
 
-def bound_by(c: Cost, g: GPU, use_graph_tau: bool = False) -> str:
+def rate_channel(device: GPU | ConstraintIR, dtype: Any) -> tuple[ResourceProfile, str]:
+    """Bind the clocks and the rate name together for native graph and stage queries."""
+    if isinstance(device, GPU) and type(device).resource_profile is not GPU.resource_profile:
+        return device.resource_profile(), _token(dtype)
+    rates: _Rates = rates_for(device)
+    return rates.profile, rates.key(dtype)
+
+
+def _cost_rates(device: GPU | ConstraintIR) -> _Rates | _ExternalRates:
+    if type(device) is GPU or isinstance(device, ConstraintIR) or uses_gpu_rates(device):
+        return rates_for(device)
+    return _ExternalRates(device.BW, device.tau_graph, device.t, device.peak_flops)
+
+
+def score(c: Cost, g: GPU | ConstraintIR, use_graph_tau: bool = False) -> float:
+    """Single-number hardware floor in seconds. Smaller = theoretically faster."""
+    rates: _Rates | _ExternalRates = _cost_rates(g)
+    return hardware.score(
+        c.W, c.Q, c.S, rates.peak(c.dtype), rates.bandwidth,
+        rates.graph_seconds if use_graph_tau else rates.dispatch_seconds,
+    )
+
+
+def bound_by(c: Cost, g: GPU | ConstraintIR, use_graph_tau: bool = False) -> str:
     """Return dominant bottleneck: 'compute' | 'memory' | 'serial'."""
+    rates: _Rates | _ExternalRates = _cost_rates(g)
     return hardware.bound_by(
-        c.W, c.Q, c.S, g.peak_flops(c.dtype), g.BW, g.tau_graph if use_graph_tau else g.t
+        c.W, c.Q, c.S, rates.peak(c.dtype), rates.bandwidth,
+        rates.graph_seconds if use_graph_tau else rates.dispatch_seconds,
     )
 
 
 def rank(
-    cands: dict[str, Cost], g: GPU, use_graph_tau: bool = False
+    cands: dict[str, Cost], g: GPU | ConstraintIR, use_graph_tau: bool = False
 ) -> list[tuple[str, float, str, float]]:
-    """Score each distinct execution format once, then rank the whole candidate batch."""
-    rates: dict[str, float] = {
-        dtype: g.peak_flops(dtype) for dtype in {c.dtype for c in cands.values()}
-    }
+    """Bind the physical channels once, then rank the whole candidate batch."""
+    rates: _Rates | _ExternalRates = _cost_rates(g)
+    peaks: dict[str, float] = {dtype: rates.peak(dtype) for dtype in {c.dtype for c in cands.values()}}
     names: list[str] = list(cands)
     rows: list[tuple[float, float, float, float]] = [
-        (c.W, c.Q, c.S, rates[c.dtype]) for c in cands.values()
+        (c.W, c.Q, c.S, peaks[c.dtype]) for c in cands.values()
     ]
     ranked: list[tuple[int, float, str, float]] = hardware.rank(
-        rows, g.BW, g.tau_graph if use_graph_tau else g.t
+        rows, rates.bandwidth, rates.step(use_graph_tau)
     )
     return [(names[i], seconds, binding, relative) for i, seconds, binding, relative in ranked]
 
@@ -675,10 +591,12 @@ def recurrent_wm_cost(
 
 
 # ------------------------------------------------------------------ cli
-def table(cands: dict[str, Cost], gpu: GPU, title: str = "", use_graph_tau: bool = False) -> None:
+def table(
+    cands: dict[str, Cost], gpu: GPU | ConstraintIR, title: str = "", use_graph_tau: bool = False
+) -> None:
     if title:
         print(title)
-    print(gpu)
+    print(parse_device_spec(gpu)[0] if isinstance(gpu, ConstraintIR) else gpu)
     print()
     print("%-22s %14s %10s %10s" % ("candidate", "theoretical floor", "binding", "vs best"))
     print("-" * 62)
@@ -689,23 +607,24 @@ def table(cands: dict[str, Cost], gpu: GPU, title: str = "", use_graph_tau: bool
 
 
 # ------------------------------------------------------------------ regime law
-def crit_work(g: GPU, dtype: Any = None, use_graph_tau: bool = False) -> float:
-    tau = g.tau_graph if use_graph_tau else g.t
-    return tau * g.peak_flops(dtype)
+def crit_work(g: GPU | ConstraintIR, dtype: Any = None, use_graph_tau: bool = False) -> float:
+    rates: _Rates | _ExternalRates = _cost_rates(g)
+    return rates.step(use_graph_tau) * rates.peak(dtype)
 
 
-def crit_traffic(g: GPU, use_graph_tau: bool = False) -> float:
-    tau = g.tau_graph if use_graph_tau else g.t
-    return tau * g.BW
+def crit_traffic(g: GPU | ConstraintIR, use_graph_tau: bool = False) -> float:
+    rates: _Rates | _ExternalRates = _cost_rates(g)
+    return rates.step(use_graph_tau) * rates.bandwidth
 
 
-def accelerability(c: Cost, g: GPU, use_graph_tau: bool = False) -> float:
-    f_eff = g.peak_flops(getattr(c, "dtype", None))
-    tau = g.tau_graph if use_graph_tau else g.t
-    return max(c.W / f_eff, c.Q / g.BW) / max(c.S * tau, 1e-18)
+def accelerability(c: Cost, g: GPU | ConstraintIR, use_graph_tau: bool = False) -> float:
+    rates: _Rates | _ExternalRates = _cost_rates(g)
+    throughput: float = rates.peak(c.dtype)
+    serial: float = c.S * rates.step(use_graph_tau)
+    return max(c.W / throughput, c.Q / rates.bandwidth) / max(serial, 1e-18)
 
 
-def regime_report(cands: dict[str, Cost], g: GPU, use_graph_tau: bool = False) -> None:
+def regime_report(cands: dict[str, Cost], g: GPU | ConstraintIR, use_graph_tau: bool = False) -> None:
     cw = crit_work(g, use_graph_tau=use_graph_tau)
     cq = crit_traffic(g, use_graph_tau=use_graph_tau)
     print("machine thresholds (bf16):  W_crit = %.2e FLOPs   Q_crit = %.2e bytes" % (cw, cq))
@@ -713,20 +632,18 @@ def regime_report(cands: dict[str, Cost], g: GPU, use_graph_tau: bool = False) -
     print("%-22s %14s %12s %10s %14s" % ("operator", "W/W_crit", "Q/Q_crit", "A", "regime"))
     print("-" * 78)
     for n, c in cands.items():
-        f_eff = g.peak_flops(getattr(c, "dtype", None))
-        tau = g.tau_graph if use_graph_tau else g.t
-        cw_c = tau * f_eff
+        cw_c: float = crit_work(g, c.dtype, use_graph_tau)
         A = accelerability(c, g, use_graph_tau=use_graph_tau)
         reg = bound_by(c, g, use_graph_tau=use_graph_tau)
         print("%-22s %14.3e %12.3e %10.4f %14s" % (n, c.W / cw_c, c.Q / cq, A, reg))
 
 
-def attention_critical_N(D: int, H: int, g: GPU, dtype: Any = None) -> float:
+def attention_critical_N(D: int, H: int, g: GPU | ConstraintIR, dtype: Any = None) -> float:
     """N above which global attention becomes compute-bound instead of serial-bound."""
     return math.sqrt(crit_work(g, dtype=dtype) / (2 * D * H))
 
 
-def local_prop_critical_CN(g: GPU, k_taps: int = 9, dtype: Any = None) -> float:
+def local_prop_critical_CN(g: GPU | ConstraintIR, k_taps: int = 9, dtype: Any = None) -> float:
     """C*N above which K-step local propagation becomes compute-bound."""
     return crit_work(g, dtype=dtype) / k_taps
 

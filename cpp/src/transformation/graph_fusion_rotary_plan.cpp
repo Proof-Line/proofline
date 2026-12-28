@@ -53,7 +53,7 @@ append_rotary(
         const auto dtype =
             arithmetic_dtype(terms, options, pattern.outputs.front(), pattern.inputs);
         const Options local = options.for_dtype(dtype);
-        const auto guard = kernels::plan_kernel(
+        const auto guard = kernels::kernel_requirements(
             program,
             local.backend,
             local.dtype,
@@ -68,11 +68,14 @@ append_rotary(
         choice.dtype = local.dtype;
         Kernel kernel{program, {pattern.inputs.begin(), pattern.inputs.end()}, choice.members};
         kernel.dtype = local.dtype;
-        Launch launch{choice.root, std::move(kernel)};
-        auto [original, fused] = price(terms, local, launch, choice.outputs);
-        choice.original = std::move(original);
-        Candidate candidate{Strategy::Fuse, {}, std::move(fused)};
-        candidate.launches.push_back(std::move(launch));
+        Candidate candidate{Strategy::Fuse, {{choice.root, std::move(kernel)}}, {}};
+        if (fit_candidate(candidate, terms, local)) {
+            auto [original, fused] =
+                price(terms, local, candidate.launches.front(), choice.outputs);
+            choice.original = std::move(original);
+            candidate.cost = std::move(fused);
+        } else
+            choice.original = Pricing(terms, local).original(choice.members);
         choice.alternatives.push_back(std::move(candidate));
         result.push_back(std::move(choice));
     }

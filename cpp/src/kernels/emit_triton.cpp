@@ -1,6 +1,7 @@
 #include "emission_internal.hpp"
 #include "scalar_expression.hpp"
 #include "sfu_approx_emit.hpp"
+#include "triton_rows.hpp"
 
 #include <algorithm>
 
@@ -219,6 +220,7 @@ struct Launch {
     std::string setup;
     std::string allocation;
     std::string geometry;
+    bool dynamic_stream{};
 };
 
 std::string
@@ -250,11 +252,13 @@ compute(const KernelProgram& kernel, Launch& launch, std::string_view indent = "
         result = slot(idx);
         const sfu_approx::Plan* approx =
             kernel.approx_sfu ? sfu_approx::lookup(instruction.op) : nullptr;
-        const std::string code =
-            approx ? sfu_approx::emit_triton(
-                         *approx, slot(instruction.inputs.at(0)), "_a" + std::to_string(idx) + "_", line
-                     )
-                   : scalar_expression<Backend::Triton>(instruction, tanh);
+        const std::string code = approx ? sfu_approx::emit_triton(
+                                              *approx,
+                                              slot(instruction.inputs.at(0)),
+                                              "_a" + std::to_string(idx) + "_",
+                                              line
+                                          )
+                                        : scalar_expression<Backend::Triton>(instruction, tanh);
         if (comparison(instruction.op))
             line(result + " = " + code);
         else {
@@ -273,16 +277,28 @@ elementwise(
     bool layout,
     std::optional<std::size_t> fixed_width,
     const Addressing& addressing,
-    bool preserve_output
+    bool preserve_output,
+    std::span<const LaunchBucket> tiles
 ) {
     const std::size_t inputs = kernel.input_count - kernel.affine_inputs();
     Launch launch;
     const bool mapped = !addressing.shape.empty();
     fixed_width = addressing.row_width(kernel, fixed_width);
     const std::string width = fixed_width ? std::to_string(*fixed_width) : "width";
+    const RowBody body = row_body(kernel, fixed_width);
+    launch.dynamic_stream = body == RowBody::Dynamic;
     if (kernel.family == KernelFamily::Pointwise) {
         const std::string size = mapped ? std::to_string(addressing.elements) : "size";
-        if (!mapped) {
+        if (addressing.panels() > 1) {
+            const auto panels = std::to_string(addressing.panels());
+            launch.parameters = ", size, width";
+            launch.setup = "    size: int = args[0].numel() // "
+                           + panels
+                           + "\n"
+                             "    width: int = args[0].shape[-1] // "
+                           + panels
+                           + "\n";
+        } else if (!mapped) {
             launch.parameters = ", size";
             launch.setup = "    size: int = args[0].numel()\n";
         }
@@ -291,14 +307,27 @@ elementwise(
             "        mask = offsets < "
             + size
             + "\n";
+        if (addressing.panels() > 1) {
+            // Divide once per output lane, not once per input. The packed
+            // allocation already passed the signed element-count guard.
+            launch.body += "        panel = offsets + (offsets.to(tl.int32) // width) * ("
+                           + std::to_string(addressing.panels() - 1)
+                           + " * width)\n";
+        }
+        if (!tiles.empty())
+            launch.setup += "    block, warps = " + launch_tile(tiles, size) + "\n";
         launch.setup += "    grid: tuple[int] = (triton.cdiv(" + size + ", block),)\n";
     } else {
-        // BLOCK covers the padded row. Addressing, masking and normalization
-        // all use its logical width, even when it is a compile-time literal.
+        // The launch block is a resident chunk, not a row-width bound.
+        // Choose at export for a known suffix, at JIT specialization for a
+        // live width. Target-open legacy schedules retain their one-pass ABI.
         if (!fixed_width) {
             launch.parameters = ", width";
-            launch.setup = "    width: int = args[0].shape[-1]\n";
+            launch.setup =
+                "    width: int = " + row_width_expression(kernel, "args[0].shape") + "\n";
         }
+        if (!tiles.empty())
+            launch.setup += "    block, warps = " + launch_tile(tiles, width) + "\n";
         launch.body = "        col = tl.arange(0, BLOCK)\n"
                       "        offsets = tl.program_id(0).to(tl.int64) * "
                       + width
@@ -310,7 +339,9 @@ elementwise(
                                         : "args[0].numel() // " + width;
         launch.setup += "    grid: tuple[int] = (" + rows + ",)\n";
     }
-    if (!addressing.strides.empty())
+    if (addressing.panels() > 1)
+        launch.allocation = "args[0].new_empty((*args[0].shape[:-1], width))";
+    else if (!addressing.strides.empty())
         launch.allocation =
             "args[0].new_empty_strided(" + addressing.shape + ", " + addressing.strides + ")";
     else if (mapped)
@@ -325,15 +356,20 @@ elementwise(
         launch.allocation = "torch.empty_like(args[0])";
     }
     launch.setup += "    out: torch.Tensor = " + launch.allocation + "\n";
+    const auto prefix_start = launch.body.size();
     for (std::size_t i = 0; i < inputs; ++i) {
         const std::string index = std::to_string(i);
         std::string address = "offsets";
         // Broadcast axes surround one contiguous run of varying dimensions.
         // Divide out repetitions of each scalar, then wrap at the operand size.
-        if (addressing.mapped(i))
+        if (addressing.panels() > 1)
+            address = "panel + " + index + " * width";
+        else if (addressing.mapped(i))
             address = addressing.offset(i, Backend::Triton, "offsets");
         else if (std::ranges::find(kernel.broadcast_inputs, i) != kernel.broadcast_inputs.end())
             address = "((offsets // span_" + index + ") % n_" + index + ")";
+        if (kernel.family != KernelFamily::Pointwise && address != "offsets")
+            address = triton_row_column(kernel, address);
         if (layout) {
             // A logical row can repeat (rotary frequencies) or have gaps
             // between adjacent rows (interleaved Q/K heads). Each quotient
@@ -346,13 +382,16 @@ elementwise(
         launch.body += "        "
                        + slot(i)
                        + " = tl.load(x"
-                       + index
+                       + (addressing.panels() > 1 ? "0" : index)
                        + " + "
                        + address
                        + ", mask=mask, other=0.0)\n";
         launch.body += "        " + slot(i) + " = " + triton_cast(slot(i), TritonCast::Load) + "\n";
     }
-    std::string result = compute(kernel, launch);
+    const std::string prefix_result = compute(kernel, launch);
+    const auto prefix_end = launch.body.size();
+    auto output_start = prefix_end;
+    std::string result = prefix_result;
     // Re-mask after the prefix: at padded indices f(0) can be nonzero or NaN.
     if (kernel.family == KernelFamily::Softmax) {
         launch.body += "        row = tl.where(mask, " + result + ", -float('inf'))\n";
@@ -360,6 +399,7 @@ elementwise(
         normalized = numerator / tl.sum(numerator, axis=0)
 )";
         result = "normalized";
+        output_start = launch.body.size();
     } else if (kernel.family == KernelFamily::RmsNorm || kernel.family == KernelFamily::LayerNorm) {
         const bool centered = kernel.family == KernelFamily::LayerNorm;
         launch.parameters += ", epsilon";
@@ -397,6 +437,7 @@ elementwise(
                        + "\n"
                          "        normalized = row * tl.rsqrt(variance + epsilon)\n";
         result = "normalized";
+        output_start = launch.body.size();
         const auto affine = [&](std::size_t port, const std::string& name) {
             const std::string address = addressing.mapped(port)
                                             ? addressing.offset(port, Backend::Triton, "offsets")
@@ -406,7 +447,7 @@ elementwise(
                            + " = tl.load(x"
                            + std::to_string(port)
                            + " + "
-                           + address
+                           + triton_row_column(kernel, address)
                            + ", mask=mask, other=0.0)\n";
             launch.body += "        " + name + " = " + triton_cast(name, TritonCast::Load) + "\n";
         };
@@ -419,7 +460,15 @@ elementwise(
             result += " + shift";
         }
     }
+    for (const auto& [name, value] : addressing.broadcast_parameters) {
+        launch.parameters += ", " + name;
+        launch.setup += "    " + name + ": int = " + value + "\n";
+    }
     for (const std::size_t i : kernel.broadcast_inputs) {
+        if (i < addressing.ports.size() && !addressing.ports[i].broadcast.empty()) {
+            const auto tensor = "args[" + std::to_string(i) + "]";
+            launch.geometry += ", " + tensor + ".shape, " + tensor + ".stride()";
+        }
         if (addressing.mapped(i))
             continue;
         const std::string index = std::to_string(i);
@@ -447,6 +496,16 @@ elementwise(
                    + ", "
                    + triton_cast(result, TritonCast::Store)
                    + ", mask=mask)\n";
+    if (body != RowBody::Resident) {
+        const auto stream = triton_stream_row(
+            kernel.family,
+            width,
+            launch.body.substr(prefix_start, prefix_end - prefix_start),
+            prefix_result,
+            launch.body.substr(output_start)
+        );
+        launch.body = select_row(body, launch.body, stream);
+    }
     return launch;
 }
 
@@ -639,7 +698,7 @@ gemm(
                         + "]\n";
     }
     if (!tiles.empty())
-        launch.setup += "    block, warps = " + product_tile(tiles, "m") + "\n";
+        launch.setup += "    block, warps = " + launch_tile(tiles, "m") + "\n";
     launch.setup += "    grid: tuple[int] = (triton.cdiv(m, block) * triton.cdiv("
                     + n
                     + ", "
@@ -676,12 +735,21 @@ generate(
     const bool layout =
         strided && addressing.shape.empty() && kernel.family == KernelFamily::Pointwise;
     preserve_output &= layout;
-    const Launch launch =
-        kernel.family == KernelFamily::Gemm
-            ? gemm(kernel, prefix, packed, addressing, product, tiles)
-            : elementwise(kernel, live_epsilon, layout, fixed_width, addressing, preserve_output);
+    const Launch launch = kernel.family == KernelFamily::Gemm
+                              ? gemm(kernel, prefix, packed, addressing, product, tiles)
+                              : elementwise(
+                                    kernel,
+                                    live_epsilon,
+                                    layout,
+                                    fixed_width,
+                                    addressing,
+                                    preserve_output,
+                                    tiles
+                                );
     const std::size_t inputs =
-        kernel.input_count + (prefix && !packed ? prefix->input_count - 1 : 0);
+        addressing.panels() > 1
+            ? 1
+            : kernel.input_count + (prefix && !packed ? prefix->input_count - 1 : 0);
     std::string source;
     const bool dynamic_k = kernel.family == KernelFamily::Gemm
                            && !product.k
@@ -693,14 +761,19 @@ generate(
         source += "x" + std::to_string(i) + ", ";
     // Specialize the tiled product on the reduction dimension of the weight.
     // Its tile count stays a Python integer in the Triton interpreter, too.
-    source += "out"
-              + launch.parameters
-              + (!product.k && (form == TritonForm::TiledGemm || packed) ? ": tl.constexpr" : "")
-              + (layout ? ", LAYOUT: tl.constexpr" : "")
-              + ", BLOCK: tl.constexpr):\n"
-                "        simulate_bf16: tl.constexpr = _triton_interpret and out.dtype.element_ty "
-                "== tl.bfloat16\n"
-              + launch.body;
+    source +=
+        "out"
+        + launch.parameters
+        + (addressing.panels() > 1 || (!product.k && (form == TritonForm::TiledGemm || packed))
+               ? ": tl.constexpr"
+               : "")
+        + (layout ? ", LAYOUT: tl.constexpr" : "")
+        + ", BLOCK: tl.constexpr"
+        + (launch.dynamic_stream ? ", STREAM: tl.constexpr" : "")
+        + "):\n"
+          "        simulate_bf16: tl.constexpr = _triton_interpret and out.dtype.element_ty "
+          "== tl.bfloat16\n"
+        + launch.body;
     source = triton_definition(std::move(source), mode, key);
     if (mode == LaunchMode::Legacy)
         source.insert(0, legacy_imports);
@@ -720,7 +793,9 @@ generate(
                         + (dynamic_epsilon ? "[grid](*args[:-1], out" : "[grid](*args, out")
                         + launch.parameters
                         + (layout ? ", layout" : "")
-                        + ", BLOCK=block, num_warps=warps"
+                        + ", BLOCK=block, "
+                        + (launch.dynamic_stream ? "STREAM=stream, " : "")
+                        + triton_team(kernel)
                         + stages
                         + ", enable_fp_fusion=False)\n";
     if (direct)
@@ -731,6 +806,10 @@ generate(
     // in the actual GPU kernel, including its offline compilation signature.
     const std::string setup =
         launch.setup
+        + (launch.dynamic_stream
+               ? "    stream: bool = width > block\n"
+                 "    if _triton_interpret:\n        width = tl.constexpr(width)\n"
+               : "")
         + (dynamic_k ? "    if _triton_interpret:\n        k = tl.constexpr(k)\n" : "");
     if (mode == LaunchMode::Legacy || mode == LaunchMode::Dispatched)
         return source + "torch.Tensor:\n" + setup + "    " + invoke + "    return out\n";
@@ -763,8 +842,12 @@ generate(
     source += "        out: torch.Tensor = " + launch.allocation + "\n        run(";
     for (std::size_t i = 0; i < inputs; ++i)
         source += "args[" + std::to_string(i) + "], ";
-    source +=
-        "out" + launch.parameters + (layout ? ", layout" : "") + ", block)\n        return out\n\n";
+    source += "out"
+              + launch.parameters
+              + (layout ? ", layout" : "")
+              + ", block"
+              + (launch.dynamic_stream ? ", stream" : "")
+              + ")\n        return out\n\n";
     if (direct)
         return source + "    _retain(_bound_" + key + ", signature, warmed)\n    return out\n";
     source += "    return out, warmed\n";

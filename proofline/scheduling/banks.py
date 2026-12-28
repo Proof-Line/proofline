@@ -10,10 +10,11 @@ from typing import Any
 from proofline._native import bank_repair
 from proofline._native import layout as _layout
 from proofline._utils import require_pos_int as _require_pos_int
-from proofline._utils import resolve_gpu
 from proofline.config import settings
 from proofline.hardware.arch_specs import get_arch_capability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.scheduling.defaults import kernel_target
 from proofline.scheduling.layout_policy import LAYOUT, LayoutPolicy
 
 
@@ -223,7 +224,7 @@ def analyze_smem_bank_conflicts(
     row_stride_elems: int | None = None,
     access_mode: str = "col",
     vec_bytes: int | None = None,
-    device: GPU | None = None,
+    device: GPU | str | ConstraintIR | None = None,
 ) -> dict[str, Any]:
     """Statically analyze ordinary shared-memory bank conflicts across the full tile and synthesize verified repairs.
 
@@ -247,9 +248,11 @@ def analyze_smem_bank_conflicts(
     if access_mode not in ("col", "row", "diag"):
         raise ValueError(f"access_mode must be 'col', 'row', or 'diag', got {access_mode!r}")
 
-    dev: GPU = resolve_gpu(device or settings("analysis")["gpu"], single_only=True, caller="layout")
-    cap = get_arch_capability(dev)
-    return copy.deepcopy(
+    constraints: ConstraintIR = kernel_target(
+        settings("analysis")["gpu"] if device is None else device, caller="layout"
+    )
+    cap = get_arch_capability(constraints)
+    report: dict[str, Any] = copy.deepcopy(
         _analyze_smem_bank_conflicts_cached(
             r_n,
             c_n,
@@ -263,6 +266,8 @@ def analyze_smem_bank_conflicts(
             policy,
         )
     )
+    report["constraint_revision"] = constraints.revision()
+    return report
 
 
 @lru_cache(maxsize=2048)

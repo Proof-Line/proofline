@@ -101,6 +101,21 @@ main() {
     const double q_all = sdpa_io_bwd_exact(full_bwd, 256. * 1024., 1.0, false, false);
     check(q_dv < 0.4 * q_all); // Constant 4 vs 12 => ratio ~1/3
 
+    // The same mandatory transfers are used by live and projected paths.
+    // Warm replay retains one domain from each direction, not twice the
+    // budget from just the larger direction.
+    const GemmDesc mixed{.m = 8, .n = 16, .k = 32, .batch = 3, .b_a = 2., .b_b = 0.75,
+                         .b_c = 2., .g_a = true, .g_b = true, .b_param_fraction = 1.};
+    check(gemm_compulsory_fwd(mixed) == 1536 + 384 + 768);
+    check(gemm_compulsory_bwd(mixed) == 768 + 2 * (1536 + 384));
+    check(gemm_io_exact(mixed, 1024., 1., true, false) == 1536 + 384 - 1024);
+    for (bool saved : {false, true}) {
+        for (const auto& d : {dv_only, full_bwd, tl_causal}) {
+            check(sdpa_compulsory_fwd(d) == sdpa_io_fwd_exact(d, 0.));
+            check(sdpa_compulsory_bwd(d, saved) == sdpa_io_bwd_exact(d, 0., 1., false, saved));
+        }
+    }
+
     // CE-7 / Unified K-tier GPU (Cold vs Warm) and CPU 3-level cache.
     const auto rtx5090_h = MemoryHierarchy::from_legacy_gpu(
         384. * 1024., 96e6, 6.5e12, 32. * 1024. * 1024. * 1024., 1.792e12, 170, 4.0, 56e9

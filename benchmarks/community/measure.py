@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -59,8 +59,20 @@ def capture(
     graph: torch.cuda.CUDAGraph = (
         torch.cuda.CUDAGraph(keep_graph=True) if keep_graph else torch.cuda.CUDAGraph()
     )
-    with torch.cuda.graph(graph, stream=stream):
-        result: Tensor = model(x)
+    # Give each recording its own cuBLAS scratch. A workspace cached by
+    # warmup otherwise lives outside the graph's private allocator pool.
+    # Preparing the next model can release it before the first replay.
+    clear: Callable[[], None] | None = getattr(
+        torch._C, "_cuda_clearCublasWorkspaces", None
+    )
+    if clear is not None:
+        clear()
+    try:
+        with torch.cuda.graph(graph, stream=stream):
+            result: Tensor = model(x)
+    finally:
+        if clear is not None:
+            clear()
     if keep_graph:
         graph.instantiate()
     return graph, result
@@ -85,12 +97,15 @@ def compile_pair(
     torch.compiler.reset()
 
     def lower(model: nn.Module) -> nn.Module:
-        return torch.compile(
-            model,
-            backend="inductor",
-            fullgraph=True,
-            dynamic=False,
-            options={"triton.cudagraphs": False},
+        return cast(
+            nn.Module,
+            torch.compile(
+                model,
+                backend="inductor",
+                fullgraph=True,
+                dynamic=False,
+                options={"triton.cudagraphs": False},
+            ),
         )
 
     return lower(reference), lower(candidate)

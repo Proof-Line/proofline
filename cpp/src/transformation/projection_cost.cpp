@@ -2,15 +2,26 @@
 
 #include "machine_extent.hpp"
 #include "machine_tiles.hpp"
+#include "proofline/semantics/operators.hpp"
 
 #include <algorithm>
 #include <limits>
 
 namespace proofline::transformation::machine {
 
+bool
+stored_parameter(const semantics::Definitions& terms, semantics::Id id) {
+    auto root = terms.find(id);
+    while (root != terms.end() && root->second->alias)
+        root = terms.find(*root->second->alias);
+    return root != terms.end()
+           && (root->second->op == "parameter"
+               || semantics::option(*root->second, "kind") == "parameter");
+}
+
 void
-price_snapshot(Cost& schedule, const Target& target, double elements) {
-    const double bytes = elements * target.element_bytes;
+price_snapshot(Cost& schedule, const Target& target, double elements, std::string_view dtype) {
+    const double bytes = elements * storage(target, dtype).weights;
     schedule.setup_us += estimate(target, {.bytes = 2. * bytes, .launches = 1}).us;
     schedule.retained_bytes += bytes;
     if (schedule.peak_bytes)
@@ -52,23 +63,41 @@ price_projections(
     std::span<const std::size_t> widths,
     bool bias,
     std::span<const std::size_t> copies,
-    bool concatenated
+    bool concatenated,
+    std::string_view dtype,
+    std::span<const unsigned char> biased
 ) {
-    if (!rows || !inner || widths.empty())
+    if (!rows || !inner || widths.empty() || (!biased.empty() && biased.size() != widths.size()))
         return {};
+    const auto layout = storage(target, dtype);
+    const schedule::GemmWidths operand_bytes{
+        layout.activations,
+        layout.weights,
+        layout.activations
+    };
     const auto transfer = [&](double elements) {
-        return estimate(target, {.bytes = 2 * elements * target.element_bytes, .launches = 1});
+        return estimate(target, {.bytes = 2 * elements * layout.activations, .launches = 1});
     };
     const auto domain = tiles(target);
     Cost baseline{};
     double transient = 0.;
     std::size_t width = 0;
-    const double column_bytes = double(rows) * target.element_bytes;
-    for (const auto columns : widths) {
+    const double column_bytes = double(rows) * layout.activations;
+    for (std::size_t i = 0; i < widths.size(); ++i) {
+        const auto columns = widths[i];
         if (!columns || width > std::numeric_limits<std::size_t>::max() - columns)
             return {};
         width += columns;
-        const Cost product = gemm(target, domain, rows, inner, columns);
+        const Cost product = gemm(
+            target,
+            domain,
+            rows,
+            inner,
+            columns,
+            1,
+            operand_bytes,
+            (biased.empty() ? bias : biased[i]) ? columns * layout.weights : 0.
+        );
         baseline = sequence(std::move(baseline), product);
         // The separate outputs are private only when the observable
         // result of the original region is their concatenation.
@@ -79,20 +108,29 @@ price_projections(
         baseline = sequence(std::move(baseline), transfer(double(rows) * width));
     baseline.peak_bytes = transient;
 
-    Cost packed = gemm(target, domain, rows, inner, width);
+    Cost packed = gemm(
+        target,
+        domain,
+        rows,
+        inner,
+        width,
+        1,
+        operand_bytes,
+        bias ? width * layout.weights : 0.
+    );
     const double workspace = packed.peak_bytes.value_or(0.);
     double copied = 0.;
     for (const std::size_t i : copies) {
         const double elements = double(rows) * widths[i];
         packed = sequence(std::move(packed), transfer(elements));
-        copied += elements * target.element_bytes;
+        copied += elements * layout.activations;
     }
     // Preparation happens once per receiver and is amortized by the
     // caller. A single biased branch requires a full packed bias vector.
     packed.peak_bytes = std::max(workspace, copied);
-    price_snapshot(packed, target, double(inner) * width);
+    price_snapshot(packed, target, double(inner) * width, dtype);
     if (bias)
-        price_snapshot(packed, target, width);
+        price_snapshot(packed, target, width, dtype);
     return ProjectionCost{std::move(baseline), std::move(packed), column_bytes * width};
 }
 

@@ -1,23 +1,23 @@
 {
   "matmul": {
     "work": "2 * batch * m * k * n",
-    "traffic": "(left + right + out) * item",
+    "traffic": "(left * lhs_item + right * rhs_item + out * item)",
     "kernels": 1,
     "algorithm": "direct"
   },
   "strassen_matmul": {
     "let": {"levels": "floor(log2(max(min(m,k,n) / leaf_size, 2)))"},
     "work": "(2 * m * k * n * (7/8)**levels + 18 * m * n * levels) * 1.35",
-    "traffic": "(left + right + out) * item * (1 + 1.8 * levels)",
+    "traffic": "(left * lhs_item + right * rhs_item + out * item) * (1 + 1.8 * levels)",
     "kernels": "1 + 6 * levels",
     "algorithm": "strassen_matmul"
   },
   "add": {
-    "work": "out", "traffic": "3 * out * item", "kernels": 1,
+    "work": "out", "traffic": "out * (lhs_item + rhs_item + item)", "kernels": 1,
     "algorithm": "distributive_factor"
   },
   "bias_add": {
-    "work": "out", "traffic": "(width if fused else (2*out + width)) * item",
+    "work": "out", "traffic": "width * rhs_item + (0 if fused else out * (lhs_item + item))",
     "kernels": "0 if fused else 1", "algorithm": "layernorm_affine_absorb"
   },
   "scale": {

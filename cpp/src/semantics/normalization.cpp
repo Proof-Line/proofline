@@ -356,7 +356,18 @@ normalization(const Term& call, const Definitions& terms) {
         args[2] = args[1];
     } else if (bind_operands(call, args)) {
         result.input = args[0];
-        if (!suffix(terms, get(terms, args[1]), result))
+        const Value dimensions = get(terms, args[1]);
+        const auto owner = shape_of(dimensions);
+        if (owner && (*owner == args[2] || (layer && *owner == args[3]))) {
+            // F.layer_norm(x, weight.shape, weight, bias) normalizes the
+            // activation's suffix, not the complete affine tensor as an
+            // activation. The launch guards already compare every affine
+            // shape with that suffix, so only its rank is needed here.
+            const Value affine = get(terms, *owner);
+            if (!affine || !affine->type.shape || affine->type.shape->empty())
+                return {};
+            result.axes = affine->type.shape->size();
+        } else if (!suffix(terms, dimensions, result))
             return {};
     } else
         return {};

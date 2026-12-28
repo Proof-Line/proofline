@@ -6,8 +6,6 @@ import math
 from dataclasses import dataclass
 from typing import Any
 
-import torch
-
 from proofline._native import paired
 
 Validation = tuple[bool, str, str]
@@ -18,7 +16,7 @@ Record = dict[str, Any]
 class Environment:
     device_name: str
     dtype_key: str
-    dtype: torch.dtype
+    dtype: str
 
 
 @dataclass(frozen=True, slots=True)

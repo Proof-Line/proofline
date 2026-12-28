@@ -75,6 +75,11 @@ class LaunchDomain:
     l2_bytes: float
     register_cap: int
     overlap: bool
+    atom_k: int
+    async_copy: bool
+    derived_geometry: bool
+    triton: tuple[int, int] | None = None
+    workspace_bytes: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -261,6 +266,7 @@ class Tile:
             "cta_causal_imbalance_x": round(imbalance, 3),
             "sfu_mma_overlap_modeled": row["sfu_mma_overlap_modeled"],
             "paged_kv_aligned": batch.page_aligned(self.bc),
+            "workspace_bytes": row["workspace"],
             "split_kv_workspace_mib": round(row["workspace"] / (1024.0**2), 4),
             "total_hbm_mb": round(row["traffic"] / 1e6, 4),
             "t_mma_us": round(row["tensor"] * 1e6, 3),
@@ -281,6 +287,7 @@ class Tile:
             "smem_bank_conflict_free": bool(
                 k_layout["conflict_free"] and v_layout["conflict_free"]
             ),
+            "shared_bytes": row["smem_bytes"],
             "staged_smem_kb": round(row["smem_bytes"] / 1024.0, 2),
             "est_regs_per_thread": row["est_regs_per_thread"],
             "occupancy_pct": occupancy if occupancy >= 0 else None,

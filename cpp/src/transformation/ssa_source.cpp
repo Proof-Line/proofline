@@ -549,7 +549,7 @@ Body::reassociate(
         }
     };
     if (selected) {
-        append(selected->products, products::quote(ssa_, *selected, ctx_.target), nullptr);
+        append(selected->products, products::quote(ssa_, *selected, ctx_), nullptr);
         if (family.alternatives.empty())
             return;
     }
@@ -698,7 +698,8 @@ Body::dynamic(Families& out, const products::Plan& plan) {
         const auto* rule = std::get_if<products::Predicate>(&plan.selection);
         const bool unconditional = rule && products::always_alternate(*rule);
         if (rule)
-            predicate = machine::render_chain_predicate(*rule, left);
+            predicate =
+                machine::render_chain_predicate(*rule, left, ctx_.policy, ctx_.chain_objective());
         // The deployment writer interns helpers by file and name.
         // All unprofiled triples share the machine query, including
         // opposite source associations and different operators.

@@ -14,10 +14,11 @@ Models:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Sequence
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from proofline._native import precision as _native
-from proofline._utils import resolve_gpu
 from proofline.config import settings
 from proofline.discovery.precision_policy import (
     Guards,
@@ -27,8 +28,15 @@ from proofline.discovery.precision_policy import (
     resolve_format,
 )
 from proofline.graph.ir import ComputeDAG
-from proofline.graph.trace import require_complete_dag
+from proofline.graph.trace import (
+    CompleteTrace,
+    PartialTrace,
+    TraceResult,
+    require_complete_dag,
+)
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.host.ir import SemanticInput, physical
 
 if TYPE_CHECKING:
     import torch
@@ -120,24 +128,60 @@ def _evaluate_formats(
     return [_report(spec, result) for spec, result in zip(specs, estimates, strict=True)]
 
 
+def _subject(model: Any, sample_input: Any) -> SemanticInput | None:
+    if isinstance(model, (ComputeDAG, CompleteTrace, PartialTrace)):
+        from proofline.host.frontends import trace_input
+
+        if sample_input is not None:
+            raise ValueError("An observed trace already contains its invocation")
+        return trace_input(model)
+    if isinstance(model, (SemanticInput, Path, Mapping)):
+        if sample_input is not None:
+            raise ValueError("Bind tensor shapes with SemanticInput(..., inputs=...) instead of live samples")
+        return SemanticInput.coerce(model)
+    return None
+
+
 def precision_sweep(
-    model: torch.nn.Module,
-    sample_input: Any,
-    gpu: GPU | str | None = None,
+    model: torch.nn.Module | ComputeDAG | TraceResult | SemanticInput | Path | Mapping[str, Any],
+    sample_input: Any = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     formats: Sequence[PrecisionSpec | str] | None = None,
+    *,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Sweep precision & 2:4 sparsity configurations on a PyTorch model (zero GPU memory)."""
-    from proofline.graph.autodiff_bounds import dag_from_torch_module
+    """Sweep formats on a live model or on a linked program, with an optional physical image."""
+    semantic: SemanticInput | None = _subject(model, sample_input)
+    with physical(settings("analysis")["gpu"] if gpu is None else gpu) as target:
+        if target.count != 1:
+            raise ValueError("precision_sweep requires a single GPU")
+        if semantic is None:
+            from proofline.host.frontends import capture_input
+
+            semantic = capture_input(
+                cast("torch.nn.Module", model), sample_input, dtype="fp32", gpu=target.gpu
+            )
+        dag: ComputeDAG = semantic.dag(
+            "fp32", batch_size=batch_size, prompt_len=prompt_len, context_len=context_len
+        )
+        results: list[dict[str, Any]] = _sweep(dag, target.gpu, formats)
+        identity: dict[str, str] = target.identity(semantic)
+        for row in results:
+            row.update(identity)
+        return results
+
+
+def _sweep(
+    dag: ComputeDAG, gpu: GPU, formats: Sequence[PrecisionSpec | str] | None
+) -> list[dict[str, Any]]:
     from proofline.hardware.microarch import fuse_stage_dag
 
-    gpu = resolve_gpu(
-        settings("analysis")["gpu"] if gpu is None else gpu, single_only=True, caller="precision_sweep"
-    )
     specs: list[PrecisionSpec] = [
         item if isinstance(item, PrecisionSpec) else resolve_format(str(item))
         for item in (formats if formats is not None else default_formats())
     ]
-    dag: ComputeDAG = dag_from_torch_module(model, sample_input, dtype="fp32", gpu=gpu)
     require_complete_dag(dag)
     baseline: int = next(
         (i for i, spec in enumerate(specs) if spec.key == "fp32" and not spec.sparse_24),
@@ -154,10 +198,13 @@ def precision_sweep(
 
 
 def precision_pareto_sweep(
-    model: torch.nn.Module,
-    sample_input: Any,
-    gpu: str | GPU | None = None,
+    model: torch.nn.Module | ComputeDAG | TraceResult | SemanticInput | Path | Mapping[str, Any],
+    sample_input: Any = None,
+    gpu: str | GPU | ConstraintIR | None = None,
     *,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
     error_budgets: Sequence[float] | None = None,
     max_rel_error: float | None = None,
     min_sqnr_db: float | None = None,
@@ -169,10 +216,7 @@ def precision_pareto_sweep(
     """Run an error-bounded per-layer mixed-precision Pareto sweep (lazy delegation to `accuracy_pareto`)."""
     from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
 
-    return solve_mixed_precision_pareto(
-        model,
-        sample_input,
-        gpu=gpu,
+    options: dict[str, Any] = dict(
         error_budgets=error_budgets,
         max_rel_error=max_rel_error,
         min_sqnr_db=min_sqnr_db,
@@ -180,6 +224,10 @@ def precision_pareto_sweep(
         auto_tighten=auto_tighten,
         include_cast_boundary_cost=include_cast_boundary_cost,
         seed=seed,
+    )
+    return solve_mixed_precision_pareto(
+        model, sample_input, gpu=gpu, batch_size=batch_size, prompt_len=prompt_len,
+        context_len=context_len, **options
     )
 
 

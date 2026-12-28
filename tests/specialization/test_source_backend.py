@@ -15,6 +15,8 @@ from proofline._native import emission
 from proofline.compiler.specialization import Lowered, lower_regions
 from proofline.compiler.specialization._dispatch import _span
 from proofline.compiler.specialization.contract import Instruction, Kernel
+from proofline.config import use_config
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
 
 _SCALE: str = """import torch
 from torch import nn
@@ -268,6 +270,107 @@ assert _launch_layer((constant,), 1024, 4).count_nonzero().item() == 0
     if device == "cpu":
         env.update(TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="")
     subprocess.run([sys.executable, str(replay)], env=env, check=True)
+
+
+def test_product_pricing_uses_captured_width_and_per_sample_overrides() -> None:
+    source: str = """import torch
+
+class Product(torch.nn.Module):
+    def forward(self, x, weight):
+        return torch.relu(x @ weight.T)
+"""
+    target: ConstraintIR = compile_constraints("h100")
+
+    def price(width: int, observations: list[tuple[int, int]]) -> float:
+        rows: list[dict[str, Any]] = [
+            {"shape": [4, 32, 4096], "output_columns": n, "weight": weight}
+            for n, weight in observations
+        ]
+        program: Lowered = lower_regions(
+            source,
+            "Product",
+            None,
+            ((4, 32, 4096), (width, 4096)),
+            target=target,
+            backend="triton",
+            specialize="aot",
+            dynamic=True,
+            mode="inference",
+            semantics="numerical",
+            profile={"shapes": rows} if rows else None,
+        )
+        (decision,) = program.decisions
+        return float(decision["estimated_reference_us"])
+
+    small: float = price(96, [])
+    large: float = price(4096, [])
+    assert small < large
+    assert price(128, [(96, 3), (4096, 1)]) == pytest.approx((3 * small + large) / 4)
+
+
+def test_fitted_product_replays_both_static_and_bucket_launches(tmp_path: Path) -> None:
+    pytest.importorskip("triton", minversion="3.3")
+    source: str = """import torch
+
+class Product(torch.nn.Module):
+    def forward(self, x, weight):
+        return torch.relu(x @ weight)
+"""
+    with use_config({"catalogs": {"devices": {"h100": {"smem_per_sm_kb": 9}}}}):
+        target: ConstraintIR = compile_constraints("h100")
+
+    program: Lowered = lower_regions(
+        source,
+        "Product",
+        None,
+        (torch.empty(41, 29), torch.empty(29, 37)),
+        target=target,
+        backend="triton",
+        specialize="aot",
+        dynamic=True,
+        mode="inference",
+        semantics="numerical",
+        profile={"shapes": [{"shape": [41, 29], "reference_us": 10, "kernel_us": 1}]},
+    )
+    (decision,) = program.decisions
+    assert decision["constraint_revision"] == target.revision()
+    ((helper, kernel),) = program.helpers.items()
+    schedule: dict[str, Any] = decision["schedule"]
+    # Every dynamic row bucket, including the tail, must fit in the
+    # 8 KiB that remains after the H100's per-CTA reservation.
+    domain: dict[str, Any] = schedule["domain"]
+    assert domain["max_shared_bytes"] == 8192
+    assert domain["candidates"] >= 1
+    assert f"num_stages={schedule['stages']}," in kernel
+    for bucket in schedule["buckets"]:
+        width: int = schedule.get("columns", bucket["block"])
+        panel_bytes: int = (bucket["block"] + width) * schedule["depth"] * 4
+        assert panel_bytes * schedule["stages"] <= domain["max_shared_bytes"]
+        assert 0 < bucket["warps"] <= domain["max_warps"]
+    (tmp_path / helper).write_text(kernel, encoding="utf-8")
+    replay: Path = tmp_path / "replay.py"
+    replay.write_text(
+        program.source
+        + f"""
+torch.manual_seed(7)
+model = Product().eval()
+dispatch = {Path(helper).stem}.dispatch_{decision["site"]}
+buckets = {schedule["buckets"]!r}
+with torch.no_grad():
+    for rows, path in [(41, "static"), (11, "bucket"), (73, "bucket")]:
+        x, w = torch.randn(rows, 29), torch.randn(29, 37)
+        torch.testing.assert_close(model(x, w), torch.relu(x @ w))
+        bucket = next(b for b in buckets if b["limit"] >= rows)
+        tile = str(bucket["block"]) + "x" + str(bucket["warps"])
+        assert dispatch.last == "triton_interpreter:" + path + ":" + tile, dispatch.last
+""",
+        encoding="utf-8",
+    )
+    subprocess.run(
+        [sys.executable, str(replay)],
+        env={**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": ""},
+        check=True,
+    )
 
 
 def test_native_kernel_assembly_replays_original_forward(tmp_path: Path) -> None:

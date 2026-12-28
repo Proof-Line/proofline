@@ -14,11 +14,12 @@ from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
-from proofline.compiler.forge.common import _LAUNCH_MODES, _resolve_gpu
+from proofline.compiler.forge.common import _LAUNCH_MODES, forge_target
 from proofline.compiler.forge.launches import plan_launch_strategy
 from proofline.compiler.forge.policy import LAUNCH, TUNING
 from proofline.config import effective_settings
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.hardware.constraints import ConstraintIR, _host_device
 from proofline.hardware.devices import GPU
 
 
@@ -365,7 +366,10 @@ def _render_steps(
                     "category": "occupancy",
                     "provenance": "COMPILED",
                     "trigger": f"ptxas kernel '{k_lbl}' uses {regs} regs/thread (caps concurrent warps/SM on {cap.arch})",
-                    "action": "Trim live accumulator/pointer registers below next cliff (128 or 96 or 64) to double active CTAs/SM.",
+                    "action": (
+                        f"Try {step.after.registers} registers/thread at the next register grant. "
+                        "Compare resident CTAs and local traffic after compilation."
+                    ),
                 }
             )
         elif step.action == Action.LOCAL_SPILL:
@@ -461,7 +465,7 @@ def _render_steps(
 def refine_kernel(
     seed: Mapping[str, Any],
     kernel_floor_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     measured_us: float | None = None,
     current_launch_mode: str | None = None,
@@ -510,7 +514,8 @@ def refine_kernel(
     if measured_us is not None:
         _strict_float(measured_us, "measured_us", exclusive_min=0.0)
 
-    dev: GPU = _resolve_gpu(gpu)
+    target: ConstraintIR = forge_target(gpu)
+    dev: GPU = _host_device(target)
     cap: ArchCapability = get_arch_capability(dev)
 
     capture: _Capture = _capture(
@@ -528,7 +533,7 @@ def refine_kernel(
     measured_us = facts.measured_us
     launch_plan: dict[str, Any] = plan_launch_strategy(
         floor_us / float(n_k),
-        dev,
+        target,
         num_kernels_in_chain=n_k,
         static_shapes=static_shapes,
         homogeneous_batch_launches=homogeneous_batch_launches,
@@ -552,7 +557,7 @@ def refine_kernel(
         LAUNCH["default"].upgrade_ratio,
         LAUNCH["default"].launch_tax_pct,
         cap.max_regs_per_thread_hw,
-        TUNING["default"].register_cliffs,
+        TUNING["default"].register_budgets(target, seed.get("num_warps")),
     )
     config: refinement.Schedule = refinement.Schedule(
         seed.get("BLOCK_M"),
@@ -588,6 +593,7 @@ def refine_kernel(
     return decision, _sanitize_json(
         {
             "kind": "kernel_forge_iterate",
+            "constraint_revision": launch_plan["constraint_revision"],
             "device": dev.name,
             "arch": cap.arch,
             "verdict": verdict,

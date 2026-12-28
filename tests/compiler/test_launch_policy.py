@@ -11,11 +11,14 @@ import pytest
 
 from proofline import (
     GPU_PRESETS,
+    ConstraintIR,
     MultiFactorCalibrator,
     OperatorOptSession,
     advise_gguf_graph,
     analyze_gguf_generation,
+    auto_optimize_operator,
     compare_host_device_stacks,
+    compile_constraints,
     emit_operator_bench_harness,
     forge_iterate,
     lower_fx_module_to_triton,
@@ -62,6 +65,24 @@ def test_custom_stack_and_launch_from_toml(tmp_path: Path) -> None:
     assert plan_launch_strategy(1.0, "h100", num_kernels_in_chain=4)["regimes"][3]["feasible"]
     with pytest.raises(ValueError, match="Unknown host/device stack"):
         compare_host_device_stacks(4.0, "h100", stacks=[("static_ffi", "new_kernel")])
+
+
+def test_register_neighbors_follow_the_bound_team_and_profile() -> None:
+    stock: ConstraintIR = compile_constraints("h100")
+    assert _step_down_reg_cliff(128, stock, 4) == 96
+    assert _step_down_reg_cliff(128, stock, 8) == 80
+    assert _step_down_reg_cliff(80, stock, 4) == 72
+    assert _step_down_reg_cliff(64, stock, 1) == 64
+
+    custom: ConstraintIR = compile_constraints(
+        "h100", config={"catalogs": {"architectures": {"sm90": {"max_regs_per_cta_hw": 8192}}}}
+    )
+    budgets: tuple[int, ...] = TUNING["default"].register_budgets(custom, 4)
+    assert budgets[0] == 64
+    assert _step_down_reg_cliff(128, custom, 4) == 64
+    assert custom.register_capacity(4) == budgets[0]
+    with use_config({"catalogs": {"tuning": {"default": {"register_cliffs": [160, 100, 72]}}}}):
+        assert _step_down_reg_cliff(128, stock, 8) == 100
 
 
 def test_calibration_coordinates_recover_known_costs_and_round_trip() -> None:
@@ -267,3 +288,54 @@ def test_gguf_offload_inherits_the_decoded_cache_layout(tmp_path: Path) -> None:
     assert placement["quant_label"] == "GGUF/KV-Q4_0"
     assert placement["verify_tokens_M"] == 3
     assert placement["pinned_backbone_and_kv_GiB"] == round(generation["vram_kv_allocated_GiB"], 3)
+
+
+def test_default_trial_neighbors_are_correlated_solver_choices() -> None:
+    from proofline.compiler.tuning.neighbors import _moves
+    from proofline.scheduling.schedule_solver import solve_gemm_schedule
+
+    device = GPU_PRESETS["h100"]
+    seed: dict[str, Any] = {"backend": "triton", "max_regs_per_thread": 128}
+    shape: dict[str, Any] = {"m": 32, "n": 128, "k": 512, "batch": 1}
+    with use_config({"catalogs":{"schedules":{"gemm":{"tiles":[[16,128]],"warps":[2],"async_stages":[7]}}}}):
+        rows = [row for tag,row in _moves("gemm",seed,{},device,"bf16",shape) if tag.startswith("panel")]
+        assert rows
+        for row in rows:
+            tile = tuple(row[key] for key in ("BLOCK_M","BLOCK_N","BLOCK_K","num_warps"))
+            assert (tile[0],tile[1],tile[3],row["num_stages"]) == (16,128,2,7)
+            report = solve_gemm_schedule(**shape,device=device,backend="triton",inspect=tile,inspect_split_k=row["split_k"],max_regs_per_thread=128)
+            assert row["num_stages"] in report["domain"]["slice"]["stages"]
+
+def test_detached_session_regenerates_trials_from_saved_joint_domain(tmp_path: Path) -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100", config={"catalogs":{"formats":{"bf16":{"aliases":["trial16","bfloat16"]}}}}
+    )
+    spec: dict[str, Any] = {"mode":"family","family":"gemm","m":64,"n":128,"k":512}
+    path: Path = tmp_path / "study.json"
+    policy: dict[str, Any] = {
+        "extends": "gemm", "tiles":[[16,128]], "warps":[2], "block_k":[16],
+        "async_stages":[7], "modes":["data_parallel"],
+    }
+    with use_config({
+        "defaults":{"schedule":{"gemm_policy":"lab"}},
+        "catalogs":{"schedules":{"lab":policy}},
+    }):
+        plan: dict[str, Any] = auto_optimize_operator(spec, target, dtype="trial16")
+        assert plan["constraint_revision"] == target.revision()
+        session: OperatorOptSession = OperatorOptSession.create(
+            path, spec, target, dtype="trial16", max_rounds=20, patience=12,
+        )
+        original_ids = list(session.state["candidates"])
+    with use_config({"catalogs":{
+        "devices":{"h100":{"smem_per_sm_kb":0.5}},
+        "schedules":{"gemm":{"warps":[1]}},
+    }}):
+        resumed: OperatorOptSession = OperatorOptSession.load(path)
+        assert ConstraintIR.from_dict(resumed.state["constraint_ir"]) == target
+        for cid in original_ids:
+            resumed.record_trial(cid,30)
+        proposals = [r for r in resumed.next_batch(4) if r["backend"] == "triton"]
+        assert proposals
+        for trial in proposals:
+            assert "'BLOCK_N': 128" in trial["code"] and "num_warps=2, num_stages=7" in trial["code"]
+        assert len(OperatorOptSession.load(path).state["trials"]) == len(original_ids)

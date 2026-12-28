@@ -1,7 +1,9 @@
 #include "proofline/kernels/codegen.hpp"
 #include "opcodes.hpp"
 
-#include "proofline/kernels/gemm_search.hpp"
+#include "proofline/kernels/emission.hpp"
+#include "proofline/kernels/kernel_catalog.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <algorithm>
 #include <array>
@@ -33,24 +35,25 @@ constexpr std::array<LaunchBucket, 10> reductions{{
     {1024, 1024, 4},
     {2048, 2048, 8},
     {4096, 4096, 8},
-    {8192, 8192, 8},
+    {Guard::tail_margin, Guard::tail_margin, 8},
 }};
 
 // Each warp needs a distinct 16x8 output fragment. On a 16x16 product,
 // Triton lowering with four warps can make threads t and t+64 store to
 // the same shared-memory word when redistributing MMA accumulators.
 constexpr int
-dot_warp_limit(std::int64_t rows, std::int64_t columns) {
-    // At most eight warps compete for a generated tile. Saturate the axes
-    // independently so even very large user-supplied tiles stay in range.
-    const unsigned vertical = static_cast<unsigned>(std::clamp<std::int64_t>(rows / 16, 1, 8));
-    const unsigned horizontal = static_cast<unsigned>(std::clamp<std::int64_t>(columns / 8, 1, 8));
-    return static_cast<int>(std::bit_floor(vertical * horizontal));
+fragment_limit(std::int64_t rows, std::int64_t columns) {
+    constexpr int highest = std::bit_floor(static_cast<unsigned>(std::numeric_limits<int>::max()));
+    const auto vertical = std::max<std::int64_t>(1, rows / 16);
+    const auto horizontal = std::max<std::int64_t>(1, columns / 8);
+    if (vertical > highest / horizontal)
+        return highest;
+    return static_cast<int>(std::bit_floor(static_cast<unsigned>(vertical * horizontal)));
 }
 
 constexpr LaunchBucket
 product_bucket(std::int64_t limit, int edge) {
-    return {limit, edge, std::min(4, dot_warp_limit(edge, edge))};
+    return {limit, edge, std::min(4, fragment_limit(edge, edge))};
 }
 
 constexpr std::array<LaunchBucket, 2> products{product_bucket(16, 16), product_bucket(largest, 32)};
@@ -97,6 +100,31 @@ unsupported(std::string reason) {
     return guard;
 }
 } // namespace
+
+int
+dot_warp_limit(std::int64_t rows, std::int64_t columns) {
+    return fragment_limit(rows, columns);
+}
+
+int
+fit_warps(const occupancy::Limits& limits, int preferred) {
+    if (preferred <= 0)
+        return 0;
+    const auto ceiling =
+        limits.warp_size ? std::min<occupancy::Count>(preferred, occupancy::capacity(limits).warps)
+                         : preferred;
+    return static_cast<int>(std::bit_floor(static_cast<unsigned>(ceiling)));
+}
+
+int
+fit_triton_row_warps(const occupancy::Limits& limits, int preferred) {
+    if (!limits.warp_size || preferred <= 0)
+        return fit_warps(limits, preferred);
+    const auto capacity = occupancy::capacity(limits);
+    const auto partials = std::max<occupancy::Count>(1, capacity.shared_bytes / sizeof(float));
+    const auto ceiling = std::min<occupancy::Count>({preferred, partials, capacity.warps});
+    return static_cast<int>(std::bit_floor(static_cast<unsigned>(ceiling)));
+}
 
 MatrixSchedule
 MatrixSchedule::triton(
@@ -147,7 +175,10 @@ target_restriction(const resources::ResourceProfile& target, const Guard& guard)
     for (char& c : vendor)
         if (c >= 'A' && c <= 'Z')
             c = static_cast<char>(c - 'A' + 'a');
-    if (vendor != "nvidia")
+    // A record can leave its vendor open and resolve an NVIDIA architecture
+    // from a named template. The template's authority is checked by fit_launch;
+    // only a concrete conflict in the input record rules out device code here.
+    if (vendor != "nvidia" && !vendor.empty() && vendor != "unknown" && vendor != "generic")
         return "target uses portable implementation";
     const std::string_view isa = target.device().architecture;
     if (isa.starts_with("sm") || isa.starts_with("SM")) {
@@ -157,6 +188,44 @@ target_restriction(const resources::ResourceProfile& target, const Guard& guard)
             return "kernel requires sm" + std::to_string(guard.min_sm) + " or newer";
     }
     return {};
+}
+
+std::string
+fx_target_restriction(
+    const resources::ConstraintIR& ir,
+    std::string_view dtype,
+    bool product,
+    bool tf32,
+    bool fp8_epilogue
+) {
+    const auto& profile = ir.profile();
+    const auto& arch = ir.architecture();
+    const auto disabled = [&](const char* flag) {
+        return profile.device().channels.contains(flag) && !profile.supports(flag);
+    };
+    const auto missing = [&](std::string_view key) {
+        return ir.instruction(key).eligibility == resources::Eligibility::Unsupported;
+    };
+    // Triton's CUDA backend exposes fp8e4nv at sm89. E4M3-FNUZ, or
+    // throughput for a generic FP8 type, does not imply this conversion.
+    if (fp8_epilogue) {
+        if (arch.vendor == "nvidia") {
+            if (const auto reason = target_restriction(profile, {.min_sm = 89}); !reason.empty())
+                return "FP8 E4M3FN (fp8e4nv) " + reason;
+            if (disabled("supports_fp8"))
+                return "target disables FP8 E4M3FN (fp8e4nv)";
+        }
+        if (missing("fp8_e4m3"))
+            return "target lacks FP8 E4M3FN (fp8e4nv) support";
+    }
+    if (arch.vendor != "nvidia")
+        return {};
+    const bool bf16 = dtype == "bf16";
+    if (bf16 && (disabled("supports_bf16") || (product && missing("bf16"))))
+        return "target lacks BF16 execution support";
+    if (product && tf32 && missing("tf32"))
+        return "target lacks TF32 dot support";
+    return target_restriction(profile, {.min_sm = bf16 || (product && tf32) ? 80 : 70});
 }
 
 std::pair<int, int>
@@ -180,6 +249,19 @@ normalized_width(std::span<const std::size_t> shape) {
         width *= extent;
     }
     return width;
+}
+
+std::size_t
+normalized_width(std::span<const std::int64_t> shape, std::size_t dynamic_axes) {
+    if (!dynamic_axes || dynamic_axes > shape.size())
+        return 0;
+    std::int64_t width = 1;
+    for (const std::int64_t extent : shape.last(dynamic_axes)) {
+        if (extent <= 0 || extent > largest / width)
+            return 0;
+        width *= extent;
+    }
+    return static_cast<std::size_t>(width);
 }
 
 namespace {
@@ -243,7 +325,15 @@ struct LaunchRequest {
 
 template <typename Program>
 Guard
-plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Program& program) {
+plan(
+    const LaunchRequest& spec,
+    std::span<const std::int64_t> shape,
+    const Program& program,
+    bool requirements_only = false
+) {
+    if constexpr (requires { program.approx_sfu; })
+        if (program.approx_sfu && spec.semantics != "numerical")
+            return unsupported("SFU polynomial approximation requires numerical semantics");
     if (spec.dtype != "fp32" && spec.dtype != "fp16" && spec.dtype != "bf16")
         return unsupported("Unsupported kernel precision: " + std::string(spec.dtype));
 
@@ -267,22 +357,33 @@ plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Progr
     }
 
     std::int64_t extent;
-    std::span<const LaunchBucket> table;
+    const std::span<const LaunchBucket> fitted = requirements_only ? std::span<const LaunchBucket>{}
+                                                 : spec.family == KernelFamily::Gemm
+                                                     ? program.matrix.buckets
+                                                     : program.vector_buckets;
     Guard guard;
     if (spec.family == KernelFamily::Pointwise) {
         if (spec.empty)
             return unsupported("Pointwise expressions require at least one operation");
-        table = pointwise;
         extent = elements;
     } else if (
         spec.family == KernelFamily::Softmax
         || spec.family == KernelFamily::RmsNorm
         || spec.family == KernelFamily::LayerNorm
     ) {
-        table = reductions;
-        guard.max_width = static_cast<int>(std::get<0>(reductions.back()));
+        // Eligibility precedes geometry. The portable table implements
+        // only resident rows; bound emitters can loop over masked chunks.
+        // Index headroom is a separate constraint on the whole tensor.
+        guard.max_width = requirements_only ? static_cast<int>(largest)
+                          : fitted.empty()  ? static_cast<int>(std::get<0>(reductions.back()))
+                                            : static_cast<int>(std::get<0>(fitted.back()));
         extent = shape.empty() ? guard.max_width : shape.back();
         const auto& suffix = program.normalized_shape;
+        if (suffix.empty() && !shape.empty() && program.dynamic_axes != 1) {
+            extent = static_cast<std::int64_t>(normalized_width(shape, program.dynamic_axes));
+            if (!extent)
+                return unsupported("Input does not contain all normalized axes");
+        }
         if (!suffix.empty()) {
             if (!shape.empty()
                 && (shape.size() < suffix.size()
@@ -301,12 +402,6 @@ plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Progr
         if (extent > guard.max_width)
             return unsupported("Row exceeds the single-block reduction width");
     } else if (spec.family == KernelFamily::Gemm) {
-        if (spec.backend == Backend::Cuda)
-            table = products;
-        else if (!program.matrix.buckets.empty())
-            table = program.matrix.buckets;
-        else
-            table = triton_products;
         // A shared right operand makes every leading left axis part of M;
         // a vector contributes one row. The mm overload adds its own rank.
         extent = shape.empty() ? largest : elements / shape.back();
@@ -324,10 +419,23 @@ plan(const LaunchRequest& spec, std::span<const std::int64_t> shape, const Progr
 
     guard.supported = true;
     guard.min_sm = spec.dtype == "bf16" ? 80 : 70;
+    if (requirements_only)
+        return guard;
+    std::span<const LaunchBucket> table = fitted;
+    if (table.empty()) {
+        if (spec.family == KernelFamily::Pointwise)
+            table = pointwise;
+        else if (spec.family != KernelFamily::Gemm)
+            table = reductions;
+        else if (spec.backend == Backend::Cuda)
+            table = products;
+        else
+            table = triton_products;
+    }
     guard.buckets.assign(table.begin(), table.end());
     // A single warp reduces short Triton rows with shuffles alone. CUDA
     // uses a separate shared-memory reduction tree and launch geometry.
-    if (spec.backend == Backend::Triton && guard.max_width)
+    if (fitted.empty() && spec.backend == Backend::Triton && guard.max_width)
         for (auto& [limit, block, warps] : guard.buckets)
             if (block <= 512)
                 warps = 1;
@@ -369,6 +477,22 @@ plan_kernel(const KernelSpec& spec, std::span<const std::int64_t> shape) {
 }
 
 Guard
+kernel_requirements(
+    const KernelProgram& program,
+    Backend backend,
+    std::string_view dtype,
+    std::string_view semantics,
+    std::span<const std::int64_t> shape
+) {
+    return plan(
+        {program.family, backend, dtype, semantics, program.program.empty()},
+        shape,
+        program,
+        true
+    );
+}
+
+Guard
 plan_kernel(
     const KernelProgram& program,
     Backend backend,
@@ -376,13 +500,73 @@ plan_kernel(
     std::string_view semantics,
     std::span<const std::int64_t> shape
 ) {
-    if (program.approx_sfu && semantics != "numerical")
-        return unsupported("SFU polynomial approximation requires numerical semantics");
     return plan(
         {program.family, backend, dtype, semantics, program.program.empty()},
         shape,
         program
     );
+}
+
+namespace {
+FxGemmSchedule
+choose_fx_tile(
+    const GemmPlanner& planner,
+    GemmSize m,
+    GemmSize n,
+    GemmSize k,
+    GemmSize max_registers,
+    bool fp8_epilogue,
+    double traffic_bytes
+) {
+    const auto chosen = planner.triton_candidate(
+        {std::max<GemmSize>(1, m),
+         std::max<GemmSize>(1, n),
+         std::max<GemmSize>(1, k),
+         1,
+         max_registers,
+         1},
+        fp8_epilogue,
+        traffic_bytes
+    );
+    if (!chosen)
+        throw std::domain_error(
+            "No feasible data-parallel Triton GEMM tile for this target and policy"
+        );
+    const auto& tile = chosen->tile;
+    return {{tile.m, tile.n, tile.k, tile.strategy.warps, tile.strategy.stages}, chosen->group};
+}
+} // namespace
+
+FxGemmSchedule
+fx_gemm_schedule(
+    const FxGemmPlanner& planner,
+    GemmSize m,
+    GemmSize n,
+    GemmSize k,
+    GemmSize max_registers,
+    bool fp8_epilogue
+) {
+    return choose_fx_tile(
+        planner.physical,
+        m,
+        n,
+        k,
+        max_registers,
+        fp8_epilogue,
+        planner.traffic_bytes
+    );
+}
+
+FxGemmLaunch
+fx_gemm_launch(
+    const FxGemmPlanner& planner,
+    GemmSize m,
+    GemmSize n,
+    GemmSize k,
+    GemmSize max_registers,
+    bool fp8_epilogue
+) {
+    return fx_gemm_schedule(planner, m, n, k, max_registers, fp8_epilogue);
 }
 
 FxGemmLaunch
@@ -395,31 +579,13 @@ fx_gemm_launch(
     FxGemmLaunch defaults,
     bool fp8_epilogue
 ) {
+    if (planner)
+        return choose_fx_tile(*planner, m, n, k, max_registers, fp8_epilogue, 0.);
     FxGemmLaunch selected = defaults;
-    if (planner) {
-        const GemmPlan plan = planner->search(
-            {std::max<GemmSize>(1, m),
-             std::max<GemmSize>(1, n),
-             std::max<GemmSize>(1, k),
-             1,
-             max_registers,
-             1}
-        );
-        if (!plan.ranking.candidates.empty()) {
-            const schedule::Tile& tile = plan.ranking.candidates.front().tile;
-            selected = {tile.m, tile.n, tile.k, tile.strategy.warps, tile.strategy.stages};
-        }
-        selected.m = std::max<GemmSize>(16, selected.m);
-        selected.n = std::max<GemmSize>(16, selected.n);
-        selected.k = std::max<GemmSize>(16, selected.k);
-        selected.warps = std::clamp<GemmSize>(selected.warps, 2, 8);
-        selected.stages = std::clamp<GemmSize>(selected.stages, 2, 5);
-    } else {
-        if (m < defaults.m)
-            selected.m = std::min<GemmSize>(32, defaults.m);
-        if (n < defaults.n)
-            selected.n = std::min<GemmSize>(32, defaults.n);
-    }
+    if (m < defaults.m)
+        selected.m = std::min<GemmSize>(32, defaults.m);
+    if (n < defaults.n)
+        selected.n = std::min<GemmSize>(32, defaults.n);
     // A blockwise FP8 scale column has exactly one CTA writer even on
     // short rows. Use a single masked tile for N < 128.
     if (fp8_epilogue)

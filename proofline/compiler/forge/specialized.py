@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from proofline.compiler.forge.common import _next_pow2
+from proofline.compiler.forge.common import _register_option
 from proofline.compiler.forge.launches import _emit_cuda_graph_wrapper
 
 
@@ -14,6 +14,7 @@ def _render_moe_triton(
     bs: Mapping[str, Any],
     include_wrapper: bool,
     *,
+    maxnreg: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     ov = dict(config_overrides or {})
@@ -22,7 +23,7 @@ def _render_moe_triton(
     allow_tf32 = ov.get("allow_tf32")
     acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
     dot_prec = ""
-    if allow_tf32 is False:
+    if allow_tf32 is False or (allow_tf32 is None and prob["dtype"] == "fp32"):
         dot_prec = ", input_precision='ieee'"
     elif allow_tf32 is True:
         dot_prec = ", input_precision='tf32'"
@@ -55,11 +56,11 @@ def _render_moe_triton(
         "    while tile_id < total_tiles:\n"
         "        m_tile_idx = tile_id // num_n_tiles\n"
         "        n_tile_idx = tile_id % num_n_tiles\n"
-        "        eid = tl.load(tile_expert_id_ptr + m_tile_idx)\n"
-        "        m_start = tl.load(tile_m_start_ptr + m_tile_idx)\n"
+        "        eid = tl.load(tile_expert_id_ptr + m_tile_idx).to(tl.int64)\n"
+        "        m_start = tl.load(tile_m_start_ptr + m_tile_idx).to(tl.int64)\n"
         "        m_end = tl.load(expert_offsets_ptr + eid + 1)\n"
         "        offs_m = m_start + tl.arange(0, BLOCK_M)\n"
-        "        offs_n = tl.multiple_of(n_tile_idx * BLOCK_N + tl.arange(0, BLOCK_N), 8)\n"
+        "        offs_n = n_tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)\n"
         f"        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype={acc_tl_dtype})\n"
         "        for k0 in range(0, K, BLOCK_K):\n"
         "            offs_k = k0 + tl.arange(0, BLOCK_K)\n"
@@ -77,7 +78,7 @@ def _render_moe_triton(
         "        x, w, y, expert_offsets, tile_expert_id, tile_m_start,\n"
         "        N, K, total_tiles, num_sms,\n"
         "        x.stride(0), x.stride(1), w.stride(0), w.stride(1), w.stride(2), y.stride(0), y.stride(1),\n"
-        f"        BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk},{sfu_arg} num_warps={nw}, num_stages={ns},\n"
+        f"        BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk},{sfu_arg} num_warps={nw}, num_stages={ns}{_register_option(maxnreg)},\n"
         "    )\n"
         "    return y\n"
         f"{wrapper}"
@@ -88,8 +89,10 @@ def _render_recurrent_megakernel_triton(
     hidden_dim: int,
     steps: int,
     num_warps: int,
+    block_d: int,
     include_wrapper: bool,
     *,
+    maxnreg: int | None = None,
     config_overrides: Mapping[str, Any] | None = None,
 ) -> str:
     ov = dict(config_overrides or {})
@@ -99,13 +102,12 @@ def _render_recurrent_megakernel_triton(
     sfu_tag = ", fast_math_sfu=True" if fast_math_sfu else ""
     sfu_param = " FAST_SFU: tl.constexpr," if fast_math_sfu else ""
     sfu_arg = " FAST_SFU=True," if fast_math_sfu else ""
-    rsqrt_fn = "tl.extra.cuda.libdevice.fast_rsqrtf" if fast_math_sfu else "tl.rsqrt"
+    rsqrt_fn = "tl.extra.cuda.libdevice.rsqrt" if fast_math_sfu else "tl.rsqrt"
     sig_expr = (
-        "tl.math.fast_dividef(1.0, 1.0 + tl.math.exp2(-h_norm * 1.4426950408889634))"
+        "tl.extra.cuda.libdevice.fast_dividef(1.0, 1.0 + tl.math.exp2(-h_norm * 1.4426950408889634))"
         if fast_math_sfu
         else "tl.sigmoid(h_norm)"
     )
-    block_d = min(4096, _next_pow2(hidden_dim))
     wrapper = ("\n\n" + _emit_cuda_graph_wrapper("PersistentRecurrentLoop", True)) if include_wrapper else ""
     return (
         f'"""Proofline Forge Persistent Recurrent Megakernel scaffold (K={steps} steps, D={hidden_dim}, 1 launch vs {steps} eager launches, fp32_accum={fp32_accum}{sfu_tag})."""\n'
@@ -125,7 +127,7 @@ def _render_recurrent_megakernel_triton(
         f"        h = tl.load(state_ptr + row * stride_s + offs, mask=mask, other=0.0).to({acc_tl_dtype})\n"
         f"        w = tl.load(w_ptr + offs, mask=mask, other=1.0).to({acc_tl_dtype})\n"
         "        for _ in range(STEPS):\n"
-        "            var = tl.sum(h * h, axis=0) / float(D)\n"
+        "            var = tl.sum(h * h, axis=0) / D\n"
         f"            h_norm = h * {rsqrt_fn}(var + eps)\n"
         f"            h = h + (h_norm * w) * {sig_expr}\n"
         "        tl.store(out_ptr + row * stride_s + offs, h.to(out_ptr.dtype.element_ty), mask=mask)\n"
@@ -143,7 +145,7 @@ def _render_recurrent_megakernel_triton(
         "                mask = offs < D\n"
         f"                h = tl.load(out_ptr + row * stride_s + offs, mask=mask, other=0.0).to({acc_tl_dtype})\n"
         "                ss += tl.sum(h * h, axis=0)\n"
-        f"            rstd = {rsqrt_fn}(ss / float(D) + eps)\n"
+        f"            rstd = {rsqrt_fn}(ss / D + eps)\n"
         "            for d0 in range(0, D, BLOCK_D):\n"
         "                offs = d0 + tl.arange(0, BLOCK_D)\n"
         "                mask = offs < D\n"
@@ -156,7 +158,7 @@ def _render_recurrent_megakernel_triton(
         "    rows, D = state.shape\n"
         "    out = torch.empty_like(state)\n"
         "    proofline_recurrent_megakernel[(rows,)](\n"
-        f"        state, w, out, state.stride(0), D, eps, STEPS={steps}, BLOCK_D={block_d},{sfu_arg} num_warps={num_warps},\n"
+        f"        state, w, out, state.stride(0), D, eps, STEPS={steps}, BLOCK_D={block_d},{sfu_arg} num_warps={num_warps}{_register_option(maxnreg)},\n"
         "    )\n"
         "    return out\n"
         f"{wrapper}"

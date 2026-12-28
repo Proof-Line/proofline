@@ -161,10 +161,11 @@ enum class Path { Recompute, Compact, Graph, GroupedGraph };
 
 class Estimate {
 public:
-    Estimate(const machine::Target& target, const Geometry& geometry)
+    Estimate(const machine::Target& target, const Geometry& geometry, std::string_view dtype)
         : target_(target),
           shape_(geometry),
           tiles_(machine::tiles(target)),
+          layout_(machine::storage(target, dtype)),
           token_(linear(geometry.batch)) {}
 
     // prefill/recompute: queries == visible; decode: one query over
@@ -272,6 +273,7 @@ private:
     const machine::Target& target_;
     const Geometry& shape_;
     const machine::Tiles tiles_;
+    const machine::ValueWidths layout_;
     const Cost token_;
 
     [[nodiscard]] Cost
@@ -279,7 +281,15 @@ private:
         Cost result;
         for (const auto& [dims, count] : shape_.projections) {
             const auto [in, width] = dims;
-            const Cost projection = machine::gemm(target_, tiles_, rows, in, width);
+            const Cost projection = machine::gemm(
+                target_,
+                tiles_,
+                rows,
+                in,
+                width,
+                1,
+                schedule::GemmWidths{layout_.activations, layout_.weights, layout_.activations}
+            );
             result = machine::sequence(std::move(result), repeated(projection, count));
         }
         return result;
@@ -327,7 +337,7 @@ price(const Analysis& context, const Request& request) {
     if (capacity > unbounded / s.batch)
         return {};
     const auto& target = tail::hardware(context);
-    const Estimate estimate(target, s);
+    const Estimate estimate(target, s, context.settings.dtype);
     const auto submit = [&](Cost operation, Size launches) {
         operation.us = std::max(operation.us, target.host_launch_us * launches);
         return operation;

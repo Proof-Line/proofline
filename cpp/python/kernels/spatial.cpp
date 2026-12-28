@@ -7,6 +7,7 @@ namespace py = pybind11;
 namespace {
 using namespace proofline::kernels;
 using schedule_adapter::field;
+using schedule_adapter::spatial_axis;
 using Count = SpatialCount;
 
 std::vector<SpatialNode>
@@ -54,24 +55,25 @@ policy(py::handle search, py::handle fusion, double bytes, Count limit, Count th
         field<Count>(fusion, "registers_per_norm"),
         field<Count>(fusion, "registers_per_halo"),
         field<double>(fusion, "fallback_occupancy_fraction"),
-        field<std::vector<Plane>>(search, "tiles"),
-        field<SpatialShape>(search, "channels"),
-        field<SpatialShape>(search, "warps"),
+        spatial_axis<Plane>(search, "tiles"),
+        spatial_axis<Count>(search, "channels"),
+        spatial_axis<Count>(search, "warps"),
         field<double>(search, "bandwidth_floor"),
         field<double>(search, "occupancy_floor"),
         field<double>(search, "saturation_pct"),
         field<std::size_t>(search, "sample_limit"),
-        field<std::vector<Plane>>(fusion, "tiles"),
-        field<SpatialShape>(fusion, "channels"),
+        spatial_axis<Plane>(fusion, "tiles"),
+        spatial_axis<Count>(fusion, "channels"),
         field<double>(fusion, "preferred_smem_fraction"),
-        field<Count>(fusion, "depth")
+        field<Count>(fusion, "depth"),
+        field<std::size_t>(search, "alternatives")
     };
 }
 
 py::dict
 tile(const SpatialTile& t) {
     using namespace py::literals;
-    return py::dict(
+    py::dict value(
         "has_spatial_2d"_a = t.spatial,
         "tile_h"_a = t.h,
         "tile_w"_a = t.w,
@@ -86,6 +88,11 @@ tile(const SpatialTile& t) {
         "est_occupancy_pct"_a = t.occupancy_pct,
         "infeasible"_a = t.infeasible
     );
+    if (t.spatial) {
+        value["num_warps"] = t.warps;
+        value["domain"] = schedule_adapter::spatial_coverage(t.coverage);
+    }
+    return value;
 }
 } // namespace
 
@@ -111,13 +118,24 @@ bind_spatial(py::module_& m) {
                         py::handle fusion,
                         double bytes,
                         Count limit,
-                        Count threads) {
-                return SpatialModel(
-                    nodes(rows),
-                    policy(search, fusion, bytes, limit, threads),
-                    schedule_adapter::machine(machine)
-                );
-            })
+                        Count threads,
+                        std::optional<std::array<double, 2>> partition) {
+                SpatialPolicy p = policy(search, fusion, bytes, limit, threads);
+                if (partition) {
+                    p.preferred_forward_bytes = (*partition)[0];
+                    p.preferred_overhead_pct = (*partition)[1];
+                }
+                return SpatialModel(nodes(rows), std::move(p), schedule_adapter::machine(machine));
+            }),
+            py::arg("nodes"),
+            py::arg("machine"),
+            py::arg("policy"),
+            py::arg("fusion"),
+            py::arg("element_bytes"),
+            py::arg("limit"),
+            py::arg("threads"),
+            py::arg("partition") = py::none(),
+            py::pos_only()
         )
         .def(
             "forward",
@@ -132,19 +150,7 @@ bind_spatial(py::module_& m) {
                 value["num_warps"] = t.warps;
                 value["occupancy_limiter"] = t.limiter;
                 value["next_reg_cliff_down"] = t.next_cliff ? py::cast(t.next_cliff) : py::none();
-                py::list shapes;
-                for (const schedule::Extent& e : t.candidates)
-                    shapes.append(
-                        py::make_tuple(
-                            e.h,
-                            e.w,
-                            e.required_h,
-                            e.required_w,
-                            e.registers,
-                            e.halo,
-                            e.work
-                        )
-                    );
+                py::list shapes = schedule_adapter::spatial_shapes(t.candidates, t.frontier);
                 return py::make_tuple(value, shapes, schedule_adapter::frontier(t.frontier));
             }
         )

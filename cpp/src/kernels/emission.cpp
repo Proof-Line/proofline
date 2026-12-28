@@ -43,6 +43,9 @@ check_program(const KernelProgram& kernel) {
         throw std::invalid_argument("Expected one data input before the affine parameters");
     if (!normalized && !kernel.normalized_shape.empty())
         throw std::invalid_argument("A normalized shape belongs to a normalization kernel");
+    if (!kernel.dynamic_axes
+        || (kernel.dynamic_axes != 1 && (!normalized || !kernel.normalized_shape.empty())))
+        throw std::invalid_argument("Dynamic axes require a normalization with an open suffix");
     if (kernel.width() == 0)
         throw std::invalid_argument("A normalization row requires a positive indexable width");
     if (kernel.epsilon
@@ -163,6 +166,31 @@ linear_offset(const InputMap& map, std::size_t rank, Backend backend, std::strin
 Addressing::Addressing(std::span<const InputMap> inputs, const InputMap& result)
     : ports(inputs),
       output(result) {
+    // Axes are aligned from the right. Repeated axes have zero stride;
+    // a live singleton may occur at any position in a symbolic operand.
+    for (std::size_t port = 0; port < ports.size(); ++port) {
+        const auto tensor = "args[" + std::to_string(port) + "]";
+        const auto& axes = ports[port].broadcast;
+        for (std::size_t i = 0; i < axes.size(); ++i) {
+            const auto axis = std::to_string(i + 1);
+            const auto key = std::to_string(port) + "_" + axis;
+            if (!axes[i].extent)
+                broadcast_parameters.emplace_back("size_" + key, "args[0].shape[-" + axis + "]");
+            if (!axes[i].repeated)
+                broadcast_parameters.emplace_back(
+                    "stride_" + key,
+                    "0 if "
+                        + tensor
+                        + ".shape[-"
+                        + axis
+                        + "] == 1 else "
+                        + tensor
+                        + ".stride(-"
+                        + axis
+                        + ")"
+                );
+        }
+    }
     // Pointwise operations and row reductions share one output domain.
     // Matrix launch geometry is determined by the two factors instead.
     const InputMap* domain = &output;
@@ -185,6 +213,22 @@ Addressing::Addressing(std::span<const InputMap> inputs, const InputMap& result)
 std::string
 Addressing::offset(std::size_t port, Backend backend, std::string_view linear) const {
     const InputMap& map = ports[port];
+    if (!map.broadcast.empty()) {
+        std::string sum;
+        std::string index(linear);
+        for (std::size_t i = 0; i < map.broadcast.size(); ++i) {
+            const auto& axis = map.broadcast[i];
+            const auto key = std::to_string(port) + "_" + std::to_string(i + 1);
+            const auto width = axis.extent ? std::to_string(axis.extent) : "size_" + key;
+            if (!axis.repeated) {
+                if (!sum.empty())
+                    sum += " + ";
+                sum += "(" + index + " % " + width + ") * stride_" + key;
+            }
+            index = "(" + index + (backend == Backend::Cuda ? " / " : " // ") + width + ")";
+        }
+        return sum;
+    }
     return linear_offset(map, map.shape.size(), backend, linear);
 }
 
@@ -210,15 +254,15 @@ Addressing::matrix(
 }
 
 std::string
-product_tile(std::span<const LaunchBucket> tiles, const std::string& rows) {
-    // Keep the final bucket unconditional: a masked product can cover any
-    // remaining row count without looking up an upper sentinel at runtime.
+launch_tile(std::span<const LaunchBucket> tiles, const std::string& extent) {
+    // Keep the final bucket unconditional: a masked tile can cover any
+    // remaining extent without looking up an upper sentinel at runtime.
     std::string expression;
     for (std::size_t i = 0; i < tiles.size(); ++i) {
         const auto& [limit, block, warps] = tiles[i];
         expression += "(" + std::to_string(block) + ", " + std::to_string(warps) + ")";
         if (i + 1 < tiles.size())
-            expression += " if " + rows + " <= " + std::to_string(limit) + " else ";
+            expression += " if " + extent + " <= " + std::to_string(limit) + " else ";
     }
     return expression;
 }
@@ -290,7 +334,12 @@ kernel_spec(
         {},
         {},
         kernel.normalized_shape,
-        kernel.matrix
+        kernel.matrix,
+        kernel.vector_buckets,
+        kernel.transpose_b,
+        kernel.input_count - kernel.affine_inputs(),
+        kernel.affine_inputs(),
+        kernel.dynamic_axes
     };
     for (const Instruction& step : kernel.program) {
         spec.ops.emplace_back(operations::signature(step.op).name);
@@ -323,6 +372,13 @@ validate_key(const std::string& key) {
 }
 
 } // namespace
+
+std::string
+emit_dispatch_alias(const std::string& key, const std::string& owner) {
+    validate_key(key);
+    validate_key(owner);
+    return "dispatch_" + key + " = dispatch_" + owner + ".for_site('" + key + "')\n";
+}
 
 std::string
 emit_launcher(const KernelProgram& program, Backend backend, const std::string& key) {
@@ -434,6 +490,8 @@ emit_binding(
             stream << axis << ",";
         stream << "),\n";
     }
+    if (program.normalized_shape.empty() && program.dynamic_axes > 1)
+        stream << "    dynamic_axes=" << program.dynamic_axes << ",\n";
     stream
         << "    transpose_b="
         << (program.transpose_b ? "True" : "False")

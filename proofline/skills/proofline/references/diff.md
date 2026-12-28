@@ -23,3 +23,18 @@ and recomputing it. Compare each row of `metrics` with its `unit` and
   invalid metric using `gate_status`, `rejected_invalid_metrics` and
   `runtime_caveats`. Use `proofline skill check` on each failing target.
 - For a runtime speedup or output parity, follow `proofline skill bench`.
+
+## Separate the hardware and model effects
+
+With the files from `proofline skill paired`, vary both input and device:
+
+```sh
+proofline diff --from ir model.json model.json --entry Projection \
+  --input-a x=256,128:bf16 --input-b x=512,128:bf16 --constraints-a gpu.json \
+  --gpu-b h200 --dtype bf16 --counterfactual --json
+```
+
+Read `counterfactual.status` first. A complete attribution evaluates all
+four combinations; the model term here includes the change in rows.
+Use `--constraints-b FILE` to pin the second machine too. Use `--from-a`
+and `--from-b` when mixing a selector with a saved image.

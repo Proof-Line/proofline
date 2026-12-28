@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Mapping
+from dataclasses import dataclass
+from typing import Any, Mapping
 
 from proofline._utils import strict_int as _strict_int
 from proofline.discovery.accuracy_model import _sqnr_db_from_rel_err
@@ -488,7 +489,18 @@ def _simulate_operator_cpu(
         k = _make_act((kv_l, hd))
         v = _make_act((kv_l, hd))
         scores_ref = (q @ k.T) * scale
+        mask: torch.Tensor | None = None
+        if spec.get("causal_alignment"):
+            offset: int = kv_l - q_l if spec["causal_alignment"] == "bottom_right" else 0
+            distance: torch.Tensor = torch.arange(q_l)[:, None] + offset - torch.arange(kv_l)
+            mask = distance < 0
+            if "window_size" in spec:
+                mask |= distance >= spec["window_size"]
+            scores_ref.masked_fill_(mask, -torch.inf)
         p_ref = torch.softmax(scores_ref, dim=-1)
+        if mask is not None:
+            # Empty prefix rows in suffix-aligned decode produce zeros.
+            p_ref.masked_fill_(mask, 0)
         y_ref = p_ref @ v
 
         qq = _fake_quant_tensor_torch(
@@ -504,7 +516,11 @@ def _simulate_operator_cpu(
             sc = _matmul_fp16_accum_torch(qq, kq.T) * scale
         else:
             sc = (qq @ kq.T) * scale
+        if mask is not None:
+            sc.masked_fill_(mask, -torch.inf)
         sc_shift = sc - sc.amax(dim=-1, keepdim=True)
+        if mask is not None:
+            sc_shift.masked_fill_(mask, -torch.inf)
         ex = torch.exp(sc_shift)
         if recipe.fast_math_sfu:
             # Model the configured exp2 perturbation in FP32 roundoff units.
@@ -566,6 +582,20 @@ def _simulate_operator_cpu(
     return _compute_empirical_metrics_torch(y_ref, y_c)
 
 
+@dataclass(frozen=True)
+class ProductWeight:
+    """A functional matrix product observed with a real parameter operand."""
+
+    parameter: Any
+    transposed: bool
+    bias: Any = None
+
+    @property
+    def weight(self) -> Any:
+        """Orient a stored matrix as the [out, in] argument of F.linear."""
+        return self.parameter.T if self.transposed else self.parameter
+
+
 def evaluate_layer(mod: Any, x: Any, rec: AccuracyRecipe) -> Any:
     """One fake-quant implementation for isolated layer probes and composed models."""
     import torch
@@ -587,7 +617,7 @@ def evaluate_layer(mod: Any, x: Any, rec: AccuracyRecipe) -> Any:
         weights = _apply_sparse_24_torch(weights)
     wq: torch.Tensor = quantize(weights, rec.weight_dtype)
     bias: torch.Tensor | None = mod.bias.detach().to(torch.float32) if mod.bias is not None else None
-    if isinstance(mod, nn.Linear):
+    if isinstance(mod, (nn.Linear, ProductWeight)):
         y: torch.Tensor = (
             _matmul_fp16_accum_torch(xq, wq.T) if rec.accum_dtype == "fp16" else F.linear(xq, wq, None)
         )
@@ -598,42 +628,6 @@ def evaluate_layer(mod: Any, x: Any, rec: AccuracyRecipe) -> Any:
         )
         return y.to(torch.float16).to(torch.float32) if rec.accum_dtype == "fp16" else y
     raise TypeError(f"Unknown layer probe {type(mod).__name__}")
-
-
-def _run_module_with_layer_recipes_cpu(
-    model: Any,
-    sample_input: Any,
-    layer_recipe_map: Mapping[str, AccuracyRecipe],
-) -> Any:
-    """Execute `model(sample_input)` on CPU with temporary fake-quant hooks (never mutates model weights)."""
-    import torch
-
-    handles: list[Any] = []
-    name_to_mod: dict[str, Any] = dict(model.named_modules())
-
-    def _make_hook(rec: AccuracyRecipe) -> Callable[..., Any]:
-        def _hook(mod: Any, inputs: tuple[Any, ...], output: Any) -> Any:
-            if not inputs or not torch.is_tensor(inputs[0]):
-                return output
-            y: torch.Tensor = evaluate_layer(mod, inputs[0].detach(), rec)
-            return y.to(dtype=output.dtype) if torch.is_tensor(output) else y
-
-        return _hook
-
-    try:
-        for lname, rec in layer_recipe_map.items():
-            if rec.recipe_id == "fp32":
-                continue
-            mod = name_to_mod.get(lname)
-            if mod is not None:
-                handles.append(mod.register_forward_hook(_make_hook(rec)))
-        with torch.no_grad():
-            if isinstance(sample_input, tuple):
-                return model(*sample_input)
-            return model(sample_input)
-    finally:
-        for h in handles:
-            h.remove()
 
 
 def _extract_primary_tensor(out: Any) -> Any:

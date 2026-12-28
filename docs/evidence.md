@@ -5,6 +5,83 @@ counter values) from **choices** (which events count as device copies, how to
 classify bottlenecks, how much analysis work to spend). The same trace can be
 replayed under another policy without changing the trace or recompiling a kernel.
 
+## Replay a semantic prediction
+
+`proofline gap --from ir MODEL.json --constraints DEVICE.json` and the
+`proofline_reconcile` MCP tool use the same `analyze_gap` operation. Pass the
+inline model as `target` (or `ir`), its `entry` and linkage facts, and the
+inline `constraints`. A live PyTorch selector with `--input` (MCP
+`target` with `input_spec`) is captured once and follows the same projection.
+The stage estimate and canonical floor use that single invocation, including
+the sampled branch. Select one evidence source:
+
+| CLI | MCP | Compared quantity |
+| --- | --- | --- |
+| `--from-trace` | `trace` (path or Chrome trace object) | Step wall time or GPU span per step; `n_steps_in_trace` for unmarked traces |
+| `--benchmark` | `benchmark` (path or paired report) | Validated forward median of the selected `side` |
+| `--inductor-code` | `inductor_code` | Static launch and spill differences against the canonical graph |
+| `--ncu-csv`, `--sass`, `--inductor-cache`, `--ptxas-log` | `ncu_csv`, `sass_dump`, `inductor_cache`, `ptxas_log` | Counters or compiler artifacts against kernel schedules |
+
+For a full decoder request pass `--prompt-len`, `--gen-len`, `--quant` and,
+when appropriate, `--kv-dtype`, `--embed-dtype` and `--lm-head-dtype`. The
+prediction covers prefill and the full continuation. `--prompt-len T`
+counts new tokens and `--context-len S` includes the cached prefix. For
+example, `--prompt-len 8 --context-len 8192 --gen-len 3` prices eight new
+tokens after 8,184 cached tokens, then three generated tokens. Omitting
+`--context-len` sets S = T. Use `--as-decoder` for a prompt-only decoder
+request. MCP uses the corresponding snake_case fields.
+
+Select a hardware mapping with `--region 0 --target-kernel multiply`
+(`region`, `target_kernel_name`); resolve repeated NCU launches with
+`launch_id`, `launch_seq` or `report_segment`. A trace can carry a top-level
+`proofline` metadata object containing revisions and workload fields.
+`user_associated` records a caller-supplied association when trace metadata
+is partial. A different physical revision yields `cross_device`: the
+observation stays fixed while the prediction changes. A different semantic
+binding or invocation yields `mismatched`, with no attributed observation or
+gap. [Paired measurement](experiments.md#measure-two-saved-programs) also
+reports runtime precision separately from modeled precision.
+
+### Inspect a selected site
+
+```sh
+proofline verify-ptx model.ptx --kernel multiply --ir model.json --entry Dense \
+  --input x=64,32:bf16 --region 0 --constraints machine.json --perf --json
+proofline lint-triton kernel.py:multiply --static-source --grid 8 \
+  --block BLOCK_M=32,BLOCK_N=16,BLOCK_K=32 --ir model.json --entry Dense \
+  --input x=64,32:bf16 --region 0 --constraints machine.json --json
+```
+
+`proofline_verify_ptx` accepts `ptx_source` or a Triton `target`;
+`proofline_lint_triton` accepts a Triton `target`. Use `static_source: true`
+to read a top-level function by name without importing Triton or executing the
+module. Both take inline `ir`, `constraints`, `region` and linkage fields.
+`dtype` selects the logical site format, including private aliases; PTX
+instructions retain their encoded operand types. The logical demand counts
+site visits; tile coverage describes one invocation and assumes one output
+tile per program. The caller chooses the correspondence, so neither the
+modeled demand nor the static audit establishes execution or equivalence.
+
+The verifier and linter share one parsed Triton invocation, including the
+unwrapped function and launch metadata. The error model retains arithmetic
+encodings such as FP8 E4M3 versus E5M2 even when both use one storage layout.
+A PTX performance report requested alongside verification uses the exact
+same parsed module. A constraint revision pins the physical profile; its
+display name can be reused by an unrelated preset. Explicitly conflicting
+revisions keep artifact observations visible but block plan association.
+
+### Recurrent calls
+
+`analyze_recurrent_rollout(cell, gpu=machine, steps=4, batch_candidates=[1,4,8])`
+accepts a saved cell with a symbolic `B` input. A stationary transition must
+produce the next call's input shapes. Every step pays for the actual reads;
+after the first, the stage engine can charge eligible parameter reads to L2
+when the working set fits. A live Python model can change shape or branch
+between steps, so its state-threading loop is sampled before stage evaluation.
+For `sweep_2d_phase_surface` over a saved image the input builder can return
+query axes (e.g. `{"batch_size": b, "prompt_len": t}`) or entry input bindings.
+
+
 ## Numerical evidence: one envelope per operation
 
 The [roundoff SDK](../cpp/include/proofline/evidence/roundoff.hpp) evaluates

@@ -6,7 +6,7 @@ import math
 import numbers
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import distributed as _kernel
@@ -17,6 +17,10 @@ from proofline.fleet.interconnect import (
     infer_interconnect,
 )
 from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
+    from proofline.hardware.constraints import ConstraintIR
 
 _STANDARD = "standard_ring_tree"
 _SYMMETRIC = "symmetric_sol"
@@ -49,7 +53,7 @@ def analyze_collective(
     op: str,
     msg_bytes: float,
     n_ranks: int,
-    interconnect: InterconnectSpec | str | GPU,
+    interconnect: InterconnectSpec | str | GPU | ConstraintIR | SystemIR,
     *,
     protocol: str = _STANDARD,
     skew_factor: float = 1.0,
@@ -61,10 +65,13 @@ def analyze_collective(
         raise TypeError("n_ranks must be integral")
     if not math.isfinite(msg_bytes) or not math.isfinite(skew_factor):
         raise ValueError("message size and routing skew must be finite")
-    if isinstance(interconnect, GPU):
-        ic: InterconnectSpec = infer_interconnect(interconnect)
+    ic: InterconnectSpec
+    if isinstance(interconnect, InterconnectSpec):
+        ic = interconnect
+    elif isinstance(interconnect, str):
+        ic = _preset(interconnect)
     else:
-        ic = _preset(interconnect) if isinstance(interconnect, str) else interconnect
+        ic = infer_interconnect(interconnect, world_size=int(n_ranks))
 
     fabric: _kernel.Fabric = _fabric(ic, ic.topology in PARALLEL_POLICY["default"].switched_topologies)
     symmetric: bool = protocol == _SYMMETRIC

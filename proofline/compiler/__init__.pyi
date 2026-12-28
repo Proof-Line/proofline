@@ -67,3 +67,5 @@ from proofline.compiler.optimizer import (
     format_optimization_plan as format_optimization_plan,
 )
 from proofline.compiler.optimizer import optimize_module as optimize_module
+from proofline.compiler.semantic import compile_ir as compile_ir
+from proofline.compiler.semantic import optimize_ir as optimize_ir

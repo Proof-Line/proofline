@@ -220,3 +220,65 @@ layer assignments.
   `j*r.uniform(.001,.002)` and latency `(11-j)*r.uniform(1,2)` microseconds.
   Budgets `[.01,.05,.1,.25,.5]`, 320 buckets. The baseline uses one call
   per budget and the native interface accepts all budgets at once.
+
+## Plan precision from a saved graph
+
+```bash
+proofline pareto op gemm --ir chain.json --entry Chain --input x=128,64:bf16 --region 0 --constraints gpu.json --json
+proofline pareto module --from ir chain.json --entry Chain --input x=128,64:bf16 --constraints gpu.json --max-rel-error 0.05
+proofline pareto op --ir decoder.json --region decoder.attention --batch-size 4 --prompt-len 1 --context-len 8192 --gpu h100
+```
+
+`Engine(machine).pareto(subject, action="operator", region=0)` obtains the
+operator frontier; `Engine(machine).pareto(subject)` allocates recipes across
+the linked projections. The equivalent MCP actions on `proofline_pareto`
+use `ir` for an operator and `target` for a module. Both accept the inline
+`constraints` object and the same linkage fields as
+[discovery](discovery.md#discover-a-region-in-a-saved-program).
+
+An operator query uses per-call dimensions. A family can select the cost
+model; explicit dimensions must match the linked operation. For causal
+attention the linked mask supplies its alignment: upper-left SDPA and
+suffix-aligned decoder attention have different valid pair counts. A
+literal operator query can specify `--causal --causal-alignment top_left`
+or `bottom_right` and optionally `--window-size` in visible keys.
+
+Static allocation groups shared weights by storage ID. Each use contributes
+its own work and error; the report lists all `site_ids` for each assignment.
+Cast costs follow actual projection dependencies, including through unary
+pointwise operators. Grouped expert projections account for active banks
+and routed tokens. The module error model adds per-call RMS estimates at
+unit sensitivity. These are analytical estimates. Use a live module and
+samples for measured end-to-end calibration and automatic tightening.
+
+### Where live observations enter
+
+Live and saved mixed-precision queries use the same [allocator input
+projection](../proofline/discovery/precision_ir.py). During the reference
+CPU execution, the [layer probe](../proofline/discovery/layer_probe.py)
+records actual Linear, Conv2d and parameter-backed matrix products and
+links a semantic program for those calls. It preserves shared weights,
+the shape of each invocation and the incoming producer through
+shape-preserving unary operations. External inputs mark the other
+boundaries. Selection uses these edges for both analytical estimates and
+verified trials; consecutive registration order carries no cost by itself.
+
+The observed weights and activations remain in a separate calibration
+context. For a recipe, this context measures error and can replay the
+composed assignment on the original sample. A static projection instead
+supplies analytical errors to the same candidate-pricing and allocation
+loop. The live result's semantic identity refers to this projection of the
+observed path. A precision **format sweep**, by contrast, prices the entire
+captured forward trace and accepts a `ComputeDAG` or trace result directly.
+
+```python
+from proofline import compile_constraints, solve_mixed_precision_pareto
+
+device = compile_constraints("h100")
+# model and samples are user-provided CPU objects.
+measured = solve_mixed_precision_pareto(
+    model, samples, device, max_rel_error=0.01, verify_end_to_end_cpu=True
+)
+# saved is a bound SemanticInput.
+modeled = solve_mixed_precision_pareto(saved, gpu=device, max_rel_error=0.01)
+```

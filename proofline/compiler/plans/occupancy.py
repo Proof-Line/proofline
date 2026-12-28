@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
+from proofline.compiler.plans.schedules import selected_launches
 from proofline.hardware.arch_specs import ArchCapability, compute_sm_occupancy
 from proofline.hardware.devices import GPU
 
@@ -15,42 +16,27 @@ def occupancy_snapshot(
     kernel_schedules: list[dict[str, Any]],
     non_gemm_schedules: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    # Precompute exact occupancy curve snapshot on the ACTUAL `device` object (no RTX 5090 fallback in reporting!)
     rep_sched_target: str | None = None
     rep_threads: int | None = None
-    rep_smem_b: int | None = None
+    rep_smem_b: float | None = None
     rep_est_regs: int | None = None
     rep_next_cliff: int | None = None
-    for ks_item in kernel_schedules:
-        b_item = ks_item.get("best_schedule")
-        if isinstance(b_item, dict):
-            smem_kb_v = _opt_finite_nonneg(b_item.get("staged_smem_kb"))
-            if smem_kb_v is None:
+    for target, row in selected_launches(kernel_schedules, non_gemm_schedules):
+        # The physical allocator rounds at its own byte quantum. A display
+        # conversion to hundredths of KiB can cross a real CTA boundary.
+        rep_smem_b = _opt_finite_nonneg(row.get("shared_bytes"))
+        if rep_smem_b is None:
+            # Older reports carried just the presentation field.
+            display: float | None = _opt_finite_nonneg(row.get("staged_smem_kb"))
+            if display is None:
                 continue
-            nw = int(b_item.get("num_warps") or 4)
-            rep_threads = max(cap.warp_size, nw * cap.warp_size)
-            rep_smem_b = int(round(smem_kb_v * 1024.0))
-            rep_est_regs = b_item.get("est_regs_per_thread")
-            rep_next_cliff = b_item.get("next_reg_cliff_down")
-            rep_sched_target = str(ks_item.get("target") or "gemm")
-            break
-    if rep_threads is None and isinstance(non_gemm_schedules, dict):
-        for fam_k in ("attention", "reduction"):
-            for item in non_gemm_schedules.get(fam_k) or []:
-                b_item = item.get("best_schedule")
-                if isinstance(b_item, dict):
-                    smem_kb_v = _opt_finite_nonneg(b_item.get("staged_smem_kb"))
-                    if smem_kb_v is None:
-                        continue
-                    nw = int(b_item.get("num_warps") or 4)
-                    rep_threads = int(b_item.get("block_threads") or max(cap.warp_size, nw * cap.warp_size))
-                    rep_smem_b = int(round(smem_kb_v * 1024.0))
-                    rep_est_regs = b_item.get("est_regs_per_thread")
-                    rep_next_cliff = b_item.get("next_reg_cliff_down")
-                    rep_sched_target = str(item.get("target") or fam_k)
-                    break
-            if rep_threads is not None:
-                break
+            rep_smem_b = round(display * 1024)
+        warps: int = int(row.get("num_warps") or 4)
+        rep_threads = int(row.get("block_threads") or warps * cap.warp_size)
+        rep_est_regs = row.get("est_regs_per_thread")
+        rep_next_cliff = row.get("next_reg_cliff_down")
+        rep_sched_target = target
+        break
 
     occ_curve_points: list[dict[str, Any]] = []
     if cap.occupancy_model_supported and rep_threads is not None and rep_smem_b is not None:
@@ -81,6 +67,7 @@ def occupancy_snapshot(
         "max_smem_per_cta_kb": cap.max_smem_per_cta_kb,
         "representative_target": rep_sched_target,
         "representative_threads": rep_threads,
+        "representative_shared_bytes": rep_smem_b,
         "representative_smem_kb": round(rep_smem_b / 1024.0, 2)
         if (rep_threads is not None and rep_smem_b is not None)
         else None,

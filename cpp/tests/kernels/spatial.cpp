@@ -76,6 +76,36 @@ main() {
     assert(!b.infeasible && b.channels == 8 && b.required_w == 7 && b.required_h == 7);
     const SpatialTile partial = model.forward(proofline::fusion::Group{4, 7});
     assert(partial.required_h == partial.h + 2 && partial.radius == 1);
+    // At 96 threads the hardware grants three whole warps. The blueprint's
+    // Triton contract admits teams of one and two. Every integer plane is
+    // legal up to the exact strided halo and the 4 KiB usable allocation.
+    SpatialPolicy generated = policy;
+    generated.tiles.clear();
+    generated.channels.clear();
+    generated.warps.clear();
+    generated.gradient_tiles.clear();
+    generated.gradient_channels.clear();
+    proofline::schedule::Machine narrow = machine;
+    narrow.limits.max_threads = 96;
+    narrow.limits.smem_per_sm = 5 * 1024;
+    const SpatialModel reduced(nodes, generated, narrow);
+    const SpatialTile small = reduced.forward(ids);
+    SpatialCount expected = 0;
+    for (SpatialCount y = 1; y <= 32; ++y)
+        for (SpatialCount x = 1; x <= 32; ++x)
+            expected += 2 * std::min<SpatialCount>(32, 4096 / (6 * (2 * y + 5) * (2 * x + 5)));
+    assert(!small.infeasible && small.coverage.feasible == expected);
+    assert(small.coverage.warp_limit == 3 && small.coverage.max_warps == 2);
+    const SpatialTile adjoint = reduced.backward(ids, true, small.radius, 64);
+    assert(!adjoint.infeasible && adjoint.coverage.feasible > expected);
+    // A richer adjoint may exceed the forward fusion target and still fit
+    // the machine. Only the latter determines physical dX admission.
+    const SpatialTile rich = reduced.backward(ids, true, small.radius, 160);
+    assert(!rich.infeasible && rich.registers == 160 && rich.coverage.feasible > 0);
+    assert(reduced.backward(ids, true, small.radius, 256).infeasible);
+    generated.max_registers = 79; // 77 raw registers round to an 80-register allocation.
+    const SpatialTile over = SpatialModel(nodes, generated, narrow).forward(ids);
+    assert(over.infeasible && over.coverage.feasible == 0 && over.registers == 80);
     const SpatialTile empty = SpatialModel({}, policy, machine).forward({});
     assert(empty.work == 0 && !empty.spatial);
     SpatialNode up{

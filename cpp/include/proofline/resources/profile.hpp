@@ -56,6 +56,8 @@ struct Rate {
     double dense;
     double sparse;
     double storage_bytes;
+
+    bool operator==(const Rate&) const = default;
 };
 
 // A scoped policy is reusable across machines. Names are canonicalized at
@@ -76,7 +78,12 @@ struct FormatPolicy {
 
 class ResourceProfile {
 public:
+    using Rates = std::map<std::string, Rate, std::less<>>;
     ResourceProfile(Device device, const FormatPolicy& policy);
+
+    // Reopen an already resolved snapshot. Replaying a different format
+    // policy here would change the meaning of the recorded environment.
+    [[nodiscard]] static ResourceProfile from_rates(Device device, Rates rates);
 
     [[nodiscard]] const Device&
     device() const noexcept {
@@ -132,15 +139,16 @@ public:
         return revision_;
     }
 
-    [[nodiscard]] const std::map<std::string, Rate, std::less<>>&
+    [[nodiscard]] const Rates&
     rates() const noexcept {
         return rates_;
     }
 
 private:
+    explicit ResourceProfile(Device device);
     Device device_;
     Rate fallback_;
-    std::map<std::string, Rate, std::less<>> rates_;
+    Rates rates_;
     std::string revision_;
 };
 } // namespace proofline::resources

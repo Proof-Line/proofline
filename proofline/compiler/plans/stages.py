@@ -27,7 +27,7 @@ from proofline.compiler.plans.quantities import (
     _prod_shape_strict,
     _req_exact_nonneg,
 )
-from proofline.graph.autodiff_bounds import OpNode
+from proofline.graph.ir import OpNode
 
 
 class _Machine(NamedTuple):

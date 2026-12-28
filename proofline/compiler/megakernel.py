@@ -92,15 +92,18 @@ from proofline.compiler.plans.stages import _estimate_stage_ctas as _estimate_st
 from proofline.compiler.plans.timeline import timeline
 from proofline.compiler.plans.topology import _validate_and_topo_sort_dag
 from proofline.config import effective_settings
-from proofline.graph.autodiff_bounds import ComputeDAG, evaluate_dag_bounds
+from proofline.graph.bounds import evaluate_dag_bounds
+from proofline.graph.ir import ComputeDAG
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU, _dtype_key, parse_device_spec
-from proofline.hardware.formats import NumericFormat, format_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.hardware.formats import NumericFormat, format_spec, trace_format
+from proofline.host.ir import SemanticInput, physical
 
 
 def analyze_inter_kernel_boundaries(
-    dag: ComputeDAG,
-    device: GPU | str,
+    dag: ComputeDAG | SemanticInput,
+    device: GPU | str | ConstraintIR,
     *,
     dtype: str | None = None,
     blueprint: dict[str, Any] | None = None,
@@ -108,43 +111,64 @@ def analyze_inter_kernel_boundaries(
     max_regs_per_thread: int | None = None,
     overlap_efficiency: float | None = None,
     grid_drain_us_override: float | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Decompose inter-kernel boundary overheads and evaluate Persistent Megakernel feasibility."""
-    if not isinstance(dag, ComputeDAG):
-        raise TypeError(f"dag must be a ComputeDAG instance, got {type(dag).__name__}")
-    if isinstance(device, str):
-        dev_obj, n_gpu = parse_device_spec(device)
-        if n_gpu != 1:
-            raise ValueError(
-                f"analyze_inter_kernel_boundaries requires a single-GPU spec, got {device!r} ({n_gpu} GPUs)"
-            )
-    elif isinstance(device, GPU):
-        dev_obj = device
-    else:
-        raise TypeError(f"device must be a GPU or single-GPU spec string, got {type(device).__name__}")
+    from proofline.graph.semantic import read_dag
+    from proofline.host.frontends import trace_input
 
+    if not isinstance(dag, (ComputeDAG, SemanticInput)):
+        raise TypeError(f"dag must be a ComputeDAG instance or SemanticInput, got {type(dag).__name__}")
+    if not isinstance(device, (GPU, str, ConstraintIR)):
+        raise TypeError(f"device must be a GPU or single-GPU spec string or ConstraintIR, got {type(device).__name__}")
+    subject: SemanticInput = trace_input(dag) if isinstance(dag, ComputeDAG) else dag
+    with physical(device) as target:
+        if target.count != 1:
+            raise ValueError(
+                f"analyze_inter_kernel_boundaries requires a single-GPU spec, got {device!r} ({target.count} GPUs)"
+            )
+        if dtype is None:
+            dtype = effective_settings("optimize")["dtype"]
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise ValueError(f"dtype must be a non-empty string, got {dtype!r}")
+        graph: ComputeDAG = read_dag(subject, dtype, batch_size=batch_size, prompt_len=prompt_len, context_len=context_len)
+        return _analyze_boundaries(
+            graph, target.gpu, dtype=dtype, blueprint=blueprint, t_abs_floor_us=t_abs_floor_us,
+            max_regs_per_thread=max_regs_per_thread, overlap_efficiency=overlap_efficiency,
+            grid_drain_us_override=grid_drain_us_override,
+        )
+
+
+def _analyze_boundaries(
+    dag: ComputeDAG, dev_obj: GPU, *, dtype: str, blueprint: dict[str, Any] | None,
+    t_abs_floor_us: float | None, max_regs_per_thread: int | None,
+    overlap_efficiency: float | None, grid_drain_us_override: float | None,
+) -> dict[str, Any]:
     defaults: dict[str, Any] = effective_settings("optimize")
-    if dtype is None:
-        dtype = defaults["dtype"]
     if max_regs_per_thread is None:
         max_regs_per_thread = defaults["max_regs"]
-    if not isinstance(dtype, str) or not dtype.strip():
-        raise ValueError(f"dtype must be a non-empty string, got {dtype!r}")
     dt_norm = dtype.strip().lower().removeprefix("torch.")
     spec: NumericFormat | None = format_spec(dt_norm)
     if spec is None:
         raise ValueError(f"Unsupported dtype={dtype!r} for megakernel analysis")
     dt_key: str = spec.name
 
-    # Enforce strict dtype consistency with `dag.dtype` so byte counts and compute peaks never mix precisions!
+    # Torch captures record the actual tensor type, whereas a hand-built
+    # DAG can name any format from the target's catalog.
     if dag.dtype is not None and str(dag.dtype).strip():
-        dag_dt_norm = str(dag.dtype).strip().lower().removeprefix("torch.")
-        if format_spec(dag_dt_norm) is None:
+        dag_format: str = dag.dtype
+        if "physical_storage" in dag.notes:
+            dag_format = dag.notes["dtype_key"]
+        elif "trace_width" in dag.notes:
+            dag_format = trace_format(str(dag.dtype))
+        dag_spec: NumericFormat | None = format_spec(dag_format)
+        if dag_spec is None:
             raise ValueError(f"Unsupported dag.dtype={dag.dtype!r} in ComputeDAG")
-        dag_dt_key = _dtype_key(dag_dt_norm)
-        if dag_dt_key != dt_key:
+        if dag_spec.name != dt_key:
             raise ValueError(
-                f"dtype mismatch between ComputeDAG (dag.dtype={dag.dtype!r} -> {dag_dt_key!r}) "
+                f"dtype mismatch between ComputeDAG (dag.dtype={dag.dtype!r} -> {dag_spec.name!r}) "
                 f"and requested dtype={dtype!r} ({dt_key!r}); rebuild DAG in target dtype"
             )
 

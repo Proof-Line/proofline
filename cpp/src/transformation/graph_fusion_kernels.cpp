@@ -1,8 +1,11 @@
-#include "graph_fusion_kernels.hpp"
 #include "bound_types.hpp"
+#include "graph_fusion_composition.hpp"
+#include "graph_fusion_cost.hpp"
+#include "product_inventory.hpp"
 #include "projection_cost.hpp"
 #include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/value_kind.hpp"
+#include "proofline/transformation/launch_fit.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,24 +16,198 @@
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
+namespace {
+LaunchSample
+sample(const Kernel& kernel, const Terms& terms, const BoundTypes* bound = nullptr) {
+    const auto type = [&](Id id) -> const semantics::ValueType& {
+        return bound ? bound->type(id) : operand_type(terms, id);
+    };
+    const auto& program = kernel.program;
+    LaunchSample result{};
+    const auto& input = type(kernel.inputs.front()).shape;
+    if (input && !input->empty()) {
+        result.m = 1;
+        const auto axes = program.normalized_shape.empty() ? program.dynamic_axes
+                                                           : program.normalized_shape.size();
+        for (std::size_t i = 0; i + axes < input->size(); ++i) {
+            const auto dim = machine::extent((*input)[i]);
+            if (!dim || result.m > kernels::Guard::max_elements / dim) {
+                result.m = 0;
+                break;
+            }
+            result.m *= dim;
+        }
+        result.k = program.width().value_or(machine::extent(input->back()));
+        if (program.dynamic_axes > 1) {
+            if (input->size() < program.dynamic_axes)
+                return {};
+            for (std::size_t i = 2; i <= program.dynamic_axes; ++i) {
+                const auto dim = machine::extent((*input)[input->size() - i]);
+                if (!dim || result.k > kernels::Guard::max_elements / dim) {
+                    result.k = 0;
+                    break;
+                }
+                result.k *= dim;
+            }
+        }
+    }
+    if (program.family == kernels::KernelFamily::Gemm) {
+        const Id right = kernel.inputs[kernel.inputs.size() - 1 - program.bias];
+        const auto& weight = type(right).shape;
+        if (weight && weight->size() == 2) {
+            const bool transposed = program.transpose_b || kernel.prepared_weight.has_value();
+            result.n = machine::extent((*weight)[transposed ? 0 : 1]);
+            if (!result.k)
+                result.k = machine::extent((*weight)[transposed ? 1 : 0]);
+        }
+    }
+    return result;
+}
+} // namespace
+
+bool
+fit_candidate(Candidate& candidate, const Terms& terms, const Options& options) {
+    if (!options.target)
+        return true;
+    for (auto& launch : candidate.launches) {
+        Kernel& kernel = launch.kernel;
+        if (kernel.implementation != Implementation::Generated)
+            continue;
+        const auto dtype = kernel.effective_dtype(options.dtype);
+        const auto numerics = contract(options.numerics);
+        const LaunchSample local = sample(kernel, terms);
+        std::vector<LaunchSample> visits;
+        if (!options.visits.empty()
+            && (!local.m
+                || !local.k
+                || (kernel.program.family == kernels::KernelFamily::Gemm && !local.n))) {
+            BoundTypes bound(terms, kernel.members);
+            for (const auto& visit : options.visits) {
+                if (!visit.count)
+                    continue;
+                bound.specialize(visit);
+                LaunchSample& shape = visits.emplace_back(sample(kernel, terms, &bound));
+                shape.weight = static_cast<double>(visit.count);
+            }
+        }
+        const std::span<const LaunchSample> workload =
+            visits.empty() ? std::span<const LaunchSample>(&local, 1) : visits;
+        std::string issue = fit_launch(
+            kernel.program,
+            options.backend,
+            dtype,
+            numerics,
+            *options.target,
+            launch.prelude.has_value(),
+            &launch.adjustment,
+            workload,
+            &launch.domain,
+            launch.prelude ? launch.prelude->input_count : 1,
+            options.launches,
+            options.training
+        );
+        if (!issue.empty()) {
+            candidate.port_issue =
+                PortIssue{launch.root, PortIssue::Kind::Resource, std::move(issue)};
+            return false;
+        }
+    }
+    return true;
+}
+
+void
+apply_product_trial(
+    const tensor_ir::Function& function,
+    const Options& options,
+    Choice& choice,
+    std::string_view key,
+    std::string_view trial
+) {
+    const auto invalid = [&](std::string_view reason) {
+        return std::invalid_argument(
+            std::string(key) + " = " + std::string(trial) + ": " + std::string(reason)
+        );
+    };
+    const Options local = options.for_dtype(choice.dtype);
+    if (!local.target || !local.target->constraints || local.backend != kernels::Backend::Triton)
+        throw invalid("expected a physical Triton target");
+    Terms terms;
+    for (const auto& block : function.compute_blocks())
+        for (const auto& instruction : block.instructions)
+            terms.emplace(instruction.term.id, &instruction.term);
+    for (Candidate& candidate : choice.alternatives) {
+        const auto prefix =
+            "product:" + choice.id + ":" + std::string(name(candidate.strategy)) + ":";
+        for (auto& launch : candidate.launches) {
+            if (key != prefix + std::to_string(launch.root))
+                continue;
+            Kernel& kernel = launch.kernel;
+            if (candidate.port_issue
+                || kernel.implementation != Implementation::Generated
+                || kernel.program.family != kernels::KernelFamily::Gemm)
+                throw invalid("expected an admitted generated GEMM");
+            LaunchSample shape = sample(kernel, terms);
+            if (!shape.m || !shape.n || !shape.k) {
+                BoundTypes bound(terms, kernel.members);
+                bool observed = false;
+                for (const auto& visit : local.visits) {
+                    if (!visit.count)
+                        continue;
+                    bound.specialize(visit);
+                    const LaunchSample next = sample(kernel, terms, &bound);
+                    if (observed && shape != next)
+                        throw invalid("multiple shapes share this product");
+                    observed = true;
+                    shape = next;
+                }
+            }
+            const auto dtype = kernel.effective_dtype(local.dtype);
+            const auto panels = launch.prelude ? launch.prelude->input_count : 1;
+            if (!install_product_trial(
+                    kernel.program,
+                    launch.domain,
+                    *local.target,
+                    dtype,
+                    shape,
+                    panels,
+                    trial
+                ))
+                throw invalid("trial outside this shape, operand panel count or physical domain");
+            launch.adjustment = "product_trial";
+
+            // Packed and materialized alternatives share the same logical
+            // product before composition, but have different producer costs.
+            // Requote only this one, preserving setup and receiver counts.
+            Choice quoted = choice;
+            quoted.alternatives = {candidate};
+            auto& priced = quoted.alternatives.front();
+            priced.cost = Pricing(terms, local).mixed(priced);
+            if (priced.pack)
+                price_projection_pack(terms, local, *priced.pack, quoted);
+            else
+                price_bound_shapes(terms, local, quoted);
+            candidate = std::move(priced);
+            return;
+        }
+    }
+    throw invalid("unknown physical strategy or launch root");
+}
+
 void
 schedule_product(Kernel& kernel, const Terms& terms, const Options& options, bool prelude) {
     kernels::KernelProgram& program = kernel.program;
     if (options.backend != kernels::Backend::Triton
         || program.family != kernels::KernelFamily::Gemm)
         return;
-    const Id right = kernel.inputs[kernel.inputs.size() - 1 - program.bias];
-    const auto& shape = operand_type(terms, right).shape;
-    // The logical operand of a prepared projection is still [N,K]. Its
-    // physical snapshot is [K,N] and follows the ordinary row-major path.
-    const bool source_transposed = program.transpose_b || kernel.prepared_weight.has_value();
-    const std::size_t n =
-        shape && shape->size() == 2 ? machine::extent((*shape)[source_transposed ? 0 : 1]) : 0;
+    // Portable structural queries retain their historical shape heuristic.
+    // Physical queries construct the legal domain once per launch below.
+    if (has_launch_limits(options.target))
+        return;
+    const LaunchSample shape = sample(kernel, terms);
     const auto left = machine::projection_matrix(operand_type(terms, kernel.inputs.front()));
-    const std::size_t m = left ? left->rows : 0;
     program.matrix = kernels::MatrixSchedule::triton(
-        m,
-        n,
+        left ? left->rows : 0,
+        shape.n,
         kernel.effective_dtype(options.dtype),
         program.transpose_b,
         prelude
@@ -44,18 +221,14 @@ bind_normalization(
     const semantics::ValueType& input,
     kernels::KernelFamily family
 ) {
-    // A live final axis maps directly to a dynamic reduction. For a
-    // variable multi-axis suffix use linked widths as a candidate domain:
-    // the generated binding checks the entire suffix at entry.
+    // Keep an observed suffix's rank separate from its current values.
+    // A literal suffix, by contrast, constrains each individual extent.
     if (!norm.axes || (input.shape && input.shape->size() < norm.axes))
         return false;
     kernels::KernelProgram& program = kernel.program;
     program.normalized_shape = norm.shape;
-    if (program.normalized_shape.empty() && norm.axes > 1) {
-        if (!input.shape)
-            return false;
-        program.normalized_shape.resize(norm.axes);
-    }
+    if (program.normalized_shape.empty())
+        program.dynamic_axes = norm.axes;
     for (std::size_t i = 0; i < program.normalized_shape.size(); ++i) {
         if (program.normalized_shape[i])
             continue;

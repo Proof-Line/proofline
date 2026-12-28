@@ -28,9 +28,7 @@ from proofline.compiler.fusion.policy import (
 )
 from proofline.compiler.fusion.roles import _NORM_TOKENS, _is_fft_op
 from proofline.compiler.fusion.spatial import BackwardTile, _solve_2d_sram_tile_backward
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-)
+from proofline.graph.ir import OpNode
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
 
 
@@ -323,6 +321,9 @@ def emit_spatial(
             "transposed_halo": bool(dx_backend == "triton_sram_2d_tile_bwd_dx"),
             "uses_global_atomic_add": False,
         }
+        if "domain" in bwd_tile:
+            dx_tile_cfg["num_warps"] = bwd_tile["num_warps"]
+            dx_tile_cfg["domain"] = bwd_tile["domain"]
         if "tile_d" in bwd_tile and "req_in_d" in bwd_tile:
             dx_tile_cfg["BLOCK_D"] = bwd_tile["tile_d"]
             dx_tile_cfg["IN_TILE_D"] = bwd_tile["req_in_d"]

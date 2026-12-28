@@ -51,6 +51,20 @@ main() {
     assert(open.recommend_remat && open.actions.checkpoint);
     assert(open.actions.compile == 3. && open.actions.fuse_optimizer && open.actions.remove_sync);
     assert(open.timing.pinned == 2 && open.timing.compiled >= 2.);
+    // A fixed execution may have enough memory for this invocation while
+    // an affine extrapolation of two probes would predict a spill.
+    const Plan fixed = analyze_invocation(request, 336, true);
+    assert(fixed.fits && fixed.total_bytes == 500 && fixed.fit.store_limit == 4);
+    assert(fixed.fit.remat_limit == 4 && !fixed.actions.target_batch);
+    const Plan over = analyze_invocation(request, 337, true);
+    assert(!over.fits && over.fit.store_limit == 0 && over.recommend_remat);
+    assert(!analyze_invocation(request, 673, true).recommend_remat);
+    const Plan exact = analyze_invocation(request, 336, false);
+    assert(exact.total_bytes == 500 && exact.fit.store_limit == 3);
+    Request weights_only = request;
+    weights_only.capacity.vram_budget = 120;
+    const Plan impossible = analyze_invocation(weights_only, 336, false);
+    assert(!impossible.fits && !impossible.recommend_remat && !impossible.actions.checkpoint);
     request.loop.locked_batch = true;
     request.unified = true;
     const Plan locked = analyze(request);

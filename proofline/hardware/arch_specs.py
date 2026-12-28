@@ -28,16 +28,17 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
+from functools import cache, cached_property, lru_cache
 from string import Template
 from types import MappingProxyType
 from typing import Any, get_type_hints
 
 from proofline._compat import publish_records
 from proofline._native import capability, occupancy
+from proofline._native.constraints import ConstraintIR
 from proofline._utils import require_pos_int as _require_pos_int
 from proofline._utils import strict_bool, strict_float, strict_int
-from proofline.config import Catalog, catalog, current_config
+from proofline.config import Catalog, catalog, current_config, load_config
 from proofline.hardware.devices import GPU, _dtype_key
 
 
@@ -155,6 +156,8 @@ class ArchCapability:
         if dtype is None:
             raise ValueError("MMA dtype must be explicitly specified (got None)")
         key: str = str(dtype).lower().replace("torch.", "").strip()
+        if (pin := getattr(self, "_bound_constraints", None)) is not None:
+            return pin.instruction(key)
         canonical: str = key if key in self.mma_aliases else _dtype_key(dtype)
         return self._isa.lookup(self.arch, key, canonical)
 
@@ -289,7 +292,17 @@ def _architecture_cache() -> Callable[
     return lru_cache(maxsize=256)(_resolve_architecture)
 
 
-def _architecture(device: GPU) -> _ResolvedArchitecture:
+def _architecture(device: GPU | ConstraintIR) -> _ResolvedArchitecture:
+    # This is also the lowering primitive used when compiling a GPU. A
+    # detached device already owns an effective ISA, even if its label looks
+    # like a local preset. Never match that label against a second catalog.
+    pin: ConstraintIR | None = (
+        device if isinstance(device, ConstraintIR) else getattr(device, "_bound_constraints", None)
+    )
+    if pin is not None:
+        from proofline.hardware.constraints import _host_architecture
+
+        return _host_architecture(pin)
     arch: str = str(getattr(device, "arch", "generic")).lower().strip()
     vendor: str = str(getattr(device, "vendor", "unknown")).lower().strip()
     cluster_ok: bool = int(getattr(device, "cluster_max_sms", 1) or 1) > 1
@@ -303,18 +316,22 @@ def _architecture(device: GPU) -> _ResolvedArchitecture:
     )
 
 
-def native_architecture(device: GPU) -> capability.EffectiveArchitecture:
+def native_architecture(device: GPU | ConstraintIR) -> capability.EffectiveArchitecture:
     """Get the native ISA and carveout snapshot shared with occupancy planning."""
     return _architecture(device).native
 
 
-def get_arch_capability(device: GPU) -> ArchCapability:
+def get_arch_capability(device: GPU | ConstraintIR) -> ArchCapability:
     """Resolve the architecture template with device-specific capacities."""
     return _architecture(device).record
 
 
-def device_smem_limit_kb(device: GPU) -> float:
+def device_smem_limit_kb(device: GPU | ConstraintIR) -> float:
     """Unspecified ISAs expose the device's declared SMEM without an inferred CTA cap."""
+    if isinstance(device, ConstraintIR):
+        return float(device.limits.smem_per_cta) / 1024
+    if (pin := getattr(device, "_bound_constraints", None)) is not None:
+        return device_smem_limit_kb(pin)
     key: str = device.arch.lower().strip()
     if key == "generic" or key not in ARCHITECTURES:
         return float(device.smem_per_sm_kb)
@@ -354,20 +371,17 @@ class _OccupancyModel:
 
     cap: ArchCapability
     limits: occupancy.Limits
-    limit_cta_kb: float
-    limit_sm_kb: float
     label: str
     evidence: str
     assumptions: tuple[str, ...]
 
 
 @lru_cache(maxsize=256)
-def _occupancy_model(
-    architecture: _ResolvedArchitecture, register_kb: float
-) -> _OccupancyModel:
+def _occupancy_model(physical: ConstraintIR) -> _OccupancyModel:
+    architecture: _ResolvedArchitecture = _architecture(physical)
     cap: ArchCapability = architecture.record
     supported: bool = cap.occupancy_model_supported
-    limits: occupancy.Limits = architecture.native.limits(register_kb)
+    limits: occupancy.Limits = physical.limits
     smem_sm_limit_kb: float = architecture.native.smem_per_sm_kb
     assumptions: list[str]
     if not supported:
@@ -397,35 +411,31 @@ def _occupancy_model(
     return _OccupancyModel(
         cap,
         limits,
-        round(cap.max_smem_per_cta_kb, 1),
-        round(smem_sm_limit_kb, 1),
         model,
         evidence,
         tuple(assumptions),
     )
 
 
-def _device_occupancy(device: GPU) -> _OccupancyModel:
-    architecture: _ResolvedArchitecture = _architecture(device)
-    registers: float = _require_pos_finite(
-        getattr(device, "regfile_per_sm_kb", 256.0), "regfile_per_sm_kb"
-    )
-    return _occupancy_model(architecture, registers)
+def _device_occupancy(device: GPU | ConstraintIR) -> _OccupancyModel:
+    return _occupancy_model(device if isinstance(device, ConstraintIR) else device.constraint_ir())
 
 
-def _occupancy_limits(device: GPU) -> occupancy.Limits:
+def _occupancy_limits(device: GPU | ConstraintIR) -> occupancy.Limits:
     """Share limits between batched schedule scoring and single requests."""
     return _device_occupancy(device).limits
 
 
 @lru_cache(maxsize=8192)
-def _compute_sm_occupancy_cached(
+def _occupancy_report(
     r_in: int,
     t_in: int,
     user_smem_b: float,
-    model: _OccupancyModel,
+    arch: str,
+    limits: occupancy.Limits,
+    model: _OccupancyModel | None = None,
 ) -> dict[str, Any]:
-    cap: ArchCapability = model.cap
+    """Read-only allocation report; a host model additionally supplies annotations."""
     (
         warps_per_cta,
         allocated_smem_b,
@@ -443,26 +453,26 @@ def _compute_sm_occupancy_cached(
         smem_cta_over,
         infeasible,
         limiting_resources,
-    ) = occupancy.evaluate(model.limits, r_in, t_in, user_smem_b)
+    ) = occupancy.evaluate(limits, r_in, t_in, user_smem_b)
     user_smem_int: int = math.ceil(user_smem_b)
-    smem_cta_limit_b: float = cap.max_smem_per_cta_kb * 1024.0
-    supported: bool = cap.occupancy_model_supported
+    smem_cta_limit_b: float = limits.smem_per_cta
+    supported: bool = limits.supported
     infeasible_reason: str | None = None
     if not supported:
         if thread_over:
             infeasible_reason = (
-                f"threads/CTA ({t_in}) > backend limit ({cap.max_threads_per_cta})"
+                f"threads/CTA ({t_in}) > backend limit ({limits.max_threads})"
             )
         elif smem_cta_over:
-            infeasible_reason = f"CTA SRAM ({user_smem_b / 1024.0:.2f} KiB) > backend limit ({cap.max_smem_per_cta_kb:.1f} KiB)"
+            infeasible_reason = f"CTA SRAM ({user_smem_b / 1024.0:.2f} KiB) > backend limit ({smem_cta_limit_b / 1024.0:.1f} KiB)"
     elif thread_over:
-        infeasible_reason = f"threads/CTA ({t_in}) > {cap.arch} hardware limit ({cap.max_threads_per_cta})"
+        infeasible_reason = f"threads/CTA ({t_in}) > {arch} hardware limit ({limits.max_threads})"
     elif reg_hw_over:
-        infeasible_reason = f"regs/thread ({r_in}) > {cap.arch} hardware limit ({cap.max_regs_per_thread_hw})"
+        infeasible_reason = f"regs/thread ({r_in}) > {arch} hardware limit ({limits.max_registers_per_thread})"
     elif smem_cta_over:
         infeasible_reason = (
             f"CTA SMEM ({user_smem_int} B = {user_smem_b / 1024.0:.2f} KiB) > "
-            f"{cap.arch} per-CTA opt-in limit ({int(smem_cta_limit_b)} B = {cap.max_smem_per_cta_kb:.1f} KiB)"
+            f"{arch} per-CTA opt-in limit ({int(smem_cta_limit_b)} B = {smem_cta_limit_b / 1024.0:.1f} KiB)"
         )
     elif infeasible:
         infeasible_reason = (
@@ -470,55 +480,58 @@ def _compute_sm_occupancy_cached(
             f"user_smem={user_smem_int} B, alloc_smem={allocated_smem_b} B, regs={q_regs})"
         )
 
-    return {
+    report: dict[str, Any] = {
         "occupancy_model_supported": supported,
-        "occupancy_model": model.label,
         "quantized_regs_per_thread": q_regs,
         "allocated_regs_per_warp": alloc_regs_w or None,
         "warps_per_cta": warps_per_cta,
         "smem_bytes_per_cta": user_smem_int,
         "allocated_smem_bytes_per_cta": allocated_smem_b,
         "smem_kb_per_cta": round(user_smem_b / 1024.0, 4),
-        "smem_limit_per_cta_kb": model.limit_cta_kb,
-        "smem_limit_per_sm_kb": model.limit_sm_kb,
+        "smem_limit_per_cta_kb": round(smem_cta_limit_b / 1024.0, 1),
+        "smem_limit_per_sm_kb": round(limits.smem_per_sm / 1024.0, 1),
         "max_ctas_by_warps": max_ctas_by_warps if supported else None,
         "max_ctas_by_regs": max_ctas_by_regs if supported else None,
         "max_ctas_by_smem": max_ctas_by_smem
         if smem_cta_over or (supported and allocated_smem_b)
         else None,
-        "max_ctas_by_hw_limit": cap.max_ctas_per_sm,
+        "max_ctas_by_hw_limit": limits.max_ctas,
         "resident_ctas_per_sm": resident_ctas if supported or infeasible else None,
         "active_warps_per_sm": active_warps if supported else None,
-        "max_warps_per_sm": cap.max_warps_per_sm,
+        "max_warps_per_sm": limits.max_warps,
         "occupancy_pct": round(occ_pct, 1) if supported else None,
         "limiting_resource": limiting_resources[0],
         "limiting_resources": limiting_resources,
         "next_reg_cliff_down": next_reg_cliff or None,
         "infeasible": infeasible,
         "infeasible_reason": infeasible_reason,
-        "evidence": model.evidence,
-        "assumptions": model.assumptions,
     }
+    if model is not None:
+        report.update(
+            occupancy_model=model.label, evidence=model.evidence, assumptions=model.assumptions
+        )
+    return report
 
 
 def _compute_sm_occupancy_ro(
     regs_per_thread: int,
     threads_per_cta: int,
     smem_bytes_per_cta: float,
-    device: GPU,
+    device: GPU | ConstraintIR,
 ) -> dict[str, Any]:
     """Read-only cached SM occupancy lookup for internal solver hot loops (do not mutate returned dict)."""
     r_in = _require_pos_int(regs_per_thread, "regs_per_thread")
     t_in = _require_pos_int(threads_per_cta, "threads_per_cta")
     user_smem_b = _require_nonneg_finite(smem_bytes_per_cta, "smem_bytes_per_cta")
-    return _compute_sm_occupancy_cached(r_in, t_in, user_smem_b, _device_occupancy(device))
+    model: _OccupancyModel = _device_occupancy(device)
+    return _occupancy_report(r_in, t_in, user_smem_b, model.cap.arch, model.limits, model)
 
 
 def compute_sm_occupancy(
     regs_per_thread: int,
     threads_per_cta: int,
     smem_bytes_per_cta: float,
-    device: GPU,
+    device: GPU | ConstraintIR,
 ) -> dict[str, Any]:
     """Compute hardware-granularity SM occupancy and exact register-cliff headroom."""
     res = _compute_sm_occupancy_ro(
@@ -532,7 +545,7 @@ def compute_sm_occupancy(
 
 def compute_littles_law_hiding(
     in_flight_bytes_per_sm: float,
-    device: GPU,
+    device: GPU | ConstraintIR,
     *,
     memory_tier: str = "hbm",
     active_sms: int | None = None,
@@ -555,6 +568,10 @@ def compute_littles_law_hiding(
             f"memory_tier must be one of ('hbm', 'dram', 'l2'), got {memory_tier!r}"
         )
 
+    if isinstance(device, ConstraintIR):
+        from proofline.hardware.constraints import _host_device
+
+        device = _host_device(device)
     sm_total = _require_pos_int(getattr(device, "sm_count", 0), "device.sm_count")
     n_sm = (
         _require_pos_int(active_sms, "active_sms")
@@ -645,16 +662,45 @@ def _format_pipeline(
     )
 
 
+@cache
+def _pipeline_templates() -> Mapping[str, Mapping[str, Any]]:
+    return load_config(discover=False).catalog("architectures")
+
+
+def _pipeline_template(cap: ArchCapability) -> str:
+    # Presentation strings are not physical constraints and do not travel
+    # in constraints.v1. Pick wording from the installed language templates,
+    # never from a worker's potentially unrelated architecture overrides.
+    if cap.pipeline_note:
+        return cap.pipeline_note
+    templates: Mapping[str, Mapping[str, Any]] = _pipeline_templates()
+    machine: capability.DeviceArchitecture = capability.DeviceArchitecture(
+        cap.arch, cap.vendor, cap.has_cluster_dsm, cap.physical_smem_per_sm_kb,
+        cap.has_tmem, cap.mxu_min_dim,
+    )
+    template: Mapping[str, Any] = templates[machine.match(cap.arch in templates).key]
+    if all(
+        template[key] == getattr(cap, key)
+        for key in ("has_cp_async", "has_tma", "has_wgmma", "has_tcgen05", "has_setmaxnreg")
+    ):
+        return str(template["pipeline_note"])
+    return "$arch: $stages-stage pipeline ($smem KiB/CTA cap, $warps warps per SM)."
+
+
 def recommend_async_pipeline_note(
-    device: GPU, num_stages: int, *, op_family: str = "attention"
+    device: GPU | ConstraintIR, num_stages: int, *, op_family: str = "attention"
 ) -> str:
     """Render the ISA note attached to the effective architecture."""
     stages: int = _require_pos_int(num_stages, "num_stages")
+    if isinstance(device, ConstraintIR):
+        from proofline.hardware.constraints import _host_device
+
+        device = _host_device(device)
     cap: ArchCapability = get_arch_capability(device)
     l2: float = float(getattr(device, "l2_bytes", 0.0) or 0)
     tmem: float = float(getattr(device, "tmem_per_sm_kb", 0.0) or 0)
     return _format_pipeline(
-        cap.pipeline_note,
+        _pipeline_template(cap),
         cap,
         stages=stages,
         attention=op_family.strip().lower() == "attention",

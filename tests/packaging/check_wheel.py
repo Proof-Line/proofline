@@ -78,6 +78,7 @@ def main() -> None:
     # used by wheel builders. The emitters package their runtime as source.
     study: proofline.Engine = proofline.Engine("h100", "fp32")
     revision: str = study.native.target.revision()
+    assert study.native.constraints == study.constraints
     assert set(profile.builtin_targets()) == set(GPU_PRESETS)
     # A compiler can preserve the catalog's keys and lengths while corrupting
     # its field values. Compare each compiled record with the installed JSON.
@@ -94,6 +95,7 @@ def main() -> None:
             [("unit", kernel, 0)], [workload], backend, "fp32", "exact", "hybrid", True
         )
         assert artifact.target_revision == revision and artifact.decisions[0].variants
+        assert artifact.constraint_revision == study.constraints.revision()
         assert "dispatch_unit" in artifact.source
         compile(artifact.source, f"wheel-{backend}.py", "exec")
 
@@ -188,6 +190,127 @@ def main() -> None:
         solution: dict[str, Any] = run_cli(work, "solve", config.name)
         assert solution["feasible"] == 2 and solution["frontier"] == [0]
         assert isclose(solution["rows"][0]["metrics"]["latency_s"], seconds)
+
+        # A compiler worker can reopen both images after the configuration
+        # and the original source have left its filesystem.
+        environment: dict[str, Any] = run_cli(
+            work,
+            "--config",
+            config.name,
+            "constraints",
+            "--gpu",
+            "h100",
+            "-o",
+            "env.json",
+        )
+        semantic: dict[str, Any] = run_cli(
+            work, "source", "compile", layer.name, "-o", "program.json"
+        )
+        config.unlink()
+        layer.unlink()
+        replay: dict[str, Any] = run_cli(
+            work,
+            "source",
+            "optimize",
+            "--from",
+            "ir",
+            "program.json",
+            "--constraints",
+            "env.json",
+            "--entry",
+            "Layer",
+            "--input",
+            "x=8,16;u=16,256;d=256,16",
+            "--semantics",
+            "algebraic",
+        )
+        target: dict[str, Any] = replay["optimization"]["target"]
+        assert replay["program"] == semantic["program"]
+        assert target["constraint_revision"] == environment["revision"]
+        assert target["bandwidth"] == h100.BW / 2
+
+        # The same two images also support serving queries, even without
+        # the source tree, configuration overlay, PyTorch or a GPU.
+        graph_fit: dict[str, Any] = run_cli(
+            work,
+            "fit",
+            "--from",
+            "ir",
+            "program.json",
+            "--constraints",
+            "env.json",
+            "--entry",
+            "Layer",
+            "--input",
+            "x=B,T,16;u=16,256;d=256,16",
+            "--prompt-len",
+            "8",
+            "--gen-len",
+            "0",
+        )
+        assert graph_fit["constraint_revision"] == environment["revision"]
+        assert graph_fit["tensor_work"]["tensor_flops"] == 2 * 2 * 8 * 16 * 256
+        # Reuse a single linked invocation through the public SDK. This host
+        # only has the wheel: no checkout, model code or tensor framework.
+        study_ir: proofline.Engine = proofline.Engine(work / "env.json", "bf16")
+        subject: proofline.SemanticInput = proofline.SemanticInput(
+            semantic["program"],
+            entry="Layer",
+            inputs={"x": [8, 16], "u": [16, 256], "d": [256, 16]},
+        )
+        checked: dict[str, Any] = study_ir.check(subject).payload()
+        # The historical graph API also accepts a materialized input. Its
+        # implementation must stay independent of framework imports.
+        staged: dict[str, Any] = proofline.analyze(
+            subject, None, study_ir.constraints, dtype="bf16"
+        )
+        replayed: dict[str, Any] = study_ir.analyze(subject)
+        assert staged["stages"] == replayed["stages"]
+        assert staged["Q_unfused_MB"] == checked["Q_unfused_MB"]
+        solved: dict[str, Any] = study_ir.solve(subject)
+        scheduled: dict[str, Any] = study_ir.schedule(subject, family="gemm", region=0)
+        compiled: dict[str, Any] = study_ir.compile(subject)
+        blueprint: dict[str, Any] = study_ir.blueprint(subject)
+        for result in (checked, solved, scheduled, compiled, blueprint):
+            assert result["constraint_revision"] == environment["revision"]
+            assert result["semantic_revision"] == graph_fit["semantic_revision"]
+            assert result["binding_revision"] == subject.binding_revision
+        assert solved["rows"][0]["metrics"]["demand_compute"] == 2 * 2 * 8 * 16 * 256
+        assert scheduled["region"]["dimensions"] == {
+            "m": 8,
+            "k": 16,
+            "n": 256,
+            "batch": 1,
+        }
+        assert checked["W_GFLOP"] == 2 * 2 * 8 * 16 * 256 / 1e9
+        assert compiled["optimization"]["target"]["bandwidth"] == h100.BW / 2
+        assert blueprint["n_ops_unfused"] == 2
+        image: dict[str, Any] = run_cli(
+            work,
+            "source",
+            "compile",
+            "--from",
+            "llm",
+            "llama3-8b",
+            "-o",
+            "decoder.json",
+        )
+        loaded = proofline.Engine(proofline.load_constraints(work / "env.json"))
+        by_image = loaded.fit(image, num_gpus=2, hourly_usd=1.40)
+        by_file = run_cli(
+            work,
+            "fit",
+            "--from",
+            "ir",
+            "decoder.json",
+            "--constraints",
+            "env.json",
+            "--num-gpus",
+            "2",
+            "--hourly-usd",
+            "1.40",
+        )
+        assert by_image.cli_payload() == by_file
 
         # A real serving report also exercises packaged HTML, CSS and JavaScript.
         html: Path = work / "report.html"

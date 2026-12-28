@@ -62,6 +62,14 @@ The allocator replay uses one fresh process per implementation and shape.
 Run it after the generation comparison, as it consumes the published
 programs and verifies their generated token digests.
 
+For version comparisons, keep a separate catalog entry for each published
+project, even when two source trees are byte-identical. Use
+`dispatch_forward --prepare-order previous before default` (and the other
+cyclic orders of these labels) to rotate their initialization positions in
+fresh processes. Ordinary timed rotations balance call order within one
+process; these additional rotations balance state acquired before timing.
+Compare source identities when attributing a speedup to a compiler change.
+
 Open `build/community/compare/summary.md` and `comparison.svg` for the
 overview. The offline renderer reads JSON and optional compressed Chrome
 traces with the Python standard library. The [kernel timeline](compare_timeline.py)
@@ -70,6 +78,56 @@ intervals; the separate synchronized clocks include host work as well.
 Individual reports retain all samples, startup calls, prompts
 or input identifiers, compiler counters, selected plans and exported
 patches. The `compare` directory is independent of the earlier studies.
+
+## Rank a generated projection in the full Transformer
+
+[product_ranks](product_ranks.py) studies an explicit implementation
+family, independently of the library-first `auto` deployment. It loads the
+pinned Stories260K checkpoint and all 16 tokenized benchmark prompts. The
+five layers share one FFN definition: four down projections use the whole
+sequence, while the last needs just one row.
+
+```sh
+profile=build/physical-demo/measured.json
+$py -m benchmarks.community.product_ranks --gpu "$profile" \
+    --sequence 512 --strategy pack_tile_recompute --pairs 128 \
+    --out build/community/products/packed-512
+$py -m benchmarks.community.product_ranks --constraints build/target.json \
+    --sequence 128 --strategy materialize --pairs 128 \
+    --out build/community/products/materialized-128
+```
+
+Use the [hardware frontend](../../docs/constraint-ir.md) to create the
+profile or a saved `target.json`. A smaller per-block allowance changes
+the compiler's domain on the same physical GPU. `materialize` stores the
+gate before the generated down projection; `pack_tile_recompute` reads two
+gate inputs inside each product tile. `prepack_joint` also changes the
+weight layout. These domains and the corresponding library execution
+represent separate questions.
+
+The catalog fixes model order and cost before timing. Each opaque trial
+key selects an admitted geometry through the source compiler. The first
+trial must reproduce the selected family's Python files byte for byte,
+including the single-row dispatch bucket. Use `--publish-only` to freeze
+the programs and `--published --out ...` to time them or resume a run with
+the same seed and pair count. The upstream module supplies the reference
+outputs; the selected family supplies a timing control in every pair.
+
+`report.json` distinguishes the absolute full-row kernel ranking
+(`kernel_us`), five-layer total (`five_layers_us`), and synchronized
+caller latency (`forward_us`). The corresponding paired comparisons
+are `full_rows`, `all_layers` and `wall`. Kernel times come from a separate
+trace of actual graph replays; every timed caller invocation runs without
+the profiler. The report retains winners' independent confirmation windows.
+`observations/` holds the raw paired times, all layer times, correctness,
+registers and shared-memory allocations. The graph clock and kernel clock
+answer different questions.
+
+For matched generation requests, run `dispatch_decode --current --gpu
+PROFILE --output DIR` on one build. On a second build use the same command
+with a new output directory and `--baseline DIR`. The runner verifies the
+prior request, constraint revision and patch, then interleaves the two
+complete published models with PyTorch and both Inductor modes.
 
 ## Direct source deployment
 

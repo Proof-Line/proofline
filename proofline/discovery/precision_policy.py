@@ -282,6 +282,9 @@ def _cost(name: str, row: Mapping[str, Any]) -> Cost:
         "peak",
         "scalar_peak",
         "fp16_accum",
+        "valid_pairs",
+        "weight_copies",
+        "expert_matrices",
     )
     model: _native.CostModel = _native.CostModel(
         *(compile_expression(row[field], names) for field in formulas)

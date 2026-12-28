@@ -4,8 +4,150 @@ from typing import Any
 
 import pytest
 
+from proofline import ConstraintIR, compile_constraints
 from proofline.config import use_config
 from proofline.scheduling.reduction import solve_fused_reduction_schedule
+
+
+def test_derived_row_teams_reach_hardware_outside_the_legacy_grid() -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100",
+        config={
+            "catalogs": {
+                "devices": {"h100": {"sm_count": 3}},
+                "architectures": {
+                    "sm90": {"max_threads_per_cta": 32, "max_ctas_per_sm": 2}
+                },
+            }
+        },
+    )
+    query: dict[str, Any] = {
+        "num_rows": 1,
+        "hidden_dim": 64,
+        "dtype": "bf16",
+        "device": target,
+        "op_kind": "rmsnorm",
+        "max_regs_per_thread": 36,
+        "top_k": 32,
+    }
+    actual: dict[str, Any] = solve_fused_reduction_schedule(**query)
+    assert actual["domain"]["derived"] == ["threads", "splits"]
+    assert actual["domain"]["threads"] == [32]
+    assert actual["domain"]["splits"] == [1, 2, 3, 4, 5, 6]
+    assert actual["n_feasible"] == actual["n_candidates_evaluated"] == 8
+    five: dict[str, Any] = next(
+        c for c in actual["top_candidates"] if c["split_row"] == 5
+    )
+    assert five["chunk_hidden_dim"] == 13
+    assert five["vector_elems"] == 1
+    legacy: dict[str, Any] = solve_fused_reduction_schedule(
+        **query, policy="reduction_legacy"
+    )
+    assert legacy["best_schedule"] is None
+
+
+def test_reduction_axis_overrides_and_legacy_replay() -> None:
+    query: dict[str, Any] = {
+        "num_rows": 4,
+        "hidden_dim": 16384,
+        "dtype": "bf16",
+        "device": "h100",
+        "op_kind": "rmsnorm",
+    }
+    legacy: dict[str, Any] = solve_fused_reduction_schedule(
+        **query, policy="reduction_legacy"
+    )
+    assert legacy["domain"]["derived"] == []
+    assert (legacy["n_candidates_evaluated"], legacy["n_feasible"]) == (105, 104)
+    with use_config({"catalogs": {"nongemm": {"reduction": {"splits": [3]}}}}):
+        fixed: dict[str, Any] = solve_fused_reduction_schedule(**query)
+        assert fixed["domain"]["derived"] == ["threads"]
+        assert fixed["domain"]["threads"][0] == 32
+        assert fixed["domain"]["splits"] == [3]
+        assert fixed["best_schedule"]["split_row"] == 3
+
+
+def test_useful_work_bounds_the_derived_warp_team() -> None:
+    # 65 scalar tasks occupy at most three warps. Triton teams are binary.
+    result: dict[str, Any] = solve_fused_reduction_schedule(
+        num_rows=512, hidden_dim=65, device="h100", dtype="bf16"
+    )
+    assert result["domain"]["threads"] == [32, 64]
+    assert result["domain"]["splits"] == [1]
+    assert result["domain"]["max_warps_per_cta"] > 2
+
+
+def test_archived_wavefront_exchange_is_independent_of_thread_restrictions() -> None:
+    # One AMD wave is 64 threads. The archived path always exchanged two
+    # FP32 statistics through shared memory; the new path uses shuffles.
+    query: dict[str, Any] = {
+        "device": "mi300x",
+        "dtype": "bf16",
+        "num_rows": 512,
+        "hidden_dim": 128,
+        "op_kind": "rmsnorm",
+    }
+    replay: dict[str, Any] = solve_fused_reduction_schedule(
+        **query, policy="reduction_legacy"
+    )
+    with use_config(
+        {"catalogs": {"nongemm": {"reduction": {"threads": [64], "splits": [1]}}}}
+    ):
+        explicit: dict[str, Any] = solve_fused_reduction_schedule(**query)
+    key: str = "max_hidden_dim_persistent_smem"
+    assert replay["capacity_limits"][key] + 4 == explicit["capacity_limits"][key]
+
+
+@pytest.mark.parametrize(
+    ("op", "regime"),
+    [("rmsnorm", "looped_two_pass"), ("cross_entropy", "looped_online_one_pass")],
+)
+def test_streaming_lowering_prices_the_emitted_iteration(op: str, regime: str) -> None:
+    query: dict[str, Any] = {
+        "num_rows": 1,
+        "hidden_dim": 128256,
+        "op_kind": op,
+        "device": "h100",
+        "dtype": "bf16",
+    }
+    loop: dict[str, Any] = solve_fused_reduction_schedule(**query, lowering="streaming")
+    assert loop["domain"]["splits"] == [1]
+    best: dict[str, Any] = loop["best_schedule"]
+    assert best == loop["regime_comparison"][regime]
+    assert best["iteration_elements"] == best["block_threads"] * best["vector_elems"]
+    assert all(c["regime"] == regime for c in loop["top_candidates"])
+    with use_config({"catalogs": {"nongemm": {"reduction": {"splits": [3]}}}}):
+        conflict: dict[str, Any] = solve_fused_reduction_schedule(
+            **query, lowering="streaming"
+        )
+        assert conflict["best_schedule"] is None
+
+
+@pytest.mark.parametrize("price", [0.5, 1.0, 4.0])
+def test_streaming_vector_uses_pointer_abi_and_independent_traffic_price(
+    price: float,
+) -> None:
+    target: ConstraintIR = compile_constraints(
+        "h100", config={"catalogs": {"formats": {"bf16": {"storage_bytes": price}}}}
+    )
+    query: dict[str, Any] = {
+        "device": target,
+        "num_rows": 4,
+        "hidden_dim": 4096,
+        "dtype": "bf16",
+        "op_kind": "rmsnorm",
+    }
+    loop: dict[str, Any] = solve_fused_reduction_schedule(**query, lowering="streaming")
+    assert loop["problem"]["operand_bytes"] == 2
+    assert loop["problem"]["traffic_operand_bytes"] == price
+    assert loop["problem"]["max_legal_vector_elems"] == 8
+    assert loop["work_summary"]["Q_1pass_MB"] == round(9 * 4096 * price / 1e6, 4)
+    if price >= 1:
+        model: dict[str, Any] = solve_fused_reduction_schedule(**query)
+        assert model["problem"]["max_legal_vector_elems"] == 16 // round(price)
+    else:
+        with pytest.raises(ValueError, match="Sub-byte packed reduction dtype"):
+            solve_fused_reduction_schedule(**query)
 
 
 @pytest.mark.parametrize(

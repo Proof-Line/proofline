@@ -1,5 +1,233 @@
 # Proofline architecture
 
+**Which model are we studying? In what physical environment? What do we want to know?**
+
+Consider a matrix product. Its definition tells us which values to compute.
+It leaves the tile size, number of warps and pipeline depth open. A GPU
+gives those choices consequences: an extra stage consumes shared memory
+and may hide a load. The question determines whether we care about fit,
+minimum latency, or the smallest machine that can run a particular plan.
+
+## Model, environment and query
+
+| Input | Meaning | What stays stable when another input changes |
+|---|---|---|
+| Model · **Semantic IR** $S$ | Computation and observable behavior: values, operand order, state, effects, control flow and numerical contract. | Retargeting a product preserves its operands and required arithmetic. |
+| Environment · **Constraint IR** $\Phi$ | Physical resources and the rules governing their use: capabilities, capacities, allocation units, topology, sharing, rates and timing under stated conditions. | Asking for a different objective preserves the machine and its revision. |
+| **Query** $Q$ | What to return, for which workloads, with which choices, observations, requirements, objective and evidence standard. | Repeating a query on another machine preserves the meaning of success. |
+
+Write this as $A=Q(S,\Phi)$. The command and its options can express the
+query directly. [Compile both inputs once and change only the machine](constraint-ir.md)
+to see which launch parameters change. A study binds
+the inputs it needs, from a single shape and target to a family of machines
+with a free bandwidth parameter. A query can return a number, a feasible
+region, a plan with its assumptions, or executable code.
+
+```text
+Model → Semantic IR S                  Environment → Constraint IR Φ
+  observable computation                 resources and physical limits
+            │                                          │
+            └──────┐                          ┌────────┘
+                   ▼                          ▼
+             bind a lowering  ←── invert physical allocation
+                   │
+Query ── scope ──► generate correlated parameter ranges
+                   │
+Query ── goal ───► select, explain or emit one witness
+```
+
+For a working example see [one model, one machine, many questions](dual-ir.md).
+[SemanticInput](../proofline/host/ir.py) owns the definitions and caches
+linked projections per binding. Both the serving model and the tensor
+graph use the [decoder recognizer](../cpp/src/application/source_decoder.cpp).
+The [native cost projection](../cpp/src/application/semantic_cost.cpp)
+generates an ordinary resource program. The query pins physical facts for
+the lifetime of a call; each arm of a comparison resolves its own vocabulary.
+The [SDK](../proofline/sdk.py), CLI and MCP adapt the same host operations.
+
+### One execution path per question
+
+A frontend resolves user syntax, selects defaults and acquires the required
+facts. **The execution rule depends on the query and the facts, not on who
+supplied them.** A full JSON document is an exchange format. In memory, a
+query can consume its typed projection directly.
+
+| Question | Where the frontends meet | What remains specific to the caller |
+|---|---|---|
+| Stage cost, bounds, advice and proofs | [One observed or linked graph](../proofline/graph/semantic.py), [stage pricing](../proofline/graph/stage_checks.py) | Static definitions can bind new symbolic extents. A trace describes its sampled path. |
+| Generation, deployment, fleet planning | [Linked model](../proofline/serving/ir.py), [native offer](../cpp/src/application/serving_ir.cpp) | A site adds topology and availability. Counts and tariffs describe a quote. |
+| Compilation and publication | [CompilationRequest](../proofline/host/compilation.py) runs the lexical planner once | A checkout can supply source preimages and live state for [specialization](../proofline/export/compilation.py). |
+| Kernel scheduling, synthesis and tuning | [Typed operator](../proofline/host/operators.py), [per-call demand](../proofline/host/kernels.py) | A linked site also carries provenance, views and repeated visits. An explicit shape can stand alone. |
+| Algebraic search and precision | [Expression projection](../cpp/src/transformation/semantic_search.cpp), [precision study](../proofline/discovery/precision_ir.py) | Calibration can attach measured sensitivities and verification results. |
+| Resource constraints | [ResourceProgram binding](../cpp/src/application/semantic_cost.cpp) | User stages extend generated work. Case-only studies may declare their own rates. |
+| Runtime comparison and tuning | [RuntimePair](../proofline/experiments/semantic.py), [optimization input](../proofline/compiler/optimization_input.py) | Real tensors, callables and measurements belong to a runtime. A device image supplies a prediction. |
+
+[Observation acquisition](../proofline/host/frontends.py) transfers a fresh
+trace into a semantic input. Previously exposed mutable graphs are copied
+at that boundary. In particular, a combined report on a stateful module
+[observes the same invocation once](../tests/commands/test_query_snapshots.py);
+hardware sweeps, canonicalization, proofs and ranking consume that result.
+A new input for a data-dependent branch is a new observation, and timing a
+workload still requires actual repetitions.
+
+A [physical binding](../proofline/host/ir.py) freezes the effective ISA,
+format vocabulary, rates and capacities before invoking user code. Each
+comparison arm has its own binding. A retained offer re-enters its format
+scope even in a worker with conflicting aliases. A cost file can add stages
+to an SDK study; it cannot reprice the already selected hardware by changing
+a catalog entry. See [the cross-frontend journeys](../tests/journeys/test_converged_execution.py).
+
+**What counts as a physical constraint?** A block can use at most the
+shared memory available to it. Two transfers sharing a link compete for
+one rate. An instruction requires a particular execution capability.
+Each statement has a physical subject, a scope and a source. The formula
+`demand <= limit` alone leaves all three open.
+
+| Statement | Authority |
+|---|---|
+| The target allows 64 KiB of shared memory per block. | Environment: a physical limit in this example. |
+| This schedule allocates 48 KiB per block. | Implementation: demand derived from the tile, layout and buffering. |
+| Deploy only schedules using at most 32 KiB per block. | Query: a caller's additional requirement. |
+| Prefer the lowest predicted latency. | Query: a ranking rule for the surviving schedules. |
+
+The schedule fits the machine and misses the caller's budget. Report those
+two facts separately. Likewise, a calibrated sustained rate supports a
+prediction; an architectural ceiling can support a lower bound. Keep the
+rate's provenance and scope with the answer.
+
+## From a matrix product to a finite search
+
+Fix $S$: a BF16 GEMM with $(M,N,K)=(64,128,512)$ and a specified
+accumulation contract. For a tiled implementation let
+$\theta=(b_m,b_n,b_k,w,s)$ denote three tile dimensions, warps per block
+and pipeline stages. In a simple template each stage holds one tile of
+each input. Staging alone costs
+
+$$
+D(\theta)=2s b_k(b_m+b_n)\quad\text{bytes}.
+$$
+
+With positive integer parameters, $D(\theta)\le H_{\rm block}$ bounds
+all three tile dimensions and the stage count. The target's warp width
+and thread limit bound $w$. **This template now has a finite parameter
+space.** The claim depends on which parameters the template exposes and
+how physical limits bound them. A different decomposition such as
+[Stream-K](https://arxiv.org/abs/2301.03598) changes the family being searched.
+
+For a $128\times128$ tile with $b_k=32$, each stage needs 16 KiB.
+A 48 KiB allowance admits at most three stages by this test; a fourth
+requires at least 64 KiB. Padding, barriers and other allocations can
+tighten that limit. Check registers, instruction support and residency
+too. [CUTLASS's buffering example](https://docs.nvidia.com/cutlass/4.3.3/media/docs/cpp/efficient_gemm.html)
+illustrates why a larger allocation can pay off in overlap.
+
+Write $G$ for an implementation **rule**, such as a staged matrix
+product with binary indexing, or a CUDA block whose threads own
+rectangular pieces of an accumulator. The physical search domain is
+
+$$
+F_G(S,\Phi)=\{p\in G:\ p\text{ preserves }S
+\;\land\;p\text{ fits }\Phi\}.
+$$
+
+The equation defines membership. To **construct** the domain, solve
+each resource equation for the still-open parameters. For example, let
+$H$ be the per-CTA user byte budget after reservation and allocation
+rounding. The two-panel template above gives successive bounds
+
+$$
+b_m \le \left\lfloor\frac{H}{2 b_{k,\min}}\right\rfloor-b_{n,\min},
+\quad b_n \le \left\lfloor\frac{H}{2 b_{k,\min}}\right\rfloor-b_m,
+\quad b_k \le \left\lfloor\frac{H}{2(b_m+b_n)}\right\rfloor,
+\quad s \le \left\lfloor\frac{H}{2b_k(b_m+b_n)}\right\rfloor .
+$$
+
+The [product-space generator](../cpp/include/proofline/kernels/product_space.hpp)
+also accounts for different input widths, layout exchanges and tensor
+memory. A selected warp team induces its own register ceiling. A Split-K
+choice induces its own number of useful stages and its own output workspace.
+These dependencies explain why a list of independent per-axis maxima
+loses information. The operation supplies useful work, the lowering
+supplies ownership and allocation rules, and the machine supplies the
+limits. A catalog preset, a TOML override and a detached snapshot with
+the same physical values induce the same domain.
+
+A latency query minimizes predicted time over members of $F_G$ that
+also satisfy its requirements. A fit query checks membership. An inverse
+query can leave $H_{\rm block}$ free and return the minimum capacity
+for a chosen schedule. A compiler must retain the implementation that
+witnesses the answer: the time of one tile and the footprint of another
+cannot jointly justify an emitted kernel.
+
+Capacity and rate can produce different answers to different questions.
+For [BF16 RMSNorm on four wide rows](non-gemm.md#separate-a-capacity-change-from-a-rate-change),
+lowering off-chip bandwidth leaves all 1,688 Triton schedules feasible
+but changes the preferred number of owners per row from one to ten.
+Lowering the block limit to 32 threads instead leaves 627 schedules.
+The [source compiler](constraint-ir.md#compile-a-wide-row) has a second
+way to handle long rows: one team loops over a bounded resident tile.
+Its tile size can change while the axis normalized by the model stays fixed.
+
+Now hold **both** IRs fixed. Ask the same Triton row question on the
+1 TB/s machine, this time with `--max-workspace-bytes 64`. One FP32
+partial for each of four rows costs 16 bytes per shard. The planner
+generates up to four owners per row and selects four, even with
+`--top-k 1`. The [same question at 63 bytes](non-gemm.md#give-a-launch-a-workspace-budget)
+selects three. This changes the search, not the physical revision.
+
+### Read a schedule report
+
+```sh
+proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu h100 --inspect 64 128 32 8
+proofline schedule gemm --m 64 --n 128 --k 512 --dtype bf16 --gpu a100 --inspect 64 128 32 8
+```
+
+Inspect the storage, register and useful-work bounds first. The slice
+answers a local question while the planner still ranks the whole domain.
+With `--json`, compare `domain.panels`, `domain.windows` and `n_feasible`.
+`domain.priced` counts the actual scores needed after exact dominance.
+An explicit policy can still request a historical grid and its rejection log.
+The winner is scoped to the [search policy](scheduling.md), target and
+cost model. Actual kernel time requires [measurement](experiments.md).
+
+## Where the two IRs live
+
+| Role | Compiler input | Saved form |
+|---|---|---|
+| Model | [`source::Image.program`](../cpp/include/proofline/application/source.hpp) holds the existing [`semantics::Program`](../cpp/include/proofline/semantics/semantic_program.hpp). | `proofline source compile` → `proofline.source.v1` |
+| Physical environment | [`resources::ConstraintIR`](../cpp/include/proofline/resources/constraints.hpp) binds the resolved profile, architecture, allocation limits, format layouts and aliases. | `proofline constraints` → `proofline.constraints.v1` |
+| Query | `source optimize`, `Engine::compile` or a scheduling request supplies the workload, choices and goal. | Command arguments or a typed API call |
+
+The [source frontend](source-ir.md) links definitions and projects them
+to [tensor SSA](tensor-ir.md) for transformation. The hardware frontend
+resolves presets, [configuration overlays](configuration.md) and measured
+device files before the compiler sees them. A saved environment reopens
+with its own format and ISA tables. Its revision identifies one device;
+fleet placement and tariffs belong to deployment.
+
+[Physical planning](physical-planning.md) relates demand to supply.
+For example, [launch construction](../cpp/src/transformation/launch_fit.cpp)
+generates the legal panels for the semantic workload and chooses a
+joint column width, reduction depth, stage count and row dispatch table.
+The [cost model](machine-plan.md), runtime guards and emitted
+code consume that choice. For a schedule query, [`GemmTarget`](../cpp/include/proofline/kernels/gemm_search.hpp)
+projects the same environment for one precision. `GemmPolicy` describes
+search and scoring; `GemmRequest` binds the workload and options;
+`GemmConstraints` expresses query acceptance criteria.
+
+A binding identifies the resource instance, scope and revision against
+which demand is checked. Two transfers on the same link share capacity;
+two independent links with identical specifications can serve them in
+parallel. A scalar bandwidth alone loses this distinction. Likewise,
+per-block and per-SM storage have the same unit but different scopes.
+
+A new GPU changes resource facts. A different lowering changes demand.
+A tighter deadline changes the question. Keep these changes independent:
+reprice when the physical revision changes, retain the original definitions,
+and reuse compatible candidate facts when only the question changes.
+
+## Runtime and application boundaries
+
 Proofline is an in-process C++23 engine with a Python host. The
 [domain map](domain-map.md) assigns each decision to one of seven bounded
 contexts. The [SDK](../cpp/include/proofline/proofline.hpp) and the
@@ -105,6 +333,10 @@ arbitrary resource workload, use the [program linker](../proofline/engine/loweri
 and [compiled program](program.md). That representation is independent of
 tensor semantics. Fleet users can ask
 `pl.Engine("8xh200").fit("deepseek-v3", quant="fp8")` directly.
+For a [replayable serving query](serving.md#fit-two-saved-images), use
+`pl.Engine(constraints).fit(semantic_image, num_gpus=8, quant="fp8")`.
+Both enter the same native deployment search. The semantic entry owns
+state and work; each target owns its physical layout and rates.
 
 ## Context and dependency boundaries
 
@@ -118,7 +350,7 @@ between published contexts and keep command dependencies out of the host.
 | Context | Authoritative result | Where to change a rule |
 |---|---|---|
 | S · [semantics](../cpp/src/semantics/components.cmake) | Region and memory effects | [Access](../cpp/include/proofline/semantics/access.hpp), [region](../cpp/include/proofline/semantics/region.hpp) |
-| R · [resources](../cpp/src/resources/components.cmake) | Versioned physical rates, capacity and ISA | [Profile](../cpp/include/proofline/resources/profile.hpp), [capabilities](../cpp/include/proofline/resources/capability.hpp) |
+| R · [resources](../cpp/src/resources/components.cmake) | Versioned physical rates, capacity and ISA | [Constraint IR](../cpp/include/proofline/resources/constraints.hpp), [profile](../cpp/include/proofline/resources/profile.hpp), [capabilities](../cpp/include/proofline/resources/capability.hpp) |
 | C · [performance](../cpp/src/performance/components.cmake) | Scoped estimate, comparison or resource study | [Analysis](../cpp/include/proofline/performance/analysis.hpp), [comparison](../cpp/include/proofline/performance/comparison.hpp), [resource study](../cpp/include/proofline/performance/resource_study.hpp) |
 | T · [transformation](../cpp/src/transformation/components.cmake) | Legal replacements, partition and portfolio | [Rewrites](../cpp/include/proofline/transformation/rewrites.hpp), [selection](../cpp/include/proofline/transformation/selection.hpp), [specialization](../cpp/include/proofline/transformation/specialization.hpp) |
 | K · [kernels](../cpp/src/kernels/components.cmake) | Feasible schedules, launch domains and code | [GEMM](../cpp/include/proofline/kernels/gemm_search.hpp), [emission](../cpp/include/proofline/kernels/emission.hpp), [trial session](../cpp/include/proofline/kernels/tuning.hpp) |
@@ -187,7 +419,8 @@ editable configuration for later use, prefer `proofline config show --json`.
 | `Expression` | Immutable tape; reuse across values with the same ordered variable layout. |
 | `CompiledProgram` | Captures machines, expressions and policies; `solve` accepts fresh values or axes for the declared inputs. |
 | `CompiledDAG` | Compiles a graph snapshot once for reuse across rates and phases. Rebuild if a shape or graph assumption changes. |
-| `Engine` | Configuration and selected machine for a study. A new engine or explicit target rereads the selector. |
+| `ConstraintIR` | One immutable physical environment. Reuse across models, workloads and policies. Recompile the device inputs to adopt changed facts. |
+| `Engine` | Configuration and selected machine for a study. Resolve a selector once at construction; pass the compiled constraints to replay an existing machine. |
 | `CapturedProgram` | One source and path snapshot, bound to the live model. Recapture after a source or input-contract change. |
 | `SourcePlan` | Fixed decisions and generated code, live weights. Model instances own their buffers and optimizer state. |
 | `source::Image` | Owns typed definitions, source maps and extracted class text. Its wire form can be reopened or linked after the author files are gone. |

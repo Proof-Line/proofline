@@ -119,6 +119,21 @@ def _formals(target: Any) -> tuple[tuple[str, str | None], ...]:
     )
 
 
+def _constant_slot(value: Any) -> Any:
+    """Describe a dispatch slot without reading tensors or persisting addresses."""
+    if isinstance(value, torch.Tensor):
+        return ("tensor",)
+    if value is None or type(value) in (str, bool, int, float, complex):
+        return repr(value)
+    if isinstance(value, (tuple, list)):
+        return tuple(_constant_slot(item) for item in value)
+    if isinstance(value, (torch.dtype, torch.device, torch.memory_format, torch.layout)):
+        return str(value)
+    # Runtime capabilities (generators, streams, custom objects) have no
+    # portable equality relation and must not enter a CSE key.
+    raise TypeError
+
+
 def _record_options(target: Any, call: Packet, node_attrs: dict[str, Any]) -> None:
     # ATen's schema supplies the *dispatched* overload's names. Preserve
     # explicit scalars and dimensions; materializing symbolic tensors or
@@ -128,16 +143,25 @@ def _record_options(target: Any, call: Packet, node_attrs: dict[str, Any]) -> No
         return
     node_attrs["overload_name"] = str(target)
     roles: list[str] = []
+    slots: list[tuple[str, Any]] = []
+    portable: bool = True
     for i, (key, default) in enumerate(formals):
         value: Any = (
             call.args[i] if i < len(call.args) else call.kwargs.get(key, default)
         )
+        if i < len(call.args) or key in call.kwargs:
+            try:
+                slots.append((key, _constant_slot(value)))
+            except TypeError:
+                portable = False
         if type(value) in (str, bool, int, float):
             node_attrs.setdefault(key, value)
         elif isinstance(value, (tuple, list)) and all(type(v) is int for v in value):
             node_attrs.setdefault(key, tuple(value))
         elif i < len(call.args) and isinstance(value, torch.Tensor):
             roles.append(key)
+    if portable:
+        node_attrs["canonical_call"] = (str(target), tuple(slots))
     roles.extend(
         key for key, value in call.kwargs.items() if isinstance(value, torch.Tensor)
     )
@@ -285,7 +309,7 @@ def annotate(
     if short in ("_fft_r2c", "_fft_c2r", "_fft_c2c") and in_tensors:
         dim_raw = kwargs.get("dim", args[1] if len(args) > 1 else (-1,))
         if isinstance(dim_raw, int):
-            f_dims = (int(dim_raw),)
+            f_dims: tuple[int, ...] = (int(dim_raw),)
         elif isinstance(dim_raw, (tuple, list)):
             f_dims = tuple(int(d) for d in dim_raw)
         else:

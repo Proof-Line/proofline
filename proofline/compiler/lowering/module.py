@@ -9,17 +9,18 @@ from typing import Any
 from proofline.compiler.lowering.expressions import _emit_cuda_graph_runner
 from proofline.compiler.lowering.patterns import _format_py_literal
 from proofline.compiler.lowering.types import _safe_ident
-from proofline.hardware.devices import GPU
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     """Render a valid Python expression reproducing a single FX `unfused_fallback` node."""
+    if hasattr(node, "render"):
+        return node.render(var_map)
     import torch
-    import torch.fx as fx
     import torch.nn.functional as F
 
     def _fmt(obj: Any) -> str:
-        if isinstance(obj, fx.Node):
+        if hasattr(obj, "all_input_nodes"):
             return var_map[obj]
         if isinstance(obj, tuple):
             if len(obj) == 1:
@@ -84,16 +85,13 @@ def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
 
 
 def _emit_combined_module(
-    gm: Any,
+    all_nodes: Sequence[Any],
     groups: Sequence[Mapping[str, Any]],
     emitted: Sequence[Mapping[str, Any]],
-    dev: GPU,
+    cap: ConstraintIR,
     dtype: str,
-    summary: Mapping[str, Any],
+    summary: Mapping[str, Any] | None,
 ) -> str:
-    import torch.fx as fx
-
-    all_nodes = list(gm.graph.nodes)
     placeholders = [n for n in all_nodes if n.op == "placeholder"]
     get_attrs = [n for n in all_nodes if n.op == "get_attr"]
     out_fx = next((n for n in all_nodes if n.op == "output"), None)
@@ -105,9 +103,10 @@ def _emit_combined_module(
         var_map[ph] = vn
         arg_names.append(vn)
 
+    description: str = "Execute the linked tensor program." if summary is None else "Execute the full FX module through Proofline fused Triton kernels + preserved fallbacks."
     orchestrator_lines: list[str] = [
-        f"def run_fused_module(model: torch.nn.Module, {', '.join(arg_names)}):" if arg_names else "def run_fused_module(model: torch.nn.Module):",
-        '    """Execute the full FX module through Proofline fused Triton kernels + preserved fallbacks."""',
+        f"def run_fused_module(model: torch.nn.Module | Mapping, {', '.join(arg_names)}):" if arg_names else "def run_fused_module(model: torch.nn.Module | Mapping):",
+        f'    """{description}"""',
     ]
     for ga in get_attrs:
         vn = _safe_ident(ga.name, prefix="attr_")
@@ -135,7 +134,15 @@ def _emit_combined_module(
                 call_args.append(var_map[en])
             out_v = _safe_ident(g["out_node"].name, prefix="v_")
             var_map[g["out_node"]] = out_v
-            orchestrator_lines.append(f"    {out_v} = {em['launcher_name']}({', '.join(call_args)})")
+            orchestrator_lines.append(
+                f"    {out_v} = {em['launcher_name']}({', '.join(call_args)}, _defer=True)"
+            )
+            orchestrator_lines.append(f"    if {out_v} is None:")
+            for operation in g["nodes"]:
+                result: str = _safe_ident(operation.name, prefix="v_")
+                fallback: str = _emit_fx_expr_for_node(operation, var_map)
+                var_map[operation] = result
+                orchestrator_lines.append(f"        {result} = {fallback}")
 
         elif pat == "fused_rowwise_reduction":
             kernel_sections.append(em["kernel_and_launcher_code"])
@@ -184,7 +191,7 @@ def _emit_combined_module(
             orchestrator_lines.append(f"    {ov} = {expr}  # unfused_fallback")
 
     def _fmt_out(obj: Any) -> str:
-        if isinstance(obj, fx.Node):
+        if hasattr(obj, "all_input_nodes"):
             return var_map[obj]
         if isinstance(obj, tuple):
             if len(obj) == 1:
@@ -201,20 +208,28 @@ def _emit_combined_module(
     else:
         orchestrator_lines.append("    return None")
 
-    header = (
-        f'"""Proofline FX->Triton Stitched Module | gpu={dev.name} ({dev.arch}) | dtype={dtype} | '
-        f'kernels={summary["unfused_kernels"]}->{summary["fused_kernels"]} ({summary["launch_reduction_x"]:.2f}x) | '
-        f'HBM={summary["unfused_hbm_mb"]:.4f}->{summary["fused_hbm_mb"]:.4f} MB ({summary["hbm_reduction_x"]:.2f}x)."""\n'
+    imports: str = (
         "from __future__ import annotations\n\n"
+        "from collections.abc import Mapping\n"
         "import torch\n"
         "import torch.nn.functional as F\n"
-        "import triton\n"
-        "import triton.language as tl\n\n"
-        "def _get_attr(mod: torch.nn.Module, target: str):\n"
+        "def _get_attr(mod: torch.nn.Module | Mapping, target: str):\n"
+        "    if isinstance(mod, Mapping):\n"
+        "        return mod[target]\n"
         "    obj = mod\n"
         "    for atom in target.split('.'):\n"
         "        obj = getattr(obj, atom)\n"
         "    return obj\n\n"
+    )
+    body: str = "\n".join(orchestrator_lines) + "\n"
+    if summary is None:
+        return imports + body
+    header = (
+        f'"""Proofline FX->Triton Stitched Module | gpu={cap.profile.name} ({cap.arch}) | dtype={dtype} | '
+        f'kernels={summary["unfused_kernels"]}->{summary["fused_kernels"]} ({summary["launch_reduction_x"]:.2f}x) | '
+        f'HBM={summary["unfused_hbm_mb"]:.4f}->{summary["fused_hbm_mb"]:.4f} MB ({summary["hbm_reduction_x"]:.2f}x)."""\n'
+        + imports
+        + "import triton\nimport triton.language as tl\n\n"
         + _emit_cuda_graph_runner("FusedModuleGraphRunner")
         + "\n"
     )
@@ -222,4 +237,4 @@ def _emit_combined_module(
         "\ndef build_cuda_graph_runner(model: torch.nn.Module, warmup: int = 3) -> FusedModuleGraphRunner:\n"
         "    return FusedModuleGraphRunner(lambda *xs: run_fused_module(model, *xs), warmup=warmup)\n"
     )
-    return header + "\n".join(kernel_sections) + "\n" + "\n".join(orchestrator_lines) + "\n" + builder
+    return header + "\n".join(kernel_sections) + "\n" + body + builder

@@ -13,7 +13,6 @@ Enumerates mathematically exact, semantics-preserving algebraic rewrites on a Co
 
 from __future__ import annotations
 
-import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -21,12 +20,15 @@ from proofline._compat import publish_records
 from proofline._native import alternatives, compiler
 from proofline._native.compiler import ChainPlan as ChainPlan  # noqa: PLC0414
 from proofline._utils import strict_int
+from proofline.compiler.canonical_passes import activation_width
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.l1_contracts import EquivalenceContract
 from proofline.graph.phase import Phase
 from proofline.graph.trace import require_complete_dag
-from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
 
 
 @dataclass(frozen=True)
@@ -189,12 +191,23 @@ def _render(
 
 def enumerate_rewrite_candidates(
     dag: ComputeDAG,
-    device: GPU,
+    device: GPU | ConstraintIR | str,
     phase: str = "fwd",
     *,
     rewrite_policy: str | None = None,
 ) -> list[RewriteGroup]:
     """Enumerate all exact algebraic equivalence rewrite groups on a stage-fused ComputeDAG."""
+    with physical(device, num_gpus=1) as bound:
+        return _enumerate_rewrite_candidates(dag, bound.gpu, phase, rewrite_policy=rewrite_policy)
+
+
+def _enumerate_rewrite_candidates(
+    dag: ComputeDAG,
+    device: GPU,
+    phase: str = "fwd",
+    *,
+    rewrite_policy: str | None = None,
+) -> list[RewriteGroup]:
     from proofline._native.region import Region
     from proofline.hardware.microarch import fuse_stage_dag
     from proofline.semantics import capture_dag, capture_nodes
@@ -203,7 +216,7 @@ def enumerate_rewrite_candidates(
     policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
     phase_id: Phase = Phase.parse(phase)
     fused: ComputeDAG = fuse_stage_dag(dag)
-    b_elem: int = int(max(1, math.ceil(dtype_bytes(fused.dtype))))
+    b_elem: float = activation_width(fused)
     # Older serialized stage graphs retained *raw* exit IDs after contraction.
     # Their per-stage attributes remain usable, unlike those stale identifiers.
     region: Region = (
@@ -247,7 +260,7 @@ def _exact_chain_backward_flops(
 def _detect_frozen_lora_groups(
     fused: ComputeDAG,
     claimed_ids: set[int],
-    b_elem: int,
+    b_elem: float,
     contract: EquivalenceContract,
 ) -> list[RewriteGroup]:
     """Detect PR #10 frozen LoRA / residual-adapter sites: base(x) + s * up(down(x))."""
@@ -350,7 +363,7 @@ def _detect_frozen_lora_groups(
 
 def _detect_decode_kv_groups(
     fused: ComputeDAG,
-    b_elem: int,
+    b_elem: float,
     contract: EquivalenceContract,
 ) -> list[RewriteGroup]:
     """Model PR #10 autoregressive KV-cache prefix reuse over `decode_steps = T_gen > 1`."""
@@ -421,13 +434,25 @@ def _detect_decode_kv_groups(
 
 def enumerate_equivalence_candidates(
     dag: ComputeDAG,
-    device: GPU,
+    device: GPU | ConstraintIR | str,
     contract: EquivalenceContract,
     phase: str = "fwd",
     *,
     rewrite_policy: str | None = None,
 ) -> list[RewriteGroup]:
     """Enumerate pairwise-disjoint equivalence rewrite groups valid under `contract`."""
+    with physical(device, num_gpus=1) as bound:
+        return _enumerate_equivalence_candidates(dag, bound.gpu, contract, phase, rewrite_policy=rewrite_policy)
+
+
+def _enumerate_equivalence_candidates(
+    dag: ComputeDAG,
+    device: GPU,
+    contract: EquivalenceContract,
+    phase: str = "fwd",
+    *,
+    rewrite_policy: str | None = None,
+) -> list[RewriteGroup]:
     from proofline.hardware.microarch import fuse_stage_dag
 
     require_complete_dag(dag)
@@ -435,10 +460,10 @@ def enumerate_equivalence_candidates(
         return []
     fused: ComputeDAG = fuse_stage_dag(dag)
     phase_id: Phase = Phase.parse(phase)
-    b_elem: int = int(max(1, math.ceil(dtype_bytes(fused.dtype))))
+    b_elem: float = activation_width(fused)
     nodes_by_id: dict[int, OpNode] = {n.id: n for n in fused.nodes}
 
-    raw_groups = enumerate_rewrite_candidates(fused, device, phase=phase, rewrite_policy=rewrite_policy)
+    raw_groups = _enumerate_rewrite_candidates(fused, device, phase=phase, rewrite_policy=rewrite_policy)
     filtered: list[RewriteGroup] = []
     claimed: set[int] = set()
 

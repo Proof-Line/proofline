@@ -11,7 +11,9 @@ from typing import Any
 
 from proofline.evidence.inductor.extraction import Definitions, collect_definitions
 from proofline.evidence.inductor.inspection import inspect_definitions
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.evidence.targets import artifact_device
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 
 from .cache_validation import (
     _derive_cache_variant_spill_status,
@@ -37,12 +39,30 @@ from .variants import VariantIndex
 def inspect_inductor_cache(
     cache_dir: str | Path,
     *,
-    device: GPU | str | None = None,
+    device: GPU | str | ConstraintIR | None = None,
     max_ptx_audits: int | None = None,
     max_cubin_disassemblies: int | None = None,
     disassemble_cubin: bool = False,
 ) -> dict[str, Any]:
     """Scan a TorchInductor debug dir / `.triton/cache` tree with strict compilation-identity & provenance isolation."""
+    with artifact_device(device) as gpu:
+        return _inspect_inductor_cache(
+            cache_dir,
+            device=gpu,
+            max_ptx_audits=max_ptx_audits,
+            max_cubin_disassemblies=max_cubin_disassemblies,
+            disassemble_cubin=disassemble_cubin,
+        )
+
+
+def _inspect_inductor_cache(
+    cache_dir: str | Path,
+    *,
+    device: GPU | None = None,
+    max_ptx_audits: int | None = None,
+    max_cubin_disassemblies: int | None = None,
+    disassemble_cubin: bool = False,
+) -> dict[str, Any]:
     budget: ScanBudget = scan_budget()
     if max_ptx_audits is None:
         max_ptx_audits = budget.max_ptx_audits
@@ -59,10 +79,7 @@ def inspect_inductor_cache(
         raise FileNotFoundError(f"Inductor / Triton cache directory not found: {root}")
     root_resolved = root.resolve()
 
-    if isinstance(device, str):
-        dev_obj, _ = parse_device_spec(device)
-    else:
-        dev_obj = device
+    dev_obj: GPU | None = device
 
     from proofline.evidence.ptx_perf import (
         audit_ptx_performance,

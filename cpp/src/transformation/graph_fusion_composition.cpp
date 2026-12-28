@@ -2,10 +2,13 @@
 
 #include "invocation_price.hpp"
 #include "projection_cost.hpp"
+#include "proofline/kernels/codegen.hpp"
 #include "proofline/semantics/projection.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
+#include <sstream>
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
@@ -17,29 +20,63 @@ using semantics::Term;
 using Ids = std::vector<Id>;
 
 std::optional<machine::ProjectionCost>
-projection_cost(const Pricing& pricing, const Options& options, const ProjectionPack& pack) {
+projection_cost(
+    const Terms& terms,
+    const Pricing& pricing,
+    const Options& options,
+    const ProjectionPack& pack
+) {
     const auto input = machine::projection_matrix(pricing.type(pack.input));
     if (!input)
         return {};
     std::vector<std::size_t> widths;
     widths.reserve(pack.projections.size());
+    std::vector<unsigned char> biased;
     for (const Id id : pack.projections) {
         const auto output = machine::projection_matrix(pricing.type(id));
         if (!output || input->rows != output->rows)
             return {};
         widths.push_back(output->cols);
+        const auto projection = semantics::projection(*terms.at(id), terms);
+        biased.push_back(projection ? projection->bias.has_value() : pack.bias);
     }
     const auto& target = options.target ? *options.target : machine::nominal(options.dtype);
-    return machine::price_projections(target, input->rows, input->cols, widths, pack.bias);
+    return machine::price_projections(
+        target,
+        input->rows,
+        input->cols,
+        widths,
+        pack.bias,
+        {},
+        false,
+        options.dtype,
+        biased
+    );
 }
 
 // A packed projection's output has one allocation. It is present while
 // the producer writes it and while the tile reads it. Both individual
 // prices exclude the interface tensor; account for this edge once.
 std::optional<Cost>
-packed_tile(const machine::ProjectionCost& producers, const std::optional<Cost>& tile) {
+packed_tile(
+    const machine::ProjectionCost& producers,
+    const std::optional<Cost>& tile,
+    const Candidate& candidate
+) {
     if (!tile || !tile->work)
         return {};
+    if (candidate.strategy == Strategy::PackLibraryGemm) {
+        // The gate overlaps its one-channel output with the packed input.
+        // Once it returns, the framework product can reuse the released
+        // pack; its workspace and the gate's output are in the suffix peak.
+        Cost prefix = producers.packed;
+        if (prefix.peak_bytes) {
+            const double gate = producers.activation_bytes / candidate.pack->projections.size();
+            *prefix.peak_bytes = producers.activation_bytes
+                                 + std::max(*prefix.peak_bytes, prefix.retained_bytes + gate);
+        }
+        return machine::sequence(std::move(prefix), *tile);
+    }
     Cost composed = machine::sequence(producers.packed, *tile);
     if (composed.peak_bytes)
         *composed.peak_bytes += producers.activation_bytes;
@@ -48,13 +85,12 @@ packed_tile(const machine::ProjectionCost& producers, const std::optional<Cost>&
 
 // A batch extent may remain open even though every matrix is known.
 // Retained state is then exact; the workspace and execution time are not.
-std::optional<Cost>
-packed_state(
-    const Terms& terms,
-    const Pricing& pricing,
-    const Options& options,
-    const ProjectionPack& pack
-) {
+struct PackedElements {
+    double weights, columns;
+};
+
+std::optional<PackedElements>
+packed_elements(const Terms& terms, const Pricing& pricing, const ProjectionPack& pack) {
     double weights = 0., columns = 0.;
     for (const Id id : pack.projections) {
         const auto map = semantics::projection(*terms.at(id), terms);
@@ -66,17 +102,94 @@ packed_state(
         weights += double(matrix->rows) * matrix->cols;
         columns += map->transpose ? matrix->cols : matrix->rows;
     }
+    return PackedElements{weights, columns};
+}
+
+std::optional<Cost>
+packed_state(
+    const Terms& terms,
+    const Pricing& pricing,
+    const Options& options,
+    const ProjectionPack& pack
+) {
+    const auto elements = packed_elements(terms, pricing, pack);
+    if (!elements)
+        return {};
     const auto& target = options.target ? *options.target : machine::nominal(options.dtype);
     Cost state{.launches = 1};
-    machine::price_snapshot(state, target, weights);
+    machine::price_snapshot(state, target, elements->weights, options.dtype);
     if (pack.bias)
-        machine::price_snapshot(state, target, columns);
+        machine::price_snapshot(state, target, elements->columns, options.dtype);
     return state;
 }
 
 bool
 concrete(const std::optional<Cost>& cost) {
     return cost && (cost->work || cost->bytes);
+}
+
+// Check the allocation made by one invocation before combining visits:
+// several receivers can live on different devices. A generated launch
+// materializes each intermediate; a packed projection has a single live
+// output plus the snapshot. Library workspace estimates and user budgets
+// are separate from these mandatory bytes.
+void
+check_storage(
+    Candidate& candidate,
+    const Choice& choice,
+    const Terms& terms,
+    const Pricing& pricing,
+    double limit
+) {
+    if (!(limit > 0.)
+        || candidate.port_issue
+        || candidate.library_call
+        || candidate.launches.empty())
+        return;
+    // The catalog's element width prices traffic. A concrete kernel, however,
+    // allocates tensors of its ABI dtype even under a hypothetical rate model.
+    double retained = 0., temporary = 0.;
+    for (const Launch& launch : candidate.launches) {
+        const Kernel& kernel = launch.kernel;
+        if (kernel.implementation != Implementation::Generated)
+            return;
+        const auto width = kernels::emitted_element_bytes(kernel.effective_dtype(choice.dtype));
+        if (kernel.prepared_weight)
+            retained += pricing.allocation(*kernel.prepared_weight, width).value_or(0.);
+        // Tile, pipeline and fanout schedules each materialize at most one
+        // internal result. Include the edge even for a framework consumer.
+        const bool output = choice.outputs.empty()
+                                ? launch.root == choice.root
+                                : std::ranges::contains(choice.outputs, launch.root);
+        if (!output)
+            temporary = std::max(temporary, pricing.allocation(launch.root, width).value_or(0.));
+    }
+    if (candidate.pack) {
+        const auto elements = packed_elements(terms, pricing, *candidate.pack);
+        if (elements) {
+            const auto width = kernels::emitted_element_bytes(
+                candidate.launches.front().kernel.effective_dtype(choice.dtype)
+            );
+            retained +=
+                width * (elements->weights + (candidate.pack->bias ? elements->columns : 0.));
+            if (const auto input = machine::projection_matrix(pricing.type(candidate.pack->input)))
+                temporary += width * elements->columns * input->rows;
+        }
+    }
+    const double bytes = retained + temporary;
+    if (bytes <= limit)
+        return;
+    std::ostringstream reason;
+    reason
+        << std::fixed
+        << std::setprecision(0)
+        << "device allocation requires "
+        << bytes
+        << " bytes; usable device memory is "
+        << limit
+        << " bytes";
+    candidate.port_issue =
+        PortIssue{candidate.launches.front().root, PortIssue::Kind::Resource, reason.str()};
 }
 
 // Partial pricing of a workload is unusable as a mean. Keep the symbolic
@@ -110,6 +223,17 @@ by_invocation(
     Choice& choice,
     const ProjectionPack* pack
 ) {
+    double limit = 0.;
+    if (options.target && options.target->constraints) {
+        const auto& profile = options.target->constraints->profile();
+        if (!profile.device().unified_memory)
+            limit = profile.usable_vram_bytes();
+    }
+    if (limit > 0.) {
+        const Pricing local(terms, options);
+        for (Candidate& candidate : choice.alternatives)
+            check_storage(candidate, choice, terms, local, limit);
+    }
     if (options.visits.empty())
         return;
     if (std::ranges::any_of(choice.alternatives, [](const Candidate& candidate) {
@@ -144,9 +268,12 @@ by_invocation(
             continue;
         bound.specialize(visit);
         reference.add(pricing.original(choice.members), visit);
-        const auto producers = pack ? projection_cost(pricing, options, *pack) : std::nullopt;
+        const auto producers =
+            pack ? projection_cost(terms, pricing, options, *pack) : std::nullopt;
         for (std::size_t i = 0; i < alternatives.size(); ++i) {
-            const Candidate& candidate = choice.alternatives[i];
+            Candidate& candidate = choice.alternatives[i];
+            if (candidate.port_issue)
+                continue;
             // A single multi-output launch charges each visible write. A
             // multi-launch schedule accounts for its own intermediate edges.
             const bool multi = choice.outputs.size() > 1
@@ -155,7 +282,8 @@ by_invocation(
             auto quote = multi ? pricing.emitted(candidate.launches.front(), choice.outputs)
                                : pricing.mixed(candidate);
             if (candidate.pack)
-                quote = producers ? packed_tile(*producers, quote) : std::nullopt;
+                quote = producers ? packed_tile(*producers, quote, candidate) : std::nullopt;
+            check_storage(candidate, choice, terms, pricing, limit);
             alternatives[i].add(quote, visit);
         }
     }
@@ -182,13 +310,15 @@ price_projection_pack(
     Choice& choice
 ) {
     const Pricing pricing(terms, options);
-    const auto producers = projection_cost(pricing, options, pack);
+    const auto producers = projection_cost(terms, pricing, options, pack);
     const auto state = producers ? std::nullopt : packed_state(terms, pricing, options, pack);
     choice.original = pricing.original(choice.members);
     for (Candidate& candidate : choice.alternatives) {
+        if (candidate.port_issue)
+            continue;
         if (candidate.pack) {
             if (producers)
-                candidate.cost = packed_tile(*producers, candidate.cost);
+                candidate.cost = packed_tile(*producers, candidate.cost, candidate);
             else if (state && candidate.cost) {
                 const Cost& tile = *candidate.cost;
                 candidate.cost = Cost{
@@ -241,6 +371,10 @@ BindingStorage::peaks(const Choice& choice, const Options& options) const {
             auto temporary = cost ? cost->peak_bytes : std::nullopt;
             if (temporary)
                 *temporary += candidate.cost->retained_bytes - cost->retained_bytes;
+            // A packed activation is internal to the outlined invocation.
+            // Source locals can extend its output, not shorten its peak.
+            if (candidate.pack && temporary && candidate.cost->peak_bytes)
+                temporary = std::max(*temporary, *candidate.cost->peak_bytes);
             peaks.alternatives.push_back(temporary);
         }
         return peaks;

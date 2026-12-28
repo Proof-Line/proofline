@@ -428,15 +428,17 @@ install(
 ) {
     const std::string key =
         std::string(strategy) + "_" + to_string(anchor.begin) + "_" + to_string(launch.root);
-    auto site = packed ? emit_packed_site(context, anchor.file, launch.kernel, key, *launch.prelude)
-                       : emit_site(
-                             context,
-                             anchor.file,
-                             launch.kernel,
-                             key,
-                             launch.prelude ? &*launch.prelude : nullptr
-                         );
+    auto site = packed && launch.prelude
+                    ? emit_packed_site(context, anchor.file, launch.kernel, key, *launch.prelude)
+                    : emit_site(
+                          context,
+                          anchor.file,
+                          launch.kernel,
+                          key,
+                          launch.prelude ? &*launch.prelude : nullptr
+                      );
     if (site) {
+        site->packed = packed;
         site->span = anchor;
         site->result = launch.root;
         site->choice_id = choice.id;
@@ -852,7 +854,7 @@ Binding::place(
             );
         arguments(computation, site, bound, request.receivers);
         if (pack)
-            return packed_expression(*this, request, bound, result, choice.members);
+            return packed_expression(*this, request, bound, result, request.members);
         if (!observe_receivers(*this, request, bound, result, site.kernel.members))
             return {};
         if (!bound.deferred.empty()) {

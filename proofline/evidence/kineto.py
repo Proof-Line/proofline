@@ -14,9 +14,14 @@ from typing import Any, TypeAlias
 EventFields: TypeAlias = tuple[Any, Any, Any, Any, Any, Any]
 
 
-def _standard_events(data: bytes) -> Iterator[EventFields]:
-    raw: Any = json.loads(data.decode("utf-8"))
+def _standard_events(data: bytes, metadata: dict[str, Any] | None = None) -> Iterator[EventFields]:
+    return inline_events(json.loads(data.decode("utf-8")), metadata)
+
+
+def inline_events(raw: Any, metadata: dict[str, Any] | None = None) -> Iterator[EventFields]:
     if isinstance(raw, dict):
+        if metadata is not None and "proofline" in raw:
+            metadata["proofline"] = raw["proofline"]
         events: Any = raw.get("traceEvents", [])
     elif isinstance(raw, list):
         events = raw
@@ -41,7 +46,7 @@ def _standard_events(data: bytes) -> Iterator[EventFields]:
 
 
 def read_events(
-    path: str | PathLike[str], *, projection_min_bytes: int
+    path: str | PathLike[str], *, projection_min_bytes: int, metadata: dict[str, Any] | None = None
 ) -> Iterator[EventFields]:
     with Path(path).open("rb") as stream:
         if stream.peek(2).startswith(b"\x1f\x8b"):
@@ -52,7 +57,7 @@ def read_events(
     # Cold decoder import can dominate a short snapshot; large traces benefit
     # from skipping the Python object graph for unneeded arguments and stacks.
     if len(data) < projection_min_bytes:
-        return _standard_events(data)
+        return _standard_events(data, metadata)
     try:
         from ._projection import DecodeError, project
     except ModuleNotFoundError as exc:
@@ -60,9 +65,9 @@ def read_events(
             raise
     else:
         try:
-            return project(data)
+            return project(data, metadata)
         except DecodeError:
             # Some exporters add unrelated non-object events or unstructured
             # arguments. The compatibility reader handles these records individually.
             pass
-    return _standard_events(data)
+    return _standard_events(data, metadata)

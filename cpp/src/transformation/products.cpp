@@ -5,6 +5,7 @@
 #include "machine_chain.hpp"
 #include "product_order.hpp"
 #include "product_price.hpp"
+#include "projection_cost.hpp"
 #include "proofline/transformation/deployment_analysis.hpp"
 #include "tensor_projection.hpp"
 
@@ -165,12 +166,17 @@ quote(const machine::Decision& decision, std::size_t index, const machine::Targe
 }
 
 Quote
-quote(const tensor_ir::Function& body, const tensor_ir::Edit& edit, const machine::Target* target) {
+quote(const tensor_ir::Function& body, const tensor_ir::Edit& edit, const deploy::Analysis& query) {
     const auto key = body.symbol + ":" + std::to_string(edit.before.front());
-    for (const auto& decision : body.decisions)
-        if (decision.selected && (decision.site == key || decision.site.starts_with(key + "@")))
-            return quote(decision, decision.selected, target);
-    return Saving{edit.original_work, edit.replacement_work}.result(target);
+    for (const auto& decision : body.decisions) {
+        if (!decision.selected || !(decision.site == key || decision.site.starts_with(key + "@")))
+            continue;
+        // A latency estimate remains visible in the study, but must not veto
+        // a work-based choice when it reaches the source portfolio.
+        if (decision.requested || !machine::prefer_work(query.chain_objective(), query.target))
+            return quote(decision, decision.selected, query.target);
+    }
+    return Saving{edit.original_work, edit.replacement_work}.result(query.target);
 }
 
 namespace {
@@ -341,13 +347,28 @@ resolve(
     // Equal signatures use one interval solve, even if they arise on
     // different edges. Every visit (including source-order hits) counts
     // towards the time and peak of the published selector.
+    std::vector<double> widths;
+    double activation_bytes{};
+    if (target) {
+        const auto layout = machine::storage(*target, analysis.settings.dtype);
+        activation_bytes = layout.activations;
+        if (layout.activations != layout.weights) {
+            for (const auto id : order.inputs)
+                widths.push_back(
+                    machine::stored_parameter(terms, id) ? layout.weights : layout.activations
+                );
+        }
+    }
     for (const auto& [signature, visits] : workload) {
         std::vector<machine::Decision> decisions;
         const auto priced = machine::price_linked_chain(
             {target, fn.symbol, decisions},
             analysis.policy,
             order,
-            signature
+            signature,
+            widths,
+            activation_bytes,
+            analysis.chain_objective()
         );
         if (priced.verdict.apply)
             hits[priced.candidate.steps].push_back(signature);
@@ -356,7 +377,9 @@ resolve(
         saving.before += priced.original_work * visits;
         saving.after +=
             (priced.verdict.apply ? priced.candidate.work : priced.original_work) * visits;
-        if (!decisions.empty())
+        if (!decisions.empty()
+            && (decisions.front().requested
+                || !machine::prefer_work(analysis.chain_objective(), target)))
             saving.observe(decisions.front(), decisions.front().selected, visits);
         else
             saving.saved_us.reset();
@@ -383,9 +406,15 @@ resolve(
         open = unresolved || dispatch == Dispatch::Adaptive;
         return {};
     }
-    if (dispatch != Dispatch::Adaptive && hits.empty()) {
-        auto predicate =
-            machine::chain_predicate(target, result.site, analysis.policy, rotation->left);
+    if (machine::prefer_work(analysis.chain_objective(), target)
+        || (dispatch != Dispatch::Adaptive && hits.empty())) {
+        auto predicate = machine::chain_predicate(
+            target,
+            result.site,
+            analysis.policy,
+            rotation->left,
+            analysis.chain_objective()
+        );
         if (predicate) {
             if (predicate->fallback == Rule::Original
                 && std::ranges::none_of(predicate->overrides, [](const auto& row) {

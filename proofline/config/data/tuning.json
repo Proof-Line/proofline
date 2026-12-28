@@ -1,12 +1,12 @@
 {
   "default": {
-    "register_cliffs": [255, 168, 128, 96, 80, 64, 48, 32],
-    "tiles": [32, 64, 128, 256],
-    "attention_tiles": [32, 64, 128],
-    "stages": [1, 2, 3, 4, 5],
+    "register_cliffs": "derive",
+    "tiles": "derive",
+    "attention_tiles": "derive",
+    "stages": "derive",
     "autotune_limit": 6,
-    "split_k": [1, 2, 4, 8],
-    "warps": [2, 4, 8, 16],
+    "split_k": "derive",
+    "warps": "derive",
     "regularization": 0.02,
     "factor_bounds": [0.0, 10.0],
     "max_iterations": 50,
@@ -30,9 +30,9 @@
     "register_overhead": 28,
     "wave_efficiency_floor": 0.35,
     "pipeline_penalties": [0.12, 0.04],
-    "fx_group_m": 8,
-    "fx_tile": [64, 64, 32],
-    "fx_warps": 4,
-    "fx_stages": 3
+    "fx_group_m": "derive",
+    "fx_tile": "derive",
+    "fx_warps": "derive",
+    "fx_stages": "derive"
   }
 }

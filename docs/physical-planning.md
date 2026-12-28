@@ -4,6 +4,44 @@ Source compiler, 2026-12-26. This describes the native `proofline source`
 path. [Live model export](source-export.md) and [FX editing](compiler.md)
 have their own input and publication contracts.
 
+## What makes a plan physical?
+
+In the [two-IR design](architecture.md#model-environment-and-query), a
+physical plan is an answer derived from the model and the environment.
+For example, the model fixes which outputs must survive fusion. The target
+supplies a per-block memory limit. A proposed kernel supplies a footprint.
+The planner checks them together, then compares eligible alternatives under
+the requested objective. A source edit additionally needs a valid binding
+to the original invocation. With only structural facts, report work and
+traffic savings and leave target-specific timing open.
+
+The [retargeting walkthrough](constraint-ir.md) follows the two saved
+inputs to the actual launch. It changes one per-block limit and examines
+the Triton pipeline depth, estimated panel storage and adjustment reason.
+
+### Storage quotes and executable panels
+
+Read `optimization.target.weight_storage_bytes` and
+`optimization.target.activation_bytes` for the two logical widths. The older
+`element_bytes` field still displays the weight width rounded up to a whole
+byte. An explicit `profile.element_bytes` overrides both widths for a
+uniform-transfer scenario. Index and predicate tensors keep their own widths.
+
+For a 32 × 128 activation and a 128 × 256 learned matrix, a fused product
+and ReLU move at least `(32*128 + 32*256)*4 + 128*256*0.75 = 73,728`
+bytes when activations cost four bytes and weights cost three quarters
+of a byte. A second use reads the matrix again. A new matrix product
+materializes an activation, even if its inputs were both stored weights.
+A broadcast bias adds one vector read per invocation. When a product
+uses split-K, the final reduction owns the bias; partial sums remain dense.
+The [replay checks](../tests/source/test_operand_widths.py) compare
+fusion, reassociation and frozen affine projections with the resource solver.
+
+This price describes transfers. A generated kernel still stages the
+actual pointer types accepted by its runtime guard. The [allocation
+checks](../tests/source/test_physical_launch.py) enforce dense shared-memory
+limits even for a fractional transfer quote.
+
 ## What survives without a checkout?
 
 An application can retain the original definitions, query them on several
@@ -39,6 +77,7 @@ files it can restore missing declaration facts at the frontend boundary.
 | Question | Native owner | Inspect in a report |
 |---|---|---|
 | What does the framework observe? | [Semantic program](../cpp/include/proofline/semantics/semantic_program.hpp) and [linker](../cpp/include/proofline/semantics/linkage.hpp) | `program`, `linkage.calls`, `linkage.functions` |
+| Which physical rules apply? | [Constraint IR](../cpp/include/proofline/resources/constraints.hpp) and [target projection](../cpp/src/transformation/machine_plan.cpp) | `optimization.target`: `constraint_revision`, `limits`, effective rates and explicit overlays |
 | Which math, inputs, state and intermediate values are available? | [Computation](../cpp/include/proofline/semantics/computation.hpp) and [tensor SSA](../cpp/include/proofline/transformation/tensor_ir.hpp) | `optimization.functions[].blocks`, `computation`, `patterns` |
 | What can implement the same observable exits? | [Physical planner](../cpp/include/proofline/transformation/graph_fusion.hpp) | `gpu_choices`: IDs, members, exits, library steps, launches, estimates and decision |
 | What changes across operators, functions or requests? | [Workload plans](../cpp/include/proofline/transformation/deployment_analysis.hpp) | `optimization.{product,weight,row,decode,spatial,training}_choices` |
@@ -186,8 +225,11 @@ An unspecified placement can produce a portable, guarded implementation
 without importing a tensor framework or initializing a device.
 
 An ordinary framework call remains an implementation in its own right.
-The automatic policy compares it with a named library routine, hybrid
-library/generated schedules and completely generated cuts where available.
+The automatic policy is library-first. A target can change packing,
+fusion boundaries and the geometry of generated work while a matrix
+product remains a framework call. Estimates for fully generated cuts
+remain available to explicit queries. Paired observations can compare
+the alternatives at the same program boundary.
 Preserving the reduction, activation mode and intermediate precision
 comes before comparing implementations. For example, the
 [cuBLASLt GELU epilogue](https://docs.nvidia.com/cuda/cublas/index.html#cublasltepilogue-t)

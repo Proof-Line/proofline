@@ -16,6 +16,7 @@ from proofline.compiler.fusion.spatial import (
     _find_on_the_fly_recompute,
     _solve_2d_sram_tile,
 )
+from proofline.hardware.arch_specs import get_arch_capability
 
 if TYPE_CHECKING:
     from proofline.graph.ir import OpNode
@@ -64,7 +65,7 @@ def emit_forward(
         # Keep a split producer and its consumer in the same numerical study.
         nodes: list[OpNode] = [problem.by_id[oid] for oid in main.op_ids if oid in problem.by_id]
         _attach_contract_fp_bound(
-            main, dtype=problem.dtype, arch=str(problem.device.arch), knodes=nodes, merge=merge
+            main, dtype=problem.dtype, arch=get_arch_capability(problem.device), knodes=nodes, merge=merge
         )
         contracts.append(main)
         if merge is not None:
@@ -267,7 +268,7 @@ def emit_forward(
                 best_gs = gs.get("best_schedule")
                 if best_gs is not None:
                     cublas_regs = int(best_gs["est_regs_per_thread"])
-                    cublas_smem_kb = float(best_gs["staged_smem_kb"])
+                    cublas_smem_kb = float(best_gs["shared_bytes"]) / 1024
                     cublas_occ_pct = float(best_gs["occupancy_pct"])
                     cublas_tile_cfg.update(
                         {
@@ -279,6 +280,8 @@ def emit_forward(
                             "BLOCK_K": best_gs["BLOCK_K"],
                             "num_warps": best_gs["num_warps"],
                             "num_stages": best_gs["num_stages"],
+                            "shared_bytes": best_gs["shared_bytes"],
+                            "workspace_bytes": best_gs["workspace_bytes"],
                             "split_k": best_gs["split_k"],
                             "group_m": best_gs["group_m"],
                             "schedule_kind": best_gs["schedule_kind"],
@@ -372,8 +375,9 @@ def emit_forward(
         knotes: list[str] = []
         if tile_info["infeasible"]:
             knotes.append(
-                f"INFEASIBLE: minimum 2D tile requires {tile_info['est_smem_kb']:.1f} KB SMEM "
-                f"(limit {problem.device.smem_per_sm_kb:.1f} KB/SM, 0.0% occupancy)."
+                f"INFEASIBLE: tile demand {tile_info['est_smem_kb']:.1f} KiB SMEM, "
+                f"{tile_info['est_regs_per_thread']} regs/thread "
+                f"(query budget {problem.max_regs_per_thread}, 0.0% occupancy)."
             )
         if tile_info["halo_radius"] > 0 and g_kind == "triton_sram_2d_tile":
             knotes.append(
@@ -423,6 +427,9 @@ def emit_forward(
             "halo_radius": tile_info["halo_radius"],
             "halo_overhead_pct": tile_info["halo_compute_overhead_pct"],
         }
+        if "domain" in tile_info:
+            triton_tile_cfg["num_warps"] = tile_info["num_warps"]
+            triton_tile_cfg["domain"] = tile_info["domain"]
         triton_red_k = _extract_contract_reduction_len(knodes)
         if triton_red_k is not None:
             triton_tile_cfg["reduction_len"] = triton_red_k

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from typing import Any
 
 from .codegen import Guard, KernelSpec
 
@@ -9,6 +10,7 @@ class Scenario:
         weight: float = 1.0,
         reference_us: float | None = None,
         kernel_us: float | None = None,
+        output_columns: int = 0,
     ) -> None: ...
 
 class Variant:
@@ -22,6 +24,8 @@ class Variant:
     def warps(self) -> int: ...
 
 class Portfolio:
+    @property
+    def schedule(self) -> dict[str, Any] | None: ...
     @property
     def variants(self) -> list[Variant]: ...
     @property

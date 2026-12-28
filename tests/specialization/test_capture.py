@@ -55,7 +55,10 @@ def test_branch_local_multiple_tensor_ssa_and_fallback() -> None:
 
 
 def test_rms_residual_does_not_duplicate_shared_activation() -> None:
-    owner: nn.Module = nn.Module()
+    class Norm(nn.Module):
+        eps: float
+
+    owner: Norm = Norm()
     owner.weight = nn.Parameter(torch.ones(64))
     owner.eps = 1e-6
     source: str = dedent("""\
@@ -73,6 +76,27 @@ def test_rms_residual_does_not_duplicate_shared_activation() -> None:
     assert rms.kernel.bias and rms.kernel.epsilon == 1e-6
     assert "_scalar_member(self, 'eps', 1e-06)" in rms.guard
     assert rms.reference.count("x + y") == 0
+
+
+def test_product_shape_hints_use_logical_columns_without_running_branches() -> None:
+    model: nn.Module = nn.Module()
+    model.proj = nn.Linear(17, 91)
+    model.weight = nn.Parameter(torch.empty(17, 53))
+    source: str = dedent("""\
+        import torch
+        class Block:
+            def forward(self, x, y):
+                if x.ndim == 2:
+                    return self.proj(x)
+                if x.ndim == 3:
+                    return x @ self.weight
+                return x @ y.T
+    """)
+    sites: list[Site] = capture(
+        source, "Block", model, examples=(torch.empty(4, 17), torch.empty(31, 17))
+    )
+    assert [s.output_columns for s in sites] == [91, 53, 31]
+    assert all(s.shape_hint == (4, 17) for s in sites)
 
 
 @pytest.mark.parametrize(

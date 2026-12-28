@@ -6,8 +6,6 @@ import math
 import sys
 from typing import Any
 
-import torch
-
 from proofline._native import paired
 from proofline.experiments.measurement.contracts import (
     _FP32_REFERENCE_SCOPE,
@@ -306,7 +304,7 @@ def _validate_leaf_parity_record(
     return True, passed, "ok"
 
 
-def parity(bench_rep: Record, par: Record, run: Protocol, parsed_env_tdt: torch.dtype) -> Parity | Validation:
+def parity(bench_rep: Record, par: Record, run: Protocol, parsed_env_tdt: str) -> Parity | Validation:
     par_rtol: float = run.rtol
     par_atol: float = run.atol
     n_b: int = run.iterations
@@ -433,9 +431,9 @@ def parity(bench_rep: Record, par: Record, run: Protocol, parsed_env_tdt: torch.
     if not isinstance(f32, dict) or str(f32.get("status") or "") not in _VALID_FP32_STATUSES:
         return False, "UNMEASURED", "missing_or_invalid_fp32_reference_record"
     f32_stat = str(f32["status"])
-    if parsed_env_tdt == torch.float64:
+    if parsed_env_tdt == "torch.float64":
         allowed_f32_for_dt = frozenset({"SKIPPED_HIGHER_PRECISION_FP64", "INTERNAL_DOWNCAST_UNVERIFIED"})
-    elif parsed_env_tdt == torch.float32:
+    elif parsed_env_tdt == "torch.float32":
         allowed_f32_for_dt = frozenset(
             {"IDENTICAL_TO_SAME_DTYPE", "PASSED", "FAILED", "UNSUPPORTED", "INTERNAL_DOWNCAST_UNVERIFIED", "ERROR"}
         )

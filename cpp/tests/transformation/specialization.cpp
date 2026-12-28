@@ -88,6 +88,27 @@ main() {
     assert(large_fused.variants.empty() && !large_fused.reason.empty());
     assert(*large_fused.baseline_us > *bare_plan.baseline_us);
 
+    // The launcher sees a left-shape dispatch key, but the workload can
+    // price several output widths sharing that key. Keep all their weights.
+    const Scenario narrow{{128, 4096}, 3., {}, {}, 96};
+    const Scenario square{{128, 4096}, 1., {}, {}, 4096};
+    const auto price = [&](std::span<const Scenario> samples) {
+        return *plan_specializations(fused_gemm, samples, zero_overhead, &h100).front().baseline_us;
+    };
+    const double small = price({&narrow, 1});
+    const double large = price({&square, 1});
+    assert(large == *large_fused.baseline_us && small < large);
+    assert(std::abs(price(std::array{narrow, square}) - (3 * small + large) / 4) < 1.e-9);
+
+    const Scenario fits{{8, 16, 4096}, 1., 10., 2., 96};
+    const Scenario exceeds{{8, 16, 4096}, 1., 10., 2., 1048576};
+    const auto sample = fits.launch_sample(true);
+    assert(sample && sample->m == 128 && sample->n == 96 && sample->k == 4096);
+    assert(!exceeds.launch_sample(true) && exceeds.launch_sample(false));
+    const auto shared_key =
+        plan_specializations(fused_gemm, std::array{fits, exceeds}, zero_overhead, &h100).front();
+    assert(shared_key.baseline_us == 10. && shared_key.expected_us == 6.);
+
     // Small launch-bound GEMM + epilogue (where fusing removes a full 10us launch) IS accepted.
     const std::array small_gemm_shape{Scenario{{16, 64}, 1.}};
     const Portfolio small_fused =
@@ -133,6 +154,32 @@ main() {
     assert(dynamic_bare.variants.empty() && !dynamic_bare.reason.empty());
     const Portfolio dynamic_fused = plan_specializations(fused_gemm, {}, zero_overhead, &h100).front();
     assert(dynamic_fused.variants.empty() && !dynamic_fused.reason.empty());
+
+    // The full normalized suffix, not the last axis alone, determines
+    // whether each pass must read the residual inputs again. Compare the
+    // same work on two admissible Triton geometries, then replace the
+    // model with measured timings while preserving shape eligibility.
+    const machine::Target physical =
+        machine::launch_target(proofline::resources::builtin_constraints("h100"), "fp32");
+    KernelSpec layer{"layernorm", "triton", "fp32", "numerical", {"add"}, {}, {8, 1024}};
+    layer.data_inputs = 2;
+    layer.affine_inputs = 2;
+    layer.vector_buckets = {{proofline::kernels::Guard::max_elements, 8192, 8}};
+    KernelSpec streamed = layer;
+    streamed.vector_buckets = {{proofline::kernels::Guard::max_elements, 2048, 8}};
+    const std::array geometries{layer, streamed};
+    std::array rows{Scenario{{4096, 8, 1024}, 1., 10000.}};
+    const std::optional<LaunchSample> folded = rows.front().launch_sample(false, 2);
+    assert(folded && folded->m == 4096 && folded->k == 8192);
+    assert(!rows.front().launch_sample(false, 4));
+    const std::vector<Portfolio> modeled =
+        plan_fitted_specializations(geometries, rows, zero_overhead, physical);
+    assert(modeled[0].reason.empty() && modeled[1].reason.empty());
+    assert(*modeled[0].expected_us < *modeled[1].expected_us);
+    rows.front().kernel_us = 100.;
+    const std::vector<Portfolio> observed =
+        plan_fitted_specializations(geometries, rows, zero_overhead, physical);
+    assert(observed[0].expected_us == 100. && observed[1].expected_us == 100.);
 
     // Standalone RMSNorm and Softmax fuse multi-step reductions even when ops is empty.
     for (const char* family : {"rmsnorm", "softmax"}) {

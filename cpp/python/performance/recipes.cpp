@@ -1,5 +1,7 @@
 #include "proofline/performance/recipes.hpp"
+#include "performance/contraction.hpp"
 #include "proofline/performance/ordering.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -59,12 +61,7 @@ stage(
 }
 
 py::tuple
-instantiate(const OperatorRecipe& recipe, const RecipeInputs& inputs) {
-    RecipeGraph result;
-    {
-        py::gil_scoped_release release;
-        result = recipe.instantiate(inputs);
-    }
+export_graph(const RecipeGraph& result, bool descriptors) {
     py::list rows;
     for (const graph::Node& node : result.nodes) {
         const auto [stage_id, iteration] = result.origins[node.id];
@@ -73,27 +70,28 @@ instantiate(const OperatorRecipe& recipe, const RecipeInputs& inputs) {
         for (std::size_t i = 0; i < node.parents.size(); ++i)
             parents[i] = node.parents[i];
         // Cost fields follow the public OpNode positional constructor.
-        rows.append(
-            py::make_tuple(
-                stage_id,
-                iteration,
-                c.work,
-                c.dx,
-                c.dw,
-                c.traffic,
-                c.store_traffic,
-                c.remat_traffic,
-                c.tiled_traffic,
-                c.tiled_backward,
-                c.saved_bytes,
-                c.recompute_work,
-                c.steps,
-                c.gradient_steps,
-                parents,
-                c.gradient_input,
-                c.gradient_parameter
-            )
+        py::tuple row = py::make_tuple(
+            stage_id,
+            iteration,
+            c.work,
+            c.dx,
+            c.dw,
+            c.traffic,
+            c.store_traffic,
+            c.remat_traffic,
+            c.tiled_traffic,
+            c.tiled_backward,
+            c.saved_bytes,
+            c.recompute_work,
+            c.steps,
+            c.gradient_steps,
+            parents,
+            c.gradient_input,
+            c.gradient_parameter
         );
+        if (descriptors)
+            row = py::make_tuple(row, contraction_attributes(c.contraction));
+        rows.append(std::move(row));
     }
     const graph::Boundary& b = result.boundary;
     return py::make_tuple(result.variables, rows, b.inputs, b.parameters, b.outputs);
@@ -110,8 +108,34 @@ bind_recipes(py::module_& m) {
     py::class_<RecipeStage>(m, "Stage").def(py::init(&stage));
     py::class_<OperatorRecipe>(m, "OperatorRecipe")
         .def(py::init<std::string, std::vector<Assignment>, std::vector<RecipeStage>>())
+        .def(py::init<std::string, std::vector<Assignment>, std::vector<RecipeStage>, bool>())
         .def("variables", &OperatorRecipe::variables)
-        .def("instantiate", &instantiate);
+        .def(
+            "instantiate",
+            [](const OperatorRecipe& recipe, const RecipeInputs& inputs) {
+                RecipeGraph result;
+                {
+                    py::gil_scoped_release release;
+                    result = recipe.instantiate(inputs);
+                }
+                return export_graph(result, false);
+            }
+        )
+        .def(
+            "project",
+            [](const OperatorRecipe& recipe,
+               const resources::ConstraintIR& target,
+               std::string_view format,
+               double ratio,
+               Overrides overrides) {
+                RecipeGraph result;
+                {
+                    py::gil_scoped_release release;
+                    result = recipe.project(target, format, ratio, std::move(overrides));
+                }
+                return export_graph(result, true);
+            }
+        );
     py::class_<AttentionAccounting>(m, "AttentionAccounting")
         .def(
             py::init<

@@ -6,9 +6,11 @@ import re
 from pathlib import Path
 from typing import Any
 
-from proofline.evidence.ptx_policy import allowed_architectures, preferred_device
+from proofline.evidence.ptx_policy import allowed_architectures
+from proofline.evidence.targets import artifact_device, pinned_catalog_device
 from proofline.hardware.arch_specs import compute_sm_occupancy
-from proofline.hardware.devices import GPU, GPU_PRESETS
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 
 
 def _canon_ptx_arch(arch_str: str | None) -> str | None:
@@ -37,20 +39,15 @@ def _resolve_device_for_arch(arch_str: str | None) -> tuple[GPU | None, bool, bo
     if not arch_str or not str(arch_str).strip():
         return None, False, False
     raw = str(arch_str).strip().lower()
-    # Direct preset match first
-    for k in GPU_PRESETS:
-        if k.lower() == raw:
-            return GPU_PRESETS[k], True, raw.endswith("a")
-    norm = raw.replace("_", "")
-    has_a = norm.endswith("a") and norm in allowed_architectures()
-    base = norm[:-1] if has_a else norm
-    preset: str | None = preferred_device(norm)
-    if preset is not None and preset in GPU_PRESETS:
-        return GPU_PRESETS[preset], True, has_a
-    for g in GPU_PRESETS.values():
-        if g.arch.lower() == base:
-            return g, True, has_a
-    return None, False, has_a
+    from proofline.evidence.targets import architecture_device, catalog_device
+
+    norm: str = raw.replace("_", "")
+    if not re.fullmatch(r"sm[0-9]+[a-z]?", norm):
+        device: GPU | None = catalog_device(raw)
+        return device, device is not None, False
+    has_a: bool = norm.endswith("a") and norm in allowed_architectures()
+    device = architecture_device(norm[:-1] if has_a else norm)
+    return device, device is not None, has_a
 
 
 _PTXAS_FN_PROP_RE = re.compile(r"Function properties for\s+([^\s:]+)")
@@ -61,7 +58,7 @@ def parse_ptxas_log(
     *,
     threads_per_cta: int | None = None,
     dynamic_smem_bytes: int | None = None,
-    device: GPU | None = None,
+    device: GPU | str | ConstraintIR | None = None,
 ) -> dict[str, Any]:
     """Parse `ptxas --verbose` output into strictly nullable COMPILED/PARTIAL/UNPARSED/UNAVAILABLE records.
 
@@ -69,6 +66,22 @@ def parse_ptxas_log(
     (occupancy requires launch parameters `threads_per_cta` and `dynamic_smem_bytes` -> `DERIVED`
     when both are explicitly supplied, or `ESTIMATED` / `UNAVAILABLE` otherwise).
     """
+    with artifact_device(device) as gpu:
+        return _parse_ptxas_log(
+            log_text_or_path,
+            threads_per_cta=threads_per_cta,
+            dynamic_smem_bytes=dynamic_smem_bytes,
+            device=gpu,
+        )
+
+
+def _parse_ptxas_log(
+    log_text_or_path: str | Path,
+    *,
+    threads_per_cta: int | None = None,
+    dynamic_smem_bytes: int | None = None,
+    device: GPU | None = None,
+) -> dict[str, Any]:
     if isinstance(log_text_or_path, Path) or (
         isinstance(log_text_or_path, str) and "\n" not in log_text_or_path and os.path.exists(log_text_or_path)
     ):
@@ -117,9 +130,15 @@ def parse_ptxas_log(
             entry["has_register_spill"] = None
         entry["spill_reported"] = both_spill_known or any_positive_spill
 
-        # Resolve device strictly from log's own target_arch if present, else caller device
-        log_dev, log_arch_known, _ = _resolve_device_for_arch(entry.get("target_arch"))
-        occ_dev = log_dev if log_arch_known else device
+        # The ISA identifies compatibility, not the SKU's register/SMEM limits.
+        logged: str | None = _canon_ptx_arch(entry.get("target_arch"))
+        occ_dev: GPU | None = device
+        if logged and (
+            device is None or logged.removesuffix("a") != _canon_ptx_arch(device.arch)
+        ):
+            log_dev, known, _ = _resolve_device_for_arch(logged)
+            if known:
+                occ_dev = pinned_catalog_device(log_dev)
 
         missing_occ_params: list[str] = []
         if threads_per_cta is None:

@@ -1,6 +1,6 @@
 #pragma once
 #include <proofline/kernels/attention_search.hpp>
-#include <proofline/resources/profile.hpp>
+#include <proofline/resources/constraints.hpp>
 #include <string>
 
 namespace proofline::kernels {
@@ -15,10 +15,23 @@ struct AttentionProblem {
     std::size_t top_k;
     std::optional<AttentionCount> num_kv_heads, v_head_dim, mla_kv_lora_rank, paged_kv_block_size;
     std::optional<std::string> kv_dtype;
+    std::optional<double> max_workspace_bytes{};
 };
 
 [[nodiscard]] AttentionProblem builtin_attention_defaults();
 
 [[nodiscard]] AttentionSchedule
+builtin_attention(const resources::ConstraintIR& constraints, const AttentionProblem& problem);
+[[nodiscard]] AttentionSchedule
 builtin_attention(const resources::ResourceProfile& profile, const AttentionProblem& problem);
+[[nodiscard]] AttentionSchedule builtin_attention(
+    const resources::ConstraintIR& constraints,
+    const AttentionProblem& problem,
+    nongemm::AxisPolicy policy
+);
+[[nodiscard]] AttentionSchedule builtin_attention(
+    const resources::ResourceProfile& profile,
+    const AttentionProblem& problem,
+    nongemm::AxisPolicy policy
+);
 } // namespace proofline::kernels

@@ -56,7 +56,10 @@ def test_gemm_solver_and_analytical_dag() -> None:
     assert forward["T_abs_floor_us"] == pytest.approx(1.4183164179104477)
     assert training["T_abs_floor_us"] == pytest.approx(3.815315949060037)
 
-    schedule: dict[str, Any] = solve_gemm_schedule(4096, 11008, 4096, device=gpu)
+    # Replay the archived experiment independently of the current lowering.
+    schedule: dict[str, Any] = solve_gemm_schedule(
+        4096, 11008, 4096, device=gpu, policy="gemm_legacy"
+    )
     plan: dict[str, Any] = schedule["best_schedule"]
     assert schedule["n_feasible"] == 787
     assert plan["schedule_kind"] == "stream_k_persistent"

@@ -5,34 +5,40 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from proofline.compiler.lowering.partition import _node_fx_inputs
+from proofline.compiler.lowering.partition import KernelProgram, _node_fx_inputs
 from proofline.compiler.lowering.patterns import _node_tensor_meta
 from proofline.compiler.lowering.precision import _elem_bytes_for_role
 from proofline.compiler.lowering.types import _prod
-from proofline.hardware.devices import dtype_bytes
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _estimate_group_hbm_and_launches(
     group: Mapping[str, Any],
     prec: Mapping[str, Any],
+    constraints: ConstraintIR,
+    program: KernelProgram,
 ) -> tuple[float, float, int, int]:
     """Return `(unfused_bytes, fused_bytes, unfused_kernels, fused_kernels)` for one lowered group."""
     pat = group["pattern"]
-    act_b = _elem_bytes_for_role(prec, "act")
-    w_b = _elem_bytes_for_role(prec, "weight")
-    out_b = _elem_bytes_for_role(prec, "out")
-    fp8_out_b = float(dtype_bytes("fp8_block"))  # 1.03125 B/elem (1B FP8 + 4B/128 scale)
+    act_b = _elem_bytes_for_role(prec, "act", constraints)
+    w_b = _elem_bytes_for_role(prec, "weight", constraints)
+    out_b = _elem_bytes_for_role(prec, "out", constraints)
+    fp8_out_b = float(constraints.profile.storage_bytes("fp8_block"))  # 1.03125 B/elem (1B FP8 + 4B/128 scale)
 
     def _node_numel(n: Any) -> int:
         sh, _ = _node_tensor_meta(n)
         return _prod(sh) if sh is not None else 0
 
+    def width(consumer: Any, tensor: Any) -> float:
+        return program.operand_width(consumer, tensor, w_b, act_b)
+
+    seen_ext: set[Any]
     if pat == "fused_gemm_epilogue":
         g = group["gemm"]
         m, n, k = int(g["m"]), int(g["n"]), int(g["k"])
-        a_bytes = float(m * k) * act_b
-        w_bytes = float(k * n) * w_b
-        bias_bytes = float(n) * out_b if g["bias_kind"] is not None else 0.0
+        a_bytes = float(m * k) * width(g["node"], g["a_node"])
+        w_bytes = float(k * n) * width(g["node"], g["b_node"])
+        bias_bytes = float(n) * width(g["node"], g["bias_node"]) if g["bias_kind"] is not None else 0.0
         y_bytes = float(m * n) * out_b
         ep_steps = group["epilogue"]
         fp8_ep = bool(prec["fuse_fp8_epilogue"])
@@ -40,10 +46,10 @@ def _estimate_group_hbm_and_launches(
         # Unfused: base GEMM + each epilogue op + (separate FP8 quant pass if enabled)
         unfused_b = a_bytes + w_bytes + bias_bytes + y_bytes
         unfused_k = 1
-        seen_ext: set[Any] = set()
+        seen_ext = set()
         ext_unique_b = 0.0
         for st in ep_steps:
-            ext_b = float(_node_numel(st["ext_node"])) * out_b if st["ext_node"] is not None else 0.0
+            ext_b = float(_node_numel(st["ext_node"])) * width(st["node"], st["ext_node"]) if st["ext_node"] is not None else 0.0
             unfused_b += y_bytes + ext_b + y_bytes
             unfused_k += 1
             if st["ext_node"] is not None and st["ext_node"] not in seen_ext:
@@ -63,8 +69,8 @@ def _estimate_group_hbm_and_launches(
         rows, hidden = int(r["rows"]), int(r["hidden_dim"])
         row_elems = float(rows * hidden)
         x_bytes = row_elems * out_b
-        w_bytes = float(hidden) * out_b if r["weight_kind"] is not None else 0.0
-        b_bytes = float(hidden) * out_b if r["bias_kind"] is not None else 0.0
+        w_bytes = float(hidden) * width(r["out_node"], r["weight_node"]) if r["weight_kind"] is not None else 0.0
+        b_bytes = float(hidden) * width(r["out_node"], r["bias_node"]) if r["bias_kind"] is not None else 0.0
         has_res = group["residual_node"] is not None
         save_res = bool(group["save_residual"])
         ep_steps = group["epilogue"]
@@ -79,7 +85,7 @@ def _estimate_group_hbm_and_launches(
         if r["decomposed"]:
             # Decomposed RMSNorm executes each core FX op separately (pow/mul, mean, add, rsqrt, mul, optional mul w)
             for cn in r["core_nodes"]:
-                in_b = sum(float(_node_numel(inp)) * out_b for inp in _node_fx_inputs(cn))
+                in_b = sum(float(_node_numel(inp)) * width(cn, inp) for inp in _node_fx_inputs(cn))
                 o_b = float(_node_numel(cn)) * out_b
                 unfused_b += in_b + o_b
                 unfused_k += 1
@@ -87,10 +93,10 @@ def _estimate_group_hbm_and_launches(
             unfused_b += x_bytes + w_bytes + b_bytes + x_bytes
             unfused_k += 1
 
-        seen_ext: set[Any] = set()
+        seen_ext = set()
         ext_unique_b = 0.0
         for st in ep_steps:
-            eb = float(_node_numel(st["ext_node"])) * out_b if st["ext_node"] is not None else 0.0
+            eb = float(_node_numel(st["ext_node"])) * width(st["node"], st["ext_node"]) if st["ext_node"] is not None else 0.0
             unfused_b += x_bytes + eb + x_bytes
             unfused_k += 1
             if st["ext_node"] is not None and st["ext_node"] not in seen_ext:
@@ -104,10 +110,13 @@ def _estimate_group_hbm_and_launches(
     if pat == "fused_pointwise_dag":
         unfused_b = 0.0
         for n in group["nodes"]:
-            in_b = sum(float(_node_numel(inp)) * out_b for inp in _node_fx_inputs(n))
+            in_b = sum(float(_node_numel(inp)) * width(n, inp) for inp in _node_fx_inputs(n))
             o_b = float(_node_numel(n)) * out_b
             unfused_b += in_b + o_b
-        fused_in_b = sum(float(_node_numel(inp)) * out_b for inp, _ in group["ext_inputs"])
+        external: dict[Any, Any] = {
+            inp: n for n in group["nodes"] for inp in _node_fx_inputs(n) if inp not in group["node_set"]
+        }
+        fused_in_b = sum(float(_node_numel(inp)) * width(consumer, inp) for inp, consumer in external.items())
         fused_out_b = sum(float(_node_numel(on)) * out_b for on in group["out_nodes"])
         fused_b = fused_in_b + fused_out_b
         return unfused_b, min(unfused_b, fused_b), len(group["nodes"]), 1
@@ -116,7 +125,7 @@ def _estimate_group_hbm_and_launches(
     if group.get("is_view"):
         return 0.0, 0.0, 0, 0
     node = group["node"]
-    in_b = sum(float(_node_numel(inp)) * out_b for inp in _node_fx_inputs(node))
+    in_b = sum(float(_node_numel(inp)) * width(node, inp) for inp in _node_fx_inputs(node))
     o_b = float(_node_numel(node)) * out_b
     tot = in_b + o_b
     return tot, tot, 1, 1

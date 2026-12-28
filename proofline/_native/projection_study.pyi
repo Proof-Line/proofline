@@ -37,5 +37,6 @@ def analyze(
     balance: int,
     tolerance: float,
     exact_operand_limit: int | None,
+    operand_bytes: Sequence[float] = (),
     /,
 ) -> tuple[Study, list[Certificate]]: ...

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, TypeAlias
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import cluster_serving as serving
 from proofline._native import fleet as kernel
@@ -14,21 +14,18 @@ from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.config import settings
 from proofline.fleet import profiles
-from proofline.fleet.profiles import (
-    ClusterTopologySpec,
-    _resolve_gpu,
-    infer_cluster_topology,
-)
+from proofline.fleet.profiles import ClusterTopologySpec
 from proofline.fleet.resources import (
     _MIB,
-    Footprint,
-    footprint,
-    native_device,
-    native_model,
+    ClusterModel,
+    ClusterTarget,
+    bind_cluster,
     tiers,
 )
-from proofline.hardware.devices import GPU
-from proofline.serving.llm_moe import LLMConfig, LLMQuantSpec, _coerce_quant_spec
+from proofline.serving.llm_moe import LLMQuantSpec, _coerce_quant_spec
+
+if TYPE_CHECKING:
+    from proofline._native import cluster_ir
 
 # Mapping keys are invariant: accept Python integer keys and JSON string keys,
 # as well as a mapping assembled from both forms.
@@ -237,11 +234,12 @@ def _placement(
 
 
 def analyze_cluster_inference(
-    cfg: LLMConfig,
-    gpu: GPU | str | None = None,
+    cfg: ClusterModel,
+    gpu: ClusterTarget = None,
     *,
     world_size: int | None = None,
     topology: ClusterTopologySpec | str | None = None,
+    hourly_usd: float | None = None,
     quant: LLMQuantSpec | str | None = None,
     mode: str | None = None,
     prefill_tp: int | None = None,
@@ -278,8 +276,6 @@ def analyze_cluster_inference(
       - Distributed prefix-cache hit decay (KV-aware consistent-hash vs round-robin routing),
       - Optional adaptive-depth / looped recurrent model step-length straggler analysis.
     """
-    if world_size is None:
-        world_size = settings("fleet")["serve_world_size"]
     if quant is None:
         quant = settings("cluster")["serve_quant"]
     if mode is None:
@@ -316,12 +312,9 @@ def analyze_cluster_inference(
         vram_reserve_gib = settings("fleet")["vram_reserve_gib"]
     if moe_skew_factor is None:
         moe_skew_factor = settings("cluster")["moe_skew"]
-    if rank_jitter_cv is None:
-        rank_jitter_cv = profiles.default_reliability().rank_jitter_cv
     if depth_batching_mode is None:
         depth_batching_mode = settings("cluster")["depth_mode"]
     policy: profiles.Serving = profiles.serving()
-    ws = _strict_int(world_size, "world_size", min_val=1)
     if mode not in _SERVING_MODES:
         raise ValueError(f"mode must be one of {_SERVING_MODES}, got {mode!r}")
     if prefix_router not in _PREFIX_ROUTERS:
@@ -346,7 +339,6 @@ def analyze_cluster_inference(
     kv_util = _strict_float(kv_pool_util, "kv_pool_util", exclusive_min=0.0, max_val=0.98)
     vres = _strict_float(vram_reserve_gib, "vram_reserve_gib", min_val=0.0)
     skew_v = _strict_float(moe_skew_factor, "moe_skew_factor", min_val=1.0)
-    jitter_v = _strict_float(rank_jitter_cv, "rank_jitter_cv", min_val=0.0, max_val=1.0)
     _strict_bool(layerwise_kv_transfer, "layerwise_kv_transfer")
     _strict_bool(chunked_prefill, "chunked_prefill")
 
@@ -358,10 +350,14 @@ def analyze_cluster_inference(
         prompt: float = float(_strict_int(prompt_len_mean, "prompt_len_mean", min_val=1))
         generation: float = float(_strict_int(gen_len_mean, "gen_len_mean", min_val=1))
     else:
-        if not request_mix:
-            raise ValueError("request_mix must be non-empty when provided")
+        if not isinstance(request_mix, Sequence) or not request_mix:
+            raise ValueError("request_mix must be a non-empty array of request buckets")
         prompt = generation = 0.0
         for idx, bucket in enumerate(request_mix):
+            if not isinstance(bucket, Mapping):
+                raise TypeError(f"request_mix[{idx}] must be an object")
+            if "prompt_len" not in bucket or "gen_len" not in bucket:
+                raise ValueError(f"request_mix[{idx}] requires prompt_len and gen_len")
             buckets.append(
                 (
                     _strict_float(
@@ -393,76 +389,85 @@ def analyze_cluster_inference(
         depth=tuple((norm_depth or {}).items()),
         synchronous=depth_batching_mode == "synchronous",
     )
-    g: GPU = _resolve_gpu(gpu)
-    topo: ClusterTopologySpec = infer_cluster_topology(g, topology)
-    qspec: LLMQuantSpec = _coerce_quant_spec(quant)
-    pinfo: Footprint = footprint(cfg)
-    weight_bytes: float = qspec.weight_bytes_per_elem()
-    full_layers: int = max(1, cfg.n_layers // max(1, cfg.full_attention_interval))
-    kv_elements: int = full_layers * cfg.kv_elements_per_token_per_layer()
-    study: ServingStudy = ServingStudy(
-        model=native_model(cfg, qspec, pinfo),
-        device=native_device(g, qspec, vres),
-        fabric=profiles.network(topo),
-        backbone_bytes=(pinfo.backbone + pinfo.embeddings) * weight_bytes,
-        expert_bytes=pinfo.routed * weight_bytes,
-        kv_per_token=float(kv_elements) * qspec.kv_bytes_per_elem(),
-        pool_fraction=kv_util,
-        world_size=ws,
-        hourly_usd_per_rank=g.hourly_usd,
-        skew=skew_v,
-        jitter=jitter_v,
-        prefill_tp=_strict_int(prefill_tp, "prefill_tp", min_val=1)
-        if prefill_tp is not None
-        else None,
-        prefill_ep=_strict_int(prefill_ep, "prefill_ep", min_val=1),
-        decode_tp=_strict_int(decode_tp, "decode_tp", min_val=1) if decode_tp is not None else None,
-        decode_ep=_strict_int(decode_ep, "decode_ep", min_val=1) if decode_ep is not None else None,
-        mode=mode,
-        prefix_hit=base_hit,
-        router=prefix_router,
-        transfer=kv_transfer_path,
-        layerwise=layerwise_kv_transfer,
-        chunked=chunked_prefill,
-        demand=demand,
-        policy=policy,
-    )
-    plan: serving.Plan = serving.plan(study)
-    requests: serving.Traffic = plan.traffic
-    coloc: dict[str, Any] | None = _placement(plan.colocated, norm_depth)
-    pd_res: dict[str, Any] | None = _placement(plan.disaggregated, norm_depth)
-    selected: dict[str, Any] | None = coloc if plan.selected == "colocated" else pd_res
-    assert selected is not None
-    depth_comparison: dict[str, Any] | None = selected.get("adaptive_depth")
-    if norm_depth and plan.diagnostic_depth:
-        # Keep the diagnostic batch for deployments that cannot fit a request.
-        depth_comparison = _depth_metrics(norm_depth, plan.diagnostic_depth)
+    with bind_cluster(
+        cfg, gpu, topology=topology, hourly_usd=hourly_usd, jitter=rank_jitter_cv
+    ) as bound:
+        ws: int = bound.world_size(world_size, serving=True)
+        qspec: LLMQuantSpec = _coerce_quant_spec(quant)
+        rank: cluster_ir.Projection = bound.project(qspec, vres)
+        study: ServingStudy = ServingStudy(
+            model=rank.model,
+            device=rank.device,
+            fabric=profiles.network(bound.topology),
+            backbone_bytes=rank.backbone_bytes,
+            expert_bytes=rank.expert_bytes,
+            kv_per_token=rank.kv_per_token,
+            pool_fraction=kv_util,
+            world_size=ws,
+            hourly_usd_per_rank=bound.hourly_usd,
+            skew=skew_v,
+            jitter=bound.reliability.rank_jitter_cv,
+            prefill_tp=_strict_int(prefill_tp, "prefill_tp", min_val=1)
+            if prefill_tp is not None
+            else None,
+            prefill_ep=_strict_int(prefill_ep, "prefill_ep", min_val=1),
+            decode_tp=_strict_int(decode_tp, "decode_tp", min_val=1)
+            if decode_tp is not None
+            else None,
+            decode_ep=_strict_int(decode_ep, "decode_ep", min_val=1)
+            if decode_ep is not None
+            else None,
+            mode=mode,
+            prefix_hit=base_hit,
+            router=prefix_router,
+            transfer=kv_transfer_path,
+            layerwise=layerwise_kv_transfer,
+            chunked=chunked_prefill,
+            demand=demand,
+            policy=policy,
+        )
+        plan: serving.Plan = serving.plan(study)
+        requests: serving.Traffic = plan.traffic
+        coloc: dict[str, Any] | None = _placement(plan.colocated, norm_depth)
+        pd_res: dict[str, Any] | None = _placement(plan.disaggregated, norm_depth)
+        selected: dict[str, Any] | None = coloc if plan.selected == "colocated" else pd_res
+        assert selected is not None
+        depth_comparison: dict[str, Any] | None = selected.get("adaptive_depth")
+        if norm_depth and plan.diagnostic_depth:
+            # Keep the diagnostic batch for deployments that cannot fit a request.
+            depth_comparison = _depth_metrics(norm_depth, plan.diagnostic_depth)
 
-    return _sanitize_json(
-        {
-            "kind": "cluster_inference",
-            "model": cfg.name,
-            "device": g.name,
-            "quant_label": qspec.label,
-            "world_size": ws,
-            "topology": topo.to_dict(),
-            "workload": {
-                "prompt_len_mean": round(requests.prompts.mean, 1),
-                "prompt_len_cv": round(requests.prompt_cv, 3),
-                "prompt_len_p99": round(requests.prompts.p99, 1),
-                "gen_len_mean": round(requests.generation, 1),
-                "gen_len_cv": round(requests.generation_cv, 3),
-                "kv_per_req_mean_MiB": round(plan.kv_per_request / _MIB, 3),
-                "prefix_router": prefix_router,
-                "base_prefix_hit_rate": base_hit,
-                "ttft_p99_slo_ms": ttft_slo,
-                "tpot_p99_slo_ms": tpot_slo,
-            },
-            "recommended_mode": plan.selected,
-            "selected": selected,
-            "colocated": coloc,
-            "pd_disaggregated": pd_res,
-            "adaptive_depth_comparison": depth_comparison,
-            "provenance": "DERIVED_AND_ESTIMATED",
-        }
-    )
+        return _sanitize_json(
+            {
+                "kind": "cluster_inference",
+                **bound.identity,
+                **(
+                    {"fleet_hourly_usd": ws * bound.hourly_usd}
+                    if bound.identity or hourly_usd is not None
+                    else {}
+                ),
+                "model": bound.model.name,
+                "device": bound.gpu.name,
+                "quant_label": qspec.label,
+                "world_size": ws,
+                "topology": bound.topology.to_dict(),
+                "workload": {
+                    "prompt_len_mean": round(requests.prompts.mean, 1),
+                    "prompt_len_cv": round(requests.prompt_cv, 3),
+                    "prompt_len_p99": round(requests.prompts.p99, 1),
+                    "gen_len_mean": round(requests.generation, 1),
+                    "gen_len_cv": round(requests.generation_cv, 3),
+                    "kv_per_req_mean_MiB": round(plan.kv_per_request / _MIB, 3),
+                    "prefix_router": prefix_router,
+                    "base_prefix_hit_rate": base_hit,
+                    "ttft_p99_slo_ms": ttft_slo,
+                    "tpot_p99_slo_ms": tpot_slo,
+                },
+                "recommended_mode": plan.selected,
+                "selected": selected,
+                "colocated": coloc,
+                "pd_disaggregated": pd_res,
+                "adaptive_depth_comparison": depth_comparison,
+                "provenance": "DERIVED_AND_ESTIMATED",
+            }
+        )

@@ -37,27 +37,65 @@ verify_partition(Count tiles, Count iterations, Count workers) {
     assert(parts.balance == static_cast<double>(work) / (max_work * count));
 }
 
-// Grouped pid mapping from Triton's matrix multiplication tutorial.
+// Independent address-set oracle. A launch wave can straddle two groups,
+// a clipped last group or the end of the grid.
 void
-verify_reuse(Count rows, Count cols, Count group, Count sms) {
+verify_reuse(Count rows, Count cols, Count sms, Count waves, double cache, double bonus) {
+    constexpr double row_bytes = 32768, col_bytes = 16384;
     const Count total = rows * cols;
-    const double row_bytes = 32768, col_bytes = 16384;
-    const Locality policy{{group}, total, 1, 1, 1, 0};
-    const auto reuse = grouped_reuse(rows, cols, row_bytes, col_bytes, sms, 1e15, policy);
-    double unique = 0;
-    for (Count i = 0; i < total; i += sms) {
-        std::set<Count> x, y;
-        for (Count pid = i; pid < std::min(total, i + sms); ++pid) {
-            const Count first = (pid / (group * cols)) * group;
-            const Count height = std::min(group, rows - first);
-            const Count offset = pid % (group * cols);
-            x.insert(first + offset % height);
-            y.insert(offset / height);
+    const Locality policy{{}, waves, 8, .75, .95, bonus};
+    const double limit = policy.capacity_fraction * cache;
+    double best = -1.;
+    Reuse winner{};
+    for (Count group = 1; group <= rows; ++group) {
+        double repeated = 0., saved = 0.;
+        for (Count i = 0; i < std::min(total, waves * sms); i += sms) {
+            std::set<Count> x, y;
+            const Count end = std::min(total, i + sms);
+            for (Count pid = i; pid < end; ++pid) {
+                const Count first = (pid / (group * cols)) * group;
+                const Count height = std::min(group, rows - first);
+                const Count offset = pid % (group * cols);
+                x.insert(first + offset % height);
+                y.insert(offset / height);
+            }
+            const double unique = row_bytes * x.size() + col_bytes * y.size();
+            const double demand = (end - i) * (row_bytes + col_bytes);
+            saved += (demand - unique) * std::min(1., limit / unique);
+            repeated += demand;
         }
-        unique += row_bytes * x.size() + col_bytes * y.size();
+        const double ratio = std::min(policy.reuse_cap, saved / repeated);
+        const double score =
+            ratio + (total > sms ? bonus * std::min(policy.fallback_group, group) : 0.);
+        if (score > best) {
+            best = score;
+            winner = {group, ratio};
+        }
+        auto fixed = policy;
+        fixed.groups = {group};
+        const auto pinned = grouped_reuse(rows, cols, row_bytes, col_bytes, sms, cache, fixed);
+        assert(pinned.group == group && pinned.ratio == ratio);
     }
-    const double repeated = total * (row_bytes + col_bytes);
-    assert(reuse.ratio == (repeated - unique) / repeated);
+    const auto actual = grouped_reuse(rows, cols, row_bytes, col_bytes, sms, cache, policy);
+    assert(actual.group == winner.group && actual.ratio == winner.ratio);
+}
+
+void
+verify_locality_window() {
+    const Locality automatic{{}, 64, 8, .75, .95, 1e-6};
+    const Count long_m = Count{1} << 40;
+    const auto result = grouped_reuse(long_m, 512, 131072, 131072, 132, 5e7, automatic);
+    assert(result.group == 11);
+    auto fixed = automatic;
+    fixed.groups = {1, 2, 4, 8, 16};
+    const auto legacy = grouped_reuse(long_m, 512, 131072, 131072, 132, 5e7, fixed);
+    assert(legacy.group == 16 && legacy.ratio < result.ratio);
+    // Explicit ties follow caller order. A derived tie chooses the smallest height.
+    fixed.groups = {9, 5, 3};
+    assert(grouped_reuse(13, 3, 10, 10, 64, 5e7, fixed).group == 9);
+    assert(grouped_reuse(13, 3, 10, 10, 64, 5e7, automatic).group == 1);
+    assert(grouped_reuse(13, 3, 10, 10, 64, 0, fixed).group == 9);
+    assert(grouped_reuse(13, 3, 10, 10, 64, 0, automatic).group == 8);
 }
 
 // Compare the streaming reduction with an independent, stable full sort.
@@ -131,15 +169,15 @@ verify_shortlist(double launch) {
 
 int
 main() {
+    verify_locality_window();
     verify_shortlist(1e-6);
     verify_shortlist(1.0);
     for (Count tiles = 1; tiles < 18; ++tiles) {
         for (Count steps = 1; steps < 14; ++steps) {
             for (Count sms : {1, 2, 7, 17, 64, 170}) {
                 verify_partition(tiles, steps, sms);
-                for (Count group : {1, 3, 8, 16}) {
-                    verify_reuse(tiles, steps, group, sms);
-                }
+                verify_reuse(tiles, steps, sms, tiles * steps, 1e15, 0.);
+                verify_reuse(tiles, steps, sms, 3, 130000, 1e-6);
             }
         }
     }

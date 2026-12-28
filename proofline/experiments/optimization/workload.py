@@ -4,19 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
 
-import torch.nn as nn
+if TYPE_CHECKING:
+    import torch.nn as nn
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
+from proofline.compiler.optimization_input import OptimizationInput
 from proofline.config import settings
-from proofline.experiments.measurement.workload import _module_structure_fingerprint
 from proofline.experiments.optimization.runtime import (
     _sanitize_json,
     as_mapping,
     option_values,
 )
 from proofline.hardware.devices import _dtype_key, dtype_bytes
+from proofline.host.ir import SemanticInput
 from proofline.scheduling.non_gemm_solvers import _exact_causal_active_pairs
 
 
@@ -28,7 +30,15 @@ def _candidate_pattern_signature(cand: Mapping[str, Any], *, dtype: str = "bf16"
     prob_norm = json.dumps(_sanitize_json(prob), sort_keys=True) if isinstance(prob, Mapping) else ""
     mod_sig = ""
     mod = cand.get("model")
-    if isinstance(mod, nn.Module):
+    if isinstance(mod, OptimizationInput):
+        mod = mod.live_model if mod.runtime is not None else mod.subject
+    if isinstance(mod, SemanticInput):
+        mod_sig = f"{mod.revision}:{mod.binding_revision}"
+    elif mod is not None:
+        from proofline.experiments.measurement.workload import (
+            _module_structure_fingerprint,
+        )
+
         try:
             dig, pcnt, ikind = _module_structure_fingerprint(mod, str(dtype))
             mod_sig = f"{type(mod).__qualname__}:{ikind}:{pcnt}:{dig or ''}"
@@ -132,6 +142,7 @@ def _schedule_workload_signature_check(
         semantic_defaults: dict[str, Any] = {
             "op_kind": family_shape_defaults["reduction"]["op_kind"] if eff_kind == "reduction" else None,
             "causal": family_shape_defaults["attention"]["causal"] if eff_kind == "attention" else None,
+            "causal_alignment": "bottom_right" if eff_kind == "attention" else None,
             "v_head_dim": b_eff_hd if eff_kind == "attention" else None,
             "kv_dtype": norm_dt_dflt if eff_kind == "attention" else None,
             "weight_dtype": norm_dt_dflt if eff_kind in ("gemm", "moe") else None,
@@ -146,6 +157,11 @@ def _schedule_workload_signature_check(
         for sem_k, dflt in semantic_defaults.items():
             b_dflt = c_eff_hd if (sem_k == "v_head_dim" and eff_kind == "attention" and dflt is None) else dflt
             c_dflt = c_eff_hd if (sem_k == "v_head_dim" and eff_kind == "attention") else dflt
+            if sem_k == "causal_alignment" and (
+                eff_kind != "attention" or not prob.get("causal", semantic_defaults["causal"])
+                or prob.get("q_len") == prob.get("kv_len")
+            ):
+                continue
             if sem_k == "causal":
                 b_sem = b_prob.get(sem_k)
                 c_sem = prob.get(sem_k)
@@ -255,7 +271,10 @@ def _schedule_workload_signature_check(
         causal_raw = prob.get("causal", dimensions["causal"])
         causal_b = bool(causal_raw) if isinstance(causal_raw, bool) else True
         if qh and ql and kvl and hd and vhd:
-            active_pairs, _ = _exact_causal_active_pairs(max(1, int(round(ql))), max(1, int(round(kvl))), causal_b)
+            active_pairs, _ = _exact_causal_active_pairs(
+                max(1, int(round(ql))), max(1, int(round(kvl))), causal_b,
+                str(cfg.get("causal_alignment", prob.get("causal_alignment", "bottom_right"))),
+            )
             # QK^T: [Nq, Dqk]@[Dqk, Nkv] => 2*hd per active (i,j) pair; P@V: scalar P_ij * V_j[Dv] => 2*vhd per active pair (standard 4*B*H*N^2*D for full attn)
             cand_w = (2.0 * hd + 2.0 * vhd) * batch_v * qh * float(active_pairs) / 1e9
             cand_q = b_elem * batch_v * qh * (2.0 * ql * hd + 2.0 * kvl * hd) / 1e6

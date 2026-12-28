@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping, TypeVar, get_type_hints
+from typing import Any, Literal, TypeVar, get_type_hints
 
 from proofline.config import Catalog, catalog
 
-Axis = tuple[int, ...]
+Axis = tuple[int, ...] | Literal["derive"]
+
+
+def explicit(axis: Axis) -> tuple[int, ...]:
+    """An empty vector requests native derivation; user lists are always nonempty."""
+    return () if axis == "derive" else axis
 
 
 @dataclass(frozen=True)
@@ -69,6 +75,7 @@ class Reduction:
     bandwidth_floor_fraction: float
     cache_fraction: float
     cache_traffic_fraction: float
+    scratch_floor_bytes: int = 0
 
 
 @dataclass(frozen=True)
@@ -97,6 +104,9 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
     fields: dict[str, Any] = get_type_hints(schema)
     values: dict[str, Any] = {}
     row = {name: val for name, val in row.items() if name != "kind"}
+    if schema is Reduction:
+        # Older standalone policies predate the optional exchange floor.
+        row = {"scratch_floor_bytes": Reduction.scratch_floor_bytes, **row}
     if row.keys() != fields.keys():
         raise ValueError(f"Unexpected or missing nongemm.{key} fields: {sorted(row.keys() ^ fields.keys())}")
     name: str
@@ -104,10 +114,13 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
         path: str = f"nongemm.{key}.{name}"
         value: Any = row[name]
         if fields[name] is str:
-            if value not in ("normalized", "paired_residual", "exponential", "scalar_loss"):
+            if value not in ("normalized", "centered", "paired_residual", "exponential", "scalar_loss"):
                 raise ValueError(f"{path}: unknown row pattern {value!r}")
             values[name] = value
         elif fields[name] == Axis:
+            if value == "derive":
+                values[name] = value
+                continue
             if (
                 not isinstance(value, (tuple, list))
                 or not value
@@ -116,7 +129,7 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
                 raise ValueError(f"{path} requires a nonempty axis of positive integers")
             values[name] = tuple(dict.fromkeys(value))
         elif fields[name] is int:
-            minimum: int = 0 if name.endswith(("_reserve", "_barrier_bytes", "_vectors")) else 1
+            minimum: int = 0 if name.endswith(("_reserve", "_barrier_bytes", "_vectors", "_floor_bytes")) else 1
             if type(value) is not int or value < minimum:
                 raise ValueError(f"{path} requires an integer >= {minimum}")
             values[name] = value
@@ -131,7 +144,11 @@ def decode(key: str, row: Mapping[str, Any]) -> Policy:
                 raise ValueError(f"{path} must be at least one")
             values[name] = float(value)
     policy: Policy = schema(**values)
-    if isinstance(policy, Attention) and min(policy.decode_rows) < policy.decode_max_rows:
+    if (
+        isinstance(policy, Attention)
+        and policy.decode_rows != "derive"
+        and min(policy.decode_rows) < policy.decode_max_rows
+    ):
         raise ValueError("nongemm.attention.decode_rows must cover decode_max_rows in one tile")
     if isinstance(policy, RowOperation) and policy.pattern == "scalar_loss" and policy.parameter_vectors:
         raise ValueError("scalar_loss reads logits and labels only; parameter_vectors must be zero")

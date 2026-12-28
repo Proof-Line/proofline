@@ -144,7 +144,6 @@ gemm_segment_ratio(
     const double b_a = std::max(d.b_a, 1e-12);
     const double b_b = std::max(d.b_b, 1e-12);
     const double b_c = std::max(d.b_c, 1e-12);
-    const double b_prod = std::sqrt(b_a * b_b * b_c);
     const double w_mul = mult * d.batch * d.m * d.n * d.k;
     const double L = m_domain + s_bytes;
     const bool materialized = backward || (d.output_materialized && !force_unmaterialized);
@@ -157,11 +156,12 @@ gemm_segment_ratio(
             const double f_seg = (2.0 * std::sqrt(2.0) / (b_x * std::sqrt(b_c))) * std::pow(L / 3.0, 1.5);
             return f_seg > 0. ? w_mul / f_seg : 0.;
         }
-        const double f_seg = (1.0 / b_prod) * std::pow(L / 3.0, 1.5);
+        const double f_seg = gemm_f_seg_exact(L, b_a, b_b, b_c);
         return f_seg > 0. ? w_mul / f_seg : 0.;
     }
 
     // Theorem 2.4: unmaterialized GEMM with nonlinear epilogue over K.
+    const double b_prod = std::sqrt(b_a * b_b * b_c);
     const double part_mult = d.aliased_ab ? 2.0 : 1.0;
     const double comp_mult = d.aliased_ab ? 4.0 : 1.0;
     const double f_part = part_mult * std::pow((m_domain + L) / 3.0, 1.5) / b_prod;
@@ -319,6 +319,13 @@ sdpa_active_counts(double n_q, double n_k, bool causal, bool bottom_right) noexc
 }
 
 double
+gemm_f_seg_exact(double L, double b_a, double b_b, double b_c) noexcept {
+    if (!(L > 0. && std::isfinite(L) && b_a > 0. && b_b > 0. && b_c > 0.))
+        return 0.;
+    return (1. / std::sqrt(b_a * b_b * b_c)) * std::pow(L / 3., 1.5);
+}
+
+double
 sdpa_f_seg_exact(double L, double d_out, double d_eff_sq) noexcept {
     if (L <= 0. || d_out <= 0. || d_eff_sq <= 0. || !std::isfinite(L)) {
         return 0.;
@@ -366,31 +373,55 @@ sdpa_f_seg_exact(double L, double d_out, double d_eff_sq) noexcept {
     return best;
 }
 
+namespace {
+// A warm level can keep some inputs resident and leave some outputs in
+// place. Bound each direction separately, using the same read/write demand
+// as the cold compulsory calculation and observed adjoints.
+struct Transfers {
+    double reads{}, writes{};
+
+    [[nodiscard]] double
+    external(double capacity = 0.) const noexcept {
+        if (capacity <= 0.)
+            return reads + writes;
+        return std::max(0., reads - capacity) + std::max(0., writes - capacity);
+    }
+};
+
+double
+retained(double domain, double parallelism, bool warm_end) noexcept {
+    return warm_end && domain > 0. && std::isfinite(domain) ? domain * parallelism : 0.;
+}
+
+Transfers
+gemm_transfers(const GemmDesc& d, bool backward) noexcept {
+    const double a = (d.a_param_fraction >= 0.5 ? 1. : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
+    const double b = (d.b_param_fraction >= 0.5 ? 1. : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
+    const double c = d.batch * d.m * d.n * std::max(d.b_c, 0.);
+    if (!backward)
+        return {d.aliased_ab ? std::max(a, b) : a + b, d.output_materialized ? c : 0.};
+    if (!(d.g_a || d.g_b))
+        return {};
+    if (d.aliased_ab)
+        return {c + std::max(a, b), std::max(a, b)};
+    // Fused dA+dB reads dC once. Each active gradient reads the other
+    // operand and writes its own shape at that operand's storage width.
+    return {c + (d.g_a ? b : 0.) + (d.g_b ? a : 0.), (d.g_a ? a : 0.) + (d.g_b ? b : 0.)};
+}
+} // namespace
+
 double
 gemm_compulsory_fwd(const GemmDesc& d) noexcept {
-    if (d.m <= 0. || d.n <= 0. || d.k <= 0. || d.batch <= 0.) {
+    if (d.m <= 0. || d.n <= 0. || d.k <= 0. || d.batch <= 0.)
         return 0.;
-    }
-    const double q_a = (d.a_param_fraction >= 0.5 ? 1.0 : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
-    const double q_b = (d.b_param_fraction >= 0.5 ? 1.0 : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
-    const double q_in = d.aliased_ab ? std::max(q_a, q_b) : (q_a + q_b);
-    const double q_out = d.output_materialized ? (d.batch * d.m * d.n * std::max(d.b_c, 0.)) : 0.;
-    return q_in + q_out;
+    return gemm_transfers(d, false).external();
 }
 
 double
 gemm_compulsory_bwd(const GemmDesc& d) noexcept {
-    if (!(d.g_a || d.g_b) || d.m <= 0. || d.n <= 0. || d.k <= 0. || d.batch <= 0.) {
+    if (d.m <= 0. || d.n <= 0. || d.k <= 0. || d.batch <= 0.)
         return 0.;
-    }
-    const double q_a = (d.a_param_fraction >= 0.5 ? 1.0 : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
-    const double q_b = (d.b_param_fraction >= 0.5 ? 1.0 : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
-    const double q_c = d.batch * d.m * d.n * std::max(d.b_c, 0.);
-    if (d.aliased_ab) {
-        return q_c + 2.0 * std::max(q_a, q_b);
-    }
-    // Theorem 2.3: fused dA + dB reads dC once, not twice.
-    return q_c + (d.g_a ? (q_a + q_b) : 0.) + (d.g_b ? (q_a + q_b) : 0.);
+    return gemm_transfers(d, true).external();
 }
 
 double
@@ -436,55 +467,29 @@ gemm_io_exact(
     bool backward
 ) noexcept {
     const double p = std::max(1.0, p_eff);
-    const double m_agg = (std::isfinite(m_domain) && m_domain > 0.) ? p * m_domain : 0.;
-    double q_comp = 0.;
-    if (!backward) {
-        const double q_a = (d.a_param_fraction >= 0.5 ? 1.0 : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
-        const double q_b = (d.b_param_fraction >= 0.5 ? 1.0 : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
-        const double q_in = d.aliased_ab ? std::max(q_a, q_b) : (q_a + q_b);
-        const double q_out = d.output_materialized ? (d.batch * d.m * d.n * std::max(d.b_c, 0.)) : 0.;
-        q_comp = warm_end ? (std::max(0., q_in - m_agg) + std::max(0., q_out - m_agg)) : (q_in + q_out);
-    } else if (d.g_a || d.g_b) {
-        const double q_a = (d.a_param_fraction >= 0.5 ? 1.0 : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
-        const double q_b = (d.b_param_fraction >= 0.5 ? 1.0 : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
-        const double q_c = d.batch * d.m * d.n * std::max(d.b_c, 0.);
-        const double q_reads = d.aliased_ab
-                                   ? (q_c + std::max(q_a, q_b))
-                                   : (q_c + (d.g_a ? q_b : 0.) + (d.g_b ? q_a : 0.));
-        const double q_writes = d.aliased_ab
-                                    ? std::max(q_a, q_b)
-                                    : ((d.g_a ? q_a : 0.) + (d.g_b ? q_b : 0.));
-        q_comp =
-            warm_end ? (std::max(0., q_reads - m_agg) + std::max(0., q_writes - m_agg)) : (q_reads + q_writes);
-    }
+    const double q_comp = gemm_transfers(d, backward).external(retained(m_domain, p, warm_end));
     const double q_hk = gemm_hk_exact(d, m_domain, p, warm_end, backward);
     return std::max(q_comp, q_hk);
 }
 
-double
-sdpa_compulsory_fwd(const SdpaDesc& d) noexcept {
-    if (d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0. || d.d_q <= 0. || d.d_v <= 0.) {
-        return 0.;
-    }
-    const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
-    const double h_kv = d.h_kv > 0. ? d.h_kv : d.h_q;
-    const double q_reads =
-        d.batch * (d.h_q * act.n_q_eff * d.d_q * std::max(d.b_q, 0.)
-                   + h_kv * act.n_k_eff * (d.d_q * std::max(d.b_k, 0.) + d.d_v * std::max(d.b_v, 0.)));
-    const double q_writes = d.batch * d.h_q * d.n_q * d.d_v * std::max(d.b_o, 0.);
-    return q_reads + q_writes;
-}
-
-double
-sdpa_compulsory_bwd(const SdpaDesc& d, bool allow_saved_p) noexcept {
-    if (!(d.g_q || d.g_k || d.g_v) || d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0.
-        || d.d_q <= 0. || d.d_v <= 0.) {
-        return 0.;
-    }
+namespace {
+Transfers
+sdpa_transfers(const SdpaDesc& d, bool backward, bool allow_saved_p = false) noexcept {
+    if (d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0. || d.d_q <= 0. || d.d_v <= 0.)
+        return {};
+    if (backward && !(d.g_q || d.g_k || d.g_v))
+        return {};
     const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
     const double h_kv = d.h_kv > 0. ? d.h_kv : d.h_q;
     const double b_q = std::max(d.b_q, 0.), b_k = std::max(d.b_k, 0.);
     const double b_v = std::max(d.b_v, 0.), b_o = std::max(d.b_o, 0.);
+    if (!backward) {
+        return {
+            d.batch * (d.h_q * act.n_q_eff * d.d_q * b_q
+                      + h_kv * act.n_k_eff * (d.d_q * b_k + d.d_v * b_v)),
+            d.batch * d.h_q * d.n_q * d.d_v * b_o
+        };
+    }
     const double q_writes = d.batch * (
         (d.g_q ? d.h_q * d.n_q * d.d_q * b_q : 0.)
         + (d.g_k ? h_kv * d.n_k * d.d_q * b_k : 0.)
@@ -496,7 +501,7 @@ sdpa_compulsory_bwd(const SdpaDesc& d, bool allow_saved_p) noexcept {
         + h_kv * act.n_k_eff * (d.d_q * b_k + need_v * d.d_v * b_v)
     );
     if (!allow_saved_p) {
-        return q_writes + q_read_remat;
+        return {q_read_remat, q_writes};
     }
     const double b_min = std::min({b_q, b_k, b_v, b_o});
     const double n_pairs = d.batch * d.h_q * act.pairs_per_head;
@@ -506,7 +511,19 @@ sdpa_compulsory_bwd(const SdpaDesc& d, bool allow_saved_p) noexcept {
             d.h_q * act.n_q_eff * (d.d_v * b_o + (d.g_k ? d.d_q * b_q : 0.))
             + h_kv * act.n_k_eff * (need_v * d.d_v * b_v + (d.g_q ? d.d_q * b_k : 0.))
         );
-    return q_writes + std::min(q_read_remat, q_read_saved);
+    return {std::min(q_read_remat, q_read_saved), q_writes};
+}
+
+} // namespace
+
+double
+sdpa_compulsory_fwd(const SdpaDesc& d) noexcept {
+    return sdpa_transfers(d, false).external();
+}
+
+double
+sdpa_compulsory_bwd(const SdpaDesc& d, bool allow_saved_p) noexcept {
+    return sdpa_transfers(d, true, allow_saved_p).external();
 }
 
 double
@@ -553,19 +570,8 @@ sdpa_hk_bwd_exact(const SdpaDesc& d, double m_domain, double p_eff, bool warm_en
 
 double
 sdpa_io_fwd_exact(const SdpaDesc& d, double m_domain, double p_eff, bool warm_end) noexcept {
-    if (d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0. || d.d_q <= 0. || d.d_v <= 0.) {
-        return 0.;
-    }
     const double p = std::max(1.0, p_eff);
-    const double m_agg = (std::isfinite(m_domain) && m_domain > 0.) ? p * m_domain : 0.;
-    const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
-    const double h_kv = d.h_kv > 0. ? d.h_kv : d.h_q;
-    const double q_reads =
-        d.batch * (d.h_q * act.n_q_eff * d.d_q * std::max(d.b_q, 0.)
-                   + h_kv * act.n_k_eff * (d.d_q * std::max(d.b_k, 0.) + d.d_v * std::max(d.b_v, 0.)));
-    const double q_writes = d.batch * d.h_q * d.n_q * d.d_v * std::max(d.b_o, 0.);
-    const double q_comp =
-        warm_end ? (std::max(0., q_reads - m_agg) + std::max(0., q_writes - m_agg)) : (q_reads + q_writes);
+    const double q_comp = sdpa_transfers(d, false).external(retained(m_domain, p, warm_end));
     return std::max(q_comp, sdpa_hk_fwd_exact(d, m_domain, p, warm_end));
 }
 
@@ -577,40 +583,8 @@ sdpa_io_bwd_exact(
     bool warm_end,
     bool allow_saved_p
 ) noexcept {
-    if (!(d.g_q || d.g_k || d.g_v) || d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0.
-        || d.d_q <= 0. || d.d_v <= 0.) {
-        return 0.;
-    }
     const double p = std::max(1.0, p_eff);
-    const double m_agg = (std::isfinite(m_domain) && m_domain > 0.) ? p * m_domain : 0.;
-    const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
-    const double h_kv = d.h_kv > 0. ? d.h_kv : d.h_q;
-    const double b_q = std::max(d.b_q, 0.), b_k = std::max(d.b_k, 0.);
-    const double b_v = std::max(d.b_v, 0.), b_o = std::max(d.b_o, 0.);
-    const double q_writes = d.batch * (
-        (d.g_q ? d.h_q * d.n_q * d.d_q * b_q : 0.)
-        + (d.g_k ? h_kv * d.n_k * d.d_q * b_k : 0.)
-        + (d.g_v ? h_kv * d.n_k * d.d_v * b_v : 0.)
-    );
-    const double need_v = (d.g_q || d.g_k) ? 1.0 : 0.0;
-    const double q_read_remat = d.batch * (
-        d.h_q * act.n_q_eff * (d.d_q * b_q + d.d_v * b_o)
-        + h_kv * act.n_k_eff * (d.d_q * b_k + need_v * d.d_v * b_v)
-    );
-    double q_reads = q_read_remat;
-    if (allow_saved_p) {
-        const double b_min = std::min({b_q, b_k, b_v, b_o});
-        const double n_pairs = d.batch * d.h_q * act.pairs_per_head;
-        const double q_read_saved =
-            n_pairs * b_min
-            + d.batch * (
-                d.h_q * act.n_q_eff * (d.d_v * b_o + (d.g_k ? d.d_q * b_q : 0.))
-                + h_kv * act.n_k_eff * (need_v * d.d_v * b_v + (d.g_q ? d.d_q * b_k : 0.))
-            );
-        q_reads = std::min(q_read_remat, q_read_saved);
-    }
-    const double q_comp =
-        warm_end ? (std::max(0., q_reads - m_agg) + std::max(0., q_writes - m_agg)) : (q_reads + q_writes);
+    const double q_comp = sdpa_transfers(d, true, allow_saved_p).external(retained(m_domain, p, warm_end));
     return std::max(q_comp, sdpa_hk_bwd_exact(d, m_domain, p, warm_end));
 }
 

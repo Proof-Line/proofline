@@ -1,10 +1,24 @@
 #pragma once
 
+#include "proofline/inference.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 
 namespace proofline::inference {
+
+// Correct a uniform weight budget for vocabulary precision. A tied table
+// occupies one allocation at the wider requested width. A zero embed width
+// inherits the head for tied tables and the weight format otherwise.
+[[nodiscard]] inline double
+vocabulary_delta(double elements, bool tied, const Precision& precision) {
+    const double head = elements * (precision.head_bytes - precision.weight_bytes);
+    if (precision.embed_bytes <= 0.)
+        return head;
+    const double embedding = elements * (precision.embed_bytes - precision.weight_bytes);
+    return tied ? std::max(head, embedding) : head + embedding;
+}
 
 // Probability of touching an expert at least once under independent per-token routing.
 [[nodiscard]] inline double

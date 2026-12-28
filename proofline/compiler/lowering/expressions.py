@@ -60,7 +60,7 @@ def _triton_pointwise_expr(
                 f"0.5 * ({a_expr}) * (1.0 + tl.extra.cuda.libdevice.tanh("
                 f"0.7978845608028654 * (({a_expr}) + 0.044715 * ({a_expr}) * ({a_expr}) * ({a_expr}))))"
             )
-        return f"0.5 * ({a_expr}) * (1.0 + tl.extra.cuda.libdevice.erf(({a_expr}) * 0.7071067811865476))"
+        return f"0.5 * ({a_expr}) * (1.0 + tl.erf(({a_expr}) * 0.7071067811865476))"
     if op == "relu":
         return f"tl.maximum({a_expr}, 0.0)"
     if op == "sigmoid":
@@ -79,7 +79,7 @@ def _triton_pointwise_expr(
         return f"tl.sqrt({a_expr})"
     if op == "rsqrt":
         if fast_math_sfu:
-            return f"tl.extra.cuda.libdevice.rsqrt({a_expr})"
+            return f"tl.rsqrt({a_expr})"
         return f"1.0 / tl.sqrt({a_expr})"
     if op == "square":
         return f"({a_expr}) * ({a_expr})"

@@ -61,6 +61,7 @@ projection_charges() {
     const fusion::Terms terms{{0, &bias}, {1, &lhs}, {2, &rhs}, {3, &product}};
     const auto quote = fusion::Pricing(terms, {}).original({&product.id, 1});
     assert(quote && quote->work == 2 * 7 * 5 * 11);
+    assert(quote->bytes == (7 * 5 + 5 * 11 + 7 * 11 + 11) * 4);
 }
 
 void

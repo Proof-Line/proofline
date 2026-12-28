@@ -33,10 +33,15 @@ def connect_forward(
         cache_footprint_b = float(sum(float(problem.by_id[i].attrs.get("out_bytes", 0.0)) for i in escaped_inv_ids))
         raw_hoisted_hbm_b = float(sum(n.Q_fwd for n in inv_nodes))
 
-        m_src_ver = getattr(problem.model, "_orig_mod", problem.model)
-        ver_parts = [f"p{idx}:v{int(getattr(p, '_version', 0))}" for idx, p in enumerate(m_src_ver.parameters())]
-        ver_parts.extend(f"b{idx}:v{int(getattr(b, '_version', 0))}" for idx, b in enumerate(m_src_ver.buffers()))
-        ver_sig = hashlib.blake2b(",".join(ver_parts).encode("utf-8"), digest_size=4).hexdigest() if ver_parts else "0"
+        if problem.model is None:
+            # A saved graph has storage identities but no checkpoint contents.
+            # The runtime must bind live tensor versions before caching values.
+            ver_sig = "bind-at-weight-load"
+        else:
+            m_src_ver = getattr(problem.model, "_orig_mod", problem.model)
+            ver_parts = [f"p{idx}:v{int(getattr(p, '_version', 0))}" for idx, p in enumerate(m_src_ver.parameters())]
+            ver_parts.extend(f"b{idx}:v{int(getattr(b, '_version', 0))}" for idx, b in enumerate(m_src_ver.buffers()))
+            ver_sig = hashlib.blake2b(",".join(ver_parts).encode("utf-8"), digest_size=4).hexdigest() if ver_parts else "0"
 
         def _encode_scalar_exact(v: Any) -> str:
             if isinstance(v, bool):
@@ -47,7 +52,7 @@ def connect_forward(
                 if math.isnan(v):
                     return "float:nan"
                 return f"float:{v.hex()}"
-            return f"{type(v).__name__}:{repr(v)}"
+            return f"{type(v).__name__}:{v!r}"
 
         captured_scalars: list[str] = []
         for nd_inv in inv_nodes:

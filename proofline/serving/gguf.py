@@ -7,15 +7,20 @@ import pathlib
 import struct
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from functools import cached_property
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import hardware, inference
 from proofline._utils import strict_int
 from proofline.config import Catalog, current_config, settings
 from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget, SemanticInput, physical
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+
 from proofline.serving.generation import (
     ServingPolicy,
-    default_device,
     prefill_metrics,
     selected,
     serving_policy,
@@ -120,13 +125,17 @@ def validate_catalogs() -> None:
 
 
 def _ggml_tensor_payload_bytes(dims: Sequence[int], ggml_type_id: int) -> int:
+    return _payload(dims, _block(ggml_type_id))
+
+
+def _block(ggml_type_id: int) -> Block:
+    by_id: dict[int, Block] = current_config().memoize(_block_tables)[0]
+    return by_id.get(int(ggml_type_id)) or GGML[selected(GGUF, "gguf").fallback_layout]
+
+
+def _payload(dims: Sequence[int], block: Block) -> int:
     if not dims:
         return 0
-    block: Block | None = (
-        current_config().memoize(_block_tables)[0].get(int(ggml_type_id))
-    )
-    if block is None:
-        block = GGML[selected(GGUF, "gguf").fallback_layout]
     rows: int = 1
     for s in dims[1:]:
         rows *= max(1, int(s))
@@ -138,8 +147,18 @@ def _ggml_tensor_payload_bytes(dims: Sequence[int], ggml_type_id: int) -> int:
     )
 
 
-def _ggml_kv_bytes_per_elem(kv_dtype: str) -> float:
-    bpe: dict[str, float] = current_config().memoize(_block_tables)[1]
+def _ggml_kv_bytes_per_elem(
+    kv_dtype: str, source: str | os.PathLike[str] | GGUFSnapshot | None = None
+) -> float:
+    table: dict[str, float] | None = None
+    if isinstance(source, GGUFSnapshot):
+        if kv_dtype == source.kv_dtype:
+            return source.kv_bytes
+        table = source.kv_layouts
+    # The earliest GGUF images stored just the chosen cache layout.
+    bpe: dict[str, float] = (
+        table if table is not None else current_config().memoize(_block_tables)[1]
+    )
     key: str = str(kv_dtype).lower().strip()
     if key not in bpe:
         raise ValueError(
@@ -301,7 +320,78 @@ def scan_gguf_file(
     return meta, tensor_bytes, fstats
 
 
-def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
+@dataclass(frozen=True)
+class GGUFSnapshot:
+    """A self-contained packing declaration; the path only labels this snapshot."""
+
+    path: str
+    metadata: dict[str, Any]
+    tensors: dict[str, tuple[tuple[int, ...], int, int]]
+    stats: dict[str, Any]
+    defaults: GGUFDefaults
+    layouts: dict[int, tuple[str, Block]]
+    kv_dtype: str
+    kv_bytes: float
+    kv_layouts: dict[str, float] | None = None
+
+    @cached_property
+    def _geometry(self) -> dict[str, Any]:
+        # Tensor roles and packing are intrinsic to this immutable model.
+        # Sweeping devices and prompt lengths must not rescan all tensors.
+        return _packed_header(self)
+
+
+GGUFInput: TypeAlias = (
+    str | os.PathLike[str] | GGUFSnapshot | SemanticInput | Mapping[str, Any]
+)
+
+
+def packed_input(source: GGUFInput) -> GGUFSnapshot:
+    """Parse each file once; packing and model defaults travel together."""
+    if isinstance(source, GGUFSnapshot):
+        return source
+    if isinstance(source, (SemanticInput, Mapping)):
+        projection = SemanticInput.coerce(source)._interchange
+        if not isinstance(projection, GGUFSnapshot):
+            raise ValueError("Expected GGUF Semantic IR")  # noqa: TRY004 - mismatched format tag
+        return projection
+    meta, tensors, stats = scan_gguf_file(source)
+    defaults: GGUFDefaults = selected(GGUF, "gguf")
+    arch: str = meta.get("general.architecture", defaults.architecture)
+    # Only vocabulary cardinality is relevant to the cost query. Do not
+    # retain token text, chat templates or unrelated metadata.
+    metadata: dict[str, Any] = {
+        key: value
+        for key, value in meta.items()
+        if key in ("general.name", "general.architecture") or key.startswith(f"{arch}.")
+    }
+    tokens: Any = meta.get("tokenizer.ggml.tokens")
+    if isinstance(tokens, list):
+        metadata["tokenizer.ggml.tokens"] = {"_array_len": len(tokens)}
+    elif isinstance(tokens, dict):
+        metadata["tokenizer.ggml.tokens"] = tokens
+    names: dict[int, str] = {
+        block.id: name for name, block in GGML.items() if block.id is not None
+    }
+    layouts: dict[int, tuple[str, Block]] = {
+        code: (names.get(code, str(code)), _block(code))
+        for code in {value[1] for value in tensors.values()}
+    }
+    cache: str = settings("serving")["gguf_kv_dtype"]
+    return GGUFSnapshot(
+        str(source),
+        metadata,
+        tensors,
+        stats,
+        defaults,
+        layouts,
+        cache,
+        _ggml_kv_bytes_per_elem(cache),
+        current_config().memoize(_block_tables)[1].copy(),
+    )
+
+
+def inspect_gguf_header(gguf_path: GGUFInput) -> dict[str, Any]:
     """Read a `.gguf` v2/v3 metadata & tensor header in pure Python (`0 MB` weight load).
 
     Separates:
@@ -310,10 +400,14 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
       - `ngram_ple` external lookup tables (e.g. 51.2B N-gram in `Qwen3.8-Flash-Next`),
       - `mtp_nextn` speculative auxiliary blocks, and separate `d_head_k` / `d_head_v` + QSA sparse KV budget.
     """
-    p: pathlib.Path = pathlib.Path(gguf_path)
-    meta, tensor_bytes, fstats = scan_gguf_file(p)
+    # All published fields are scalars; each caller owns its editable copy.
+    return packed_input(gguf_path)._geometry.copy()
 
-    defaults: GGUFDefaults = selected(GGUF, "gguf")
+
+def _packed_header(packed: GGUFSnapshot) -> dict[str, Any]:
+    p: pathlib.Path = pathlib.Path(packed.path)
+    meta, tensor_bytes, fstats = packed.metadata, packed.tensors, packed.stats
+    defaults: GGUFDefaults = packed.defaults
     arch: str = str(meta.get("general.architecture", defaults.architecture))
     block_count: int = int(meta.get(f"{arch}.block_count", defaults.layers))
     nextn_layers: int = int(meta.get(f"{arch}.nextn_predict_layers", 0) or 0)
@@ -494,16 +588,22 @@ def inspect_gguf_header(gguf_path: str | os.PathLike[str]) -> dict[str, Any]:
     }
 
 
+def packed_draft(source: GGUFInput | None, gen_len: int | None) -> GGUFSnapshot | None:
+    """A prefill-only query does not use or require the draft checkpoint."""
+    generated: int = settings("serving")["gguf_gen_len"] if gen_len is None else gen_len
+    return packed_input(source) if source is not None and generated > 0 else None
+
+
 def analyze_gguf_generation(
-    gguf_path: str | os.PathLike[str],
-    gpu: GPU | None = None,
+    gguf_path: GGUFInput,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     prompt_len: int | None = None,
     gen_len: int | None = None,
     kv_dtype: str | None = None,
     context_capacity: int | None = None,
     batch_size: int | None = None,
-    draft_gguf_path: str | os.PathLike[str] | None = None,
+    draft_gguf_path: GGUFInput | None = None,
     spec_tokens: int = 0,
     expected_accept_tokens: float | None = None,
 ) -> dict[str, Any]:
@@ -513,22 +613,50 @@ def analyze_gguf_generation(
     `q4_0`/`q8_0`/`f16` KV-cache block sizing, allocated context VRAM overflow checks, and optional
     speculative decoding (`draft_gguf_path` + `spec_tokens`, both block-diffusion `dflash` and AR drafts).
     """
+    with physical(gpu) as target:
+        return packed_generation(
+            packed_input(gguf_path),
+            target,
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            kv_dtype=kv_dtype,
+            context_capacity=context_capacity,
+            batch_size=batch_size,
+            draft=packed_draft(draft_gguf_path, gen_len),
+            spec_tokens=spec_tokens,
+            expected_accept_tokens=expected_accept_tokens,
+        )
+
+
+def packed_generation(
+    packed: GGUFSnapshot,
+    target: BoundTarget,
+    *,
+    prompt_len: int | None = None,
+    gen_len: int | None = None,
+    kv_dtype: str | None = None,
+    context_capacity: int | None = None,
+    batch_size: int | None = None,
+    draft: GGUFSnapshot | None = None,
+    spec_tokens: int = 0,
+    expected_accept_tokens: float | None = None,
+) -> dict[str, Any]:
+    """Price a normalized tensor packing against one pinned physical environment."""
     convention: Mapping[str, Any] = settings("serving")
     prompt_len = convention["prompt_len"] if prompt_len is None else prompt_len
     gen_len = convention["gguf_gen_len"] if gen_len is None else gen_len
-    kv_dtype = convention["gguf_kv_dtype"] if kv_dtype is None else kv_dtype
+    if kv_dtype is None:
+        kv_dtype = packed.kv_dtype
     batch_size = convention["batch_size"] if batch_size is None else batch_size
-    device: GPU = gpu or default_device()
-    info: dict[str, Any] = inspect_gguf_header(gguf_path)
+    device: GPU = target.gpu
+    info: dict[str, Any] = inspect_gguf_header(packed)
     b_sz: int = max(1, int(batch_size))
     l0: int = max(1, int(prompt_len))
     t_gen: int = max(0, int(gen_len))
     draft_info: dict[str, Any] | None = (
-        inspect_gguf_header(draft_gguf_path)
-        if t_gen and draft_gguf_path is not None
-        else None
+        inspect_gguf_header(draft) if t_gen and draft is not None else None
     )
-    b_kv: float = _ggml_kv_bytes_per_elem(kv_dtype)
+    b_kv: float = _ggml_kv_bytes_per_elem(kv_dtype, packed)
 
     f_tc: float = float(device.peak_flops("bf16"))
     f_alu: float = float(device.peak_flops("fp32"))
@@ -559,7 +687,7 @@ def analyze_gguf_generation(
     q_ssm_state_one_way: float = b_sz * state_elements * policy.ssm_state_bytes
     kv_unit_per_tok: float = n_full * b_sz * hkv * dh_kv_sum * b_kv
     k_spec: int = max(0, int(spec_tokens)) if t_gen else 0
-    packed: inference.PackedModel = inference.PackedModel(
+    native_model: inference.PackedModel = inference.PackedModel(
         always_b,
         routed_pool_b,
         k_routed / n_routed_e if n_routed_e else 0,
@@ -571,7 +699,7 @@ def analyze_gguf_generation(
         qsa_budget,
     )
     result: inference.PackedResult = inference.evaluate_packed(
-        packed,
+        native_model,
         inference.Machine(f_tc, f_alu, bw, tau_g),
         policy.coefficients(),
         l0,

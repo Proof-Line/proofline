@@ -6,8 +6,10 @@ import re
 from pathlib import Path
 from typing import Any
 
+from proofline.evidence.targets import artifact_device
 from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
 
 from .policy import (
     Thresholds,
@@ -45,15 +47,24 @@ from .values import (
 def parse_sass_dump(
     sass_source: str | Path,
     *,
-    device: GPU | str | None = None,
+    device: GPU | str | ConstraintIR | None = None,
 ) -> dict[str, Any]:
     """Parse `cuobjdump --dump-sass` / `nvdisasm` output into COMPILED instruction & local-memory facts."""
+    with artifact_device(device) as gpu:
+        return _parse_sass_dump(
+            sass_source,
+            device=gpu,
+        )
+
+
+def _parse_sass_dump(
+    sass_source: str | Path,
+    *,
+    device: GPU | None = None,
+) -> dict[str, Any]:
     thresholds: Thresholds = active_thresholds()
     text, src_path = _load_text_source(sass_source, "SASS dump")
-    if isinstance(device, str):
-        dev_obj, _ = parse_device_spec(device)
-    else:
-        dev_obj = device
+    dev_obj: GPU | None = device
 
     kernels: list[dict[str, Any]] = []
     cur_name: str | None = None

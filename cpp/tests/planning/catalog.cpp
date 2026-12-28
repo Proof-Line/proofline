@@ -1,5 +1,6 @@
 #include "proofline/planning/catalog.hpp"
 #include "proofline/resources/catalog.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <array>
 #include <cassert>
@@ -28,6 +29,38 @@ main() {
     assert(std::abs(analysis.objective.usd_per_million - 0.142) <= 0.00005);
     assert(analysis.objective.tokens_per_second == result.primary.objective.tokens_per_second);
     assert(run.launch.batch == analysis.colocated->latency.batch);
+    namespace r = proofline::resources;
+    const r::ConstraintIR target = r::builtin_constraints("h100");
+    const auto primary = d::target_offer(
+        target,
+        d::builtin_encoding(target),
+        1,
+        h100.hourly_usd,
+        d::builtin_reserve_gib()
+    );
+    assert(primary.usable_bytes == h100.usable_bytes);
+    assert(primary.precision.weight_bytes == h100.precision.weight_bytes);
+    const auto sizing =
+        d::builtin_launch(model, target.profile(), d::builtin_scenario(), primary, result);
+    assert(sizing.batch == run.launch.batch);
+    // An image can give an installed alias a different meaning and carry
+    // an entirely new rate/layout pair with the default serving convention.
+    auto layouts = target.layouts();
+    auto aliases = target.aliases();
+    auto rates = target.profile().rates();
+    aliases["awq"] = "custom";
+    rates["custom"] = {1e12, 1e12, .75};
+    layouts["custom"] = {3, "fp16", true, false};
+    const r::ConstraintIR alternative(
+        r::ResourceProfile::from_rates(target.profile().device(), rates),
+        target.architecture(),
+        aliases,
+        layouts
+    );
+    const auto custom = d::builtin_encoding(alternative, "AWQ");
+    assert(custom.format == "custom" && custom.activation_bytes == 3 && !custom.sparse_capable);
+    const auto local = d::target_offer(alternative, custom, 1, 0, 0);
+    assert(local.precision.weight_bytes == .75 && local.machine.tensor_rate == 1e12);
     assert(result.sweep.size() == d::builtin_sweep().size());
     assert(result.economics.size() == 2 && result.economics[0].offer == 1);
     const auto& hardware = proofline::resources::builtin_target("h100");

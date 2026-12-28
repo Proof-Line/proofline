@@ -130,6 +130,13 @@ hardware profile remains a standalone input to `--gpu`. A model directory's
 `config.json` remains a model input. Both differ from a Proofline overlay:
 the overlay names and combines policies for multiple commands.
 
+Use `proofline --config examples/physical/target.toml constraints -o build/target.json`
+to save **one resolved machine**. The resulting [Constraint IR](constraint-ir.md)
+includes the device, effective architecture and numeric format conventions.
+`--constraints build/target.json` replays it on a different worker. That
+worker still supplies the search policy and query. Use `config show --json`
+instead to export editable settings and catalogs.
+
 The `program` table describes a workload with input axes, expressions, stage
 demands and dependencies. See [numeric formulas](expressions.md). Solver resource
 names and objectives are user-defined. A program's explicit resource or

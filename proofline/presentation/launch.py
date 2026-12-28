@@ -9,12 +9,14 @@ from string import Formatter
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import Catalog, settings
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.devices import GPU
+from proofline.presentation._numbers import _fmt_num
 from proofline.presentation.workload import prefill_only
 
 if TYPE_CHECKING:
     from proofline._native import deployment, launch_plan
     from proofline.engine.expression import Expression
+    from proofline.hardware.constraints import ConstraintIR
 
 
 _INPUTS: tuple[str, ...] = (
@@ -100,7 +102,7 @@ _RECIPES: Catalog[_Recipe] = Catalog("launch", _recipe)
 
 def emit_launch_configs(
     cfg: Any,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_gpus: int = 1,
     quant: str | None = None,
@@ -127,74 +129,87 @@ def emit_launch_configs(
         host_ram_gb = defaults["host_ram_gb"]
     if host_bw_gbs is None:
         host_bw_gbs = defaults["host_bw_gbs"]
-    device: GPU
-    parsed_n: int
-    device, parsed_n = parse_device_spec(gpu)
-    n_gpu: int = max(1, int(num_gpus) if int(num_gpus) > 1 else parsed_n)
-
-    from proofline._native import launch_plan
+    from proofline._native import launch_plan, serving_ir
+    from proofline.hardware.formats import NumericFormat, format_spec
+    from proofline.host.ir import SemanticInput, physical
     from proofline.serving.deployment import Offer, Study, prepare_study
     from proofline.serving.economics import report
+    from proofline.serving.ir import prepared_model
     from proofline.serving.launch import plan_launch
+    from proofline.serving.models import LLMConfig
 
-    sizing: launch_plan.LaunchSizing
-    slo: dict[str, Any]
-    if slo_report:
-        slo = slo_report
-        sizing = _legacy_sizing(
-            cfg, device, n_gpu, quant, prompt_len, gen_len, slo_report, offload_report
-        )
-    else:
-        study: Study = prepare_study(
-            cfg,
-            prompt_len=prompt_len,
-            gen_len=gen_len,
-            ttft_slo_ms=None,
-            tpot_slo_ms=None,
-            prefix_cache_hit_rate=None,
-        )
-        offer: Offer = study.offer(device, quant, num_gpus=n_gpu)
-        result: deployment.Recommendation = study.request.fit(offer.request, [], [])
-        slo = report(study, offer, result.primary)
-        sizing = (
-            launch_plan.launch_sizing(result)
-            if offload_report is None
-            else _legacy_sizing(
-                cfg,
-                device,
-                n_gpu,
-                quant,
-                prompt_len,
-                gen_len,
-                slo,
-                offload_report,
-                weights=result.primary.weights_bytes,
+    # Report-only callers can supply external launch metadata. A decoder
+    # query always uses the same prepared program and offer as fit.
+    if isinstance(cfg, (LLMConfig, SemanticInput, serving_ir.Model)):
+        cfg = prepared_model(cfg)
+    count: int | None = int(num_gpus) if int(num_gpus) > 1 else None
+    with physical(gpu, num_gpus=count) as machine:
+        device: GPU = machine.gpu
+        n_gpu: int = machine.count
+        offer: Offer | None = None
+        sizing: launch_plan.LaunchSizing
+        slo: dict[str, Any]
+        if slo_report:
+            layout: NumericFormat | None = format_spec(quant)
+            if layout is not None:
+                quant = layout.name
+            slo = slo_report
+            sizing = _legacy_sizing(
+                cfg, device, n_gpu, quant, prompt_len, gen_len, slo_report, offload_report
             )
-        )
+        else:
+            study: Study = prepare_study(
+                cfg,
+                prompt_len=prompt_len,
+                gen_len=gen_len,
+                ttft_slo_ms=None,
+                tpot_slo_ms=None,
+                prefix_cache_hit_rate=None,
+            )
+            offer = study.quote(machine, quant)
+            quant = offer.canonical_format
+            result: deployment.Recommendation = study.request.fit(offer.request, [], [])
+            slo = report(study, offer, result.primary)
+            sizing = (
+                launch_plan.launch_sizing(result)
+                if offload_report is None
+                else _legacy_sizing(
+                    cfg,
+                    device,
+                    n_gpu,
+                    quant,
+                    prompt_len,
+                    gen_len,
+                    slo,
+                    offload_report,
+                    weights=result.primary.weights_bytes,
+                )
+            )
 
-    plan, offload = plan_launch(
-        cfg,
-        device,
-        n_gpu,
-        quant,
-        prompt_len,
-        gen_len,
-        sizing,
-        host_ram_gb=host_ram_gb,
-        host_bw_gbs=host_bw_gbs,
-        dist_strategy=dist_strategy,
-    )
-    return render_launch(
-        cfg,
-        device,
-        n_gpu,
-        quant,
-        gen_len,
-        plan,
-        slo,
-        offload if offload_report is None else offload_report,
-        model_ref,
-    )
+        plan, offload = plan_launch(
+            cfg,
+            device,
+            n_gpu,
+            quant,
+            prompt_len,
+            gen_len,
+            sizing,
+            host_ram_gb=host_ram_gb,
+            host_bw_gbs=host_bw_gbs,
+            dist_strategy=dist_strategy,
+            offer=offer,
+        )
+        return render_launch(
+            cfg,
+            device,
+            n_gpu,
+            quant,
+            gen_len,
+            plan,
+            slo,
+            offload if offload_report is None else offload_report,
+            model_ref,
+        )
 
 
 def _legacy_sizing(
@@ -229,7 +244,7 @@ def _legacy_sizing(
         weights = (
             make_plan(
                 cfg,
-                lower_target(device, _coerce_quant_spec(quant)),
+                lower_target(device, _coerce_quant_spec(quant), cfg),
                 max(1, prompt),
                 max(0, generated),
             )
@@ -300,8 +315,13 @@ def render_launch(
         and slo.get("pd_disaggregated_best")
     ):
         pd = slo["pd_disaggregated_best"]
+        price: str = (
+            "unknown price" if slo.get("fleet_hourly_usd") == 0
+            else f"${_fmt_num(pd['usd_per_1m_output_tokens'], '.3f')}/1M out tok"
+        )
         notes.append(
-            f"PD disaggregation recommended: dedicate {pd['prefill_gpus']} GPU(s) to Prefill and {pd['decode_gpus']} GPU(s) to Decode ({pd['output_tok_per_s']:.0f} out tok/s, ${pd['usd_per_1m_output_tokens']:.3f}/1M out tok)."
+            f"PD disaggregation recommended: dedicate {pd['prefill_gpus']} GPU(s) to Prefill and "
+            f"{pd['decode_gpus']} GPU(s) to Decode ({pd['output_tok_per_s']:.0f} out tok/s, {price})."
         )
     if off is not None and plan.pinned:
         rate: str = (

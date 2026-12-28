@@ -1,0 +1,5 @@
+version = 1
+
+# Change off-chip bandwidth only. The unit is bytes per second.
+[catalogs.devices.h100]
+BW = 1.0e12

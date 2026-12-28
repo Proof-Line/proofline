@@ -184,6 +184,16 @@ struct Step {
     std::span<const Layout> layouts
 );
 
+[[nodiscard]] std::vector<Step> train_projected(
+    const Model& model,
+    const Device& device,
+    const Network& network,
+    const Training& workload,
+    const Recovery& recovery,
+    std::span<const Layout> layouts,
+    double vocabulary_delta
+);
+
 struct Service {
     Model model;
     Device device;

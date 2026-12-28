@@ -205,6 +205,40 @@ bind_parallel(py::module_& m) {
         py::call_guard<py::gil_scoped_release>()
     );
     m.def(
+        "minimum_hbm_bytes",
+        &minimum_hbm_bytes,
+        arg("target"),
+        arg("workload"),
+        arg("estimate"),
+        arg("minimum_io")
+    );
+    m.def(
+        "evaluate_generation",
+        &evaluate_generation,
+        arg("target"),
+        arg("workload"),
+        arg("strategy"),
+        arg("precision"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
+        "recommend_generation",
+        &recommend_generation,
+        arg("target"),
+        arg("workload"),
+        arg("search"),
+        arg("precision"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
+        "recommend_fixed",
+        &recommend_fixed,
+        arg("target"),
+        arg("workload"),
+        arg("search"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
         "recommend",
         &recommend,
         arg("target"),

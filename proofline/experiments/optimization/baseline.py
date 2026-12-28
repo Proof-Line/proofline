@@ -9,6 +9,7 @@ from torch import nn
 from proofline.experiments.bench import build_workload_identity
 from proofline.experiments.optimization.buffers import _compute_module_buffer_digest
 from proofline.experiments.optimization.identity import _compute_module_code_digest
+from proofline.hardware.devices import _dtype_key
 
 
 def verify_baseline(
@@ -27,7 +28,7 @@ def verify_baseline(
     ):
         raise ValueError("Persisted session baseline is missing workload_identity authentication")
     actual: Mapping[str, Any] = build_workload_identity(
-        model, example, dtype=str(config["dtype"]), eval_mode=bool(config["eval_mode"])
+        model, example, dtype=_dtype_key(config["dtype"]), eval_mode=bool(config["eval_mode"])
     )
     for key in (*required, "baseline_param_count", "baseline_param_digest"):
         if actual.get(key) != identity.get(key):

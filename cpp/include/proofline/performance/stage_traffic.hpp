@@ -45,9 +45,17 @@ struct StageTraffic {
     std::size_t max_reuse{};
 };
 
+// Keep the original value-returning ABI. Repricing an observation at a
+// different storage width additionally needs the parameter share per stage.
+struct StageBreakdown : StageTraffic {
+    std::vector<ByteCount> parameter_reads;
+};
+
 // Use execution order for read events, stage order for cache reuse. The
 // outer result-escape span contains one (possibly empty) map per stage.
 // Compulsory model I/O additionally includes outputs returned to the caller.
 [[nodiscard]] StageTraffic
 account_stages(std::span<const StageRead> reads, std::span<const StorageBytes> returned);
+[[nodiscard]] StageBreakdown
+stage_breakdown(std::span<const StageRead> reads, std::span<const StorageBytes> returned);
 } // namespace proofline::performance

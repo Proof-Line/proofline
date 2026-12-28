@@ -1,4 +1,6 @@
 #include "../../src/kernels/moe_geometry.hpp"
+#include <limits>
+#include <proofline/kernels/codegen.hpp>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -40,6 +42,12 @@ struct Wide {
     Wide
     ceil(Count d) const {
         return Wide((n + py::int_(d - 1)).attr("__floordiv__")(py::int_(d)));
+    }
+
+    Count
+    bounded() const {
+        constexpr Count largest = std::numeric_limits<Count>::max();
+        return n > py::int_(largest) ? largest : n.cast<Count>();
     }
 
     double
@@ -85,15 +93,16 @@ solve(
     std::vector<Wide> counts;
     for (const py::handle n : routed)
         counts.emplace_back(py::cast<py::int_>(n));
-    const moe::Work work = moe::project(query, Wide(hidden), Wide(ffn), gated, counts);
+    moe::Work work = moe::project(query, Wide(hidden), Wide(ffn), gated, counts, top_k);
     py::gil_scoped_release release;
-    return moe::select(query, work, top_k);
+    return moe::select(query, std::move(work), top_k);
 }
 } // namespace
 
 void
 bind_moe_search(py::module_& m) {
     using namespace proofline::kernels;
+    m.def("emitted_element_bytes", &emitted_element_bytes);
     using Axis = std::vector<nongemm::Count>;
     py::class_<MoeSearch>(m, "Search")
         .def(
@@ -108,8 +117,25 @@ bind_moe_search(py::module_& m) {
                 occupancy::Count,
                 occupancy::Count,
                 double,
-                double
-            >()
+                double,
+                occupancy::Count,
+                bool,
+                std::optional<nongemm::Count>
+            >(),
+            py::arg("machine"),
+            py::arg("limits"),
+            py::arg("block_m"),
+            py::arg("block_n"),
+            py::arg("block_k"),
+            py::arg("warps"),
+            py::arg("stages"),
+            py::arg("reserve"),
+            py::arg("cap"),
+            py::arg("activation_bytes"),
+            py::arg("weight_bytes"),
+            py::arg("atom_k") = 1,
+            py::arg("async_copy") = false,
+            py::arg("triton_bytes") = py::none()
         );
     py::class_<MoeChoice>(m, "Choice")
         .def_readonly("block_m", &MoeChoice::block_m)
@@ -130,6 +156,25 @@ bind_moe_search(py::module_& m) {
         .def_readonly("efficiency", &MoeChoice::efficiency)
         .def_readonly("binding", &MoeChoice::binding);
     py::class_<MoePlan>(m, "Plan")
+        .def_property_readonly(
+            "domain",
+            [](const MoePlan& plan) {
+                const MoeDomain& d = plan.domain;
+                py::dict result;
+                result["block_m"] = d.block_m;
+                result["block_n"] = d.block_n;
+                result["block_k"] = d.block_k;
+                result["warps"] = d.warps;
+                result["max_stages"] = d.max_stages;
+                result["shared_bytes_per_cta"] = d.capacity.shared_bytes;
+                result["max_warps_per_cta"] = d.capacity.warps;
+                result["admitted_tiles"] = d.admitted_tiles;
+                result["priced_tiles"] = d.priced_tiles;
+                result["team_windows"] = d.team_windows;
+                result["stage_windows"] = d.stage_windows;
+                return result;
+            }
+        )
         .def_readonly("useful_flops", &MoePlan::useful_flops)
         .def_readonly("weight_bytes", &MoePlan::weight_bytes)
         .def_readonly("compulsory_bytes", &MoePlan::compulsory_bytes)

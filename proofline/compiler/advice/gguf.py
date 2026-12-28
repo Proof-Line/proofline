@@ -2,35 +2,40 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Mapping
 from dataclasses import asdict
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import gguf_advice as native
 from proofline._native import routing
 from proofline.compiler.advice.prescriptions import GraphPrescription
 from proofline.compiler.plans.policy import GGUF, current_policy
 from proofline.config import settings
-from proofline.graph.stages import default_gpu
 from proofline.hardware.devices import GPU
-from proofline.serving.llm_moe import (
-    analyze_gguf_generation,
-    scan_gguf_file,
+from proofline.host.ir import BoundTarget, physical
+from proofline.serving.gguf import (
+    GGUFInput,
+    GGUFSnapshot,
+    packed_draft,
+    packed_generation,
+    packed_input,
 )
 from proofline.serving.routing import OffloadStudy, prepare_offload
 
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+
 
 def advise_gguf_graph(
-    gguf_path: str | os.PathLike[str],
-    gpu: GPU | None = None,
+    gguf_path: GGUFInput,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     prompt_len: int | None = None,
     gen_len: int | None = None,
     kv_dtype: str | None = None,
     batch_size: int | None = None,
     context_capacity: int | None = None,
-    draft_gguf_path: str | os.PathLike[str] | None = None,
+    draft_gguf_path: GGUFInput | None = None,
     spec_tokens: int = 0,
     mean_accept_len: float | None = None,
     measured_cycle_ms: float | None = None,
@@ -38,47 +43,64 @@ def advise_gguf_graph(
     """Inspect every layer/tensor of a `.gguf` model (+ optional speculative draft) and rank
     concrete computation-graph & speculative-dispatch optimizations by `saved_us` per pass/cycle.
     """
-    from proofline.serving.gguf import GGML
-
-    names: dict[int, str] = {
-        block.id: name.upper() for name, block in GGML.items() if block.id is not None
-    }
-    nonlinear: set[int] = {
-        block.id for block in GGML.values() if block.id is not None and block.nonlinear
-    }
-    device: GPU = gpu or default_gpu()
-    policy: GGUF = current_policy().gguf
     convention: Mapping[str, Any] = settings("serving")
     # The advisor historically uses the general generation horizon. Bind it
     # before dispatch so that the GGUF report and placement use the same job.
     gen_len = convention["gen_len"] if gen_len is None else gen_len
     batch: int = max(1, int(convention["batch_size"] if batch_size is None else batch_size))
-    _, tmap, _ = scan_gguf_file(gguf_path)
-    base_rep = analyze_gguf_generation(
-        gguf_path,
-        device,
-        prompt_len=prompt_len,
-        gen_len=gen_len,
-        batch_size=batch,
-        kv_dtype=kv_dtype,
-        context_capacity=context_capacity,
-        draft_gguf_path=draft_gguf_path,
-        spec_tokens=spec_tokens,
-        expected_accept_tokens=mean_accept_len,
-    )
+    with physical(gpu) as target:
+        packed: GGUFSnapshot = packed_input(gguf_path)
+        base_rep = packed_generation(
+            packed,
+            target,
+            prompt_len=prompt_len,
+            gen_len=gen_len,
+            batch_size=batch,
+            kv_dtype=kv_dtype,
+            context_capacity=context_capacity,
+            draft=packed_draft(draft_gguf_path, gen_len),
+            spec_tokens=spec_tokens,
+            expected_accept_tokens=mean_accept_len,
+        )
+        return advise_packed(
+            packed,
+            target,
+            base_rep,
+            batch,
+            has_draft=draft_gguf_path is not None,
+            mean_accept_len=mean_accept_len,
+            measured_cycle_ms=measured_cycle_ms,
+        )
+
+
+def advise_packed(
+    packed: GGUFSnapshot,
+    machine: BoundTarget,
+    base_rep: dict[str, Any],
+    batch: int,
+    *,
+    has_draft: bool = False,
+    mean_accept_len: float | None = None,
+    measured_cycle_ms: float | None = None,
+) -> dict[str, Any]:
+    """Rank the same packed tensors and generation trajectory as the check."""
+    names: dict[int, str] = {code: name.upper() for code, (name, _) in packed.layouts.items()}
+    nonlinear: set[int] = {code for code, (_, block) in packed.layouts.items() if block.nonlinear}
+    device: GPU = machine.gpu
+    policy: GGUF = current_policy().gguf
     hdr: dict[str, Any] = base_rep["model_info"]
     prompt_len = int(base_rep["prompt_len"])
     gen_len = int(base_rep["gen_len"])
     spec_tokens = int(base_rep["speculative"]["spec_tokens"]) if base_rep["speculative"] else 0
 
     study: native.Study = native.Study(
-        base_rep, device, policy, batch, draft_gguf_path is not None, measured_cycle_ms
+        base_rep, device, policy, batch, has_draft, measured_cycle_ms
     )
     placement: routing.Placement | None = None
     off_rep: dict[str, Any] = {}
     if study.needs_offload:
         offload: OffloadStudy = prepare_offload(
-            gguf_path,
+            packed,
             device,
             gguf_kv_dtype=base_rep["kv_dtype"],
             prompt_len=prompt_len,
@@ -88,7 +110,7 @@ def advise_gguf_graph(
         )
         placement = offload.request.place()
         off_rep = offload.report(placement)
-    advice: native.Advice = study.advise(tmap, nonlinear, placement)
+    advice: native.Advice = study.advise(packed.tensors, nonlinear, placement)
     prescriptions: list[dict[str, Any]] = []
     m_batch: int = advice.verify_batch
     n_sm: int = max(1, int(device.sm_count))

@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.lowering.types import _VALID_DTYPE_KEYS
-from proofline.hardware.devices import _dtype_key, dtype_bytes
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _infer_quant_mode(cfg: Mapping[str, Any], dtype_key: str, fuse_fp8: bool) -> str:
@@ -147,6 +147,7 @@ def _resolve_group_precision(
     base_dtype: str,
     layer_prec_map: Mapping[str, Mapping[str, Any]],
     *,
+    constraints: ConstraintIR,
     fuse_fp8_epilogue: bool,
     is_gemm: bool,
     is_reduction: bool,
@@ -160,7 +161,7 @@ def _resolve_group_precision(
             matched_key = cand
             break
 
-    eff_dtype = _dtype_key(raw["dtype"]) if isinstance(raw.get("dtype"), str) and raw["dtype"].strip() else base_dtype
+    eff_dtype = constraints.canonical_format(raw["dtype"]) if isinstance(raw.get("dtype"), str) and raw["dtype"].strip() else base_dtype
     if eff_dtype not in _VALID_DTYPE_KEYS:
         eff_dtype = base_dtype
 
@@ -207,27 +208,15 @@ def _resolve_group_precision(
     }
 
 
-def _elem_bytes_for_role(prec: Mapping[str, Any], role: str) -> float:
-    dt = str(prec.get("dtype", "bf16"))
+def _elem_bytes_for_role(
+    prec: Mapping[str, Any], role: str, constraints: ConstraintIR
+) -> float:
+    from proofline.host.operators import activation_bytes
+
+    base: str = str(prec["dtype"])
     if role == "weight":
-        wdt = _dtype_key(prec.get("weight_dtype") or dt)
-        if dt in ("w4a16", "w4a8"):
-            return 0.515625
-        if dt == "w8a16":
-            return 1.015625
-        if dt in ("fp8_block", "mxfp8", "mxfp6", "nvfp4", "mxfp4"):
-            return float(dtype_bytes(dt))
-        return float(dtype_bytes(wdt if wdt in _VALID_DTYPE_KEYS else dt))
-    if role == "act":
-        if dt in ("w4a16", "w8a16"):
-            return 2.0
-        if dt == "w4a8":
-            return 1.03125
-        if dt in ("fp8_block", "mxfp8", "mxfp6", "nvfp4", "mxfp4"):
-            return float(dtype_bytes(dt))
-        adt = _dtype_key(prec.get("act_dtype") or dt)
-        return float(dtype_bytes(adt if adt in _VALID_DTYPE_KEYS else dt))
-    # output tensor (standard high-precision activation output unless FP8 epilogue writes FP8+scales)
-    if dt in ("fp32", "tf32", "fp64"):
-        return float(dtype_bytes(dt))
-    return 2.0
+        return constraints.profile.storage_bytes(
+            constraints.canonical_format(prec.get("weight_dtype") or base)
+        )
+    # The final quantizing epilogue, when present, prices its own output.
+    return activation_bytes(constraints, constraints.canonical_format(prec.get("act_dtype") or base))

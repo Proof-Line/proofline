@@ -1,3 +1,4 @@
+#include <proofline/inference_memory.hpp>
 #include <proofline/planning/launch_plan.hpp>
 
 #include <algorithm>
@@ -71,7 +72,7 @@ expert_tiers(
                              + head * (arch.embedding.tied ? 1 : 2)
                              + arch.embedding.vision_params)
                                 * precision.weight_bytes
-                            + head * (precision.head_bytes - precision.weight_bytes);
+                            + inference::vocabulary_delta(head, arch.embedding.tied, precision);
     const Count recurrent = m.layers - m.global_layers - m.sliding_layers;
     const ExpertStorage storage{
         m.layers,

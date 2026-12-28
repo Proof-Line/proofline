@@ -26,6 +26,13 @@ def _default(name: str) -> Any:
 
 
 def mlp_matrix_count(mlp_type: str) -> int:
+    # Detached decoder programs pin the actual number of matrices, even
+    # when the caller uses a different activation catalog. Preserve the
+    # existing record schema so replace(), asdict() and old pickles compose.
+    if mlp_type.startswith("matrices:"):
+        value: str = mlp_type.removeprefix("matrices:")
+        if value.isascii() and value.isdigit() and int(value) > 0:
+            return int(value)
     matrices: Mapping[str, int] = MODEL_FORMATS["native"]["mlp_matrices"]
     return matrices.get(mlp_type.lower(), matrices["default"])
 

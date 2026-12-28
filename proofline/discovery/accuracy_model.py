@@ -347,6 +347,9 @@ def _evaluate_latencies(
             gpu.peak_flops(recipe.compute_dtype, sparse_24=recipe.sparse_24),
             scalar_peak,
             recipe.accum_dtype == "fp16",
+            spec.get("valid_pairs", 0),
+            spec.get("weight_copies", 1),
+            spec.get("expert_matrices", 3),
         )
         special_rate: float = special_peak * (gpu.sfu_approx_multiplier if recipe.fast_math_sfu else 1.0)
         rows.append((frame, special_rate, recipe.quant_overhead_ratio))

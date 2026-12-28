@@ -6,9 +6,7 @@ from typing import Any
 from proofline.compiler.fusion.adjoints import _node_primary_out_bytes
 from proofline.compiler.fusion.contracts import KernelContract
 from proofline.compiler.fusion.passes import BackwardProblem, FanIn, Liveness, Primals
-from proofline.graph.autodiff_bounds import (
-    OpNode,
-)
+from proofline.graph.ir import OpNode
 
 
 def analyze_fan_in(

@@ -2,6 +2,33 @@
 
 All notable changes to Proofline are documented here.
 
+## Unreleased — paired engine replay
+
+- [Existing calls and saved programs share execution](docs/architecture.md#one-execution-path-per-question).
+  Combined reports observe a stateful model once per invocation. In-memory
+  stages, comparisons, rewrites and kernel trials reuse that observation.
+  Physical views retain their resolved ISA and private format aliases.
+- [Reuse a capture](docs/dual-ir.md#keep-existing-calls-reuse-the-observation)
+  through `Engine.analyze`, or supply direct kernel dimensions to `schedule`
+  and `forge`. Explicit operator specifications and linked sites use the
+  same AutoOpt portfolio. New model sessions retain their observation for
+  detached ranking and retargeting. Older sessions keep their replay contract.
+
+- [Bind a saved semantic program and a physical environment](docs/dual-ir.md)
+  once. Reuse them in the SDK, CLI and MCP for analysis, generation,
+  training, system planning, compilation, search, tuning and evidence.
+  `proofline skill paired` ships a runnable example.
+- Compose native graph and decoder costs with [custom resource stages](docs/program.md).
+  Shared weights occupy one allocation; repeated accesses contribute traffic
+  per use. Storage, activation, index, cache and vocabulary widths have
+  independent roles.
+- [Emit standalone kernels or a lifted-state implementation](docs/compiler.md)
+  from saved documents. Original-source publication checks the matching
+  checkout. A live capture exposes its observed path as `CapturedProgram.semantic`.
+- [Replay tuning sessions and measurements](docs/experiments.md) with
+  semantic, binding, workload and physical identities. Retargeting keeps
+  recorded wall time distinct from the new modeled estimate.
+
 ## v2.3.0 — Native engine and editable PyTorch source
 
 ### Installation and migration

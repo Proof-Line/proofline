@@ -12,9 +12,8 @@ from typing import Any, Callable, ParamSpec, Protocol, Sequence, TypeGuard
 from proofline._native import nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline.config import current_config
-from proofline.hardware.devices import (
-    GPU,
-)
+from proofline.hardware.constraints import ConstraintIR, _host_device
+from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import ScheduleDefaults
 
 
@@ -74,8 +73,23 @@ def _assert_finite_json(report: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
-def _resolve_gpu(device: GPU | str | None) -> GPU:
-    return ScheduleDefaults().device(device)
+def _resolve_gpu(
+    device: GPU | ConstraintIR | str | None,
+    defaults: ScheduleDefaults | None = None,
+    spelling: str | None = None,
+) -> GPU:
+    return _host_device(schedule_target(device, defaults or ScheduleDefaults(), spelling))
+
+
+def schedule_target(
+    device: GPU | ConstraintIR | str | None, defaults: ScheduleDefaults, spelling: str | None
+) -> ConstraintIR:
+    ir: ConstraintIR = defaults.target(device)
+    if isinstance(device, GPU) and spelling is not None:
+        # Legacy GPU subclasses may expose mutable overrides. Preserve their
+        # validation even on a hit in the immutable search cache.
+        _validate_device_numbers(device, ir.canonical_format(spelling))
+    return ir
 
 
 def _validate_device_numbers(
@@ -171,9 +185,10 @@ def _cached_plan(solve: Callable[_Args, _Report]) -> Callable[_Args, _Report]:
             hash(args)
         except TypeError:
             return solve(*args, **kwargs)
-        if not _cacheable_options(kwargs):
+        options: Mapping[str, object] = kwargs
+        if not _cacheable_options(options):
             return solve(*args, **kwargs)
         cached: _PlanLookup = current_config().memoize(factory)
-        return copy.deepcopy(cached(*args, **kwargs))
+        return copy.deepcopy(cached(*args, **options))
 
     return run

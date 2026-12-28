@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from typing import Any, Literal
 
@@ -28,16 +28,13 @@ from proofline.hardware.devices import GPU, _dtype_key
 from proofline.hardware.memory_tier import (
     CacheRegime,
     MemoryTier,
-    ResolvedInterface,
-    cpu_cache_tiers,
-    default_unified_l1_smem_bytes,
-    resolve_interfaces,
 )
+from proofline.hardware.memory_tier import ResolvedInterface as ResolvedInterface
+from proofline.hardware.memory_tier import resolve_interfaces as resolve_interfaces
 
 BoundKind = Literal["unconditional", "schedule_conditioned", "equivalence_class"]
 SemanticsKind = Literal["fixed_dag", "exact_cse", "algebraic"]
 
-_GIB_INT: int = 1024**3
 _PS_PER_S: int = 10**12
 _PS_PER_US: int = 10**6
 _PS_PER_NS: int = 10**3
@@ -192,113 +189,36 @@ def device_memory_tiers(
     include_host_spill: bool = True,
 ) -> tuple[MemoryTier, ...]:
     """Resolve a device's unified K-tier MemoryHierarchy (GPU, CPU 3-level, or Apple Silicon)."""
-    explicit = getattr(device, "memory_tiers", None)
-    if explicit:
-        return tuple(explicit)
+    # Formal reports historically use different labels for these levels.
+    # Preserve the spelling, not a second model of their capacities or rates.
+    hierarchy = getattr(device, "memory_hierarchy", None)
+    if not callable(hierarchy):
+        tiers: tuple[MemoryTier, ...] = tuple(getattr(device, "memory_tiers", ()) or ())
+        if tiers:
+            return tiers
+        # The proof protocol predates GPU, and some callers supply a small
+        # record of device attributes instead of a named catalog profile.
+        from dataclasses import fields
 
-    arch = str(getattr(device, "arch", "generic")).lower()
-    vendor = str(getattr(device, "vendor", "unknown")).lower()
-    sms = max(1, int(getattr(device, "sm_count", 1)))
-    vram_b = max(
-        0.0,
-        float(device.usable_vram_bytes(0.0, usable_fraction))
-        if hasattr(device, "usable_vram_bytes")
-        else float(getattr(device, "vram_gb", 80.0)) * float(_GIB_INT) * usable_fraction,
+        facts: dict[str, Any] = {
+            f.name: getattr(device, f.name) for f in fields(GPU) if hasattr(device, f.name)
+        }
+        facts.setdefault("name", "custom")
+        facts.setdefault("F", device.peak_flops("bf16"))
+        facts.setdefault("t", device.tau_graph)
+        hierarchy = GPU(**facts).memory_hierarchy
+    resolved: tuple[MemoryTier, ...] = hierarchy(
+        usable_fraction=usable_fraction,
+        unified_spill_bps=unified_spill_gbs * 1e9,
+        include_host_spill=include_host_spill,
     )
-    host_bw = float(getattr(device, "host_bw_gbs", 56.0)) * 1e9
-    if getattr(device, "unified_memory", False):
-        host_bw = min(host_bw, float(unified_spill_gbs) * 1e9)
-
-    if vendor == "cpu" or arch.startswith("cpu"):
-        l2_per_core = float(getattr(device, "smem_per_sm_kb", 1024.0)) * 1024.0
-        l3_total = float(getattr(device, "sram_bytes", 0.0))
-        l2_bw = float(getattr(device, "l2_bw_gbs", 0.0) or 0.0) * 1e9
-        return cpu_cache_tiers(
-            cores=sms,
-            regfile_per_core_bytes=float(getattr(device, "regfile_per_sm_kb", 16.0)) * 1024.0,
-            l1d_per_core_bytes=32.0 * 1024.0,
-            l1d_agg_bw_bps=0.0,
-            l2_per_core_bytes=l2_per_core,
-            l2_agg_bw_bps=l2_bw if l3_total <= 0.0 else max(l2_bw * 2.0, l2_bw),
-            l3_per_ccx_bytes=l3_total,
-            l3_agg_bw_bps=l2_bw,
-            num_ccx=1,
-            dram_bytes=vram_b if vram_b > 0.0 else math.inf,
-            dram_bw_bps=float(device.BW),
-            l2_inclusive=False,
-            l3_inclusive=False,
-            coherent_l3_bypass=True,
-        )
-
-    # Conservative per-SM / per-core on-chip fast storage: L1+SMEM + RF + TMEM
-    smem_b = float(getattr(device, "smem_per_sm_kb", 64.0)) * 1024.0
-    sm_sram_b = float(getattr(device, "sm_sram_bytes", smem_b))
-    unified_l1_smem_b = default_unified_l1_smem_bytes(arch, smem_b, sm_sram_b)
-    rf_b = float(getattr(device, "regfile_per_sm_kb", 256.0)) * 1024.0
-    tmem_b = float(getattr(device, "tmem_per_sm_kb", 0.0)) * 1024.0
-    onchip_sm_b = unified_l1_smem_b + rf_b + tmem_b
-
-    tiers: list[MemoryTier] = [
-        MemoryTier(
-            level_name="sm_onchip" if vendor != "apple" else "onchip_tg",
-            capacity_per_domain_bytes=onchip_sm_b,
-            bandwidth_bps=0.0,
-            num_domains=sms,
-            inclusive_with_inner=False,
-            peer_group_size=float(max(1, int(getattr(device, "cluster_max_sms", 1)))),
-            persists_across_launches=False,
-            non_inclusive_storage=True,
-            tier_class="on_chip_local",
-        )
-    ]
-
-    l2_b = float(getattr(device, "l2_bytes", getattr(device, "sram_bytes", 0.0)))
-    l2_bw = float(getattr(device, "l2_bw_gbs", 0.0) or 0.0) * 1e9
-    if l2_b > 0.0:
-        tiers.append(
-            MemoryTier(
-                level_name="slc" if vendor == "apple" else "l2",
-                capacity_per_domain_bytes=l2_b,
-                bandwidth_bps=l2_bw,
-                num_domains=1,
-                inclusive_with_inner=False,
-                peer_group_size=1.0,
-                persists_across_launches=True,
-                non_inclusive_storage=False,
-                tier_class="shared_cache",
-                sub_ports_per_domain=sms,
-            )
-        )
-
-    tiers.append(
-        MemoryTier(
-            level_name="unified_ram" if getattr(device, "unified_memory", False) else "hbm",
-            capacity_per_domain_bytes=vram_b if vram_b > 0.0 else math.inf,
-            bandwidth_bps=float(device.BW),
-            num_domains=1,
-            inclusive_with_inner=False,
-            peer_group_size=1.0,
-            persists_across_launches=True,
-            non_inclusive_storage=False,
-            tier_class="main_memory",
-        )
+    if getattr(device, "memory_tiers", None):
+        return resolved
+    labels: dict[str, str] = {"core_onchip": "onchip_tg", "l2_slc": "slc", "host": "host_pcie"}
+    return tuple(
+        replace(tier, level_name=labels[tier.level_name]) if tier.level_name in labels else tier
+        for tier in resolved
     )
-
-    if include_host_spill and host_bw > 0.0:
-        tiers.append(
-            MemoryTier(
-                level_name="nvme_swap" if getattr(device, "unified_memory", False) else "host_pcie",
-                capacity_per_domain_bytes=math.inf,
-                bandwidth_bps=host_bw,
-                num_domains=1,
-                inclusive_with_inner=False,
-                peer_group_size=1.0,
-                persists_across_launches=True,
-                non_inclusive_storage=False,
-                tier_class="host_interconnect",
-            )
-        )
-    return tuple(tiers)
 
 
 def device_alu_flops(device: GPU, dtype: str) -> float:
@@ -328,8 +248,9 @@ def device_tc_flops(device: GPU, dtype: str, *, allow_fp16_accum: bool = True) -
 
 def device_sfu_ops_per_sec(device: GPU) -> float:
     """Physical hardware SFU throughput [MUFU ops/s] (fixes 2x-4x too-low fallback ratios)."""
-    if getattr(device, "F_sfu", None) is not None:
-        return float(device.F_sfu)
+    explicit: float | None = getattr(device, "F_sfu", None)
+    if explicit is not None:
+        return float(explicit)
     arch = str(getattr(device, "arch", "generic")).lower()
     fp32 = float(device.peak_flops("fp32"))
     if arch in ("sm70", "sm75", "sm80"):

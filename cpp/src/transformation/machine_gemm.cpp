@@ -1,404 +1,153 @@
 #include "machine_tiles.hpp"
 
 #include "proofline/graph.hpp"
-#include "proofline/kernels/kernel_catalog.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 
 namespace proofline::transformation::machine {
 namespace {
-using occupancy::Count;
 
-// One legal K depth and one allocation per output tile give the chain solver
-// a small envelope without running the exhaustive schedule search at each split.
-std::optional<Tile>
-allocate(
-    const Target& target,
-    const kernels::GemmPolicy& policy,
-    Count m,
-    Count n,
-    Count k,
-    Count stages,
-    std::span<const Count> warp_counts,
-    std::size_t shared_bytes = 0
+schedule::GemmWidths
+uniform(const Target& target) {
+    const double width = target.element_bytes;
+    return {width, width, width};
+}
+
+double
+cache_bound_for(
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    std::size_t batch,
+    schedule::GemmWidths widths,
+    double capacity
 ) {
-    const auto& limits = target.limits;
-    // The CUDA scalar tile widens before staging and pads its transposed
-    // panel. Off-chip traffic still uses the original dtype.
-    const double element = shared_bytes ? sizeof(float) : target.element_bytes;
-    const double scratch = shared_bytes ? shared_bytes : (double(m) + n) * k * stages * element;
-    const double capacity = target.shared_bytes > 0 ? target.shared_bytes : limits.smem_per_sm;
-    if ((capacity > 0 && scratch > capacity)
-        || (limits.smem_per_cta > 0 && scratch > limits.smem_per_cta))
-        return {};
-    const double area = double(m) * n;
-    double issue = 1.;
-    for (const auto& [bound, rate] : policy.issue_by_area) {
-        if (area <= bound) {
-            issue = rate;
-            break;
-        }
-    }
-    if (stages > 1) {
-        for (const auto& [bound, rate] : policy.loop_by_bytes) {
-            if (k * element < bound) {
-                issue *= rate;
-                break;
-            }
-        }
-    }
-    Tile tile{double(m), double(n), double(k), issue, scratch, 0., 0., double(stages)};
-    if (!limits.supported) {
-        tile.resident = capacity > 0 ? std::floor(capacity / scratch) : 1.;
-        tile.occupancy = 1.;
-        return tile;
-    }
-    const double fragment =
-        (double(m) + n) * std::min(k, policy.registers.fragment_k) * element / sizeof(float);
-    for (const Count warps : warp_counts) {
-        const Count threads = warps * limits.warp_size;
-        const Count registers =
-            policy.registers.base
-            + static_cast<Count>(std::ceil(area / threads) + std::ceil(fragment / threads));
-        const occupancy::Result allocation =
-            occupancy::evaluate(limits, {registers, threads, scratch});
-        if (allocation.infeasible)
-            continue;
-        // A lower warp count can put more outstanding panels on one SM.
-        const double resident = std::min<double>(
-            allocation.resident_ctas,
-            std::floor(capacity / allocation.allocated_smem)
-        );
-        const double active = resident * allocation.warps_per_cta / limits.max_warps;
-        if (resident > tile.resident || (resident == tile.resident && active > tile.occupancy)) {
-            tile.resident = resident;
-            tile.occupancy = active;
-        }
-    }
-    if (tile.resident == 0)
-        return {};
-    return tile;
+    if (!(capacity > 0.))
+        return std::numeric_limits<double>::infinity();
+    return graph::gemm_io_exact(
+        {.m = double(m),
+         .n = double(n),
+         .k = double(k),
+         .batch = double(batch),
+         .b_a = widths.left,
+         .b_b = widths.right,
+         .b_c = widths.output},
+        capacity
+    );
 }
 
+// Geometry generation has already solved the allocation problem. A shape
+// clips each residency band at the actual number of reduction panels.
+// Single-stage issue has its own rate, even within a wider band.
+template <class Offer>
 void
-memory(Tiles& result, const Target& target, const kernels::GemmPolicy& policy) {
-    result.cache_capacity = target.cache_bytes * policy.locality.capacity_fraction;
-    // Same fallback hierarchy as the bundled GEMM schedule catalog.
-    result.cache_rate =
-        target.cache_bandwidth > 0 ? target.cache_bandwidth : 2.5 * target.bandwidth;
-    result.bandwidth_floor = policy.bandwidth_floor;
-    result.workspace_limit = target.cache_bytes * policy.workspace_fraction;
-}
-
-} // namespace
-
-Tiles
-tiles(const Target& target) {
-    Tiles result;
-    if (!(target.peak_flops > 0 && target.bandwidth > 0 && target.element_bytes))
-        return result;
-    const auto& policy = kernels::builtin_gemm_policy();
-    memory(result, target, policy);
-
-    const Count atom_k = std::max<Count>(1, target.atom.k);
-    const auto block =
-        std::ranges::find_if(policy.block_k, [atom_k](Count depth) { return depth % atom_k == 0; });
-    const Count depth = block == policy.block_k.end() ? atom_k : *block;
-    result.depth = depth;
-    // At least a warp's worth of full panels per partition amortizes the
-    // second launch. A single microtile uses the library's tiny-output path.
-    const Count warp = target.limits.warp_size > 0 ? target.limits.warp_size : 32;
-    result.split_depth = double(depth) * warp;
-    result.max_split_waves = policy.max_split_waves;
-    result.splits.assign(policy.split_k.begin(), policy.split_k.end());
-    result.short_k.reserve(policy.tiles.size());
-    result.long_k.reserve(policy.tiles.size());
-    const auto append = [&](Count m, Count n) {
-        const auto single = allocate(target, policy, m, n, depth, 1, policy.warps);
-        if (!single)
-            return;
-        result.short_k.push_back(*single);
-        result.long_k.push_back(
-            allocate(target, policy, m, n, depth, 2, policy.warps).value_or(*single)
+pipelines(const OutputTile& output, const Panel& panel, double steps, Offer offer) {
+    const auto candidate = [&](const StageBand& band, double stages) {
+        return offer(
+            Tile{
+                output.m,
+                output.n,
+                panel.k,
+                output.efficiency * (stages == 1. ? 1. : panel.pipelined_efficiency),
+                stages * panel.bytes,
+                band.resident,
+                band.occupancy,
+                stages
+            }
         );
-        if (result.short_k.size() == 1 || double(m) * n < result.split_output) {
-            result.split_output = double(m) * n;
-            result.panel_rows = m;
-        }
     };
-    const Count rows = std::max<Count>(1, target.atom.m);
-    const Count cols = std::max<Count>(1, target.atom.n);
-    bool aligned = false;
-    for (const auto& [m, n] : policy.tiles) {
-        if (m % rows == 0 && n % cols == 0) {
-            aligned = true;
-            append(m, n);
-        }
+    if (candidate(panel.bands.front(), 1.) || steps <= 1.)
+        return;
+    for (const auto& band : panel.bands) {
+        if (band.last > 1. && candidate(band, std::min(band.last, steps)))
+            break;
+        if (steps <= band.last)
+            break;
     }
-    // A wide systolic array can exceed every GPU tile in the catalog.
-    // Its natural issue unit is then one whole array, still subject to scratch.
-    if (!aligned)
-        append(rows, cols);
-    return result;
 }
 
-namespace {
-
-enum class Family { Library, FixedScalar, FixedMatrix };
-
+template <bool calibrated>
 Cost
-price(
+evaluate(
     const Target& target,
     const Tiles& candidates,
-    std::span<const Tile> domain,
-    Family family,
     double peak,
     std::size_t m,
     std::size_t k,
     std::size_t n,
-    std::size_t batch
+    std::size_t batch,
+    schedule::GemmWidths widths,
+    double bias_bytes
 ) {
     if (!m || !n || !batch)
         return {.peak_bytes = 0.};
     const double work = 2. * batch * m * k * n;
-    const double scale = double(batch) * target.element_bytes;
-    const double a = scale * m * k, b = scale * k * n, c = scale * m * n;
+    // A broadcast bias is read by the output epilogue once per call. In a
+    // split-K plan it belongs to the final reduction, not each partial.
+    const double a = widths.left * batch * m * k, b = widths.right * batch * k * n,
+                 c = widths.output * batch * m * n + bias_bytes;
     const double compulsory = a + b + c;
     Cost best{.work = work, .bytes = compulsory, .launches = 1, .peak_bytes = 0.};
-    if (!(target.peak_flops > 0 && target.bandwidth > 0 && target.element_bytes))
+    if (!(peak > 0 && target.bandwidth > 0 && target.element_bytes))
         return best;
-    // GEMV, rank-one updates and the zero-depth fill use a streaming route.
+
+    const auto* library = candidates.library.get();
     const double scalar_rate = target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
-    const bool ktier = uses_ktier(target);
-    if (ktier) {
-        const auto hierarchy = resolved_hierarchy(target);
-        const auto cal = resolved_calibration(target);
-        const auto base_regime = target.eager ? calibration::LaunchRegime::EagerHost
-                                              : calibration::LaunchRegime::GraphReplay;
-        if (family == Family::Library && (m == 1 || n == 1 || k <= 1)) {
-            const calibration::StepDemand step = calibration::step_from_hierarchy(
-                hierarchy,
-                1e6 * (work / scalar_rate),
-                compulsory,
-                compulsory,
-                compulsory,
-                0.,
-                1.,
-                target.launch_us,
-                0.,
-                1.,
-                1.,
-                0.,
-                0.,
-                0.,
-                base_regime,
-                target.cache_regime
-            );
-            calibration::ProgramDemand prog;
-            prog.steps.push_back(step);
-            const calibration::Prediction pred = calibration::predict(cal, prog);
-            best.us = pred.us;
-            best.log_sigma = pred.log_sigma;
-            best.demand = std::move(prog);
-            return best;
-        }
-        const double cache_bound = candidates.cache_capacity > 0
-                                       ? graph::gemm_io(
-                                             m,
-                                             n,
-                                             k,
-                                             batch,
-                                             target.element_bytes,
-                                             compulsory,
-                                             candidates.cache_capacity
-                                         )
-                                       : std::numeric_limits<double>::infinity();
-        if (domain.empty()) {
-            const double requested = c * (2. * k + 1.);
-            best.bytes = std::min(requested, cache_bound);
-            const calibration::StepDemand step = calibration::step_from_hierarchy(
-                hierarchy,
-                1e6 * (work / scalar_rate),
-                requested,
-                compulsory,
-                compulsory,
-                0.,
-                1.,
-                target.launch_us,
-                0.,
-                1.,
-                1.,
-                best.bytes,
-                0.,
-                0.,
-                base_regime,
-                target.cache_regime
-            );
-            calibration::ProgramDemand prog;
-            prog.steps.push_back(step);
-            const calibration::Prediction pred = calibration::predict(cal, prog);
-            best.us = pred.us;
-            best.log_sigma = pred.log_sigma;
-            best.demand = std::move(prog);
-            return best;
-        }
-
-        const double sms = std::max<std::size_t>(1, target.sms);
-        const double bytes_per_sm = target.bandwidth * target.dram_seconds / sms;
-        const double outputs = double(batch) * m * n;
-        const double wrapper_us =
-            (family != Family::Library && target.eager) ? target.triton_wrapper_us : 0.;
-        const auto kernel_regime = (family != Family::Library && target.eager && wrapper_us > 0.)
-                                       ? calibration::LaunchRegime::EagerTritonPython
-                                       : base_regime;
-        double fastest_us = std::numeric_limits<double>::infinity();
-        const auto price_grid_ktier = [&](double split) {
-            const double steps = std::ceil(k / (split * candidates.depth));
-            const double compute_wave = 2. * sms * steps * candidates.depth / peak;
-            double workspace = 0., spill = 0.;
-            std::optional<calibration::StepDemand> reduction_step;
-            if (split > 1.) {
-                workspace =
-                    outputs * split * std::max<std::size_t>(sizeof(float), target.element_bytes);
-                spill = workspace > candidates.workspace_limit ? workspace : 0.;
-                reduction_step = calibration::step_from_hierarchy(
-                    hierarchy,
-                    1e6 * (outputs * (split - 1.) / scalar_rate),
-                    workspace + c,
-                    workspace + c,
-                    workspace + c,
-                    0.,
-                    1.,
-                    target.launch_us,
-                    0.,
-                    1.,
-                    1.,
-                    c + spill,
-                    0.,
-                    0.,
-                    base_regime,
-                    target.cache_regime
-                );
-                calibration::ProgramDemand red_prog;
-                red_prog.steps.push_back(*reduction_step);
-                if (calibration::predict(cal, red_prog).us >= fastest_us)
-                    return;
-            }
-            for (const Tile& tile : domain) {
-                const double rows = std::ceil(m / tile.m), cols = std::ceil(n / tile.n);
-                const double grid = batch * rows * cols / sms;
-                if (split > 1. && grid > candidates.max_split_waves)
-                    continue;
-                const double blocks_per_sm = grid * split;
-                const double waves = std::ceil(blocks_per_sm);
-                const double t_compute_us =
-                    1e6 * (compute_wave * waves * tile.m * tile.n / tile.efficiency);
-                const double requested = a * cols + b * rows + c;
-                const double req_eff = split > 1. ? requested - c + workspace : requested;
-                const double dram_hk = std::min(requested, cache_bound);
-                const double hk_outer = split > 1. ? std::max(0., dram_hk - c + spill) : dram_hk;
-                double fill = 1.;
-                if (bytes_per_sm > 0.) {
-                    const double panel =
-                        (m / rows + n / cols) * std::min<double>(k, tile.k) * target.element_bytes;
-                    const double inflight =
-                        tile.stages * panel * std::min(blocks_per_sm, tile.resident);
-                    fill = std::clamp(
-                        inflight / bytes_per_sm,
-                        candidates.bandwidth_floor * std::min(1., blocks_per_sm),
-                        1.
-                    );
-                }
-                const double streams =
-                    family != Family::Library || m <= candidates.panel_rows ? tile.stages : 1.;
-                const double active_sms = std::min(sms, batch * rows * cols * split);
-                const double step_ws = compulsory + workspace;
-                calibration::StepDemand main_step = calibration::step_from_hierarchy(
-                    hierarchy,
-                    t_compute_us,
-                    req_eff,
-                    step_ws,
-                    step_ws,
-                    active_sms,
-                    1.,
-                    target.launch_us,
-                    steps,
-                    streams,
-                    std::max(1., grid),
-                    hk_outer,
-                    0.,
-                    wrapper_us,
-                    kernel_regime,
-                    target.cache_regime
-                );
-                if (fill > 0. && fill < 1. && main_step.tier_t_us[2] > 0.)
-                    main_step.tier_t_us[2] /= fill;
-                if (family == Family::FixedScalar) {
-                    // Fixed scalar-ALU GEMM loops serialize dependent L2 loads, span, and FMAs.
-                    main_step.t_compute_us += main_step.t_span_us + main_step.tier_t_us[1];
-                    main_step.t_span_us = 0.;
-                    main_step.tier_t_us[1] = 0.;
-                }
-                calibration::ProgramDemand prog;
-                prog.steps.push_back(main_step);
-                if (reduction_step)
-                    prog.steps.push_back(*reduction_step);
-                const calibration::Prediction pred = calibration::predict(cal, prog);
-                if (pred.us < fastest_us) {
-                    fastest_us = pred.us;
-                    best.bytes = dram_hk + 2. * spill;
-                    best.scratch = tile.scratch;
-                    best.occupancy = tile.occupancy * (blocks_per_sm / waves);
-                    best.launches = split > 1. ? 2 : 1;
-                    best.peak_bytes = workspace;
-                    best.us = pred.us;
-                    best.log_sigma = pred.log_sigma;
-                    best.demand = std::move(prog);
-                }
-            }
-        };
-        price_grid_ktier(1.);
-        if (double(m) * n > candidates.split_output
-            && k >= candidates.split_depth
-            && k % static_cast<std::size_t>(candidates.depth) == 0) {
-            for (const std::size_t split : candidates.splits)
-                if (k >= split * candidates.split_depth)
-                    price_grid_ktier(split);
-        }
-        return best;
+    const double cache_bound =
+        cache_bound_for(m, k, n, batch, widths, candidates.cache_capacity) + bias_bytes;
+    const auto base_regime = target.eager ? calibration::LaunchRegime::EagerHost
+                                          : calibration::LaunchRegime::GraphReplay;
+    resources::MemoryHierarchy hierarchy;
+    calibration::CalibratedProfile cal;
+    calibration::ProgramDemand program;
+    if constexpr (calibrated) {
+        hierarchy = resolved_hierarchy(target);
+        cal = resolved_calibration(target);
+        program.steps.resize(1);
     }
-
-    if (family == Family::Library && (m == 1 || n == 1 || k <= 1)) {
-        best.us =
-            target.launch_us + 1e6 * std::max(work / scalar_rate, compulsory / target.bandwidth);
-        return best;
-    }
-
-    // The L2 roof charges every CTA request. HBM sees panel reuse up to the
-    // fast-memory I/O bound, never more traffic than that tile actually issues.
-    const double cache_bound = candidates.cache_capacity > 0
-                                   ? graph::gemm_io(
-                                         m,
-                                         n,
-                                         k,
-                                         batch,
-                                         target.element_bytes,
-                                         compulsory,
-                                         candidates.cache_capacity
-                                     )
-                                   : std::numeric_limits<double>::infinity();
-    if (domain.empty()) {
-        // Independent dot products can still run without shared memory.
-        // They issue both input vectors for every output instead of
-        // amortizing their reads across an entire thread block.
-        const double requested = c * (2. * k + 1.);
-        best.bytes = std::min(requested, cache_bound);
-        const double seconds = std::max(
-            {work / scalar_rate, best.bytes / target.bandwidth, requested / candidates.cache_rate}
+    const auto serial = [&](double compute_us, double requested, double dram) {
+        return calibration::step_from_hierarchy(
+            hierarchy,
+            compute_us,
+            requested,
+            requested,
+            requested,
+            0.,
+            1.,
+            target.launch_us,
+            0.,
+            1.,
+            1.,
+            dram,
+            0.,
+            0.,
+            base_regime,
+            target.cache_regime
         );
-        best.us = target.launch_us + 1e6 * seconds;
+    };
+    if (m == 1 || n == 1 || k <= 1 || !library || library->outputs.empty()) {
+        // Without staging, independent dots fetch both inputs for each
+        // output. A vector product has one pass through its inputs.
+        const bool streaming = m == 1 || n == 1 || k <= 1;
+        const double requested = streaming ? compulsory : a * n + b * m + c;
+        best.bytes = std::min(requested, cache_bound);
+        if constexpr (calibrated) {
+            program.steps[0] = serial(1e6 * (work / scalar_rate), requested, best.bytes);
+            const auto pred = calibration::predict(cal, program);
+            best.us = pred.us;
+            best.log_sigma = pred.log_sigma;
+            best.demand = std::move(program);
+        } else {
+            const double seconds = std::max(
+                {work / scalar_rate,
+                 best.bytes / target.bandwidth,
+                 streaming ? 0. : requested / candidates.cache_rate}
+            );
+            best.us = target.launch_us + 1e6 * seconds;
+        }
         return best;
     }
 
@@ -406,93 +155,299 @@ price(
     const double bytes_per_sm = target.bandwidth * target.dram_seconds / sms;
     const double outputs = double(batch) * m * n;
     double fastest = std::numeric_limits<double>::infinity();
-    const auto price_grid = [&](double split) {
-        const double steps = std::ceil(k / (split * candidates.depth));
-        const double compute_wave = 2. * sms * steps * candidates.depth / peak;
-        // A split grid trades serial K panels for a second global reduction.
-        // Partial sums consume device storage even if they stay hot in L2.
+    // Each partition owns at least one (possibly masked) K panel.
+    // Once every grid reaches a wave and every additional split ceases
+    // to increase flight capacity, a constant ceil(I/s) interval can only
+    // increase padded work and reduction traffic. Dyadic panel depths
+    // coarsen those intervals; the smallest depth supplies all breakpoints.
+    const std::size_t iterations = 1 + (k - 1) / std::size_t(library->minimum_k);
+    const double min_panel = batch * (widths.left * m + widths.right * n) * library->minimum_k;
+    const double saturated = std::max(sms / batch, bytes_per_sm * sms / min_panel);
+    const double issue_floor = work / peak;
+    const double transfer_floor = compulsory / target.bandwidth;
+    const double first_reduction = target.launch_us * 1e-6 + c / target.bandwidth;
+    const double min_area = library->minimum_m * library->minimum_n;
+    const double grid_ctas =
+        double(batch) * std::ceil(m / library->minimum_m) * std::ceil(n / library->minimum_n);
+    const double output_minimum = grid_ctas * min_area;
+    const double split_floor = std::max(
+        {2. * output_minimum * k / peak + first_reduction, transfer_floor + target.launch_us * 1e-6}
+    );
+    const bool monotone_latency =
+        !calibrated
+        || target.cache_regime == resources::CacheRegime::Cold
+        || std::ranges::is_sorted(hierarchy.tiers, {}, &resources::MemoryTier::latency_s);
+    const double compute_scale = calibrated ? 1e6 * std::exp(cal.theta[0]) : 1.;
+    const double launch_floor = calibrated ? target.launch_us * std::exp(cal.theta[3]) : 0.;
+    const auto next = [&](std::size_t count) {
+        if (count < 2 || count < saturated || !monotone_latency)
+            return count + 1;
+        const std::size_t remaining = (iterations - 1) / count;
+        return remaining ? 1 + (iterations - 1) / remaining : iterations + 1;
+    };
+    for (std::size_t count = 1; count <= iterations; count = next(count)) {
+        const double split = double(count);
         double workspace = 0., spill = 0., reduction = 0.;
         if (split > 1.) {
+            if constexpr (!calibrated)
+                if (split_floor >= fastest)
+                    break;
             workspace =
                 outputs * split * std::max<std::size_t>(sizeof(float), target.element_bytes);
+            if (candidates.vram_limit > 0. && workspace > candidates.vram_limit)
+                break;
             spill = workspace > candidates.workspace_limit ? workspace : 0.;
-            reduction = target.launch_us * 1e-6
-                        + std::max(
-                            {outputs * (split - 1.) / scalar_rate,
-                             (c + spill) / target.bandwidth,
-                             (workspace + c) / candidates.cache_rate}
-                        );
-            if (reduction >= fastest)
-                return;
-        }
-        for (const Tile& tile : domain) {
-            const double rows = std::ceil(m / tile.m), cols = std::ceil(n / tile.n);
-            const double grid = batch * rows * cols / sms;
-            if (split > 1. && grid > candidates.max_split_waves)
-                continue;
-            const double blocks_per_sm = grid * split;
-            const double waves = std::ceil(blocks_per_sm);
-            const double compute = compute_wave * waves * tile.m * tile.n / tile.efficiency;
-            if (compute + reduction >= fastest)
-                continue;
-            const double requested = a * cols + b * rows + c;
-            const double l2 =
-                (split > 1. ? requested - c + workspace : requested) / candidates.cache_rate;
-            if (l2 + reduction >= fastest)
-                continue;
-            const double dram = std::min(requested, cache_bound);
-            double fill = 1., span = 0.;
-            if (bytes_per_sm > 0) {
-                // Inactive lanes fetch no data. The bandwidth floor describes
-                // the active SMs, not an idle device with one CTA in flight.
-                const double panel =
-                    (m / rows + n / cols) * std::min<double>(k, tile.k) * target.element_bytes;
-                const double inflight =
-                    tile.stages * panel * std::min(blocks_per_sm, tile.resident);
-                fill = std::clamp(
-                    inflight / bytes_per_sm,
-                    candidates.bandwidth_floor * std::min(1., blocks_per_sm),
-                    1.
+            if constexpr (calibrated) {
+                program.steps.resize(1);
+                program.steps[0] =
+                    serial(1e6 * (outputs * (split - 1.) / scalar_rate), workspace + c, c + spill);
+                reduction = calibration::step_price_us(cal, program.steps.front());
+                // Both the reduction and best possible main step have
+                // nondecreasing traffic as more partitions are added.
+                // All ports active and zero span give a lower bound,
+                // including warm and heterogeneous memory hierarchies.
+                if (reduction + launch_floor + compute_scale * issue_floor >= fastest)
+                    break;
+                const double ws = compulsory + workspace;
+                const auto floor = calibration::step_from_hierarchy(
+                    hierarchy,
+                    1e6 * issue_floor,
+                    a + b + workspace,
+                    ws,
+                    ws,
+                    0.,
+                    1.,
+                    target.launch_us,
+                    0.,
+                    1.,
+                    1.,
+                    a + b + spill,
+                    0.,
+                    0.,
+                    base_regime,
+                    target.cache_regime
                 );
-                // Small-M library kernels stream both panels. Fixed kernels
-                // expose their pipeline depth directly in the launch plan.
-                const double streams =
-                    family != Family::Library || m <= candidates.panel_rows ? tile.stages : 1.;
-                span = steps * target.dram_seconds / (streams * std::max(1., grid));
+                if (reduction + calibration::step_price_us(cal, floor) >= fastest)
+                    break;
+                program.steps.push_back(program.steps.front());
+            } else {
+                reduction = target.launch_us * 1e-6
+                            + std::max(
+                                {outputs * (split - 1.) / scalar_rate,
+                                 (c + spill) / target.bandwidth,
+                                 (workspace + c) / candidates.cache_rate}
+                            );
+                const double main_floor = std::max(
+                    {issue_floor,
+                     (a + b + spill) / target.bandwidth,
+                     (a + b + workspace) / candidates.cache_rate}
+                );
+                if (main_floor + reduction >= fastest)
+                    break;
             }
-            const double transfer =
-                (split > 1. ? dram - c + spill : dram) / (target.bandwidth * fill);
-            double execution = std::max({compute, l2, span});
-            if (family != Family::Library) {
-                // One output CTA owns its full K loop. Only active SMs feed
-                // its cache path. Model dependent loads and scalar FMAs in
-                // series; the independent matrix engine can overlap L2 use.
-                const double feed = l2 / std::min(1., grid);
-                execution = family == Family::FixedScalar ? compute + span + feed
-                                                          : std::max(compute + span, feed);
+        }
+        const double shortest = std::ceil(k / (split * library->minimum_k));
+        if constexpr (!calibrated) {
+            if (count > 1) {
+                // In units of the minimum tile, padding a coarser output
+                // grid is bounded below by rounding its wave to a multiple
+                // of that tile's area. This single envelope covers all
+                // asymmetric output tiles and every dyadic panel depth.
+                const double base = std::ceil(grid_ctas * split / sms);
+                double units = std::numeric_limits<double>::infinity();
+                for (const WaveFloor& band : library->wave_floors)
+                    units = std::min(
+                        units,
+                        std::ceil(base / band.multiple) * band.multiple / band.efficiency
+                    );
+                if (2. * sms * min_area * shortest * library->minimum_k * units / peak + reduction
+                    > fastest)
+                    continue;
             }
-            const double seconds = std::max(execution, transfer) + reduction;
-            if (seconds < fastest) {
-                fastest = seconds;
+        }
+        for (const OutputTile& group : library->outputs) {
+            const double bm = group.m, bn = group.n;
+            if ((bm > library->minimum_m && bm * .5 >= m)
+                || (bn > library->minimum_n && bn * .5 >= n))
+                continue;
+            const double rows = std::ceil(m / bm), cols = std::ceil(n / bn);
+            const double grid = batch * rows * cols / sms;
+            const double blocks = grid * split;
+            const double waves = std::ceil(batch * rows * cols * split / sms);
+            const double requested = a * cols + b * rows + c;
+            const double req = split > 1. ? requested - c + workspace : requested;
+            const double dram = std::min(requested, cache_bound);
+            const double outer = split > 1. ? std::max(0., dram - c + spill) : dram;
+            const double l2 = req / candidates.cache_rate;
+            const double compute_unit = (2. * sms * waves * bm * bn / peak);
+            const double span_unit = target.dram_seconds / std::max(1., grid);
+            const double compute_floor =
+                compute_unit * shortest * library->minimum_k / group.efficiency;
+            const double lower = std::max({l2, outer / target.bandwidth, span_unit, compute_floor});
+            if constexpr (!calibrated)
+                if (lower + reduction >= fastest)
+                    continue;
+            const double panel_unit = m / rows * widths.left + n / cols * widths.right;
+            const double floor = candidates.bandwidth_floor * std::min(1., blocks);
+            calibration::StepDemand step;
+            if constexpr (calibrated) {
+                if (compute_scale * compute_floor + launch_floor + reduction >= fastest)
+                    continue;
+                const double ws = compulsory + workspace;
+                step = calibration::step_from_hierarchy(
+                    hierarchy,
+                    1e6 * compute_floor,
+                    req,
+                    ws,
+                    ws,
+                    std::min(sms, batch * rows * cols * split),
+                    1.,
+                    target.launch_us,
+                    1.,
+                    1.,
+                    std::max(1., grid),
+                    outer,
+                    0.,
+                    0.,
+                    base_regime,
+                    target.cache_regime
+                );
+                if (calibration::step_price_us(cal, step) + reduction >= fastest)
+                    continue;
+            }
+
+            const auto offer = [&](const Tile& tile, double steps) {
+                const double compute = compute_unit * steps * tile.k / tile.efficiency;
+                const double streams = tile.stages;
+                const double span = steps * span_unit / streams;
+                if (compute * compute_scale + launch_floor + reduction >= fastest)
+                    return;
+                if constexpr (!calibrated)
+                    if (span + reduction >= fastest)
+                        return;
+                double fill = 1.;
+                if (bytes_per_sm > 0.) {
+                    const double panel = panel_unit * std::min<double>(k, tile.k);
+                    fill = std::clamp(
+                        tile.stages * panel * std::min(blocks, tile.resident) / bytes_per_sm,
+                        floor,
+                        1.
+                    );
+                }
+                if constexpr (calibrated) {
+                    auto& main = program.steps.front();
+                    main = step;
+                    main.t_compute_us = 1e6 * compute;
+                    main.t_span_us *= steps / streams;
+                    if (fill > 0. && fill < 1.)
+                        main.tier_t_us[2] /= fill;
+                    const double us = calibration::step_price_us(cal, main) + reduction;
+                    if (us >= fastest)
+                        return;
+                    fastest = us;
+                    best.demand = program;
+                } else {
+                    double execution = std::max({compute, l2, span});
+                    const double seconds =
+                        std::max(execution, outer / (target.bandwidth * fill)) + reduction;
+                    if (seconds >= fastest)
+                        return;
+                    fastest = seconds;
+                }
                 best.bytes = dram + 2. * spill;
                 best.scratch = tile.scratch;
-                best.occupancy = tile.occupancy * (blocks_per_sm / waves);
+                best.occupancy = tile.occupancy * (blocks / waves);
                 best.launches = split > 1. ? 2 : 1;
                 best.peak_bytes = workspace;
+            };
+            for (const auto& panel : group.panels) {
+                if (panel.k > library->minimum_k && panel.k / 2. >= k)
+                    break;
+                if (split > 1. && panel.k * (split - 1.) >= k)
+                    break;
+                const double steps = std::ceil(k / (split * panel.k));
+                // With a larger dyadic depth, padded K can only grow.
+                if constexpr (!calibrated) {
+                    const double compute = compute_unit * steps * panel.k / group.efficiency;
+                    if (std::max(compute, lower) + reduction >= fastest)
+                        break;
+                }
+                pipelines(group, panel, steps, [&](const Tile& tile) {
+                    offer(tile, steps);
+                    if constexpr (!calibrated)
+                        return lower + reduction >= fastest;
+                    return false;
+                });
             }
         }
-    };
-    price_grid(1.);
-    if (double(m) * n > candidates.split_output
-        && k >= candidates.split_depth
-        && k % static_cast<std::size_t>(candidates.depth) == 0) {
-        for (const std::size_t split : candidates.splits)
-            if (k >= split * candidates.split_depth)
-                price_grid(split);
     }
-    best.us = target.launch_us + fastest * 1e6;
+    if constexpr (calibrated)
+        if (best.demand)
+            best.log_sigma = calibration::predict(cal, *best.demand).log_sigma;
+    best.us = calibrated ? fastest : target.launch_us + 1e6 * fastest;
     return best;
 }
+
+// A matrix-chain cut, a packed projection and a decode block often ask
+// the same physical question. Cache only the scalar model: calibrated
+// programs also carry hierarchy, coefficient and posterior state.
+// The immutable geometry is interned by value in tiles(); retaining it
+// prevents its address being recycled while a quote is live.
+struct PriceBook {
+    std::shared_ptr<const LibrarySpace> domain;
+    double peak, scalar, bandwidth, launch, latency, cache_capacity, cache_rate, bandwidth_floor,
+        vram_limit, workspace_limit;
+    std::size_t sms, width;
+    bool operator==(const PriceBook&) const = default;
+};
+
+struct Shape {
+    std::size_t m, k, n, batch;
+    // A chain alternates learned leaves and materialized intermediates.
+    // These are shape-local prices, not a change of machine generation.
+    double left, right, output, bias;
+    bool operator==(const Shape&) const = default;
+
+    [[nodiscard]] std::uint64_t
+    hash() const {
+        // Use the high product bits: power-of-two dimensions have few
+        // distinguishing bits in the low end of their representation.
+        constexpr std::uint64_t mix = 0x9e3779b97f4a7c15ULL;
+        return (((m * mix + k) * mix + n) * mix + batch) * mix;
+    }
+};
+
+struct Quote {
+    std::size_t generation{};
+    Shape shape;
+    Cost value;
+};
+
+struct Memo {
+    PriceBook book{};
+    std::size_t generation{};
+    // Lazily back groups of nearby slots. A session pricing a single
+    // projection need not construct a chain-sized table of Cost objects.
+    static constexpr unsigned bits = 10;
+    using Page = std::array<Quote, 16>;
+    std::array<std::unique_ptr<Page>, (1u << bits) / std::tuple_size_v<Page>> pages{};
+
+    Quote&
+    lookup(const PriceBook& current, const Shape& shape) {
+        if (book != current) {
+            book = current;
+            if (++generation == 0) {
+                pages = {};
+                ++generation;
+            }
+        }
+        const std::size_t slot = shape.hash() >> (64 - bits);
+        auto& page = pages[slot / std::tuple_size_v<Page>];
+        if (!page)
+            page = std::make_unique<Page>();
+        return (*page)[slot % page->size()];
+    }
+};
 
 } // namespace
 
@@ -503,10 +458,194 @@ gemm(
     std::size_t m,
     std::size_t k,
     std::size_t n,
-    std::size_t batch
+    std::size_t batch,
+    std::optional<schedule::GemmWidths> layout,
+    double bias_bytes
 ) {
-    const auto& domain = k <= candidates.depth ? candidates.short_k : candidates.long_k;
-    return price(target, candidates, domain, Family::Library, target.peak_flops, m, k, n, batch);
+    const auto widths = layout.value_or(uniform(target));
+    if (uses_ktier(target))
+        return evaluate<true>(
+            target,
+            candidates,
+            target.peak_flops,
+            m,
+            k,
+            n,
+            batch,
+            widths,
+            bias_bytes
+        );
+    if (!candidates.library || m <= 1 || n <= 1 || k <= 1 || !batch)
+        return evaluate<false>(
+            target,
+            candidates,
+            target.peak_flops,
+            m,
+            k,
+            n,
+            batch,
+            widths,
+            bias_bytes
+        );
+    thread_local Memo memo;
+    const Shape shape{m, k, n, batch, widths.left, widths.right, widths.output, bias_bytes};
+    const PriceBook book{
+        candidates.library,
+        target.peak_flops,
+        target.scalar_flops,
+        target.bandwidth,
+        target.launch_us,
+        target.dram_seconds,
+        candidates.cache_capacity,
+        candidates.cache_rate,
+        candidates.bandwidth_floor,
+        candidates.vram_limit,
+        candidates.workspace_limit,
+        target.sms,
+        target.element_bytes
+    };
+    Quote& row = memo.lookup(book, shape);
+    if (row.generation != memo.generation || row.shape != shape) {
+        row.value = evaluate<false>(
+            target,
+            candidates,
+            target.peak_flops,
+            m,
+            k,
+            n,
+            batch,
+            widths,
+            bias_bytes
+        );
+        row.shape = shape;
+        row.generation = memo.generation;
+    }
+    return row.value;
+}
+
+FixedProduct::FixedProduct(
+    const Target& target,
+    std::size_t m,
+    std::size_t k,
+    std::size_t n,
+    bool scalar_alu,
+    std::optional<schedule::GemmWidths> widths,
+    double bias_bytes
+)
+    : target_(target),
+      m_(m),
+      k_(k),
+      n_(n),
+      scalar_(scalar_alu),
+      memory_(target),
+      widths_(widths.value_or(uniform(target))),
+      peak_(scalar_ && target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops),
+      sms_(std::max<std::size_t>(1, target.sms)),
+      a_(widths_.left * m * k),
+      b_(widths_.right * k * n),
+      c_(widths_.output * m * n + bias_bytes),
+      compulsory_(a_ + b_ + c_),
+      cache_bound_(cache_bound_for(m, k, n, 1, widths_, memory_.cache_capacity) + bias_bytes),
+      inflight_(target.bandwidth * target.dram_seconds / sms_),
+      wrapper_us_(target.eager ? target.triton_wrapper_us : 0.) {
+    if (uses_ktier(target)) {
+        hierarchy_ = resolved_hierarchy(target);
+        calibration_ = resolved_calibration(target);
+    }
+}
+
+double
+FixedProduct::price(const Tile& tile, Cost* details) const {
+    if (!m_ || !n_ || !(peak_ > 0 && target_.bandwidth > 0 && target_.element_bytes))
+        return 0.;
+    const double rows = std::ceil(m_ / tile.m), cols = std::ceil(n_ / tile.n);
+    const double grid = rows * cols / sms_, waves = std::ceil(grid);
+    const double requested = a_ * cols + b_ * rows + c_;
+    const double dram = std::min(requested, cache_bound_);
+    const double steps = std::ceil(k_ / tile.k);
+    const double stages = std::min(tile.stages, std::max(1., steps));
+    const double issue = issue_factor(target_.limits, grid, tile.resident, tile.warps);
+    const double compute =
+        2. * sms_ * waves * tile.m * tile.n * steps * tile.k * issue / (peak_ * tile.efficiency);
+    // Filling the first panel precedes its first dot. The remaining panels
+    // can overlap arithmetic and each other; surplus stages reserve storage
+    // but do not manufacture independent loads in a short reduction.
+    const double panel =
+        (m_ / rows * widths_.left + n_ / cols * widths_.right) * std::min<double>(k_, tile.k);
+    const auto [span, startup] =
+        panel_timing(tile, steps, panel, inflight_, grid, sms_, memory_.cache_rate);
+    const double fill = inflight_ > 0. ? std::clamp(
+                                             std::min(stages, tile.warps + 1.)
+                                                 * panel
+                                                 * std::min(grid, tile.resident)
+                                                 / inflight_,
+                                             memory_.bandwidth_floor * std::min(1., grid),
+                                             1.
+                                         )
+                                       : 1.;
+    if (details) {
+        details->bytes = dram;
+        details->occupancy = tile.occupancy * (grid / waves);
+    }
+    if (calibration_) {
+        const auto regime = wrapper_us_ > 0.
+                                ? calibration::LaunchRegime::EagerTritonPython
+                                : (target_.eager ? calibration::LaunchRegime::EagerHost
+                                                 : calibration::LaunchRegime::GraphReplay);
+        auto step = calibration::step_from_hierarchy(
+            *hierarchy_,
+            1e6 * compute,
+            requested,
+            compulsory_,
+            compulsory_,
+            std::min(sms_, rows * cols),
+            1.,
+            target_.launch_us,
+            span,
+            1.,
+            1.,
+            dram,
+            1e6 * startup,
+            wrapper_us_,
+            regime,
+            target_.cache_regime
+        );
+        if (fill > 0. && fill < 1.)
+            step.tier_t_us[2] /= fill;
+        if (scalar_) {
+            step.t_compute_us += step.t_span_us + step.tier_t_us[1];
+            step.t_span_us = step.tier_t_us[1] = 0.;
+        }
+        if (!details)
+            return calibration::step_price_us(*calibration_, step);
+        calibration::ProgramDemand program;
+        program.steps.push_back(step);
+        const auto pred = calibration::predict(*calibration_, program);
+        details->log_sigma = pred.log_sigma;
+        details->demand = std::move(program);
+        return pred.us;
+    }
+    const double feed = requested / (memory_.cache_rate * std::min(1., grid));
+    const double exposed = target_.dram_seconds * span;
+    const double execution = scalar_ ? compute + exposed + feed : std::max(compute, feed) + exposed;
+    return target_.launch_us
+           + wrapper_us_
+           + 1e6 * (startup + std::max(execution, dram / (target_.bandwidth * fill)));
+}
+
+Cost
+FixedProduct::cost(const Tile& tile) const {
+    if (!m_ || !n_)
+        return {.scratch = tile.scratch, .peak_bytes = 0.};
+    Cost result{.work = 2. * m_ * k_ * n_, .bytes = compulsory_, .launches = 1, .peak_bytes = 0.};
+    result.us = price(tile, &result);
+    result.scratch = tile.scratch;
+    return result;
+}
+
+double
+FixedProduct::score(const Tile& tile) const {
+    return price(tile, nullptr);
 }
 
 Cost
@@ -521,35 +660,22 @@ tiled_gemm(
     bool scalar_alu,
     std::size_t columns,
     std::size_t depth,
-    std::size_t shared_bytes
+    std::optional<PanelStorage> storage,
+    std::optional<schedule::GemmWidths> widths,
+    double bias_bytes
 ) {
-    const auto& policy = kernels::builtin_gemm_policy();
-    const Count warp_count = static_cast<Count>(warps);
-    const std::size_t panel = depth ? depth : block;
-    const std::size_t stages = k ? std::min(max_stages, 1 + (k - 1) / panel) : 1;
-    const auto tile = allocate(
+    const auto tile = emitted_tile(
         target,
-        policy,
         block,
         columns ? columns : block,
-        panel,
-        stages,
-        {&warp_count, 1},
-        shared_bytes
+        depth ? depth : block,
+        max_stages,
+        warps,
+        storage.value_or(PanelStorage{target.element_bytes})
     );
     if (!tile)
         return {.us = std::numeric_limits<double>::infinity(), .peak_bytes = 0.};
-    Tiles fixed;
-    memory(fixed, target, policy);
-    fixed.depth = panel;
-    const double peak =
-        scalar_alu && target.scalar_flops > 0 ? target.scalar_flops : target.peak_flops;
-    const Family family = scalar_alu ? Family::FixedScalar : Family::FixedMatrix;
-    Cost cost = price(target, fixed, {&*tile, 1}, family, peak, m, k, n, 1);
-    // Fixed launch storage is a property of the emitted tile, including
-    // when the target supplies storage widths but omits throughputs.
-    cost.scratch = tile->scratch;
-    return cost;
+    return FixedProduct(target, m, k, n, scalar_alu, widths, bias_bytes).cost(*tile);
 }
 
 Cost

@@ -2,16 +2,29 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, get_args
 
+from proofline.commands.kernel_inputs import (
+    kernel_fields,
+    mcp_kernel_input,
+    site_options,
+)
 from proofline.commands.mcp.arguments import (
     _opt_nonempty_str,
     _req_nonempty_str,
     _req_strict_bool,
+    _req_strict_int,
 )
 from proofline.commands.mcp.numbers import NumericFields
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
 from proofline.commands.mcp.schema import _b, _i, _ns, _s
 from proofline.config import effective_settings
+from proofline.scheduling.policies import (
+    GEMM_MODES,
+    DotBackend,
+    GemmBackend,
+    RowLowering,
+)
 
 _COMMON: NumericFields = NumericFields("schedule", "top_k", max_regs_per_thread="max_regs")
 _FAMILIES: dict[str, NumericFields] = {
@@ -46,11 +59,17 @@ def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("schedule")
     common: dict[str, Any] = {
         "gpu": _s(default=policy["gpu"]),
+        "constraints": CONSTRAINTS,
         "dtype": _s(default=policy["dtype"]),
         **_COMMON.schema(policy),
+        **kernel_fields(),
     }
 
     def _sched_fam(fam: str, extra_props: dict[str, Any]) -> dict[str, Any]:
+        if fam != "moe":
+            extra_props["max_workspace_bytes"] = _i(
+                0, desc="Limit split workspace before ranking (0 selects schedules without workspace)."
+            )
         return {
             "type": "object",
             "properties": {
@@ -64,6 +83,7 @@ def description() -> dict[str, Any]:
                 **extra_props,
             },
             "required": ["family"],
+            **EXCLUSIVE_TARGET,
             "additionalProperties": False,
         }
 
@@ -79,13 +99,16 @@ def description() -> dict[str, Any]:
                 _sched_fam(
                     "attention",
                     {
+                        "backend": _s(enum=list(get_args(DotBackend)), default="model"),
                         "kv_dtype": _s(default=policy["kv_dtype"]),
                         "causal": _b(default=policy["causal"]),
+                        "causal_alignment": _s(enum=["top_left", "bottom_right"]),
                     },
                 ),
                 _sched_fam(
                     "moe",
                     {
+                        "backend": _s(enum=list(get_args(DotBackend)), default="model"),
                         "weight_dtype": _s(default=policy["weight_dtype"]),
                         "routing_counts": {"type": "array", "items": _i(0)},
                         "gated_mlp": _b(default=policy["gated_mlp"]),
@@ -94,22 +117,36 @@ def description() -> dict[str, Any]:
                 _sched_fam(
                     "reduction",
                     {
+                        "lowering": _s(enum=list(get_args(RowLowering)), default="any"),
                         "op_kind": _ns("Reduction operation in catalogs.nongemm", default=policy["op"]),
                     },
                 ),
-                _sched_fam("gemm", {"use_z3": _b(default=False)}),
+                _sched_fam(
+                    "gemm",
+                    {
+                        "use_z3": _b(default=False),
+                        "backend": _s(enum=list(get_args(GemmBackend)), default="model"),
+                        "inspect": {
+                            "type": "array",
+                            "description": "Explain the stage domain at [BM, BN, BK, warps].",
+                            "items": _i(1),
+                            "minItems": 4,
+                            "maxItems": 4,
+                        },
+                        "inspect_mode": _s(enum=sorted(GEMM_MODES)),
+                        "inspect_split_k": _i(1),
+                    },
+                ),
             ],
         },
     }
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
-    from proofline.commands.verbs.schedule import solve_schedule
+    from proofline.host.kernels import schedule_ir
 
     policy: dict[str, Any] = effective_settings("schedule")
     family: str = _req_nonempty_str(args, "family")
-    gpu_spec: str = _req_nonempty_str(args, "gpu", policy["gpu"])
 
     if family not in _FAMILIES:
         raise ValueError(f"Unknown schedule family {family!r}")
@@ -121,9 +158,17 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     domain: str | None = policy[f"{family}_policy"]
     if "policy" in args or domain is not None:
         kwargs["policy"] = _req_nonempty_str(args, "policy", domain)
-    if family == "attention":
+    if family != "moe" and "max_workspace_bytes" in args:
+        kwargs["max_workspace_bytes"] = _req_strict_int(args, "max_workspace_bytes", 0, min_val=0)
+    if family == "gemm":
+        for key in ("backend", "inspect", "inspect_mode", "inspect_split_k"):
+            if key in args:
+                kwargs[key] = args[key]
+    elif family == "attention":
         kwargs.update(
+            backend=_req_nonempty_str(args, "backend", "model"),
             causal=_req_strict_bool(args, "causal", policy["causal"]),
+            causal_alignment=_req_nonempty_str(args, "causal_alignment", "bottom_right"),
             kv_dtype=_opt_nonempty_str(args, "kv_dtype") or policy["kv_dtype"],
         )
     elif family == "moe":
@@ -134,17 +179,19 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         ):
             raise ValueError("routing_counts must be a JSON array of non-negative integers")
         kwargs.update(
+            backend=_req_nonempty_str(args, "backend", "model"),
             routing_counts=counts,
             gated_mlp=_req_strict_bool(args, "gated_mlp", policy["gated_mlp"]),
             weight_dtype=_opt_nonempty_str(args, "weight_dtype") or policy["weight_dtype"],
         )
     elif family == "reduction":
         kwargs.update(
+            lowering=_req_nonempty_str(args, "lowering", "any"),
             op_kind=_req_nonempty_str(args, "op_kind", policy["op"]),
         )
-    return solve_schedule(
-        family,
-        device=_parse_single_gpu_spec(gpu_spec, command="proofline_schedule"),
-        kwargs=kwargs,
-        use_z3=_req_strict_bool(args, "use_z3", False),
-    )
+    with device(args, policy["gpu"], "proofline_schedule") as target:
+        subject, workload = mcp_kernel_input(args)
+        return schedule_ir(
+            subject, target, family, use_z3=_req_strict_bool(args, "use_z3", False),
+            **workload, **(site_options(kwargs, set(args)) if subject is not None else kwargs),
+        )

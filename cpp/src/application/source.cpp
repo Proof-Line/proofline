@@ -269,7 +269,9 @@ namespace {
 // Evaluation depends only on the semantic image. The returned view borrows
 // the study until projection finishes; it never escapes this translation unit.
 std::optional<deploy::Analysis>
-evaluate(Study& result, const Request& request) {
+evaluate(Study& result, const Request& request, ChainQuery* chains) {
+    if (chains)
+        chains->functions.clear();
     if (request.view == View::Index || request.view == View::Extract)
         return {};
     if (!result.image.program)
@@ -288,11 +290,21 @@ evaluate(Study& result, const Request& request) {
         result.program_choice = choose_program(request);
     const machine::Target* target = local_target(result, request);
     deploy::Settings requested = request.settings;
-    if (!requested.dtype.empty())
+    if (requested.vendor.empty() && target && target->constraints)
+        requested.vendor = target->constraints->architecture().vendor;
+    if (!requested.dtype.empty()) {
         requested.explicit_dtype = true;
+        if (target && target->constraints)
+            requested.dtype = target->constraints->canonical_format(requested.dtype);
+    }
     result.settings = requested.for_program(*result.linked, request.link.members);
-    result.optimized =
-        transformation::tensor_ir::optimize(result.linked->program, request.policy, target);
+    result.optimized = transformation::tensor_ir::optimize(
+        result.linked->program,
+        request.policy,
+        target,
+        result.settings.dtype,
+        chains
+    );
     deploy::Analysis analysis(
         program,
         *result.linked,
@@ -300,7 +312,8 @@ evaluate(Study& result, const Request& request) {
         request.policy,
         result.settings,
         target,
-        &result.graph_plans
+        &result.graph_plans,
+        chains ? chains->objective : ChainObjective::Target
     );
     result.plans = deploy::plan_workload(analysis);
     return analysis;
@@ -311,9 +324,10 @@ project(
     Study& result,
     const Request& request,
     std::span<const semantics::python::SourceFile> units,
-    const semantics::python::Index& index
+    const semantics::python::Index& index,
+    ChainQuery* chains
 ) {
-    const std::optional<deploy::Analysis> analysis = evaluate(result, request);
+    const std::optional<deploy::Analysis> analysis = evaluate(result, request, chains);
     if (!analysis)
         return;
     if (result.program_choice && !result.program_choice->decision.selected) {
@@ -356,11 +370,31 @@ Revision::reuses_link(const Request& request) const {
 
 const Study&
 Revision::query(const Request& request) {
+    return lookup(request, answers_, ChainObjective::Target);
+}
+
+bool
+AssessedRevision::reuses_link(const Request& request) const {
+    return std::ranges::any_of(entries_, [&](const Entry& a) { return a.supplies_link(request); });
+}
+
+AssessedRevision::Result
+AssessedRevision::query(const Request& request, ChainObjective objective) {
+    const Study& study = lookup(request, entries_, objective);
+    return {study, entries_.front().chains};
+}
+
+template <class Row>
+const Study&
+Revision::lookup(const Request& request, std::list<Row>& answers, ChainObjective objective) {
     if (view_ != request.view && (view_ < View::Compile || request.view < View::Compile))
         throw std::invalid_argument("Query requires a different declaration view");
-    const auto match = std::ranges::find(answers_, request, &Answer::request);
-    const bool hit = match != answers_.end();
-    if (hit && match == answers_.begin()) {
+    const auto match = std::ranges::find_if(answers, [&](Row& row) {
+        const ChainQuery* query = row.products();
+        return (!query || query->objective == objective) && row.request == request;
+    });
+    const bool hit = match != answers.end();
+    if (hit && match == answers.begin()) {
         reused_query_ = true;
         return match->study;
     }
@@ -368,28 +402,31 @@ Revision::query(const Request& request) {
     // Study owns its values. Mount the image on the newest answer and the
     // link on the newest answer for that workload. Stable list nodes let
     // us restore both on failure without copying either graph.
-    Image& image = answers_.empty() ? initial_ : answers_.front().study.image;
+    Image& image = answers.empty() ? initial_ : answers.front().study.image;
     const auto link =
-        std::ranges::find_if(answers_, [&](const Answer& a) { return a.supplies_link(request); });
-    Study& next = hit ? match->study : answers_.emplace_front(request).study;
+        std::ranges::find_if(answers, [&](const Row& a) { return a.supplies_link(request); });
+    Study& next = hit ? match->study : answers.emplace_front(request).study;
     const auto transfer = [&] {
         std::swap(image, next.image);
-        if (link != answers_.end() && link != match)
+        if (link != answers.end() && link != match)
             link->study.linked.swap(next.linked);
     };
     transfer();
     if (hit) {
-        answers_.splice(answers_.begin(), answers_, match);
+        answers.splice(answers.begin(), answers, match);
     } else {
         try {
-            project(next, request, units_, index_);
+            ChainQuery* query = answers.front().products();
+            if (query)
+                query->objective = objective;
+            project(next, request, units_, index_, query);
         } catch (...) {
             transfer();
-            answers_.pop_front();
+            answers.pop_front();
             throw;
         }
-        if (answers_.size() > 2)
-            answers_.pop_back();
+        if (answers.size() > 2)
+            answers.pop_back();
     }
     reused_query_ = hit;
     return next;
@@ -397,8 +434,13 @@ Revision::query(const Request& request) {
 
 Study
 study(Image image, const Request& request) {
+    return assess(std::move(image), request, nullptr);
+}
+
+Study
+assess(Image image, const Request& request, ChainQuery* chains) {
     Study result{std::move(image)};
-    evaluate(result, request);
+    evaluate(result, request, chains);
     return result;
 }
 
@@ -409,14 +451,35 @@ study(
     const Request& request,
     semantics::python::Exports exports
 ) {
+    return assess(units, std::move(files), request, exports, nullptr);
+}
+
+Study
+assess(
+    std::span<const semantics::python::SourceFile> units,
+    std::vector<semantics::SourceMap> files,
+    const Request& request,
+    semantics::python::Exports exports,
+    ChainQuery* chains
+) {
     auto index = semantics::python::index_project(units);
     Study result{compile_index(units, std::move(files), request.view, exports, index)};
-    project(result, request, units, index);
+    project(result, request, units, index, chains);
     return result;
 }
 
 Study
 study(Image image, const Request& request, std::span<const semantics::python::SourceFile> units) {
+    return assess(std::move(image), request, units, nullptr);
+}
+
+Study
+assess(
+    Image image,
+    const Request& request,
+    std::span<const semantics::python::SourceFile> units,
+    ChainQuery* chains
+) {
     if (units.size() != image.files.size())
         throw std::invalid_argument("Provide the original source files of the saved IR");
     for (std::size_t i = 0; i < units.size(); ++i) {
@@ -438,7 +501,7 @@ study(Image image, const Request& request, std::span<const semantics::python::So
     if (image.program && !image.program->attributes.contains("source_schema"))
         semantics::python::enrich(*image.program, units, index);
     Study result{std::move(image)};
-    project(result, request, units, index);
+    project(result, request, units, index, chains);
     return result;
 }
 

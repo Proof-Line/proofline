@@ -54,7 +54,7 @@ minimum-version = "build-system.requires"
 build-dir = "build/{wheel_tag}"
 wheel.packages = ["proofline"]
 wheel.exclude = ["**/__pycache__/**", "**/*.pyc"]
-sdist.exclude = [".temp", "build", "dist", ".venv", ".ruff_cache", ".pytest_cache"]
+sdist.exclude = [".team", ".temp", "build", "dist", ".venv", ".ruff_cache", ".pytest_cache"]
 
 [tool.scikit-build.cmake.define]
 BUILD_TESTING = "OFF"

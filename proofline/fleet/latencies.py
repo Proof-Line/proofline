@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import fleet as kernel
 from proofline._utils import sanitize_json as _sanitize_json
@@ -16,14 +16,20 @@ from proofline.fleet.profiles import (
     ClusterReliabilitySpec,
     ClusterStorageSpec,
     ClusterTopologySpec,
-    _resolve_gpu,
-    infer_cluster_storage,
-    infer_cluster_topology,
 )
-from proofline.fleet.resources import _GIB, _MIB, footprint
-from proofline.hardware.devices import GPU, dtype_bytes
-from proofline.serving.llm_moe import LLMConfig
-from proofline.serving.models import resolve_llm_config
+from proofline.fleet.resources import (
+    _GIB,
+    _MIB,
+    ClusterInputs,
+    ClusterModel,
+    ClusterTarget,
+    bind_cluster,
+)
+from proofline.hardware.devices import dtype_bytes
+from proofline.serving.quantization import LLMQuantSpec
+
+if TYPE_CHECKING:
+    from proofline._native import cluster_ir
 
 
 def _fmt_ns(ns: float) -> str:
@@ -43,12 +49,12 @@ def _fmt_ns(ns: float) -> str:
 
 
 def cluster_latency_numbers(
-    gpu: GPU | str | None = None,
+    gpu: ClusterTarget = None,
     *,
     topology: ClusterTopologySpec | str | None = None,
     storage: ClusterStorageSpec | str | None = None,
     world_size: int | None = None,
-    llm_config: LLMConfig | None = None,
+    llm_config: ClusterModel | None = None,
     prompt_len: int | None = None,
     kv_dtype: str | None = None,
     reliability: ClusterReliabilitySpec | None = None,
@@ -59,22 +65,26 @@ def cluster_latency_numbers(
     Inspired by Jeff Dean's classic Stanford EE380 latency table, parametrized dynamically
     by the target GPU, 4-tier cluster fabric, storage tier, world size, and reference LLM KV payload.
     """
-    if world_size is None:
-        world_size = settings("cluster")["world_size"]
     if prompt_len is None:
         prompt_len = settings("cluster")["prompt_len"]
     if kv_dtype is None:
         kv_dtype = settings("cluster")["kv_dtype"]
     if cross_dc_rtt_ms is None:
         cross_dc_rtt_ms = settings("cluster")["cross_dc_rtt_ms"]
-    ws = _strict_int(world_size, "world_size", min_val=1)
     plen = _strict_int(prompt_len, "prompt_len", min_val=1)
     wan_ms = _strict_float(cross_dc_rtt_ms, "cross_dc_rtt_ms", exclusive_min=0.0)
-    g = _resolve_gpu(gpu)
-    topo = infer_cluster_topology(g, topology)
-    stor = infer_cluster_storage(storage)
-    rel = reliability or profiles.default_reliability()
-    cfg = llm_config or resolve_llm_config(settings("cluster")["model"])
+    model: ClusterModel = settings("cluster")["model"] if llm_config is None else llm_config
+    with bind_cluster(
+        model, gpu, topology=topology, storage=storage, reliability=reliability
+    ) as bound:
+        ws: int = bound.world_size(world_size)
+        return _latencies(bound, ws, plen, kv_dtype, wan_ms)
+
+
+def _latencies(
+    bound: ClusterInputs, ws: int, plen: int, kv_dtype: str, wan_ms: float
+) -> dict[str, Any]:
+    g, topo, stor, rel = bound.gpu, bound.topology, bound.storage, bound.reliability
     kv_bpe = dtype_bytes(kv_dtype)
 
     policy: profiles.Latency = profiles.latency()
@@ -92,10 +102,9 @@ def cluster_latency_numbers(
     eff_spine_bw = topo.effective_spine_bw_gbs(1.0)
     eff_spine_alpha_us = topo.effective_spine_alpha_us(1.0)
 
-    # Reference 1-sequence KV transfer payload (exact MLA vs GQA via LLMConfig)
-    full_layers = max(1, cfg.n_layers // max(1, cfg.full_attention_interval))
-    kv_per_tok_bytes = float(full_layers * cfg.kv_elements_per_token_per_layer()) * float(kv_bpe)
-    kv_1seq_bytes = float(plen) * float(kv_per_tok_bytes)
+    # Reuse the same decoder state projection as the serving planner.
+    rank: cluster_ir.Projection = bound.project(LLMQuantSpec("bf16", kv_dtype=kv_dtype), 0.0)
+    kv_1seq_bytes: float = plen * rank.kv_per_token
     kv_1seq_mib = kv_1seq_bytes / _MIB
     kv_su_ns = (topo.scale_up_alpha_us * 1e3) + (
         kv_1seq_bytes / (topo.scale_up_bw_uni_gbs * 1e9)
@@ -104,8 +113,7 @@ def cluster_latency_numbers(
 
     # Parallel FS checkpoint flush for the actual reference model's full unique state (weights + AdamW FP32 states)
     n_nodes = max(1, math.ceil(ws / topo.ranks_per_node))
-    pinfo_ref = footprint(cfg)
-    ckpt_ref_bytes = pinfo_ref.total * (kv_bpe + profiles.training().optimizer_bytes)
+    ckpt_ref_bytes = rank.total_params * (kv_bpe + profiles.training().optimizer_bytes)
     ckpt_ref_gib = ckpt_ref_bytes / _GIB
     fs_eff_gbs = min(float(ws) * stor.parallel_fs_bw_gbs_per_gpu, stor.parallel_fs_cluster_cap_gbs)
     fs_ckpt_ns = (stor.parallel_fs_open_us * 1e3) + (ckpt_ref_bytes / (fs_eff_gbs * 1e9)) * 1e9
@@ -225,7 +233,7 @@ def cluster_latency_numbers(
         ),
         (
             "T3_kv_transfer_1seq",
-            f"PD KV-cache transfer: 1 seq ({kv_1seq_mib:.1f} MiB, {cfg.name} L0={plen}, {kv_dtype}) via Spine RDMA",
+            f"PD KV-cache transfer: 1 seq ({kv_1seq_mib:.1f} MiB, {bound.model.name} L0={plen}, {kv_dtype}) via Spine RDMA",
             kv_rdma_ns,
             round(eff_spine_bw, 1),
             "Read 1 MB seq from disk (20 ms)",
@@ -261,7 +269,7 @@ def cluster_latency_numbers(
         ),
         (
             "T4_pfs_ckpt_model",
-            f"Parallel FS full checkpoint write ({ckpt_ref_gib:,.0f} GiB {cfg.name} state, {fs_eff_gbs:.0f} GB/s cap)",
+            f"Parallel FS full checkpoint write ({ckpt_ref_gib:,.0f} GiB {bound.model.name} state, {fs_eff_gbs:.0f} GB/s cap)",
             fs_ckpt_ns,
             round(fs_eff_gbs, 1),
             "Cluster persistent checkpoint I/O",
@@ -300,11 +308,12 @@ def cluster_latency_numbers(
     return _sanitize_json(
         {
             "kind": "cluster_latency_numbers",
+            **bound.identity,
             "device": g.name,
             "topology": topo.to_dict(),
             "storage": stor.to_dict(),
             "world_size": ws,
-            "reference_model": cfg.name,
+            "reference_model": bound.model.name,
             "reference_prompt_len": plen,
             "reference_kv_dtype": kv_dtype,
             "reference_kv_1seq_MiB": round(kv_1seq_mib, 3),

@@ -239,6 +239,54 @@ fixed_input_maps() {
 }
 
 void
+cuda_streaming() {
+    using namespace proofline::kernels;
+    using namespace proofline::kernels::emission;
+    KernelProgram
+        norm{KernelFamily::LayerNorm, 4, {{Op::Add, {0, 1}}}, {}, false, true, {}, {}, true};
+    norm.vector_buckets = {{32, 32, 1}, {768, 768, 3}, {Guard::max_elements, 96, 3}};
+    const auto direct =
+        cuda_graph_launcher(norm, "ln", true, {}, {}, {}, {}, true, norm.vector_buckets);
+    // The logical reduction width determines grid and offsets, whereas
+    // TILE determines the stride between updates by the same lane.
+    assert(direct.contains("block, warps = (32, 1) if width <= 32 else (768, 3)"));
+    assert(direct.contains("chunk: int = block if width > block else 0"));
+    assert(direct.contains("tile=chunk, shared_bytes=scratch, scalar=float(args[-1])"));
+    assert(direct.contains("x.numel() // width"));
+    assert(direct.contains("const unsigned start = blockIdx.x * width;"));
+    assert(direct.contains("const unsigned step = TILE ? TILE : blockDim.x;"));
+    assert(direct.contains("extern __shared__ float scratch[];"));
+    assert(direct.contains("return sample(start + j);"));
+    assert(direct.contains("* decode(x2[j]) + decode(x3[j])"));
+    assert(!direct.contains("float row[width]"));
+    norm.dynamic_axes = 2;
+    const auto suffix =
+        cuda_graph_launcher(norm, "suffix", true, {}, {}, {}, {}, true, norm.vector_buckets);
+    assert(suffix.contains("width: int = " + row_width_expression(norm, "x.shape")));
+    assert(suffix.contains("x.shape[-2]") && suffix.contains("x.shape[-1]"));
+    assert(suffix.contains("x.numel() // width"));
+    norm.dynamic_axes = 1;
+    // On a prepared multi-axis normalization, width and affine strides
+    // fold independently of a later choice of streaming launch.
+    norm.normalized_shape = {4, 4097};
+    const std::vector<InputMap> maps{
+        {{2, 4, 4097}, {4 * 4097, 4097, 1}},
+        {{2, 4, 4097}, {0, 4097, 1}},
+        {{2, 4, 4097}, {0, 8194, 2}},
+        {{2, 4, 4097}, {0, 4097, 1}}
+    };
+    const auto fixed = cuda_graph_launcher(norm, "ln", false, {}, maps);
+    assert(fixed.contains("constexpr int width = 16388;"));
+    assert(fixed.contains("return _cuda_prepare(source, args, (2,4,4097,), (), 2,"));
+    assert(fixed.contains("decode(x2[((start + j) % 16388) * 2LL])"));
+    assert(fixed.contains("decode(x3[((start + j) % 16388)])"));
+    assert(!fixed.contains("x.shape[-1]"));
+    norm.normalized_shape.clear();
+    norm.dynamic_axes = 2;
+    assert(fixed == cuda_graph_launcher(norm, "ln", false, {}, maps));
+}
+
+void
 fixed_row_width() {
     using namespace proofline::kernels;
     using namespace proofline::kernels::emission;
@@ -363,6 +411,64 @@ activation_modes() {
             assert(plan_kernel(pair, backend, "fp32", "exact", {}).supported);
         }
     }
+}
+
+void
+triton_streaming() {
+    using namespace proofline::kernels;
+    using namespace proofline::kernels::emission;
+    KernelProgram
+        norm{KernelFamily::LayerNorm, 4, {{Op::Add, {0, 1}}}, {}, false, true, {1}, {}, true};
+    norm.vector_buckets = {{256, 256, 1}, {Guard::max_elements, 512, 2}};
+    const auto live = triton_graph_launcher(norm, "live", TritonForm::DynamicNorm);
+    // Both JIT and warmed ABI use the same chunk-versus-row decision.
+    assert(live.contains("stream: bool = width > block"));
+    assert(live.contains("BLOCK=block, STREAM=stream,"));
+    assert(live.contains("out, width, epsilon, span_1, n_1, block, stream)"));
+    norm.dynamic_axes = 2;
+    const auto suffix = triton_graph_launcher(
+        norm,
+        "suffix",
+        TritonForm::DynamicNorm,
+        nullptr,
+        true,
+        false,
+        {},
+        {},
+        {},
+        false,
+        {},
+        norm.vector_buckets
+    );
+    assert(suffix.contains("width: int = " + row_width_expression(norm, "args[0].shape")));
+    assert(suffix.contains("block, warps = (256, 1) if width <= 256 else (512, 2)"));
+    assert(suffix.contains("args[0].numel() // width"));
+    norm.dynamic_axes = 1;
+    const auto small =
+        triton_graph_launcher(norm, "small", TritonForm::DynamicNorm, nullptr, true, false, 37);
+    assert(!small.contains("STREAM") && !small.contains("for part in"));
+    norm.normalized_shape = {3, 4097};
+    const InputMap sliced{{2, 3, 4097}, {24582, 8194, 2}};
+    const InputMap weight{{2, 3, 4097}, {0, 4097, 1}};
+    const std::vector<InputMap> maps{{}, sliced, weight, {}};
+    const auto large = triton_graph_launcher(
+        norm,
+        "large",
+        TritonForm::DynamicNorm,
+        nullptr,
+        true,
+        false,
+        {},
+        maps
+    );
+    assert(large.contains("grid: tuple[int] = (2,)"));
+    assert(large.contains("offsets = pid_row * 12291 + col"));
+    // Replay the mapped input prefix exactly, keeping final affine loads
+    // outside the statistics pass.
+    const auto begin = large.find("x1 + tl.where(mask, offsets * 2");
+    const auto end = large.rfind("x1 + tl.where(mask, offsets * 2");
+    assert(begin < end && end < large.find("x2 + tl.where(mask, (offsets % 12291)"));
+    assert(large.contains("tl.load(x3 + tl.where(mask, col, 0), mask=mask"));
 }
 
 void
@@ -540,8 +646,10 @@ main() {
     activation_modes();
     normalized_suffix();
     graph_launchers();
+    triton_streaming();
     fixed_product();
     fixed_row_width();
+    cuda_streaming();
     fixed_input_maps();
     output_order();
     triton_autograd_vjp();

@@ -93,8 +93,12 @@ def test_mcp_solve_matches_python_for_mixed_workloads() -> None:
         "stages": [{"name": "mul", "demand": {"compute": "2*m**3"}}],
     }
     schema: dict[str, Any] = schemas()["proofline_solve"]
-    assert schema["required"] == ["program"]
-    assert schema["properties"]["program"] == program_schema()
+    assert schema["anyOf"] == [{"required": ["program"]}, {"required": ["ir"]}]
+    standalone: dict[str, Any] = {
+        **schema["properties"]["program"],
+        **schema["then"]["properties"]["program"],
+    }
+    assert standalone == program_schema()
     result: dict[str, Any] = call("proofline_solve", program=program)
     assert result == json.loads(json.dumps(solve(program), allow_nan=False))
 

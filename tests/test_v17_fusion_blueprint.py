@@ -113,8 +113,9 @@ class _NSIStyleMultiBranchBlock(nn.Module):
 
 
 def test_version_and_flash_attention_blueprint() -> None:
-    import proofline
     from proofline.fusion_blueprint import plan_fusion_blueprint
+
+    import proofline
     from proofline.mcp_server import handle_mcp_message
 
     pkg_ver = _read_pyproject_version()
@@ -483,7 +484,7 @@ def test_hostile_mermaid_sanitization_and_trace_error(monkeypatch: pytest.Monkey
         output_bytes=512.0,
         notes={"output_node_ids": [2]},
     )
-    monkeypatch.setattr(fb, "dag_from_torch_module", lambda *a, **kw: fake_dag)
+    monkeypatch.setattr("proofline.graph.autodiff_bounds.dag_from_torch_module", lambda *a, **kw: fake_dag)
 
     bp = fb.plan_fusion_blueprint(nn.Identity(), (1, 16), "rtx5090_measured", dtype="bf16")
     assert bp["status"] == "ok"
@@ -517,6 +518,7 @@ def test_hostile_mermaid_sanitization_and_trace_error(monkeypatch: pytest.Monkey
 
 def test_register_guard_cli_and_mcp_blueprint(tmp_path: Path) -> None:
     from proofline.fusion_blueprint import plan_fusion_blueprint
+
     from proofline.mcp_server import handle_mcp_message
 
     deep_chain = nn.Sequential(

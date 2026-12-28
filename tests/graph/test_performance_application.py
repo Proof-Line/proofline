@@ -86,8 +86,8 @@ def test_profile_uses_the_captured_format_alias(dtype: str) -> None:
 def test_command_advice_uses_the_same_capture_as_its_baseline(tmp_path: Path) -> None:
     from proofline.commands.application import CheckRequest, CheckResult, check
 
-    # A user factory may perform observable work on every call. Capture the
-    # baseline and the separate canonical scenario, not a second raw baseline.
+    # A user factory may perform observable work on every call. Derive
+    # the canonical scenario from the exact observation used for pricing.
     calls: Path = tmp_path / "calls"
     source: Path = tmp_path / "workload.py"
     source.write_text(
@@ -106,4 +106,4 @@ def test_command_advice_uses_the_same_capture_as_its_baseline(tmp_path: Path) ->
     )
     assert result.report["ok"] and result.advice is not None
     assert result.advice["T_current_us"] == round(result.report["T_eager_us"], 3)
-    assert calls.read_text() == "xx"
+    assert calls.read_text() == "x"

@@ -249,3 +249,10 @@ def _custom_policy(key: str, row: Mapping[str, Any]) -> CustomPolicy:
 
 
 CUSTOM_OPERATORS: Catalog[CustomPolicy] = Catalog("custom_operators", _custom_policy)
+
+
+def _short_op_name(func_name: str) -> str:
+    if "." in func_name:
+        parts: list[str] = func_name.split(".")
+        return parts[1] if len(parts) > 1 else func_name
+    return func_name

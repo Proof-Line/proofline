@@ -24,6 +24,8 @@ from proofline.compiler import source_plans as plans
 from proofline.compiler.rewrite_policy import resolve_rewrite_policy
 from proofline.compiler.specialization._dispatch import _pl_member
 from proofline.export import _patterns as patterns
+from proofline.export.lexical import Sites
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 from proofline.host.source import SourceEdits, forwards
 
@@ -153,12 +155,13 @@ class _Editor:
         model: nn.Module,
         shapes: Mapping[str, tuple[int, ...]],
         *,
-        target: str | GPU,
+        target: str | GPU | ConstraintIR,
         dtype: str,
         mode: str,
         semantics: str,
         policy: str | None,
         profile: Mapping[str, Any] | None,
+        sites: Sites | None,
     ) -> None:
         self.code: bytes = source.encode()
         self.newline: str = "\r\n" if "\r\n" in source else "\n"
@@ -172,12 +175,13 @@ class _Editor:
         self.owner: str = _parameters(method)[0].arg
         self.scope: str = scope
         self.shapes: Mapping[str, tuple[int, ...]] = shapes
-        self.target: str | GPU = target
+        self.target: str | GPU | ConstraintIR = target
         self.dtype: str = dtype
         self.mode: str = mode
         self.semantics: str = semantics
         self.policy: str | None = policy
         self.profile: Mapping[str, Any] | None = profile
+        self.sites: Sites | None = sites
         params: list[ast.arg] = _parameters(method)
         self.primary: str = params[1].arg if len(params) > 1 else ""
         self.edits: list[_Edit] = []
@@ -320,20 +324,67 @@ class _Editor:
         ]
         if self.profile is None and not samples:
             samples.append((example, 1.0))
-        choices: list[tuple[tuple[int, ...], plans.Decision]] = plans.matrix_chains(
-            shapes,
-            product.original(),
-            samples,
-            max_variants=profile.max_variants,
-            semantics=self.semantics,
-            rewrite_policy=self.policy,
+        choices: list[tuple[tuple[int, ...], plans.Decision]]
+        location: tuple[int, int] = (node.lineno, node.col_offset)
+        linked: dict[str, Any] | None = (
+            self.sites.chains.get(location) if self.sites is not None else None
         )
+        if self.sites is not None and samples == [(example, 1.0)]:
+            # The native source planner has already chosen the association
+            # for this invocation. Only the guard and original bytes belong
+            # to the editable host; re-ranking here could reverse that choice.
+            if linked is None:
+                self.record(
+                    node, "matrix_chain", "source plan retained the original expression"
+                )
+                return
+            original: tuple[tuple[int, int], ...] = tuple(
+                tuple(pair) for pair in linked["original_steps"]
+            )
+            if original != tuple(product.original()):
+                self.record(
+                    node, "matrix_chain", "source plan spans a different operand tree"
+                )
+                return
+            dimensions: list[tuple[int, ...]] = [tuple(row) for row in linked["shapes"]]
+            expected: list[tuple[int, ...]] = [
+                example if shape is None else shape for shape in shapes
+            ]
+            if dimensions != expected:
+                self.record(
+                    node, "matrix_chain", "linked shapes differ from the live operands"
+                )
+                return
+            costs: dict[str, float] = linked["costs"]
+            gain: float = costs["score_before"] - costs["score_after"]
+            choices = [
+                (
+                    example,
+                    plans.Decision(
+                        linked["apply"] and profile.max_variants > 0,
+                        linked["reason"]
+                        if profile.max_variants
+                        else "specialization budget exhausted",
+                        {**costs, "profile_weight": 1.0, "weighted_score_gain": gain},
+                        tuple(tuple(pair) for pair in linked["steps"]),
+                    ),
+                )
+            ]
+        else:
+            # Standalone AST fragments and explicit shape distributions
+            # use the native portfolio query rather than a single site.
+            choices = plans.matrix_chains(
+                shapes,
+                product.original(),
+                samples,
+                max_variants=profile.max_variants,
+                semantics=self.semantics,
+                rewrite_policy=self.policy,
+            )
         if not choices:
             self.record(node, "matrix_chain", "empty specialization profile")
         for sample_shape, decision in choices:
-            dimensions: list[tuple[int, ...]] = [
-                sample_shape if shape is None else shape for shape in shapes
-            ]
+            dimensions = [sample_shape if shape is None else shape for shape in shapes]
             if decision.apply and site is not None:
                 site["additional_variants"].append(
                     {
@@ -352,6 +403,8 @@ class _Editor:
                     guard="dense floating-point matrices matching planned shapes, dtype and device",
                     additional_variants=[],
                 )
+                if linked is not None:
+                    record["semantic_term"] = linked["term"]
                 if decision.apply:
                     site = record
             if decision.apply:
@@ -372,8 +425,20 @@ class _Editor:
         decision: plans.Decision
         record: dict[str, Any]
         if args:
+            if (
+                self.sites is not None
+                and (node.lineno, node.col_offset) not in self.sites.attention
+            ):
+                self.record(
+                    node, "manual_sdpa", "source plan retained the attention expression"
+                )
+                return
             decision = plans.sdpa(semantics=self.semantics, rewrite_policy=self.policy)
             record = self.record(node, "manual_sdpa", decision)
+            if self.sites is not None:
+                record["semantic_term"] = self.sites.attention[
+                    node.lineno, node.col_offset
+                ]
             if decision.apply:
                 inputs: str = ", ".join(args)
                 self.conditional(
@@ -398,15 +463,39 @@ class _Editor:
                     expression=reuse.expression,
                 )
                 return
-            decision = plans.cse(
-                pure=reuse.operations.isdisjoint(
-                    resolve_rewrite_policy(self.policy).impure
-                ),
-                observable=False,
-                crosses_effect=False,
-                rewrite_policy=self.policy,
+            pure: bool = reuse.operations.isdisjoint(
+                resolve_rewrite_policy(self.policy).impure
             )
+            reused_term: int | None = None
+            if self.sites is not None:
+                reused_term = next(
+                    (
+                        self.sites.reuse[item.lineno, item.col_offset]
+                        for item in ast.walk(node)
+                        if isinstance(item, ast.Call)
+                        and ast.unparse(item) == reuse.expression
+                        and (item.lineno, item.col_offset) in self.sites.reuse
+                    ),
+                    None,
+                )
+                decision = plans.Decision(
+                    reused_term is not None and pure,
+                    "operation marked impure"
+                    if not pure
+                    else "source reuse"
+                    if reused_term is not None
+                    else "source plan retained distinct operations",
+                )
+            else:
+                decision = plans.cse(
+                    pure=pure,
+                    observable=False,
+                    crosses_effect=False,
+                    rewrite_policy=self.policy,
+                )
             record = self.record(node, "cse", decision, expression=reuse.expression)
+            if reused_term is not None:
+                record["semantic_term"] = reused_term
             if decision.apply:
                 self.conditional(
                     node,
@@ -819,12 +908,13 @@ def rewrite_source(
     model: nn.Module,
     examples: tuple[Any, ...],
     *,
-    target: str | GPU,
+    target: str | GPU | ConstraintIR,
     dtype: str,
     mode: str,
     semantics: str,
     rewrite_policy: str | None,
     profile: Mapping[str, Any] | None,
+    sites: Sites | None = None,
 ) -> RewriteResult:
     """Select a uniquely anchored class and keep edits inside its forward method."""
     module: ast.Module = ast.parse(source)
@@ -864,6 +954,7 @@ def rewrite_source(
         semantics=semantics,
         policy=rewrite_policy,
         profile=profile,
+        sites=sites,
     )
     for suite in _blocks(method):
         editor.block(suite)

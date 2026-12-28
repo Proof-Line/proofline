@@ -14,21 +14,24 @@ import torch
 from torch import nn
 
 from proofline import __version__
-from proofline._utils import strict_float
 from proofline.compiler.rewrite_policy import resolve_rewrite_policy
-from proofline.config import effective_settings
-from proofline.config.export import CHOICES
 from proofline.graph.stage_checks import parse_dtype
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, DeviceSelection
+from proofline.host.compilation import CompilationRequest
+from proofline.host.ir import SemanticInput
 from proofline.host.source import SourceEdits, source_encoding
 
 from ._patch import project_root
-from .capture import Captured, region_samples
+from .api import SourcePlan
+from .capture import Captured
+from .lexical import Image, Region, lexical_input, linked_regions
 
 
 @dataclass(frozen=True, slots=True)
 class Options:
     target: DeviceSelection
+    constraints: ConstraintIR
     dtype: str
     backend: str
     mode: str
@@ -39,49 +42,53 @@ class Options:
     atol: float
     rtol: float
     rewrite_policy: str
+    chain_objective: str
     objective: str
     memory_budget_mb: float | None
 
+    def query(self) -> dict[str, Any]:
+        return {
+            field.name: getattr(self, field.name)
+            for field in fields(self)
+            if field.name not in {"target", "constraints"}
+        }
+
     @classmethod
     def resolve(cls, **overrides: Any) -> Options:
-        settings: dict[str, Any] = effective_settings("compile")
+        from proofline.compiler.semantic import compile_policy
+
+        settings: dict[str, Any] = compile_policy(**overrides)
         values: dict[str, Any] = {
-            key: overrides[key] if overrides.get(key) is not None else settings.get(key)
-            for key in cls.__dataclass_fields__
+            key: settings.get(key) for key in cls.__dataclass_fields__
         }
-        for key, choices in CHOICES.items():
-            if values[key] not in choices:
-                raise ValueError(f"{key} must be one of {choices}, got {values[key]!r}")
-        if values["memory_budget_mb"] is not None:
-            values["memory_budget_mb"] = strict_float(
-                values["memory_budget_mb"], "memory_budget_mb", min_val=0
-            )
+        if overrides.get("dtype") is not None:
+            values["dtype"] = overrides["dtype"]
+        values["profile"] = overrides.get("profile")
+        values["rewrite_policy"] = overrides.get("rewrite_policy")
+        values["chain_objective"] = overrides.get("chain_objective") or "work"
         if values["mode"] != "training" and (
             values["memory_budget_mb"] is not None or values["objective"] != "latency"
         ):
             raise ValueError(
                 "Activation budgets and memory or training-throughput objectives require training mode"
             )
-        if type(values["dynamic"]) is not bool:
-            raise TypeError("dynamic must be a boolean")
         if values["profile"] is not None:
             if not isinstance(values["profile"], Mapping):
                 raise TypeError("profile must be a JSON object")
             values["profile"] = json.loads(
                 json.dumps(dict(values["profile"]), allow_nan=False)
             )
-        for key in ("atol", "rtol"):
-            values[key] = strict_float(values[key], key, min_val=0.0)
         values["rewrite_policy"] = resolve_rewrite_policy(values["rewrite_policy"]).name
-        gpu: str | GPU | DeviceSelection | None = overrides.get("gpu")
+        gpu: str | GPU | DeviceSelection | ConstraintIR | None = overrides.get("gpu")
         try:
             values["target"] = DeviceSelection.resolve(
                 settings["gpu"] if gpu is None else gpu
-            )
+            ).pinned()
         except KeyError as exc:
             raise ValueError(exc.args[0]) from exc
         if values["target"].count != 1:
             raise ValueError("Source compilation expects one target device")
+        values["constraints"] = values["target"].gpu.constraint_ir()
         parse_dtype(values["dtype"])
         return cls(**values)
 
@@ -95,6 +102,8 @@ class SourceFile:
 
 @dataclass(frozen=True, slots=True)
 class Compilation:
+    subject: SemanticInput
+    study: dict[str, Any]
     entry: SourceFile
     dependencies: dict[Path, SourceFile]
     manifest: dict[str, Any]
@@ -145,12 +154,15 @@ def _compile_unit(
     path: Path,
     contents: bytes,
     classes: dict[str, nn.Module],
-    samples: Mapping[nn.Module, tuple[torch.Tensor | None, ...]],
+    regions: Mapping[nn.Module, Region],
     options: Options,
     decisions: list[dict[str, Any]],
 ) -> SourceFile:
+    from proofline.compiler.specialization.planning import dispatch_profile
+
     from .rewrites import rewrite_source
 
+    distribution: dict[str, Any] | None = dispatch_profile(options.profile)
     version: str = unit.revisions[path]
     original: str = contents.decode(source_encoding(contents))
     source: str = original
@@ -159,7 +171,10 @@ def _compile_unit(
     name: str
     model: nn.Module
     for name, model in classes.items():
-        examples: tuple[torch.Tensor | None, ...] = samples.get(model, ())
+        region: Region | None = regions.get(model)
+        if region is None:
+            continue
+        examples: tuple[torch.Tensor | None, ...] = region.examples
         passes: tuple[str, ...] = (
             ("python",) if options.backend == "python" else ("python", options.backend)
         )
@@ -170,7 +185,7 @@ def _compile_unit(
         for backend in passes:
             lines: dict[int, int] = _lines(original, source)
             profile: Mapping[str, Any] | None = (
-                _remap(options.profile, lines) if model is unit.model else None
+                _remap(distribution, lines) if model is unit.model else None
             )
             plan: SourceEdits
             if backend == "checkpoint":
@@ -181,7 +196,7 @@ def _compile_unit(
                     name,
                     model,
                     examples,
-                    target=options.target.gpu,
+                    target=options.constraints,
                     dtype=options.dtype,
                     memory_budget_mb=options.memory_budget_mb,
                     objective=options.objective,
@@ -192,12 +207,13 @@ def _compile_unit(
                     name,
                     model,
                     examples,
-                    target=options.target.gpu,
+                    target=options.constraints,
                     dtype=options.dtype,
                     mode=options.mode,
                     semantics=options.semantics,
                     rewrite_policy=options.rewrite_policy,
                     profile=profile,
+                    sites=region.sites.remap(lines),
                 )
             else:
                 from proofline.compiler.specialization import lower_regions
@@ -207,7 +223,7 @@ def _compile_unit(
                     name,
                     model,
                     examples,
-                    target=options.target.gpu,
+                    target=options.constraints,
                     backend=backend,
                     specialize=options.specialize,
                     dynamic=options.dynamic,
@@ -232,6 +248,7 @@ def _compile_unit(
                         "site_id": _digest(anchor)[:24],
                         "source": relative,
                         "scope": name,
+                        "semantic_function": region.symbol,
                         "line": origin if origin is not None else line,
                         "line_basis": "original" if origin is not None else "generated",
                     }
@@ -241,20 +258,50 @@ def _compile_unit(
     return SourceFile(original, source, helpers)
 
 
-def prepare(captured: Captured, options: Options) -> Compilation:
-    decisions: list[dict[str, Any]] = []
+@dataclass(frozen=True, slots=True)
+class LiveSource:
+    """State and original file preimages for guarded publication."""
+
+    captured: Captured
+    options: Options
+    sources: dict[Path, bytes]
+
+    def materialize(self, subject: SemanticInput, study: dict[str, Any]) -> SourcePlan:
+        return SourcePlan(
+            self.captured, specialize(self, subject, study), self.options.target.gpu
+        )
+
+
+def bind_capture(
+    captured: Captured, options: Options, *, source_ir: Image | None = None
+) -> CompilationRequest[SourcePlan]:
     sources: dict[Path, bytes] = {}
-    for path in captured.owners:
+    for path, revision in captured.revisions.items():
         contents: bytes = path.read_bytes()
-        if hashlib.sha256(contents).hexdigest() != captured.revisions[path]:
+        if hashlib.sha256(contents).hexdigest() != revision:
             raise ValueError(f"Source changed during capture: {path.name}")
-        sources[path] = contents
-    samples: dict[nn.Module, tuple[torch.Tensor | None, ...]] = region_samples(
-        captured, sources
+        if path in captured.owners:
+            sources[path] = contents
+    return CompilationRequest(
+        lexical_input(captured, source_ir),
+        options.constraints,
+        options.query(),
+        LiveSource(captured, options, sources).materialize,
     )
+
+
+def specialize(
+    live: LiveSource, subject: SemanticInput, study: dict[str, Any]
+) -> Compilation:
+    """Materialize the compiler's existing decisions against the live checkout."""
+    captured: Captured = live.captured
+    options: Options = live.options
+    sources: dict[Path, bytes] = live.sources
+    decisions: list[dict[str, Any]] = []
+    regions: dict[nn.Module, Region] = linked_regions(captured, study)
     files: dict[Path, SourceFile] = {
         file: _compile_unit(
-            captured, file, sources[file], classes, samples, options, decisions
+            captured, file, sources[file], classes, regions, options, decisions
         )
         for file, classes in captured.owners.items()
     }
@@ -272,11 +319,7 @@ def prepare(captured: Captured, options: Options) -> Compilation:
                 ).as_posix(),
             }
         )
-    metadata: dict[str, Any] = {
-        field.name: getattr(options, field.name)
-        for field in fields(options)
-        if field.name != "target"
-    }
+    metadata: dict[str, Any] = options.query()
     root: Path = project_root(captured.path)
     metadata["captured_revisions"] = {
         file.relative_to(root).as_posix(): digest
@@ -290,7 +333,10 @@ def prepare(captured: Captured, options: Options) -> Compilation:
     metadata.update(
         {
             "schema_version": 1,
-            "resource_revision": options.target.gpu.resource_profile().revision(),
+            "resource_revision": options.constraints.profile.revision(),
+            **subject.identity(options.constraints),
+            "workload_revision": study["workload_revision"],
+            "compile_contract": study["compile_contract"],
             "trace_dtype": str(parse_dtype(options.dtype)).removeprefix("torch."),
             "proofline_version": __version__,
             "torch_version": str(torch.__version__),
@@ -313,4 +359,4 @@ def prepare(captured: Captured, options: Options) -> Compilation:
         for file in (entry, *files.values())
     )
     metadata["plan_id"] = _digest(identity + content)
-    return Compilation(entry, files, metadata)
+    return Compilation(subject, study, entry, files, metadata)

@@ -97,6 +97,19 @@ public:
         Scenario scenario,
         Policy policy
     );
+    // An observed prefix pins the uncached count. A configured fractional
+    // hit-rate cap only applies to the estimate in the original overload.
+    Study(
+        inference::Architecture model,
+        inference::Coefficients costs,
+        Scenario scenario,
+        Policy policy,
+        std::optional<Count> new_tokens
+    );
+    [[nodiscard]] Count
+    new_tokens() const noexcept {
+        return request_.prompt - request_.cached;
+    }
     [[nodiscard]] Outcome assess(const Offer& offer) const;
     [[nodiscard]] std::vector<Outcome> sweep(std::span<const Offer> precisions) const;
     [[nodiscard]] std::vector<Comparison> compare(std::span<const Offer> offers) const;

@@ -386,6 +386,35 @@ Expression::source() const noexcept {
     return tape_->source;
 }
 
+std::optional<std::size_t>
+Expression::nonnegative_degree(std::string_view variable) const {
+    std::vector<std::size_t> degrees;
+    degrees.reserve(tape_->stack_size);
+    for (const Code& instruction : tape_->code) {
+        switch (instruction.op) {
+        case Op::literal:
+            if (!(instruction.literal >= 0. && std::isfinite(instruction.literal)))
+                return {};
+            degrees.push_back(0);
+            break;
+        case Op::load:
+            degrees.push_back(tape_->names[instruction.slot] == variable);
+            break;
+        case Op::add:
+        case Op::multiply: {
+            const std::size_t right = degrees.back();
+            degrees.pop_back();
+            auto& left = degrees.back();
+            left = instruction.op == Op::add ? std::max(left, right) : left + right;
+            break;
+        }
+        default:
+            return {};
+        }
+    }
+    return degrees.back();
+}
+
 Expression
 Expression::bind(std::span<const std::string> columns) const {
     if (std::ranges::equal(columns, names()))

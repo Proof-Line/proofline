@@ -15,10 +15,35 @@ namespace proofline::planning::deployment {
 [[nodiscard]] Policy builtin_policy();
 [[nodiscard]] inference::Coefficients builtin_costs(const ModelShape& model);
 [[nodiscard]] Encoding builtin_encoding(std::string_view format);
+[[nodiscard]] Encoding
+builtin_encoding(const resources::ConstraintIR& target, std::string_view format = {});
+[[nodiscard]] double builtin_reserve_gib();
+[[nodiscard]] LaunchPlan builtin_launch(
+    const ModelShape& shape,
+    const resources::ResourceProfile& target,
+    const Scenario& scenario,
+    const Offer& primary,
+    const Recommendation& plan
+);
 [[nodiscard]] Study builtin_study(std::string_view model, Scenario scenario = builtin_scenario());
 [[nodiscard]] Offer
 builtin_offer(std::string_view device, std::string_view format, Count devices = 1);
 [[nodiscard]] std::vector<Encoding> builtin_sweep();
+
+// The primary and its precision alternatives are bound to one machine.
+// The decoder can supply table-specific storage hints; a tensor has none.
+struct Offers {
+    Offer primary;
+    std::vector<Offer> sweep;
+};
+
+[[nodiscard]] Offers builtin_offers(
+    const resources::ConstraintIR& target,
+    const DecoderIR* decoder,
+    Count devices,
+    std::string_view format,
+    double hourly_usd
+);
 
 struct Fit {
     Recommendation recommendation;
@@ -27,6 +52,15 @@ struct Fit {
 
 // End-to-end fleet sizing, precision sweep, economic comparison and launch
 // sizing. Comparison indices refer to the caller's original offer order.
+[[nodiscard]] Fit fit_decoder(
+    const resources::ConstraintIR& target,
+    const DecoderIR& decoder,
+    Count devices,
+    std::string_view format,
+    double hourly_usd,
+    Scenario scenario = builtin_scenario(),
+    std::span<const Offer> comparisons = {}
+);
 [[nodiscard]] Fit
 fit(const resources::ResourceProfile& target,
     const ModelShape& model,

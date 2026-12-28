@@ -2,6 +2,7 @@
 
 #include "proofline/kernels/emission.hpp"
 #include "proofline/semantics/linkage.hpp"
+#include "proofline/transformation/launch_fit.hpp"
 #include "proofline/transformation/machine_plan.hpp"
 #include "proofline/transformation/tensor_ir.hpp"
 
@@ -30,6 +31,8 @@ struct Kernel {
     // original [N,K] state read, shared by preparation and fallback.
     std::optional<Id> prepared_weight{};
 
+    [[nodiscard]] bool replaces_primitive() const noexcept;
+
     [[nodiscard]] std::string_view
     effective_dtype(std::string_view fallback) const {
         return dtype.empty() ? semantics::element_name(fallback) : std::string_view(dtype);
@@ -49,6 +52,9 @@ struct Launch {
     // A tile-local program computes the left matrix directly into fast
     // storage. Its operands replace the first matrix in kernel.inputs.
     std::optional<kernels::KernelProgram> prelude{};
+    // Static name of the first resource that displaced the preferred launch.
+    std::string_view adjustment{};
+    LaunchSpace domain{};
 };
 
 enum class Strategy {
@@ -64,7 +70,8 @@ enum class Strategy {
     NamedLibrary,
     PrepackEpilogue,
     PrepackTile,
-    PrepackJoint
+    PrepackJoint,
+    PackLibraryGemm
 };
 
 // Each member projects the same input. Projections are ordered by the
@@ -87,7 +94,7 @@ struct Pattern {
 enum class Topology { Fusion, Fanout, Tile, Pipeline };
 
 struct PortIssue {
-    enum class Kind { NonCuda, MixedDevices, Dtype, Layout, HostValue };
+    enum class Kind { NonCuda, MixedDevices, Dtype, Layout, HostValue, Resource };
     Id operand;
     Kind kind;
     std::string detail;
@@ -161,6 +168,7 @@ struct Options {
     bool explicit_dtype{};
     const machine::FormatTargets* formats{};
     bool training{};
+    LaunchCache* launches{};
 
     // Rebind price channels as well as storage width on a dtype transition.
     [[nodiscard]] Options for_dtype(std::string_view) const;

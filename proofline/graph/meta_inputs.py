@@ -178,6 +178,9 @@ def cast_module_for_meta(
     memo: dict[int, Any] = {}
     seen: set[int] = set()
     slots: list[tuple[nn.Module, MemberDescriptorType, Any]] = []
+    # Distinct Parameter wrappers can address a single allocation. Deepcopy's
+    # identity memo covers tied objects; storage identity covers tied views.
+    weights: dict[tuple[torch.UntypedStorage, torch.dtype], torch.Tensor] = {}
 
     def _prime_meta(obj: Any) -> None:
         tid: int = id(obj)
@@ -185,7 +188,24 @@ def cast_module_for_meta(
             return
         if torch.is_tensor(obj):
             seen.add(tid)
-            meta_t: torch.Tensor = _proxy(obj, execution_dtype(obj, target_dtype))
+            dt: torch.dtype = execution_dtype(obj, target_dtype)
+            meta_t: torch.Tensor
+            if isinstance(obj, nn.Parameter) and obj.layout == torch.strided:
+                storage: torch.UntypedStorage = obj.untyped_storage()
+                key: tuple[torch.UntypedStorage, torch.dtype] = (storage, obj.dtype)
+                base: torch.Tensor | None = weights.get(key)
+                if base is None:
+                    extent: int = storage.nbytes() // obj.element_size()
+                    if extent == obj.numel() and obj.is_contiguous():
+                        meta_t = _proxy(obj, dt)
+                        weights[key] = meta_t
+                    else:
+                        base = torch.empty(extent, device="meta", dtype=dt)
+                        weights[key] = base
+                if base is not None:
+                    meta_t = base.as_strided(obj.shape, obj.stride(), obj.storage_offset())
+            else:
+                meta_t = _proxy(obj, dt)
             memo[tid] = (
                 nn.Parameter(meta_t, requires_grad=obj.requires_grad)
                 if isinstance(obj, nn.Parameter)
@@ -329,7 +349,7 @@ def cast_module_for_meta(
                                                 tracer._live_tensors.append(prom_b)
                                         m._buffers[bk] = prom_b
                             if saved_params or saved_buffers:
-                                m._proofline_promoted_restore = (saved_params, saved_buffers)
+                                setattr(m, "_proofline_promoted_restore", (saved_params, saved_buffers))
                             return None
                         return (inputs[0].to(w.dtype), *inputs[1:])
                     return None

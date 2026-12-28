@@ -3,6 +3,8 @@ from collections.abc import Sequence
 from .nongemm import Machine
 from .occupancy import Limits
 
+def emitted_element_bytes(dtype: str, /) -> int: ...
+
 class Search:
     def __init__(
         self,
@@ -17,6 +19,9 @@ class Search:
         cap: int,
         activation_bytes: float,
         weight_bytes: float,
+        atom_k: int = ...,
+        async_copy: bool = ...,
+        triton_bytes: int | None = ...,
         /,
     ) -> None: ...
 
@@ -37,6 +42,8 @@ class Choice:
     binding: int
 
 class Plan:
+    @property
+    def domain(self) -> dict[str, int | list[int]]: ...
     useful_flops: float
     weight_bytes: float
     compulsory_bytes: float

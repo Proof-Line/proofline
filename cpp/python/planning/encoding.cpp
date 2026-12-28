@@ -1,4 +1,5 @@
 #include "proofline/planning/encoding.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
@@ -41,6 +42,14 @@ bind_encoding(py::module_& m) {
             py::arg("explicit_cache"),
             py::arg("head_format"),
             py::arg("embed_format") = ""
+        )
+        .def_readonly("head_format", &Encoding::head_format)
+        .def_readonly("embed_format", &Encoding::embed_format)
+        .def(
+            "bound",
+            [](const Encoding& spec, const resources::ConstraintIR& target) {
+                return resolve_encoding(target, spec);
+            }
         )
         .def("weight_bytes", &Encoding::weight_bytes)
         .def("effective_cache", &Encoding::effective_cache)

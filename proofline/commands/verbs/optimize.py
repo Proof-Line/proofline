@@ -7,19 +7,23 @@ import contextlib
 import json
 import math
 import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.commands.options import CommandParser
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.compile import (
     add_export_options,
+    compiler_input,
+    compiler_options,
     export_mode,
     export_requested,
     prepare_export,
+    print_compilation,
     print_export,
     publish_export,
-    run_export,
+    run_compilation,
 )
-from proofline.config import current_config, effective_settings
+from proofline.config import current_config, effective_settings, use_config
 from proofline.host.analysis import _parse_single_gpu_spec, _suppress_faketensor_logs
 from proofline.host.targets import Target, resolve_target
 
@@ -27,7 +31,9 @@ if TYPE_CHECKING:
     from torch import nn
 
     from proofline.export.api import SourcePlan
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
+    from proofline.host.ir import SemanticInput
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:
@@ -43,8 +49,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     p.add_argument("target", help="'file.py:Class(k=v)' or 'module:factory' for a PyTorch nn.Module")
-    p.add_argument("--input", help="Input shape/spec e.g. '1,256,512' or '2,64,128,128'")
-    p.add_argument("--gpu", setting="gpu", help="Target GPU preset or calibrated JSON")
+    add_physical_target(p, default=effective_settings("optimize")["gpu"])
     p.add_argument("--dtype", help="Element dtype (bf16|fp16|fp32|fp8|tf32)")
     p.add_argument(
         "--depth", choices=VALID_DEPTHS, setting="depth", help="Analysis depth (graph|kernel|warp|instruction)"
@@ -64,7 +69,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         "--mem-budget-mb", type=float, default=None,
         help="Activation budget in decimal MB for backward analysis and any export (requires --backward)",
     )
-    p.add_argument("--max-regs", type=int, setting="max_regs", help="Register pressure guardrail (regs/thread, 1..255)")
+    p.add_argument("--max-regs", type=int, help="Register pressure guardrail (regs/thread, 1..255)")
     p.add_argument(
         "--emit-triton", action="store_true", help="Emit narrowed @triton.autotune configs & parity/bench harness"
     )
@@ -93,6 +98,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument(
         "--target-kernel", default=None, help="Optional kernel name to bind identity in NCU/SASS reconciliation"
     )
+    p.add_argument("--bench-report", type=Path, help="Paired benchmark JSON for the baseline workload")
     p.add_argument("--html", default=None, help="Write standalone interactive HTML optimization report to path")
     p.add_argument("--json", action="store_true", help="Emit strict JSON report")
     add_export_options(p)
@@ -116,8 +122,16 @@ def _joint_budget_mb(a: argparse.Namespace) -> float | None:
 
 
 def _cmd_optimize(argv: list[str]) -> None:
+    from proofline.hardware.constraints import host_configuration
+
     a: argparse.Namespace = _parse_args(argv)
-    exporting: bool = export_requested(a)
+    with use_config(host_configuration(a.constraints)):
+        _optimize(a, argv)
+
+
+def _optimize(a: argparse.Namespace, argv: list[str]) -> None:
+    semantic: SemanticInput | None = compiler_input(a)
+    exporting: bool = semantic is None and export_requested(a)
     if a.dtype is None and (not exporting or current_config().has_override("optimize", "dtype")):
         # Preserve the analytical defaults; source exports also have a typed
         # signature that can determine the input precision before modeling.
@@ -128,25 +142,22 @@ def _cmd_optimize(argv: list[str]) -> None:
         analysis_requested: bool = any((
             a.html, a.emit_triton, a.z3, a.ptx, a.ptxas_log, a.inductor_code,
             a.from_trace, a.ncu_csv, a.sass, a.inductor_cache, a.target_kernel,
-            a.recompute, a.mem_budget_mb is not None,
+            a.recompute, a.mem_budget_mb is not None, a.bench_report,
             any(token.split("=", 1)[0] in {"--depth", "--max-regs", "--top-k"} for token in argv),
         ))
         if not analysis_requested:
-            run_export(a)
+            run_compilation(a)
             return
         if export_mode(a) == "training":
             a.train = True
         if a.backward:
             a.mem_budget_mb = a.memory_budget_mb = _joint_budget_mb(a)
-    from proofline.compiler.optimizer import (
-        format_optimization_plan,
-        optimize_module,
-    )
-    from proofline.host.models import _instantiate_model, parse_input_spec
+    from proofline.compiler.optimizer import format_optimization_plan
+    from proofline.compiler.semantic import optimize_ir
 
     if a.top_k <= 0 or a.top_k > 20:
         raise ValueError(f"--top-k must be in [1, 20], got {a.top_k}")
-    if a.max_regs <= 0 or a.max_regs > 255:
+    if a.max_regs is not None and not 1 <= a.max_regs <= 255:
         raise ValueError(f"--max-regs must be in [1, 255], got {a.max_regs}")
     if a.recompute is not None and not a.backward:
         raise ValueError("--recompute requires --backward")
@@ -156,44 +167,63 @@ def _cmd_optimize(argv: list[str]) -> None:
         if not a.backward:
             raise ValueError("--mem-budget-mb requires --backward")
 
+    if semantic is not None:
+        a.mem_budget_mb = _joint_budget_mb(a) if a.backward else a.memory_budget_mb
+    options: dict[str, Any] = dict(
+        depth=a.depth,
+        top_k=a.top_k,
+        eval_mode=not (a.train or a.backward),
+        include_backward=bool(a.backward),
+        recompute_policy=a.recompute or "auto",
+        memory_budget_mb=a.mem_budget_mb,
+        max_regs_per_thread=a.max_regs,
+        emit_triton=bool(a.emit_triton),
+        use_z3=bool(a.z3),
+        ptx_source=a.ptx,
+        ptxas_log=a.ptxas_log,
+        inductor_code=a.inductor_code,
+        trace_json=a.from_trace,
+        ncu_csv=a.ncu_csv,
+        sass_dump=a.sass,
+        inductor_cache=a.inductor_cache,
+        target_kernel_name=a.target_kernel,
+    )
+    if a.bench_report is not None:
+        from proofline.host.documents import read_json
+
+        report: object = read_json(a.bench_report)
+        if not isinstance(report, dict):
+            raise ValueError("--bench-report expects a paired benchmark JSON object")
+        options["bench_report"] = report
+    rep: dict[str, Any]
     with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-        target: Target = resolve_target(a.target, a.input)
-        if not target.inputs:
-            raise ValueError("--input or an input shape in the target recipe is required")
-        inp: Any
-        with _suppress_faketensor_logs():
-            prepared: SourcePlan | None = None
-            gpu: GPU
-            model: nn.Module
+        prepared: SourcePlan | None = None
+        gpu: GPU | ConstraintIR | str = a.constraints or a.gpu
+        model: nn.Module | SemanticInput
+        inp: Any = None
+        if semantic is not None:
+            model = semantic
+            options.update(
+                eval_mode=export_mode(a) == "inference", rewrite_policy=a.rewrite_policy,
+                **compiler_options(a),
+            )
+        else:
+            from proofline.host.models import _instantiate_model, parse_input_spec
+
+            target: Target = resolve_target(a.target, a.input)
+            if not target.inputs:
+                raise ValueError("--input or an input shape in the target recipe is required")
             if exporting:
                 prepared = prepare_export(a, target.spec, target.inputs)
                 gpu, model, inp = prepared.device, prepared.model, prepared.example_inputs
             else:
                 inp = parse_input_spec(target.inputs, default_dtype=a.dtype)
-                gpu = _parse_single_gpu_spec(a.gpu, command="proofline optimize")
+                gpu = a.constraints or _parse_single_gpu_spec(a.gpu, command="proofline optimize")
                 _, model = _instantiate_model(target.spec, meta_init=True)
-            rep: dict[str, Any] = optimize_module(
-                model,
-                inp,
-                gpu=gpu,
-                dtype=prepared.dtype if prepared is not None else a.dtype,
-                depth=a.depth,
-                top_k=a.top_k,
-                eval_mode=not (a.train or a.backward),
-                include_backward=bool(a.backward),
-                recompute_policy=a.recompute or "auto",
-                memory_budget_mb=a.mem_budget_mb,
-                max_regs_per_thread=a.max_regs,
-                emit_triton=bool(a.emit_triton),
-                use_z3=bool(a.z3),
-                ptx_source=a.ptx,
-                ptxas_log=a.ptxas_log,
-                inductor_code=a.inductor_code,
-                trace_json=a.from_trace,
-                ncu_csv=a.ncu_csv,
-                sass_dump=a.sass,
-                inductor_cache=a.inductor_cache,
-                target_kernel_name=a.target_kernel,
+        with _suppress_faketensor_logs() if semantic is None else contextlib.nullcontext():
+            rep = optimize_ir(
+                model, gpu, example_input=inp, include_source_plan=semantic is not None,
+                dtype=prepared.dtype if prepared is not None else a.dtype, **options,
             )
         if prepared is not None:
             rep["source_export"] = publish_export(prepared, a)
@@ -205,7 +235,9 @@ def _cmd_optimize(argv: list[str]) -> None:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
     else:
         print(format_optimization_plan(rep))
-        if exporting:
+        if semantic is not None:
+            print_compilation(rep["source_plan"])
+        elif exporting:
             print_export(rep["source_export"])
         if a.html:
             print(f"\n[HTML] wrote interactive optimization report to {a.html}")

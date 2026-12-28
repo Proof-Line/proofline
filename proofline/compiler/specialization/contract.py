@@ -41,6 +41,8 @@ class Kernel:
     normalized_shape: tuple[int, ...] = ()
     weight: bool = False
     approx_sfu: bool = False
+    # When normalized_shape is empty the live suffix fixes only its rank.
+    dynamic_axes: int = 1
 
     @property
     def data_inputs(self) -> tuple[str, ...]:
@@ -61,6 +63,7 @@ class Kernel:
             self.normalized_shape,
             self.weight,
             self.approx_sfu,
+            self.dynamic_axes,
         )
 
 
@@ -77,6 +80,8 @@ class Site:
     shape_hint: tuple[int, ...] = ()
     replacement_prefix: str = ""
     guard: str = ""
+    # GEMM pricing uses the logical output width even for a transposed weight.
+    output_columns: int = 0
 
     @property
     def symbol(self) -> str:

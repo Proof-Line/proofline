@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
 
 from proofline.experiments.errors.scalars import (
     _finite_float_or_none,
@@ -20,6 +23,7 @@ def _run_ptx_static_error_check(
     rtol: float,
     atol: float,
     observed_abs_diff: float | None,
+    constraints: ConstraintIR | None = None,
     has_structural_mismatch: bool = False,
     has_nonfinite_mismatch: bool | None = None,
 ) -> dict[str, Any] | None:
@@ -443,9 +447,19 @@ def _run_ptx_static_error_check(
             "status": (
                 "fail"
                 if (fb_dom_bad or fb_tol_refuted)
-                else ("inconclusive" if (fb_incomplete or fb_malformed or fb_tol_bad) else "pass")
+                else (
+                    "inconclusive"
+                    if (fb_incomplete or fb_malformed or fb_tol_bad)
+                    else "pass"
+                )
             ),
-            "ok": bool((not fb_dom_bad) and (not fb_tol_refuted) and (not fb_incomplete) and (not fb_malformed) and (not fb_tol_bad)),
+            "ok": bool(
+                (not fb_dom_bad)
+                and (not fb_tol_refuted)
+                and (not fb_incomplete)
+                and (not fb_malformed)
+                and (not fb_tol_bad)
+            ),
             "analysis_complete": bool(
                 (not fb_incomplete)
                 and (not fb_malformed)
@@ -457,12 +471,15 @@ def _run_ptx_static_error_check(
         }
         out["fp_trace"] = (fb.get("trace") or [])[:16] if fb_is_map else []
 
+    physical: dict[str, Any] = (
+        {"constraints": constraints} if constraints is not None else {}
+    )
     if ptx_source is not None:
-        vp = verify_ptx_kernel(ptx_source, spec_tol=tol_d)
+        vp = verify_ptx_kernel(ptx_source, spec_tol=tol_d, **physical)
         _collect_bound_findings("ptx", vp)
 
     if triton_kernel is not None:
-        vt = verify_triton_kernel(triton_kernel, dtype=dtype_key, spec_tol=tol_d)
+        vt = verify_triton_kernel(triton_kernel, dtype=dtype_key, spec_tol=tol_d,**physical)
         _collect_bound_findings("triton", vt)
 
     th_err = out["theoretical_max_total_error"]

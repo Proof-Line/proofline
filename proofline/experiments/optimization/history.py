@@ -7,24 +7,29 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
+from proofline.config import use_config
 from proofline.experiments.optimization.residuals import OnlineResidualCalibrator
 from proofline.experiments.optimization.runtime import (
     _finite_nonneg,
     _finite_pos,
-    _gpu_from_serialized_dict,
+    _session_gpu,
     _strict_int,
+    validate_dtype,
 )
-from proofline.graph.meter import _parse_dtype
+from proofline.experiments.optimization.semantic import Invocation, restore
+from proofline.hardware.constraints import host_configuration
+from proofline.hardware.devices import GPU
 
 _SESSION_SCHEMA_VERSION = "2.1.0"
+_IR_SESSION_SCHEMA_VERSION = "2.2.0"
 
 
-def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
+def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any], GPU]:
     p = Path(state_path).resolve()
     if not p.is_file():
         raise FileNotFoundError(f"OptimizationSession state file not found: {p}")
     data = json.loads(p.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.get("schema_version") != _SESSION_SCHEMA_VERSION:
+    if not isinstance(data, dict) or data.get("schema_version") not in (_SESSION_SCHEMA_VERSION, _IR_SESSION_SCHEMA_VERSION):
         raise ValueError(f"Unsupported or corrupted OptimizationSession file: {p}")
     cfg = data.get("config")
     base = data.get("baseline")
@@ -38,18 +43,9 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
     for req_s in ("gpu_spec", "device_name", "arch", "dtype"):
         if not isinstance(cfg.get(req_s), str) or not str(cfg.get(req_s)).strip():
             raise ValueError(f"Corrupted OptimizationSession file (missing config.{req_s}): {p}")
-    gpu_prof_raw = cfg.get("gpu_profile")
-    if not isinstance(gpu_prof_raw, dict):
-        raise ValueError(f"Corrupted OptimizationSession file (missing or invalid config.gpu_profile): {p}")
-    rebuilt_prof = _gpu_from_serialized_dict(gpu_prof_raw)
-    if rebuilt_prof is None:
-        raise ValueError(f"Corrupted OptimizationSession file (unparseable config.gpu_profile): {p}")
-    if rebuilt_prof.name != cfg["device_name"] or rebuilt_prof.arch != cfg["arch"]:
-        raise ValueError(
-            f"Corrupted OptimizationSession file (config.gpu_profile {rebuilt_prof.name}/{rebuilt_prof.arch} "
-            f"mismatches config.device_name/arch {cfg['device_name']}/{cfg['arch']}): {p}"
-        )
-    _parse_dtype(cfg["dtype"])
+    device: GPU = _session_gpu(cfg)
+    with use_config(host_configuration(device)):
+        validate_dtype(cfg["dtype"])
     if not isinstance(cfg.get("eval_mode"), bool):
         raise ValueError(f"Corrupted OptimizationSession file (invalid config.eval_mode): {p}")
     _strict_int(cfg.get("max_regs_per_thread"), "config.max_regs_per_thread", min_val=1, max_val=255)
@@ -60,7 +56,8 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
     _finite_pos(cfg.get("min_expected_speedup_x"), "config.min_expected_speedup_x")
     _finite_pos(cfg.get("min_remaining_headroom_x"), "config.min_remaining_headroom_x")
     if cfg.get("memory_budget_mb") is not None:
-        _finite_pos(cfg.get("memory_budget_mb"), "config.memory_budget_mb")
+        validate_budget = _finite_nonneg if cfg.get("eval_mode", True) else _finite_pos
+        validate_budget(cfg.get("memory_budget_mb"), "config.memory_budget_mb")
     if not isinstance(data.get("history"), list) or any(not isinstance(h_it, dict) for h_it in data["history"]):
         raise ValueError(f"Corrupted OptimizationSession file (invalid history): {p}")
     if "failure_blacklist" not in data or data["failure_blacklist"] is None:
@@ -158,6 +155,32 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
                     f"vs speedup_ci95_x_raw[{ci_i}]={crf}): {p}"
                 )
     wl = base.get("workload_identity")
+    if data["schema_version"] == _IR_SESSION_SCHEMA_VERSION or "semantic_ir" in base:
+        try:
+            subject = restore(base)
+            request: Invocation = Invocation(**cfg["invocation"])
+            with use_config(host_configuration(device)):
+                expected: dict[str, str] = request.identity(subject, cfg["dtype"], cfg["eval_mode"])
+                if "workload_revision" in base and base["workload_revision"] != expected["workload_revision"]:
+                    raise ValueError("baseline workload_revision mismatch")
+                current: dict[str, Any] = (
+                    {} if base.get("trace_error") else request.interface(subject, cfg["dtype"], cfg["eval_mode"])
+                )
+                if "workload_revision" not in base and isinstance(wl, dict):
+                    # The original ABI synthesized all logits and omitted KV
+                    # input ports. Reproject them from the authenticated image.
+                    fields: tuple[str, ...] = ("schema", "invocation", "dtype_canonical", "eval_mode")
+                    if all(wl.get(key) == current[key] for key in fields):
+                        wl = base["workload_identity"] = current
+                if base.get("semantic_interface", wl) != current:
+                    raise ValueError("baseline semantic workload identity mismatch")
+                base.update(expected)
+                if best.get("is_baseline"):
+                    best.update(expected)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"Corrupted OptimizationSession semantic binding: {p}: {exc}") from exc
+        if data["schema_version"] == _IR_SESSION_SCHEMA_VERSION:
+            return p, data, device
     if not isinstance(wl, dict) or any(
         not isinstance(wl.get(k), str) or not str(wl.get(k)).strip()
         for k in ("input_shape_digest", "input_layout_digest", "baseline_class")
@@ -176,4 +199,4 @@ def read_session(state_path: str | Path) -> tuple[Path, dict[str, Any]]:
     bd = base.get("buffer_digest")
     if not ((isinstance(bd, str) and bool(bd.strip())) or (bd is None and base.get("buffer_digest_meta") is True)):
         raise ValueError(f"Corrupted OptimizationSession file (missing baseline buffer_digest): {p}")
-    return p, data
+    return p, data, device

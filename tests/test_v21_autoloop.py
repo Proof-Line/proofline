@@ -7376,7 +7376,8 @@ def test_v21_r29_hardening_regressions(tmp_path: Path) -> None:
             "id": "sk2",
             "kind": "triton_config",
             "problem": {"batch": 1, "M": 16, "N": 16, "K": 32},
-            "config": {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 16, "num_warps": 4, "num_stages": 1, "split_k": 2},
+            # A 16x16 Triton tile supplies two distinct 16x8 MMA fragments.
+            "config": {"BLOCK_M": 16, "BLOCK_N": 16, "BLOCK_K": 16, "num_warps": 2, "num_stages": 1, "split_k": 2},
         },
         tiny_gpu,
         "bf16",

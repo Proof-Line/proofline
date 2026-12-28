@@ -174,6 +174,64 @@ class Tree(torch.nn.Module):
     assert priced["selected"] == fused and priced["latency_saving_us"] == 85
 
 
+@pytest.mark.parametrize("dispatch", ["static", "multiversion", "adaptive"])
+def test_auto_retains_the_product_even_when_the_generated_quote_wins(
+    tmp_path: Path, dispatch: str
+) -> None:
+    source: Path = tmp_path / "source" / "layer.py"
+    source.parent.mkdir()
+    source.write_text(
+        """import torch
+
+class Layer(torch.nn.Module):
+    def forward(self, x, weight):
+        return torch.relu(x @ weight)
+""",
+        encoding="utf-8",
+    )
+    image: Record = compile_files(source, root=source.parent)
+
+    def emit(directory: str, **options: Any) -> Record:
+        return from_ir(
+            image,
+            project_root=source.parent,
+            stage="optimize",
+            inference=True,
+            gpu="a10g",
+            entry="Layer",
+            inputs={"x": [256, 64], "weight": [64, 64]},
+            semantics="numerical",
+            dispatch=dispatch,
+            emit_source=tmp_path / directory,
+            **options,
+        )
+
+    auto: Record = emit("auto")
+    (cut,) = _choices(auto)
+    (site,) = auto["deployment"]["decisions"]
+    assert cut["decision"]["selected"] == site["selected"] == "original"
+    assert "framework" in site["reason"]
+    assert not auto["deployment"]["device_regions"]
+    assert "x @ weight" in (tmp_path / "auto" / "layer.py").read_text()
+    generated: Record = next(
+        v for v in site["alternatives"] if v["name"] == "triton.fuse"
+    )
+    assert generated["legal"] and not generated["library_call"]
+    assert generated["score_us"] < site["alternatives"][0]["score_us"]
+    # Physical feasibility and admission to the default deployment are
+    # separate. Reuse the same image, including a real resource constraint.
+    roomy: Record = emit("roomy", memory_budget="1MiB")
+    assert not roomy["deployment"]["device_regions"]
+    compact: Record = emit("compact", memory_budget=0)
+    assert compact["deployment"]["memory"]["peak_bytes"] == 0
+    pinned: Record = emit("pinned", profile={"choices": {cut["id"]: "fuse"}})
+    for folder, report in (("compact", compact), ("pinned", pinned)):
+        assert report["deployment"]["device_regions"]
+        assert any(
+            "tl.dot(" in path.read_text() for path in (tmp_path / folder).glob("*.py")
+        )
+
+
 def test_library_and_generated_offers_share_a_measurement_domain(
     tmp_path: Path,
 ) -> None:

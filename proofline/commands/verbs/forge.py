@@ -9,8 +9,13 @@ import os
 import sys
 from typing import TYPE_CHECKING, Any
 
-from proofline.host.analysis import _parse_single_gpu_spec
-from proofline.commands.options import CommandParser
+from proofline.commands.kernel_inputs import (
+    add_kernel_input,
+    cli_kernel_options,
+    cli_subject,
+    routing_counts,
+)
+from proofline.commands.options import CommandParser, add_physical_target
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
     _parse_cli_float_bounds,
@@ -23,8 +28,16 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_pos_int,
     _parse_cli_regs_int,
 )
+from proofline.commands.verbs.schedule import (
+    add_workspace_budget,
+    print_workspace_budget,
+)
+from proofline.config import effective_settings, use_config
+from proofline.host.analysis import _parse_single_gpu_spec
+from proofline.host.kernels import forge_ir
 
 if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
     from proofline.hardware.devices import GPU
 
 
@@ -43,9 +56,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     p_l.add_argument(
-        "--exec-us", type=_parse_cli_nonneg_float, required=True, help="Per-kernel execution floor in microseconds"
+        "--exec-us", type=_parse_cli_nonneg_float, help="Per-kernel execution floor in microseconds"
     )
-    p_l.add_argument("--gpu", setting="gpu")
+    add_physical_target(p_l, default=effective_settings("forge")["gpu"])
     p_l.add_argument("--kernels", type=_parse_cli_pos_int, setting="kernels", help="Number of kernels in chain/batch")
     p_l.add_argument("--dynamic-shapes", action="store_true")
     p_l.add_argument("--host-sync", action="store_true")
@@ -63,12 +76,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         allow_abbrev=False,
     )
     p_s.add_argument("family", choices=("gemm", "attention", "reduction", "moe", "fused_mlp", "recurrent_megakernel"))
-    p_s.add_argument("--gpu", setting="gpu")
+    add_physical_target(p_s, default=effective_settings("forge")["gpu"])
     p_s.add_argument("--dtype", setting="dtype")
     p_s.add_argument("--backend", choices=("triton", "cuda"), setting="backend")
     p_s.add_argument("--no-launch-wrapper", action="store_true")
     p_s.add_argument("--dynamic-shapes", action="store_true")
-    p_s.add_argument("--max-regs", type=_parse_cli_regs_int, setting="max_regs")
+    p_s.add_argument("--max-regs", type=_parse_cli_regs_int, help="Register limit per thread for search and emission")
+    add_workspace_budget(p_s)
     p_s.add_argument("--m", type=_parse_cli_pos_int, setting="m")
     p_s.add_argument("--n", type=_parse_cli_pos_int, setting="n")
     p_s.add_argument("--k", type=_parse_cli_pos_int, setting="k")
@@ -78,7 +92,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_s.add_argument("--q-len", type=_parse_cli_pos_int, setting="q_len")
     p_s.add_argument("--kv-len", type=_parse_cli_pos_int, setting="kv_len")
     p_s.add_argument("--head-dim", type=_parse_cli_pos_int, setting="head_dim")
-    p_s.add_argument("--no-causal", action="store_true")
+    p_s.add_argument("--causal", action=argparse.BooleanOptionalAction)
+    p_s.add_argument("--causal-alignment", choices=("top_left", "bottom_right"))
+    p_s.add_argument("--gated-mlp", action=argparse.BooleanOptionalAction)
+    p_s.add_argument("--routing-counts", help="Comma-separated per-expert token counts")
     p_s.add_argument(
         "--op-kind",
         choices=("rmsnorm", "layernorm", "softmax", "cross_entropy", "rmsnorm_residual_rope"),
@@ -92,7 +109,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_s.add_argument("--top-k-experts", type=_parse_cli_pos_int, setting="top_k_experts")
     p_s.add_argument("--ffn", type=_parse_cli_pos_int, setting="ffn")
     p_s.add_argument("--skew", type=_parse_cli_ge1_float, setting="skew")
-    p_s.add_argument("--out", type=_parse_cli_nonempty_str, default=None, help="Write generated kernel code to file")
+    p_s.add_argument(
+        "--out",
+        type=_parse_cli_nonempty_str,
+        default=None,
+        help="Write generated kernel code when a schedule fits the target",
+    )
     p_s.add_argument("--json", action="store_true")
 
     p_i: CommandParser = sub.add_parser(
@@ -100,8 +122,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Closed-loop mutation step from PTX/ptxas/SASS/NCU/parity/bench + launch overhead",
         allow_abbrev=False,
     )
-    p_i.add_argument("--floor-us", type=_parse_cli_pos_float, required=True)
-    p_i.add_argument("--gpu", setting="gpu")
+    p_i.add_argument("--floor-us", type=_parse_cli_pos_float)
+    add_physical_target(p_i, default=effective_settings("forge")["gpu"])
     p_i.add_argument("--measured-us", type=_parse_cli_pos_float, default=None)
     p_i.add_argument(
         "--launch-mode",
@@ -127,6 +149,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p_i.add_argument("--ncu-csv", type=_parse_cli_nonempty_raw_str, default=None)
     p_i.add_argument("--sass", type=_parse_cli_nonempty_raw_str, default=None)
     p_i.add_argument("--error-json", type=_parse_cli_nonempty_str, default=None)
+    p_i.add_argument("--schedule-hint", type=_parse_cli_nonempty_str, help="Schedule summary JSON file")
     p_i.add_argument("--bench-json", type=_parse_cli_nonempty_str, default=None)
     p_i.add_argument("--json", action="store_true")
 
@@ -135,14 +158,13 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Lower a PyTorch FX module into fused runnable Triton kernels with CPU parity",
         allow_abbrev=False,
     )
-    p_fx.add_argument("target", help="Python model factory spec 'module:fn' or 'file.py:Class(k=v)'")
-    p_fx.add_argument(
-        "--input",
-        required=True,
-        type=_parse_cli_nonempty_str,
-        help="Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'",
-    )
-    p_fx.add_argument("--gpu", setting="fx_gpu")
+    p_fx.add_argument("target", help="Model factory (module:fn or file.py:Class) or saved Semantic IR (--from ir)")
+    add_kernel_input(p_fx, whole=True)
+    for parser in (p_l, p_i, p_s):
+        add_kernel_input(parser)
+    for parser in (p_l, p_i):
+        parser.add_argument("--dtype", type=_parse_cli_nonempty_str, help="Storage and compute format for the semantic chain")
+    add_physical_target(p_fx, default=effective_settings("forge")["fx_gpu"])
     p_fx.add_argument("--dtype", setting="dtype")
     p_fx.add_argument(
         "--max-rel-error",
@@ -159,24 +181,47 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p_fx.add_argument("--json", action="store_true")
 
-    return p.parse_args(argv)
+    args: argparse.Namespace = p.parse_args(argv)
+    if args.forge_action == "fx-codegen":
+        if args.frontend == "original" and not args.inputs:
+            p_fx.error("--input is required for a live FX module")
+    elif args.ir is None:
+        if args.forge_action in ("launch", "iterate") and args.dtype is not None:
+            p.error("--dtype requires --ir for chain pricing")
+        if args.forge_action == "launch" and args.exec_us is None:
+            p_l.error("supply --exec-us or --ir")
+        if args.forge_action == "iterate" and args.floor_us is None:
+            p_i.error("supply --floor-us or --ir")
+    return args
 
 
 def _cmd_forge(argv: list[str]) -> None:
-    a: argparse.Namespace = _parse_args(argv)
-    from proofline.compiler.kernel_forge import (
-        forge_iterate,
-        format_forge_report,
-        plan_launch_strategy,
-        synthesize_kernel_scaffold,
-    )
+    from proofline.hardware.constraints import host_configuration
 
-    gpu_o: GPU = _parse_single_gpu_spec(a.gpu, command=f"forge {a.forge_action}")
+    a: argparse.Namespace = _parse_args(argv)
+    with use_config(host_configuration(a.constraints)):
+        target: GPU | ConstraintIR = a.constraints or _parse_single_gpu_spec(
+            a.gpu, command=f"forge {a.forge_action}"
+        )
+        _forge(a, target)
+
+
+def _forge(a: argparse.Namespace, target: GPU | ConstraintIR) -> None:
+    from proofline.compiler.kernel_forge import format_forge_report
+
+    subject = cli_subject(a)
+
+    def query(**params: Any) -> dict[str, Any]:
+        if subject is not None:
+            params = cli_kernel_options(a, params)
+            if a.forge_action in ("launch", "iterate") and a.dtype is not None:
+                params["dtype"] = a.dtype
+        return forge_ir(subject, target, a.forge_action, **params)
+
     rep: dict[str, Any]
     if a.forge_action == "launch":
-        rep = plan_launch_strategy(
-            a.exec_us,
-            gpu_o,
+        rep = query(
+            kernel_est_us=a.exec_us,
             num_kernels_in_chain=a.kernels,
             static_shapes=not a.dynamic_shapes,
             has_host_sync=a.host_sync,
@@ -186,14 +231,14 @@ def _cmd_forge(argv: list[str]) -> None:
             regs_union=a.regs,
         )
     elif a.forge_action == "scaffold":
-        rep = synthesize_kernel_scaffold(
-            a.family,
-            gpu_o,
+        rep = query(
+            family=a.family,
             dtype=a.dtype,
             backend=a.backend,
             include_launch_wrapper=not a.no_launch_wrapper,
             static_shapes=not a.dynamic_shapes,
             max_regs_per_thread=a.max_regs,
+            max_workspace_bytes=a.max_workspace_bytes,
             m=a.m,
             n=a.n,
             k=a.k,
@@ -203,7 +248,10 @@ def _cmd_forge(argv: list[str]) -> None:
             q_len=a.q_len,
             kv_len=a.kv_len,
             head_dim=a.head_dim,
-            causal=not a.no_causal,
+            causal=True if a.causal is None else a.causal,
+            causal_alignment=a.causal_alignment or "bottom_right",
+            gated_mlp=True if a.gated_mlp is None else a.gated_mlp,
+            routing_counts=routing_counts(a.routing_counts),
             op_kind=a.op_kind,
             num_rows=a.rows,
             hidden_dim=a.hidden,
@@ -214,7 +262,7 @@ def _cmd_forge(argv: list[str]) -> None:
             ffn_dim=a.ffn,
             skew_factor=a.skew,
         )
-        if a.out:
+        if a.out and rep["code"] is not None:
             out_p: str = os.path.abspath(a.out)
             if os.path.isdir(out_p):
                 raise ValueError(f"--out points to an existing directory: {a.out!r}")
@@ -224,11 +272,11 @@ def _cmd_forge(argv: list[str]) -> None:
             with open(out_p, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(str(rep["code"]))
     elif a.forge_action == "fx-codegen":
-        from proofline.host.models import _instantiate_model
         from proofline.compiler.fx_triton_codegen import (
+            LiveModule,
             format_fx_codegen_report,
-            lower_fx_module_to_triton,
         )
+        from proofline.host.models import _instantiate_model
 
         out_p_fx: str | None = None
         if a.out:
@@ -236,17 +284,17 @@ def _cmd_forge(argv: list[str]) -> None:
             if os.path.isdir(out_p_fx):
                 raise ValueError(f"--out points to an existing directory: {a.out!r}")
         with contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext():
-            _lbl, mod = _instantiate_model(a.target, meta_init=False)
-            ex_in: Any = _materialize_fx_cli_inputs(str(a.input))
-            rep = lower_fx_module_to_triton(
-                mod,
-                ex_in,
-                gpu_o,
-                dtype=a.dtype,
-                max_rel_error=a.max_rel_error,
-                fuse_fp8_epilogue=bool(a.fuse_fp8_epilogue),
-                verify_cpu=not a.no_verify_cpu,
-            )
+            options: dict[str, Any] = {
+                "dtype": a.dtype,
+                "max_rel_error": a.max_rel_error,
+                "fuse_fp8_epilogue": a.fuse_fp8_epilogue,
+                "verify_cpu": not a.no_verify_cpu,
+            }
+            if subject is None:
+                _lbl, mod = _instantiate_model(a.target, meta_init=False)
+                ex_in: Any = _materialize_fx_cli_inputs(a.input)
+                options["live"] = LiveModule(mod, ex_in)
+            rep = query(**options)
             if out_p_fx is not None:
                 parent = os.path.dirname(out_p_fx)
                 if parent:
@@ -274,9 +322,8 @@ def _cmd_forge(argv: list[str]) -> None:
                 raise ValueError(f"{flag} JSON root must be an object")
             return obj
 
-        rep = forge_iterate(
-            a.floor_us,
-            gpu_o,
+        rep = query(
+            kernel_floor_us=a.floor_us,
             measured_us=a.measured_us,
             current_launch_mode=a.launch_mode,
             num_kernels_in_chain=a.kernels,
@@ -290,8 +337,15 @@ def _cmd_forge(argv: list[str]) -> None:
             sass_dump=a.sass,
             error_report=_load_json_dict(a.error_json, "--error-json"),
             bench_report=_load_json_dict(a.bench_json, "--bench-json"),
+            schedule_hint=_load_json_dict(a.schedule_hint, "--schedule-hint"),
         )
     if a.json:
         print(json.dumps(rep, indent=2, ensure_ascii=False, allow_nan=False))
     else:
+        if a.forge_action == "scaffold":
+            print_workspace_budget(rep.get("domain", {}))
         print(format_forge_report(rep))
+    # A domain query can legitimately have an empty result. A shell pipeline
+    # requesting a file must be able to tell if this run actually wrote it.
+    if a.forge_action == "scaffold" and a.out and rep["code"] is None:
+        raise SystemExit(1)

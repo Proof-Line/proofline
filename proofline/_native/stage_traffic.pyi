@@ -12,6 +12,7 @@ class StageTraffic:
     cache_hits: Final[list[int]]
     external_inputs: Final[dict[int, int]]
     reuse: Final[dict[int, int]]
+    parameter_reads: Final[list[int]]
     unique_parameters: Final[int]
     peak_activations: Final[int]
     max_reuse: Final[int]

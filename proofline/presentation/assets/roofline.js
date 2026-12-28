@@ -1,5 +1,12 @@
 (function renderRoofline() {
   const svg = document.getElementById('roofline');
+  if (!svg) {
+    // Preserve the page's scroll position; only move the internal batch table.
+    const grid = document.querySelector('.batch');
+    const chosen = grid?.querySelector('tr.selected');
+    if (chosen) grid.scrollTop = chosen.offsetTop - (grid.clientHeight - chosen.clientHeight) / 2;
+    return;
+  }
   const W = 560,
     H = 320,
     padL = 54,
@@ -159,6 +166,7 @@
 (function renderWaterfall() {
   const svg = document.getElementById('waterfall'),
     el = (tag, attrs, txt) => mk(svg, tag, attrs, txt);
+  if (!svg) return;
   const wfVal = (x) =>
     typeof x.saved_us_raw === 'number' && Number.isFinite(x.saved_us_raw) ? x.saved_us_raw : x.saved_us;
   const items = (DATA.waterfall || [])

@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, fields
-from typing import Any, TypeVar, cast
+from functools import wraps
+from inspect import BoundArguments, Signature, signature
+from typing import Any, Literal, ParamSpec, TypeVar, cast
 
 from proofline._native import saturation as native
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, effective_settings, settings
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.host.ir import physical
 
 
 @dataclass(frozen=True)
@@ -181,13 +183,57 @@ def adapter() -> Adapter:
     return cast(Adapter, policies["lora"])
 
 
-def plan_devices(gpu: GPU | str | None, *, fallback: str | None = None) -> tuple[GPU, int]:
-    """Keep the plan's rank count until the workload has decided how to use it."""
-    if gpu is None:
-        gpu = settings("plan")["gpu"]
-    if gpu is None:
-        gpu = fallback if fallback is not None else settings("analysis")["gpu"]
-    return parse_device_spec(gpu)
+_Args = ParamSpec("_Args")
+_Result = TypeVar("_Result")
+
+
+def bind_plan_target(
+    default: Literal["plan", "analysis", "grpo"] = "plan",
+    *,
+    ranks: Literal["num_gpus", "world_size"] | None = None,
+) -> Callable[[Callable[_Args, _Result]], Callable[_Args, _Result]]:
+    """Bind the physical image before lowering any legacy workload arguments.
+
+    Public entry points accept positional and keyword GPU arguments. Their
+    historical defaults differ. A supplied rank count overrides a selector's
+    prefix; a single device leaves parallel search free to use its policy.
+    """
+    def decorate(func: Callable[_Args, _Result]) -> Callable[_Args, _Result]:
+        contract: Signature = signature(func)
+
+        @wraps(func)
+        def bound(*args: _Args.args, **kwargs: _Args.kwargs) -> _Result:
+            from proofline.fleet.system import SystemIR
+
+            request: BoundArguments = contract.bind(*args, **kwargs)
+            selected: Any = request.arguments.get("gpu")
+            if selected is None and default != "analysis":
+                selected = settings("plan")["gpu"]
+                if selected is None and default == "grpo":
+                    selected = adapter().grpo_gpu
+            system: SystemIR | None = selected if isinstance(selected, SystemIR) else None
+            if system is not None:
+                selected = system.device
+                if "interconnect" in contract.parameters and request.arguments.get("interconnect") is None:
+                    strategy: Any = request.arguments.get("strategy")
+                    count: int = (
+                        request.arguments.get("world_size") or settings("plan_parallel")["world_size"]
+                        if ranks == "world_size"
+                        else strategy.world_size if strategy is not None else 1
+                    )
+                    request.arguments["interconnect"] = system.interconnect(count)
+            with physical(selected) as target:
+                request.arguments["gpu"] = target.gpu
+                if ranks and target.count > 1 and request.arguments.get(ranks) is None:
+                    request.arguments[ranks] = target.count
+                result: _Result = func(*request.args, **request.kwargs)
+                if system is not None and isinstance(result, dict):
+                    result["system_revision"] = system.revision()
+                return result
+
+        return bound
+
+    return decorate
 
 
 def plan_dtype() -> str:

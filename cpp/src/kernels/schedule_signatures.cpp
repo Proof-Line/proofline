@@ -122,11 +122,18 @@ assign(
     return true;
 }
 
-using AttentionIndex = std::map<std::pair<Attention, bool>, std::size_t>;
+using AttentionIndex = std::map<std::tuple<Attention, bool, bool>, std::size_t>;
 using RowIndex = std::map<std::tuple<std::string, Dimension, Dimension>, std::size_t>;
 
 void
-attention(Batch& batch, AttentionIndex& index, std::size_t cap, Id id, const AttentionFacts& a) {
+attention(
+    Batch& batch,
+    AttentionIndex& index,
+    std::size_t cap,
+    Id id,
+    const AttentionFacts& a,
+    bool bottom_right
+) {
     const auto skip = [&](std::string reason) {
         batch.exclusions.push_back({id, std::move(reason)});
     };
@@ -151,7 +158,8 @@ attention(Batch& batch, AttentionIndex& index, std::size_t cap, Id id, const Att
     if (!assign(
             batch.attention,
             index,
-            std::pair{a.dimensions, *a.causal},
+            // Equal-length triangles and dense jobs can share a specialization.
+            std::tuple{a.dimensions, *a.causal, *a.causal && nq != nkv && bottom_right},
             id,
             cap,
             AttentionJob{a.dimensions, *a.causal, {}}
@@ -236,6 +244,18 @@ WorkLedger::record(Id id, std::optional<double> flops, std::optional<double> tra
 
 Batch
 prepare(const semantics::Region& region, std::span<const OperationFacts> facts, Limits limits) {
+    return prepare(region, facts, limits, {});
+}
+
+Batch
+prepare(
+    const semantics::Region& region,
+    std::span<const OperationFacts> facts,
+    Limits limits,
+    std::span<const Specialization> specializations
+) {
+    if (!specializations.empty() && specializations.size() != facts.size())
+        throw std::invalid_argument("Expected one specialization per operation");
     Batch batch;
     Index index;
     index.reserve(facts.size());
@@ -244,6 +264,7 @@ prepare(const semantics::Region& region, std::span<const OperationFacts> facts, 
         Id id;
         Dense dims;
         double work;
+        std::array<double, 3> bytes;
     };
 
     std::vector<Candidate> dense;
@@ -251,7 +272,9 @@ prepare(const semantics::Region& region, std::span<const OperationFacts> facts, 
     RowIndex rows;
     if (facts.size() != region.operations().size())
         throw std::invalid_argument("Expected schedule facts for every operation");
-    for (const OperationFacts& fact : facts) {
+    for (std::size_t i = 0; i < facts.size(); ++i) {
+        const OperationFacts& fact = facts[i];
+        const auto layout = specializations.empty() ? Specialization{} : specializations[i];
         const Operation& op = region.at(fact.id);
         if (!index.emplace(op.id, &fact).second)
             throw std::invalid_argument("Duplicate operation in schedule facts");
@@ -263,7 +286,7 @@ prepare(const semantics::Region& region, std::span<const OperationFacts> facts, 
             if (!shape)
                 batch.skipped_convolutions.push_back(op.id);
         } else if (const auto* a = std::get_if<AttentionFacts>(&fact.operation)) {
-            attention(batch, attn, limits.attention, op.id, *a);
+            attention(batch, attn, limits.attention, op.id, *a, layout.bottom_right);
         }
         if (!std::holds_alternative<AttentionFacts>(fact.operation)) {
             reduction(batch, rows, limits.reduction, op, fact.reduction);
@@ -272,7 +295,10 @@ prepare(const semantics::Region& region, std::span<const OperationFacts> facts, 
             const bool valid = fact.work && std::isfinite(*fact.work) && *fact.work >= 0.;
             if (!valid)
                 ++batch.invalid;
-            dense.push_back({op.id, *shape, valid ? *fact.work : 0.});
+            for (double width : layout.operand_bytes)
+                if (!std::isfinite(width) || width < 0.)
+                    throw std::invalid_argument("Invalid schedule operand width");
+            dense.push_back({op.id, *shape, valid ? *fact.work : 0., layout.operand_bytes});
         }
     }
 
@@ -282,7 +308,7 @@ prepare(const semantics::Region& region, std::span<const OperationFacts> facts, 
     });
     const double scale = dense.empty() || dense.front().work == 0. ? 1. : dense.front().work;
     double correction = 0.;
-    std::map<std::pair<Dense, std::vector<std::string>>, std::size_t> cache;
+    std::map<std::tuple<Dense, std::vector<std::string>, std::array<double, 3>>, std::size_t> cache;
     for (const Candidate& candidate : dense) {
         // Normalize before summing: a trace can exceed the double range even
         // though every contribution and the resulting percentage are finite.
@@ -290,15 +316,18 @@ prepare(const semantics::Region& region, std::span<const OperationFacts> facts, 
         const double next = batch.scaled_total + weight;
         correction += (batch.scaled_total - next) + weight;
         batch.scaled_total = next;
-        const auto key =
-            std::pair{candidate.dims, epilogue(region, *index.at(candidate.id), index)};
+        const auto key = std::tuple{
+            candidate.dims,
+            epilogue(region, *index.at(candidate.id), index),
+            candidate.bytes
+        };
         if (assign(
                 batch.gemms,
                 cache,
                 key,
                 candidate.id,
                 limits.gemm,
-                GemmJob{candidate.dims, key.second, {}}
+                GemmJob{candidate.dims, std::get<1>(key), {}}
             ))
             batch.assignments.push_back({candidate.id, cache.at(key), weight});
     }

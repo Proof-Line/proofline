@@ -24,3 +24,15 @@ matching verbose assembler log for compiled register and spill evidence.
    (`--input-bound`). A missing runtime reduction length can leave a
    floating-point bound inconclusive. A pass covers the executed rules;
    use `proofline skill locate-error` to investigate observed discrepancies.
+
+For the projection from `proofline skill paired`, replace `--arch` with
+`--constraints gpu.json` and add `--ir model.json --entry Projection
+--input x=256,128:bf16 --region 0` to associate the compiled symbol with
+the saved operation.
+Select `--kernel NAME` in a multi-entry PTX file. Here `--dtype` describes
+the logical region; instruction types still come from the PTX.
+
+Before compilation, replace `lint-triton` with `verify-ptx` in the
+detached kernel example in `proofline skill lint-triton`. Keep
+`--static-source` and the launch metadata. This checks Triton source;
+repeat on emitted PTX to inspect compiled instructions.

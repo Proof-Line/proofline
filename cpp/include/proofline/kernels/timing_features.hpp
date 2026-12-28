@@ -60,6 +60,14 @@ generic(Budget time, double launch_cap, double compute_ratio, double cache_ratio
     double capacity_bytes
 );
 [[nodiscard]] Factors experts(Budget time, Rates rates, Experts shape, double cache_fraction);
+// A routed workload fixes the number of weight matrices that are read.
+[[nodiscard]] Factors experts(
+    Budget time,
+    Rates rates,
+    Experts shape,
+    double cache_fraction,
+    occupancy::Count active_experts
+);
 [[nodiscard]] Factors reduction(Budget time, Rates rates, Reduction shape, double cache_fraction);
 
 struct Tile {

@@ -11,7 +11,7 @@ from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
-from proofline.compiler.forge.common import _resolve_gpu
+from proofline.compiler.forge.common import forge_target
 from proofline.compiler.forge.policy import (
     BACKENDS,
     HOSTS,
@@ -20,9 +20,21 @@ from proofline.compiler.forge.policy import (
     Host,
     LaunchPolicy,
 )
-from proofline.config import current_config, effective_settings, load_config, to_plain
+from proofline.config import (
+    current_config,
+    effective_settings,
+    load_config,
+    to_plain,
+    use_config,
+)
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.hardware.constraints import (
+    ConstraintIR,
+    _host_device,
+    host_configuration,
+)
 from proofline.hardware.devices import GPU, GPU_PRESETS
+from proofline.host.operators import LaunchChain
 
 
 def _supports_pdl(arch: str) -> bool:
@@ -101,7 +113,7 @@ _STACK_BARRIERS: dict[str, str | None] = {
 
 def compare_host_device_stacks(
     kernel_est_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_kernels_in_chain: int | None = None,
     static_shapes: bool = True,
@@ -120,7 +132,8 @@ def compare_host_device_stacks(
     gpu = options["stack_gpu"] if gpu is None else gpu
     num_kernels_in_chain = options["kernels"] if num_kernels_in_chain is None else num_kernels_in_chain
     dtype = options["dtype"] if dtype is None else dtype
-    dev = _resolve_gpu(gpu)
+    constraints: ConstraintIR = forge_target(gpu)
+    dev: GPU = _host_device(constraints)
     base = _strict_float(kernel_est_us, "kernel_est_us", min_val=0.0)
     n = _strict_int(num_kernels_in_chain, "num_kernels_in_chain", min_val=1)
     _strict_bool(static_shapes, "static_shapes")
@@ -128,14 +141,17 @@ def compare_host_device_stacks(
     size = 0 if work_bytes is None else _strict_float(work_bytes, "work_bytes", min_val=0.0)
     ops = 0 if work_flops is None else _strict_float(work_flops, "work_flops", min_val=0.0)
     policy: LaunchPolicy = LAUNCH["default"]
-    cpu = GPU_PRESETS[policy.cpu_preset]
+    with use_config(host_configuration(dev)):
+        cpu: GPU = GPU_PRESETS[policy.cpu_preset]
+        cpu_peak: float = cpu.peak_flops(dtype)
     pairs, catalog = (
         _select_stacks(stacks) if stacks is not None else current_config().memoize(_stack_options)
     )
+    chain: LaunchChain = LaunchChain(n, base)
     winner, ranked = catalog.compare(
         _target(dev, get_arch_capability(dev), policy, _supports_pdl(dev.arch)),
-        base,
-        n,
+        chain.per_kernel_us,
+        chain.kernels,
         static_shapes,
         is_compute_bound,
         size,
@@ -143,7 +159,7 @@ def compare_host_device_stacks(
         dev.BW,
         dev.peak_flops(dtype),
         cpu.BW,
-        cpu.peak_flops(dtype),
+        cpu_peak,
     )
     rows: list[dict[str, Any]] = []
     finite: bool = True
@@ -175,6 +191,7 @@ def compare_host_device_stacks(
     report: dict[str, Any] = {
         "kind": "host_device_stack_comparison",
         "device": dev.name,
+        "constraint_revision": constraints.revision(),
         "arch": dev.arch,
         "provenance": "ESTIMATED_WITH_CALIBRATION_ANCHORS",
         "calibration_anchors": to_plain(policy.anchors),
@@ -324,7 +341,7 @@ def _reason(
 
 def plan_launch_strategy(
     kernel_est_us: float,
-    gpu: GPU | str | None = None,
+    gpu: GPU | str | ConstraintIR | None = None,
     *,
     num_kernels_in_chain: int | None = None,
     static_shapes: bool = True,
@@ -367,14 +384,29 @@ def plan_launch_strategy(
     if regs_union is not None:
         _strict_int(regs_union, "regs_union", min_val=1, max_val=512)
 
-    dev = _resolve_gpu(gpu)
-    cap = get_arch_capability(dev)
+    return plan_chain(
+        LaunchChain(n_k, k_us), forge_target(gpu), static_shapes=static_shapes,
+        has_host_sync=has_host_sync, homogeneous_batch_launches=homogeneous_batch_launches,
+        can_fuse_megakernel=can_fuse_megakernel, smem_union_kb=smem_union_kb,
+        regs_union=regs_union, py_ovh=py_ovh, cpp_ovh=cpp_ovh, fn_name=fn_name,
+    )
+
+
+def plan_chain(
+    chain: LaunchChain, constraints: ConstraintIR, *,
+    static_shapes: bool, has_host_sync: bool, homogeneous_batch_launches: bool,
+    can_fuse_megakernel: bool, smem_union_kb: float | None, regs_union: int | None,
+    py_ovh: float, cpp_ovh: float, fn_name: str,
+) -> dict[str, Any]:
+    """Bind dispatch policy to an ordered kernel chain, regardless of origin."""
+    dev: GPU = _host_device(constraints)
+    cap: ArchCapability = get_arch_capability(dev)
     target, launch_policy = _launch_inputs(dev, py_ovh, cpp_ovh)
     best_index, total, dominates, kernel_gain, launch_gain, priority, estimates = dispatch.plan_launch(
         target,
         launch_policy,
-        k_us,
-        n_k,
+        chain.per_kernel_us,
+        chain.kernels,
         static_shapes,
         has_host_sync,
         homogeneous_batch_launches,
@@ -411,8 +443,9 @@ def plan_launch_strategy(
     report: dict[str, Any] = {
         "kind": "kernel_launch_plan",
         "device": dev.name,
+        "constraint_revision": constraints.revision(),
         "arch": cap.arch,
-        "num_kernels_in_chain": n_k,
+        "num_kernels_in_chain": chain.kernels,
         "kernel_exec_floor_us": total,
         "eager_launch_tax_pct": regimes[0]["launch_tax_pct"],
         "launch_dominates_eager": dominates,

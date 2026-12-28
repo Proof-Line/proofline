@@ -220,6 +220,11 @@ bind_inference(py::module_& m) {
         .def_readonly("pure_tpot_ms", &BatchPoint::pure_tpot_ms)
         .def_readonly("tpot_ms", &BatchPoint::tpot_ms)
         .def_readonly("throughput", &BatchPoint::throughput);
+    py::class_<PhaseDemand>(m, "PhaseDemand")
+        .def_readonly("estimate", &PhaseDemand::estimate)
+        .def_readonly("prefill", &PhaseDemand::prefill)
+        .def_readonly("decode", &PhaseDemand::decode)
+        .def_readonly("unpack_flops", &PhaseDemand::unpack_flops);
     py::class_<Plan>(m, "Plan")
         .def(
             py::init<Architecture, Machine, Precision, Coefficients, Request>(),
@@ -235,6 +240,7 @@ bind_inference(py::module_& m) {
         .def_readonly("costs", &Plan::costs)
         .def_readonly("request", &Plan::request)
         .def("evaluate", &Plan::evaluate, py::call_guard<py::gil_scoped_release>())
+        .def("demand", &Plan::demand, py::call_guard<py::gil_scoped_release>())
         .def("decode_steps", &Plan::decode_steps, py::call_guard<py::gil_scoped_release>())
         .def("sweep", [](const Plan& plan, Replica replica, const std::vector<Count>& batches) {
             py::gil_scoped_release release;

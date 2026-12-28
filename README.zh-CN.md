@@ -59,6 +59,43 @@ git apply --check --directory=examples build/static.patch
 打开 `build/optimized/source_ir/model.py`：[原来的调用方](examples/source_ir/model.py)把第一次矩阵乘法交给辅助函数，改写后直接计算 `x @ (self.up @ self.down)`。原工程保持原样。
 [把输入改为 8 行](docs/tensor-ir.md#when-doing-more-work-lowers-the-peak)，加上 `--objective memory` 优先降低额外显存峰值：多做 3.125% 的浮点运算，就能将中间张量从 8 KiB 缩至 1 KiB。改用 `--memory-budget 1KiB`，则在这份额度内优先提速。
 
+要[让同一模型适配不同硬件](docs/constraint-ir.md)，可以把物理环境单独编译。设备预设、TOML 配置和实测设备文件都生成**约束 IR（Constraint IR）**。下面的例子把每个线程块的共享内存上限从 227 KiB 调到 16 KiB。Triton 融合内核的可行配置从 3,875 种变成 196 种，选中的 K 维分块从 256 缩到 128，流水线从三级变为一级。模型的**语义 IR（Semantic IR）**保持原样。
+
+```bash
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline --config examples/physical/target.toml constraints -o build/target.json
+proofline source optimize --from ir build/projection.json --constraints build/target.json \
+  --entry Projection --input x=256,1024:fp32 --input weight=1024,64:fp32 \
+  --semantics numerical --backend triton --dispatch static --objective memory --diagnostics
+```
+
+[多个引擎可以共用这两份文件](docs/dual-ir.md)。在装有 Proofline 的另一台机器上，绑定一次输入形状，就能对照计算图的工作量、资源需求和单次矩阵乘法的调度尺寸：
+
+```python
+from pathlib import Path
+import proofline as pl
+
+engine = pl.Engine(Path("build/target.json"), dtype="fp32")
+model = pl.SemanticInput(Path("build/projection.json"), entry="Projection",
+                         inputs=["x=256,1024:fp32", "weight=1024,64:fp32"])
+check = engine.check(model).payload()
+cost = engine.solve(model)
+tile = engine.schedule(model, family="gemm", region=0)
+assert check["semantic_revision"] == cost["semantic_revision"] == tile["semantic_revision"]
+print(check["W_GFLOP"], cost["rows"][0]["metrics"]["ir_flops"], tile["region"]["dimensions"])
+```
+
+原有调用方式也使用[同一套引擎](docs/architecture.md#one-execution-path-per-question)。对于运行中的 PyTorch 模型，执行一次 `captured = engine.capture(layer, inputs)`，就能用 `captured.semantic` 对同一条计算路径做分析、优化和跨设备比较，也可以[保存后交给另一台机器回放](docs/dual-ir.md#keep-existing-calls-reuse-the-observation)。
+
+也可以单独询问矩阵乘法：`32 × 32 × 32` 分块、4 个线程束（warp）能容纳几级流水线？[调度查询](docs/scheduling.md)同时给出这个分块的资源边界和整个候选域的首选方案。将 `--constraints build/target.json` 换成 `--gpu h100` 即可对比原始设备。
+
+```bash
+proofline schedule gemm --constraints build/target.json \
+  --m 256 --n 64 --k 1024 --dtype fp32 --inspect 32 32 32 4 --top-k 1
+```
+
+容量和速率的作用可以分开观察。对 [4 行宽向量的 RMSNorm](docs/non-gemm.md#separate-a-capacity-change-from-a-rate-change)，只改变带宽时，Triton 的可行调度仍有 1,688 种，首选从整行改成 10 路分片。只把每块的线程上限改成 32 时，可行调度则变为 627 种。还可以[用同一份模型分别编译](docs/constraint-ir.md#compile-a-wide-row)，观察融合内核每次处理多少个元素。
+
 - **文本生成**：`--decode-steps 16` 表示在提示词之后生成 16 个新词元（token），自动启用推理模式。可比较[重算前缀与单次请求内的键值缓存（KV cache）](docs/source-decode.md)，包括 [CUDA 图回放（CUDA Graph replay）](docs/decode-graph.md)。单次前向中还可按[末行需求](docs/row-demand.md)缩小最后一层的查询。
 - **显存取舍**：推理时可[分条处理图像](docs/source-spatial.md)，训练时用 `--training` 比较[激活重计算（activation recomputation）](docs/train-memory.md)方案。按[完整训练步实测峰值](docs/train-programs.md)选择时，预算也覆盖激活以外的分配。
 - **反复比较**：用 [`SourceSession`](docs/source-incremental.md) 复用同一工程的解析结果，切换硬件与优化目标。
@@ -116,6 +153,7 @@ proofline fit deepseek-v3 --gpu 8xb200 --quant fp8 --compare-gpus 8xh200,8xb200,
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
+  Batch/replica=4446 | TTFT=17.86 ms | TPOT=29.125 ms
   Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (fleet $44.00/hr)
 
 [Serving Economics Ranking]
@@ -129,6 +167,15 @@ H200                    8    yes  colocated    63492.8       0.1190
   vLLM     : vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --max-num-seqs 4446 --gpu-memory-utilization 0.90 --enable-prefix-caching --enable-chunked-prefill --quantization fp8 --kv-cache-dtype fp8 --enable-expert-parallel
   SGLang   : python -m sglang.launch_server --model-path deepseek-v3 --tp 8 --context-length 4608 --mem-fraction-static 0.88 --chunked-prefill-size 8192 --quantization fp8 --kv-cache-dtype fp8_e5m2 --ep-size 8
   llama.cpp: llama-server -m deepseek-v3-FP8.gguf -c 4608 --parallel 16 -fa on -ngl 999 -ctk q8_0 -ctv q8_0
+```
+
+保存[语义 IR 与约束 IR](docs/serving.md#fit-two-saved-images)，再独立调整卡数、租价与延迟目标：
+
+```sh
+proofline source compile --from llm llama3-8b -o build/fit-ir/model.json
+proofline constraints --gpu h100 -o build/fit-ir/h100.json
+proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.json \
+  --hourly-usd 2.80 --tpot-slo-ms 10 --html build/fit-ir/report.html
 ```
 
 **2. 一键体检或底层优化 PyTorch 模块、HuggingFace `config.json`、`.gguf` 或 `.onnx`（支持 HTML 报告与 Triton 脚手架）：**
@@ -222,23 +269,24 @@ print(round(report["W_GFLOP"], 1))
 
 ## 命令入口与多格式前端
 
-Proofline 提供 24 个[任务命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
+Proofline 提供[面向任务的命令](docs/commands.md)，保留历史 `--model` / `--llm` 语法：
 
 | 子命令 | 用途 | 支持对象 |
 | --- | --- | --- |
 | `proofline config <show\|validate>` | 显示生效值及字段来源，或校验整份配置 | TOML、JSON、当前配置 |
+| `proofline constraints` | 查看或保存编译和调度所用的[物理环境](docs/constraint-ir.md) | 设备选择器、实测 JSON、已保存的约束 IR |
 | `proofline solve [program]` | 编译公式、遍历候选、输出可行方案的帕累托前沿（Pareto frontier） | [资源与阶段组成的程序](docs/program.md) |
 | `proofline source <index\|extract\|compile\|link\|analyze\|optimize>` | 提取模型类及源码位置，跨文件链接、分析计算量、变换张量中间表示（IR）并[导出工程或补丁](docs/source-deployment.md) | [Python 文件、模型规格、运行时轨迹、已保存的 IR](docs/source-ir.md) |
 | `proofline pareto` | 比较不同精度配方的代价与误差 | [算子与混合精度规划](docs/precision.md) |
 | `proofline check <target>` | 一键诊断延迟下界、显存、瓶颈、`--advise`（仅 PyTorch 支持 `--backward`）、`--formal-z3` 与 `--html` | PyTorch `file.py:Class(k=v)`、HF `config.json`/目录/仓库（`--online`）、LLM 预设、`.gguf`、`.onnx` |
-| `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库 |
+| `proofline fit <target>` | 算卡数（如 `4xh200`）、量化扫描、MoE 卸载、SLO 吞吐、`$/1M tok`、PD 分离与启动命令 | LLM 预设、HF `config.json`/目录/仓库、语义 IR + 约束 IR |
 | `proofline diff <A> <B>` | 双模型或双硬件（`--gpu-b`）并排对比、PR Markdown 表格、`--fail-on-regression PCT` | 任意 `check` 对象 |
 | `proofline gap [target]` | 实测校准记分卡（`--scorecard`）、TorchInductor 融合断层对比（`--inductor-code`）、Chrome Trace 归因（`--from-trace`），以及真实硬件证据对账（`--ncu-csv`、`--sass`、`--inductor-cache`、`--ptxas-log`） | PyTorch 模型 / profiler JSON / NCU CSV / SASS / Inductor 缓存 |
 | `proofline plan <target>` | `--mode lora`（LoRA/QLoRA）、`grpo`（RLVR 后训练）、`diffusion`（多步去噪/CFG）、`train`（6 阶段训练饱和）、`parallel`（6D 并行推荐）、`fuse`（融合蓝图，`--backward`） | PyTorch 模块、LLM 预设、HF `config.json` |
 | `proofline cluster <numbers\|train\|recommend-train\|serve\|reconcile>` | 千卡至万卡级集群延迟天梯（`numbers`，AI 集群版 Jeff Dean 延迟表）、四层 NVL72/Clos 训练有效吞吐与 DualPipe/DeepEP/慢节点/ETTR 及 Z3 核验（`train`、`recommend-train`）、PD 分离 KV 传输网/P99 排队/自适应循环深度推理（`serve`），以及 NCCL/Flight Recorder/训练与推理生产日志对账（`reconcile`），全系支持 `--html` | LLM 预设、HF `config.json`、Kineto/NCCL JSON、Flight Recorder 转储、CSV/JSONL 日志 |
 | `proofline discover <egraph\|expr\|einsum\|semiring\|fx\|recurrence-fx>` | 理论级算法发现与多级 I/O 下界引擎：DAG 感知张量 E-Graph 等价饱和（覆盖预设与任意自定义表达式 `egraph`/`expr`）+ FP16/BF16 条件数门禁、广义 Einsum 最优缩并树与精确有理数 Shearer/HBL 多级 I/O 下界、算术强度上限及可运行核合成（`einsum --out`）、半环结合律 / Blelloch 并行扫描 / Chunkwise SSD 对偶（`semiring`）、多消费者 PyTorch FX 自动改图（`fx`）与 FX 递推半环自动判定（`recurrence-fx`） | E-Graph 预设、自定义张量表达式、任意 Einsum 方程、递推规格或可追踪 PyTorch `nn.Module` |
 | `proofline forge <launch\|scaffold\|iterate>` | 计入启动开销的可执行 Kernel 合成与闭环改核引擎：对比 6 档启动模式（Eager Triton、C++ AOT、CUDA Graph、Hopper/Blackwell PDL、Grouped 单次启动、持久 Megakernel），输出经 AST 校验的 Triton/CUDA 可运行骨架与启动封装，并将 PTX/`ptxas`/SASS/NCU/数值门禁证据映射为优先级改核动作 | `gemm`、`attention`、`reduction`、`moe`、`fused_mlp`、`recurrent_megakernel` 与硬件/数值证据 |
-| `proofline autoopt <plan\|init\|propose\|record\|harness\|status\|export>` | 辅助自动算子优化引擎：串联理论算法发现、4 道零 GPU 硬门禁剪枝（AST、SMEM/寄存器 Occupancy、数值稳定性、Pareto 去重）、可执行 L2 清缓存配对实测 + FP32 数值门禁脚本、在线 LOO 残差校准、基于 `ptxas`/SASS/NCU/数值证据的实体改核与四态停止神谕 | 算子族（`gemm`/`attention`/`reduction`/`moe`/`fused_mlp`/`recurrent_megakernel`）、Einsum 方程、E-Graph 预设/表达式或递推规格 |
+| `proofline autoopt <plan\|init\|mutate\|propose\|next\|observe\|record\|harness\|status\|export>` | 辅助自动算子优化引擎：串联理论算法发现、4 道零 GPU 硬门禁剪枝（AST、SMEM/寄存器 Occupancy、数值稳定性、Pareto 去重）、可执行 L2 清缓存配对实测 + FP32 数值门禁脚本、在线 LOO 残差校准、基于 `ptxas`/SASS/NCU/数值证据的实体改核与四态停止神谕 | 算子族（`gemm`/`attention`/`reduction`/`moe`/`fused_mlp`/`recurrent_megakernel`）、Einsum 方程、E-Graph 预设/表达式或递推规格 |
 | `proofline blueprint <target> --input SHAPE` | 零 GPU 启发式融合蓝图规划器：2D SRAM Halo 分块、Min-Cut L2 粗尺度割边、FlashAttention/FlashDecoding（`Br, Bc, split_kv, GQA`）、Eval 静态缓存（`Cached 2D FFT`）、`--backward` 前反向联合 `dX`/`dW` 拆解与激活重计算、`--html` 交互报告、Mermaid 拓扑与成对 `torch.autograd.Function` 任务单 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |
 | `proofline compile <target> --output DIR` | [可编辑 PyTorch 源码包与 Git 补丁](docs/source-export.md)、带守卫的 Triton/CUDA 变体、验证与基准脚本 | Python 源文件、模块工厂或 @配方 |
 | `proofline optimize <target> --input SHAPE` | 分层底层 GPU 优化规划器（`--depth graph\|kernel\|warp\|instruction`）：张量步长/16B 向量化与 32B Warp 合并、32-bank SMEM 填充与 CuTe XOR Swizzle、GEMM/1x1-Conv + Attention/归约调度搜索、跨核边界与持久 Megakernel 分析（`P0..P4`）、寄存器悬崖 Occupancy、`--html` 交互图表、`--z3`、`--emit-triton`，以及 `--ptx` / `--ptxas-log` / `--ncu-csv` / `--sass` / `--inductor-cache` / `--from-trace` 对账 | 可追踪 PyTorch `nn.Module`（`file.py:Class`） |

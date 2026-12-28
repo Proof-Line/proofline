@@ -31,17 +31,33 @@ def _floor_sum(n: int, m: int, a: int, b: int) -> int:
     return ans
 
 
-def _exact_causal_active_pairs(q_len: int, kv_len: int, causal: bool) -> tuple[int, float]:
-    """O(1) exact suffix-aligned causal active pair count and row-level max/mean imbalance.
+def attention_grid(q_len: int, kv_len: int, causal: bool, alignment: str) -> tuple[int, bool]:
+    """Reachable key range and whether to prune the suffix-aligned block grid.
 
-    Query row `i in [0, q_len-1]` attends to `clip(kv_len - q_len + i + 1, 0, kv_len)` keys.
+    Upper-left attention with Q <= K is exactly a causal square on K[:Q].
+    For Q > K its lower rows are dense. Issue rectangular blocks in that
+    case and apply the logical mask inside them, including in split-KV.
     """
+    if alignment not in ("top_left", "bottom_right"):
+        raise ValueError("causal_alignment must be 'top_left' or 'bottom_right'")
+    if causal and alignment == "top_left":
+        return min(q_len, kv_len), q_len <= kv_len
+    return kv_len, causal
+
+
+def _exact_causal_active_pairs(
+    q_len: int, kv_len: int, causal: bool, alignment: str = "bottom_right"
+) -> tuple[int, float]:
+    """Exact logical pairs and max/mean row imbalance for either triangle."""
     if not causal:
         return q_len * kv_len, 1.0
     m: int = min(q_len, kv_len)
-    total: int = m * (2 * kv_len - m + 1) // 2
+    top_left: bool = alignment == "top_left"
+    extent: int = q_len if top_left else kv_len
+    total: int = m * (2 * extent - m + 1) // 2
     mean_row: float = _safe_float(total, "causal_total_pairs") / _safe_float(q_len, "q_len")
-    imbalance: float = _safe_float(kv_len, "kv_len") / mean_row if mean_row > 0.0 else 1.0
+    longest: int = m if top_left else kv_len
+    imbalance: float = _safe_float(longest, "visible_keys") / mean_row if mean_row > 0.0 else 1.0
     return total, imbalance
 
 
@@ -282,6 +298,61 @@ def _stage1_paired_pigeonhole_work_floor(
     return best_mma, best_sfu
 
 
+def _single_shard_floor(
+    q_len: int,
+    kv_len: int,
+    br: int,
+    bc: int,
+    group_mult: int,
+    n_sm: int,
+) -> tuple[int, int]:
+    """Exact wide causal floor for nested tiles (one extent divides the other).
+
+    Walk query blocks when Br >= Bc, or thresholds of equal KV work when
+    Bc > Br. Either way, both the threshold and its suffix size are affine
+    after isolating the clipped endpoint. The only remaining period is the
+    SM wave rounding, independent of sequence length and tile aspect ratio.
+    """
+    diff: int = q_len - kv_len
+    blocks: int = _ceil_div(q_len, br)
+    masked: int = max(0, diff // br)
+    active: int = blocks - masked
+    last: int = _ceil_div(kv_len, bc)
+    first: int = min(last, _ceil_div((masked + 1) * br - diff, bc))
+    best_tiles: int = 0
+    best_scalar: int = 0
+
+    def charge(waves: int, n: int) -> None:
+        nonlocal best_tiles, best_scalar
+        best_tiles = max(best_tiles, waves * n)
+        best_scalar = max(best_scalar, waves * (n * (bc + 1) - 1))
+
+    if br >= bc:
+        charge(_ceil_div(group_mult, n_sm), last)
+        count, initial, width = active - 1, first, active
+        row_step, tile_step = 1, br // bc
+    else:
+        charge(_ceil_div(active * group_mult, n_sm), first)
+        count, initial = last - first, first + 1
+        width = blocks - (diff + first * bc) // br
+        row_step, tile_step = bc // br, 1
+
+    period: int = n_sm // math.gcd(n_sm, row_step * group_mult)
+    rise: int = period * tile_step
+    fall: int = period * row_step * group_mult // n_sm
+    for i in range(min(count, period)):
+        n: int = initial + i * tile_step
+        waves: int = _ceil_div((width - i * row_step) * group_mult, n_sm)
+        end: int = (count - 1 - i) // period
+        # Along this residue, (waves - fall*k)*(n + rise*k) is concave.
+        # The scalar vertex differs by less than half an index.
+        k: int = min(end, max(0, (waves * rise - fall * n) // (2 * rise * fall)))
+        charge(waves - k * fall, n + k * rise)
+        if k < end:
+            charge(waves - (k + 1) * fall, n + (k + 1) * rise)
+    return best_tiles, br * best_scalar
+
+
 def _stage1_pigeonhole_work_floor(
     q_len: int,
     kv_len: int,
@@ -294,10 +365,9 @@ def _stage1_pigeonhole_work_floor(
 ) -> tuple[int, int]:
     """Exact multi-wave indivisible-CTA pigeonhole lower bound for Attention Stage 1.
 
-    Evaluates `max_{t in [1..max_t]} ceil(#{CTAs with tiles >= t} / n_sm) * work(t)` with ZERO skipped
-    thresholds: O(1) for non-causal (at most 2 shard sizes), and exact monotonic branch-and-bound over
-    `[1, max_t]` for causal using exact O(log(max(Br, Bc))) `_floor_sum` counts (`waves_ge(t)` is non-increasing while
-    `work(t)` is strictly increasing, so `waves_ge(lo) * work(hi)` is an exact sound upper bound on `[lo, hi]`).
+    Evaluates `max_t ceil(#{CTAs with tiles >= t} / n_sm) * work(t)`.
+    Rectangular masks have at most two shard sizes. Causal masks use
+    threshold inversion or periodic quadratic maxima for wider inputs.
     Returns `(min_mma_tiles_per_sm, min_sfu_ops_per_sm)` across all SM waves.
     """
     q_blocks: int = _ceil_div(q_len, br)
@@ -370,6 +440,9 @@ def _stage1_pigeonhole_work_floor(
         if bound is not None:
             return bound
 
+    if split_kv == 1 and (br % bc == 0 or bc % br == 0):
+        return _single_shard_floor(q_len, kv_len, br, bc, group_mult, n_sm)
+
     if max_t <= 2048:
         for t in range(1, max_t + 1):
             _eval_point(t)
@@ -441,13 +514,14 @@ def _stage1_pigeonhole_work_floor(
                 cur_lo: int = t_L
                 cur_w: int = w_int_lo
                 while cur_lo <= t_R and cur_w >= w_int_hi:
-                    lo_b, hi_b = cur_lo, t_R
+                    lo_b: int = cur_lo
+                    hi_b: int = t_R
                     while lo_b < hi_b:
                         mid_b: int = (lo_b + hi_b + 1) // 2
                         if _waves_ge(mid_b) >= cur_w:
-                            lo_b: int = mid_b
+                            lo_b = mid_b
                         else:
-                            hi_b: int = mid_b - 1
+                            hi_b = mid_b - 1
                     _eval_point(lo_b, cur_w)
                     cur_lo = lo_b + 1
                     if cur_lo <= t_R:
@@ -474,7 +548,7 @@ def _stage2_pigeonhole_merge_floor(
     """Exact multi-wave indivisible-CTA pigeonhole lower bound for Split-KV Stage 2 merge CTAs.
 
     Evaluates `max_w ceil(#{merge CTAs with row_shards >= w} / n_sm) * w` over all <= split_kv + 1
-    distinct Q-block merge workload levels in O(split_kv) (<= 33 levels, independent of seq_len).
+    distinct Q-block merge workload levels in O(split_kv), independent of sequence length.
     """
     if split_kv <= 1 or head_mult <= 0 or n_sm <= 0:
         return 0

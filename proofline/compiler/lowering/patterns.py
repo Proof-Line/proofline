@@ -5,12 +5,15 @@ from __future__ import annotations
 import math
 import operator
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from proofline.compiler.lowering.types import _VIEW_METHOD_NAMES, _prod
 
 
-def _broadcast_kind(ext_shape: tuple[int, ...], target_shape: tuple[int, ...]) -> str | None:
+def _broadcast_kind(
+    ext_shape: tuple[int, ...], target_shape: tuple[int, ...]
+) -> str | None:
     if not target_shape:
         return None
     if ext_shape == target_shape:
@@ -27,14 +30,19 @@ def _broadcast_kind(ext_shape: tuple[int, ...], target_shape: tuple[int, ...]) -
     if (
         len(ext_shape) == len(target_shape)
         and int(ext_shape[-1]) == 1
-        and tuple(int(d) for d in ext_shape[:-1]) == tuple(int(d) for d in target_shape[:-1])
+        and tuple(int(d) for d in ext_shape[:-1])
+        == tuple(int(d) for d in target_shape[:-1])
     ):
         return "row"
     return None
 
 
 def _is_scalar_number(val: Any) -> bool:
-    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+    return (
+        not isinstance(val, bool)
+        and isinstance(val, (int, float))
+        and math.isfinite(float(val))
+    )
 
 
 def _format_py_literal(val: Any) -> str:
@@ -70,10 +78,19 @@ def _extract_sample_args(sample_input: Any) -> tuple[Any, ...]:
     if isinstance(sample_input, (tuple, list)) and len(sample_input) > 0:
         if all(torch.is_tensor(t) for t in sample_input):
             return tuple(sample_input)
-        if all(not isinstance(d, bool) and isinstance(d, int) and d > 0 for d in sample_input):
+        if all(
+            not isinstance(d, bool) and isinstance(d, int) and d > 0
+            for d in sample_input
+        ):
             g = torch.Generator(device="cpu")
             g.manual_seed(0)
-            return (torch.randn(tuple(int(d) for d in sample_input), generator=g, dtype=torch.float32),)
+            return (
+                torch.randn(
+                    tuple(int(d) for d in sample_input),
+                    generator=g,
+                    dtype=torch.float32,
+                ),
+            )
     raise ValueError(
         "sample_input must be a torch.Tensor, a non-empty tuple/list of torch.Tensors, "
         f"or a positive integer shape tuple; got {type(sample_input).__name__}"
@@ -110,560 +127,275 @@ def _is_view_or_meta_node(node: Any) -> bool:
     return False
 
 
-def _classify_pointwise_node(node: Any, modules: Mapping[str, Any]) -> dict[str, Any] | None:
-    import torch
-    import torch.fx as fx
-    import torch.nn as nn
-    import torch.nn.functional as F
+@dataclass(frozen=True, slots=True)
+class Expression:
+    """Opcode and optional lifted state; operands retain graph identity for replay."""
 
-    shape, _ = _node_tensor_meta(node)
-    if shape is None:
-        return None
-
-    def _is_node_or_scalar(arg: Any) -> bool:
-        return isinstance(arg, fx.Node) or _is_scalar_number(arg)
-
-    # Module-form activations / no-op dropout
-    if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-        mod = modules.get(str(node.target))
-        if isinstance(mod, nn.SiLU):
-            return {"op": "silu", "kind": "unary", "x": node.args[0], "module_name": str(node.target)}
-        if isinstance(mod, nn.GELU):
-            return {
-                "op": "gelu",
-                "kind": "unary",
-                "x": node.args[0],
-                "approximate": str(getattr(mod, "approximate", "none")),
-                "module_name": str(node.target),
-            }
-        if isinstance(mod, nn.ReLU):
-            return {"op": "relu", "kind": "unary", "x": node.args[0], "module_name": str(node.target)}
-        if isinstance(mod, nn.ReLU6):
-            return {
-                "op": "clamp",
-                "kind": "clamp",
-                "x": node.args[0],
-                "min_val": 0.0,
-                "max_val": 6.0,
-                "module_name": str(node.target),
-            }
-        if isinstance(mod, nn.Hardtanh):
-            return {
-                "op": "clamp",
-                "kind": "clamp",
-                "x": node.args[0],
-                "min_val": float(mod.min_val),
-                "max_val": float(mod.max_val),
-                "module_name": str(node.target),
-            }
-        if isinstance(mod, nn.Sigmoid):
-            return {"op": "sigmoid", "kind": "unary", "x": node.args[0], "module_name": str(node.target)}
-        if isinstance(mod, nn.Tanh):
-            return {"op": "tanh", "kind": "unary", "x": node.args[0], "module_name": str(node.target)}
-        if isinstance(mod, nn.Dropout) and ((not mod.training) or float(mod.p) == 0.0):
-            return {"op": "identity", "kind": "unary", "x": node.args[0], "module_name": str(node.target)}
-        return None
-
-    # Functional unary ops
-    if node.op == "call_function":
-        tgt = node.target
-        if tgt is F.silu and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "silu", "kind": "unary", "x": node.args[0]}
-        if tgt is F.gelu and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            approx = str(node.kwargs.get("approximate", "none"))
-            return {"op": "gelu", "kind": "unary", "x": node.args[0], "approximate": approx}
-        if tgt in (F.relu, torch.relu) and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "relu", "kind": "unary", "x": node.args[0]}
-        if tgt is F.relu6 and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "clamp", "kind": "clamp", "x": node.args[0], "min_val": 0.0, "max_val": 6.0}
-        if tgt is F.hardtanh and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            mn = float(node.kwargs.get("min_val", node.args[1] if len(node.args) > 1 else -1.0))
-            mx = float(node.kwargs.get("max_val", node.args[2] if len(node.args) > 2 else 1.0))
-            return {"op": "clamp", "kind": "clamp", "x": node.args[0], "min_val": mn, "max_val": mx}
-        if tgt in (F.sigmoid, torch.sigmoid) and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "sigmoid", "kind": "unary", "x": node.args[0]}
-        if tgt in (F.tanh, torch.tanh) and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "tanh", "kind": "unary", "x": node.args[0]}
-        if tgt is torch.exp and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "exp", "kind": "unary", "x": node.args[0]}
-        if tgt is torch.log and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "log", "kind": "unary", "x": node.args[0]}
-        if tgt is torch.sqrt and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "sqrt", "kind": "unary", "x": node.args[0]}
-        if tgt is torch.rsqrt and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "rsqrt", "kind": "unary", "x": node.args[0]}
-        if tgt is torch.square and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "square", "kind": "unary", "x": node.args[0]}
-        if tgt in (operator.neg, torch.neg) and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "neg", "kind": "unary", "x": node.args[0]}
-        if tgt in (operator.abs, abs, torch.abs) and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-            return {"op": "abs", "kind": "unary", "x": node.args[0]}
-        if tgt is F.dropout and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            p_val = float(node.kwargs.get("p", node.args[1] if len(node.args) > 1 else 0.5))
-            train_val = bool(node.kwargs.get("training", node.args[2] if len(node.args) > 2 else True))
-            if (not train_val) or p_val == 0.0:
-                return {"op": "identity", "kind": "unary", "x": node.args[0]}
-            return None
-        if tgt in (torch.clamp, torch.clip) and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-            mn = node.kwargs.get("min", node.args[1] if len(node.args) > 1 else None)
-            mx = node.kwargs.get("max", node.args[2] if len(node.args) > 2 else None)
-            if (mn is None or _is_scalar_number(mn)) and (mx is None or _is_scalar_number(mx)):
-                return {
-                    "op": "clamp",
-                    "kind": "clamp",
-                    "x": node.args[0],
-                    "min_val": float(mn) if mn is not None else None,
-                    "max_val": float(mx) if mx is not None else None,
-                }
-            return None
-        if tgt in (operator.pow, torch.pow) and len(node.args) == 2 and isinstance(node.args[0], fx.Node) and _is_scalar_number(node.args[1]):
-            return {"op": "pow", "kind": "unary", "x": node.args[0], "exponent": float(node.args[1])}
-        if tgt in (operator.add, torch.add) and len(node.args) == 2 and _is_node_or_scalar(node.args[0]) and _is_node_or_scalar(node.args[1]):
-            alpha = node.kwargs.get("alpha", 1.0)
-            if not _is_scalar_number(alpha):
-                return None
-            return {"op": "add", "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": float(alpha)}
-        if tgt in (operator.sub, torch.sub) and len(node.args) == 2 and _is_node_or_scalar(node.args[0]) and _is_node_or_scalar(node.args[1]):
-            alpha = node.kwargs.get("alpha", 1.0)
-            if not _is_scalar_number(alpha):
-                return None
-            return {"op": "sub", "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": float(alpha)}
-        if tgt in (operator.mul, torch.mul) and len(node.args) == 2 and _is_node_or_scalar(node.args[0]) and _is_node_or_scalar(node.args[1]):
-            return {"op": "mul", "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": 1.0}
-        if tgt in (operator.truediv, torch.div, torch.true_divide) and len(node.args) == 2 and _is_node_or_scalar(node.args[0]) and _is_node_or_scalar(node.args[1]):
-            if node.kwargs.get("rounding_mode") is not None:
-                return None
-            return {"op": "div", "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": 1.0}
-        if tgt is torch.maximum and len(node.args) == 2 and _is_node_or_scalar(node.args[0]) and _is_node_or_scalar(node.args[1]):
-            return {"op": "maximum", "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": 1.0}
-        if tgt is torch.minimum and len(node.args) == 2 and _is_node_or_scalar(node.args[0]) and _is_node_or_scalar(node.args[1]):
-            return {"op": "minimum", "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": 1.0}
-        return None
-
-    # Tensor method pointwise ops
-    if node.op == "call_method" and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-        mname = str(node.target)
-        if mname in ("relu", "sigmoid", "tanh", "exp", "log", "sqrt", "rsqrt", "neg", "abs", "square") and len(node.args) == 1:
-            return {"op": mname, "kind": "unary", "x": node.args[0]}
-        if mname in ("clamp", "clip"):
-            mn = node.kwargs.get("min", node.args[1] if len(node.args) > 1 else None)
-            mx = node.kwargs.get("max", node.args[2] if len(node.args) > 2 else None)
-            if (mn is None or _is_scalar_number(mn)) and (mx is None or _is_scalar_number(mx)):
-                return {
-                    "op": "clamp",
-                    "kind": "clamp",
-                    "x": node.args[0],
-                    "min_val": float(mn) if mn is not None else None,
-                    "max_val": float(mx) if mx is not None else None,
-                }
-            return None
-        if mname == "pow" and len(node.args) == 2 and _is_scalar_number(node.args[1]):
-            return {"op": "pow", "kind": "unary", "x": node.args[0], "exponent": float(node.args[1])}
-        if mname in ("add", "sub", "mul", "div") and len(node.args) == 2 and _is_node_or_scalar(node.args[1]):
-            alpha = node.kwargs.get("alpha", 1.0)
-            if not _is_scalar_number(alpha):
-                return None
-            if mname == "div" and node.kwargs.get("rounding_mode") is not None:
-                return None
-            return {"op": mname, "kind": "binary", "lhs": node.args[0], "rhs": node.args[1], "alpha": float(alpha)}
-    return None
+    opcode: str
+    source: str | None = None
+    module: Any = None
 
 
-def _classify_gemm_node(node: Any, modules: Mapping[str, Any]) -> dict[str, Any] | None:
-    import torch
-    import torch.fx as fx
-    import torch.nn as nn
-    import torch.nn.functional as F
-
-    out_shape, _ = _node_tensor_meta(node)
-    if out_shape is None or len(out_shape) < 2:
-        return None
-
-    if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-        mod = modules.get(str(node.target))
-        if isinstance(mod, nn.Linear):
-            a_shape, _ = _node_tensor_meta(node.args[0])
-            if a_shape is None or len(a_shape) < 2:
-                return None
-            k = int(mod.in_features)
-            n = int(mod.out_features)
-            m = _prod(a_shape[:-1])
-            return {
-                "kind": "linear",
-                "node": node,
-                "a_node": node.args[0],
-                "b_kind": "module_weight",
-                "b_target": f"{node.target}.weight",
-                "b_node": None,
-                "transpose_b": True,
-                "bias_kind": "module_bias" if mod.bias is not None else None,
-                "bias_target": f"{node.target}.bias" if mod.bias is not None else None,
-                "bias_node": None,
-                "m": m,
-                "n": n,
-                "k": k,
-                "batch_shape": tuple(int(d) for d in a_shape[:-1]),
-                "out_shape": out_shape,
-                "module_name": str(node.target),
-            }
-
-    if node.op == "call_function" and node.target is F.linear and len(node.args) >= 2:
-        a_node, w_node = node.args[0], node.args[1]
-        if not (isinstance(a_node, fx.Node) and isinstance(w_node, fx.Node)):
-            return None
-        a_shape, _ = _node_tensor_meta(a_node)
-        w_shape, _ = _node_tensor_meta(w_node)
-        if a_shape is None or w_shape is None or len(a_shape) < 2 or len(w_shape) != 2:
-            return None
-        b_node = node.args[2] if len(node.args) > 2 else node.kwargs.get("bias")
-        if b_node is not None and not isinstance(b_node, fx.Node):
-            return None
-        n, k = int(w_shape[0]), int(w_shape[1])
-        if int(a_shape[-1]) != k:
-            return None
-        return {
-            "kind": "f_linear",
-            "node": node,
-            "a_node": a_node,
-            "b_kind": "node",
-            "b_target": None,
-            "b_node": w_node,
-            "transpose_b": True,
-            "bias_kind": "node" if b_node is not None else None,
-            "bias_target": None,
-            "bias_node": b_node,
-            "m": _prod(a_shape[:-1]),
-            "n": n,
-            "k": k,
-            "batch_shape": tuple(int(d) for d in a_shape[:-1]),
-            "out_shape": out_shape,
-            "module_name": None,
-        }
-
-    is_mm = (
-        (node.op == "call_function" and node.target in (torch.matmul, operator.matmul, torch.mm))
-        or (node.op == "call_method" and str(node.target) in ("matmul", "mm"))
+def expression(node: Any, modules: Mapping[str, Any]) -> Expression:
+    if node.op == "call_module":
+        key: str = str(node.target)
+        module: Any = modules[key]
+        kind: str = type(module).__name__
+        return Expression(
+            {"RMSNorm": "rms_norm", "LayerNorm": "layer_norm"}.get(kind, kind.lower()),
+            key,
+            module,
+        )
+    if node.op not in ("call_method", "call_function") or getattr(
+        node, "is_view", False
+    ):
+        return Expression("")
+    target: Any = node.target
+    if isinstance(target, str):
+        opcode: str = target.removeprefix("F.")
+    else:
+        # A custom function called "add" need not implement torch.add.
+        if (
+            getattr(target, "__module__", "")
+            not in ("torch", "torch.nn.functional", "torch._C._nn", "_operator")
+            and target is not abs
+        ):
+            return Expression("")
+        opcode = getattr(target, "__name__", "")
+    return Expression(
+        {"truediv": "div", "true_divide": "div", "mm": "matmul", "clip": "clamp"}.get(
+            opcode, opcode
+        ),
+        getattr(node, "source", None),
     )
-    if is_mm and len(node.args) == 2 and isinstance(node.args[0], fx.Node) and isinstance(node.args[1], fx.Node):
-        a_node, b_node = node.args[0], node.args[1]
-        a_shape, _ = _node_tensor_meta(a_node)
-        b_shape, _ = _node_tensor_meta(b_node)
-        if a_shape is None or b_shape is None or len(a_shape) < 2 or len(b_shape) != 2:
-            return None
-        k, n = int(b_shape[0]), int(b_shape[1])
-        if int(a_shape[-1]) != k:
-            return None
-        return {
-            "kind": "matmul",
-            "node": node,
-            "a_node": a_node,
-            "b_kind": "node",
-            "b_target": None,
-            "b_node": b_node,
-            "transpose_b": False,
-            "bias_kind": None,
-            "bias_target": None,
-            "bias_node": None,
-            "m": _prod(a_shape[:-1]),
-            "n": n,
-            "k": k,
-            "batch_shape": tuple(int(d) for d in a_shape[:-1]),
-            "out_shape": out_shape,
-            "module_name": None,
-        }
-
-    is_addmm = (
-        (node.op == "call_function" and node.target is torch.addmm)
-        or (node.op == "call_method" and str(node.target) == "addmm")
-    )
-    if is_addmm and len(node.args) == 3 and all(isinstance(a, fx.Node) for a in node.args):
-        bias_node, a_node, b_node = node.args[0], node.args[1], node.args[2]
-        beta = float(node.kwargs.get("beta", 1.0))
-        alpha = float(node.kwargs.get("alpha", 1.0))
-        if abs(beta - 1.0) > 1e-12 or abs(alpha - 1.0) > 1e-12:
-            return None
-        a_shape, _ = _node_tensor_meta(a_node)
-        b_shape, _ = _node_tensor_meta(b_node)
-        bias_shape, _ = _node_tensor_meta(bias_node)
-        if a_shape is None or b_shape is None or bias_shape is None or len(a_shape) != 2 or len(b_shape) != 2:
-            return None
-        if bias_shape != (int(b_shape[1]),):
-            return None
-        return {
-            "kind": "addmm",
-            "node": node,
-            "a_node": a_node,
-            "b_kind": "node",
-            "b_target": None,
-            "b_node": b_node,
-            "transpose_b": False,
-            "bias_kind": "node",
-            "bias_target": None,
-            "bias_node": bias_node,
-            "m": int(a_shape[0]),
-            "n": int(b_shape[1]),
-            "k": int(b_shape[0]),
-            "batch_shape": (int(a_shape[0]),),
-            "out_shape": out_shape,
-            "module_name": None,
-        }
-
-    return None
 
 
-def _classify_native_reduction_node(node: Any, modules: Mapping[str, Any]) -> dict[str, Any] | None:
-    import torch
-    import torch.fx as fx
-    import torch.nn as nn
-    import torch.nn.functional as F
+def _is_value(arg: Any) -> bool:
+    return hasattr(arg, "meta") and hasattr(arg, "op")
 
-    out_shape, out_dtype = _node_tensor_meta(node)
-    if out_shape is None or len(out_shape) < 1:
+
+def describe(node: Any, expr: Expression) -> dict[str, Any] | None:
+    """One launcher ABI for calls with either bound module state or explicit tensor inputs."""
+    shape, dtype = _node_tensor_meta(node)
+    if shape is None or not node.args or not expr.opcode:
         return None
-    hidden_dim = int(out_shape[-1])
-    rows = _prod(out_shape[:-1]) if len(out_shape) > 1 else 1
-    finfo_eps = float(torch.finfo(out_dtype).eps) if out_dtype is not None and out_dtype.is_floating_point else 1.1920928955078125e-07
+    args: tuple[Any, ...] = node.args
+    op: str = expr.opcode
+    module: Any = expr.module
+    common: dict[str, Any] = {"module_name": expr.source}
 
-    # nn.LayerNorm / nn.RMSNorm / nn.Softmax
-    if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
-        mod = modules.get(str(node.target))
-        if isinstance(mod, nn.LayerNorm):
-            norm_shape = tuple(int(d) for d in mod.normalized_shape)
-            if len(norm_shape) == 1 and norm_shape[0] == hidden_dim:
-                return {
-                    "red_kind": "layernorm",
-                    "core_nodes": [node],
-                    "x_node": node.args[0],
-                    "out_node": node,
-                    "weight_kind": "module_attr" if getattr(mod, "weight", None) is not None else None,
-                    "weight_target": f"{node.target}.weight" if getattr(mod, "weight", None) is not None else None,
-                    "weight_node": None,
-                    "bias_kind": "module_attr" if getattr(mod, "bias", None) is not None else None,
-                    "bias_target": f"{node.target}.bias" if getattr(mod, "bias", None) is not None else None,
-                    "bias_node": None,
-                    "eps": float(mod.eps),
-                    "rows": rows,
-                    "hidden_dim": hidden_dim,
-                    "shape": out_shape,
-                    "module_name": str(node.target),
-                    "decomposed": False,
-                }
-        rms_cls = getattr(nn, "RMSNorm", None)
-        if rms_cls is not None and isinstance(mod, rms_cls):
-            norm_shape = tuple(int(d) for d in mod.normalized_shape)
-            if len(norm_shape) == 1 and norm_shape[0] == hidden_dim:
-                eps_val = float(mod.eps) if mod.eps is not None else finfo_eps
-                return {
-                    "red_kind": "rmsnorm",
-                    "core_nodes": [node],
-                    "x_node": node.args[0],
-                    "out_node": node,
-                    "weight_kind": "module_attr" if getattr(mod, "weight", None) is not None else None,
-                    "weight_target": f"{node.target}.weight" if getattr(mod, "weight", None) is not None else None,
-                    "weight_node": None,
-                    "bias_kind": None,
-                    "bias_target": None,
-                    "bias_node": None,
-                    "eps": eps_val,
-                    "rows": rows,
-                    "hidden_dim": hidden_dim,
-                    "shape": out_shape,
-                    "module_name": str(node.target),
-                    "decomposed": False,
-                }
-        if isinstance(mod, nn.Softmax):
-            dim = mod.dim
-            if dim is not None:
-                norm_dim = int(dim) % len(out_shape)
-                if norm_dim == len(out_shape) - 1:
-                    return {
-                        "red_kind": "softmax",
-                        "core_nodes": [node],
-                        "x_node": node.args[0],
-                        "out_node": node,
-                        "weight_kind": None,
-                        "weight_target": None,
-                        "weight_node": None,
-                        "bias_kind": None,
-                        "bias_target": None,
-                        "bias_node": None,
-                        "eps": 0.0,
-                        "rows": rows,
-                        "hidden_dim": hidden_dim,
-                        "shape": out_shape,
-                        "module_name": str(node.target),
-                        "decomposed": False,
-                    }
+    def option(key: str, position: int, default: Any = None) -> Any:
+        if module is not None:
+            return getattr(module, key, default)
+        return args[position] if position < len(args) else node.kwargs.get(key, default)
 
-    # F.layer_norm / F.rms_norm / F.softmax / torch.softmax
-    if node.op == "call_function" and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-        tgt = node.target
-        if tgt is F.layer_norm and len(node.args) >= 2:
-            ns = node.args[1]
-            norm_shape = (int(ns),) if isinstance(ns, int) else tuple(int(d) for d in ns)
-            if len(norm_shape) == 1 and norm_shape[0] == hidden_dim:
-                w_node = node.args[2] if len(node.args) > 2 else node.kwargs.get("weight")
-                b_node = node.args[3] if len(node.args) > 3 else node.kwargs.get("bias")
-                eps_v = float(node.args[4] if len(node.args) > 4 else node.kwargs.get("eps", 1e-5))
-                if (w_node is None or isinstance(w_node, fx.Node)) and (b_node is None or isinstance(b_node, fx.Node)):
-                    return {
-                        "red_kind": "layernorm",
-                        "core_nodes": [node],
-                        "x_node": node.args[0],
-                        "out_node": node,
-                        "weight_kind": "node" if w_node is not None else None,
-                        "weight_target": None,
-                        "weight_node": w_node,
-                        "bias_kind": "node" if b_node is not None else None,
-                        "bias_target": None,
-                        "bias_node": b_node,
-                        "eps": eps_v,
-                        "rows": rows,
-                        "hidden_dim": hidden_dim,
-                        "shape": out_shape,
-                        "module_name": None,
-                        "decomposed": False,
-                    }
-        f_rms = getattr(F, "rms_norm", None)
-        if f_rms is not None and tgt is f_rms and len(node.args) >= 2:
-            ns = node.args[1]
-            norm_shape = (int(ns),) if isinstance(ns, int) else tuple(int(d) for d in ns)
-            if len(norm_shape) == 1 and norm_shape[0] == hidden_dim:
-                w_node = node.args[2] if len(node.args) > 2 else node.kwargs.get("weight")
-                eps_raw = node.args[3] if len(node.args) > 3 else node.kwargs.get("eps", None)
-                eps_v = float(eps_raw) if eps_raw is not None else finfo_eps
-                if w_node is None or isinstance(w_node, fx.Node):
-                    return {
-                        "red_kind": "rmsnorm",
-                        "core_nodes": [node],
-                        "x_node": node.args[0],
-                        "out_node": node,
-                        "weight_kind": "node" if w_node is not None else None,
-                        "weight_target": None,
-                        "weight_node": w_node,
-                        "bias_kind": None,
-                        "bias_target": None,
-                        "bias_node": None,
-                        "eps": eps_v,
-                        "rows": rows,
-                        "hidden_dim": hidden_dim,
-                        "shape": out_shape,
-                        "module_name": None,
-                        "decomposed": False,
-                    }
-        if tgt in (F.softmax, torch.softmax):
-            dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
-            if isinstance(dim, int) and not isinstance(dim, bool):
-                if (dim % len(out_shape)) == len(out_shape) - 1:
-                    return {
-                        "red_kind": "softmax",
-                        "core_nodes": [node],
-                        "x_node": node.args[0],
-                        "out_node": node,
-                        "weight_kind": None,
-                        "weight_target": None,
-                        "weight_node": None,
-                        "bias_kind": None,
-                        "bias_target": None,
-                        "bias_node": None,
-                        "eps": 0.0,
-                        "rows": rows,
-                        "hidden_dim": hidden_dim,
-                        "shape": out_shape,
-                        "module_name": None,
-                        "decomposed": False,
-                    }
+    if op in ("add", "sub", "mul", "div", "maximum", "minimum"):
+        if len(args) != 2 or not all(
+            _is_value(x) or _is_scalar_number(x) for x in args
+        ):
+            return None
+        alpha: Any = node.kwargs.get("alpha", 1.0)
+        if not _is_scalar_number(alpha) or node.kwargs.get("rounding_mode") is not None:
+            return None
+        return dict(
+            common, op=op, kind="binary", lhs=args[0], rhs=args[1], alpha=float(alpha)
+        )
 
-    if node.op == "call_method" and str(node.target) == "softmax" and len(node.args) >= 1 and isinstance(node.args[0], fx.Node):
-        dim = node.kwargs.get("dim", node.args[1] if len(node.args) > 1 else None)
-        if isinstance(dim, int) and not isinstance(dim, bool) and (dim % len(out_shape)) == len(out_shape) - 1:
-            return {
-                "red_kind": "softmax",
-                "core_nodes": [node],
-                "x_node": node.args[0],
-                "out_node": node,
-                "weight_kind": None,
-                "weight_target": None,
-                "weight_node": None,
-                "bias_kind": None,
-                "bias_target": None,
-                "bias_node": None,
-                "eps": 0.0,
-                "rows": rows,
-                "hidden_dim": hidden_dim,
-                "shape": out_shape,
-                "module_name": None,
-                "decomposed": False,
-            }
+    x: Any = args[0]
+    if not _is_value(x):
+        return None
+    if op in ("linear", "matmul", "addmm"):
+        if len(shape) < 2:
+            return None
+        if op == "addmm":
+            if len(args) != 3 or any(
+                node.kwargs.get(k, 1) != 1 for k in ("alpha", "beta")
+            ):
+                return None
+            bias, x, weight = args
+        else:
+            weight = option("weight" if op == "linear" else "other", 1)
+            bias = option("bias", 2)
+        if not _is_value(x) or (module is None and not _is_value(weight)):
+            return None
+        xs, _ = _node_tensor_meta(x)
+        ws: tuple[int, ...] | None = (
+            tuple(weight.shape) if module is not None else _node_tensor_meta(weight)[0]
+        )
+        if xs is None or ws is None or len(xs) < 2 or len(ws) != 2:
+            return None
+        k, n = ws[::-1] if op == "linear" else ws
+        if xs[-1] != k:
+            return None
+        if (
+            bias is not None
+            and module is None
+            and (not _is_value(bias) or _node_tensor_meta(bias)[0] != (n,))
+        ):
+            return None
+        return dict(
+            common,
+            kind="f_linear" if op == "linear" and module is None else op,
+            node=node,
+            a_node=x,
+            b_kind="module_weight" if module is not None else "node",
+            b_target=f"{expr.source}.weight" if module is not None else None,
+            b_node=None if module is not None else weight,
+            transpose_b=op == "linear",
+            bias_kind=None
+            if bias is None
+            else "module_bias"
+            if module is not None
+            else "node",
+            bias_target=f"{expr.source}.bias"
+            if module is not None and bias is not None
+            else None,
+            bias_node=None if module is not None else bias,
+            m=_prod(xs[:-1]),
+            n=n,
+            k=k,
+            batch_shape=xs[:-1],
+            out_shape=shape,
+        )
+    if op in ("layer_norm", "rms_norm", "softmax") and shape:
+        weight = bias = None
+        if op == "softmax":
+            if option("dim", 1) not in (-1, len(shape) - 1):
+                return None
+            eps: float = 0.0
+        else:
+            normalized: Any = option("normalized_shape", 1)
+            if isinstance(normalized, int):
+                normalized = (normalized,)
+            if (
+                not isinstance(normalized, (tuple, list))
+                or tuple(normalized) != shape[-1:]
+            ):
+                return None
+            weight = option("weight", 2)
+            if op == "layer_norm":
+                bias = option("bias", 3)
+                eps = float(option("eps", 4, 1e-5))
+            else:
+                raw: Any = option("eps", 3)
+                # PyTorch RMSNorm defaults to opmath epsilon, not the
+                # storage type's epsilon. The distinction dominates small rows.
+                opmath: float = 2**-52 if str(dtype) == "torch.float64" else 2**-23
+                eps = float(raw) if raw is not None else opmath
+        if module is None and any(
+            t is not None and not _is_value(t) for t in (weight, bias)
+        ):
+            return None
+        slot: str = "module_attr" if module is not None else "node"
+        return dict(
+            common,
+            red_kind=op.replace("_", ""),
+            core_nodes=[node],
+            x_node=x,
+            out_node=node,
+            weight_kind=slot if weight is not None else None,
+            weight_target=f"{expr.source}.weight"
+            if module is not None and weight is not None
+            else None,
+            weight_node=None if module is not None else weight,
+            bias_kind=slot if bias is not None else None,
+            bias_target=f"{expr.source}.bias"
+            if module is not None and bias is not None
+            else None,
+            bias_node=None if module is not None else bias,
+            eps=eps,
+            rows=_prod(shape[:-1]),
+            hidden_dim=shape[-1],
+            shape=shape,
+            decomposed=False,
+        )
+    if op in ("relu6", "hardtanh", "clamp"):
+        if op == "relu6":
+            lo, hi = 0.0, 6.0
+        elif op == "hardtanh":
+            lo, hi = option("min_val", 1, -1.0), option("max_val", 2, 1.0)
+        else:
+            lo, hi = option("min", 1), option("max", 2)
+        if any(v is not None and not _is_scalar_number(v) for v in (lo, hi)):
+            return None
+        return dict(common, op="clamp", kind="clamp", x=x, min_val=lo, max_val=hi)
+    if op == "dropout":
+        if option("training", 2, True) and option("p", 1, 0.5):
+            return None
+        op = "identity"
+    if op == "gelu":
+        return dict(
+            common,
+            op=op,
+            kind="unary",
+            x=x,
+            approximate=option("approximate", 1, "none"),
+        )
+    if op == "pow" and len(args) == 2 and _is_scalar_number(args[1]):
+        return dict(common, op=op, kind="unary", x=x, exponent=float(args[1]))
+    if op in (
+        "silu",
+        "relu",
+        "sigmoid",
+        "tanh",
+        "exp",
+        "log",
+        "sqrt",
+        "rsqrt",
+        "square",
+        "neg",
+        "abs",
+        "identity",
+    ):
+        return dict(common, op=op, kind="unary", x=x)
     return None
 
 
-def _match_decomposed_rmsnorm_cores(nodes: Sequence[Any]) -> list[dict[str, Any]]:
-    """Detect decomposed RMSNorm subgraphs `x * rsqrt(mean(x^2) + eps) [* w]` or `x / sqrt(...)`."""
-    import torch
-    import torch.fx as fx
-
+def _match_decomposed_rmsnorm_cores(
+    nodes: Sequence[Any], expressions: Mapping[Any, Expression]
+) -> list[dict[str, Any]]:
+    """Recognize x * rsqrt(mean(x²) + eps) [* w] or x / sqrt(...) across either graph."""
     matched: list[dict[str, Any]] = []
     used_nodes: set[Any] = set()
+    if not any(expr.opcode == "mean" for expr in expressions.values()):
+        return matched
+    users: dict[Any, set[Any]] = {n: set() for n in nodes}
+    for node in nodes:
+        for parent in node.all_input_nodes:
+            users[parent].add(node)
+
+    def opcode(n: Any) -> str:
+        return expressions[n].opcode
 
     def _is_last_dim_mean(n: Any) -> Any | None:
-        is_m = (n.op == "call_method" and str(n.target) == "mean") or (
-            n.op == "call_function" and n.target is torch.mean
-        )
-        if not is_m or len(n.args) < 1 or not isinstance(n.args[0], fx.Node):
+        if opcode(n) != "mean" or not n.args or not _is_value(n.args[0]):
             return None
         in_shape, _ = _node_tensor_meta(n.args[0])
-        if in_shape is None or len(in_shape) < 1:
+        if not in_shape:
             return None
-        dim = n.kwargs.get("dim", n.args[1] if len(n.args) > 1 else None)
-        keepdim = n.kwargs.get("keepdim", n.args[2] if len(n.args) > 2 else False)
-        if isinstance(dim, (tuple, list)):
-            if len(dim) != 1:
-                return None
+        dim: Any = n.kwargs.get("dim", n.args[1] if len(n.args) > 1 else None)
+        keepdim: bool = n.kwargs.get("keepdim", n.args[2] if len(n.args) > 2 else False)
+        if isinstance(dim, (tuple, list)) and len(dim) == 1:
             dim = dim[0]
-        if not isinstance(dim, int) or isinstance(dim, bool):
-            return None
-        if (dim % len(in_shape)) != len(in_shape) - 1:
-            return None
-        if not keepdim:
-            return None
-        return n.args[0]
+        return n.args[0] if keepdim and dim in (-1, len(in_shape) - 1) else None
 
-    def _match_square_input(sq_n: Any) -> Any | None:
-        if sq_n.op == "call_method" and str(sq_n.target) == "pow" and len(sq_n.args) == 2:
-            if isinstance(sq_n.args[0], fx.Node) and _is_scalar_number(sq_n.args[1]) and abs(float(sq_n.args[1]) - 2.0) < 1e-12:
-                return sq_n.args[0]
-        if sq_n.op == "call_function" and sq_n.target in (operator.pow, torch.pow) and len(sq_n.args) == 2:
-            if isinstance(sq_n.args[0], fx.Node) and _is_scalar_number(sq_n.args[1]) and abs(float(sq_n.args[1]) - 2.0) < 1e-12:
-                return sq_n.args[0]
-        if sq_n.op == "call_function" and sq_n.target in (operator.mul, torch.mul) and len(sq_n.args) == 2:
-            if isinstance(sq_n.args[0], fx.Node) and sq_n.args[0] is sq_n.args[1]:
-                return sq_n.args[0]
-        if (sq_n.op == "call_function" and sq_n.target is torch.square) or (sq_n.op == "call_method" and str(sq_n.target) == "square"):
-            if len(sq_n.args) == 1 and isinstance(sq_n.args[0], fx.Node):
-                return sq_n.args[0]
+    def _match_square_input(n: Any) -> Any | None:
+        if not n.args or not _is_value(n.args[0]):
+            return None
+        if opcode(n) == "square":
+            return n.args[0]
+        if len(n.args) == 2 and (
+            (opcode(n) == "pow" and n.args[1] == 2)
+            or (opcode(n) == "mul" and n.args[0] is n.args[1])
+        ):
+            return n.args[0]
         return None
-
-    def _is_mul(n: Any) -> bool:
-        return (n.op == "call_function" and n.target in (operator.mul, torch.mul)) or (
-            n.op == "call_method" and str(n.target) == "mul"
-        )
-
-    def _is_div(n: Any) -> bool:
-        return (n.op == "call_function" and n.target in (operator.truediv, torch.div, torch.true_divide)) or (
-            n.op == "call_method" and str(n.target) == "div"
-        )
-
-    def _is_add(n: Any) -> bool:
-        return (n.op == "call_function" and n.target in (operator.add, torch.add)) or (
-            n.op == "call_method" and str(n.target) == "add"
-        )
 
     for mean_node in nodes:
         if mean_node in used_nodes:
             continue
         sq_node = _is_last_dim_mean(mean_node)
-        if sq_node is None or sq_node in used_nodes or len(sq_node.users) != 1:
+        if sq_node is None or sq_node in used_nodes or len(users[sq_node]) != 1:
             continue
         x_node = _match_square_input(sq_node)
         if x_node is None:
@@ -673,12 +405,16 @@ def _match_decomposed_rmsnorm_cores(nodes: Sequence[Any]) -> list[dict[str, Any]
             continue
 
         # Follow mean_node -> optional add(eps) -> rsqrt / sqrt
-        if len(mean_node.users) != 1:
+        if len(users[mean_node]) != 1:
             continue
-        cur = next(iter(mean_node.users))
+        cur = next(iter(users[mean_node]))
         eps_val = 0.0
         core: list[Any] = [sq_node, mean_node]
-        if _is_add(cur) and len(cur.args) == 2:
+        if (
+            opcode(cur) == "add"
+            and cur.kwargs.get("alpha", 1) == 1
+            and len(cur.args) == 2
+        ):
             a0, a1 = cur.args[0], cur.args[1]
             if a0 is mean_node and _is_scalar_number(a1) and float(a1) >= 0.0:
                 eps_val = float(a1)
@@ -686,30 +422,33 @@ def _match_decomposed_rmsnorm_cores(nodes: Sequence[Any]) -> list[dict[str, Any]
                 eps_val = float(a0)
             else:
                 continue
-            if len(cur.users) != 1:
+            if len(users[cur]) != 1:
                 continue
             core.append(cur)
-            cur = next(iter(cur.users))
+            cur = next(iter(users[cur]))
 
-        is_rsqrt = (cur.op == "call_function" and cur.target is torch.rsqrt) or (
-            cur.op == "call_method" and str(cur.target) == "rsqrt"
-        )
-        is_sqrt = (cur.op == "call_function" and cur.target is torch.sqrt) or (
-            cur.op == "call_method" and str(cur.target) == "sqrt"
-        )
-        if not (is_rsqrt or is_sqrt) or len(cur.users) != 1:
+        is_rsqrt: bool = opcode(cur) == "rsqrt"
+        is_sqrt: bool = opcode(cur) == "sqrt"
+        if not (is_rsqrt or is_sqrt) or len(users[cur]) != 1:
             continue
         inv_node = cur
         core.append(inv_node)
-        norm_node = next(iter(inv_node.users))
+        norm_node = next(iter(users[inv_node]))
 
         if is_rsqrt:
-            if not (_is_mul(norm_node) and len(norm_node.args) == 2):
+            if not (opcode(norm_node) == "mul" and len(norm_node.args) == 2):
                 continue
-            if not ((norm_node.args[0] is x_node and norm_node.args[1] is inv_node) or (norm_node.args[1] is x_node and norm_node.args[0] is inv_node)):
+            if not (
+                (norm_node.args[0] is x_node and norm_node.args[1] is inv_node)
+                or (norm_node.args[1] is x_node and norm_node.args[0] is inv_node)
+            ):
                 continue
         else:
-            if not (_is_div(norm_node) and len(norm_node.args) == 2):
+            if not (
+                opcode(norm_node) == "div"
+                and norm_node.kwargs.get("rounding_mode") is None
+                and len(norm_node.args) == 2
+            ):
                 continue
             if not (norm_node.args[0] is x_node and norm_node.args[1] is inv_node):
                 continue
@@ -718,11 +457,21 @@ def _match_decomposed_rmsnorm_cores(nodes: Sequence[Any]) -> list[dict[str, Any]
 
         # Optional unwrap of `.float()` -> `norm_node.type_as(orig_x)` / `.to(orig_x.dtype)`
         orig_x = x_node
-        if x_node.op == "call_method" and str(x_node.target) == "float" and len(x_node.args) == 1 and isinstance(x_node.args[0], fx.Node):
+        if (
+            x_node.op == "call_method"
+            and str(x_node.target) == "float"
+            and len(x_node.args) == 1
+            and _is_value(x_node.args[0])
+        ):
             # Check that x_node is only used by sq_node and norm_node
-            if set(x_node.users.keys()) <= {sq_node, norm_node} and len(out_node.users) == 1:
-                cast_u = next(iter(out_node.users))
-                if cast_u.op == "call_method" and str(cast_u.target) == "type_as" and len(cast_u.args) == 2 and cast_u.args[1] is x_node.args[0]:
+            if set(users[x_node]) <= {sq_node, norm_node} and len(users[out_node]) == 1:
+                cast_u = next(iter(users[out_node]))
+                if (
+                    cast_u.op == "call_method"
+                    and str(cast_u.target) == "type_as"
+                    and len(cast_u.args) == 2
+                    and cast_u.args[1] is x_node.args[0]
+                ):
                     core.insert(0, x_node)
                     core.append(cast_u)
                     orig_x = x_node.args[0]
@@ -730,13 +479,20 @@ def _match_decomposed_rmsnorm_cores(nodes: Sequence[Any]) -> list[dict[str, Any]
 
         # Optional trailing 1D affine weight multiply `out_node * w`
         w_node: Any = None
-        if len(out_node.users) == 1:
-            cand_w = next(iter(out_node.users))
-            if _is_mul(cand_w) and len(cand_w.args) == 2:
-                other = cand_w.args[1] if cand_w.args[0] is out_node else (cand_w.args[0] if cand_w.args[1] is out_node else None)
-                if isinstance(other, fx.Node) and other not in core:
+        if len(users[out_node]) == 1:
+            cand_w = next(iter(users[out_node]))
+            if opcode(cand_w) == "mul" and len(cand_w.args) == 2:
+                other = (
+                    cand_w.args[1]
+                    if cand_w.args[0] is out_node
+                    else (cand_w.args[0] if cand_w.args[1] is out_node else None)
+                )
+                if _is_value(other) and other not in core:
                     w_shape, _ = _node_tensor_meta(other)
-                    if w_shape is not None and _broadcast_kind(w_shape, x_shape) == "last_dim":
+                    if (
+                        w_shape is not None
+                        and _broadcast_kind(w_shape, x_shape) == "last_dim"
+                    ):
                         w_node = other
                         core.append(cand_w)
                         out_node = cand_w

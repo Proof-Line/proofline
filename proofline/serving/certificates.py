@@ -8,14 +8,15 @@ from typing import Any
 from proofline._native import inference
 from proofline.config import settings
 from proofline.graph.lean_utils import write_and_verify_lean
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.host.ir import physical
 from proofline.serving.generation import (
     analyze_llm_generation,
-    default_device,
     lower_target,
     make_plan,
 )
-from proofline.serving.models import LLMConfig
+from proofline.serving.ir import ModelInput, decoder_config, prepared_model
 from proofline.serving.quantization import LLMQuantSpec, _coerce_quant_spec
 from proofline.serving.routing import (
     MoELayerConfig,
@@ -28,7 +29,7 @@ from proofline.serving.routing import (
 def prove_moe_routing_bounds_z3(
     cfg: MoELayerConfig,
     n_tokens: int,
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
 ) -> dict[str, Any]:
@@ -40,10 +41,8 @@ def prove_moe_routing_bounds_z3(
     """
     import z3
 
-    device: GPU = gpu or default_device()
-    qspec: LLMQuantSpec = _coerce_quant_spec(quant).for_device(device)
     rep: dict[str, Any] = analyze_moe_routing_bounds(
-        cfg, n_tokens, gpu=device, quant=qspec
+        cfg, n_tokens, gpu=gpu, quant=quant
     )
 
     n_tok: int = int(rep["n_tokens"])
@@ -104,7 +103,7 @@ def prove_moe_routing_bounds_z3(
 
     return {
         "layer": cfg.name,
-        "device": device.name,
+        "device": rep["device"],
         "active_experts_min": k_top,
         "active_experts_max": a_max,
         "min_bottleneck_rank_active_experts": min_rank_active,
@@ -126,8 +125,8 @@ def prove_moe_routing_bounds_z3(
 
 
 def prove_llm_trajectory_z3(
-    cfg: LLMConfig,
-    gpu: GPU | None = None,
+    cfg: ModelInput,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     prompt_len: int | None = None,
     gen_len: int | None = None,
@@ -140,22 +139,17 @@ def prove_llm_trajectory_z3(
     """
     import z3
 
-    device: GPU = gpu or default_device()
-    qspec: LLMQuantSpec = _coerce_quant_spec(quant).for_device(device)
+    model = prepared_model(cfg)
     gen_len = settings("serving")["certificate_gen_len"] if gen_len is None else gen_len
-    rep: dict[str, Any] = analyze_llm_generation(
-        cfg,
-        gpu=device,
-        prompt_len=prompt_len,
-        gen_len=gen_len,
-        batch_size=batch_size,
-        quant=qspec,
+    with physical(gpu) as target:
+        bound = lower_target(target.gpu, _coerce_quant_spec(quant), model)
+    l0: int = max(
+        1, int(settings("serving")["prompt_len"] if prompt_len is None else prompt_len)
     )
-
-    l0: int = int(rep["prompt_len"])
-    t_gen: int = int(rep["gen_len"])
-    b_sz: int = int(rep["batch_size"])
-    plan: inference.Plan = make_plan(cfg, lower_target(device, qspec), l0, t_gen)
+    t_gen: int = max(0, int(gen_len))
+    b_sz: int = max(1, int(batch_size))
+    plan: inference.Plan = make_plan(model, bound, l0, t_gen)
+    estimate: inference.Estimate = plan.evaluate(b_sz)
     machine: inference.Machine = plan.device
     f_tc_us: float = machine.tensor_rate / 1e6
     f_alu_us: float = machine.scalar_rate / 1e6
@@ -164,7 +158,7 @@ def prove_llm_trajectory_z3(
 
     solver: z3.Solver = z3.Solver()
     t_pre_end: z3.ArithRef = z3.Real("e_prefill_us")
-    t_pre_req: float = float(rep["T_prefill_floor_us"])
+    t_pre_req: float = estimate.prefill_floor * 1e6
     solver.add(t_pre_end >= z3.RealVal(f"{t_pre_req:.12g}"))
     prev_end: z3.ArithRef = t_pre_end
     for t, demand in enumerate(plan.decode_steps(b_sz)):
@@ -190,7 +184,7 @@ def prove_llm_trajectory_z3(
     t_total: z3.ArithRef = z3.Real("T_e2e_us")
     solver.add(t_total >= prev_end)
 
-    target_e2e_us: float = t_pre_req + float(rep["T_decode_total_ms"]) * 1e3
+    target_e2e_us: float = t_pre_req + estimate.decode_time * 1e6
     solver.push()
     solver.add(t_total < z3.RealVal(f"{target_e2e_us * (1.0 - eps_rel):.12g}"))
     unsat: bool = solver.check() == z3.unsat
@@ -202,12 +196,12 @@ def prove_llm_trajectory_z3(
     solver.pop()
 
     return {
-        "model": cfg.name,
-        "device": device.name,
-        "quant_label": qspec.label,
+        "model": model.name,
+        "device": target.gpu.name,
+        "quant_label": bound.label,
         "T_e2e_total_ms": target_e2e_us / 1e3,
         "TTFT_ms": t_pre_req / 1e3,
-        "T_decode_total_ms": rep["T_decode_total_ms"],
+        "T_decode_total_ms": estimate.decode_time * 1e3,
         "z3_refutation_unsat": unsat,
         "z3_tight_witness_sat": sat,
         "proven": bool(unsat and sat),
@@ -215,8 +209,8 @@ def prove_llm_trajectory_z3(
 
 
 def emit_llm_trajectory_lean4_certificate(
-    cfg: LLMConfig,
-    gpu: GPU,
+    cfg: ModelInput,
+    gpu: GPU | ConstraintIR,
     out_path: str,
     *,
     prompt_len: int | None = None,
@@ -228,7 +222,6 @@ def emit_llm_trajectory_lean4_certificate(
     """Emit and optionally verify a standalone `import Std` Lean 4 certificate for an
     autoregressive `Prefill + T_gen KV-Cache Decode` latency lower bound.
     """
-    qspec: LLMQuantSpec = _coerce_quant_spec(quant).for_device(gpu)
     gen_len = settings("serving")["certificate_gen_len"] if gen_len is None else gen_len
     rep: dict[str, Any] = analyze_llm_generation(
         cfg,
@@ -236,7 +229,7 @@ def emit_llm_trajectory_lean4_certificate(
         prompt_len=prompt_len,
         gen_len=gen_len,
         batch_size=batch_size,
-        quant=qspec,
+        quant=quant,
     )
     l0: int = int(rep["prompt_len"])
     t_gen: int = int(rep["gen_len"])
@@ -250,7 +243,7 @@ def emit_llm_trajectory_lean4_certificate(
 
     lean_src: str = f"""/-
   Auto-generated by Proofline: Autoregressive LLM Prefill + KV-Cache Decode Certificate
-  Model: {cfg.name} | Quant: {qspec.label} | Device: {gpu.name}
+  Model: {rep["model"]} | Quant: {rep["quant_label"]} | Device: {rep["device"]}
   Prompt L0 = {l0}, Decode steps T_gen = {t_gen}, Batch = {batch_size}
 -/
 import Std
@@ -293,8 +286,8 @@ end ProoflineCert
 
 
 def prove_hybrid_moe_offload_bound_z3(
-    cfg: LLMConfig,
-    gpu: GPU | None = None,
+    cfg: ModelInput,
+    gpu: GPU | ConstraintIR | None = None,
     *,
     quant: LLMQuantSpec | str | None = None,
     prompt_len: int | None = None,
@@ -307,13 +300,16 @@ def prove_hybrid_moe_offload_bound_z3(
     """
     import z3
 
-    device: GPU = gpu or default_device()
+    with physical(gpu) as target:
+        device: GPU = target.gpu
+    model = prepared_model(cfg)
+    decoder = decoder_config(model)
     if host_bw_gbs is None:
         host_bw_gbs = routing_policy().host_bandwidth_gbs
     if vram_reserve_gib is None:
         vram_reserve_gib = routing_policy().vram_reserve_gib
     rep: dict[str, Any] = analyze_moe_offload_placement(
-        cfg,
+        model,
         device,
         quant=quant,
         prompt_len=prompt_len,
@@ -326,7 +322,9 @@ def prove_hybrid_moe_offload_bound_z3(
     pinned_b: float = float(rep["pinned_backbone_and_kv_GiB"]) * gib
     pool_b: float = float(rep["routed_expert_pool_GiB"]) * gib
     act_frac_min: float = (
-        (float(cfg.top_k) / float(cfg.n_routed_experts)) if cfg.is_moe else 1.0
+        (float(decoder.top_k) / float(decoder.n_routed_experts))
+        if model.is_moe
+        else 1.0
     )
     bw_vram_us: float = float(device.BW) / 1e6
     bw_host_us: float = max(1e3, float(host_bw_gbs) * 1e3)  # bytes / us
@@ -363,7 +361,7 @@ def prove_hybrid_moe_offload_bound_z3(
     s.pop()
 
     return {
-        "model": cfg.name,
+        "model": model.name,
         "device": device.name,
         "max_gpu_expert_fraction": f_gpu_max,
         "min_host_active_spill_MB": min_host_spill_b / 1e6,

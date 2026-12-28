@@ -200,6 +200,144 @@ class Norm(torch.nn.Module):
         assert price["work"] == original["work"]
 
 
+def test_one_row_grid_prices_both_normalizations(tmp_path: Path) -> None:
+    source: Path = tmp_path / "model.py"
+    source.write_text(
+        """import torch
+class Layer(torch.nn.Module):
+    def unit(self, x):
+        return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-5)
+
+    def forward(self, x, gain):
+        return self.unit(x.float()).type_as(x) * gain
+""",
+        encoding="utf-8",
+    )
+
+    def price(rows: int, **profile: Any) -> tuple[str, dict[str, Any]]:
+        report: dict[str, Any] = compile_files(
+            source,
+            project_root=tmp_path,
+            entry="Layer",
+            inputs={"x": [1, rows, 64], "gain": [64]},
+            stage="optimize",
+            semantics="numerical",
+            backend="auto",
+            inference=True,
+            gpu="h100",
+            profile={
+                "sms": 46,
+                "bandwidth": 4e11,
+                "cache_bytes": 4 * 1024**2,
+                "launch_us": 1.5,
+                **profile,
+            },
+        )
+        physical: dict[str, Any] = next(
+            row
+            for row in _named(report, "rms_norm")
+            if len(_device(row)["launches"][0]["inputs"]) == 2
+        )
+        site: dict[str, Any] = next(
+            row
+            for row in report["deployment"]["decisions"]
+            if physical["id"] in row["choice_ids"]
+        )
+        assert (physical["decision"]["selected"] == "fuse") == (
+            site["selected"] == "triton.rms_norm"
+        )
+        return site["selected"], {a["name"]: a["cost"] for a in site["alternatives"]}
+
+    # The helper and caller are priced across the same row population.
+    # Both teams transfer a single warp of payload per CTA at width 64.
+    for rows in (128, 512):
+        selected, offers = price(rows)
+        device, named = offers["triton.rms_norm"], offers["torch.rms_norm"]
+        fill: float = rows / (46 * ((rows + 45) // 46))
+        assert named["occupancy"] == pytest.approx(fill * min(1, rows / (46 * 4)))
+        assert device["occupancy"] == named["occupancy"]
+        assert named["bytes"] == device["bytes"] + rows * (4 + 64 * 4 / 4)
+        # A modeled advantage is not evidence to replace a library primitive.
+        assert device["us"] < named["us"]
+        assert selected == "torch.rms_norm"
+
+    # All affine requests and both scans pay local bandwidth; statistics
+    # are written once. A tiny cache changes outer bytes only.
+    _, cached = price(512, cache_bandwidth=1e11)
+    _, spilled = price(512, cache_bandwidth=1e11, cache_bytes=1024)
+    torch_cost: dict[str, Any] = cached["torch.rms_norm"]
+    requests: int = 512 * (4 * 64 + 1) * 4
+    expected: float = 1.5 + 1e6 * requests / (1e11 * torch_cost["occupancy"])
+    assert torch_cost["us"] == pytest.approx(expected)
+    assert spilled["torch.rms_norm"]["us"] == torch_cost["us"]
+    assert spilled["torch.rms_norm"]["bytes"] - torch_cost["bytes"] == 512 * 64 * 3
+
+    # In a flushed K-tier query every request reaches main memory.
+    # A warm working set can instead hit the persistent cache.
+    _, cold = price(512, cost_model="ktier", cache_regime="cold")
+    _, warm = price(512, cost_model="ktier", cache_regime="warm")
+    for implementation, traffic in (
+        ("torch.rms_norm", requests),
+        ("triton.rms_norm", 512 * 3 * 64 * 4),
+    ):
+        wall: float = 1.5 + 1e6 * traffic / 4e11
+        assert warm[implementation]["us"] < wall <= cold[implementation]["us"]
+
+    # A compute tie still favors the library. Eager wrapper cost belongs
+    # to the generated call exactly once, even through the helper.
+    assert price(512, scalar_flops=1e10)[0] == "torch.rms_norm"
+    _, eager = price(512, eager=True, cost_model="ktier")
+    choice, wrapped = price(512, eager=True, cost_model="ktier", triton_wrapper_us=7)
+    assert choice == "torch.rms_norm"
+    assert wrapped["triton.rms_norm"]["us"] == pytest.approx(
+        eager["triton.rms_norm"]["us"] + 7
+    )
+    assert wrapped["torch.rms_norm"] == eager["torch.rms_norm"]
+
+
+@pytest.mark.parametrize(
+    ("width", "launches", "active"), [(64, 1, 0.25), (65, 2, 0.75), (512, 1, 1.0)]
+)
+def test_cuda_layer_norm_payload_and_statistics(
+    tmp_path: Path, width: int, launches: int, active: float
+) -> None:
+    source: Path = tmp_path / "center.py"
+    source.write_text(
+        """import torch
+class Layer(torch.nn.Module):
+    def forward(self, x):
+        y = x - x.mean(-1, keepdim=True)
+        return y / torch.sqrt(y.square().mean(-1, keepdim=True) + 1e-5)
+""",
+        encoding="utf-8",
+    )
+    rows: int = 46
+    report: dict[str, Any] = compile_files(
+        source,
+        entry="Layer",
+        inputs={"x": [rows, width]},
+        stage="optimize",
+        semantics="numerical",
+        backend="torch",
+        gpu="h100",
+        profile={"sms": rows},
+        training=True,
+    )
+    (site,) = [
+        row for row in report["deployment"]["decisions"] if row["rule"] == "layer_norm"
+    ]
+    (named,) = [
+        a["cost"] for a in site["alternatives"] if a["name"] == "torch.layer_norm"
+    ]
+    assert named["launches"] == launches
+    assert named["occupancy"] == active
+    assert named["peak_bytes"] == named["saved_activation_bytes"] == 2 * rows * 4
+    if launches == 2:
+        # Separate moments and output kernels read X twice, write Y once
+        # and exchange both FP32 statistics through device memory.
+        assert named["bytes"] == 4 * rows * (3 * width + 4)
+
+
 @pytest.mark.parametrize("method", [True, False])
 def test_saved_ir_prices_the_helper_body_across_shared_calls(
     tmp_path: Path, method: bool

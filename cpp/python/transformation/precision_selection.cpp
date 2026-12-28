@@ -9,6 +9,7 @@ namespace {
 using namespace transformation;
 using Rating = std::pair<std::optional<double>, double>;
 using Recipe = std::tuple<std::size_t, double, double, double>;
+using Edge = std::tuple<std::size_t, std::size_t, double>;
 using Layer = std::pair<double, std::vector<Recipe>>;
 
 RecipeSelection
@@ -20,7 +21,7 @@ select(const std::vector<Rating>& input, const std::vector<double>& budgets) {
     return select_recipes(recipes, budgets);
 }
 
-PrecisionSession
+LinkedPrecisionSession
 start(
     const std::vector<Layer>& input,
     std::size_t recipe_count,
@@ -29,7 +30,8 @@ start(
     double bandwidth,
     double cast_traffic_ratio,
     bool verify,
-    bool tighten
+    bool tighten,
+    const std::optional<std::vector<Edge>>& boundaries
 ) {
     std::vector<PrecisionLayer> layers;
     layers.reserve(input.size());
@@ -40,11 +42,18 @@ start(
         for (const Recipe& row : rows)
             layer.options.push_back(std::make_from_tuple<CalibratedRecipe>(row));
     }
-    return PrecisionSession(
+    std::optional<std::vector<PrecisionEdge>> edges;
+    if (boundaries) {
+        edges.emplace().reserve(boundaries->size());
+        for (const auto& boundary : *boundaries)
+            edges->push_back(std::make_from_tuple<PrecisionEdge>(boundary));
+    }
+    return LinkedPrecisionSession(
         std::move(layers),
         recipe_count,
         budgets,
-        {buckets, bandwidth, cast_traffic_ratio, verify, tighten}
+        {buckets, bandwidth, cast_traffic_ratio, verify, tighten},
+        std::move(edges)
     );
 }
 } // namespace
@@ -81,11 +90,11 @@ bind_precision_selection(py::module_& m) {
     py::class_<PrecisionTrial>(m, "PrecisionTrial")
         .def_readonly("id", &PrecisionTrial::id)
         .def_readonly("assignment", &PrecisionTrial::assignment);
-    py::class_<PrecisionSession>(m, "PrecisionSession")
-        .def("pending", &PrecisionSession::pending)
-        .def("observe", &PrecisionSession::observe, py::arg("trial"), py::arg("rms"))
-        .def_property_readonly("uniforms", &PrecisionSession::uniforms)
-        .def_property_readonly("allocations", &PrecisionSession::allocations);
+    py::class_<LinkedPrecisionSession>(m, "PrecisionSession")
+        .def("pending", &LinkedPrecisionSession::pending)
+        .def("observe", &LinkedPrecisionSession::observe, py::arg("trial"), py::arg("rms"))
+        .def_property_readonly("uniforms", &LinkedPrecisionSession::uniforms)
+        .def_property_readonly("allocations", &LinkedPrecisionSession::allocations);
     m.def(
         "start",
         &start,
@@ -97,6 +106,7 @@ bind_precision_selection(py::module_& m) {
         py::arg("cast_traffic_ratio"),
         py::arg("verify"),
         py::arg("tighten"),
+        py::arg("edges") = py::none(),
         py::call_guard<py::gil_scoped_release>()
     );
 }

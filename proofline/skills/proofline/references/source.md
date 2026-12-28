@@ -82,5 +82,27 @@ with `--root src --project-root .` when exporting from this saved image.
   instructions and GPU launch candidates. Work counts and candidate groups
   are distinct from timings. Read `deployment.decisions` for source choices.
 
-Use `proofline skill compile` for a package with a validation harness from
-a live framework target.
+Use `proofline skill paired` to reuse a saved program beyond the source
+compiler, from costing to kernel selection. Use `proofline skill compile`
+for a package with a validation harness from a live framework target.
+
+To compile a deployment model from a preset or HF configuration, run
+`proofline source compile --from llm llama3-8b -o build/model.json`.
+See `proofline skill fit` for pairing the result with a saved Constraint IR.
+
+## Reopen interchange models without the original weight files
+
+```sh
+proofline source compile --from onnx model.onnx -o graph.json
+proofline source compile --from gguf model.gguf -o packed.json
+proofline constraints --gpu h100 -o h100.json
+proofline check --from ir graph.json --constraints h100.json --dtype fp16
+proofline check --from ir packed.json --constraints h100.json --gen-len 128 --advise
+```
+
+ONNX preserves typed graph ports, parameter declarations, operator edges and
+the resolved cost recipes used by these operators, including private rules.
+Bind named dimensions with
+`--bind`. GGUF preserves per-tensor block geometry, KV layout and metadata used to price
+the packed model. Set batch, prompt and generation lengths at query time.
+The images support cost analysis, not execution with the original weights.

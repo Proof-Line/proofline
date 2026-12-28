@@ -51,6 +51,21 @@ public:
     const Target& target;
     ErrorBudget budget;
     bool precompute;
+    double weight_bytes;
+
+    double
+    width(Id operand) const {
+        const auto& group = graph[operand];
+        if (!group.constant)
+            return target.element_bytes;
+        // Precomputed weights are read in their physical storage format.
+        // During training, materialized intermediates are activations.
+        if (precompute || std::ranges::any_of(group.nodes, [](const Term& term) {
+                return term.op == "param" || term.op == "transpose";
+            }))
+            return weight_bytes;
+        return target.element_bytes;
+    }
 
     Assessment
     price(Id id, const Term& term) const {
@@ -74,6 +89,10 @@ public:
         values["out"] = volume(shape);
         values["width"] = shape.back();
         values["item"] = target.element_bytes;
+        if (!term.inputs.empty())
+            values["lhs_item"] = width(term.inputs.front());
+        if (term.inputs.size() > 1)
+            values["rhs_item"] = width(term.inputs[1]);
         if (op == "matmul" || op == "strassen_matmul") {
             const Shape& lhs = graph[term.inputs[0]].shape;
             const Shape& rhs = graph[term.inputs[1]].shape;
@@ -323,12 +342,36 @@ discover(
     bool precompute_constants,
     std::size_t max_nodes
 ) {
-    if (!(target.throughput > 0 && target.bandwidth > 0 && target.element_bytes > 0))
+    return discover(
+        expression,
+        policy,
+        target,
+        budget,
+        precompute_constants,
+        max_nodes,
+        target.element_bytes
+    );
+}
+
+Discovery
+discover(
+    const TensorExpression& expression,
+    const SearchPolicy& policy,
+    const Target& target,
+    const ErrorBudget& budget,
+    bool precompute_constants,
+    std::size_t max_nodes,
+    double weight_bytes
+) {
+    if (!(target.throughput > 0
+          && target.bandwidth > 0
+          && target.element_bytes > 0
+          && weight_bytes > 0))
         throw std::invalid_argument(
             "Discovery needs positive throughput, bandwidth, and element size"
         );
     EGraph graph(expression, max_nodes);
-    Pricing pricing{graph, policy, target, budget, precompute_constants};
+    Pricing pricing{graph, policy, target, budget, precompute_constants, weight_bytes};
     Discovery result{};
     result.baseline = baseline(pricing);
     // If every candidate violates the precision budget, return the actual

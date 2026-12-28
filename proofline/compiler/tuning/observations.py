@@ -12,6 +12,7 @@ from proofline._native import tuning
 from proofline._utils import strict_bool, strict_float
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
 from proofline.compiler.tuning.features import _extract_physical_features
+from proofline.compiler.tuning.semantic import identity
 
 
 def _digest(value: object) -> str:
@@ -147,9 +148,18 @@ class _Catalog:
 
     def __init__(self, state: dict[str, Any]) -> None:
         self.session_id: str = state["session_id"]
-        self.domain: str = _digest(
-            (state["spec"], state.get("gpu_dict", state["gpu"]), state["dtype"])
+        # Legacy worker keys are durable. A semantic trial additionally binds
+        # the region and its two IR revisions, even for equal kernel shapes.
+        domain: tuple[Any, ...] = (
+            state.get("trial_spec", state["spec"]),
+            state.get("gpu_dict", state["gpu"]),
+            state["dtype"],
         )
+        if "semantic_revision" in state:
+            domain = (*domain, identity(state))
+            if "binding_revision" not in state:
+                domain = (*domain, state["semantic_options"])
+        self.domain: str = _digest(domain)
         self.keys: dict[str, tuning.TrialKey] = {}
 
     def bind(

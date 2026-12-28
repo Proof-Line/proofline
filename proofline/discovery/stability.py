@@ -6,7 +6,6 @@ from collections.abc import Mapping
 from typing import Any
 
 from proofline._native import equality
-from proofline._utils import resolve_gpu as _resolve_gpu_shared
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.config import effective_settings, settings
@@ -17,13 +16,7 @@ from proofline.discovery.policies import (
     api_flag,
 )
 from proofline.evidence.formats import ALIASES, FORMATS
-from proofline.hardware.devices import GPU
-
-
-def _resolve_gpu(gpu: str | GPU | None) -> GPU:
-    if gpu is None:
-        gpu = effective_settings("discover")["gpu"]
-    return _resolve_gpu_shared(gpu, single_only=True, caller="discover")
+from proofline.hardware.formats import NumericFormat, format_spec
 
 
 def _norm_dtype(dtype: str | None) -> str:
@@ -32,6 +25,12 @@ def _norm_dtype(dtype: str | None) -> str:
     if not isinstance(dtype, str) or not dtype.strip():
         raise ValueError(f"dtype must be a non-empty string, got {dtype!r}")
     d = dtype.strip().lower()
+    if d not in ALIASES:
+        # A detached device can add alternate names to an IEEE format.
+        # The numerical model still needs its own roundoff parameters.
+        layout: NumericFormat | None = format_spec(d)
+        if layout is not None and layout.name in ALIASES:
+            d = layout.name
     if d not in ALIASES:
         raise ValueError(f"Unsupported dtype {dtype!r}; choose from {sorted(ALIASES)}")
     return d if d == "fp8" else ALIASES[d]

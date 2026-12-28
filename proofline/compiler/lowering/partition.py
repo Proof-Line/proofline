@@ -2,23 +2,26 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from proofline.compiler.lowering.patterns import (
+    Expression,
     _broadcast_kind,
-    _classify_gemm_node,
-    _classify_native_reduction_node,
-    _classify_pointwise_node,
     _is_view_or_meta_node,
     _match_decomposed_rmsnorm_cores,
     _node_tensor_meta,
+    describe,
+    expression,
 )
 
 if TYPE_CHECKING:
     from torch.fx import Node
 
     from proofline._native.fx_partition import Group
+    from proofline._native.region import Region
 
 Descriptor = dict[str, Any]
 
@@ -31,8 +34,6 @@ def _epilogue(
     node: Node, previous: Node, desc: Descriptor, edges: list[tuple[Node, str]]
 ) -> Descriptor:
     """Bind the non-chain operand of a selected step to its launcher argument."""
-    from torch.fx import Node
-
     side: str = "only"
     external: Node | None = None
     broadcast: str | None = None
@@ -44,7 +45,7 @@ def _epilogue(
         else:
             side = "lhs" if lhs is previous else "rhs"
             other: Any = rhs if lhs is previous else lhs
-            if isinstance(other, Node):
+            if other in dict(edges):
                 external = other
                 broadcast = dict(edges)[other]
             else:
@@ -59,6 +60,22 @@ def _epilogue(
     }
 
 
+def reference_group(node: Node) -> Descriptor:
+    """One framework operation, whether selected originally or after resource binding."""
+    return {
+        "nodes": [node],
+        "node_set": {node},
+        "out_nodes": [node],
+        "pattern": "unfused_fallback",
+        "node": node,
+        "is_view": node.is_view
+        if hasattr(node, "is_view")
+        else _is_view_or_meta_node(node),
+        "out_node": node,
+        "module_names": [str(node.target)] if node.op == "call_module" else [],
+    }
+
+
 def _materialize(
     group: Group,
     nodes: list[Node],
@@ -68,6 +85,8 @@ def _materialize(
     from proofline._native.fx_partition import Role
 
     anchor: Node = nodes[group.anchor]
+    if group.role == Role.REFERENCE:
+        return reference_group(anchor)
     members: list[Node] = [nodes[i] for i in group.members]
     member_set: set[Node] = set(members)
     outputs: list[Node] = [nodes[i] for i in group.outputs]
@@ -76,15 +95,6 @@ def _materialize(
         "node_set": member_set,
         "out_nodes": outputs,
     }
-    if group.role == Role.REFERENCE:
-        return dict(
-            result,
-            pattern="unfused_fallback",
-            node=anchor,
-            is_view=_is_view_or_meta_node(anchor),
-            out_node=anchor,
-            module_names=[str(anchor.target)] if anchor.op == "call_module" else [],
-        )
     if group.role == Role.POINTWISE:
         # The same broadcast relation holds across the whole equal-shape cluster.
         inputs: dict[Node, str] = {
@@ -135,49 +145,107 @@ def _materialize(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class KernelProgram:
+    """Ordered semantic region, executable values and operation bindings in the same ID space."""
+
+    region: Region
+    nodes: list[Any]
+    operations: Mapping[Any, Expression]
+    parameters: frozenset[Any]
+
+    @classmethod
+    def bind(
+        cls,
+        region: Region,
+        nodes: list[Any],
+        modules: Mapping[str, Any],
+        parameters: frozenset[Any] = frozenset(),
+    ) -> KernelProgram:
+        return cls(
+            region, nodes, {n: expression(n, modules) for n in nodes}, parameters
+        )
+
+    def operand_width(
+        self, consumer: Any, value: Any, weight: float, activation: float
+    ) -> float:
+        """Resolve by actual tensor lineage, not by whether this input is the RHS."""
+        from proofline._native.semantic_graph import element_bytes
+
+        if value is None:  # Bound module parameter instead of an explicit SSA input.
+            return weight
+        port: tuple[str, str, str] | None = getattr(consumer, "operand_ports", {}).get(
+            value
+        )
+        if port is not None:
+            return element_bytes(*port, weight, activation)
+        return weight if value in self.parameters else activation
+
+    @classmethod
+    def capture(cls, gm: Any) -> KernelProgram:
+        from proofline.semantics import capture_fx
+
+        region: Region = capture_fx(gm)
+        nodes: list[Any] = list(gm.graph.nodes)
+        paths: set[str] = {
+            name for name, _ in gm.named_parameters(remove_duplicate=False)
+        }
+        # State aliases (transpose, reshape, etc.) preserve their storage lineage.
+        slots: set[int] = {
+            region.at(i).storage
+            for i, node in enumerate(nodes)
+            if node.op == "get_attr" and node.target in paths
+        }
+        parameters: frozenset[Any] = frozenset(
+            node
+            for i, node in enumerate(nodes)
+            if slots and region.at(i).storage in slots
+        )
+        return cls.bind(region, nodes, dict(gm.named_modules()), parameters)
+
+
 def _partition_fx_graph(gm: Any) -> list[Descriptor]:
-    """Describe backend-supported expressions once, then lower the chosen partition."""
-    from torch.fx import Node
+    return partition_program(KernelProgram.capture(gm))
 
+
+def partition_program(program: KernelProgram) -> list[Descriptor]:
+    """Bind the same native capabilities for lifted semantic and live FX values."""
     from proofline._native.fx_partition import Capability, Role, partition
-    from proofline.semantics import capture_fx
 
-    modules: dict[str, Any] = dict(gm.named_modules())
-    nodes: list[Node] = list(gm.graph.nodes)
-    ids: dict[Node, int] = {node: i for i, node in enumerate(nodes)}
-    compute: list[Node] = [
-        n for n in nodes if n.op not in ("placeholder", "get_attr", "output")
-    ]
-    rms: dict[Node, Descriptor] = {
-        r["out_node"]: r for r in _match_decomposed_rmsnorm_cores(compute)
+    nodes: list[Any] = program.nodes
+    rms: dict[Any, Descriptor] = {
+        r["out_node"]: r
+        for r in _match_decomposed_rmsnorm_cores(nodes, program.operations)
     }
+    ids: dict[Any, int] = {node: i for i, node in enumerate(nodes)}
     descriptors: dict[Node, Descriptor] = {}
     edges: dict[Node, list[tuple[Node, str]]] = {}
     capabilities: list[Capability] = []
-    for node in compute:
-        ordinal: int = ids[node]
-        product: Descriptor | None = _classify_gemm_node(node, modules)
-        if product is not None:
-            descriptors[node] = product
+    for ordinal, node in enumerate(nodes):
+        if node.op in ("placeholder", "get_attr", "output"):
+            continue
+        desc: Descriptor | None = rms.get(node) or describe(
+            node, program.operations[node]
+        )
+        if desc is None:
+            capabilities.append(Capability(ordinal, Role.REFERENCE))
+            continue
+        descriptors[node] = desc
+        if "a_node" in desc:
             capabilities.append(Capability(ordinal, Role.PRODUCT))
             continue
-        reduction: Descriptor | None = rms.get(node) or _classify_native_reduction_node(
-            node, modules
-        )
-        if reduction is not None:
-            descriptors[node] = reduction
+        if "red_kind" in desc:
             capabilities.append(
                 Capability(
                     ordinal,
                     Role.REDUCTION,
-                    [ids[n] for n in reduction["core_nodes"]],
-                    ids[reduction["x_node"]],
+                    [ids[n] for n in desc["core_nodes"]],
+                    ids[desc["x_node"]],
                 )
             )
             continue
-        point: Descriptor | None = _classify_pointwise_node(node, modules)
         shape, _ = _node_tensor_meta(node)
-        if point is not None and shape is not None:
+        if shape is not None:
             operands: list[tuple[Node, str]] = []
             for parent in _node_fx_inputs(node):
                 source, _ = _node_tensor_meta(parent)
@@ -189,12 +257,11 @@ def _partition_fx_graph(gm: Any) -> list[Descriptor]:
                 operands.append((parent, broadcast))
             else:
                 edges[node] = operands
-                descriptors[node] = point
                 add: bool = (
-                    point["op"] == "add"
-                    and abs(float(point.get("alpha", 1.0)) - 1.0) < 1e-12
-                    and isinstance(point["lhs"], Node)
-                    and isinstance(point["rhs"], Node)
+                    desc["op"] == "add"
+                    and abs(float(desc.get("alpha", 1.0)) - 1.0) < 1e-12
+                    and desc["lhs"] in ids
+                    and desc["rhs"] in ids
                     and all(b == "same" for _, b in operands)
                 )
                 capabilities.append(
@@ -202,5 +269,5 @@ def _partition_fx_graph(gm: Any) -> list[Descriptor]:
                 )
                 continue
         capabilities.append(Capability(ordinal, Role.REFERENCE))
-    groups: list[Group] = partition(capture_fx(gm), capabilities)
+    groups: list[Group] = partition(program.region, capabilities)
     return [_materialize(g, nodes, descriptors, edges) for g in groups]

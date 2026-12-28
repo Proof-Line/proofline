@@ -1,9 +1,12 @@
 #pragma once
 
+#include <proofline/application/semantic_graph.hpp>
+#include <proofline/application/serving_ir.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
 #include <proofline/performance/analysis.hpp>
 #include <proofline/planning/catalog.hpp>
 #include <proofline/resources/catalog.hpp>
+#include <proofline/resources/constraints.hpp>
 #include <proofline/transformation/dispatch_source.hpp>
 #include <proofline/transformation/rewrites.hpp>
 #include <proofline/transformation/specialization.hpp>
@@ -58,6 +61,8 @@ struct Compilation {
     std::vector<transformation::Portfolio> decisions;
     // One importable helper containing dispatch_<site name> for accepted sites.
     std::string source;
+    // Includes effective ISA and allocation limits, in addition to the rate profile.
+    std::string constraint_revision;
 };
 
 class Cancelled : public std::runtime_error {
@@ -75,15 +80,26 @@ class Engine {
 public:
     explicit Engine(std::string_view target);
     explicit Engine(resources::ResourceProfile target);
+    explicit Engine(resources::ConstraintIR constraints);
+
+    [[nodiscard]] const resources::ConstraintIR&
+    constraints() const& noexcept {
+        return constraints_;
+    }
+
+    [[nodiscard]] resources::ConstraintIR
+    constraints() && noexcept {
+        return std::move(constraints_);
+    }
 
     [[nodiscard]] const resources::ResourceProfile&
     target() const& noexcept {
-        return target_;
+        return constraints_.profile();
     }
 
     [[nodiscard]] resources::ResourceProfile
-    target() && noexcept {
-        return std::move(target_);
+    target() && {
+        return constraints_.profile();
     }
 
     [[nodiscard]] kernels::GemmPlanner gemm(std::string_view format = {}) const;
@@ -92,6 +108,24 @@ public:
         const graph::Plan& plan,
         std::string_view format,
         graph::Phase phase = graph::Phase::Forward,
+        double sram_ratio = performance::builtin_sram_ratio()
+    ) const;
+
+    // Bind one original definition or reuse a linked program across machines.
+    [[nodiscard]] performance::Analysis analyze(
+        const application::semantic_graph::Program& program,
+        std::string_view format,
+        const performance::Dimensions& dimensions = {},
+        graph::Phase phase = graph::Phase::Forward,
+        double sram_ratio = performance::builtin_sram_ratio()
+    ) const;
+
+    [[nodiscard]] performance::Analysis analyze(
+        const semantics::Program& program,
+        std::string_view format,
+        const performance::Dimensions& dimensions = {},
+        graph::Phase phase = graph::Phase::Forward,
+        semantics::LinkRequest link = {},
         double sram_ratio = performance::builtin_sram_ratio()
     ) const;
 
@@ -111,6 +145,12 @@ public:
     [[nodiscard]] Compilation
     compile(const CompilationRequest& request, const Progress& progress = {}) const;
 
+    [[nodiscard]] Compilation compile_with_policy(
+        const CompilationRequest& request,
+        transformation::LiveProvider provider,
+        const Progress& progress = {}
+    ) const;
+
     [[nodiscard]] kernels::KernelArtifact
     compile(const kernels::KernelProgram& program, KernelOptions options = {}) const;
 
@@ -122,7 +162,16 @@ public:
         planning::deployment::Scenario scenario = planning::deployment::builtin_scenario(),
         std::span<const planning::deployment::Offer> comparisons = {}) const;
 
+    [[nodiscard]] application::serving::Result
+    fit(const semantics::Program& program,
+        planning::deployment::Count devices = 1,
+        std::string_view format = {},
+        double hourly_usd = 0.,
+        planning::deployment::Scenario scenario = planning::deployment::builtin_scenario(),
+        std::span<const application::serving::Target> comparisons = {},
+        semantics::LinkRequest link = {}) const;
+
 private:
-    resources::ResourceProfile target_;
+    resources::ConstraintIR constraints_;
 };
 } // namespace proofline

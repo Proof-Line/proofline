@@ -1,0 +1,5 @@
+version = 1
+
+# Change the thread limit only. Use with --gpu h100.
+[catalogs.architectures.sm90]
+max_threads_per_cta = 32

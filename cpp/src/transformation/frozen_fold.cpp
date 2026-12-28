@@ -73,16 +73,17 @@ filter_cost(
 ) {
     const machine::Target& target =
         context.target ? *context.target : machine::nominal(context.settings.dtype);
-    const auto transfer = [&](double ops, double values, std::size_t launches) {
+    const auto layout = machine::storage(target, context.settings.dtype);
+    const auto transfer = [&](double ops, double values, double parameters, std::size_t launches) {
         return machine::estimate(
             target,
             {.work = ops,
-             .bytes = values * target.element_bytes,
+             .bytes = values * layout.activations + parameters * layout.weights,
              .launches = launches,
              .peak_bytes = {}}
         );
     };
-    auto original = transfer(2 * elements, 2 * elements + 4 * channels, 1);
+    auto original = transfer(2 * elements, 2 * elements + 2 * channels, 2 * channels, 1);
     machine::Cost folded;
     if (rank > 2 && !biased && context.settings.backend != Backend::Inductor) {
         const bool depthwise = groups > 1
@@ -90,15 +91,16 @@ filter_cost(
                                && input.shape->size() == rank
                                && machine::extent(input.shape->at(1)) == groups;
         if (!depthwise)
-            folded = transfer(elements, 2 * elements + channels, 1);
+            folded = transfer(elements, 2 * elements, channels, 1);
     }
     // Eager preparation: seven per-channel scale/shift operations followed
     // by a single read and write of each filter coefficient.
-    folded.setup_us = transfer(weights + 7 * channels, 2 * weights + 20 * channels, 8).us;
+    folded.setup_us =
+        transfer(weights + 7 * channels, 16 * channels, 2 * weights + 4 * channels, 8).us;
     // BN materializes an extra, unnormalized activation. After folding only
     // the prepared filter and its bias stay resident across steady-state calls.
-    original.peak_bytes = elements * target.element_bytes;
-    folded.retained_bytes = (weights + channels) * target.element_bytes;
+    original.peak_bytes = elements * layout.activations;
+    folded.retained_bytes = (weights + channels) * layout.weights;
     folded.peak_bytes = folded.retained_bytes;
     return Estimate{original, folded};
 }

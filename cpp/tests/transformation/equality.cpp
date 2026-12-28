@@ -44,6 +44,14 @@ main() {
     assert(result.candidate.kernels == 1);
     assert(result.selected.values[3].constant);
     assert(result.selected.values[result.selected.root].term.algorithm == "mla_weight_absorption");
+    eq::SearchPolicy packed = policy;
+    auto& cost = packed.costs.at("matmul");
+    cost.inputs.emplace_back("rhs_item");
+    cost.traffic = eq::Formula("rhs_item", cost.inputs, std::vector<Instruction>{{"load", 3}});
+    const eq::Discovery mixed = eq::discover(chain, packed, target, budget, true, 200, 0.75);
+    assert(mixed.baseline.traffic == 1.5);
+    assert(mixed.candidate.traffic == 0.75);
+
     const eq::Discovery training = eq::discover(chain, policy, target, budget, false, 200);
     assert(training.candidate.work == 2 * 256 * 16 * 16);
     assert(training.candidate.kernels == 2);

@@ -23,3 +23,17 @@ host launch overhead. Use `top_gpu_kernels` to pick a target.
   `--target-kernel`. Supply both model and input or omit both.
 - `proofline gap --scorecard --json` shows bundled validation results.
   Use `proofline skill calibrate` to measure this machine.
+
+## Reconcile a saved workload
+
+With the control report from `proofline skill bench`:
+
+```sh
+proofline gap --from ir model.json --entry Projection --input x=256,128:fp32 \
+  --constraints gpu.json --dtype fp32 --benchmark control.json --side baseline --json
+```
+
+Use `--side candidate` with the candidate image or `--from-trace FILE`
+instead of the benchmark for a profiler trace. Check the evidence scope:
+retargeting changes the prediction, never the observed elapsed time.
+A CPU run compared with an H100 model is a cross-device comparison.

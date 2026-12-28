@@ -31,10 +31,11 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from fractions import Fraction
-from typing import TYPE_CHECKING, Any
+from functools import wraps
+from typing import TYPE_CHECKING, Any, Concatenate, ParamSpec, Protocol, TypeVar
 
 if TYPE_CHECKING:
-    from z3 import ArithRef, BoolRef
+    from z3 import BoolRef
 
 try:
     import sympy as sp
@@ -46,13 +47,17 @@ try:
 except ImportError:  # pragma: no cover - optional [formal] dependency
     z3 = None  # type: ignore[assignment]
 
-from proofline.compiler.canonical import canonicalize_dag, evaluate_canonical_bounds
+from proofline._native.constraints import ConstraintIR
+from proofline.compiler.canonical_passes import (
+    canonicalize_dag,
+    evaluate_canonical_bounds,
+)
 from proofline.compiler.graph_rewrites import (
     RewriteGroup,
     enumerate_equivalence_candidates,
 )
-from proofline.graph.autodiff_bounds import ComputeDAG, evaluate_dag_bounds
-from proofline.graph.ir import OpNode
+from proofline.graph.bounds import evaluate_dag_bounds
+from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.l1_contracts import (
     EquivalenceContract,
     L1Certificate,
@@ -66,15 +71,15 @@ from proofline.graph.l1_contracts import (
     exact_ad_critical_path_ps,
     floor_int,
     heterogeneous_pigeonhole_wave_work,
-    rat_ceil_int,
     rat_floor_int,
     resolve_node_precision,
 )
+from proofline.graph.l1_contracts import rat_ceil_int as rat_ceil_int
 from proofline.graph.lean_utils import find_lean_bin as _find_lean_bin  # noqa: F401 (legacy import)
 from proofline.graph.lean_utils import safe_lean_ident as _safe_ident
 from proofline.graph.lean_utils import write_and_verify_lean
 from proofline.graph.phase import Phase
-from proofline.graph.storage import StorageLayout, storage_layout
+from proofline.graph.storage import StorageLayout, dag_layout
 from proofline.graph.trace import require_complete_dag
 from proofline.hardware.devices import GPU, _dtype_key, dtype_bytes
 from proofline.hardware.memory_tier import (
@@ -94,6 +99,35 @@ _PS_PER_S = 10**12
 _NS_PER_S = 10**9
 _PS_PER_US = 10**6
 _PS_PER_NS = 10**3
+
+
+_Options = ParamSpec("_Options")
+_Result = TypeVar("_Result", covariant=True)
+
+
+class _CertificateQuery(Protocol[_Options, _Result]):
+    def __call__(
+        self, dag: ComputeDAG, device: GPU | ConstraintIR, *args: _Options.args, **kwargs: _Options.kwargs
+    ) -> _Result: ...
+
+
+def _on_target(
+    query: Callable[Concatenate[ComputeDAG, GPU, _Options], _Result],
+) -> _CertificateQuery[_Options, _Result]:
+    """Bind the physical vocabulary for the complete proof, including nested emissions."""
+    @wraps(query)
+    def run(
+        dag: ComputeDAG, device: GPU | ConstraintIR, *args: _Options.args, **kwargs: _Options.kwargs
+    ) -> _Result:
+        from proofline.host.ir import physical
+
+        if isinstance(device, (GPU, ConstraintIR)):
+            with physical(device) as target:
+                return query(dag, target.gpu, *args, **kwargs)
+        # Custom proof adapters carry their own rates and tier measurements.
+        return query(dag, device, *args, **kwargs)
+
+    return run
 
 
 def _require_z3() -> None:
@@ -157,7 +191,7 @@ def _dag_storage_layout(dag: ComputeDAG) -> StorageLayout | None:
     dtype_key = dag.notes.get("dtype_key")
     if width is None or not dtype_key:
         return None
-    return storage_layout(dtype_key, dag.dtype, int(width))
+    return dag_layout(dag, dtype_key, dag.dtype, int(width))
 
 
 def _dag_boundary_bytes(dag: ComputeDAG, mode: Phase) -> dict[str, int]:
@@ -320,6 +354,13 @@ def _node_elem_bytes(
     layout: StorageLayout | None = None,
 ) -> tuple[float, float, float]:
     """Per-node (b_a, b_b, b_c) operand byte widths, honoring StorageLayout (fixes B11)."""
+    # The native semantic graph has already assigned each contraction port
+    # its physical width, including left-hand parameters and fractional bytes.
+    if "semantic_site" in node.attrs:
+        for keys in (("b_a", "b_b", "b_c"), ("b_q", "b_k", "b_o")):
+            if all(key in node.attrs for key in keys):
+                a, b, result = keys
+                return float(node.attrs[a]), float(node.attrs[b]), float(node.attrs[result])
     prec = resolve_node_precision(node, device, dag_dtype)
     default_b = float(max(1, int(math.ceil(dtype_bytes(prec.compute_dtype)))))
     in_el = prec.elem_bytes_in
@@ -609,6 +650,7 @@ def _extract_dominant_wall(
 # ---------------------------------------------------------------------------
 
 
+@_on_target
 def prove_unconditional_l1_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -1164,6 +1206,7 @@ def _stage_cta_wave_spec(
     }
 
 
+@_on_target
 def prove_schedule_l1_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -1464,6 +1507,7 @@ def prove_schedule_l1_z3(
 # ---------------------------------------------------------------------------
 
 
+@_on_target
 def prove_equivalence_l1_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -1574,7 +1618,7 @@ def prove_equivalence_l1_z3(
         if opt.check() != z3.sat:
             raise RuntimeError("Z3 Optimize failed on decode trajectory equivalence")
         model = opt.model()
-        t_star_frac = model[T_opt].as_fraction()
+        trajectory_time = model[T_opt].as_fraction()
         chosen_idx = next(
             (i for i, bv in enumerate(bvars_opt) if z3.is_true(model.evaluate(bv, model_completion=True))),
             0,
@@ -1584,7 +1628,7 @@ def prove_equivalence_l1_z3(
         ref_frac = (
             Fraction(float(target_us)).limit_denominator(10**12) * _PS_PER_US
             if target_us is not None
-            else t_star_frac
+            else trajectory_time
         )
         ref_solver = z3.Solver()
         ref_solver.set(unsat_core=True)
@@ -1629,7 +1673,7 @@ def prove_equivalence_l1_z3(
                                 max(
                                     0.0,
                                     max(tg.baseline.W_flops / f_tc, tg.baseline.Q_bytes / main_bw) * 1e6
-                                    - float(t_star_frac) / _PS_PER_US,
+                                    - float(trajectory_time) / _PS_PER_US,
                                 ),
                                 4,
                             ),
@@ -1637,7 +1681,7 @@ def prove_equivalence_l1_z3(
                                 max(
                                     0.0,
                                     max(tg.baseline.W_flops / f_tc, tg.baseline.Q_bytes / main_bw) * 1e6
-                                    - float(t_star_frac) / _PS_PER_US,
+                                    - float(trajectory_time) / _PS_PER_US,
                                 ),
                                 4,
                             ),
@@ -1707,9 +1751,6 @@ def prove_equivalence_l1_z3(
 
     bnds = _dag_boundary_bytes(fused, mode)
     is_train = mode is not Phase.FORWARD
-    sum_group_base_params = sum(floor_int(g.baseline.param_bytes) for g in dag_groups)
-    # Handle weight-shared parameter deduplication cleanly
-    unclaimed_param_base = max(0, bnds["param_bytes"] - sum_group_base_params)
 
     # Precompute unclaimed per-tier HK bytes
     unclaimed_hk_by_tier: list[int] = []
@@ -2105,6 +2146,7 @@ def prove_equivalence_l1_z3(
 # ---------------------------------------------------------------------------
 
 
+@_on_target
 def prove_lower_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2275,6 +2317,7 @@ def prove_lower_bound_z3(
     }
 
 
+@_on_target
 def prove_microarch_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2364,6 +2407,7 @@ def prove_microarch_bound_z3(
     }
 
 
+@_on_target
 def prove_rewrite_family_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2416,6 +2460,7 @@ def prove_rewrite_family_z3(
     }
 
 
+@_on_target
 def prove_canonical_bound_z3(
     dag: ComputeDAG,
     device: GPU,
@@ -2664,6 +2709,7 @@ def _lean_fn_cases(name: str, values: Sequence[int]) -> str:
     return "\n".join(lines)
 
 
+@_on_target
 def emit_unconditional_l1_lean4(
     dag: ComputeDAG,
     device: GPU,
@@ -2895,6 +2941,7 @@ end {ns}
     }
 
 
+@_on_target
 def emit_schedule_l1_lean4(
     dag: ComputeDAG,
     device: GPU,
@@ -3174,6 +3221,7 @@ end {ns}
     return lean_code, t_floor_ns, t_star_ns
 
 
+@_on_target
 def emit_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,
@@ -3254,6 +3302,7 @@ def emit_lean4_certificate(
     }
 
 
+@_on_target
 def emit_rewrite_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,
@@ -3311,6 +3360,7 @@ def emit_rewrite_lean4_certificate(
     }
 
 
+@_on_target
 def emit_canonical_lean4_certificate(
     dag: ComputeDAG,
     device: GPU,

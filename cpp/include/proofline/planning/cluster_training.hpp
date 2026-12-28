@@ -93,9 +93,28 @@ struct ClusterTraining {
         const TrainingChanges& changes
     ) const;
 
+    // Keep the published study layout and entry points for uniform-width
+    // callers. The correction is the extra unsharded table storage in bytes.
+    [[nodiscard]] std::pair<TrainingEstimate, std::vector<TrainingImpact>> analyze_projected(
+        fleet::Layout layout,
+        const std::optional<TrainingChanges>& changes,
+        double vocabulary_delta
+    ) const;
+    [[nodiscard]] TrainingRanking recommend_projected(
+        const TrainingSearch& search,
+        std::size_t limit,
+        const TrainingChanges& changes,
+        double vocabulary_delta
+    ) const;
+
 private:
-    [[nodiscard]] std::vector<TrainingImpact>
-    compare_changes(const TrainingEstimate& baseline, const TrainingChanges& changes) const;
+    [[nodiscard]] TrainingEstimate
+    evaluate_layout(fleet::Layout layout, double vocabulary_delta) const;
+    [[nodiscard]] std::vector<TrainingImpact> compare_changes(
+        const TrainingEstimate& baseline,
+        const TrainingChanges& changes,
+        double vocabulary_delta
+    ) const;
     [[nodiscard]] fleet::Recovery checkpoint() const;
     [[nodiscard]] TrainingEstimate estimate(const fleet::Layout&, const fleet::Step&) const;
 };

@@ -9,6 +9,7 @@ from dataclasses import dataclass, fields
 from typing import TYPE_CHECKING, Any
 
 from proofline.config import Catalog, catalog, settings
+from proofline.hardware.formats import _dtype_key, _token
 from proofline.hardware.memory_tier import MemoryTier
 
 if TYPE_CHECKING:
@@ -191,7 +192,7 @@ def format_rates(
     for name, value in values.items() if isinstance(values, Mapping) else values:
         if not isinstance(name, str) or not name.strip():
             raise ValueError("format_rates keys must be format names")
-        key: str = name.strip().lower()
+        key: str = _token(name)
         if key in rates:
             raise ValueError(f"duplicate format_rates key: {key!r}")
         rates[key] = _number(value, f"format_rates.{key}", positive=True)
@@ -387,8 +388,12 @@ def decode_l2_calibration(raw: Any, *, label: str = "l2_calibration") -> dict[st
 _REQUIRED = frozenset({"F", "BW", "t", "tau_eager", "tau_graph"})
 _BOOLEAN = frozenset({"unified_memory", "supports_bf16", "supports_fp8", "supports_fp4"})
 _INTEGER = frozenset({"sm_count", "cluster_max_sms", "mxu_dim"})
+# The calibration tool can measure these independently of the primary F.
+# Lower their original spelling to the same override table as TOML.
+_FORMAT_PROBES: tuple[str, ...] = ("bf16", "fp16", "fp16_accum", "fp64")
 _META = frozenset(
     {
+        *("F_" + name for name in _FORMAT_PROBES),
         "device_name",
         "device",
         "backend",
@@ -490,6 +495,17 @@ def _decode(key: str, row: Mapping[str, Any], *, measured: bool) -> GPU:
         unit in ("decimal_gb", "gb_1e9") or (not unit and row.get("vram_detected") is True)
     ):
         values["vram_gb"] = round(values["vram_gb"] * 1e9 / 1024**3, 2)
+    if any(row.get("F_" + name) is not None for name in _FORMAT_PROBES):
+        rates: dict[str, float] = dict(format_rates(values.get("format_rates", ())))
+        explicit: set[str] = {_dtype_key(key) for key in rates}
+        for precision in _FORMAT_PROBES:
+            channel: str = "F_" + precision
+            if row.get(channel) is not None and precision not in explicit:
+                # Older calibration files use zero to denote an unavailable probe.
+                value = _number(row[channel], channel)
+                if value > 0:
+                    rates[precision] = value
+        values["format_rates"] = rates
     device: GPU = GPU(**values)
     # This provenance describes the enclosing declaration. A replaced dataclass
     # is a user-supplied scenario and intentionally starts with a fresh origin.
@@ -543,3 +559,37 @@ def decode_profile(
     """Load a measurement or overlay it on a named device without mutating its catalog."""
     gpu, offset, costs, _, _ = decode_profile_extended(raw, source=source)
     return gpu, offset, costs
+
+
+def split_device_readings(
+    raw: dict[str, object],
+) -> tuple[GPU | None, dict[str, object]]:
+    """Separate an identified device from a mixed source-deployment profile.
+
+    Partial rate tables are local quotes. A calibration with an architecture
+    and complete device readings, or a named parent, also supplies hardware
+    limits. Consume its raw channels once, before applying query overrides.
+    """
+    if not raw.get("extends") and not (
+        raw.get("arch")
+        and raw.get("F") is not None
+        and raw.get("BW") is not None
+        and (raw.get("t") is not None or raw.get("tau_eager") is not None)
+    ):
+        return None, raw
+
+    from proofline.hardware.devices import GPU
+
+    fields_on_device: set[str] = {field.name for field in fields(GPU)}
+    fields_on_device.update(_META)
+    fields_on_device.add("extends")
+    readings: dict[str, object] = {
+        key: value for key, value in raw.items() if key in fields_on_device
+    }
+    device: GPU = decode_profile(readings, source="--profile")[0]
+    # Legacy source profiles also use these fields as placement hints
+    # and a host submission cost. Keep those query semantics.
+    fields_on_device.difference_update(("device", "backend", "tau_eager"))
+    return device, {
+        key: value for key, value in raw.items() if key not in fields_on_device
+    }

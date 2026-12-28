@@ -6,7 +6,7 @@ from typing import Any
 
 from proofline._native import primals as native
 from proofline.compiler.fusion.roles import _IMPURE_OPS, _RESAMPLE_UP_NAMES
-from proofline.graph.autodiff_bounds import OpNode
+from proofline.graph.ir import OpNode
 
 
 def _op_needs_input_for_dw(nd: OpNode) -> bool:

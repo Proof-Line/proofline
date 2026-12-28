@@ -46,6 +46,7 @@ struct RowSchedule {
 
     struct Projection {
         Size rows_per_panel, input, output, batches;
+        double rhs_bytes;
     };
 
     struct Map {

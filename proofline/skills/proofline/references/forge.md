@@ -21,7 +21,13 @@ fresh directory:
 proofline forge scaffold gemm --m 2048 --n 32 --k 32 --gpu h100 --dtype bf16 --backend triton --out proj.py --json
 ```
 
-Inspect `static_audit`, `schedule_summary` and `falsification_checklist`.
+To reuse a [compiled physical environment](constraints.md), replace
+`--gpu h100` with `--constraints build/target.json`. Inspect `status` and
+`constraint_revision`. An `unplaced` result includes rejection counts;
+`code` and `launch_plan` are null. With `--out` the command leaves the
+destination untouched and exits 1. A report-only query exits 0.
+
+For a scheduled result inspect `static_audit`, `schedule_summary` and `falsification_checklist`.
 Parsing the generated source and estimating shared memory establish only
 static properties. Compile it with the target backend, compare outputs
 against a trusted reference including boundary shapes, then benchmark
@@ -30,3 +36,16 @@ multiple measured candidates.
 
 Choose `forge fx-codegen` for a traceable PyTorch graph; for editable
 model source preserving Python branches, read `proofline skill compile`.
+
+## Derive a scaffold from the program
+
+Use the projection in `proofline skill paired`:
+
+```sh
+proofline forge scaffold gemm --ir model.json --entry Projection --input x=256,128:bf16 \
+  --region 0 --constraints gpu.json --dtype bf16 --backend triton --json
+```
+
+`forge launch` and `forge iterate` accept `--ir` to price the chain from
+its sites. `forge fx-codegen --from ir FILE` instead lowers a whole
+tensor entry. Keep generated estimates separate from benchmark evidence.

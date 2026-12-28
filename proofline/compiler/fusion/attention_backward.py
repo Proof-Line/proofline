@@ -49,7 +49,7 @@ def _solve_flash_attention_backward_contracts(
 
     Returns `(bwd_dicts, internal_edges, raw_work_by_kid, operand_producers)`.
     """
-    from proofline.evidence.ptx_verify import _CANON_DTYPE
+    from proofline.evidence._fp_bounds import _CANON_DTYPE
 
     kid_f = fkc.kernel_id
     prep_id = f"B_{kid_f}_prep"

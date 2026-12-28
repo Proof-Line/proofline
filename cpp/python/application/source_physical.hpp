@@ -4,6 +4,15 @@
 
 namespace proofline::bindings::source {
 
+[[nodiscard]] inline std::span<const kernels::LaunchBucket>
+launch_buckets(const transformation::graph_fusion::Launch& launch) {
+    const auto& kernel = launch.kernel;
+    if (kernel.implementation != transformation::graph_fusion::Implementation::Generated)
+        return {};
+    const auto& program = kernel.program;
+    return program.matrix.stages ? program.matrix.buckets : program.vector_buckets;
+}
+
 [[nodiscard]] py::dict cost(const transformation::machine::Cost&);
 [[nodiscard]] py::dict decision(const transformation::machine::Decision&);
 [[nodiscard]] py::dict computations(const semantics::Computation&);

@@ -5,6 +5,22 @@ fusion blueprints and persistent kernels. It preserves the distinction between
 a whole-model cost, a locally solved kernel and independently measured hardware
 evidence. The proof of a schedule applies to its stated search domain.
 
+## Optimize a saved workload
+
+Use the [paired compiler workflow](compiler.md#compile-two-saved-images)
+with `optimize --from ir`. The top level describes the analytical alternatives;
+`source_plan` carries the linked program, source decisions and requested
+artifacts. `--backward` sets the joint training scope. `--mem-budget-mb` and
+`--memory-budget` then bind one limit across the backward and source planners.
+
+To compare a measured baseline, supply `--bench-report pair.json` or MCP
+`bench_report` with the inline paired benchmark. Inspect
+`external_evidence.paired_benchmark_validation`: an observation from another
+machine keeps its measured duration and `cross_device` status. Changing the
+entry, shapes or invocation axes invalidates the association. Forward-only
+measurements support forward claims, independently of training/evaluation
+mode. A paired benchmark never overwrites the modeled stage times.
+
 ## Select or override a policy
 
 The [pipeline catalog](../proofline/config/data/pipeline.json) is a set of named
@@ -68,10 +84,13 @@ The explicit `overlap_efficiency` keyword on
   gguf_kv_dtype="q4_0")` uses the same GGML block layout as the generation
   report. The advisor supplies this value automatically. Direct callers
   omitting the keyword retain their quantization profile's cache choice.
-* The raw trace supplies both stage metering and dependency data. A separate
-  canonical trace supplies algebraic alternatives. An incomplete path remains
-  diagnostic data; it cannot enter ranking. Diagnostic and optimizer entry
-  points avoid replaying the raw path to obtain a second copy of its costs.
+* A live module is observed once. [OptimizationInput](../proofline/compiler/optimization_input.py)
+  keeps that semantic path separate from its optional runtime attachment.
+  Stage metering, canonical rewrites, schedules, the fusion blueprint and
+  [AutoLoop](experiments.md) all project the same program on a pinned target.
+  The live object supplies structural benchmark identity and cache versions;
+  a saved image supplies its semantic and binding revisions. A partial path
+  remains diagnostic data and cannot enter ranking.
 * [Kernel signature planning](../cpp/include/proofline/kernels/schedule_signatures.hpp)
   owns eligibility, grouping, epilogues and coverage. The K adapter captures the
   operation facts and work ledger in one pass, calls the configured solver for

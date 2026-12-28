@@ -63,6 +63,20 @@ main() {
     assert(
         covered.attempted_shapes == 1 && covered.feasible_shapes == 1 && covered.work_percent == 60.
     );
+    std::vector<Specialization> layouts(facts.size());
+    layouts[9].bottom_right = true;
+    layouts[4].operand_bytes = {2., 0.75, 2.};
+    for (const int index : {8, 9})
+        std::get<AttentionFacts>(facts[index].operation).causal = true;
+    const auto square = prepare(region, facts, {3, 2, 1}, layouts);
+    assert(square.attention.size() == 1 && square.gemms.size() == 3);
+    for (const int index : {8, 9})
+        std::get<AttentionFacts>(facts[index].operation).dimensions[4] = 128;
+    const Batch aligned = prepare(region, facts, {2, 2, 1}, layouts);
+    assert(aligned.attention.size() == 2);
+    assert(
+        aligned.attention[0].instances.front() == 15 && aligned.attention[1].instances.front() == 16
+    );
     facts[0].work.reset();
     std::get<Convolution>(facts[6].operation).depthwise = true;
     std::get<AttentionFacts>(facts[8].operation).masked = true;

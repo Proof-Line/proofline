@@ -2,6 +2,7 @@
 #include <array>
 #include <cassert>
 #include <stdexcept>
+#include <utility>
 
 int
 main() {
@@ -31,6 +32,34 @@ main() {
     const BudgetAllocation& fallback = expensive.allocations().front();
     assert(fallback.assignment == Assignment({1, 0}));
     assert(fallback.latency_us == 20 && fallback.cast_us == 0);
+
+    // Two independent output heads do not cast into one another. Charging
+    // that fictitious edge would incorrectly switch to a uniform plan.
+    const std::array<PrecisionEdge, 0> independent{};
+    const PrecisionSession branches(layers, 2, budgets, {100, 4e7, 1, false, false}, independent);
+    assert(branches.allocations().front().latency_us == 12);
+    const std::array fanout{PrecisionEdge{0, 1, 25}, PrecisionEdge{0, 1, 25}};
+    const PrecisionSession shared(layers, 2, budgets, {100, 4e8, 1, false, false}, fanout);
+    assert(shared.allocations().front().cast_us == .5);
+
+    // The original by-value session still accepts synchronous borrowed
+    // edges only. Retained edges live through moves and every host trial.
+    try {
+        PrecisionSession borrowed(layers, 2, budgets, {100, 4e8, 1, true, true}, fanout);
+        assert(false);
+    } catch (const std::invalid_argument&) {}
+    LinkedPrecisionSession initial(
+        layers,
+        2,
+        budgets,
+        {100, 4e8, 1, true, true},
+        std::vector<PrecisionEdge>(fanout.begin(), fanout.end())
+    );
+    LinkedPrecisionSession measured = std::move(initial);
+    measured.observe(0, 0.);
+    measured.observe(1, std::nullopt);
+    measured.observe(2, 0.1);
+    assert(measured.allocations().front().cast_us == .5);
 
     PrecisionSession checked(layers, 2, budgets, {100, 4e8, 1, true, true});
     assert(checked.pending()->assignment == Assignment({1, 0}));

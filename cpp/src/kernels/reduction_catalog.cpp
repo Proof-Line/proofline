@@ -1,3 +1,4 @@
+#include <proofline/kernels/codegen.hpp>
 #include <proofline/kernels/kernel_catalog.hpp>
 #include <proofline/kernels/reduction_catalog.hpp>
 
@@ -36,24 +37,65 @@ lookup(std::string_view name) {
 }
 } // namespace
 
+const ReductionPolicy&
+builtin_reduction_policy() {
+    static const ReductionPolicy policy = default_policy();
+    return policy;
+}
+
 ReductionRequest
 builtin_reduction(
     const resources::ResourceProfile& target,
     std::string_view operation,
     std::string_view dtype
 ) {
-    const KernelTarget hardware = builtin_kernel_target(target, dtype);
-    if (hardware.element_bytes < 1.)
+    return builtin_reduction(resources::ConstraintIR(target), operation, dtype);
+}
+
+ReductionRequest
+builtin_reduction(
+    const resources::ConstraintIR& constraints,
+    std::string_view operation,
+    std::string_view dtype
+) {
+    return builtin_reduction(constraints, operation, dtype, nongemm::AxisPolicy::Catalog);
+}
+
+ReductionRequest
+builtin_reduction(
+    const resources::ResourceProfile& target,
+    std::string_view operation,
+    std::string_view dtype,
+    nongemm::AxisPolicy policy
+) {
+    return builtin_reduction(resources::ConstraintIR(target), operation, dtype, policy);
+}
+
+ReductionRequest
+builtin_reduction(
+    const resources::ConstraintIR& constraints,
+    std::string_view operation,
+    std::string_view dtype,
+    nongemm::AxisPolicy policy
+) {
+    const KernelTarget hardware = builtin_kernel_target(constraints, dtype);
+    const nongemm::Count pointer_bytes = emitted_element_bytes(
+        constraints.canonical_format(dtype.empty() ? builtin_kernel_dtype() : dtype)
+    );
+    if (hardware.element_bytes < 1. && !pointer_bytes)
         throw std::invalid_argument("Sub-byte packed reduction dtype is not supported directly");
     return {
         hardware.element_bytes,
         hardware.machine,
         hardware.limits,
-        target.cache_capacity(),
+        constraints.profile().cache_capacity(),
         std::min(default_limit, hardware.limits.max_registers_per_thread),
         default_top_k,
         lookup(operation.empty() ? default_operation : operation),
-        default_policy()
+        policy == nongemm::AxisPolicy::Legacy ? legacy_policy() : builtin_reduction_policy(),
+        RowLowering::any,
+        pointer_bytes,
+        constraints.profile().usable_vram_bytes()
     };
 }
 
@@ -65,6 +107,17 @@ schedule_reduction(
     std::string_view operation,
     std::string_view dtype
 ) {
-    return schedule_reduction(builtin_reduction(target, operation, dtype), rows, width);
+    return schedule_reduction(resources::ConstraintIR(target), rows, width, operation, dtype);
+}
+
+ReductionPlan
+schedule_reduction(
+    const resources::ConstraintIR& constraints,
+    nongemm::Count rows,
+    nongemm::Count width,
+    std::string_view operation,
+    std::string_view dtype
+) {
+    return schedule_reduction(builtin_reduction(constraints, operation, dtype), rows, width);
 }
 } // namespace proofline::kernels

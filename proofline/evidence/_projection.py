@@ -29,11 +29,14 @@ class _Event(Struct, frozen=True, gc=False):
 
 class _Document(Struct, frozen=True, gc=False):
     traceEvents: list[_Event]
+    proofline: Any = None
 
 
-def project(data: bytes) -> Iterator[EventFields]:
+def project(data: bytes, metadata: dict[str, Any] | None = None) -> Iterator[EventFields]:
     # Decode eagerly so a shape mismatch can fall back before yielding any events.
     decoded: _Document | list[_Event] = json.decode(data, type=_Document | list[_Event])
+    if metadata is not None and isinstance(decoded, _Document) and decoded.proofline is not None:
+        metadata["proofline"] = decoded.proofline
     events: list[_Event] = (
         decoded.traceEvents if isinstance(decoded, _Document) else decoded
     )

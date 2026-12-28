@@ -2,21 +2,19 @@
 
 from __future__ import annotations
 
+import sys
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, get_args
 
-from proofline._native import moe_search, nongemm, occupancy
+from proofline._native import codegen, moe_search, nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
 from proofline.hardware.arch_specs import (
     ArchCapability,
-    _occupancy_limits,
     get_arch_capability,
 )
-from proofline.hardware.devices import (
-    GPU,
-    _dtype_key,
-    dtype_bytes,
-)
+from proofline.hardware.constraints import ConstraintIR, _host_device
+from proofline.hardware.devices import GPU
+from proofline.host.operators import Experts, activation_bytes, activation_spelling
 from proofline.scheduling.defaults import INHERIT, Default, ScheduleDefaults
 from proofline.scheduling.expert_routing import (
     _build_routing_counts,
@@ -29,8 +27,10 @@ from proofline.scheduling.non_gemm_common import (
     _safe_float,
     _safe_int_ratio,
     _validate_device_numbers,
+    schedule_target,
 )
-from proofline.scheduling.nongemm_policy import MoE, resolve_policy
+from proofline.scheduling.nongemm_policy import MoE, explicit, resolve_policy
+from proofline.scheduling.policies import DotBackend
 
 
 def solve_moe_grouped_gemm_schedule(
@@ -46,12 +46,15 @@ def solve_moe_grouped_gemm_schedule(
     policy: str | Default = INHERIT,
     dtype: Any = None,
     weight_dtype: Any | None | Default = INHERIT,
-    device: GPU | str | None = None,
+    device: GPU | ConstraintIR | str | None = None,
     top_k: int | Default = INHERIT,
     max_regs_per_thread: int | Default = INHERIT,
     target_name: str = "moe_grouped_gemm",
+    backend: DotBackend = "model",
 ) -> dict[str, Any]:
     """Compare persistent grouped GEMM, padded batched GEMM, and per-expert loop under unified per-stage timing."""
+    if backend not in get_args(DotBackend):
+        raise ValueError("MoE backend must be 'model' or 'triton'")
     defaults: ScheduleDefaults = ScheduleDefaults()
     if gated_mlp is INHERIT:
         gated_mlp = defaults.values["gated_mlp"]
@@ -78,58 +81,71 @@ def solve_moe_grouped_gemm_schedule(
     ):
         raise ValueError(f"skew_factor must be finite and >= 1.0, got {skew_factor!r}")
 
-    dev: GPU = defaults.device(device)
-    dk: str = _dtype_key(defaults.dtype(dtype))
-    w_dk: str = _dtype_key(weight_dtype) if weight_dtype is not None else dk
-    _validate_device_numbers(dev, dk)
+    spelling: str = str(defaults.dtype(dtype))
+    ir: ConstraintIR = schedule_target(device, defaults, spelling)
+    workload: str = ir.canonical_format(spelling)
+    spelling = activation_spelling(ir, spelling)
+    if weight_dtype is None and ir.canonical_format(spelling) != workload:
+        weight_dtype = workload
 
     counts, routing_source = _build_routing_counts(e_num, t_tok, tk_e, routing_counts, skew_factor)
     counts_t: tuple[int, ...] = tuple(counts)
     skew_out: int | float | None = skew_factor if routing_counts is None else None
-    return _solve_moe_grouped_gemm_schedule_impl(
+    report: dict[str, Any] = _solve_moe_grouped_gemm_schedule_impl(
         resolve_policy(defaults.policy("moe", policy), MoE),
-        e_num,
-        t_tok,
-        tk_e,
-        h_dim,
-        f_dim,
+        Experts(e_num, t_tok, tk_e, h_dim, f_dim, gated_b),
         counts_t,
         routing_source,
         skew_out,
-        gated_b,
-        dk,
-        w_dk,
-        dev,
+        spelling,
+        str(weight_dtype) if weight_dtype is not None else None,
+        ir,
         top_k_i,
         max_regs_i,
         tgt_str,
+        backend,
     )
+    # Equivalent constraint revisions may have distinct presentation names.
+    report["device"] = ir.profile.name
+    return report
 
 
 @_cached_plan
 def _solve_moe_grouped_gemm_schedule_impl(
     policy: MoE,
-    e_num: int,
-    t_tok: int,
-    tk_e: int,
-    h_dim: int,
-    f_dim: int,
+    shape: Experts,
     counts_t: tuple[int, ...],
     routing_source: str,
     skew_out: float | int | None,
-    gated_b: bool,
-    dk: str,
-    w_dk: str,
-    dev: GPU,
+    spelling: str,
+    weight_dtype: str | None,
+    ir: ConstraintIR,
     top_k_i: int,
     max_regs_i: int,
     tgt_str: str,
+    backend: DotBackend,
 ) -> dict[str, Any]:
+    e_num, t_tok, tk_e = shape.num_experts, shape.total_tokens, shape.top_k_experts
+    h_dim, f_dim, gated_b = shape.hidden_dim, shape.ffn_dim, shape.gated_mlp
+    dev: GPU = _host_device(ir)
     cap: ArchCapability = get_arch_capability(dev)
-    limits: occupancy.Limits = _occupancy_limits(dev)
-    b_act: float = _safe_float(dtype_bytes(dk), "b_act")
-    b_w: float = _safe_float(dtype_bytes(w_dk), "b_w")
+    limits: occupancy.Limits = ir.limits
+    dk: str = ir.canonical_format(spelling)
+    w_dk: str = ir.canonical_format(weight_dtype) if weight_dtype is not None else dk
+    b_act: float = _safe_float(activation_bytes(ir, dk), "b_act")
+    b_w: float = _safe_float(ir.profile.storage_bytes(w_dk), "b_w")
     n_sm, f_tc, _f_fp32, _f_sfu, bw, tau_g_s, l2_b = _validate_device_numbers(dev, dk)
+    pointer_bytes: int | None = None
+    restriction: str = ""
+    if backend == "triton":
+        if dk != w_dk:
+            raise ValueError("Triton grouped GEMM uses matching activation and weight dtypes")
+        pointer_bytes = moe_search.emitted_element_bytes(dk)
+        if not pointer_bytes:
+            raise ValueError(f"No direct Triton grouped GEMM pointer type for {dk}")
+        restriction = codegen.fx_target_restriction(
+            ir, dk, True, dk == "tf32", dk == "fp8" and ir.profile.vendor.lower() == "nvidia"
+        )
     counts: list[int] = list(counts_t)
     active_counts: list[int] = [c for c in counts if c > 0]
     e_active: int = len(active_counts)
@@ -154,11 +170,15 @@ def _solve_moe_grouped_gemm_schedule_impl(
     n_up: int = (2 * f_dim) if gated_b else f_dim
     n_down: int = h_dim
     machine: nongemm.Machine = nongemm.Machine(f_tc, _f_fp32, _f_sfu, bw, tau_g_s, n_sm)
-    bm_opts, bn_opts, bk_opts = policy.block_m, policy.block_n, policy.block_k
-    warp_opts: tuple[int, ...] = policy.warps
-    stage_opts: tuple[int, ...] = (
-        policy.async_stages if (cap.has_cp_async or cap.has_tma) else policy.sync_stages
-    )
+    async_copy: bool = cap.has_cp_async or cap.has_tma
+    axes: dict[str, tuple[int, ...]] = {
+        "block_m": explicit(policy.block_m),
+        "block_n": explicit(policy.block_n),
+        "block_k": explicit(policy.block_k),
+        "warps": explicit(policy.warps),
+        "stages": explicit(policy.async_stages if async_copy else policy.sync_stages),
+    }
+    instruction: dict[str, Any] = ir.instruction(spelling)
     resources: tuple[str, ...] = (
         "weight_and_act_hbm_bandwidth",
         "tensor_core_compute",
@@ -169,21 +189,26 @@ def _solve_moe_grouped_gemm_schedule_impl(
         moe_search.Search(
             machine,
             limits,
-            bm_opts,
-            bn_opts,
-            bk_opts,
-            warp_opts,
-            stage_opts,
-            min(policy.register_reserve, 512),
+            axes["block_m"],
+            axes["block_n"],
+            axes["block_k"],
+            axes["warps"],
+            axes["stages"],
+            # Every product needs at least one accumulator register. A
+            # reserve at the hardware ceiling already rules out every team.
+            min(policy.register_reserve, cap.max_regs_per_thread_hw),
             min(max_regs_i, cap.max_regs_per_thread_hw),
             b_act,
             b_w,
+            instruction["atom"][2],
+            async_copy,
+            0 if restriction else pointer_bytes,
         ),
         h_dim,
         f_dim,
         gated_b,
         counts_t,
-        min(top_k_i, 3 * len(bm_opts) * len(bn_opts)),
+        min(top_k_i, sys.maxsize),
     )
     names: tuple[str, ...] = ("persistent_grouped_gemm", "padded_batched_gemm", "per_expert_loop")
 
@@ -212,6 +237,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
             "total_tiles": rows * columns,
             "wave_efficiency": round(c.efficiency, 4),
             "padding_waste_pct": round(c.waste, 2),
+            "shared_bytes": c.smem_bytes,
             "staged_smem_kb": round(c.smem_bytes / 1024.0, 2),
             "smem_limit_per_cta_kb": round(cap.max_smem_per_cta_kb, 1),
             "est_regs_per_thread": c.registers,
@@ -251,7 +277,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
     else:
         uniform_waste_bm = None
 
-    mma_isa, _, _, _ = cap.mma_atom(dk)
+    mma_isa: str = instruction["instruction_family"]
     mixed_note: str = (
         f" (mixed {dk}/{w_dk} requires on-the-fly weight dequant)" if dk != w_dk else ""
     )
@@ -261,10 +287,31 @@ def _solve_moe_grouped_gemm_schedule_impl(
         else f"Use {mma_isa} with device-side pointer/stride descriptor array (no TMA on {cap.arch}){mixed_note}"
     )
 
+    if pointer_bytes:
+        isa_note = f"Persistent Triton tl.dot with {pointer_bytes}-byte dense pointers"
+    domain: dict[str, Any] = plan.domain
+    empty_reason: str = restriction
+    if not plan.feasible and not restriction:
+        if rej_hist:
+            empty_reason = ", ".join(f"{key}={value}" for key, value in rej_hist.items())
+        elif not domain["warps"]:
+            empty_reason = f"No eligible warp team within {domain['max_warps_per_cta']} warps/CTA."
+        elif not all(domain[axis] for axis in ("block_m", "block_n", "block_k")):
+            empty_reason = (
+                f"No eligible product panel within {domain['shared_bytes_per_cta']} B shared/CTA "
+                "at the requested tile and instruction grains."
+            )
+        else:
+            empty_reason = (
+                "No team can own the output and stage a K panel within "
+                f"{min(max_regs_i, cap.max_regs_per_thread_hw)} registers/thread "
+                f"({policy.register_reserve} reserved) and {domain['shared_bytes_per_cta']} B shared/CTA."
+            )
     report: dict[str, Any] = {
         "target": tgt_str,
         "op_family": "moe_grouped_gemm",
         "device": dev.name,
+        "constraint_revision": ir.revision(),
         "arch": cap.arch,
         "problem": {
             "num_experts": e_num,
@@ -310,6 +357,19 @@ def _solve_moe_grouped_gemm_schedule_impl(
             "model_lower_bound_us": round(t_lb_us, 3),
         },
         "pipeline_isa_note": isa_note,
+        "domain": {
+            **domain,
+            "empty_reason": empty_reason,
+            "backend": backend,
+            "operand_bytes": pointer_bytes or b_act,
+            "weight_operand_bytes": pointer_bytes or b_w,
+            "traffic_operand_bytes": b_act,
+            "traffic_weight_bytes": b_w,
+            "triton_unavailable_reason": restriction,
+            "derived": [key for key, values in axes.items() if not values],
+            "stages": list(axes["stages"]) if axes["stages"] else "derive",
+            "async_copy": async_copy,
+        },
         "n_candidates_evaluated": plan.attempted,
         "n_feasible": plan.feasible,
         "rejection_histogram": rej_hist,

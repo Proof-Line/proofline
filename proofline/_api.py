@@ -18,6 +18,17 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "validate_config",
         "effective_settings",
     ),
+    "host.ir": ("SemanticInput", "BoundTarget", "physical", "workload_revision"),
+    "host.interchange": ("compile_interchange_ir",),
+    "host.analysis": ("CheckResult", "Comparison", "check_model", "diff_models"),
+    "host.serving": ("ServingPlan",),
+    "host.planning": ("plan_model",),
+    "host.kernels": ("schedule_ir", "forge_ir"),
+    "compiler.semantic": ("compile_ir", "optimize_ir"),
+    "discovery.precision_ir": ("pareto_ir",),
+    "discovery.semantic": ("discover_ir",),
+    "evidence.semantic": ("analyze_gap",),
+    "experiments.semantic": ("benchmark_ir", "locate_error_ir"),
     "sdk": ("Engine", "CapturedProgram", "capture"),
     "export.api": (
         "SourceExport",
@@ -40,6 +51,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "graph.bounds": ("CompiledDAG", "compile_dag", "evaluate_dag_bounds"),
     "graph.analytical": ("dag_from_op",),
     "hardware.formats": ("NumericFormat", "FORMATS", "format_spec"),
+    "hardware.constraints": ("ConstraintIR", "compile_constraints", "load_constraints"),
     "hardware.calibrate": ("load_profile", "save_profile"),
     "evidence.timeline": ("attribute_from_profiler_trace",),
     "discovery.loop_ir": (
@@ -137,7 +149,9 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "optimize_fx_module",
         "trace_canonical_dag",
     ),
+    "fleet.system": ("SystemIR", "compile_system", "load_system", "load_environment", "read_environment"),
     "fleet.cluster_scale": (
+        "cluster_query",
         "CLUSTER_STORAGE_PRESETS",
         "CLUSTER_TOPOLOGY_PRESETS",
         "CLUSTER_RELIABILITY_PRESETS",
@@ -227,9 +241,9 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "parse_sass_dump",
         "reconcile_hardware_evidence",
     ),
-    "experiments.bench": (
+    "experiments.bench": ("benchmark_pair",),
+    "experiments.measurement.validation": (
         "attach_bench_to_plan",
-        "benchmark_pair",
         "format_bench_report",
         "validate_bench_report",
     ),
@@ -265,6 +279,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "classify_tensor_layout",
         "max_legal_vector_width",
     ),
+    "serving.ir": ("FitTarget", "compile_serving_ir", "prepare_serving_ir"),
     "serving.llm_moe": (
         "LLMConfig",
         "LLMQuantSpec",
@@ -294,7 +309,8 @@ EXPORTS: dict[str, tuple[str, ...]] = {
         "trace_dynamic_module_bounds",
     ),
     "compiler.megakernel": ("analyze_inter_kernel_boundaries",),
-    "graph.meter": (
+    "graph.meter": (),  # Preserve the historical pl.meter module shorthand.
+    "graph.queries": (
         "analyze",
         "compare_models",
         "print_compare",

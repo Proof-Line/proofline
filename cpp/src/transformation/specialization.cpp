@@ -1,4 +1,5 @@
 #include "proofline/transformation/specialization.hpp"
+#include "machine_tiles.hpp"
 #include "proofline/calibration.hpp"
 #include "proofline/resources/memory_tier.hpp"
 
@@ -10,6 +11,49 @@
 #include <utility>
 
 namespace proofline::transformation {
+
+std::optional<LaunchSample>
+Scenario::launch_sample(bool product) const {
+    return launch_sample(product, 1);
+}
+
+std::optional<LaunchSample>
+Scenario::launch_sample(bool product, std::size_t dynamic_axes) const {
+    // Keep the original shape as the dispatch key. Only the launch study
+    // flattens leading axes. Shapes outside the index ABI stay on reference.
+    if (shape.empty() || !(weight > 0.) || !std::isfinite(weight))
+        return {};
+    std::int64_t elements = 1;
+    for (const std::int64_t extent : shape) {
+        if (extent <= 0 || extent > kernels::Guard::max_elements / elements)
+            return {};
+        elements *= extent;
+    }
+    const std::size_t k = product || dynamic_axes == 1
+                              ? static_cast<std::size_t>(shape.back())
+                              : kernels::normalized_width(shape, dynamic_axes);
+    if (!k)
+        return {};
+    const auto m = static_cast<std::size_t>(elements) / k;
+    if (product && output_columns > kernels::Guard::max_elements / std::max(m, k))
+        return {};
+    return LaunchSample{m, product ? output_columns : 0, k, weight};
+}
+
+bool
+framework_covered(const kernels::KernelProgram& kernel) noexcept {
+    // Moving a cheap epilogue into a custom dot also replaces the matrix
+    // implementation. The framework owns the product even in that case.
+    using kernels::KernelFamily;
+    if (kernel.family == KernelFamily::Gemm)
+        return true;
+    if (kernel.family != KernelFamily::Pointwise)
+        return kernel.program.empty();
+    // A scalar argument occupies a slot but does not add an eager launch.
+    const auto operation = [](const auto& step) { return step.op != kernels::Op::Constant; };
+    return std::ranges::count_if(kernel.program, operation) <= 1;
+}
+
 namespace {
 
 void
@@ -57,8 +101,11 @@ select(
     std::span<const Scenario> scenarios,
     const DispatchPolicy& policy,
     double total_weight,
-    const resources::ResourceProfile* target
+    const resources::ResourceProfile* target,
+    const machine::Target* physical,
+    LiveProvider provider
 ) {
+    const bool paired_only = provider == LiveProvider::LibraryFirst;
     Portfolio plan{
         {},
         {},
@@ -115,6 +162,19 @@ select(
         Sample& sample = it->second;
         if (inserted)
             sample.guard = kernels::plan_kernel(kernel, row.shape);
+        const double weight = row.weight / total_weight;
+        sample.weight += weight;
+        // Different N can share a left-shape key. Charge the reference cost
+        // for an oversized product without excluding its admissible peers.
+        const bool fallback = is_gemm && row.output_columns && !row.launch_sample(true);
+        // A paired observation already prices both paths. It can replace
+        // the cold model only after the physical launch has been checked.
+        if (row.reference_us && (fallback || row.kernel_us)) {
+            sample.baseline += *row.reference_us * weight;
+            sample.candidate += (fallback ? *row.reference_us : *row.kernel_us) * weight;
+            continue;
+        }
+        sample.all_observed = false;
         double elements = 1.;
         for (const auto extent : row.shape)
             elements *= static_cast<double>(extent);
@@ -124,8 +184,13 @@ select(
         if (is_gemm) {
             const double k = static_cast<double>(row.shape.back());
             const double m = k > 0. ? elements / k : 0.;
-            const double n = k;
-            const double block = static_cast<double>(std::max(16, sample.guard.block));
+            // Legacy left-only workloads retain their square-weight estimate.
+            const double n = row.output_columns ? static_cast<double>(row.output_columns) : k;
+            const std::size_t edge =
+                static_cast<std::size_t>(std::max(is_triton ? 16 : 8, sample.guard.block));
+            const double block = static_cast<double>(edge);
+            const std::size_t columns = is_triton ? kernel.matrix.tile_n(edge) : edge;
+            const std::size_t panel = is_triton ? kernel.matrix.tile_k(edge) : edge;
             const double gemm_flops = 2. * m * n * k;
             const double gemm_bytes = (m * k + k * n + m * n) * elem_bytes;
             const double h_gemm = l2_hit_prob(gemm_bytes, l2_bytes);
@@ -160,8 +225,8 @@ select(
             }
             default_baseline = calibration::predict(cold_model, ref_prog).us;
 
-            // 2. Candidate: emitted fixed square-tile GEMM (emit_triton.cpp / emit_cuda.cpp):
-            //    accounts for wave quantization, tile arithmetic-intensity ratio (block/128),
+            // 2. Candidate: use the actual fitted output tile and reduction panel,
+            //    accounting for wave quantization, tile arithmetic-intensity ratio,
             //    issue efficiency, input_precision='ieee' / sm70-sm75 FP16 scalar fallback,
             //    uncoalesced transposed-B loads, active-SM L2 throttling, K-loop span, and
             //    eager Triton Python wrapper overhead.
@@ -176,15 +241,54 @@ select(
                         ? scalar_flops
                         : peak_flops;
                 const double rows = std::max(1.0, std::ceil(m / block));
-                const double cols = std::max(1.0, std::ceil(n / block));
+                const double cols = std::max(1.0, std::ceil(n / columns));
                 const double ctas = rows * cols;
                 const double waves = std::max(1.0, std::ceil(ctas / sms));
                 const double act_sm = std::clamp(ctas / sms, 1.0 / sms, 1.0);
-                const double k_steps = std::max(1.0, std::ceil(k / block));
-                const double padded_work = 2.0 * waves * sms * block * block * (k_steps * block);
+                const double k_steps = std::max(1.0, std::ceil(k / panel));
+                const double padded_work = 2.0 * waves * sms * block * columns * (k_steps * panel);
 
-                const double tile_ai = std::min(1.0, block / 128.0);
-                const double issue_eff = block <= 32.0 ? 0.78 : (block <= 64.0 ? 0.94 : 1.0);
+                const double intensity = 2. * block * columns / (block + columns);
+                const double tile_ai = std::min(1.0, intensity / 128.0);
+                double issue_eff = block <= 32.0 ? 0.78 : (block <= 64.0 ? 0.94 : 1.0);
+                machine::PanelTiming timing{k_steps / std::max(1., ctas / sms), 0.};
+                if (physical && sample.guard.supported && !fallback) {
+                    // Use the physical solver's actual allocation, warp issue
+                    // pressure and overlap in the cold K-tier comparison.
+                    const auto storage =
+                        is_triton ? machine::PanelStorage::triton(kernel.dtype)
+                                  : machine::PanelStorage::cuda(edge, kernel.transpose_b);
+                    const auto stages = is_triton ? kernel.matrix.pipeline_stages(false) : 1;
+                    const auto tile = machine::emitted_tile(
+                        *physical,
+                        edge,
+                        columns,
+                        panel,
+                        stages,
+                        sample.guard.warps,
+                        storage
+                    );
+                    if (!tile)
+                        throw std::logic_error("Fitted GEMM lost its launch allocation");
+                    issue_eff = tile->efficiency
+                                / machine::issue_factor(
+                                    physical->limits,
+                                    ctas / sms,
+                                    tile->resident,
+                                    tile->warps
+                                );
+                    const double panel_bytes =
+                        (m / rows + n / cols) * elem_bytes * std::min<double>(k, panel);
+                    timing = machine::panel_timing(
+                        *tile,
+                        k_steps,
+                        panel_bytes,
+                        physical->bandwidth * physical->dram_seconds / sms,
+                        ctas / sms,
+                        sms,
+                        l2_bw
+                    );
+                }
                 const double uncoal_pen =
                     (sm7x_fp16 && block <= 64.0) ? 4.0 : (k >= 128.0 ? 1.8 : 1.0);
 
@@ -200,7 +304,8 @@ select(
                 triton_step.tier_t_us[2] =
                     dram_sat + (gemm_bytes * (1.0 - h_gemm) / policy.bandwidth) * 1e6;
                 const double tau_eff_us = h_gemm * 0.090 + (1.0 - h_gemm) * 0.300;
-                triton_step.t_span_us = k_steps * tau_eff_us / std::max(1.0, ctas / sms);
+                triton_step.t_span_us = timing.span * tau_eff_us;
+                triton_step.t_reduction_us = timing.startup * 1e6;
                 triton_step.launches = 1.0;
                 triton_step.launch_base_us = policy.launch_us;
                 triton_step.triton_wrapper_us = triton_wrap_us;
@@ -221,19 +326,47 @@ select(
             default_baseline = calibration::predict(cold_model, ref_prog).us;
 
             calibration::ProgramDemand cand_prog;
+            if (physical && sample.guard.supported && sample.guard.max_width) {
+                // A fixed normalized suffix is one logical row. The launch
+                // block covers just a chunk when the row streams. Each scan
+                // recomputes its pointwise prefix, and only the final scan
+                // reads affine operands and writes the result.
+                const std::size_t width =
+                    kernel.normalized_shape.empty()
+                        ? kernels::normalized_width(row.shape, kernel.dynamic_axes)
+                        : *kernels::normalized_width(kernel.normalized_shape);
+                const kernels::RowResources demand = kernels::row_resources(
+                    is_triton ? kernels::Backend::Triton : kernels::Backend::Cuda,
+                    kernels::parse_family(kernel.family),
+                    width,
+                    sample.guard.block,
+                    sample.guard.warps
+                );
+                const double scans = static_cast<double>(demand.input_passes);
+                const double unique =
+                    elem_bytes
+                    * (elements * (1. + kernel.data_inputs) + width * kernel.affine_inputs);
+                const double requested = elem_bytes
+                                         * elements
+                                         * (1. + scans * kernel.data_inputs + kernel.affine_inputs);
+                const double hit = l2_hit_prob(unique, l2_bytes);
+                op_step.tier_t_us[1] = requested * 1e6 / l2_bw;
+                op_step.tier_t_us[2] = requested * (1. - hit) * 1e6 / policy.bandwidth;
+                if (scalar_flops > 0.)
+                    op_step.t_compute_us =
+                        elements * (base_steps + scans * epilogue_ops) * 1e6 / scalar_flops;
+            }
             op_step.triton_wrapper_us = triton_wrap_us;
             cand_prog.steps.push_back(op_step);
             default_candidate = calibration::predict(cold_model, cand_prog).us;
         }
 
-        const double weight = row.weight / total_weight;
         if ((!row.reference_us && !std::isfinite(default_baseline))
             || (!row.kernel_us && !std::isfinite(default_candidate)))
             throw std::invalid_argument("scenario cost exceeds representable range");
-        sample.weight += weight;
         sample.baseline += row.reference_us.value_or(default_baseline) * weight;
-        sample.candidate += row.kernel_us.value_or(default_candidate) * weight;
-        sample.all_observed &= (row.reference_us.has_value() && row.kernel_us.has_value());
+        sample.candidate +=
+            (fallback ? default_baseline : row.kernel_us.value_or(default_candidate)) * weight;
     }
     if (!samples.empty()) {
         // Marginal gains are additive for disjoint guards. Rank *net*
@@ -250,7 +383,9 @@ select(
             const double saving = sample.baseline - sample.candidate - setup;
             const double required_saving =
                 sample.all_observed ? 0.0 : (sample.baseline * cold_min_gain);
-            if (sample.guard.supported && saving > required_saving) {
+            if (sample.guard.supported
+                && (!paired_only || sample.all_observed)
+                && saving > required_saving) {
                 offers.push_back({&shape, &sample, saving});
             } else {
                 expected += sample.baseline;
@@ -288,28 +423,35 @@ select(
         }
         plan.expected_us = expected;
     }
+    // A tile that fits establishes launch feasibility. Replacing the
+    // matrix library also needs a cost comparison for this workload.
     if (samples.empty() && is_gemm) {
         plan.reason = epilogue_ops == 0
                           ? "bare GEMM without timings defers to incumbent cuBLAS"
                           : "unshaped GEMM without timings defers to incumbent cuBLAS";
         return plan;
     }
-    if (policy.dynamic && policy.max_variants)
+    // A measured dispatch key says nothing about an unseen shape. Keep
+    // ordinary generic buckets only for sites open to modeled generation.
+    if (!paired_only && policy.dynamic && policy.max_variants)
         plan.variants.push_back({{}, std::move(generic)});
     if (plan.variants.empty())
         plan.reason = policy.max_variants ? "static specialization requires example shapes"
                                           : "specialization budget is zero";
     return plan;
 }
-} // namespace
 
 std::vector<Portfolio>
-plan_specializations(
+portfolios(
     std::span<const kernels::KernelSpec> kernels,
     std::span<const Scenario> scenarios,
     const DispatchPolicy& policy,
-    const resources::ResourceProfile* target
+    const resources::ResourceProfile* target,
+    const machine::Target* physical,
+    std::span<const LiveProvider> providers = {}
 ) {
+    if (!providers.empty() && providers.size() != kernels.size())
+        throw std::invalid_argument("Expected one provider policy per kernel");
     if (!(std::isfinite(policy.bandwidth) && policy.bandwidth > 0))
         throw std::invalid_argument("bandwidth must be finite and positive");
     require_cost(policy.launch_us, "invalid launch_us");
@@ -336,7 +478,10 @@ plan_specializations(
     std::vector<Portfolio> result;
     result.reserve(kernels.size());
     for (const kernels::KernelSpec& kernel : kernels) {
-        Portfolio plan = select(kernel, scenarios, policy, total_weight, target);
+        const LiveProvider provider =
+            providers.empty() ? LiveProvider::Explicit : providers[result.size()];
+        Portfolio plan =
+            select(kernel, scenarios, policy, total_weight, target, physical, provider);
         if (target && !plan.variants.empty()) {
             // Precision and opcode family fix the ISA floor for every shape.
             plan.reason = kernels::target_restriction(*target, plan.variants.front().guard);
@@ -348,5 +493,38 @@ plan_specializations(
         result.push_back(std::move(plan));
     }
     return result;
+}
+} // namespace
+
+std::vector<Portfolio>
+plan_specializations(
+    std::span<const kernels::KernelSpec> kernels,
+    std::span<const Scenario> scenarios,
+    const DispatchPolicy& policy,
+    const resources::ResourceProfile* target
+) {
+    return portfolios(kernels, scenarios, policy, target, nullptr);
+}
+
+std::vector<Portfolio>
+plan_fitted_specializations(
+    std::span<const kernels::KernelSpec> kernels,
+    std::span<const Scenario> scenarios,
+    const DispatchPolicy& policy,
+    const machine::Target& target
+) {
+    return plan_live_specializations(kernels, scenarios, policy, target, {});
+}
+
+std::vector<Portfolio>
+plan_live_specializations(
+    std::span<const kernels::KernelSpec> kernels,
+    std::span<const Scenario> scenarios,
+    const DispatchPolicy& policy,
+    const machine::Target& target,
+    std::span<const LiveProvider> providers
+) {
+    const auto* profile = target.constraints ? &target.constraints->profile() : nullptr;
+    return portfolios(kernels, scenarios, policy, profile, &target, providers);
 }
 } // namespace proofline::transformation

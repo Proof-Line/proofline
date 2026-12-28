@@ -79,50 +79,6 @@ choose_product(const compiler::ProductTree& tree, const RewritePolicy& policy) {
     };
 }
 
-ProductChoice
-plan_chain(
-    std::span<const compiler::Edge> shapes,
-    std::span<const compiler::Edge> original_steps,
-    const RewritePolicy& policy
-) {
-    const std::size_t n = shapes.size();
-    if (n < 3 || original_steps.size() != n - 1)
-        return {{false, "a rewrite requires a complete product of three or more matrices"}};
-
-    struct Slot {
-        std::size_t start, end;
-        std::optional<std::size_t> producer;
-    };
-
-    std::vector<Slot> slots;
-    slots.reserve(n + original_steps.size());
-    for (std::size_t i = 0; i < n; ++i)
-        slots.push_back({i, i + 1, {}});
-    std::vector<compiler::Product> products;
-    products.reserve(original_steps.size());
-    for (const auto& [i, j] : original_steps) {
-        if (i >= slots.size() || j >= slots.size())
-            throw std::invalid_argument("product step uses a future slot");
-        const Slot left = slots[i], right = slots[j];
-        if (left.end != right.start || shapes[left.end - 1].second != shapes[right.start].first) {
-            return {{false, "product step must combine adjacent conformable matrices"}};
-        }
-        slots.push_back({left.start, right.end, products.size()});
-        products.push_back(
-            {shapes[left.start].first,
-             shapes[right.start].first,
-             shapes[right.end - 1].second,
-             1,
-             left.producer,
-             right.producer}
-        );
-    }
-    if (slots.back().start != 0 || slots.back().end != n)
-        throw std::invalid_argument("last product slot must cover every operand");
-    const auto trees = compiler::plan_products(products, policy.write_cost, policy.contraction);
-    return choose_product(trees.front(), policy);
-}
-
 std::vector<ChainVariant>
 plan_chains(
     std::span<const std::optional<Shape>> operands,

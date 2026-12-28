@@ -1,5 +1,6 @@
 #include "deployment_claims.hpp"
 #include "deployment_selection.hpp"
+#include "provider_policy.hpp"
 
 #include <algorithm>
 #include <unordered_map>
@@ -120,7 +121,7 @@ physical_overlap(
     return pairs;
 }
 
-enum class Priority { Structural, Library, Priced, Observed, Pinned };
+enum class Priority { Structural, Priced, Library, Observed, Pinned };
 
 Priority
 priority(const machine::Decision& decision, bool pressure) {
@@ -131,16 +132,17 @@ priority(const machine::Decision& decision, bool pressure) {
     // smaller footprint. The portfolio compares those complete peaks.
     if (pressure)
         return Priority::Structural;
-    if (!original.score_us) {
-        for (const auto& variant : decision.variants)
-            if (variant.legal && variant.prefers_library() && variant.structural_gain > 0.)
-                return Priority::Library;
-        return Priority::Structural;
+    if (machine::has_paired_times(decision.variants))
+        return Priority::Observed;
+    const machine::ProviderPolicy providers(decision.variants, false);
+    for (const auto& variant : std::span(decision.variants).subspan(1)) {
+        if (!variant.legal || !providers.preferred(variant))
+            continue;
+        if (variant.prefers_library() && (variant.score_us || variant.structural_gain > 0.))
+            return Priority::Library;
+        if (original.score_us && variant.score_us)
+            return Priority::Priced;
     }
-    for (const auto& variant : std::span(decision.variants).subspan(1))
-        if (variant.legal && variant.score_us)
-            return original.measured_us && variant.measured_us ? Priority::Observed
-                                                               : Priority::Priced;
     return Priority::Structural;
 }
 
@@ -171,7 +173,7 @@ semantic_exclusions(
     // A discarded wider cut must not keep reserving its other producers.
     // Resolve the strongest evidence first, independent of discovery order.
     for (Priority level :
-         {Priority::Pinned, Priority::Observed, Priority::Priced, Priority::Library})
+         {Priority::Pinned, Priority::Observed, Priority::Library, Priority::Priced})
         for (auto [a, b] : pairs) {
             if (priorities[a] < priorities[b])
                 std::swap(a, b);

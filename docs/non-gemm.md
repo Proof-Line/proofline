@@ -1,6 +1,242 @@
 # Non-GEMM scheduling
 
-The [editable catalog](../proofline/config/data/nongemm.json) defines the discrete search spaces and the cost assumptions. [Policy decoding](../proofline/scheduling/nongemm_policy.py) validates a family once in the current snapshot. The solver caches finished plans per snapshot, then returns detached reports. This matters when an application changes the architecture, row costs or bank model for an otherwise identical request.
+The scheduler combines a workload, a [physical environment](hardware.md)
+and an [editable policy](../proofline/config/data/nongemm.json).
+An axis set to `"derive"` is generated from that combination. An explicit
+list restricts just that axis; its order breaks exact ties. A full set
+of explicit axes replays a user-defined grid. The [decoder](../proofline/scheduling/nongemm_policy.py)
+validates each policy in its configuration snapshot. A saved environment
+freezes hardware facts independently of the search policy.
+
+```sh
+proofline constraints --gpu h100 -o build/target.json
+proofline schedule moe --constraints build/target.json --experts 4 --tokens 33 \
+  --top-k-experts 1 --routing-counts 17,0,16,0 --hidden 256 --ffn 512 --json
+proofline schedule moe --constraints build/target.json --experts 4 --tokens 33 \
+  --top-k-experts 1 --routing-counts 17,0,16,0 --hidden 256 --ffn 512 --policy moe_legacy --json
+```
+
+Compare `constraint_revision`, `domain`, `n_feasible` and `best_schedule`.
+The two runs use the same device. The first admits 8,436 launches across
+three strategies. Its winning 16×16×16 product uses one warp and one
+pipeline stage. Its two BF16 panels use 1 KiB.
+The second searches the archived 432 choices (414 feasible), where the
+first winning tile is 16×64×32 with four warps and two stages, using
+10 KiB. Both are launch-bound in this model. Hardware timing remains a
+separate question. Use `attention_legacy` or `reduction_legacy` for the
+other two archived domains.
+
+The analytical and emitted representations can have different physical
+demands. To ask about the direct pointer and ownership rules of the
+[Forge templates](forge.md), use the same target with:
+
+```sh
+proofline schedule attention --constraints build/target.json --backend triton --head-dim 96
+proofline schedule moe --constraints build/target.json --backend triton \
+  --experts 4 --tokens 33 --top-k-experts 1 --routing-counts 17,0,16,0 --hidden 256 --ffn 512
+proofline schedule reduction --constraints build/target.json --lowering triton \
+  --op rmsnorm --rows 4 --hidden 16384 --dtype bf16
+```
+
+The matching Python and MCP fields are `backend` for attention and experts
+and `lowering` for rows. The [cross-interface replay](../tests/scheduling/test_schedule_defaults.py)
+binds a one-byte BF16 traffic price and compares the complete reports.
+
+In the expert example, `--top-k 1` returns one recommendation. These
+are the underlying domains, including every compatible pipeline depth
+and scheduling strategy:
+
+| Family | Register cap/thread | `team_windows` | `stage_windows` | Feasible |
+|---|---:|---:|---:|---:|
+| Model | 255 | 58 | 301 | 8,436 |
+| Triton | 255 | 56 | 232 | 7,926 |
+| Triton | 63 | 13 | 25 | 1,704 |
+| Triton | 44 | 0 | 0 | 0 |
+
+At 63, the one-warp 16 × 16 × 16 tile needs 60 live words per thread,
+which the allocator rounds to 64. Two warps need 52 each, rounded to 56.
+At 44, the reserve alone uses the grant. Read `domain.empty_reason` for
+that case.
+
+## Reading the physical domain
+
+`domain.derived` identifies generated axes. The axis arrays describe
+envelopes or unions: treating them as a Cartesian product overcounts
+admissible launches. `shared_bytes_per_cta` bounds user scratch after
+the hardware reservation, allocation quantum and per-block limit.
+`max_warps_per_cta` bounds whole warp teams. The actual register limit
+depends on team size and register-file partitions. Unknown occupancy on a
+target leaves its known thread and storage ceilings in force.
+
+- **Attention.** Query rows grow from a 16-row warp dot, covering grouped
+  queries in decode. Key columns serve both the score product's output
+  dimension and the value product's reduction dimension. Their grain follows
+  the instruction and operand width. The planner accounts for the live
+  query, score tile, padded key/value panels and barriers. Each split owns
+  work: the count is limited by the available key tiles and the configured
+  wave budget relative to active query blocks and packed groups. Asynchronous
+  pipeline depth is bounded by the longest shard and available staging space.
+  Each entry in `domain.windows` identifies one admitted `Br` × `Bc` pair.
+  Read `warps` and `registers` in parallel: the latter is the estimated raw
+  demand per thread of that team. At depth d the CTA needs
+  `fixed_shared_bytes + d × stage_bytes` before allocator rounding.
+  `launches` counts the complete legal intervals, including depths that tie
+  in the price model. For split count s > 1, each query block of height h
+  reaching n KV panels contributes `h × min(n,s)` partial rows per head.
+  Each row stores the value vector and one log-sum-exp in FP32. Their sum
+  must fit `workspace_limit_bytes` when a ceiling is known. See the
+  [seven-shard Forge example](forge.md#replay-a-packed-attention-launch).
+- **Grouped experts.** The largest active expert bounds M. The up and
+  down projections share a tile, so N covers the larger output width and
+  K the longer reduction. Doubling stops at the first covering tile or a
+  tighter resource limit. For activation and weight widths `a` and `w`
+  bytes, a stage needs `K × (M × a + N × w)` bytes. Each warp owns at least
+  one 16×8 accumulator fragment. The register estimate adds the policy
+  reserve to the per-thread accumulator. The Triton implementation also
+  keeps a K-dependent fragment live. For a team of T threads with R raw
+  words per thread after the reserve and accumulator, the K bound for that
+  fragment is `floor(4 × T × R / (M × a + N × w))`. The
+  [product allocator](../cpp/src/kernels/product_space.cpp) intersects
+  this with the storage and useful-work bounds. `team_windows` counts
+  admitted (M, N, warps) triples; `stage_windows` also fixes K. For
+  asynchronous copies, every
+  depth from one through the smaller of the storage and useful panel counts
+  is considered; synchronous loads use one stage.
+- **Row reductions.** The planner derives power-of-two warp teams from
+  available threads, useful vector work and inter-warp statistics. One warp
+  uses shuffles. Larger teams budget two FP32 values per warp for the
+  analytical model or reuse a single slot for sequential Triton reductions. When
+  rows underfill the processors, each team and vector width can split
+  a row up to `ceil(processors × resident_blocks / rows)` ways. Each
+  proposed cut respects the load's alignment and any paired rotation.
+  For instance, five 13-element scalar shards cover 64 elements, while
+  rounding all cuts to an eight-element vector would leave the last CTA
+  empty. The solver jumps over such duplicate partitions. For `R` rows
+  and `W` FP32 values per partial, a workspace allowance of `B` bytes
+  also bounds the split count by `floor(B / (4 × R × W))`. The minimum
+  width for splitting (`split_min_width`) defaults to 1.
+
+For grouped experts, `domain.admitted_tiles` counts shapes with a legal
+launch. `domain.priced_tiles` counts the shapes that need full timing
+evaluation for the requested shortlist. In the wave-slot cost model, doubling
+K can only increase padded work. Doubling M or N can at best halve the
+number of waves at twice the work per slot. The scheduler counts all feasible
+launches and skips a price only when earlier admitted shapes already win
+that signature or fill the shortlist for its strategy. This reasoning
+relies on the current model: descriptor overhead, tile-dependent throughput
+or a different objective can change the ordering. The
+[allocation and pricing test](../tests/scheduling/test_moe_search.py)
+compares the compressed search with explicit enumeration.
+
+### Dense grouped products in Forge
+
+Pass `routing_counts` to `synthesize_kernel_scaffold("moe", ...)` to
+schedule the actual routed histogram, including idle experts. Its Triton
+starter launches one grouped matrix product at a time. The plan estimates
+the full pair of projections. Supply the tile metadata for the chosen
+`BLOCK_M` as shown in the [routed GPU example](../tests/compiler/test_moe_forge.py).
+
+The Triton backend uses the dense pointer width `b = domain.operand_bytes`;
+`traffic_operand_bytes` remains the profile's traffic price. The output
+exchange can reuse storage after the reduction, so a d-stage product
+requires `max(d × (M+N) × K, M × N) × b` bytes. Its register estimate
+adds the full K operand fragments to the accumulator and policy reserve.
+The compiler determines actual register use; an explicit register limit
+also reaches the emitted kernel through `maxnreg`. For example, a 64×64×16
+BF16 tile with one stage needs 4 KiB for input panels and 8 KiB for
+output exchange. A 6 KiB target therefore rules out that launch even
+when the configured traffic cost is one byte per element.
+
+## Separate a capacity change from a rate change
+
+Fix BF16 RMSNorm on four rows of 16,384 elements. The first
+[overlay](../examples/physical_rows/low-bandwidth.toml) changes just
+off-chip bandwidth. The [second](../examples/physical_rows/one-warp.toml)
+changes just the thread limit of a block. All three profiles model the
+same operation; the programmer can ask about different implementations.
+
+```python
+from proofline import compile_constraints, solve_fused_reduction_schedule
+
+for profile in ("stock", "low-bandwidth", "one-warp"):
+    overlay = None if profile == "stock" else f"examples/physical_rows/{profile}.toml"
+    target = compile_constraints("h100", config=overlay)
+    for lowering in ("any", "triton", "streaming"):
+        report = solve_fused_reduction_schedule(
+            device=target, op_kind="rmsnorm", num_rows=4, hidden_dim=16384,
+            dtype="bf16", lowering=lowering, top_k=1,
+        )
+        winner = report["best_schedule"]
+        print(profile, lowering, report["n_feasible"], winner["regime"], winner["split_row"])
+```
+
+| H100 profile | Analytical (`any`) | Executable (`triton`) | One owner (`streaming`) | Archived analytical | Preferred Triton split |
+|---|---:|---:|---:|---:|---:|
+| Stock | 1,716 | 1,688 | 24 | 104 | 1 |
+| Bandwidth 1 TB/s | 1,716 | 1,688 | 24 | 104 | 10 |
+| 32 threads per CTA | 631 | 627 | 4 | 0 | 1 |
+
+The counts are feasible schedules, independent of `top_k`. The rate change
+keeps every cut admissible but increases the modeled cost of leaving most
+SMs idle. In the executable family the best single-owner time moves from
+1.956 to 6.554 µs. Ten shards can overlap more requests and the two-grid
+estimate reaches its 2.000 µs launch floor. These are estimates for the
+specified machine, before host wrapper costs. The thread limit instead
+removes the 64-, 128-, 256-, 512- and 1,024-thread teams from generation.
+
+The `reduction_legacy` archive starts at 64 threads, uses a 2,048-element split threshold
+and reserves an eight-byte exchange slot even on a single wavefront
+(`scratch_floor_bytes`). The derived policy can use a single warp on
+either target. Its 240 distinct split counts are a union over launches;
+only the compatible combinations contribute to `n_feasible`.
+
+The [Forge reduction launcher](forge.md#execute-a-split-row) uses `triton`.
+Its winner provides a team, aligned shard width and the power-of-two
+`iteration_elements` tile for `tl.arange`. `streaming` restricts the
+same executable family to one owner per row. The pointer type fixes
+`problem.operand_bytes` for alignment and register-sized vector loads.
+The configured `problem.traffic_operand_bytes` independently prices the
+traffic. For example, a one-byte storage study of BF16 still emits at
+most eight BF16 elements per 16-byte load. The general analytical query
+uses the configured width throughout and also compares register- and
+shared-resident rows. Its partial record reserves four FP32 values;
+the executable ABI stores only the fields used by the operation. For
+RMSNorm ten shards consume `4 × 10 × 4 = 160` bytes in Triton, versus
+640 bytes in the analytical model. At 159 bytes, the executable family
+can consider at most nine shards. An explicitly requested ten-way study
+records `workspace_cap_exceeded`. See the [capacity and cut tests](../tests/compiler/test_reduction_forge.py).
+
+## Give a launch a workspace budget
+
+Keep the 1 TB/s target, the same four BF16 rows and the same Triton
+implementation. Vary only the [query](constraint-ir.md#keep-the-machine-change-the-query).
+The solver intersects usable device memory and the caller's byte limit
+**before** generating cuts. One FP32 sum per row costs 16 bytes across
+the four rows for each shard.
+
+| `max_workspace_bytes` | Admitted launches | Selected shards | Allocated bytes | Modeled µs |
+|---:|---:|---:|---:|---:|
+| Omitted | 1,688 | 10 | 160 | 2.000 |
+| 160 | 215 | 10 | 160 | 2.000 |
+| 159 | 197 | 7 | 112 | 2.000 |
+| 64 | 94 | 4 | 64 | 2.706 |
+| 63 | 71 | 3 | 48 | 3.607 |
+| 0 | 24 | 1 | 0 | 6.554 |
+
+The largest legal split and the preferred split answer different questions.
+At 159 bytes, seven shards already reach the two-launch floor. At 64 bytes,
+the best four-way plan would be lost by filtering the unrestricted winner
+and falling back to one owner. The [experiment API](experiments.md#budget-a-physical-schedule)
+uses the same bounded domain even when the displayed pool has one entry.
+
+For causal attention the storage function is a staircase rather than a
+constant price per shard. With 17 queries, 17 keys, tiles 16 × 16, one
+head and value width 16, the first 16 rows see just the first KV panel.
+Only the last row reaches both panels. A two-way split needs
+`(16 + 2) × (16 + 1) × 4 = 1,224` bytes. The [causal sweep](../cpp/src/kernels/attention_search.cpp)
+subtracts saturated prefixes from the allowance before solving for the
+remaining shards. A 1,223-byte request therefore admits only the direct
+writer on that tile.
 
 ## Add a row operation and restrict its launch domain
 
@@ -23,7 +259,13 @@ proofline --config study.toml schedule reduction --op customnorm --rows 4 --hidd
 
 The report shows a 128-thread launch and 0.00085 GFLOP of ALU work (4 × 16,384 × 13). The same parameters are available as `op_kind="customnorm", policy="small_grid"` on `solve_fused_reduction_schedule` inside `with use_config("study.toml"):`. Omitting `--policy` selects the family row; overlay `[catalogs.nongemm.reduction]` to change it for all calls in scope.
 
-The `row` family describes one of four dataflow contracts: normalized vectors, paired residual vectors, two-pass exponentials or online scalar loss. Choose an existing contract via inheritance, then set the ALU price, number of shared parameter vectors, and full-size vectors saved versus an unfused implementation. This models costs, not the numerical implementation of a new operation. The `attention` and `moe` rows independently define tile axes, stage and warp domains, register reserves, and cache assumptions. Array order breaks exact ties. The admission mechanism still enforces hardware limits.
+The `row` family describes five dataflows: RMS normalization, centered
+normalization, paired residual vectors, two-pass exponentials or online
+scalar loss. Choose an existing contract via inheritance, then set the
+ALU price, number of shared parameter vectors and full-size vectors saved
+versus an unfused implementation. This describes the cost model of a
+custom operation. Generating new numerical semantics requires an emitter.
+The `attention` and `moe` rows also specify register reserves and cache assumptions.
 
 ## Native boundary
 
@@ -63,7 +305,7 @@ complete enumeration, admission, pricing and tie-breaking rules.
 #include <proofline/kernels/reduction_catalog.hpp>
 
 int main() {
-    const auto& target = proofline::resources::builtin_target("h100");
+    const auto target = proofline::resources::builtin_constraints("h100");
     auto problem = proofline::kernels::builtin_attention_defaults();
     problem.q_len = problem.kv_len = 257;
     const auto attention = proofline::kernels::builtin_attention(target, problem);
@@ -82,6 +324,14 @@ projections for exploration. The corresponding typed solvers accept the
 customized inputs directly. For attention, inspect the winning population via
 `attention.shapes.at(attention.plan.choices.at(0).allocation.population)`
 after checking the choice list.
+
+For historical axes use `proofline::kernels::AxisPolicy::Legacy` as the
+last argument of `builtin_attention(target, problem, policy)`,
+`builtin_moe(target, dtype, weight_dtype, policy)` or
+`builtin_reduction(target, operation, dtype, policy)`. For example,
+`search_moe(builtin_moe(target, "bf16", "", policy), histogram, 3)`
+retains the configured target's actual limits. An empty axis in a native
+request corresponds to `"derive"` in the user-facing policy.
 
 ## Native application measurements (2026-12-22)
 

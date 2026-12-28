@@ -8,6 +8,7 @@ from typing import Any
 
 from proofline._native import emission, engine
 from proofline._native import specialization as native
+from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 
 from .contract import Site
@@ -19,6 +20,7 @@ class Sample:
     weight: float = 1.0
     reference_us: float | None = None
     kernel_us: float | None = None
+    output_columns: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,11 +45,17 @@ def _number(value: object, key: str) -> float:
     return float(value)
 
 
-def _sample(row: object, index: int) -> Sample:
+def _sample(row: object, index: int, output_columns: int) -> Sample:
     path: str = f"profile.shapes[{index}]"
     if not isinstance(row, Mapping):
         raise TypeError(f"{path} must be an object with a shape")
-    extra: set[str] = set(row) - {"shape", "weight", "reference_us", "kernel_us"}
+    extra: set[str] = set(row) - {
+        "shape",
+        "weight",
+        "reference_us",
+        "kernel_us",
+        "output_columns",
+    }
     if extra:
         raise ValueError(f"{path} has unknown fields: {sorted(extra)}")
     shape: object = row.get("shape")
@@ -60,11 +68,12 @@ def _sample(row: object, index: int) -> Sample:
         if "reference_us" in row
         else None,
         _number(row["kernel_us"], f"{path}.kernel_us") if "kernel_us" in row else None,
+        _integer(row.get("output_columns", output_columns), f"{path}.output_columns"),
     )
 
 
-def _profile(settings: Mapping[str, Any], example: tuple[int, ...]) -> Profile:
-    extra: set[str] = set(settings) - {
+_DISPATCH_FIELDS: frozenset[str] = frozenset(
+    {
         "shapes",
         "dispatch_us",
         "setup_us",
@@ -72,14 +81,38 @@ def _profile(settings: Mapping[str, Any], example: tuple[int, ...]) -> Profile:
         "max_variants",
         "hot_threshold",
     }
+)
+
+
+def dispatch_profile(profile: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """Project the invocation distribution from a whole-program source profile.
+
+    Native measurements and explicit implementation pins have already been
+    consumed by the source planner. They are not per-launch shape scenarios.
+    """
+    if profile is None:
+        return None
+    return {
+        key: value
+        for key, value in profile.items()
+        if key == "sites" or key in _DISPATCH_FIELDS
+    }
+
+
+def _profile(
+    settings: Mapping[str, Any], example: tuple[int, ...], output_columns: int = 0
+) -> Profile:
+    extra: set[str] = set(settings) - _DISPATCH_FIELDS
     if extra:
         raise ValueError(f"Unknown specialization profile fields: {sorted(extra)}")
-    samples: tuple[Sample, ...] = (Sample(example),) if example else ()
+    samples: tuple[Sample, ...] = (
+        (Sample(example, output_columns=output_columns),) if example else ()
+    )
     if "shapes" in settings:
         rows: object = settings["shapes"]
         if not isinstance(rows, (list, tuple)):
             raise ValueError("profile.shapes must be an array of shape scenarios")
-        samples = tuple(_sample(row, i) for i, row in enumerate(rows))
+        samples = tuple(_sample(row, i, output_columns) for i, row in enumerate(rows))
     return Profile(
         samples,
         _number(settings.get("dispatch_us", 0.0), "profile.dispatch_us"),
@@ -108,12 +141,20 @@ class _Profiles:
         self.example: tuple[int, ...] = example
         self.default: Profile = _profile(self.base, example)
 
-    def at(self, line: int, column: int, hint: tuple[int, ...] = ()) -> Profile:
+    def at(
+        self,
+        line: int,
+        column: int,
+        hint: tuple[int, ...] = (),
+        output_columns: int = 0,
+    ) -> Profile:
         override: object = self.overrides.get(f"{line}:{column}", {})
         if not isinstance(override, Mapping):
             raise TypeError(f"Invalid profile at site {line}:{column}")
-        if override or hint:
-            return _profile({**self.base, **override}, hint or self.example)
+        if override or hint or output_columns:
+            return _profile(
+                {**self.base, **override}, hint or self.example, output_columns
+            )
         return self.default
 
 
@@ -128,7 +169,7 @@ def compile_sites(
     sites: Sequence[Site],
     example: tuple[int, ...],
     *,
-    target: GPU,
+    target: GPU | ConstraintIR,
     backend: str,
     dtype: str,
     semantics: str,
@@ -143,7 +184,9 @@ def compile_sites(
     keys: dict[Profile, int] = {}
     requests: list[tuple[str, emission.KernelProgram, int]] = []
     for site in sites:
-        work: Profile = profiles.at(site.line, site.column, site.shape_hint)
+        work: Profile = profiles.at(
+            site.line, site.column, site.shape_hint, site.output_columns
+        )
         requests.append(
             (site.symbol, site.kernel.native(), keys.setdefault(work, len(keys)))
         )
@@ -151,7 +194,13 @@ def compile_sites(
     workloads: list[engine.Workload] = [
         engine.Workload(
             [
-                native.Scenario(row.shape, row.weight, row.reference_us, row.kernel_us)
+                native.Scenario(
+                    row.shape,
+                    row.weight,
+                    row.reference_us,
+                    row.kernel_us,
+                    row.output_columns,
+                )
                 for row in item.shapes
             ],
             item.dispatch_us,
@@ -162,7 +211,7 @@ def compile_sites(
         )
         for item in keys
     ]
-    compiler: engine.Engine = engine.Engine(target.resource_profile())
+    compiler: engine.Engine = engine.Engine(compile_constraints(target))
     return compiler.compile(
         requests, workloads, backend, dtype, semantics, mode, dynamic, autograd
     )

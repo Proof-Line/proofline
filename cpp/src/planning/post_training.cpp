@@ -1,20 +1,24 @@
 #include "proofline/planning/post_training.hpp"
 #include "proofline/decimal.hpp"
 #include "proofline/hardware.hpp"
+#include "proofline/inference_memory.hpp"
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
 
 namespace proofline::planning::post_training {
+namespace {
 AdapterEstimate
-lora(
+estimate_adapter(
     const Base& base,
+    double weight_reads,
     const Policy& policy,
     const Adapter& adapter,
     const Device& device,
     Count batch,
-    Count sequence
+    Count sequence,
+    const inference::Precision* precision = nullptr
 ) {
     if (!adapter.rank || !adapter.accumulation || !batch || !sequence)
         throw std::invalid_argument(
@@ -24,6 +28,7 @@ lora(
     const bool remat = adapter.checkpointing;
     const double repeats = remat ? 3. : 2.;
     double parameters, trainable, activation, work, traffic, stages;
+    double tables_delta = 0.;
     if (const auto* model = std::get_if<inference::Architecture>(&base)) {
         const auto& m = model->mixer;
         const double layers = double(m.layers);
@@ -46,6 +51,18 @@ lora(
         const double stream = tokens * m.width * adapter.activation_bytes;
         traffic = (layers * usage.read_params + head) * adapter.base_bytes * repeats
                   + layers * stream * (remat ? 4 : 8);
+        if (precision) {
+            // Adapter policies can include quantizer side tables. Explicit
+            // vocabulary overrides replace that width only for those tables.
+            auto tables = *precision;
+            if (tables.head_bytes == tables.weight_bytes)
+                tables.head_bytes = adapter.base_bytes;
+            if (tables.embed_bytes == tables.weight_bytes)
+                tables.embed_bytes = adapter.base_bytes;
+            tables.weight_bytes = adapter.base_bytes;
+            tables_delta = inference::vocabulary_delta(head, model->embedding.tied, tables);
+            traffic += head * (tables.head_bytes - adapter.base_bytes) * repeats;
+        }
         activation = stream
                      * (remat ? layers * policy.remat_streams + policy.scratch_streams
                               : layers * policy.saved_streams);
@@ -57,7 +74,7 @@ lora(
                         ? model_trace.linear_widths * adapter.rank
                         : std::max(1., std::trunc(parameters * policy.fallback_fraction));
         work = model_trace.forward_work * repeats;
-        traffic = parameters * adapter.base_bytes * repeats + model_trace.forward_traffic * 2;
+        traffic = weight_reads * adapter.base_bytes * repeats + model_trace.forward_traffic * 2;
         activation = model_trace.saved * (remat ? policy.remat_fraction : 1.);
         stages = std::max(1., model_trace.stages) * repeats;
     }
@@ -67,7 +84,7 @@ lora(
         device.bandwidth,
         device.launch_seconds
     );
-    const double frozen = parameters * adapter.base_bytes;
+    const double frozen = parameters * adapter.base_bytes + tables_delta;
     const double trainable_bytes = trainable * (12 + 2 * adapter.activation_bytes);
     const double total = frozen + trainable_bytes + activation;
     return {
@@ -83,6 +100,55 @@ lora(
         bound.seconds,
         std::string(hardware::binding(bound))
     };
+}
+
+} // namespace
+
+AdapterEstimate
+lora(
+    const Base& base,
+    const Policy& policy,
+    const Adapter& adapter,
+    const Device& device,
+    Count batch,
+    Count sequence
+) {
+    const auto* module = std::get_if<Module>(&base);
+    return estimate_adapter(
+        base,
+        module ? module->parameters : 0.,
+        policy,
+        adapter,
+        device,
+        batch,
+        sequence
+    );
+}
+
+AdapterEstimate
+lora_module(
+    const Module& module,
+    double weight_reads,
+    const Policy& policy,
+    const Adapter& adapter,
+    const Device& device,
+    Count batch,
+    Count sequence
+) {
+    return estimate_adapter(module, weight_reads, policy, adapter, device, batch, sequence);
+}
+
+AdapterEstimate
+lora_decoder(
+    const inference::Architecture& model,
+    const inference::Precision& precision,
+    const Policy& policy,
+    const Adapter& adapter,
+    const Device& device,
+    Count batch,
+    Count sequence
+) {
+    return estimate_adapter(model, 0., policy, adapter, device, batch, sequence, &precision);
 }
 
 GroupEstimate
@@ -119,8 +185,15 @@ grpo(
     const double element_bytes = group.update.activation_bytes;
     double update_ms, policy_gib;
     if (group.update.rank) {
-        const auto update =
-            lora(rollout.architecture, policy, group.update, device, sequences, length);
+        const auto update = lora_decoder(
+            rollout.architecture,
+            ref_precision,
+            policy,
+            group.update,
+            device,
+            sequences,
+            length
+        );
         // Preserve the published step contract: GRPO composes the LoRA report at its original
         // precision.
         update_ms = decimal::round_scaled(update.step_seconds * 1e3, 1000);

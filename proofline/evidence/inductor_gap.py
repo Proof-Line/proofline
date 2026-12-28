@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import attribution
 from proofline.config import settings
 from proofline.evidence._shapes import _prod
-from proofline.hardware.devices import GPU, dtype_bytes, parse_device_spec
+from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.host.ir import SemanticInput, physical
 
 if TYPE_CHECKING:
     import torch.nn as nn
+
+    from proofline.hardware.constraints import ConstraintIR
 
 
 _INDUCTOR_CALL_RE = re.compile(
@@ -51,7 +55,9 @@ def parse_inductor_code(source_or_path: str | Path) -> dict[str, Any]:
         m = _INDUCTOR_CALL_RE.search(line)
         if m:
             kname = m.group(1)
-            ktype = "extern" if kname.startswith("extern_kernels.") else kname.split("_")[1]
+            ktype = (
+                "extern" if kname.startswith("extern_kernels.") else kname.split("_")[1]
+            )
             kernels.append({"line": ln_no, "kernel": kname, "kind": ktype})
 
     intermediate_bytes = 0.0
@@ -108,25 +114,43 @@ def parse_inductor_code(source_or_path: str | Path) -> dict[str, Any]:
 
 
 def analyze_inductor_gap(
-    model: nn.Module,
+    model: nn.Module | SemanticInput | Path | Mapping[str, Any],
     example_input: Any,
     inductor_source: str | Path,
-    gpu: GPU | str | None = None,
+    gpu: GPU | ConstraintIR | str | None = None,
     *,
     dtype: str | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Compare realized TorchInductor `output_code.py` kernels/spills against Proofline's canonical optimal `G*`."""
-    from proofline.compiler.canonical import canonical_report
+    precision: str = settings("analysis")["dtype"] if dtype is None else dtype
+    from proofline.evidence.semantic import analyze_gap, live_input
 
-    if dtype is None:
-        dtype = settings("analysis")["dtype"]
-    device: GPU = parse_device_spec(gpu if gpu is not None else settings("analysis")["gpu"])[0]
+    with physical(gpu) as target:
+        subject: SemanticInput = live_input(model, example_input, target, precision)
+        result: dict[str, Any] = analyze_gap(
+            subject,
+            target.gpu,
+            dtype=precision,
+            inductor_code=inductor_source,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
+        )
+        if not isinstance(model, (SemanticInput, Mapping, Path)):
+            result["model"] = model.__class__.__name__
+        return result
 
+
+def _inductor_report(
+    name: str, canon: dict[str, Any], device: GPU, inductor_source: str | Path
+) -> dict[str, Any]:
     from proofline.evidence.ptx_perf import inspect_inductor_kernels
 
     ind = parse_inductor_code(inductor_source)
     ind_kernels = inspect_inductor_kernels(inductor_source, device=device)
-    canon = canonical_report(model, example_input, gpu=device, dtype=dtype, phase="fwd")
     canon_nodes = int(
         canon.get("n_canonical_nodes")
         or canon.get("canonical_nodes")
@@ -142,10 +166,12 @@ def analyze_inductor_gap(
         launch_seconds=float(device.tau_graph),
         bytes_per_second=float(device.BW),
     )
-    t_canon_us = float(canon.get("T_canonical_abs_us", canon.get("T_canonical_stage_us", 0.0)))
+    t_canon_us = float(
+        canon.get("T_canonical_abs_us", canon.get("T_canonical_stage_us", 0.0))
+    )
 
     return {
-        "model": model.__class__.__name__,
+        "model": name,
         "device": device.name,
         "inductor_kernels": ind["n_kernels"],
         "canonical_optimal_nodes": canon_nodes,

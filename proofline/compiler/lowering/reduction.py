@@ -5,16 +5,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from proofline._native.codegen import fx_reduction_launch
+from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
-from proofline.hardware.arch_specs import get_arch_capability
-from proofline.hardware.devices import GPU
+from proofline.hardware.constraints import ConstraintIR
 
 
 def _emit_rowwise_reduction_kernel(
     group: Mapping[str, Any],
     kernel_id: str,
-    dev: GPU,
+    cap: ConstraintIR,
     prec: Mapping[str, Any],
 ) -> dict[str, Any]:
     r = group["reduction"]
@@ -26,11 +25,10 @@ def _emit_rowwise_reduction_kernel(
     has_w = r["weight_kind"] is not None
     has_b = r["bias_kind"] is not None
     ep_steps: Sequence[Mapping[str, Any]] = group["epilogue"]
-    cap = get_arch_capability(dev)
     fast_sfu = bool(prec["fast_math_sfu"])
     eff_dtype = str(prec["dtype"])
 
-    block_n, num_warps = fx_reduction_launch(hidden_dim)
+    block_n, num_warps = group["launch"]
 
     ext_tensors: list[tuple[Any, str, str]] = []
     ext_node_to_param: dict[Any, tuple[str, str]] = {}
@@ -306,7 +304,7 @@ def _emit_rowwise_reduction_kernel(
             f"    {kfn}[(rows,)](",
             f"        {', '.join(call_ptrs)},",
             f"        {', '.join(call_strides)}, N{eps_call},",
-            f"        BLOCK_N={block_n}, num_warps={num_warps},",
+            f"        BLOCK_N={block_n}, num_warps={num_warps}{_register_option(group.get('maxnreg'))},",
             "    )",
         ]
     )

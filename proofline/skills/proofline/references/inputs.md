@@ -29,3 +29,9 @@ Choose a single GPU preset from `proofline --list-gpus` or a calibrated
 profile for graph analysis. For a device count such as `8xh200` use
 `proofline skill fit`. A named LLM or local configuration takes generation
 lengths, batch size and quantization instead of a tensor signature.
+
+For saved programs see `proofline skill paired`. Use `--from ir FILE`
+or `--ir FILE` as shown by the verb. Repeat `--input` for named tensors
+instead of passing a live factory signature. For example, use
+`--input q=B,T,128:bf16 --input kv=B,S,128:bf16` to distinguish new
+tokens from full context, and specialize at query time where supported.

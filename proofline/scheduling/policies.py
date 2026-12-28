@@ -3,13 +3,22 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Mapping, TypeVar, get_type_hints
+from typing import Any, Literal, TypeVar, get_type_hints
 
 from proofline.config import Catalog
 
 Axis = tuple[int, ...]
 Pairs = tuple[tuple[int, int], ...]
+# Empty split and specialized-warp lists disable their modes. Keep these
+# explicit restrictions distinct from delegating an axis to the generator.
+DotBackend = Literal["model", "triton"]
+GemmBackend = Literal[DotBackend, "cuda"]
+RowLowering = Literal["any", "streaming", "triton"]
+Derived = Literal["derive"]
+Domain = Axis | Derived
+Tiles = Pairs | Derived
 Efficiency = tuple[tuple[int, float], ...]
 Order = tuple[str, ...]
 
@@ -18,14 +27,14 @@ Order = tuple[str, ...]
 class GemmPolicy:
     proof_min_occupancy_pct: float
     modes: Order
-    tiles: Pairs
-    block_k: Axis
-    sync_stages: Axis
-    async_stages: Axis
-    warps: Axis
-    specialized_warps: Axis
+    tiles: Tiles
+    block_k: Domain
+    sync_stages: Domain
+    async_stages: Domain
+    warps: Domain
+    specialized_warps: Domain
     producer_warps: int
-    split_k: Axis
+    split_k: Domain
     max_split_waves: int
     oversize_floor: int
     oversize_multiple: int
@@ -43,7 +52,7 @@ class GemmPolicy:
     specialized_tmem_registers: int
     fragment_k: int
     barrier_bytes: int
-    group_m: Axis
+    group_m: Domain
     sample_waves: int
     fallback_group_m: int
     l2_capacity_fraction: float
@@ -69,9 +78,9 @@ class GemmPolicy:
 @dataclass(frozen=True)
 class SpatialPolicy:
     max_regs_per_thread: int
-    tiles: Pairs
-    channels: Axis
-    warps: Axis
+    tiles: Tiles
+    channels: Domain
+    warps: Domain
     bandwidth_floor: float
     occupancy_floor: float
     saturation_pct: float
@@ -84,6 +93,7 @@ _P = TypeVar("_P", bound=Policy)
 _ZERO_ALLOWED: frozenset[str] = frozenset(
     {
         "proof_min_occupancy_pct",
+        "max_split_waves",
         "base_registers",
         "specialized_registers",
         "barrier_bytes",
@@ -99,8 +109,13 @@ _ZERO_ALLOWED: frozenset[str] = frozenset(
     }
 )
 _OBJECTIVES: frozenset[str] = frozenset({"latency", "workspace", "occupancy", "wave"})
-_MODES: frozenset[str] = frozenset(
-    {"data_parallel", "split_k_two_stage", "stream_k_persistent", "warp_specialized_persistent"}
+GEMM_MODES: frozenset[str] = frozenset(
+    {
+        "data_parallel",
+        "split_k_two_stage",
+        "stream_k_persistent",
+        "warp_specialized_persistent",
+    }
 )
 
 
@@ -136,7 +151,9 @@ def _decode(key: str, row: Mapping[str, Any]) -> Policy:
     annotation: Any
     for name, annotation in schema.items():
         value: Any = row[name]
-        if annotation in (int, float):
+        if annotation in (Tiles, Domain) and value == "derive":
+            params[name] = value
+        elif annotation in (int, float):
             params[name] = _number(name, value, annotation)
         elif annotation is str:
             if not isinstance(value, str) or not value.strip():
@@ -157,13 +174,15 @@ def _decode(key: str, row: Mapping[str, Any]) -> Policy:
                 "sync_stages",
             }
         ):
-            raise ValueError(f"{name} requires an ordered array with a valid search domain")
+            raise ValueError(
+                f"{name} requires an ordered array with a valid search domain"
+            )
         elif annotation == Order:
-            choices: frozenset[str] = _MODES if name == "modes" else _OBJECTIVES
+            choices: frozenset[str] = GEMM_MODES if name == "modes" else _OBJECTIVES
             if any(not isinstance(item, str) or item not in choices for item in value):
                 raise ValueError(f"{name} requires entries from {sorted(choices)}")
             params[name] = tuple(dict.fromkeys(value))
-        elif annotation == Axis:
+        elif annotation in (Axis, Domain):
             params[name] = tuple(dict.fromkeys(_number(name, x, int) for x in value))
         else:
             pairs: list[tuple[int, float | int]] = []
@@ -182,9 +201,13 @@ def _decode(key: str, row: Mapping[str, Any]) -> Policy:
             params[name] = tuple(dict.fromkeys(pairs))
     policy: Policy = cls(**params)
     if isinstance(policy, GemmPolicy):
-        if any(n <= policy.producer_warps for n in policy.specialized_warps):
-            raise ValueError("specialized_warps must leave room for consumers after producer_warps")
-        if any(n < 2 for n in policy.split_k):
+        if policy.specialized_warps != "derive" and any(
+            n <= policy.producer_warps for n in policy.specialized_warps
+        ):
+            raise ValueError(
+                "specialized_warps must leave room for consumers after producer_warps"
+            )
+        if policy.split_k != "derive" and any(n < 2 for n in policy.split_k):
             raise ValueError("split_k factors must be at least 2")
     elif policy.saturation_pct > 100:
         raise ValueError("saturation_pct must be at most 100")

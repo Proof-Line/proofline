@@ -95,14 +95,15 @@ def test_synthesize_kernel_scaffold_all_families_and_backends() -> None:
     assert rep_rec["launch_plan"]["recommended_speedup_vs_eager_x"] > 2.0
     assert "for d0 in range(0, D, BLOCK_D):" in rep_rec["code"]
 
-    # Attention non-pow2 head_dim=96 masks D_ACTUAL and uses batch strides; GEMM Split-K resets c_ptr
+    # Attention non-pow2 head_dim=96 masks D_ACTUAL and uses batch strides; GEMM Split-K reduces disjoint FP32 partials
     rep_att96 = synthesize_kernel_scaffold("attention", "h100", head_dim=96, batch=4, q_len=128, kv_len=64, causal=True)
     assert "D_ACTUAL=96" in rep_att96["code"] and "stride_qb" in rep_att96["code"] and "safe_m_ij" in rep_att96["code"]
     rep_gemm_sk = synthesize_kernel_scaffold("gemm", "h100", m=256, n=4096, k=4096)
     if any(c.get("SPLIT_K", 1) > 1 for c in rep_gemm_sk["narrowed_autotune_configs"]):
-        assert "reset_to_zero=['c_ptr']" in rep_gemm_sk["code"]
+        assert "c.sum(dim=0)" in rep_gemm_sk["code"]
+        assert "tl.atomic_add" not in rep_gemm_sk["code"]
     # Distinct reduction bodies + tiled loop for hidden_dim=8192
-    for rk, marker in (("layernorm", "mean = s1 / float(N)"), ("cross_entropy", "tgt_logit"), ("rmsnorm_residual_rope", "cos_ptr")):
+    for rk, marker in (("layernorm", "tile_m2"), ("cross_entropy", "target_logit"), ("rmsnorm_residual_rope", "cos_ptr")):
         rep_r = synthesize_kernel_scaffold("reduction", "h100", op_kind=rk, hidden_dim=8192)
         assert rep_r["static_audit"]["ast_syntax_valid"] is True and marker in rep_r["code"] and "range(0, N, BLOCK_N)" in rep_r["code"]
 
@@ -238,9 +239,11 @@ def test_forge_cli_mcp_and_zero_numpy(tmp_path: Path) -> None:
         (103, {"action": "iterate", "kernel_floor_us": 5.0, "gpu": "h100", "measured_us": 25.0}),
     ):
         resp = handle_mcp_message({"jsonrpc": "2.0", "id": req_id, "method": "tools/call", "params": {"name": "proofline_forge", "arguments": args}})
+        assert resp is not None
         assert resp["result"].get("isError") is not True, f"MCP forge {req_id} failed: {resp}"
 
     bad = handle_mcp_message({"jsonrpc": "2.0", "id": 104, "method": "tools/call", "params": {"name": "proofline_forge", "arguments": {"action": "launch", "kernel_est_us": 1.5, "family": "gemm"}}})
+    assert bad is not None
     assert "error" in bad or bad["result"].get("isError") is True
 
     # Zero-NumPy core compatibility

@@ -142,7 +142,12 @@ materialize(const transformation::deploy::Plan& plan, const Project& project) {
 }
 
 py::object
-finish(const Options& options, const app::Study& result, const Project& project) {
+finish(
+    const Options& options,
+    const app::Study& result,
+    const Project& project,
+    const app::ChainQuery& products
+) {
     app::Publication published;
     if (exporting(options)) {
         if (!result.deployment)
@@ -159,7 +164,7 @@ finish(const Options& options, const app::Study& result, const Project& project)
         std::string summary;
         {
             py::gil_scoped_release release;
-            summary = render(result, options.request, options.diagnostics);
+            summary = render(result, options);
             if (exporting(options)) {
                 summary += "export: " + std::to_string(published.files.size()) + " changed files";
                 if (!options.emit_source.empty())
@@ -174,7 +179,7 @@ finish(const Options& options, const app::Study& result, const Project& project)
         }
         return py::str(summary);
     }
-    auto document = report(result, options.stage, options.request);
+    auto document = report(result, options, products);
     if (result.deployment) {
         auto info = document["deployment"].cast<py::dict>();
         info["files"] = py::cast(published.files);
@@ -223,7 +228,7 @@ build(
     const py::function& parse,
     const py::dict& args
 ) {
-    const Options options(args);
+    Options options(args);
     Project project;
     const auto files = selection(paths, root, options, project.root);
     parse_files(project, files, parse, options);
@@ -232,10 +237,16 @@ build(
         py::gil_scoped_release release;
         using semantics::python::Exports;
         const auto exports = options.library ? Exports::Library : Exports::Models;
-        result = app::study(project.units, std::move(project.maps), options.request, exports);
+        result = app::assess(
+            project.units,
+            std::move(project.maps),
+            options.request,
+            exports,
+            &options.products
+        );
         project.units.clear();
     }
-    return finish(options, result, project);
+    return finish(options, result, project, options.products);
 }
 
 struct Reuse {
@@ -252,7 +263,7 @@ struct Workspace {
     Detail detail{};
     app::View view{};
     bool library{};
-    std::optional<app::Revision> revision;
+    std::optional<app::AssessedRevision> revision;
 
     Reuse
     refresh(const std::vector<app::File>& files, const Options& options) {
@@ -369,13 +380,14 @@ public:
         auto& project = active->project;
         const auto files = selection(paths, root, options, project.root);
         Reuse reuse = active->refresh(files, options);
-        const app::Study& result = [&]() -> const app::Study& {
+        const auto result = [&]() {
             py::gil_scoped_release release;
-            const app::Study& study = active->revision->query(options.request);
+            const auto response =
+                active->revision->query(options.request, options.products.objective);
             reuse.query = active->revision->reused_query();
-            return study;
+            return response;
         }();
-        py::object output = finish(options, result, project);
+        py::object output = finish(options, result.study, project, result.products);
         if (active == current_)
             last_ = reuse;
         return output;
@@ -421,7 +433,7 @@ project(const std::string& frontend, py::object data, const py::dict& args) {
         image.program = read_trace(std::move(data));
     else
         throw std::invalid_argument("Unknown frontend: " + frontend);
-    const Options options(args, &image);
+    Options options(args, &image);
     Project checkout;
     const bool preview = options.request.view == app::View::Optimize
                          && frontend == "ir"
@@ -452,12 +464,13 @@ project(const std::string& frontend, py::object data, const py::dict& args) {
     app::Study result;
     {
         py::gil_scoped_release release;
-        result = checkout.units.empty()
-                     ? app::study(std::move(image), options.request)
-                     : app::study(std::move(image), options.request, checkout.units);
+        result =
+            checkout.units.empty()
+                ? app::assess(std::move(image), options.request, &options.products)
+                : app::assess(std::move(image), options.request, checkout.units, &options.products);
         checkout.units.clear();
     }
-    return finish(options, result, checkout);
+    return finish(options, result, checkout, options.products);
 }
 
 } // namespace
@@ -473,6 +486,26 @@ bind_source(pybind11::module_& module) {
         .def("clear", &source::Session::clear)
         .def_property_readonly("reused_query", &source::Session::reused_query)
         .def_property_readonly("stats", &source::Session::stats);
+    module.def("normalize_link", [](const pybind11::dict& options) {
+        namespace py = pybind11;
+        using namespace pybind11::literals;
+        py::dict args = options.attr("copy")();
+        args["stage"] = "link";
+        const source::Options query(args);
+        const auto& link = query.request.link;
+        const auto types = [](const semantics::InputTypes& values) {
+            py::dict result;
+            for (const auto& [key, value] : values)
+                result[py::str(key)] = source::value_type(value);
+            return result;
+        };
+        return py::dict(
+            "entry"_a = link.entry,
+            "inputs"_a = types(link.inputs),
+            "members"_a = types(link.members),
+            "bindings"_a = link.bindings
+        );
+    });
     module.def("build", &source::build);
     module.def("project", &source::project);
 }

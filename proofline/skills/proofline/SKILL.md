@@ -14,8 +14,10 @@ for the installed flags.
 
 | User wants | Start here |
 |---|---|
+| Choose between a live call, saved program and operator shape | [paired](references/paired.md) |
 | Find a bottleneck or compare revisions | [check](references/check.md), [diff](references/diff.md) |
 | Supply a model, shapes, controls or shared settings | [inputs](references/inputs.md), [config](references/config.md) |
+| Inspect physical limits or freeze a target for compilation | [constraints](references/constraints.md) |
 | Plan changes or inspect fusion | [optimize](references/optimize.md), [blueprint](references/blueprint.md) |
 | Extract classes, optimize IR, export a project or patch without importing it | [source](references/source.md) |
 | Export and validate a live model or factory | [compile](references/compile.md), [replay](references/replay.md) |

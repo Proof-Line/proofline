@@ -8,14 +8,7 @@ from typing import Any
 
 import torch
 
-from proofline.graph.operator_policy import OperatorRule, rule_for, work
-
-
-def _short_op_name(func_name: str) -> str:
-    if "." in func_name:
-        parts: list[str] = func_name.split(".")
-        return parts[1] if len(parts) > 1 else func_name
-    return func_name
+from proofline.graph.operator_policy import OperatorRule, _short_op_name, rule_for, work
 
 
 def _classify_op(func_name: str) -> str:

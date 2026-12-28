@@ -85,7 +85,8 @@ standard(
                 {Strategy::Fuse, {{pattern.root, std::move(*kernel)}}, {}}
             );
             const Kernel& program = choice.alternatives.back().launches.front().kernel;
-            if (!price_standard(terms, reference, pattern, options, &program, choice))
+            if (fit_candidate(choice.alternatives.back(), terms, options)
+                && !price_standard(terms, reference, pattern, options, &program, choice))
                 choice.alternatives.pop_back();
         }
     }

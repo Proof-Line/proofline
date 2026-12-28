@@ -4,6 +4,7 @@
 #include "demand_attention_cost.hpp"
 #include "graph_fusion_cost.hpp"
 #include "machine_extent.hpp"
+#include "projection_cost.hpp"
 #include "proofline/semantics/computation.hpp"
 #include "proofline/semantics/operators.hpp"
 
@@ -51,15 +52,17 @@ public:
         : invocation_(invocation),
           op_(op),
           options_(options),
-          target_(options.target ? *options.target : machine::nominal(options.dtype)) {}
+          target_(options.target ? *options.target : machine::nominal(options.dtype)),
+          layout_(machine::storage(target_, options.dtype)) {}
 
-    std::optional<Costs> price(bool device);
+    std::optional<Costs> price(const Kernel*, const kernels::Guard&);
 
 private:
     const Invocation& invocation_;
     const StandardPattern& op_;
     const Options& options_;
     const Target& target_;
+    machine::ValueWidths layout_;
     std::vector<Buffer> buffers_;
     std::vector<double> workspace_;
     Cost original_;
@@ -207,14 +210,14 @@ Schedule::run(std::span<const Step> steps, Values& values, Id output, const Func
             cost = machine::estimate(
                 target_,
                 {.work = work,
-                 .bytes = traffic + count * target_.element_bytes + indices,
+                 .bytes = traffic + count * layout_.activations + indices,
                  .launches = 1}
             );
         }
         workspace_.push_back(cost.peak_bytes.value_or(0.));
         original_ = machine::sequence(original_, cost);
         bind(buffers_.size());
-        buffers_.push_back({count, count * target_.element_bytes, step, step, saved});
+        buffers_.push_back({count, count * layout_.activations, step, step, saved});
         // max(dim) returns an int64 index tensor as well as the values.
         if (op == "max")
             buffers_.push_back({count, count * 8., step, step, true});
@@ -308,22 +311,115 @@ Schedule::attention(const Values& values, double output_bytes) {
         );
         cost = machine::sequence(
             cost,
-            stage(
-                output_bytes / target_.element_bytes,
-                2. * output_bytes + rows,
-                output_bytes + rows
-            )
+            stage(output_bytes / layout_.activations, 2. * output_bytes + rows, output_bytes + rows)
         );
     }
     return cost;
 }
 
+// ATen 2.11 launches one CTA per normalized suffix on CUDA. Its
+// vectorized RMSNorm and LayerNorm share a fixed four-warp team. The
+// width decides how many of those warps carry four-element loads, not
+// how many warp slots the CTA occupies.
+// https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L965-L1064
+// https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/thread_constants.h#L16-L18
+Cost
+cuda_normalization(
+    const Target& target,
+    std::string_view format,
+    std::size_t width,
+    double rows,
+    std::size_t affine,
+    double statistics,
+    bool rms,
+    Cost cost
+) {
+    const auto& limits = target.limits;
+    if (!target.constraints
+        || target.constraints->profile().device().vendor != "nvidia"
+        || !limits.supported
+        || limits.warp_size != 32
+        || (format != "fp32" && format != "fp16" && format != "bf16" && format != "fp64"))
+        return machine::estimate(target, std::move(cost));
+
+    // The register allocation of a precompiled vendor binary is opaque.
+    // Use the optimistic residency ceiling from its known launch resources.
+    // A profile incompatible with this particular ATen implementation
+    // keeps the generic library quote rather than excluding the provider.
+    using occupancy::Count;
+    const auto grid = [&](Count threads,
+                          Count values_per_lane,
+                          double scratch,
+                          double requested) -> std::optional<RowGrid> {
+        const occupancy::Result allocation = occupancy::evaluate(limits, {1, threads, scratch});
+        if (allocation.infeasible)
+            return {};
+        const double payload = std::ceil(double(width) / (values_per_lane * limits.warp_size));
+        return RowGrid{
+            rows,
+            std::min<double>(allocation.warps_per_cta, payload),
+            double(allocation.resident_ctas),
+            requested
+        };
+    };
+    const double data = rows * width * target.element_bytes;
+    const double write_requests = data * (1. + affine);
+    cost.sfu_ops = rows;
+    constexpr Count vector = 4;
+    constexpr Count warps = 4;
+    // Assume aligned contiguous tensors for the fast path, as elsewhere
+    // in the source model. FP32 counts must represent the entire suffix.
+    if (format != "fp64"
+        && width % vector == 0
+        && width <= (1ULL << std::numeric_limits<float>::digits)) {
+        constexpr double scratch = warps * 3 / 2 * sizeof(float);
+        // compute_stats scans X, then the writeback pass reloads X and
+        // reads each affine parameter once per logical row.
+        std::optional<RowGrid> launch = grid(
+            warps * limits.warp_size,
+            vector,
+            scratch,
+            2. * data + write_requests + statistics
+        );
+        if (!launch)
+            return machine::estimate(target, std::move(cost));
+        launch->scan_bytes = launch->reread_bytes = data;
+        cost.scratch = scratch;
+        return price_row_grid(target, *launch, std::move(cost));
+    }
+
+    // The scalar fallback separates the statistics from the output pass.
+    // Its reduction reserves one WelfordData<acc_t,int64_t> per warp lane.
+    // https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/block_reduce.cuh#L5
+    // https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/SharedReduceOps.h#L75-L81
+    const double scratch = limits.warp_size * (format == "fp64" ? 32. : 24.);
+    const std::optional<RowGrid> moments = grid(512, 1, scratch, data + statistics);
+    const std::optional<RowGrid> apply = grid(256, 1, 0., data + write_requests + statistics);
+    if (!moments || !apply)
+        return machine::estimate(target, std::move(cost));
+    Cost reduction{
+        .work = rows * (width * (rms ? 2. : 3.) + 2.),
+        .sfu_ops = rows,
+        .bytes = data + statistics,
+        .scratch = scratch,
+        .launches = 1,
+        .peak_bytes = statistics
+    };
+    cost.work -= reduction.work;
+    cost.sfu_ops = 0.;
+    return machine::sequence(
+        price_row_grid(target, *moments, std::move(reduction)),
+        price_row_grid(target, *apply, std::move(cost))
+    );
+}
+
 std::optional<Costs>
-Schedule::price(bool device) {
+Schedule::price(const Kernel* kernel, const kernels::Guard& guard) {
+    const bool device = kernel != nullptr;
     Values inputs;
     double reads{};
     const auto& x = *invocation_.inputs.front();
-    if (!x.shape || !elements(x) || !target_.element_bytes)
+    if (!x.shape || !elements(x) || !layout_.activations)
         return {};
     const bool rms = op_.op == "rms_norm", layer = op_.op == "layer_norm";
     if ((rms || layer) && x.shape->size() < op_.trailing_axes)
@@ -366,7 +462,12 @@ Schedule::price(bool device) {
         if (inputs.contains(id))
             continue;
         const bool predicate = i == 3 && op_.invert_mask;
-        const double bytes = count * (predicate ? 1 : target_.element_bytes);
+        const bool weight =
+            invocation_.definitions && machine::stored_parameter(*invocation_.definitions, id);
+        const double bytes = count
+                             * (predicate ? 1.
+                                : weight  ? layout_.weights
+                                          : layout_.activations);
         inputs.emplace(id, buffers_.size());
         buffers_.push_back({count, bytes});
         reads += bytes;
@@ -382,8 +483,8 @@ Schedule::price(bool device) {
             return {};
         return Costs{std::move(original_), std::move(*cost)};
     }
-    // Keep useful arithmetic and physical traffic separate. A fused row
-    // reduction still evaluates the normalization but streams the row once.
+    // Keep useful arithmetic and physical traffic separate. Device rows
+    // can reread activations; normalization parameters are consumed once.
     const double rows = out.count / columns_;
     const double work = rms || layer
                             ? out.count * ((rms ? 3. : 5.) + op_.inputs.size() - 1) + 2. * rows
@@ -395,13 +496,37 @@ Schedule::price(bool device) {
     // https://github.com/pytorch/pytorch/blob/v2.11.0/aten/src/ATen/native/cuda/layer_norm_kernel.cu#L1772-L1775
     const double statistics =
         !device && (rms || layer) ? rows * (rms ? 1. : 2.) * (format == "fp64" ? 8. : 4.) : 0.;
-    Cost named = machine::estimate(
-        target_,
-        {.work = work,
-         .bytes = reads + out.bytes + statistics,
-         .launches = 1,
-         .peak_bytes = statistics}
-    );
+    Cost named{
+        .work = work,
+        .bytes = reads + out.bytes + statistics,
+        .launches = 1,
+        .peak_bytes = statistics
+    };
+    if (kernel && guard.max_width) {
+        const auto width = kernel->program.width().value_or(
+            kernel->program.dynamic_axes > 1 ? columns_ : extent(x.shape->back())
+        );
+        named = estimate_row(
+            target_,
+            kernel->program,
+            options_.backend,
+            guard,
+            {width, out.count, elements(x) * layout_.activations},
+            named
+        );
+    } else if (rms || layer) {
+        named = cuda_normalization(
+            target_,
+            format,
+            columns_,
+            rows,
+            op_.inputs.size() - 1,
+            statistics,
+            rms,
+            std::move(named)
+        );
+    } else
+        named = machine::estimate(target_, named);
     if (options_.training)
         named.saved_activation_bytes = statistics;
     return Costs{std::move(original_), std::move(named)};
@@ -423,7 +548,7 @@ quote(
     const auto format = kernel ? std::string(kernel->effective_dtype(options.dtype))
                                : arithmetic_dtype(options, result, invocation.inputs);
     const auto query = options.for_dtype(format);
-    double scratch{};
+    kernels::Guard guard;
     if (kernel) {
         // The launch ABI is fixed for this cut. A visit using different
         // arithmetic can fall back; it cannot be priced as the same kernel.
@@ -433,7 +558,7 @@ quote(
         const auto shape = kernel_shape(*invocation.inputs.front(), kernel->program);
         if (!shape)
             return Unsupported{};
-        const auto guard = kernels::plan_kernel(
+        guard = kernels::plan_kernel(
             kernel->program,
             options.backend,
             format,
@@ -442,16 +567,13 @@ quote(
         );
         if (!guard.supported)
             return Unsupported{};
-        if (kernel->program.family != kernels::KernelFamily::Pointwise)
-            scratch = guard.block * sizeof(float);
     }
     if (invocation.steps.size() != op.members.size()
         || (!op.absorbed_calls.empty() && !options.modules))
         return Unpriced{};
-    auto price = Schedule(invocation, op, query).price(kernel != nullptr);
+    auto price = Schedule(invocation, op, query).price(kernel, guard);
     if (!price)
         return Unpriced{};
-    price->replacement.scratch += scratch;
     return std::move(*price);
 }
 
@@ -486,6 +608,7 @@ price_standard(
     const auto& original = reference.empty() ? terms : reference;
     const auto region = [&](const BoundTypes* types) {
         standard_cost::Invocation invocation;
+        invocation.definitions = &terms;
         invocation.inputs.reserve(pattern.inputs.size());
         invocation.steps.reserve(pattern.members.size());
         for (const Id id : pattern.inputs)

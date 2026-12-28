@@ -1,56 +1,22 @@
 #include "proofline/resources/profile.hpp"
+#include "fingerprint.hpp"
 
 #include <algorithm>
-#include <bit>
-#include <cstdint>
 #include <stdexcept>
 
 namespace proofline::resources {
 namespace {
 
-// Stable, order-independent revision tag for replay diagnostics, not a cache key.
-// Encode lengths and binary64 fields explicitly to keep locale/ABI out of the ID.
-class Fingerprint {
-public:
-    void
-    append(std::string_view text) {
-        word(text.size());
-        for (const unsigned char c : text)
-            byte(c);
-    }
-
-    void
-    append(double x) {
-        word(std::bit_cast<std::uint64_t>(x));
-    }
-
-    [[nodiscard]] std::string
-    label() const {
-        return "physical-v1:" + std::to_string(value_);
-    }
-
-private:
-    void
-    byte(std::uint8_t octet) {
-        value_ ^= octet;
-        value_ *= 1099511628211ULL;
-    }
-
-    void
-    word(std::uint64_t bits) {
-        for (int i = 0; i != 8; ++i) {
-            byte(static_cast<std::uint8_t>(bits));
-            bits >>= 8;
-        }
-    }
-
-    std::uint64_t value_{14695981039346656037ULL};
-};
+double
+sparsity_multiplier(const hardware::Channels& channels) {
+    const auto factor = channels.find("sparse_24_multiplier");
+    return factor == channels.end() ? 1. : std::max(1., factor->second);
+}
 
 std::string
 physical_revision(const ResourceProfile& profile) {
     const Device& d = profile.device();
-    Fingerprint tag;
+    detail::Fingerprint tag;
     tag.append(d.vendor);
     tag.append(d.architecture);
     for (const double quantity :
@@ -87,19 +53,33 @@ physical_revision(const ResourceProfile& profile) {
         tag.append(rate.sparse);
         tag.append(rate.storage_bytes);
     }
-    return tag.label();
+    return tag.label("physical-v1:");
 }
 } // namespace
 
-ResourceProfile::ResourceProfile(Device device, const FormatPolicy& policy)
+ResourceProfile::ResourceProfile(Device device)
     : device_(std::move(device)) {
     const hardware::Channels& channels = device_.channels;
     if (!channels.contains("F"))
         throw std::invalid_argument("missing base throughput channel F");
     const double base = channels.at("F");
-    const auto factor = channels.find("sparse_24_multiplier");
-    const double sparse_factor = factor == channels.end() ? 1. : std::max(1., factor->second);
+    const double sparse_factor = sparsity_multiplier(channels);
     fallback_ = {base, base * sparse_factor, 2.};
+}
+
+ResourceProfile
+ResourceProfile::from_rates(Device device, Rates rates) {
+    ResourceProfile result(std::move(device));
+    result.rates_ = std::move(rates);
+    result.revision_ = physical_revision(result);
+    return result;
+}
+
+ResourceProfile::ResourceProfile(Device device, const FormatPolicy& policy)
+    : ResourceProfile(std::move(device)) {
+    const hardware::Channels& channels = device_.channels;
+    const double base = fallback_.dense;
+    const double sparse_factor = sparsity_multiplier(channels);
     hardware::Channels dense = policy.plan.evaluate(channels, base);
     for (const auto& [key, value] : device_.overrides) {
         const auto alias = policy.aliases.find(key);

@@ -270,3 +270,91 @@ on host load.
 | 4 | 6.294 ms | 0.926 ms |
 | 8 | 90.539 ms | 1.521 ms |
 | 10 | 1026.750 ms | 2.930 ms |
+
+## Discover a region in a saved program
+
+Use a [Semantic IR](source-export.md) and [Constraint IR](constraint-ir.md)
+together, or combine a saved program with a device preset. For a model called
+`Chain` that computes `x @ left @ right` with a 64-wide input:
+
+```bash
+proofline discover egraph --ir chain.json --entry Chain --input x=128,64:bf16 --constraints gpu.json --json
+proofline discover einsum --ir chain.json --entry Chain --input x=128,64:bf16 --gpu h100 --out contract.py
+```
+
+The two projections use the same linked operation IDs. A bare program works
+as well as the full document. Select an inner root with `--region 0`, a full
+site name, or a unique operation or receiver. Omission selects a unique
+maximal compatible root; ambiguous choices list the matching calls. A
+decoder alias such as `decoder.query` selects a representative of identical
+per-layer specializations. Use `--batch-size`, `--prompt-len` and
+`--context-len` for batch, new tokens and full context. Costs are per
+invocation; `visits` records multiplicity.
+
+| Action | Linked projection |
+| --- | --- |
+| `egraph`, `expr` | Native expression rooted at a product, scalar scale, add, last-axis softmax or supported norm. The selected DAG uses local term IDs. Synthetic numeric checks compare the original and selected expressions on the same inputs; batched problems check one slice. |
+| `einsum` | Product chain and exact index extents. `operands` describes inputs to the contraction, including any transposed Linear weights. The runner consumes these prepared operands. Apply any reported `bias_epilogue` after the contraction. |
+| `monoid`, `semiring` | Indexed reduction or online law for softmax, logsumexp, LayerNorm statistics or attention score normalization. The report names the modeled scope. A normalization kernel consumes scores, not Q/K/V. |
+
+The [native projection](../cpp/src/transformation/semantic_search.cpp)
+follows value edges and preserves shared producers. A view or unsupported
+producer becomes an input boundary rather than a guessed algebraic rewrite.
+`site_ids` and `boundary_site_ids` refer to the original linked graph.
+Live FX discovery and recurrence tracing keep their model factories;
+all discovery actions accept a saved physical target.
+
+In Python, call `Engine(machine).discover(subject, action="einsum", region=1)`
+or `discover_ir(subject, machine, ...)`. The MCP tool `proofline_discover`
+takes `ir` and `constraints` as inline objects; supply `entry`, `inputs`,
+`members`, and `bindings` beside them. Literal queries continue to take their
+own expression, preset or equation instead of `ir`.
+
+### Packed weights
+
+Linked algebra distinguishes activation bytes from bytes per stored weight.
+In the e-graph cost catalog, `item` is the activation width, while
+`lhs_item` and `rhs_item` follow the operands of product and add terms.
+Precomputed constants use the target's storage width. If a packed codec
+has no binary roundoff model, `arithmetic_dtype` names the trace format used
+to assess arithmetic after dequantization. `stability_scope` then reads
+`activation_arithmetic_only`: the numerical witness compares the two
+algebraic DAGs and leaves weight quantization error to precision studies.
+
+Contraction planning takes one width per prepared operand. Intermediate
+tensors and the output use activation storage. The capped HBL study adjusts
+the footprint of each projected atomic vector by the ratio of its storage
+width to the activation width. `fast_mem_words` therefore counts equivalent
+activation words. Emitted PyTorch contraction runners expect numeric
+tensors, including weights decoded by the caller.
+
+## One search per operation
+
+A literal equation, catalog preset or saved model is a frontend choice.
+For algebra, the [expression parser](../proofline/discovery/tensor_expression.py)
+and the [linked region projector](../cpp/src/transformation/semantic_search.cpp)
+both produce the same native `Projection`. One equality search sees the
+projection, the pinned device and a numerical budget. The result includes
+the chosen DAG, symbol shapes, physical revision, operand widths and numerical
+scope. Source labels and preset-specific numerical witnesses stay at the
+presentation boundary.
+
+A literal contraction can provide the same per-operand widths as a linked
+product. For instance, this study assigns BF16 activation storage to the
+left matrix and 0.75 bytes per value to its packed right operand:
+
+```python
+from proofline import compile_constraints, solve_einsum_and_hbl_io
+
+device = compile_constraints("h100")
+report = solve_einsum_and_hbl_io(
+    "mk,kn->mn", {"m": 32, "k": 128, "n": 256}, device,
+    dtype="bf16", operand_bytes=[2.0, 0.75],
+)
+assert report["left_to_right_baseline"]["total_hbm_bytes"] == 49152
+```
+
+The same physical binding also applies to indexed reduction and recurrence
+queries, including secondary searches during approximation and checkpoint
+planning. The GPU scalar approximation API supplies its historical one-slot
+division policy to the accelerator study and adapts the result vocabulary.

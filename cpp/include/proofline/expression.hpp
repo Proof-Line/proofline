@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,11 @@ public:
     [[nodiscard]] std::span<const std::string> names() const noexcept;
     [[nodiscard]] const std::string& source() const noexcept;
     [[nodiscard]] bool operator==(const Expression&) const;
+
+    // A degree bound for sums and products of nonnegative inputs and
+    // constants. Branches or other arithmetic leave it unknown. The analysis
+    // reads executable instructions, independent of the diagnostic spelling.
+    [[nodiscard]] std::optional<std::size_t> nonnegative_degree(std::string_view variable) const;
 
     // Place a symbolic tape into a larger frame or permute its columns.
     // Branch targets and the original expression stay unchanged.

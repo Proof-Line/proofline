@@ -650,13 +650,17 @@ from proofline.experiments.policy import (
     _Default,
     measurements,
 )
+from proofline.experiments.semantic import RuntimeCall, RuntimePair, execute_pair
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+from proofline.host.ir import BoundTarget
 
 _HISTORY_STRONG_BUDGET_BYTES: int = DEFAULT_HISTORY_BYTES
 
 
 def benchmark_pair(
-    baseline: nn.Module | Callable[..., Any],
-    candidate: nn.Module | Callable[..., Any],
+    baseline: RuntimeCall | nn.Module | Callable[..., Any],
+    candidate: RuntimeCall | nn.Module | Callable[..., Any],
     example_input: Any,
     *,
     dtype: str | torch.dtype | _Default = _DEFAULT,
@@ -675,6 +679,10 @@ def benchmark_pair(
     max_regression_pct: float | None = None,
     label_baseline: str = "baseline",
     label_candidate: str = "candidate",
+    target: str | GPU | ConstraintIR | BoundTarget | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> dict[str, Any]:
     """Run an interleaved, L2-perturbed paired benchmark with strict parity, isolation, and workload fingerprinting."""
     defaults: dict[str, Any] = effective_settings("bench")
@@ -684,8 +692,59 @@ def benchmark_pair(
         warmup = defaults["warmup"]
     if iters is _DEFAULT:
         iters = defaults["iters"]
-    if seed is _DEFAULT:
-        seed = defaults["seed"]
+    resolved_seed: int = defaults["seed"] if isinstance(seed, _Default) else seed
+    return execute_pair(
+        _measure,
+        baseline,
+        candidate,
+        example_input,
+        target=target,
+        batch_size=batch_size,
+        prompt_len=prompt_len,
+        context_len=context_len,
+        dtype=dtype,
+        backend=backend,
+        warmup=warmup,
+        iters=iters,
+        flush_l2=flush_l2,
+        flush_l2_mb=flush_l2_mb,
+        allow_shared_gpu=allow_shared_gpu,
+        allow_unisolated_module=allow_unisolated_module,
+        check_parity=check_parity,
+        rtol=rtol,
+        atol=atol,
+        seed=resolved_seed,
+        eval_mode=eval_mode,
+        max_regression_pct=max_regression_pct,
+        label_baseline=label_baseline,
+        label_candidate=label_candidate,
+    )
+
+
+def _measure(
+    pair: RuntimePair,
+    *,
+    warmup: int,
+    iters: int,
+    flush_l2: bool,
+    flush_l2_mb: float | None,
+    allow_shared_gpu: bool,
+    allow_unisolated_module: bool,
+    check_parity: bool,
+    rtol: float | None,
+    atol: float | None,
+    max_regression_pct: float | None,
+) -> dict[str, Any]:
+    baseline: Callable[..., Any] = pair.baseline.model
+    candidate: Callable[..., Any] = pair.candidate.model
+    backend: str | None = pair.backend
+    dtype: str | torch.dtype = pair.dtype
+    eval_mode: bool = pair.eval_mode
+    seed: int = pair.seed
+    example_input: Any = pair.inputs
+    label_baseline: str = pair.baseline.label
+    label_candidate: str = pair.candidate.label
+
     if isinstance(warmup, bool) or not isinstance(warmup, int) or warmup < 0:
         raise ValueError(f"warmup must be an integer >= 0, got {warmup!r}")
     if isinstance(iters, bool) or not isinstance(iters, int) or iters < 1:

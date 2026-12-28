@@ -120,4 +120,18 @@ struct Batch {
 [[nodiscard]] Batch
 prepare(const semantics::Region& region, std::span<const OperationFacts> facts, Limits limits);
 
+// Optional physical facts are parallel to OperationFacts so installed facts,
+// batches and jobs retain their existing layouts and aggregate constructors.
+struct Specialization {
+    std::array<double, 3> operand_bytes{};
+    bool bottom_right{};
+};
+
+[[nodiscard]] Batch prepare(
+    const semantics::Region& region,
+    std::span<const OperationFacts> facts,
+    Limits limits,
+    std::span<const Specialization> specializations
+);
+
 } // namespace proofline::kernels::signatures

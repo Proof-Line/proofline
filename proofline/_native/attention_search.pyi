@@ -4,6 +4,7 @@ from typing import Any, TypeAlias
 from .nongemm import Machine
 from .occupancy import Limits
 
+def emitted_element_bytes(dtype: str, /) -> int: ...
 def shapes(
     rows: Sequence[tuple[int, int]],
     columns: Sequence[int],
@@ -62,7 +63,12 @@ class Population:
     ) -> None: ...
 
 Plan: TypeAlias = tuple[
-    int, int, list[int], list[tuple[int, dict[str, Any]]], list[dict[str, Any]]
+    int,
+    int,
+    list[int],
+    list[tuple[int, dict[str, Any]]],
+    list[dict[str, Any]],
+    dict[str, Any],
 ]
 
 class Search:
@@ -74,7 +80,20 @@ class Search:
         launch: object,
         work: object,
         /,
+        max_workspace_bytes: int | None = None,
     ) -> None: ...
+    def axes(
+        self, batch: object, rows: Sequence[int], columns: Sequence[int], /
+    ) -> tuple[list[int], list[int], float]: ...
+    def shapes(
+        self,
+        batch: object,
+        rows: Sequence[tuple[int, int]],
+        splits: Sequence[int],
+        layouts: Sequence[tuple[int, int, int, bool]],
+        policy: object,
+        /,
+    ) -> list[tuple[int, int, int, int]]: ...
     def schedule(
         self,
         batch: object,

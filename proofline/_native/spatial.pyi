@@ -22,6 +22,7 @@ class SpatialModel:
         element_bytes: float,
         limit: int,
         threads: int,
+        partition: tuple[float, float] | None = None,
         /,
     ) -> None: ...
     def forward(

@@ -10,36 +10,35 @@ import math
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import Any
-
-import torch
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import analysis, stages
 from proofline.config import settings
-from proofline.graph.aten import _short_op_name
 from proofline.graph.ir import ComputeDAG
-from proofline.graph.stages import stage_policy, stage_target, stage_trace
-from proofline.graph.storage import StorageLayout, storage_layout
+from proofline.graph.operator_policy import _short_op_name
+from proofline.graph.stages import project_stage_trace, stage_policy, stage_target
+from proofline.graph.storage import StorageLayout, dag_layout, projected_format
 from proofline.graph.trace import CompleteTrace, PartialTrace, TraceResult, report_error
+from proofline.host.ir import SemanticInput, physical
 from proofline.serving.quantization import QUANTIZATION, QuantizationPolicy
+
+if TYPE_CHECKING:
+    import torch
 
 
 def parse_dtype(dtype: Any) -> torch.dtype:
     """Trace the configured execution format, keeping storage cost separate."""
-    from proofline.hardware.formats import NumericFormat, format_spec
+    import torch
+
+    from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
 
     if dtype is None:
         return torch.float32
-    spec: NumericFormat | None = format_spec(dtype)
-    if spec is not None:
-        return {
-            "fp16": torch.float16,
-            "bf16": torch.bfloat16,
-            "fp32": torch.float32,
-            "fp64": torch.float64,
-        }[spec.trace_dtype]
     if isinstance(dtype, torch.dtype):
         return dtype
+    spec: NumericFormat | None = format_spec(dtype)
+    if spec is not None:
+        return getattr(torch, TRACE_TYPES[spec.trace_dtype])
     raise ValueError(f"Unsupported dtype={dtype!r}")
 
 
@@ -173,10 +172,50 @@ class StageCapture:
         }
 
 
-def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
+def prepare(
+    dag: ComputeDAG | TraceResult | SemanticInput,
+    dtype: Any,
+    *,
+    training: bool = False,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+) -> StageCapture:
     """Resolve the execution dtype and project one immutable native trace."""
-    from proofline.hardware.formats import NumericFormat, format_spec
+    from proofline.graph.semantic import observation_at, read_dag
+    from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
 
+    rebind: bool = isinstance(dag, SemanticInput)
+    if isinstance(dag, SemanticInput):
+        observed: ComputeDAG | None = dag._observation
+        if dtype is None:
+            dtype = (
+                observed.notes.get("dtype_key", observed.dtype)
+                if observed is not None
+                else settings("analysis")["dtype"]
+            )
+        # The typed observation already has a stage partition. Borrow it
+        # rather than materializing an editable copy for a numerical check.
+        if (
+            observed is not None
+            and "storage_ledger" in observed.notes.get("stage_summary", {})
+            and "physical_storage" not in observed.notes
+        ):
+            dag = observed
+        else:
+            projected: ComputeDAG | None = observation_at(dag, dtype)
+            dag = (
+                projected
+                if projected is not None
+                else read_dag(
+                    dag,
+                    dtype,
+                    training=training,
+                    batch_size=batch_size,
+                    prompt_len=prompt_len,
+                    context_len=context_len,
+                )
+            )
     if isinstance(dag, CompleteTrace):
         dag = dag.graph
     elif isinstance(dag, PartialTrace):
@@ -194,18 +233,27 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
         dtype if dtype is not None else dag.notes.get("dtype_key", dag.dtype)
     )
     spec: NumericFormat | None = format_spec(requested)
-    if dtype is None and spec is None:
-        # A trace may carry a PyTorch dtype outside the numeric format catalog (e.g. complex).
-        requested = getattr(torch, str(requested), requested)
-    target_dtype: torch.dtype = parse_dtype(requested)
-    if str(target_dtype).removeprefix("torch.") != str(dag.dtype).removeprefix(
-        "torch."
-    ):
+    # A linked program already supplies the concrete execution width. Only
+    # a historical capture missing that fact needs a framework dtype object.
+    width: int = int(dag.notes.get("trace_width") or 0)
+    if projected_format(dag, requested):
+        trace_name: str = dag.dtype
+    elif spec is not None and width:
+        trace_name = TRACE_TYPES[spec.trace_dtype]
+    else:
+        if dtype is None and spec is None:
+            import torch
+
+            requested = getattr(torch, str(requested), requested)
+        target_dtype: torch.dtype = parse_dtype(requested)
+        trace_name = str(target_dtype).removeprefix("torch.")
+        width = target_dtype.itemsize
+    if not rebind and trace_name != str(dag.dtype).removeprefix("torch."):
         raise ValueError(
-            f"{dag.name}: {requested} requires {target_dtype}; retrace the {dag.dtype} DAG"
+            f"{dag.name}: {requested} requires torch.{trace_name}; retrace the {dag.dtype} DAG"
         )
-    trace_name: str = str(target_dtype).removeprefix("torch.")
-    layout: StorageLayout = storage_layout(requested, trace_name, target_dtype.itemsize)
+    layout: StorageLayout = dag_layout(dag, requested, trace_name, width)
+    ss, stage_data = project_stage_trace(dag, layout)
     per: dict[str, Any] = ss["rec"]
     top: list[tuple[str, Any]] = sorted(per.items(), key=lambda kv: -kv[1]["count"])[
         :12
@@ -219,10 +267,11 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
         )
     raw_param_read_bytes: float = 0.0
     param_op_work: float = 0.0
+    physical: bool = "physical_storage" in dag.notes
     for node in dag.nodes:
         node_param_bytes: float = (
             float(sum(node.attrs["param_root_bytes"].values()))
-            if "param_root_bytes" in node.attrs
+            if not physical and "param_root_bytes" in node.attrs
             else float(node.attrs.get("param_bytes", 0.0))
         )
         if node_param_bytes > 0.0:
@@ -230,11 +279,15 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
             param_op_work += float(node.W_fwd)
     if raw_param_read_bytes <= 0.0:
         raw_param_read_bytes = float(ss.get("unique_param_bytes", 0.0))
-    param_read_elements: float = raw_param_read_bytes / max(1, target_dtype.itemsize)
+    param_read_elements: float = (
+        sum(node.attrs["weight_reads"] for node in dag.nodes)
+        if physical and all("weight_reads" in node.attrs for node in dag.nodes)
+        else raw_param_read_bytes / (layout.weight_bytes if physical else max(1, width))
+    )
     return StageCapture(
         layout,
         trace_name,
-        stage_trace(dag, layout),
+        stage_data,
         report_error(dag.notes),
         ss,
         dag.notes.get("trace_assumptions", {}),
@@ -249,15 +302,27 @@ def prepare(dag: ComputeDAG | TraceResult, dtype: Any) -> StageCapture:
 
 
 def check_dag(
-    dag: ComputeDAG | TraceResult,
+    dag: ComputeDAG | TraceResult | SemanticInput,
     gpu: Any,
     dtype: Any = None,
     *,
     include_dequant: bool = False,
+    training: bool = False,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
 ) -> tuple[analysis.TraceCheck, dict[str, Any]]:
     """Keep typed completion available to workflows that can request downstream actions."""
-    captured: StageCapture = prepare(dag, dtype)
-    result: analysis.TraceCheck = captured.check(gpu)
-    return result, captured.report(
-        result, gpu=gpu, include_dequant=include_dequant
-    )
+    with physical(gpu) as target:
+        captured: StageCapture = prepare(
+            dag,
+            dtype,
+            training=training,
+            batch_size=batch_size,
+            prompt_len=prompt_len,
+            context_len=context_len,
+        )
+        result: analysis.TraceCheck = captured.check(target.gpu)
+        return result, captured.report(
+            result, gpu=target.gpu, include_dequant=include_dequant
+        )

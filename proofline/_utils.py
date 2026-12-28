@@ -7,7 +7,8 @@ import numbers
 from collections.abc import Mapping
 from typing import Any
 
-from proofline.hardware.devices import GPU, GPU_PRESETS, parse_device_spec
+from proofline._native.constraints import ConstraintIR
+from proofline.hardware.devices import GPU, GPU_PRESETS, DeviceSelection
 
 
 def ceil_div(n: int, d: int) -> int:
@@ -110,7 +111,7 @@ def sanitize_json(obj: Any) -> Any:
 
 
 def resolve_gpu(
-    gpu: GPU | str | None,
+    gpu: GPU | DeviceSelection | ConstraintIR | str | None,
     *,
     default: str | None = None,
     single_only: bool = False,
@@ -126,12 +127,14 @@ def resolve_gpu(
             raise ValueError(
                 f"gpu must be a non-empty preset string or GPU instance, got {gpu!r}"
             )
-        dev, n_gpu = parse_device_spec(gpu.strip())
-        if single_only and n_gpu != 1:
+        gpu = gpu.strip()
+    if isinstance(gpu, (str, DeviceSelection, ConstraintIR)):
+        selected: DeviceSelection = DeviceSelection.resolve(gpu)
+        if single_only and selected.count != 1:
             raise ValueError(
-                f"{caller} expects a single-GPU preset, got multi-GPU spec {gpu!r} (n_gpu={n_gpu})"
+                f"{caller} expects a single-GPU preset, got multi-GPU spec {gpu!r} (n_gpu={selected.count})"
             )
-        return dev
+        return selected.gpu
     if type_error_on_other and not isinstance(gpu, bool):
         raise TypeError(
             f"{caller} must be a GPU instance, preset string, or None, got {type(gpu).__name__}"

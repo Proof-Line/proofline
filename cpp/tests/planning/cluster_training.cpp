@@ -75,6 +75,16 @@ main() {
         assert(changes[i].change == ranking.impacts[i].change);
         assert(changes[i].saved_usd == ranking.impacts[i].saved_usd);
     }
+    const auto mixed = study.recommend_projected(axes, 5, policy, 8e6);
+    const auto [layout, impacts] = study.analyze_projected(best.layout, policy, 8e6);
+    assert(mixed.top.front().step.goodput() == layout.step.goodput());
+    assert(layout.step.weights == best.step.weights + 2e6);
+    assert(
+        layout.step.optimizer == best.step.optimizer && layout.step.gradients == best.step.gradients
+    );
+    assert(layout.step.reliability.snapshot_bytes == best.step.reliability.snapshot_bytes + 8e6);
+    assert(layout.step.hbm_us > best.step.hbm_us);
+    assert(mixed.impacts.size() == impacts.size());
     // Duplicate alternatives spanning multiple evaluation batches retain stable order.
     axes.schedules.assign(260, Pipeline::simple);
     axes.schedules.front() = Pipeline::interleaved;

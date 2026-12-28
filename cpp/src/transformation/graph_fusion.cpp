@@ -3,12 +3,12 @@
 #include "graph_fusion_composition.hpp"
 #include "graph_fusion_cost.hpp"
 #include "graph_fusion_patterns.hpp"
-#include "projection_cost.hpp"
 #include "proofline/foundation/contraction.hpp"
 #include "proofline/semantics/operators.hpp"
 #include "proofline/semantics/placement.hpp"
 #include "proofline/semantics/projection.hpp"
 #include "proofline/semantics/value_kind.hpp"
+#include "proofline/transformation/specialization.hpp"
 #include "structural_gain.hpp"
 
 #include <algorithm>
@@ -20,6 +20,11 @@
 #include <unordered_set>
 
 namespace proofline::transformation::graph_fusion {
+
+bool
+Kernel::replaces_primitive() const noexcept {
+    return implementation == Implementation::Generated && framework_covered(program);
+}
 
 Options
 Options::for_dtype(std::string_view format) const {
@@ -82,6 +87,8 @@ arithmetic_dtype(
 
 std::string
 PortIssue::reason() const {
+    if (kind == Kind::Resource)
+        return "Launch %" + std::to_string(operand) + ": " + detail;
     return "Operand %" + std::to_string(operand) + " " + detail;
 }
 
@@ -152,6 +159,8 @@ name(Strategy strategy) {
         return "prepack_tile";
     case Strategy::PrepackJoint:
         return "prepack_joint";
+    case Strategy::PackLibraryGemm:
+        return "pack_library_gemm";
     }
     throw std::invalid_argument("Unknown graph fusion strategy");
 }
@@ -240,63 +249,6 @@ separate_bias(const Kernel& kernel, const Terms& terms) {
            && std::ranges::any_of(kernel.members, [&](Id id) { return terms.at(id)->op == "add"; });
 }
 
-// For untimed cuts, compare the panel traffic of the actual schedule
-// against the intermediate it removes. These are requests by thread
-// blocks, not predictions of DRAM misses or elapsed time. Only an observed
-// or modeled target can price cache reuse and occupancy.
-bool
-retain_product(const Terms& terms, const Options& options, const Launch& launch) {
-    const Kernel& kernel = launch.kernel;
-    const KernelProgram& program = kernel.program;
-    if (program.family != KernelFamily::Gemm || kernel.implementation != Implementation::Generated)
-        return false;
-    const std::size_t activations =
-        std::ranges::count_if(
-            program.program,
-            [](const auto& step) { return step.op != kernels::Op::Constant; }
-        )
-        + separate_bias(kernel, terms);
-    if (!activations && !launch.prelude)
-        return true;
-    const auto& lhs = operand_type(terms, kernel.inputs.front());
-    const auto left = machine::projection_matrix(lhs);
-    const auto result = machine::projection_matrix(terms.at(launch.root)->type);
-    if (!left || !result)
-        return kernel.prepared_weight.has_value();
-    const double m = left->rows, k = left->cols, n = result->cols;
-    const auto shape = static_shape(lhs);
-    if (!shape)
-        return false;
-    const auto guard = kernels::plan_kernel(
-        program,
-        options.backend,
-        kernel.dtype,
-        contract(options.numerics),
-        *shape
-    );
-    if (!guard.supported || !guard.block)
-        return false;
-    const double rows = guard.block, columns = program.matrix.tile_n(guard.block);
-    if (kernel.prepared_weight) {
-        // A frozen transpose replaces strided gathers with coalesced loads.
-        // Charge its read and write against the lifetime of the removed
-        // intermediate. Unknown reuse receives credit for one invocation.
-        const double reuse = options.target ? std::max<std::size_t>(1, options.target->reuse) : 1;
-        const double saved = m * (activations * n + (launch.prelude ? k : 0.));
-        return m < rows || saved * reuse < k * n;
-    }
-    // A dense, coalesced dot has no gather/predication disadvantage.
-    // A scalar IEEE transpose, a partial output tile, or a rematerialized
-    // left operand must recover its extra panel requests through fusion.
-    if (!launch.prelude && !(kernel.dtype == "fp32" && program.transpose_b) && n >= columns)
-        return false;
-    const double inputs = launch.prelude ? launch.prelude->input_count : 1;
-    const double rereads =
-        (std::ceil(n / columns) - 1.) * m * k * inputs + (std::ceil(m / rows) - 1.) * k * n;
-    const double saved = 2. * m * (activations * n + (launch.prelude ? k : 0.));
-    return rereads >= saved;
-}
-
 // Partition a straight-line island in reverse dataflow order. Users of a
 // diamond may agree on one launch, even when the producer has several uses.
 // Only disagreement creates a materialization boundary worth reconsidering.
@@ -322,15 +274,13 @@ class Partition {
     bool
     valid(const KernelProgram& program, Id first, std::string_view dtype) const {
         const auto dims = kernel_shape(operand_type(terms_, first), program);
-        return dims
-               && kernels::plan_kernel(
-                      program,
-                      options_.backend,
-                      dtype,
-                      contract(options_.numerics),
-                      *dims
-               )
-                      .supported;
+        if (!dims)
+            return false;
+        const auto policy = contract(options_.numerics);
+        if (!has_launch_limits(options_.for_dtype(dtype).target))
+            return kernels::plan_kernel(program, options_.backend, dtype, policy, *dims).supported;
+        return kernels::kernel_requirements(program, options_.backend, dtype, policy, *dims)
+            .supported;
     }
 
     std::optional<Program>
@@ -576,7 +526,8 @@ class Partition {
         const Pricing pricing(terms_, local);
         if (choice.alternatives.empty())
             choice.original = pricing.original(choice.members);
-        candidate.cost = pricing.mixed(candidate);
+        if (fit_candidate(candidate, terms_, local))
+            candidate.cost = pricing.mixed(candidate);
         // The fixed tile can exceed a profile's workgroup resources even
         // while the same matrix has a feasible library implementation.
         if (candidate.cost && !std::isfinite(candidate.cost->us))
@@ -757,9 +708,18 @@ class Partition {
     void
     compose_pack(Choice& choice, const ProjectionPack& pack) const {
         const std::size_t ordinary = choice.alternatives.size();
-        choice.alternatives.reserve(ordinary + 2);
+        choice.alternatives.reserve(ordinary + 3);
+        std::optional<Candidate> library;
         for (std::size_t i = 0; i < ordinary; ++i) {
             Candidate& candidate = choice.alternatives[i];
+            if (candidate.strategy == Strategy::LibraryGemm && !options_.training) {
+                // Leave the original framework consumer outside the edit.
+                // Its suffix follows the packed projection and gate.
+                library = candidate;
+                library->strategy = Strategy::PackLibraryGemm;
+                library->pack = pack;
+                library->launches.front().kernel.program.broadcast_inputs.clear();
+            }
             if (candidate.strategy == Strategy::TileRecompute
                 || candidate.strategy == Strategy::PrepackTile) {
                 Candidate& combined = choice.alternatives.emplace_back(candidate);
@@ -775,6 +735,8 @@ class Partition {
             );
             candidate.library_prefix += pack.projections.size();
         }
+        if (library)
+            choice.alternatives.push_back(std::move(*library));
         choice.members
             .insert(choice.members.begin(), pack.projections.begin(), pack.projections.end());
         price_projection_pack(terms_, options_.for_dtype(choice.dtype), pack, choice);
@@ -840,8 +802,9 @@ class Partition {
 
     std::optional<Choice>
     tile(Id root, const Kernel& product) const {
-        if (options_.backend != kernels::Backend::Triton
-            || product.program.family != KernelFamily::Gemm)
+        const bool tiled = options_.backend == kernels::Backend::Triton;
+        if (product.program.family != KernelFamily::Gemm
+            || (!tiled && (!options_.frozen || options_.training)))
             return {};
         const Id left = product.inputs.front();
         const auto found = programs_.find(left);
@@ -852,7 +815,7 @@ class Partition {
             return {};
         const Kernel& producer = found->second.body;
         if (producer.program.family == KernelFamily::Gemm)
-            return pipeline(root, product, producer);
+            return tiled ? pipeline(root, product, producer) : std::nullopt;
         if (producer.program.family != KernelFamily::Pointwise)
             return {};
         auto fused = with_prelude(root, product, producer);
@@ -860,18 +823,21 @@ class Partition {
             return {};
         Choice choice{root, fused->kernel.members};
         choice.topology = Topology::Tile;
-        if (count(producer) > 1 || count(product) > 1)
+        const auto pack = projection_pack(producer);
+        if (!tiled && !pack)
+            return {};
+        if (tiled && (count(producer) > 1 || count(product) > 1))
             add(choice, Strategy::Materialize, {{left, producer}, {root, product}});
-        if (producer.members.size() > 1)
+        if (producer.members.size() > 1 || pack)
             add(choice, Strategy::LibraryGemm, {{left, producer}}, product.members);
-        const auto partial = choice.alternatives.size();
-        add(choice, Strategy::TileRecompute, {*fused});
-        add_prepared(choice, *fused);
+        if (tiled) {
+            add(choice, Strategy::TileRecompute, {*fused});
+            add_prepared(choice, *fused);
+        }
         if (choice.alternatives.empty())
             return {};
-        if (choice.alternatives.size() > partial)
-            if (const auto pack = projection_pack(producer))
-                compose_pack(choice, *pack);
+        if (pack)
+            compose_pack(choice, *pack);
         return choice;
     }
 
@@ -980,7 +946,8 @@ plan(const tensor_ir::Function& function, const Options& query) {
             if (candidate.strategy == Strategy::LibraryEpilogue
                 || (candidate.strategy == Strategy::NamedLibrary && !candidate.launches.empty()))
                 candidate.library_call = true;
-            candidate.port_issue = workload_mismatch(terms, options, choice, candidate);
+            if (!candidate.port_issue)
+                candidate.port_issue = workload_mismatch(terms, options, choice, candidate);
             // In an untimed tie, an explicit backend is also a request to
             // emit its supported singleton. Time and storage evidence still
             // compare the actual alternatives on their common boundary.
@@ -990,17 +957,9 @@ plan(const tensor_ir::Function& function, const Options& query) {
                 candidate.structural_adjustment = 0.5;
         }
         const bool projection = choice.pattern && choice.pattern->kind == Pattern::Kind::Projection;
-        if (!options.visits.empty()
+        if ((!options.visits.empty() || (options.target && options.target->constraints))
             && (!choice.pattern || choice.pattern->kind != Pattern::Kind::Standard))
             price_bound_shapes(terms, options.for_dtype(choice.dtype), choice);
-        if (!options.prefer_generated)
-            for (Candidate& candidate : choice.alternatives)
-                if ((!candidate.cost || !candidate.cost->us)
-                    && std::ranges::any_of(candidate.launches, [&](const Launch& launch) {
-                           return retain_product(terms, options, launch);
-                       }))
-                    candidate.structural_adjustment =
-                        -std::max(0., structural_gain(choice, candidate));
         // Never select a numerical SFU approximation structurally without
         // timing evidence showing an SFU wall win (or an explicit pin).
         for (Candidate& candidate : choice.alternatives)
@@ -1051,7 +1010,13 @@ assess(const Choice& choice, const machine::Target& target, std::string site) {
     for (const auto& candidate : choice.alternatives) {
         append(std::string(name(candidate.strategy)), candidate.cost);
         variants.back().structural_gain = structural_gain(choice, candidate);
-        variants.back().set_library(candidate.library_call, !choice.prefer_generated);
+        variants.back().set_provider(
+            candidate.library_call,
+            !choice.prefer_generated,
+            std::ranges::any_of(candidate.launches, [](const Launch& launch) {
+                return launch.kernel.replaces_primitive();
+            })
+        );
         if (candidate.port_issue) {
             variants.back().legal = false;
             variants.back().reason = candidate.port_issue->reason();

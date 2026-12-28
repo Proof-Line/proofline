@@ -68,6 +68,30 @@ reassociate() {
     assert(outer.term.id == 4 && outer.term.inputs == Ids({0, 5}));
     assert(outer.term.location == program.functions.front().terms.back().location);
     assert(block.launches.size() == 2 && block.launches[1].dependencies == Ids{5});
+
+    // Alternate objectives on the same invocation; the linked program
+    // stays untouched and the optional report owns just the latest query.
+    namespace transforms = proofline::transformation;
+    using transforms::rewrites::ChainObjective;
+    transforms::rewrites::ChainQuery assessments;
+    auto target = transforms::machine::from_constraints(
+        proofline::resources::builtin_constraints("h100"),
+        "fp32"
+    );
+    target.measurements["Chain.forward:4"] = {{"original", 1.}, {"work", 10.}};
+    for (const auto objective :
+         {ChainObjective::Target, ChainObjective::Work, ChainObjective::Target}) {
+        assessments.objective = objective;
+        const Module plan = optimize(program, algebraic, &target, "fp32", &assessments);
+        assert(assessments.functions.size() == 1 && assessments.functions.front().size() == 1);
+        const auto& row = assessments.functions.front().front();
+        const bool changed = objective == ChainObjective::Work;
+        assert(row.term == 4 && row.operands == Ids({0, 1, 3}));
+        assert(row.choice.verdict.apply == changed);
+        assert(row.choice.candidate.work == (changed ? 262144 : 4194304));
+        assert(plan.functions.front().edits.size() == (changed ? 1 : 0));
+    }
+    assert(optimize(program, algebraic, &target, "fp32").functions.front().edits.empty());
     auto& function = program.functions.front();
     assert(function.terms[2].inputs == Ids({0, 1}) && function.terms[4].inputs == Ids({2, 3}));
     function.outputs.push_back(2);

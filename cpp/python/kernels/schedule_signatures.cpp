@@ -64,6 +64,8 @@ spatial(py::handle value) {
 // Keep interned field references with this binding, never in the C++ plan.
 struct ScheduleFields {
     CaptureFields capture;
+    py::str bottom_right{"bottom_right"}, causal_alignment{"causal_alignment"},
+        semantic_site{"semantic_site"}, b_a{"b_a"}, b_b{"b_b"}, b_c{"b_c"};
     py::str Q_fwd{"Q_fwd"}, W_fwd{"W_fwd"}, batch{"batch"}, c_in{"c_in"}, c_out{"c_out"},
         d_qk{"d_qk"}, d_v{"d_v"}, dropout_p{"dropout_p"}, groups{"groups"}, h_kv{"h_kv"},
         h_out{"h_out"}, h_q{"h_q"}, has_attn_mask{"has_attn_mask"}, has_bias{"has_bias"},
@@ -74,7 +76,12 @@ struct ScheduleFields {
 };
 
 OperationFacts
-read(const ScheduleFields& keys, const py::dict& data, const std::string& kind) {
+read(
+    const ScheduleFields& keys,
+    const py::dict& data,
+    const std::string& kind,
+    Specialization& layout
+) {
     OperationFacts facts{};
     const auto attr = [&](const py::str& key) -> py::handle {
         return py::handle(PyDict_GetItem(data.ptr(), key.ptr()));
@@ -83,6 +90,12 @@ read(const ScheduleFields& keys, const py::dict& data, const std::string& kind) 
         const py::handle bias = attr(keys.has_bias);
         facts.bias = bias && py::cast<bool>(bias);
         if (kind == "gemm") {
+            if (attr(keys.semantic_site))
+                layout.operand_bytes = {
+                    cost(attr(keys.b_a)).value_or(0.),
+                    cost(attr(keys.b_b)).value_or(0.),
+                    cost(attr(keys.b_c)).value_or(0.)
+                };
             if (attr(keys.m) && attr(keys.n) && attr(keys.k)) {
                 facts.operation = Dense{
                     attr(keys.batch) ? attr(keys.batch).cast<Dimension>() : 1,
@@ -111,6 +124,10 @@ read(const ScheduleFields& keys, const py::dict& data, const std::string& kind) 
         py::handle hkv = attr(keys.inferred_h_kv);
         if (!hkv || hkv.is_none())
             hkv = attr(keys.h_kv);
+        const py::handle alignment = attr(keys.causal_alignment);
+        layout.bottom_right = alignment && PyUnicode_Check(alignment.ptr())
+                                  ? alignment.equal(keys.bottom_right)
+                                  : flag(attr(keys.bottom_right)).value_or(false);
         facts.operation = AttentionFacts{
             {integer(attr(keys.batch)).value_or(0),
              integer(attr(keys.h_q)).value_or(0),
@@ -207,6 +224,7 @@ bind_schedule_signatures(py::module_& module) {
             capture.slice = true;
             capture.outputs.emplace();
             std::vector<OperationFacts> facts;
+            std::vector<Specialization> layouts;
             for (const py::handle node : nodes) {
                 const auto flops = cost(py::getattr(node, keys.W_fwd, py::none()));
                 const auto traffic = cost(py::getattr(node, keys.Q_fwd, py::none()));
@@ -224,12 +242,13 @@ bind_schedule_signatures(py::module_& module) {
                 if (facts.empty()) {
                     capture.instructions.reserve(nodes.size());
                     facts.reserve(nodes.size());
+                    layouts.reserve(nodes.size());
                 }
                 const py::dict attrs = node.attr(keys.capture.attrs).cast<py::dict>();
                 capture.instructions.push_back(keys.capture.read(node, attrs, capture.outputs));
                 const semantics::Id id = capture.instructions.back().id;
                 work.record(id, flops, traffic);
-                facts.push_back(read(keys, attrs, kind));
+                facts.push_back(read(keys, attrs, kind, layouts.emplace_back()));
                 facts.back().id = id;
                 facts.back().work = flops;
             }
@@ -239,7 +258,8 @@ bind_schedule_signatures(py::module_& module) {
                 batch = prepare(
                     semantics::prepare_region(std::move(capture)),
                     facts,
-                    {gemm, attention, reduction}
+                    {gemm, attention, reduction},
+                    layouts
                 );
             return std::pair{std::move(work), std::move(batch)};
         },

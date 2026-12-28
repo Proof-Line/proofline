@@ -1,5 +1,12 @@
 # Hardware as data
 
+The [Constraint IR](architecture.md#model-environment-and-query) describes
+the physical environment. A device name selects a snapshot. Capacities
+and instruction support determine what can fit; rates and latencies feed
+performance models. A catalog can also carry a rental price or a search
+heuristic. Their owners are deployment and scheduling respectively, even
+when they share a file with a physical fact.
+
 The [configuration language](configuration.md) separates four questions:
 
 1. What can one device sustain? [Devices](../proofline/config/data/devices.json)
@@ -18,7 +25,22 @@ The C++ [hardware](../cpp/include/proofline/hardware.hpp),
 these inputs. They contain no GPU preset table. Architecture and instruction
 names are model inputs, not evidence that a CUDA compiler accepts an instruction.
 
-## Published physical profile (2026-12-22)
+## Resolve one compiler target
+
+```sh
+proofline constraints --gpu h100
+proofline --config examples/physical/target.toml constraints -o build/target.json
+proofline schedule gemm --constraints build/target.json --m 256 --n 64 --k 1024 --dtype fp32
+```
+
+[Constraint IR](constraint-ir.md) pins the two views below together with
+format layouts and aliases. The same target drives code generation and
+schedule search. A device file can provide positive `F_bf16`, `F_fp16`,
+`F_fp16_accum` and `F_fp64` probes in addition to the base `F`. An explicit
+`format_rates` entry for that format or its alias takes precedence. A zero
+probe leaves the policy fallback in effect.
+
+## Physical profiles and effective architectures
 
 The resource context publishes two complementary views. A
 [ResourceProfile](../cpp/include/proofline/resources/profile.hpp) resolves

@@ -1,6 +1,7 @@
 #include "emission_internal.hpp"
 #include "opcodes.hpp"
 #include "scalar_expression.hpp"
+#include "triton_rows.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -680,6 +681,168 @@ emit_reverse_vjp(
 }
 
 std::string
+primals(
+    const KernelProgram& kernel,
+    const AdjointPlan& plan,
+    std::string_view ptr,
+    std::string_view mask,
+    bool cache_aux,
+    const std::vector<bool>* live = nullptr
+) {
+    std::string code;
+    for (std::size_t i = 0; i < plan.data_inputs; ++i) {
+        if (live && !(*live)[i])
+            continue;
+        const std::string idx = std::to_string(i);
+        const std::string addr =
+            plan.is_broadcast[i] ? "((offsets // span_" + idx + ") % n_" + idx + ")" : "offsets";
+        code += "        "
+                + slot(i)
+                + " = tl.load(x"
+                + idx
+                + " + " + addr + ", mask="
+                + std::string(mask)
+                + ", other=0.0)\n";
+        code += "        " + slot(i) + " = " + triton_cast(slot(i), TritonCast::Load, ptr) + "\n";
+    }
+    emit_forward_ssa(kernel, code, "        ", ptr, cache_aux, live);
+    return code;
+}
+
+std::string
+vjp_stores(const KernelProgram& kernel, const AdjointPlan& plan, std::string_view mask) {
+    std::string code;
+    emit_reverse_vjp(kernel, plan, code, "        ");
+    for (const std::size_t i : plan.kernel_outputs) {
+        const std::string idx = std::to_string(i);
+        code += "        if NEED_"
+                + idx
+                + ":\n"
+                  "            tl.store(dx"
+                + idx
+                + " + offsets, "
+                + (plan.is_broadcast[i] ? "g" + idx : triton_cast("g" + idx, TritonCast::Store, "dy_ptr"))
+                + ", mask="
+                + std::string(mask)
+                + ")\n";
+    }
+    return code;
+}
+
+// The row VJP is a projection. Its coefficients need a single dot for
+// softmax/RMSNorm and a dot plus a sum for LayerNorm. Accumulate by lane,
+// reduce once per row, then replay each prefix for the pointwise adjoint.
+// For affine gradients each CTA owns its entire stripe. Persist partials
+// between rows of that stripe rather than keeping a width-sized live tile.
+std::string
+stream_backward(const KernelProgram& kernel, const AdjointPlan& plan, const std::string& width) {
+    const bool softmax = kernel.family == KernelFamily::Softmax;
+    const bool centered = kernel.family == KernelFamily::LayerNorm;
+    const bool affine = kernel.weighted() || kernel.shifted();
+    const std::string column = affine ? triton_affine_column(kernel) : "col";
+    const auto value = slot(plan.out_slot);
+    const auto gradient = "g" + std::to_string(plan.out_slot);
+    std::string code;
+    if (!softmax)
+        code += "        rstd_val = tl.load(rstd_ptr + row_id)\n";
+    if (centered)
+        code += "        mean_shifted = tl.load(mean_ptr + row_id)\n"
+                "        anchor = tl.full((), 0.0, tl.float32)\n"
+                "        sum_grad = tl.full((BLOCK,), 0.0, tl.float32)\n";
+    code += "        sum_dot = tl.full((BLOCK,), 0.0, tl.float32)\n";
+    const auto chunk = [&](bool first) {
+        std::string load = "        col = part * BLOCK + lane\n"
+                           "        mask = col < "
+                           + width
+                           + "\n"
+                             "        offsets = row_id * "
+                           + width
+                           + " + "
+                           + column
+                           + "\n"
+                             "        dy = tl.load(dy_ptr + offsets, mask=mask, other=0.0)\n"
+                             "        dy = "
+                           + triton_cast("dy", TritonCast::Load, "dy_ptr")
+                           + "\n";
+        if (!softmax || (!first && !kernel.program.empty()))
+            load += primals(kernel, plan, "dy_ptr", "mask", !first, &plan.slot_read_by_bwd);
+        if (softmax) {
+            load += "        y_sm = tl.load(out_ptr + offsets, mask=mask, other=0.0)\n"
+                    "        y_sm = "
+                    + triton_cast("y_sm", TritonCast::Load, "dy_ptr")
+                    + "\n";
+            return load;
+        }
+        if (centered && first)
+            load += "        if part == 0:\n"
+                    "            anchor = tl.sum(tl.where(col == 0, "
+                    + value
+                    + ", 0.0), axis=0)\n";
+        const std::string translated = centered ? "(" + value + " - anchor - mean_shifted)" : value;
+        load += "        xhat = tl.where(mask, " + translated + " * rstd_val, 0.0)\n";
+        if (kernel.weighted())
+            load += "        w_val = tl.load(w_ptr + "
+                    + column
+                    + ", mask=mask, other=0.0)\n"
+                      "        w_val = "
+                    + triton_cast("w_val", TritonCast::Load, "dy_ptr")
+                    + "\n"
+                      "        dy_w = dy * w_val\n";
+        else
+            load += "        dy_w = dy\n";
+        return load;
+    };
+    const std::string visit = "        for part in range(1 + (" + width + " - 1) // BLOCK):\n";
+    std::string stats = chunk(true);
+    stats += softmax ? "        sum_dot += dy * y_sm\n" : "        sum_dot += dy_w * xhat\n";
+    if (centered)
+        stats += "        sum_grad += dy_w\n";
+    const auto partial =
+        [&](const std::string& pointer, const std::string& flag, const std::string& contribution) {
+            stats += "        if "
+                     + flag
+                     + ":\n"
+                       "            dst = "
+                     + pointer
+                     + " + pid * "
+                     + width
+                     + " + "
+                     + column
+                     + "\n"
+                       "            prior = tl.load(dst, mask=mask & (step != 0), other=0.0)\n"
+                       "            tl.store(dst, prior + "
+                     + contribution
+                     + ", mask=mask)\n";
+        };
+    if (kernel.weighted())
+        partial("partial_dw", "NEED_WEIGHT", "dy * xhat");
+    if (kernel.shifted())
+        partial("partial_db", "NEED_BIAS", "dy");
+    code += visit + indent_triton(stats);
+    code += "        dot = tl.sum(sum_dot, axis=0)" + (softmax ? "" : " / " + width) + "\n";
+    if (centered)
+        code += "        avg = tl.sum(sum_grad, axis=0) / " + width + "\n";
+    std::string reverse = chunk(false);
+    const std::string derivative = softmax    ? "y_sm * (dy - dot)"
+                                   : centered ? "rstd_val * (dy_w - avg - xhat * dot)"
+                                              : "rstd_val * (dy_w - xhat * dot)";
+    reverse += "        " + gradient + " = tl.where(mask, " + derivative + ", 0.0)\n";
+    reverse += vjp_stores(kernel, plan, "mask");
+    code += visit + indent_triton(reverse);
+
+    const std::string lanes = "        lane = tl.arange(0, BLOCK).to(tl.int64)\n";
+    if (!affine)
+        return lanes + "        row_id = tl.program_id(0).to(tl.int64)\n" + code;
+    return lanes
+           + "        pid = tl.program_id(0).to(tl.int64)\n"
+             "        stride = tl.num_programs(0).to(tl.int64)\n"
+             "        for step in range(n_iters):\n"
+             "            row_id = pid + step * stride\n"
+             "            if row_id < rows:\n"
+           + indent_triton(indent_triton(code));
+}
+
+std::string
 wrap_autograd_definitions(
     std::string code,
     LaunchMode mode,
@@ -711,7 +874,8 @@ triton_autograd(
     const std::string& key,
     bool dynamic_epsilon,
     LaunchMode mode,
-    std::optional<std::size_t> fixed_width
+    std::optional<std::size_t> fixed_width,
+    std::span<const LaunchBucket> tiles
 ) {
     if (!supports_autograd(kernel))
         throw std::invalid_argument("Kernel program does not support fused Triton autograd");
@@ -723,6 +887,7 @@ triton_autograd(
     const bool has_weight = kernel.weighted();
     const bool has_bias = kernel.shifted();
     const bool has_affine = has_weight || has_bias;
+    const bool pure_softmax = is_softmax && kernel.program.empty();
     const bool has_broadcast = !kernel.broadcast_inputs.empty();
 
     if (dynamic_epsilon && (!is_norm || kernel.epsilon.has_value()))
@@ -736,6 +901,13 @@ triton_autograd(
     if (!fixed_width)
         fixed_width = kernel.width();
     const std::string width_expr = fixed_width ? std::to_string(*fixed_width) : "width";
+
+    const RowBody body = row_body(kernel, fixed_width);
+    const std::string column = triton_affine_column(kernel);
+    const bool dynamic_stream = body == RowBody::Dynamic;
+    const std::string stream_arg = dynamic_stream ? ", STREAM=width > block" : "";
+    const std::string width_arg =
+        dynamic_stream ? "tl.constexpr(width) if _triton_interpret else width" : "width";
 
     // ---------------- 1. Emit _fwd_kernel_<key> ----------------
     std::string kernels_code = "    @triton.jit\n    def _fwd_kernel_" + key + "(";
@@ -756,75 +928,108 @@ triton_autograd(
     }
     if (is_norm)
         kernels_code += ", epsilon, SAVE_STATS: tl.constexpr";
+    if (dynamic_stream)
+        kernels_code += ", STREAM: tl.constexpr";
     kernels_code += ", BLOCK: tl.constexpr):\n";
     kernels_code +=
         "        simulate_bf16: tl.constexpr = _triton_interpret and out.dtype.element_ty == tl.bfloat16\n";
+    std::string resident_fwd, save_stats, store;
     if (is_pointwise) {
-        kernels_code +=
+        resident_fwd +=
             "        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)\n"
             "        mask = offsets < size\n";
     } else {
-        kernels_code +=
-            "        pid_row = tl.program_id(0).to(tl.int64)\n"
-            "        col = tl.arange(0, BLOCK)\n"
-            "        offsets = pid_row * " + width_expr + " + col\n"
-            "        mask = col < " + width_expr + "\n";
+        resident_fwd += "        pid_row = tl.program_id(0).to(tl.int64)\n"
+                        "        col = tl.arange(0, BLOCK)\n"
+                        "        offsets = pid_row * "
+                        + width_expr
+                        + " + col\n"
+                          "        mask = col < "
+                        + width_expr
+                        + "\n";
     }
-    for (std::size_t i = 0; i < data_inputs; ++i) {
-        const std::string idx = std::to_string(i);
-        const std::string addr =
-            plan.is_broadcast[i] ? "((offsets // span_" + idx + ") % n_" + idx + ")" : "offsets";
-        kernels_code += "        " + slot(i) + " = tl.load(x" + idx + " + " + addr
-                        + ", mask=mask, other=0.0)\n";
-        kernels_code += "        " + slot(i) + " = " + triton_cast(slot(i), TritonCast::Load) + "\n";
-    }
-    std::string fwd_result = emit_forward_ssa(kernel, kernels_code, "        ", "out", false);
+    const auto load = primals(kernel, plan, "out", "mask", false);
+    resident_fwd += load;
+    std::string fwd_result = slot(plan.out_slot);
     if (is_softmax) {
-        kernels_code += "        row = tl.where(mask, " + fwd_result + ", -float('inf'))\n"
-                        "        numerator = tl.exp(row - tl.max(row, axis=0))\n"
-                        "        normalized = numerator / tl.sum(numerator, axis=0)\n";
+        resident_fwd += "        row = tl.where(mask, "
+                        + fwd_result
+                        + ", -float('inf'))\n"
+                          "        numerator = tl.exp(row - tl.max(row, axis=0))\n"
+                          "        normalized = numerator / tl.sum(numerator, axis=0)\n";
         fwd_result = "normalized";
     } else if (is_norm) {
         std::string value = fwd_result;
         if (is_layernorm) {
             if (kernel.program.empty()) {
-                kernels_code += "        first = tl.load(x0 + pid_row * " + width_expr + ")\n"
-                                "        anchor = " + triton_cast("first", TritonCast::Load) + "\n";
+                resident_fwd += "        first = tl.load(x0 + pid_row * "
+                                + width_expr
+                                + ")\n"
+                                  "        anchor = "
+                                + triton_cast("first", TritonCast::Load)
+                                + "\n";
             } else {
-                kernels_code +=
-                    "        anchor = tl.sum(tl.where(col == 0, " + fwd_result + ", 0.0), axis=0)\n";
+                resident_fwd += "        anchor = tl.sum(tl.where(col == 0, "
+                                + fwd_result
+                                + ", 0.0), axis=0)\n";
             }
             value += " - anchor";
         }
-        kernels_code += "        row = tl.where(mask, " + value + ", 0.0)\n";
+        resident_fwd += "        row = tl.where(mask, " + value + ", 0.0)\n";
         if (is_layernorm) {
-            kernels_code += "        mean_shifted = tl.sum(row, axis=0) / " + width_expr + "\n"
-                            "        row = tl.where(mask, row - mean_shifted, 0.0)\n";
+            resident_fwd += "        mean_shifted = tl.sum(row, axis=0) / "
+                            + width_expr
+                            + "\n"
+                              "        row = tl.where(mask, row - mean_shifted, 0.0)\n";
         }
-        kernels_code += "        variance = tl.sum(row * row, axis=0) / " + width_expr + "\n"
-                        "        rstd = tl.rsqrt(variance + epsilon)\n"
-                        "        if SAVE_STATS:\n";
+        resident_fwd += "        variance = tl.sum(row * row, axis=0) / "
+                        + width_expr
+                        + "\n"
+                          "        rstd = tl.rsqrt(variance + epsilon)\n";
+        save_stats = "        if SAVE_STATS:\n";
         if (is_layernorm)
-            kernels_code += "            tl.store(mean_ptr + pid_row, mean_shifted)\n";
-        kernels_code += "            tl.store(rstd_ptr + pid_row, rstd)\n"
-                        "        normalized = row * rstd\n";
+            save_stats += "            tl.store(mean_ptr + pid_row, mean_shifted)\n";
+        save_stats += "            tl.store(rstd_ptr + pid_row, rstd)\n";
+        resident_fwd += save_stats + "        normalized = row * rstd\n";
         fwd_result = "normalized";
         if (has_weight) {
-            kernels_code += "        w_val = tl.load(x" + std::to_string(weight_port)
-                            + " + col, mask=mask, other=0.0)\n"
-                            "        w_val = " + triton_cast("w_val", TritonCast::Load) + "\n";
+            store += "        w_val = tl.load(x"
+                     + std::to_string(weight_port)
+                     + " + "
+                     + column
+                     + ", mask=mask, other=0.0)\n"
+                       "        w_val = "
+                     + triton_cast("w_val", TritonCast::Load)
+                     + "\n";
             fwd_result += " * w_val";
         }
         if (has_bias) {
-            kernels_code += "        b_val = tl.load(x" + std::to_string(bias_port)
-                            + " + col, mask=mask, other=0.0)\n"
-                            "        b_val = " + triton_cast("b_val", TritonCast::Load) + "\n";
+            store += "        b_val = tl.load(x"
+                     + std::to_string(bias_port)
+                     + " + "
+                     + column
+                     + ", mask=mask, other=0.0)\n"
+                       "        b_val = "
+                     + triton_cast("b_val", TritonCast::Load)
+                     + "\n";
             fwd_result += " + b_val";
         }
     }
-    kernels_code += "        tl.store(out + offsets, "
-                    + triton_cast(fwd_result, TritonCast::Store) + ", mask=mask)\n";
+    store += "        tl.store(out + offsets, "
+             + triton_cast(fwd_result, TritonCast::Store)
+             + ", mask=mask)\n\n";
 
+    std::string stream_fwd;
+    if (body != RowBody::Resident)
+        stream_fwd = triton_stream_row(
+            kernel.family,
+            width_expr,
+            load,
+            slot(plan.out_slot),
+            store,
+            save_stats
+        );
+    kernels_code += select_row(body, resident_fwd + store, stream_fwd);
     // ---------------- 2. Emit _bwd_kernel_<key> (only when needed) ----------------
     std::vector<std::size_t> bwd_data_inputs;
     for (std::size_t i = 0; i < data_inputs; ++i)
@@ -872,67 +1077,73 @@ triton_autograd(
             kernels_code += ", NEED_WEIGHT: tl.constexpr";
         if (has_bias)
             kernels_code += ", NEED_BIAS: tl.constexpr";
+        if (dynamic_stream)
+            kernels_code += ", STREAM: tl.constexpr";
         kernels_code += ", BLOCK: tl.constexpr):\n";
         kernels_code +=
             "        simulate_bf16: tl.constexpr = _triton_interpret and dy_ptr.dtype.element_ty == tl.bfloat16\n";
 
+        std::string resident_bwd;
         std::string bwd_indent = "        ";
         std::string bwd_mask = "mask";
 
         if (is_pointwise) {
-            kernels_code +=
+            resident_bwd +=
                 "        offsets = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)\n"
                 "        mask = offsets < size\n";
         } else if (!has_affine) {
-            kernels_code +=
-                "        row_id = tl.program_id(0).to(tl.int64)\n"
-                "        col = tl.arange(0, BLOCK)\n"
-                "        offsets = row_id * " + width_expr + " + col\n"
-                "        mask = col < " + width_expr + "\n";
+            resident_bwd += "        row_id = tl.program_id(0).to(tl.int64)\n"
+                            "        col = tl.arange(0, BLOCK)\n"
+                            "        offsets = row_id * "
+                            + width_expr
+                            + " + col\n"
+                              "        mask = col < "
+                            + width_expr
+                            + "\n";
         } else {
-            kernels_code +=
-                "        pid = tl.program_id(0).to(tl.int64)\n"
-                "        stride = tl.num_programs(0).to(tl.int64)\n"
-                "        col = tl.arange(0, BLOCK)\n"
-                "        mask = col < " + width_expr + "\n";
+            resident_bwd += "        pid = tl.program_id(0).to(tl.int64)\n"
+                            "        stride = tl.num_programs(0).to(tl.int64)\n"
+                            "        col = tl.arange(0, BLOCK)\n"
+                            "        mask = col < "
+                            + width_expr
+                            + "\n";
             if (has_weight) {
-                kernels_code +=
-                    "        w_val = tl.load(w_ptr + col, mask=mask, other=0.0)\n"
-                    "        w_val = " + triton_cast("w_val", TritonCast::Load, "dy_ptr") + "\n"
-                    "        if NEED_WEIGHT:\n"
-                    "            acc_dw = tl.full((BLOCK,), 0.0, tl.float32)\n";
+                resident_bwd += "        w_val = tl.load(w_ptr + "
+                                + column
+                                + ", mask=mask, other=0.0)\n"
+                                  "        w_val = "
+                                + triton_cast("w_val", TritonCast::Load, "dy_ptr")
+                                + "\n"
+                                  "        if NEED_WEIGHT:\n"
+                                  "            acc_dw = tl.full((BLOCK,), 0.0, tl.float32)\n";
             }
             if (has_bias) {
-                kernels_code +=
-                    "        if NEED_BIAS:\n"
-                    "            acc_db = tl.full((BLOCK,), 0.0, tl.float32)\n";
+                resident_bwd += "        if NEED_BIAS:\n"
+                                "            acc_db = tl.full((BLOCK,), 0.0, tl.float32)\n";
             }
-            kernels_code +=
-                "        for step in range(n_iters):\n"
-                "            row_id = pid + step * stride\n"
-                "            row_valid = row_id < rows\n"
-                "            safe_row = tl.where(row_valid, row_id, 0)\n"
-                "            row_mask = tl.where(row_valid, mask, False)\n"
-                "            offsets = row_id * " + width_expr + " + col\n";
+            resident_bwd += "        for step in range(n_iters):\n"
+                            "            row_id = pid + step * stride\n"
+                            "            row_valid = row_id < rows\n"
+                            "            safe_row = tl.where(row_valid, row_id, 0)\n"
+                            "            row_mask = tl.where(row_valid, mask, False)\n"
+                            "            offsets = row_id * "
+                            + width_expr
+                            + " + "
+                            + column
+                            + "\n";
             bwd_indent = "            ";
             bwd_mask = "row_mask";
         }
 
         const auto bline = [&](std::string_view text) {
-            kernels_code.append(bwd_indent).append(text).push_back('\n');
+            resident_bwd.append(bwd_indent).append(text).push_back('\n');
         };
         bline("dy = tl.load(dy_ptr + offsets, mask=" + bwd_mask + ", other=0.0)");
         bline("dy = " + triton_cast("dy", TritonCast::Load, "dy_ptr"));
-        for (const std::size_t i : bwd_data_inputs) {
-            const std::string idx = std::to_string(i);
-            const std::string addr =
-                plan.is_broadcast[i] ? "((offsets // span_" + idx + ") % n_" + idx + ")" : "offsets";
-            bline(slot(i) + " = tl.load(x" + idx + " + " + addr + ", mask=" + bwd_mask + ", other=0.0)");
-            bline(slot(i) + " = " + triton_cast(slot(i), TritonCast::Load, "dy_ptr"));
+        if (!pure_softmax) {
+            const auto values = primals(kernel, plan, "dy_ptr", bwd_mask, true, &plan.slot_read_by_bwd);
+            resident_bwd += has_affine ? indent_triton(values) : values;
         }
-        (void)emit_forward_ssa(
-            kernel, kernels_code, bwd_indent, "dy_ptr", true, &plan.slot_read_by_bwd
-        );
 
         const std::string g_out = "g" + std::to_string(plan.out_slot);
         if (is_pointwise) {
@@ -974,15 +1185,9 @@ triton_autograd(
                     bline("first = tl.load(x0 + row_id * " + width_expr + ")");
                 bline("anchor = " + triton_cast("first", TritonCast::Load, "dy_ptr"));
             } else {
-                bline(
-                    "anchor = tl.sum(tl.where(" + bwd_mask + " & (col == 0), " + slot(plan.out_slot)
-                    + ", 0.0), axis=0)"
-                );
+                bline("anchor = tl.sum(tl.where(" + bwd_mask + " & (col == 0), " + slot(plan.out_slot) + ", 0.0), axis=0)");
             }
-            bline(
-                "xhat = tl.where(" + bwd_mask + ", ((" + slot(plan.out_slot)
-                + " - anchor) - mean_shifted) * rstd_val, 0.0)"
-            );
+            bline("xhat = tl.where(" + bwd_mask + ", ((" + slot(plan.out_slot) + " - anchor) - mean_shifted) * rstd_val, 0.0)");
             if (has_weight) {
                 bline("dy_w = tl.where(" + bwd_mask + ", dy * w_val, 0.0)");
                 bline("if NEED_WEIGHT:");
@@ -999,33 +1204,30 @@ triton_autograd(
             bline(g_out + " = tl.where(" + bwd_mask + ", rstd_val * (dy_w - c1 - xhat * c2), 0.0)");
         }
 
-        emit_reverse_vjp(kernel, plan, kernels_code, bwd_indent);
-
-        for (const std::size_t i : plan.kernel_outputs) {
-            const std::string idx = std::to_string(i);
-            bline("if NEED_" + idx + ":");
-            if (plan.is_broadcast[i]) {
-                // Broadcast intermediates stay in FP32 for exact deterministic host reduction.
-                bline("    tl.store(dx" + idx + " + offsets, g" + idx + ", mask=" + bwd_mask + ")");
-            } else {
-                bline(
-                    "    tl.store(dx" + idx + " + offsets, "
-                    + triton_cast("g" + idx, TritonCast::Store, "dy_ptr") + ", mask=" + bwd_mask
-                    + ")"
-                );
-            }
-        }
+        const auto writes = vjp_stores(kernel, plan, bwd_mask);
+        resident_bwd += has_affine ? indent_triton(writes) : writes;
 
         if (has_weight) {
-            kernels_code +=
-                "        if NEED_WEIGHT:\n"
-                "            tl.store(partial_dw + pid * " + width_expr + " + col, acc_dw, mask=mask)\n";
+            resident_bwd += "        if NEED_WEIGHT:\n"
+                            "            tl.store(partial_dw + pid * "
+                            + width_expr
+                            + " + "
+                            + column
+                            + ", acc_dw, mask=mask)\n";
         }
         if (has_bias) {
-            kernels_code +=
-                "        if NEED_BIAS:\n"
-                "            tl.store(partial_db + pid * " + width_expr + " + col, acc_db, mask=mask)\n";
+            resident_bwd += "        if NEED_BIAS:\n"
+                            "            tl.store(partial_db + pid * "
+                            + width_expr
+                            + " + "
+                            + column
+                            + ", acc_db, mask=mask)\n";
         }
+
+        std::string stream_bwd;
+        if (body != RowBody::Resident)
+            stream_bwd = stream_backward(kernel, plan, width_expr);
+        kernels_code += select_row(body, resident_bwd, stream_bwd);
     }
 
     std::string source =
@@ -1057,7 +1259,7 @@ triton_autograd(
                   "    grid: tuple[int] = (triton.cdiv(size, block),)\n";
     } else {
         if (!fixed_width)
-            source += "    width: int = x0.shape[-1]\n";
+            source += "    width: int = " + row_width_expression(kernel, "x0.shape") + "\n";
         source += "    rows: int = x0.numel() // " + width_expr + "\n"
                   "    grid: tuple[int] = (rows,)\n";
     }
@@ -1081,14 +1283,14 @@ triton_autograd(
     if (is_pointwise)
         source += ", size";
     else if (!fixed_width)
-        source += ", width";
+        source += ", " + width_arg;
     for (const std::size_t i : kernel.broadcast_inputs) {
         const std::string idx = std::to_string(i);
         source += ", span_" + idx + ", n_" + idx;
     }
     if (is_norm)
         source += ", eps, SAVE_STATS=False";
-    source += ", BLOCK=block, num_warps=warps, enable_fp_fusion=False)\n"
+    source += stream_arg + ", BLOCK=block, " + triton_team(kernel) + ", enable_fp_fusion=False)\n"
               "    return out\n";
 
     // torch.autograd.Function subclass
@@ -1102,7 +1304,7 @@ triton_autograd(
                   "        grid: tuple[int] = (triton.cdiv(size, block),)\n";
     } else {
         if (!fixed_width)
-            source += "        width: int = x0.shape[-1]\n";
+            source += "        width: int = " + row_width_expression(kernel, "x0.shape") + "\n";
         source += "        rows: int = x0.numel() // " + width_expr + "\n"
                   "        grid: tuple[int] = (rows,)\n";
     }
@@ -1127,14 +1329,14 @@ triton_autograd(
     if (is_pointwise)
         source += ", size";
     else if (!fixed_width)
-        source += ", width";
+        source += ", " + width_arg;
     for (const std::size_t i : kernel.broadcast_inputs) {
         const std::string idx = std::to_string(i);
         source += ", span_" + idx + ", n_" + idx;
     }
     if (is_norm)
         source += ", eps, SAVE_STATS=True";
-    source += ", BLOCK=block, num_warps=warps, enable_fp_fusion=False)\n";
+    source += stream_arg + ", BLOCK=block, " + triton_team(kernel) + ", enable_fp_fusion=False)\n";
 
     // Minimal saved tensors (only live inputs/stats actually read in backward)
     std::string saved_list;
@@ -1280,7 +1482,7 @@ triton_autograd(
             source += "        grid: tuple[int] = (triton.cdiv(size, block),)\n";
         } else {
             if (!fixed_width)
-                source += "        width: int = dy.shape[-1]\n";
+                source += "        width: int = " + row_width_expression(kernel, "dy.shape") + "\n";
             source += "        rows: int = dy.numel() // " + width_expr + "\n";
             if (has_affine) {
                 std::string affine_need;
@@ -1362,7 +1564,7 @@ triton_autograd(
                 if (has_affine)
                     add_arg("rows");
                 if (!fixed_width)
-                    add_arg("width");
+                    add_arg(width_arg);
                 if (has_affine)
                     add_arg("n_iters");
             }
@@ -1383,8 +1585,10 @@ triton_autograd(
                 add_arg("NEED_WEIGHT=need_weight");
             if (has_bias)
                 add_arg("NEED_BIAS=need_bias");
+            if (dynamic_stream)
+                add_arg("STREAM=width > block");
             add_arg("BLOCK=block");
-            add_arg("num_warps=warps");
+            add_arg(triton_team(kernel));
             add_arg("enable_fp_fusion=False");
             bwd_call += ")";
 
@@ -1463,9 +1667,22 @@ triton_autograd(
                     "    out: torch.Tensor = _run_" + key + "(args, block, warps)\n"
                     "    return out, lambda values: _run_" + key + "(values, block, warps)\n";
     } else {
-        source += "\n\ndef _launch_" + key + "(args: " + args_type
-                  + ", block: int, warps: int) -> torch.Tensor:\n"
-                    "    return _run_" + key + "(args, block, warps)\n";
+        source += "\n\ndef _launch_" + key + "(args: " + args_type;
+        if (tiles.empty())
+            source += ", block: int, warps: int";
+        source += ") -> torch.Tensor:\n";
+        if (!tiles.empty()) {
+            const std::string extent = is_pointwise ? "args[0].numel()"
+                                       : fixed_width
+                                           ? width_expr
+                                           : row_width_expression(kernel, "args[0].shape");
+            source += "    size: int = "
+                      + extent
+                      + "\n    block, warps = "
+                      + launch_tile(tiles, "size")
+                      + "\n";
+        }
+        source += "    return _run_" + key + "(args, block, warps)\n";
     }
     return source;
 }

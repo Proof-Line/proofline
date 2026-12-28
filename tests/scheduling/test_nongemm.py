@@ -125,3 +125,49 @@ def test_custom_device_with_zero_cache_reloads_rows() -> None:
     report: dict[str, Any] = solve_fused_reduction_schedule(num_rows=4, hidden_dim=512, device=gpu)
     two_pass: dict[str, Any] = report["regime_comparison"]["looped_two_pass"]
     assert two_pass["second_pass_l2_resident_est"] is False
+
+
+def test_detached_environment_pins_isa_storage_and_occupancy() -> None:
+    from proofline import ConstraintIR, compile_constraints
+
+    # The same token has a storage convention and a more specific ISA alias.
+    # The effective device differs from the shipped H100 on all three axes.
+    overlay: dict[str, Any] = {
+        "catalogs": {
+            "devices": {"h100": {"BW": 1.15e12}},
+            "architectures": {
+                "sm90": {
+                    "max_threads_per_cta": 128,
+                    "mma_aliases": {"experimental": "fp16"},
+                }
+            },
+            "formats": {"bf16": {"aliases": ["experimental"], "storage_bytes": 4.0}},
+        }
+    }
+
+    def solve(device: str | ConstraintIR) -> list[dict[str, Any]]:
+        return [
+            solve_attention_schedule(device=device, dtype="experimental"),
+            solve_moe_grouped_gemm_schedule(device=device, dtype="experimental"),
+            solve_fused_reduction_schedule(device=device, dtype="experimental"),
+        ]
+
+    with use_config(overlay):
+        reference: list[dict[str, Any]] = solve("h100")
+        saved: dict[str, Any] = compile_constraints("h100").to_dict()
+    ir: ConstraintIR = ConstraintIR.from_dict(saved)
+    detached: list[dict[str, Any]] = solve(ir)
+    for result, expected in zip(detached, reference, strict=True):
+        assert result["constraint_revision"] == ir.revision()
+        assert result["problem"]["dtype"] == "bf16"
+        assert result["work_summary"] == expected["work_summary"]
+        assert result["best_schedule"] == expected["best_schedule"]
+        assert result["rejection_histogram"] == expected["rejection_histogram"]
+    instruction: str = ir.instruction("fp16")["instruction_family"]
+    assert instruction in detached[0]["pipeline_isa_note"]
+    assert instruction in detached[1]["pipeline_isa_note"]
+    assert detached[2]["best_schedule"]["block_threads"] <= 128
+
+    # The cache shares choices across equal physical inputs, not caller labels.
+    saved["name"] = "Second device"
+    assert solve(ConstraintIR.from_dict(saved))[2]["device"] == "Second device"

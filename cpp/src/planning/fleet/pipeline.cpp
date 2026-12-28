@@ -22,10 +22,18 @@ divide(Count x, Count y) {
 struct Stage {
     Count layers, moe, attention, local_seq, expert_dp;
     double tokens, skew, backbone, experts, hidden, peak_us;
+    double vocabulary_delta;
 };
 
 Stage
-stage_shape(Step& s, const Model& m, const Training& t, const Device& gpu, const Layout& l) {
+stage_shape(
+    Step& s,
+    const Model& m,
+    const Training& t,
+    const Device& gpu,
+    const Layout& l,
+    double vocabulary_delta
+) {
     const Count seqs = divide(t.batch, l.dp);
     s.micro_batch = std::min(t.micro_batch, seqs);
     s.micro_batches = divide(seqs, s.micro_batch);
@@ -46,7 +54,8 @@ stage_shape(Step& s, const Model& m, const Training& t, const Device& gpu, const
         layers * m.backbone_layer + m.embeddings / l.pp,
         moe * (m.experts / l.ep) * m.expert_unit,
         tokens * m.width * m.activation_bytes,
-        gpu.flops_per_sec * t.efficiency / 1e6
+        gpu.flops_per_sec * t.efficiency / 1e6,
+        vocabulary_delta / l.pp / l.tp
     };
 }
 
@@ -62,7 +71,10 @@ allocate(Step& s, const Model& m, const Training& t, const Layout& l, const Stag
     };
     const bool dual = l.pipeline == Pipeline::bidirectional && l.pp >= 2;
     const double copies = dual ? t.duplicate_weights : 1;
-    s.weights = resident(3) * m.weight_bytes * copies;
+    // A wider vocabulary affects weight storage and reads, not the
+    // number of trainable elements in gradients or optimizer state.
+    s.weights =
+        (resident(3) * m.weight_bytes + stage.vocabulary_delta / (l.zero >= 3 ? l.dp : 1)) * copies;
     s.gradients = resident(2) * std::max(t.gradient_bytes, m.weight_bytes) * copies;
     s.optimizer = resident(1) * t.optimizer_bytes;
     const double in_flight = l.pipeline == Pipeline::split_backward
@@ -266,7 +278,8 @@ time_step(
     const double weights = (stage.layers * (m.backbone_layer / l.tp)
                             + stage.moe * (m.active_experts_per_layer * stage.skew / l.tp)
                             + m.embeddings / (l.tp * l.pp))
-                           * m.weight_bytes;
+                               * m.weight_bytes
+                           + stage.vocabulary_delta;
     const double activations = stage.layers
                                * stage.tokens
                                * m.width
@@ -305,11 +318,12 @@ checkpoint(
     const Training& t,
     const Network& fabric,
     const Device& gpu,
-    const Step& step
+    const Step& step,
+    double vocabulary_delta
 ) {
     const Count nodes = divide(t.ranks, fabric.ranks_per_node);
     const double mtbf = mtbf_hours(t.ranks, nodes, r.gpu_afr, r.node_afr);
-    const double payload = m.total_params * (m.weight_bytes + t.optimizer_bytes);
+    const double payload = m.total_params * (m.weight_bytes + t.optimizer_bytes) + vocabulary_delta;
     const double write_s = payload / (r.checkpoint_gbs * 1e9);
     const double pause_s =
         r.pause_seconds
@@ -362,6 +376,19 @@ train(
     const Recovery& r,
     std::span<const Layout> layouts
 ) {
+    return train_projected(m, gpu, fabric, t, r, layouts, 0.);
+}
+
+std::vector<Step>
+train_projected(
+    const Model& m,
+    const Device& gpu,
+    const Network& fabric,
+    const Training& t,
+    const Recovery& r,
+    std::span<const Layout> layouts,
+    double vocabulary_delta
+) {
     if (t.batch <= 0
         || t.micro_batch <= 0
         || t.sequence <= 0
@@ -391,13 +418,13 @@ train(
     for (const auto& layout : layouts) {
         validate_layout(layout, t.ranks);
         auto& step = results.emplace_back();
-        const auto shape = stage_shape(step, m, t, gpu, layout);
+        const auto shape = stage_shape(step, m, t, gpu, layout, vocabulary_delta);
         allocate(step, m, t, layout, shape);
         const auto sync = synchronize(step, m, t, fabric, gpu, layout, shape);
         time_step(step, m, t, gpu, layout, shape, sync);
         step.stragglers = tail;
         step.elapsed_ms = step.ideal_ms * tail.multiplier;
-        step.reliability = checkpoint(r, m, t, fabric, gpu, step);
+        step.reliability = checkpoint(r, m, t, fabric, gpu, step, vocabulary_delta);
         step.ideal_mfu = work / (step.ideal_ms * 1e-3 * peak) * 100;
         step.mfu = work / (step.elapsed_ms * 1e-3 * peak) * 100;
         step.tokens_per_second = tokens / (step.elapsed_ms * 1e-3);

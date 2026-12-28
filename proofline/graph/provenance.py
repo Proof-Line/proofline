@@ -65,6 +65,8 @@ def bind_view(
                 cg0 and (ot.is_floating_point() or ot.is_complex())
             )
             trace._tensor_trainable_param[oid] = tp0
+            if short == "detach" or not grad_active_v or in0_id in trace._detached_views:
+                trace._detached_views.add(oid)
 
             # Classify whether this view preserves the exact last-2 (row, col) axis mapping
             preserves_last2 = False
@@ -151,9 +153,10 @@ def bind_view(
                     # Intervals are relative to the captured tensor's first
                     # element, which can itself be a slice of a larger tensor.
                     root_sig: tuple[Any, ...] = trace._tensor_view_sig[root_id]
-                    off_b = int(ot.storage_offset()) * int(ot.element_size()) - int(
-                        root_sig[0]
-                    ) * int(root_sig[3])
+                    origin: int = (
+                        0 if root_id in trace._shared_parameter_roots else int(root_sig[0]) * int(root_sig[3])
+                    )
+                    off_b = int(ot.storage_offset()) * int(ot.element_size()) - origin
                     end_b = min(base_max, off_b + nb) if base_max else (off_b + nb)
                     trace._tensor_range[oid] = (off_b, end_b) if end_b >= off_b else None
                 else:

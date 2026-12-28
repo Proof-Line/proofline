@@ -39,4 +39,78 @@ main() {
         (void)schedule_reduction(request, 4, width);
         assert(false);
     } catch (const std::invalid_argument&) {}
+
+    // Three processors, one resident block each. A warp shuffle requires
+    // no user shared bytes; the block reservation consumes the entire SM.
+    request.operation = {RowPattern::normalized, 5, 1, 0};
+    request.policy.threads.clear();
+    request.policy.splits.clear();
+    request.policy.split_min_width = 1;
+    request.machine.processors = 3;
+    request.limits.max_threads = 32;
+    request.limits.smem_per_sm = 1024;
+    request.register_limit = 36;
+    request.top_k = 64;
+    const ReductionPlan narrow = schedule_reduction(request, 1, 64);
+    assert(narrow.domain.threads.size() == 1 && narrow.domain.threads.front() == 32);
+    assert(narrow.domain.capacity.shared_bytes == 0 && !narrow.winners[1]);
+    assert(narrow.domain.splits.size() == 3 && narrow.domain.splits.back() == 3);
+    // One register-resident row, two streaming widths, two scalar cuts.
+    assert(narrow.attempted == 5 && narrow.feasible == 5);
+    assert(narrow.capacity.register_elements == (36 - 28) * 32);
+    request.limits.smem_per_sm = 2048;
+    const ReductionPlan twice = schedule_reduction(request, 1, 64);
+    assert(twice.domain.splits.size() == 6 && twice.feasible == 8);
+    // Align cuts to the actual scalar instruction: aligning to the row's
+    // maximum 8-wide instruction would strand an empty fifth block.
+    const auto five = std::ranges::find(twice.ranked, 5, &ReductionSchedule::split);
+    assert(five != twice.ranked.end() && five->vector_elements == 1 && five->chunk == 13);
+    const ReductionGrid projected{1, 64, 64, 8, {{2, 32, 1, {1, 32, 1, 0, 1}, 2. / 3}}};
+    assert(schedule_reduction(request, projected).feasible == 1);
+    request.lowering = RowLowering::streaming;
+    assert(schedule_reduction(request, projected).feasible == 0);
+
+    // A one-byte traffic hypothesis leaves the BF16 pointer ABI intact.
+    request.element_bytes = 1.;
+    request.pointer_bytes = 2;
+    const ReductionPlan emitted = schedule_reduction(request, 2, 64);
+    assert(emitted.vector_elements == 8 && emitted.traffic == 5 * 64);
+    request.lowering = RowLowering::any;
+    const ReductionPlan analytical = schedule_reduction(request, 2, 64);
+    assert(analytical.vector_elements == 16 && analytical.traffic == emitted.traffic);
+
+    // A compact RMS record consumes one FP32 word. Rebinding an unlisted
+    // scalar variant preserves its own cut rather than the widest load's.
+    request.lowering = RowLowering::triton;
+    request.register_limit = 43;
+    request.workspace_capacity_bytes = 20;
+    request.trial = {1, 5, 16, 1, 13};
+    const ReductionPlan fifth = schedule_reduction(request, 1, 64);
+    assert(fifth.feasible == 1 && fifth.ranked.front().register_grant == 40);
+    assert(fifth.ranked.front().merge_iteration_elements() == 8);
+    request.trial.chunk = 14;
+    assert(schedule_reduction(request, 1, 64).feasible == 0);
+    request.trial = {};
+    request.max_workspace_bytes = 16.;
+    assert(schedule_reduction(request, 1, 64).domain.splits.back() == 4);
+    assert(request.workspace_capacity_bytes == 20);
+    request.max_workspace_bytes = 0.;
+    assert(schedule_reduction(request, 1, 64).domain.splits.size() == 1);
+    request.workspace_capacity_bytes = 0.;
+    assert(request.workspace_split_limit(1) == 0);
+    request.max_workspace_bytes = 64.;
+    request.workspace_capacity_bytes = 19;
+    assert(request.workspace_split_limit(1) == 4);
+    assert(schedule_reduction(request, 1, 64).domain.splits.back() == 4);
+    request.operation.pattern = RowPattern::centered;
+    assert(request.partial_words() == 2 && request.workspace_split_limit(1) == 2);
+    request.operation.pattern = RowPattern::scalar_loss;
+    assert(request.partial_words() == 3 && request.workspace_split_limit(1) == 1);
+    request.lowering = RowLowering::any;
+    assert(request.partial_words() == 4 && request.workspace_split_limit(1) == 1);
+    request.policy.splits = {2};
+    request.register_limit = 255;
+    const ReductionPlan forced = schedule_reduction(request, 1, 64);
+    assert(forced.feasible == 0 && forced.attempted == 5);
+    assert(forced.rejections.at("workspace_cap_exceeded") == forced.attempted);
 }

@@ -4,6 +4,8 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
+#include <limits>
 #include <map>
 #include <span>
 #include <string_view>
@@ -26,6 +28,8 @@ struct Machine {
 };
 
 struct Locality {
+    // Empty derives the traversal over 1..tiles_m. Explicit heights retain
+    // caller order for ties. Group selection is local to one output grid.
     std::vector<Count> groups;
     Count waves;
     Count fallback_group;
@@ -108,6 +112,15 @@ struct Domain {
     double workspace_fraction;
     std::size_t reject_limit;
     bool exhaustive;
+    // The allocator joins the machine and request once, before imposing
+    // per-protocol shard bounds or replaying explicitly supplied points.
+    double workspace_limit_bytes = std::numeric_limits<double>::infinity();
+};
+
+// Logical bytes transferred per left, right and output element. An emitted
+// backend can use a different physical pointer width for its allocations.
+struct GemmWidths {
+    double left, right, output;
 };
 
 struct Gemm {
@@ -189,6 +202,19 @@ struct Search {
 [[nodiscard]] Search
 search(const Gemm& problem, const Machine& machine, const Domain& domain, std::size_t top_k);
 
+// A backend can cap warps per output tile before pricing and allocation.
+// Concrete operands also determine CTA allocation; the traffic model
+// retains its own byte width. Ordinary search uses one width for both.
+using WarpLimit = int (*)(Count rows, Count columns);
+[[nodiscard]] Search search_with_warp_limit(
+    const Gemm&,
+    const Machine&,
+    const Domain&,
+    std::size_t top_k,
+    WarpLimit,
+    double operand_bytes
+);
+
 struct Extent {
     Count h;
     Count w;
@@ -236,6 +262,43 @@ struct Frontier {
     std::vector<SpatialTile> rejected;
 };
 
+// On each unrestricted axis (empty span), generate all positive integer
+// extents that the semantic grid and a resident CTA can accommodate.
+struct SpatialDomain {
+    std::span<const std::array<Count, 2>> tiles;
+    std::span<const Count> channels;
+    std::span<const Count> warps;
+    std::size_t alternatives;
+    double preferred_shared_bytes{};
+    bool monotone_halo{};
+    bool binary_warps{};
+    double preferred_overhead_pct{std::numeric_limits<double>::infinity()};
+};
+
+struct SpatialCoverage {
+    Count shared_bytes{}, warp_limit{};
+    Count planes{}, fitting_planes{}, max_channels{}, max_warps{};
+    Count feasible{}, scored{};
+    bool derive_tiles{}, derive_channels{}, derive_warps{}, binary_warps{};
+};
+
+struct SpatialReport {
+    std::vector<Extent> extents;
+    Frontier frontier;
+    SpatialCoverage coverage;
+};
+
+// Each clipped plane is measured once. If it becomes the new optimum,
+// retain() can preserve its caller-owned provenance before the next probe.
+[[nodiscard]] SpatialReport solve_spatial(
+    const Spatial& problem,
+    const Machine& machine,
+    const SpatialDomain& domain,
+    const std::function<Extent(Count, Count)>& measure,
+    const std::function<void()>& retain = {}
+);
+
+// Explicit, pre-measured SDK query; indices refer to the caller's rows.
 [[nodiscard]] Frontier spatial(
     const Spatial& problem,
     const Machine& machine,

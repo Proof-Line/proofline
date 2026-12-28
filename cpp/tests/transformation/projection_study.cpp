@@ -15,6 +15,11 @@ main() {
     assert(2 * witness.objective == 3 * witness.denominator);
     assert(sized.study.levels[1].minimum_io > sized.study.compulsory);
     assert(sized.study.paths->at(1).total.work == sized.study.work);
+    const std::array<double, 2> widths{2., 0.75};
+    const auto packed = analyze(gemm, gpu, policy, widths);
+    assert(packed.study.compulsory == 4096. * 4096 * 4.75);
+    assert(packed.study.paths->at(2).total.traffic == packed.study.compulsory);
+    assert(packed.study.levels[1].minimum_io < sized.study.levels[1].minimum_io);
     Problem skinny = gemm;
     skinny.dimensions['k'] = 16;
     const auto small = analyze(skinny, gpu, policy);

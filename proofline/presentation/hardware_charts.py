@@ -10,6 +10,10 @@ from proofline.presentation._html import _as_dict, _as_list
 from proofline.presentation._numbers import _finite_nonneg_float, _fmt_num, _safe_int
 
 
+def _shared_label(raw: float | None, kib: float | None) -> str:
+    return f"{raw:g} B" if raw is not None and raw < 1024 else f"{_fmt_num(kib, '.1f')} KiB"
+
+
 def _build_occupancy_cliff_series(plan: dict[str, Any]) -> dict[str, Any]:
     """Build exact integer-granularity register-occupancy step series without silent RTX 5090 substitution."""
     from proofline.hardware.arch_specs import compute_sm_occupancy, get_arch_capability
@@ -44,7 +48,10 @@ def _build_occupancy_cliff_series(plan: dict[str, Any]) -> dict[str, Any]:
         max_hw_regs = _safe_int(snap.get("max_regs_per_thread_hw"), 255) or 255
         if max_hw_regs < 1 or max_hw_regs > 1024:
             max_hw_regs = 255
-        snap_smem = _finite_nonneg_float(snap.get("representative_smem_kb"))
+        raw: float | None = _finite_nonneg_float(snap.get("representative_shared_bytes"))
+        snap_smem: float | None = (
+            raw / 1024 if raw is not None else _finite_nonneg_float(snap.get("representative_smem_kb"))
+        )
         pts = []
         if snap_smem is not None:
             for p in snap["occupancy_curve_points"]:
@@ -71,8 +78,9 @@ def _build_occupancy_cliff_series(plan: dict[str, Any]) -> dict[str, Any]:
             "min_regs": int(_safe_int(pts[0]["regs"], 8) or 8),
             "max_regs": int(_safe_int(pts[-1]["regs"], 255) or 255),
             "threads": _safe_int(snap.get("representative_threads"), 128),
-            "smem_kb": snap.get("representative_smem_kb"),
-            "label": f"{rep_target} ({snap.get('representative_threads')} thr/CTA, {_fmt_num(snap.get('representative_smem_kb'), '.1f')} KiB SMEM)",
+            "shared_bytes": raw,
+            "smem_kb": snap_smem,
+            "label": f"{rep_target} ({snap.get('representative_threads')} thr/CTA, {_shared_label(raw, snap_smem)} SMEM)",
             "est_regs": _safe_int(snap.get("representative_est_regs")),
             "next_cliff": _safe_int(snap.get("representative_next_cliff")),
             "measured_regs": overlay_regs,
@@ -122,7 +130,10 @@ def _build_occupancy_cliff_series(plan: dict[str, Any]) -> dict[str, Any]:
 
     nw = _safe_int(best_sched.get("num_warps"), 4) or 4
     threads = _safe_int(best_sched.get("block_threads")) or max(cap.warp_size, nw * cap.warp_size)
-    smem_f = _finite_nonneg_float(best_sched.get("staged_smem_kb"))
+    raw = _finite_nonneg_float(best_sched.get("shared_bytes"))
+    smem_f: float | None = (
+        raw / 1024 if raw is not None else _finite_nonneg_float(best_sched.get("staged_smem_kb"))
+    )
     if smem_f is None:
         return {
             "supported": False,
@@ -138,7 +149,7 @@ def _build_occupancy_cliff_series(plan: dict[str, Any]) -> dict[str, Any]:
             "arch": cap.arch,
             "points": [],
         }
-    smem_bytes = int(round(smem_b_f))
+    smem_bytes: float = raw if raw is not None else round(smem_b_f)
     pts = []
     for r in range(8, cap.max_regs_per_thread_hw + 1):
         occ = compute_sm_occupancy(
@@ -162,7 +173,8 @@ def _build_occupancy_cliff_series(plan: dict[str, Any]) -> dict[str, Any]:
         "max_regs": cap.max_regs_per_thread_hw,
         "threads": threads,
         "smem_kb": round(smem_bytes / 1024.0, 2),
-        "label": f"{sched_name} ({threads} thr/CTA, {smem_f:.1f} KiB SMEM)",
+        "shared_bytes": raw,
+        "label": f"{sched_name} ({threads} thr/CTA, {_shared_label(raw, smem_f)} SMEM)",
         "est_regs": _safe_int(best_sched.get("est_regs_per_thread")),
         "next_cliff": _safe_int(best_sched.get("next_reg_cliff_down")),
         "measured_regs": None,

@@ -1,5 +1,6 @@
 #include "measurements.hpp"
 #include <proofline/resources/catalog.hpp>
+#include <proofline/resources/constraints.hpp>
 
 #include <algorithm>
 #include <iterator>
@@ -88,13 +89,30 @@ resolve_target(std::string_view name) {
 struct Entry {
     std::once_flag init;
     std::optional<ResourceProfile> value;
+    std::once_flag resolve;
+    std::optional<ConstraintIR> constraints;
 };
+
+Entry&
+entry_for(const Preset* preset) {
+    // Defer both rate and ISA materialization until a consumer asks for them.
+    static Entry entries[std::size(presets)];
+    Entry& entry = entries[preset - std::begin(presets)];
+    std::call_once(entry.init, [&] { entry.value.emplace(preset->device(), builtin_formats()); });
+    return entry;
+}
 } // namespace
 
 const FormatPolicy&
 builtin_formats() {
     static const FormatPolicy policy = bundled_formats();
     return policy;
+}
+
+const ConstraintIR::Layouts&
+builtin_layouts() {
+    static const ConstraintIR::Layouts layouts = bundled_layouts();
+    return layouts;
 }
 
 std::vector<std::string_view>
@@ -113,11 +131,13 @@ builtin_target_key(std::string_view name) {
 
 const ResourceProfile&
 builtin_target(std::string_view name) {
-    const Preset* it = resolve_target(name);
-    // Resolving one device should never instantiate the full catalog of rates.
-    static Entry entries[std::size(presets)];
-    Entry& entry = entries[it - std::begin(presets)];
-    std::call_once(entry.init, [&] { entry.value.emplace(it->device(), builtin_formats()); });
-    return *entry.value;
+    return *entry_for(resolve_target(name)).value;
+}
+
+ConstraintIR
+builtin_constraints(std::string_view name) {
+    Entry& entry = entry_for(resolve_target(name));
+    std::call_once(entry.resolve, [&] { entry.constraints.emplace(*entry.value); });
+    return *entry.constraints;
 }
 } // namespace proofline::resources

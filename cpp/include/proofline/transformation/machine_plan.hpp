@@ -2,9 +2,7 @@
 
 #include "proofline/calibration.hpp"
 #include "proofline/compiler.hpp"
-#include "proofline/resources/capability.hpp"
-#include "proofline/resources/memory_tier.hpp"
-#include "proofline/resources/profile.hpp"
+#include "proofline/resources/constraints.hpp"
 
 #include <array>
 #include <map>
@@ -66,9 +64,20 @@ struct Target {
     double q_half_bytes{};
     bool eager{false};
     std::map<std::string, Rate, std::less<>> formats{};
+    // The base physical environment survives local precision changes. The
+    // fields above are this query's projection, including measured overlays.
+    std::optional<resources::ConstraintIR> constraints{};
 
     bool operator==(const Target&) const = default;
 };
+
+// Logical transfer widths. The integer tile width remains an allocation
+// unit; packed weights may cost a fractional byte and differ from outputs.
+struct ValueWidths {
+    double weights, activations;
+};
+
+[[nodiscard]] ValueWidths storage(const Target&, std::string_view dtype);
 
 // One immutable price book per query. Only hardware rates and calibration
 // project to other formats. Site observations and pins stay on the
@@ -90,6 +99,12 @@ private:
 [[nodiscard]] resources::MemoryHierarchy resolved_hierarchy(const Target& target);
 [[nodiscard]] calibration::CalibratedProfile resolved_calibration(const Target& target);
 
+// A launch search needs physical rates and the local allocation domain,
+// while a source study also prices intermediate formats and cache tiers.
+[[nodiscard]] Target
+launch_target(const resources::ConstraintIR&, std::string_view dtype, bool eager = false);
+[[nodiscard]] Target
+from_constraints(const resources::ConstraintIR&, std::string_view dtype, bool eager = false);
 [[nodiscard]] Target
 from_profile(const resources::ResourceProfile& profile, std::string_view dtype, bool eager = false);
 
@@ -116,9 +131,10 @@ struct Cost {
 [[nodiscard]] Cost
 gemm(const Target& target, std::size_t m, std::size_t k, std::size_t n, std::size_t batch = 1);
 
-// Availability is a property of the implementation; preference is a
-// property of the query. A forced provider can still use a library.
-enum class Library { None, Available, Preferred };
+// A mixed cut can retain the original GEMM and generate the surrounding
+// pointwise work. That differs from replacing the product itself, and
+// from a single library primitive that implements the entire cut.
+enum class Library { None, Available, Preferred, ReplacesPrimitive };
 
 struct Variant {
     std::string name;
@@ -136,12 +152,16 @@ struct Variant {
     std::optional<double> effective_min_gain;
     // Relative to the reference on this cut only; never a time estimate.
     std::optional<double> structural_gain;
-    // Eligible single-call implementations outrank untimed replacements
-    // of the very same cut when automatic provider selection is requested.
+    // Provider preference is independent of the physical cost and legality.
     Library library{};
     // A published implementation can have an established site-specific
     // name while its strategy is addressed independently of the frontend.
     std::string physical_name{};
+
+    [[nodiscard]] bool
+    library_call() const {
+        return library == Library::Available || library == Library::Preferred;
+    }
 
     [[nodiscard]] bool
     prefers_library() const {
@@ -153,6 +173,14 @@ struct Variant {
         library = !single_call ? Library::None
                   : automatic  ? Library::Preferred
                                : Library::Available;
+    }
+
+    void
+    set_provider(bool single_call, bool automatic, bool replaces_primitive) {
+        if (automatic && replaces_primitive)
+            library = Library::ReplacesPrimitive;
+        else
+            set_library(single_call, automatic);
     }
 };
 

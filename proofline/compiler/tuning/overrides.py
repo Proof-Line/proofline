@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import ast
-from typing import Any, Mapping, Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
-from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
-from proofline.config import effective_settings
-from proofline.hardware.devices import GPU
+from proofline.compiler.kernel_forge import scaffold_operator
+from proofline.compiler.tuning.search import _workspace_ceiling
+from proofline.compiler.tuning.semantic import TuningQuery
 
 
 def _insert_python_constants(code: str, lines_to_add: Sequence[str]) -> str:
@@ -16,7 +17,7 @@ def _insert_python_constants(code: str, lines_to_add: Sequence[str]) -> str:
     src_lines = code.splitlines()
     insert_idx = 0
     for idx, ln in enumerate(src_lines):
-        if ln.startswith("import ") or ln.startswith("from "):
+        if ln.startswith(("import ", "from ")):
             insert_idx = idx + 1
     out = src_lines[:insert_idx] + list(lines_to_add) + src_lines[insert_idx:]
     res = "\n".join(out)
@@ -54,7 +55,9 @@ def _apply_override_code_reflectors(
     config_overrides: Mapping[str, Any] | None,
 ) -> str:
     """Ensure every explicit mutated knob demonstrably reflects in emitted Triton/CUDA source without breaking syntax."""
-    if not config_overrides:
+    # Row launches already carry their entire physical trial. Extra comments or
+    # constants would turn a metadata-only edit into a distinct worker key.
+    if not config_overrides or (family == "reduction" and backend == "triton"):
         return code
     ov = dict(config_overrides)
     if backend == "triton":
@@ -119,47 +122,38 @@ def _apply_override_code_reflectors(
     return code
 
 
-def _synthesize_scaffold_with_overrides(
-    family: str,
-    dev: GPU,
-    *,
-    dtype: str,
-    backend: str | None = None,
-    include_launch_wrapper: bool = True,
-    max_regs_per_thread: int | None = None,
-    config_overrides: Mapping[str, Any] | None = None,
-    fallback_dtype: str | None = None,
-    **shape_kw: Any,
+def scaffold(
+    query: TuningQuery, backend: str, *, dtype: str | None = None,
+    max_regs_per_thread: int | None = None, config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Call `synthesize_kernel_scaffold` with `config_overrides`, safe dtype fallback, and knob reflection."""
-    options: dict[str, Any] = effective_settings("forge")
-    backend = options["backend"] if backend is None else backend
-    max_regs_per_thread = options["max_regs"] if max_regs_per_thread is None else max_regs_per_thread
+    """Project trial controls separately from the already bound operator."""
+    spec: Mapping[str, Any] = query.controls
+    return scaffold_operator(
+        query.operation, query.target.constraints, dtype=dtype or query.dtype, backend=backend,
+        max_regs_per_thread=max_regs_per_thread, config_overrides=config,
+        static_shapes=spec.get("static_shapes", True),
+        max_workspace_bytes=_workspace_ceiling(spec, config or {}),
+        operand_widths=spec.get("operand_widths"), weight_dtype=spec.get("weight_dtype"),
+        routing_counts=spec.get("routing_counts"),
+        hbl_tile_hint=spec.get("hbl_tile_hint"),
+    )
+
+
+def _synthesize_scaffold_with_overrides(
+    query: TuningQuery, *, dtype: str, backend: str, config_overrides: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Rebuild the same admitted operator with trial-specific controls."""
+    family: str = query.operation.family
+    max_regs_per_thread: int | None = config_overrides.get("max_regs_per_thread")
     try:
-        sc = synthesize_kernel_scaffold(
-            family,
-            dev,
-            dtype=dtype,
-            backend=backend,
-            include_launch_wrapper=include_launch_wrapper,
-            max_regs_per_thread=max_regs_per_thread,
-            config_overrides=config_overrides,
-            **shape_kw,
-        )
+        sc: dict[str, Any] = scaffold(query, backend, dtype=dtype, max_regs_per_thread=max_regs_per_thread, config=config_overrides)
     except ValueError:
-        fb = fallback_dtype if (fallback_dtype and fallback_dtype != dtype) else "bf16"
+        fb: str = query.dtype if query.dtype != dtype else "bf16"
         if fb == dtype:
             raise
-        sc = synthesize_kernel_scaffold(
-            family,
-            dev,
-            dtype=fb,
-            backend=backend,
-            include_launch_wrapper=include_launch_wrapper,
-            max_regs_per_thread=max_regs_per_thread,
-            config_overrides=config_overrides,
-            **shape_kw,
-        )
+        sc = scaffold(query, backend, dtype=fb, max_regs_per_thread=max_regs_per_thread, config=config_overrides)
+    if sc["code"] is None:
+        return sc
     sc = dict(sc)
     sc["code"] = _apply_override_code_reflectors(
         str(sc["code"]),

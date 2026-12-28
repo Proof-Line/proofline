@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import saturation as native
@@ -12,10 +12,15 @@ from proofline._native import training
 from proofline.config import settings
 from proofline.fleet.training_policy import (
     Concurrency,
+    bind_plan_target,
     concurrency,
     default_packing_mode,
 )
-from proofline.hardware.devices import GPU, parse_device_spec
+from proofline.hardware.constraints import ConstraintIR
+from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
 
 _GIB: int = 1024**3
 _MIB: int = 1024**2
@@ -51,10 +56,18 @@ class ConcurrentWorkloadSpec:
     T_eager_solo_s: float = 0.0
     n_kernels: int = 1
     mean_sm_occupancy: float = 1.0
+    semantic_revision: str = ""
+    binding_revision: str = ""
+    constraint_revision: str = ""
+    weight_layout: str = ""
 
-
-def default_device() -> GPU:
-    return parse_device_spec(settings("analysis")["gpu"])[0]
+    @property
+    def weight_key(self) -> str:
+        # A display label may be shared by unrelated saved programs. Likewise,
+        # two precisions of the same model require separate resident weights.
+        if self.semantic_revision:
+            return f"{self.semantic_revision}/{self.binding_revision}/{self.weight_layout or self.dtype}"
+        return self.name
 
 
 def packing_options(mode: str | None, reserve: float | None) -> tuple[str, float]:
@@ -94,9 +107,16 @@ def _resources(device: GPU, reserve: float, context_mib: float | None = None) ->
     )
 
 
-def _job(w: ConcurrentWorkloadSpec) -> training.Job:
+def tensor_demand(w: ConcurrentWorkloadSpec, device: GPU) -> float:
+    """Map each format's tensor seconds to the common BF16 capacity unit."""
+    if not w.semantic_revision or not w.W_tc_flops:
+        return w.W_tc_flops
+    return w.W_tc_flops * (device.peak_flops("bf16") / device.peak_flops(w.dtype))
+
+
+def _job(w: ConcurrentWorkloadSpec, device: GPU) -> training.Job:
     return training.Job(
-        w.W_tc_flops,
+        tensor_demand(w, device),
         w.W_alu_flops,
         w.W_sfu_flops,
         w.Q_hbm_cold_bytes,
@@ -120,15 +140,16 @@ def plan_workloads(
 ) -> native.CoSchedule:
     return native.co_schedule(
         _resources(device, reserve, context_mib),
-        [native.Workload(w.name, w.phase == "forward", int(w.batch_size), _job(w)) for w in workloads],
+        [native.Workload(w.weight_key, w.phase == "forward", int(w.batch_size), _job(w, device)) for w in workloads],
         mode == "shared_process_packed",
         concurrency().serial_tolerance,
     )
 
 
+@bind_plan_target("analysis")
 def analyze_concurrent_workloads(
     workloads: Sequence[ConcurrentWorkloadSpec],
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     *,
     mode: str | None = None,
     vram_reserve_gib: float | None = None,
@@ -141,7 +162,8 @@ def analyze_concurrent_workloads(
       - `"shared_process_packed"`: Single process (`vmap` / grouped multi-seed / continuous batching:
         1 CUDA context, coalesced kernel launches, shared static weights for same-model inference).
     """
-    device: GPU = gpu or default_device()
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
     plan: native.CoSchedule = plan_workloads(
         workloads, device, mode, vram_reserve_gib, cuda_context_mib_per_extra_proc
@@ -183,9 +205,10 @@ def format_bound(
     }
 
 
+@bind_plan_target("analysis")
 def sweep_optimal_job_packing(
     single_job: ConcurrentWorkloadSpec,
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     *,
     max_jobs: int | None = None,
     vram_reserve_gib: float | None = None,
@@ -193,14 +216,15 @@ def sweep_optimal_job_packing(
     """Sweep `P = 1 .. max_jobs` identical locked-hyperparameter jobs (e.g. multi-seed FP32 runs)
     comparing sequential queueing, multi-process co-scheduling, and single-process `vmap` packing.
     """
-    device: GPU = gpu or default_device()
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     if max_jobs is None:
         max_jobs = settings("fleet_api")["packing_max_jobs"]
     if vram_reserve_gib is None:
         vram_reserve_gib = settings("fleet_api")["packing_reserve_gib"]
     plan: native.PackingPlan = native.pack(
         _resources(device, vram_reserve_gib),
-        _job(single_job),
+        _job(single_job, device),
         int(single_job.batch_size),
         single_job.phase == "forward",
         native.PackingPolicy(max(1, int(max_jobs)), concurrency().packing_min_gain),

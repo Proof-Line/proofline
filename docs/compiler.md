@@ -23,6 +23,88 @@ Both consumers share [identity algebra](../cpp/include/proofline/transformation/
 and the [ordered product solver](../cpp/include/proofline/compiler.hpp) where
 those contracts agree.
 
+## Compile two saved images
+
+Save a program once, then specialize its entry on a machine that has only
+the two JSON files. The first two commands below read the authoring
+environment. The next three consume just the images.
+
+```sh
+proofline source compile examples/source_ir -o build/projection.json
+proofline constraints --gpu h100 -o build/machine.json
+
+proofline compile --from ir build/projection.json --constraints build/machine.json \
+  --entry Projection --input x=B,16:fp32 --batch-size 256 --dtype fp32 \
+  --emit-source build/portable --emit-kernels build/starters --json
+proofline optimize --from ir build/projection.json --constraints build/machine.json \
+  --entry Projection --input x=B,16:fp32 --batch-size 256 --dtype fp32 --depth kernel --json
+proofline blueprint --from ir build/projection.json --constraints build/machine.json \
+  --entry Projection --input x=B,16:fp32 --batch-size 256 --dtype fp32 --backward --json
+```
+
+The same `SemanticInput` works across the SDK. With the saved input shape
+`["B", 16]`, changing `batch_size` specializes the row count. The other
+query axes are `prompt_len` for `T` and `context_len` for `S` (defaults to `T`).
+
+```python
+from pathlib import Path
+from proofline import Engine, SemanticInput, load_constraints
+
+model = SemanticInput(
+    Path("build/projection.json"), entry="Projection",
+    inputs={"x": {"shape": ["B", 16], "dtype": "fp32"}},
+)
+engine = Engine(load_constraints("build/machine.json"), dtype="fp32")
+plan = engine.compile(model, batch_size=256)
+analysis = engine.optimize(model, batch_size=256, depth="kernel")
+training = engine.blueprint(model, batch_size=256, include_backward=True)
+assert plan["constraint_revision"] == analysis["source_plan"]["constraint_revision"]
+assert plan["semantic_revision"] == training["semantic_revision"]
+```
+
+For `proofline_compile`, `proofline_optimize` or `proofline_blueprint` over MCP,
+send the image or its bare `program` as `target`, the physical image as
+`constraints`, and the same `entry`, `inputs`, `batch_size` and `dtype`.
+The analytical optimizer includes the compiler's `source_plan` even when
+emitting files. The graph plan and source plan serve distinct purposes:
+a favorable cost estimate leaves numerical parity unmeasured.
+
+A [callable source plan](source-export.md#reuse-a-saved-lexical-program)
+adds the live state necessary to guard a replacement. A captured path
+supplies observations for graph optimization and blueprints; the source
+plan uses the lexical program so untaken branches survive publication.
+
+### Choose the artifact
+
+* **Executable tensor package:** `--emit-source DIR` without a checkout emits
+  `__init__.py` and `proofline.json`. Call
+  `run_fused_module(state, *args)` with a mapping of named tensors (or a live
+  module) and arguments in `input_order`. The manifest names inputs, state,
+  shapes, formats and buffers. Weights stay external; shared storage needs one
+  binding. The package expects unpacked tensors of the indicated PyTorch
+  types. For a packed physical layout such as W4A16, `dtype` names the
+  modeled format while `reference_dtype` gives the floating execution type. Python uses PyTorch operations. `--backend triton` and `auto` also
+  emit `_triton.py`. Under `--semantics numerical`, eligible CUDA tensors
+  with the linked shapes and dtypes run fused kernels. CPU calls, gradients,
+  missing Triton, and signatures outside the specialization use the PyTorch
+  implementation. Exact and algebraic packages retain eager rounding.
+* **Kernel starters:** `--emit-kernels DIR` writes Triton sources, or CUDA
+  with `--backend cuda`. `kernels.json` maps each selected implementation
+  to every site ID, source term and visit count. Check each schedule's
+  `status` and `file`: an unplaced operation carries its reason. A decoder
+  image describes shapes and repeated work, so use this output for decoders.
+* **Editable project:** keep the full image and supply the matching checkout
+  with `--project-root`. Publication uses the
+  [native source editor](source-deployment.md), with the original entry,
+  state ownership and control flow. For the package above, the saved paths
+  start with `source_ir/`; the root is `examples`:
+
+```sh
+proofline compile --from ir build/projection.json --constraints build/machine.json \
+  --entry Projection --input x=256,16:fp32 --semantics algebraic \
+  --objective memory --project-root examples --emit-source build/edited --emit-patch build/edits.patch
+```
+
 ## Inspect and materialize an FX plan
 
 ```python

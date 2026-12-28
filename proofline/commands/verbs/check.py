@@ -7,15 +7,21 @@ import contextlib
 import json
 import sys
 
+from proofline.commands.options import (
+    CommandParser,
+    add_ir_input,
+    add_physical_target,
+    ir_input,
+)
+from proofline.commands.summaries import _print_llm_summary
+from proofline.config import effective_settings
+from proofline.graph.trace import report_error
 from proofline.host.analysis import (
     CheckRequest,
     CheckResult,
     _suppress_faketensor_logs,
     check,
 )
-from proofline.commands.options import CommandParser
-from proofline.commands.summaries import _print_llm_summary
-from proofline.graph.trace import report_error
 
 
 def _cmd_check(argv: list[str]) -> None:
@@ -26,13 +32,30 @@ def _cmd_check(argv: list[str]) -> None:
         "target",
         help="@recipe, PyTorch spec ('file.py:Model'), HF config.json/repo, LLM preset, .gguf, or .onnx",
     )
-    p.add_argument("--input", setting="input", help="Input shape/spec for PyTorch models (e.g. '1,256,512')")
-    p.add_argument("--gpu", setting="gpu", help="Single GPU preset or profile .json")
+    policy = effective_settings("check")
+    add_ir_input(p)
+    add_physical_target(p, default=policy["gpu"])
+    p.add_argument(
+        "--as-decoder",
+        action="store_true",
+        help="Use generation metrics for a linked source decoder, including any cached prefix",
+    )
+    p.add_argument("--stages", action="store_true", help="Include individual graph stages in JSON")
     p.add_argument("--dtype", setting="dtype")
-    p.add_argument("--prompt-len", type=int, setting="prompt_len")
-    p.add_argument("--gen-len", type=int, setting="gen_len", help="Output tokens; 0 models prefill only")
+    p.add_argument("--prompt-len", type=int, setting="prompt_len", help="New prompt tokens T")
+    p.add_argument(
+        "--context-len",
+        type=int,
+        help="Full context S (default T); a decoder reuses S - T cached tokens before generation",
+    )
+    p.add_argument(
+        "--gen-len", type=int, setting="gen_len", help="Output tokens; 0 models prefill only"
+    )
     p.add_argument("--batch-size", type=int, setting="batch_size")
     p.add_argument("--quant", setting="quant")
+    p.add_argument("--kv-dtype", help="Decoder or GGML KV cache format")
+    p.add_argument("--lm-head-dtype", help="Decoder output projection weight format")
+    p.add_argument("--embed-dtype", help="Decoder input embedding weight format")
     p.add_argument("--advise", action="store_true", help="include ranked optimization waterfall")
     p.add_argument(
         "--backward",
@@ -40,20 +63,31 @@ def _cmd_check(argv: list[str]) -> None:
         help="include backward-pass and rematerialization advice with --advise",
     )
     p.add_argument("--formal-z3", action="store_true", help="verify lower bound with Z3 SMT")
-    p.add_argument("--online", action="store_true", help="allow fetching config.json from HuggingFace Hub")
+    p.add_argument(
+        "--online", action="store_true", help="allow fetching config.json from HuggingFace Hub"
+    )
     p.add_argument("--html", default=None, help="write standalone interactive HTML report to path")
     p.add_argument("--json", action="store_true")
     a: argparse.Namespace = p.parse_args(argv)
 
+    live_input: str | None = None
+    if a.frontend == "original":
+        live_input = a.inputs[-1] if a.inputs else policy["input"]
+        a.inputs = None
     request: CheckRequest = CheckRequest(
-        target=a.target,
-        gpu=a.gpu,
+        target=ir_input(a, a.target) or a.target,
+        gpu=a.constraints or a.gpu,
         dtype=a.dtype,
-        input_spec=a.input,
+        input_spec=live_input,
+        as_decoder=a.as_decoder,
         prompt_len=a.prompt_len,
+        context_len=a.context_len,
         gen_len=a.gen_len,
         batch_size=a.batch_size,
         quant=a.quant,
+        kv_dtype=a.kv_dtype,
+        lm_head_dtype=a.lm_head_dtype,
+        embed_dtype=a.embed_dtype,
         online=a.online,
         formal_z3=a.formal_z3,
         advise=a.advise,
@@ -75,7 +109,15 @@ def _cmd_check(argv: list[str]) -> None:
             )
     error: str | None = report_error(result.report)
     if a.json:
-        print(json.dumps(result.payload(), indent=2, ensure_ascii=False, default=str, allow_nan=False))
+        print(
+            json.dumps(
+                result.payload(stages=a.stages),
+                indent=2,
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
+        )
     if error is not None:
         print(f"error: incomplete trace for {a.target}: {error}", file=sys.stderr)
         raise SystemExit(1)
@@ -99,8 +141,9 @@ def _print_check(a: argparse.Namespace, result: CheckResult) -> None:
             f"WaveEff={rep['wave_efficiency'] * 100:.1f}% | wall={rep['dominant_wall']}"
         )
     else:
+        label: str = rep["model"] if kind == "tensor" else a.target
         print(
-            f"[Check] {a.target} on {gpu.name} ({a.dtype}): "
+            f"[Check] {label} on {gpu.name} ({a.dtype}): "
             f"T_fwd={rep['T_stage_fwd_us']:.2f} us | T_trn={rep['T_stage_train_us']:.2f} us | "
             f"T_abs={rep['T_abs_floor_fwd_us']:.2f} us | T_eag={rep['T_eager_us']:.2f} us | "
             f"binding={rep['binding']}"
@@ -111,6 +154,8 @@ def _print_check(a: argparse.Namespace, result: CheckResult) -> None:
         )
     for note in rep.get("runtime_caveats", []):
         print(f"  Note: {note}")
+    if "graph_scope" in rep:
+        print(f"  Graph: prompt forward ({rep['graph_scope']['dtype']})")
     if advice_rep is not None:
         from proofline.compiler.advisor import print_graph_advice
 

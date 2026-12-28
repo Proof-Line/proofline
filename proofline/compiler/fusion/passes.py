@@ -4,17 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Any
-
-from torch import nn
+from typing import TYPE_CHECKING, Any
 
 from proofline._native.spatial import SpatialModel
 from proofline.compiler.fusion.contracts import KernelContract
-from proofline.graph.autodiff_bounds import (
-    ComputeDAG,
-    OpNode,
-)
+from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.hardware.devices import GPU
+
+if TYPE_CHECKING:
+    from torch import nn
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,7 +120,7 @@ class Gradients:
 
 @dataclass(frozen=True, slots=True)
 class ForwardProblem:
-    model: nn.Module
+    model: nn.Module | None
     dag: ComputeDAG
     nodes: list[OpNode]
     by_id: dict[int, OpNode]

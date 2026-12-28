@@ -6,9 +6,9 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import layout_study as native
-from proofline._utils import resolve_gpu
 from proofline.config import settings
 from proofline.hardware.arch_specs import ArchCapability, get_arch_capability
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 from proofline.scheduling.access import (
     _int_or_none,
@@ -28,6 +28,7 @@ from proofline.scheduling.banks import (  # noqa: F401 - compatibility with exis
     _validate_cute_swizzle_for_tile,
     analyze_smem_bank_conflicts,
 )
+from proofline.scheduling.defaults import kernel_target
 from proofline.scheduling.layout_policy import LAYOUT, LayoutPolicy
 
 if TYPE_CHECKING:
@@ -364,16 +365,16 @@ class _Capture:
         return plans
 
 
-def analyze_dag_layouts(dag: ComputeDAG, device: GPU | None = None) -> Report:
+def analyze_dag_layouts(dag: ComputeDAG, device: GPU | str | ConstraintIR | None = None) -> Report:
     """Project tensor views and graph edges once; only native decisions are rendered."""
-    dev: GPU = resolve_gpu(
-        device or settings("analysis")["gpu"], single_only=True, caller="layout"
+    constraints: ConstraintIR = kernel_target(
+        settings("analysis")["gpu"] if device is None else device, caller="layout"
     )
-    cap: ArchCapability = get_arch_capability(dev)
+    cap: ArchCapability = get_arch_capability(constraints)
     policy: LayoutPolicy = LAYOUT["shared_memory"]
     target: native.Target = native.Target(
-        dev.BW,
-        dev.tau_graph * 1e6,
+        constraints.profile.bandwidth(),
+        constraints.profile.graph_seconds() * 1e6,
         cap.warp_size,
         cap.sector_bytes,
         cap.max_vec_load_bytes,
@@ -399,7 +400,8 @@ def analyze_dag_layouts(dag: ComputeDAG, device: GPU | None = None) -> Report:
         for i, parents, users in result.risks
     ]
     return {
-        "device": dev.name,
+        "device": constraints.profile.name,
+        "constraint_revision": constraints.revision(),
         "arch": cap.arch,
         "sector_bytes": cap.sector_bytes,
         "max_vec_load_bytes": cap.max_vec_load_bytes,

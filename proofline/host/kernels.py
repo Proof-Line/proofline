@@ -1,0 +1,461 @@
+"""Bind semantic tensor regions and physical snapshots to existing kernel engines."""
+
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
+from proofline.config import effective_settings
+from proofline.host.ir import SemanticInput, physical
+from proofline.host.operators import (
+    SCAFFOLD_FIELDS,
+    Operator,
+    activation_bytes,
+    family_operator,
+)
+from proofline.host.operators import activation_dtype as activation_dtype
+from proofline.host.operators import kernel_dtype as kernel_dtype
+from proofline.host.operators import product_storage as product_storage
+from proofline.host.regions import (
+    Site,
+    all_sites,
+    kernel_regions,
+    product_operands,
+    scaffold_dimensions,
+    select_site,
+)
+
+if TYPE_CHECKING:
+    from proofline.compiler.fx_triton_codegen import LiveModule
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
+
+
+def solve_schedule(
+    family: str,
+    *,
+    device: GPU | ConstraintIR,
+    kwargs: dict[str, Any],
+    use_z3: bool = False,
+) -> dict[str, Any]:
+    """Solve one validated CLI/MCP request; the certificate shares its search domain."""
+    from proofline._utils import strict_bool
+
+    strict_bool(use_z3, "use_z3")
+    if family == "gemm":
+        from proofline.scheduling.schedule_solver import (
+            prove_schedule_z3,
+            solve_gemm_schedule,
+        )
+
+        criteria: set[str] = {"target_us", "min_occupancy_pct"}
+        if not use_z3 and criteria.intersection(kwargs):
+            raise ValueError("A latency or occupancy certificate requires use_z3=True")
+        report: dict[str, Any] = solve_gemm_schedule(
+            device=device,
+            **{key: value for key, value in kwargs.items() if key not in criteria},
+        )
+        if use_z3:
+            # Neither the displayed shortlist nor an explanation changes the proof domain.
+            # Fused epilogues describe opportunities after the product; they
+            # never change the enumerated dot geometry.
+            display: set[str] = {
+                "top_k",
+                "inspect",
+                "inspect_mode",
+                "inspect_split_k",
+                "epilogue_ops",
+                "target_name",
+            }
+            domain: dict[str, Any] = {
+                k: v for k, v in kwargs.items() if k not in display
+            }
+            report["z3_certificate"] = prove_schedule_z3(device=device, **domain)
+        return report
+    if use_z3:
+        raise ValueError("Schedule certificates are only supported for GEMM")
+    if family == "attention":
+        from proofline.scheduling.non_gemm_solvers import solve_attention_schedule
+
+        return solve_attention_schedule(device=device, **kwargs)
+    if family == "moe":
+        from proofline.scheduling.non_gemm_solvers import (
+            solve_moe_grouped_gemm_schedule,
+        )
+
+        return solve_moe_grouped_gemm_schedule(device=device, **kwargs)
+    if family == "reduction":
+        from proofline.scheduling.non_gemm_solvers import solve_fused_reduction_schedule
+
+        return solve_fused_reduction_schedule(device=device, **kwargs)
+    raise ValueError(f"Unknown schedule family: {family!r}")
+
+
+def _descriptor(site: Site) -> Site:
+    keys: tuple[str, ...] = (
+        "id",
+        "name",
+        "function",
+        "term",
+        "receiver",
+        "op",
+        "family",
+        "dimensions",
+        "dtype",
+        "input_shapes",
+        "output_shape",
+        "visits",
+        "decoder_role",
+        "epilogue_ops",
+        "template_activation",
+    )
+    return {name: site[name] for name in keys if name in site}
+
+
+def site_dtype(
+    site: Site, target: ConstraintIR, explicit: str | None, section: str
+) -> str:
+    value: str = (
+        explicit
+        if explicit is not None
+        else site["preferred_dtype"] or effective_settings(section)["dtype"]
+    )
+    return target.canonical_format(value.removeprefix("torch."))
+
+
+def site_widths(
+    site: Site, target: ConstraintIR, dtype: str
+) -> tuple[float, float, float] | None:
+    """Storage widths in GEMM operand order, including a lifted weight on either side."""
+    canonical: str = target.canonical_format(dtype)
+    weight: float = target.profile.storage_bytes(canonical)
+    activation: float = activation_bytes(target, canonical)
+    from proofline._native.semantic_graph import element_bytes
+
+    def width(port: Site) -> float:
+        return element_bytes(
+            port["kind"], port["role"], port["dtype"], weight, activation
+        )
+
+    left, right = product_operands(site)
+    layout: tuple[float, float, float] = (
+        width(left),
+        width(right),
+        width(site["output"]),
+    )
+    return None if layout == (weight, weight, weight) else layout
+
+
+def _operator(
+    subject: SemanticInput | None,
+    family: str | None,
+    region: str | int | None,
+    workload: Site,
+    options: Site,
+) -> Operator:
+    if subject is None:
+        if family is None:
+            raise ValueError("A shape descriptor requires an operator family")
+        return Operator.from_descriptor(family, options)
+    site: Site = select_site(
+        kernel_regions(subject, family, **workload), region, family=family
+    )
+    return _linked_operator(site)
+
+
+def _linked_operator(site: Site) -> Operator:
+    operator: Operator | None = Operator.from_site(site)
+    if operator is None:
+        raise ValueError(f"{site['name']} has no kernel projection")
+    return operator
+
+
+def _problem(
+    operator: Operator, target: ConstraintIR, options: Site, section: str
+) -> Site:
+    params: Site = operator.bind(options)
+    site: Site | None = operator.site
+    if site is not None:
+        dtype: str = site_dtype(site, target, options.get("dtype"), section)
+        params["dtype"] = options.get("dtype") or dtype
+        if operator.family in ("gemm", "fused_mlp"):
+            params["operand_widths"] = site_widths(site, target, dtype)
+    return params
+
+
+def _workload(
+    batch_size: int, prompt_len: int, context_len: int | None, training: bool
+) -> Site:
+    from proofline._utils import strict_bool, strict_int
+
+    return {
+        **({"training": True} if strict_bool(training, "training") else {}),
+        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
+        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
+        "context_len": strict_int(context_len, "context_len", min_val=1)
+        if context_len is not None
+        else None,
+    }
+
+
+def schedule_ir(
+    subject: SemanticInput | None,
+    target: ConstraintIR | GPU | str,
+    family: str | None = None,
+    *,
+    region: str | int | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    training: bool = False,
+    use_z3: bool = False,
+    **options: Any,
+) -> Site:
+    """Schedule a linked operation or an explicitly shaped operator descriptor."""
+    if subject is not None:
+        subject = SemanticInput.coerce(subject)
+    if family is not None and family not in ("attention", "gemm", "moe", "reduction"):
+        raise ValueError(f"Unknown schedule family: {family!r}")
+    workload: Site = _workload(batch_size, prompt_len, context_len, training)
+    with physical(target, num_gpus=1) as bound:
+        operator: Operator = _operator(subject, family, region, workload, options)
+        params: Site = _problem(operator, bound.constraints, options, "schedule")
+        identity: Site = {}
+        site: Site | None = operator.site
+        if site is not None and subject is not None:
+            workload_dtype: str = bound.constraints.canonical_format(params["dtype"])
+            if operator.family == "attention":
+                # A catalog's example latent rank cannot change a dense KV call.
+                params.setdefault("mla_kv_lora_rank", None)
+                if params["mla_kv_lora_rank"] and not operator.dimensions.get(
+                    "mla_kv_lora_rank"
+                ):
+                    raise ValueError("A dense SDPA call has no latent KV rank")
+            identity = {
+                **bound.identity(subject),
+                "region": _descriptor(site),
+                "workload_dtype": workload_dtype,
+                "workload_revision": subject.workload_revision(
+                    **workload, dtype=workload_dtype, region=site["id"]
+                ),
+            }
+        result: Site = solve_schedule(
+            operator.family, device=bound.constraints, kwargs=params, use_z3=use_z3
+        )
+        result.update(identity)
+        return result
+
+
+def scaffold_site(
+    subject: SemanticInput, target: ConstraintIR, site: Site, **options: Any
+) -> Site:
+    """Lower one item returned by kernel_regions, reusing its resolved site.
+
+    Bulk callers already hold the same physical context for the entire graph.
+    The public forge_ir entry point binds that context for individual requests.
+    """
+    return _scaffold(_linked_operator(site), target, options, subject)
+
+
+def _scaffold(
+    operator: Operator,
+    target: ConstraintIR,
+    options: Site,
+    subject: SemanticInput | None,
+) -> Site:
+    from proofline.compiler.kernel_forge import scaffold_operator
+
+    params: Site = _problem(operator, target, options, "forge")
+    identity: Site = {}
+    site: Site | None = operator.site
+    if site is not None and subject is not None:
+        identity = {
+            **subject.identity(target),
+            "region": _descriptor(site),
+            "workload_dtype": target.canonical_format(params["dtype"]),
+        }
+        try:
+            shape: Site = scaffold_dimensions(site)
+        except ValueError as exc:
+            from proofline.compiler.kernel_forge import unplaced
+
+            return {
+                **unplaced(
+                    operator, target, params["dtype"], params.get("backend"), str(exc)
+                ),
+                **identity,
+            }
+        for key in site["dimensions"]:
+            params.pop(key, None)
+        params.update(shape)
+    operation: Operator = family_operator(
+        operator.family, params, effective_settings("forge"), site
+    )
+    controls: Site = {
+        key: value for key, value in params.items() if key not in SCAFFOLD_FIELDS
+    }
+    result: Site = scaffold_operator(operation, target, **controls)
+    return {**result, **identity}
+
+
+def _project_chain(
+    subject: SemanticInput,
+    target: ConstraintIR,
+    action: str,
+    workload: Site,
+    region: str | int | None,
+    options: Site,
+) -> Site:
+    from proofline._utils import strict_int
+    from proofline.graph.semantic import dimensions
+    from proofline.serving.quantization import LLMQuantSpec, native_encoding
+
+    override: str | None = options.pop("dtype", None)
+    widths: Site = target.layouts
+    fp32_rate: float = target.profile.peak_flops("fp32")
+    bandwidth: float = target.profile.bandwidth()
+    floor_us: float = 0.0
+    visits: float = 0.0
+    total_traffic: float = 0.0
+    axes: dict[str, float] = dimensions(**workload)
+    selected: Site | None = None
+    groups: dict[str, list[int]] = {}
+    if region is not None:
+        selected = select_site(all_sites(subject, **workload), region)
+        groups[site_dtype(selected, target, override, "forge")] = [selected["id"]]
+    elif override is not None:
+        # A missing index set here means every invocation in the chain.
+        groups[target.canonical_format(override.removeprefix("torch."))] = []
+    else:
+        # Extract the same arithmetic spelling as site_dtype, avoiding Python
+        # records for all operands/views when the caller wants only pricing.
+        default: str = effective_settings("forge")["dtype"]
+        names: dict[str, str] = {}
+        for index, spelling in enumerate(subject.graph.site_formats(axes)):
+            if spelling not in names:
+                names[spelling] = target.canonical_format(
+                    (spelling or default).removeprefix("torch.")
+                )
+            groups.setdefault(names[spelling], []).append(index)
+
+    count_sites: int = 0
+    for dtype, indices in groups.items():
+        rate: float = native_encoding(LLMQuantSpec(dtype)).tensor_rate(target.profile)
+        weight: float = target.profile.storage_bytes(dtype)
+        activation: float = widths[dtype]["activation_bytes"]
+        demand: list[list[float]] = subject.graph.demand(axes, activation, weight)
+        for index in indices or range(len(demand)):
+            tensor, scalar, traffic, calls = demand[index]
+            # Serial dispatches add, but compute and traffic inside one site
+            # can overlap. All demands already include the site's visits.
+            floor_us += 1e6 * max(
+                tensor / rate, scalar / fp32_rate, traffic / bandwidth
+            )
+            visits += calls
+            total_traffic += traffic
+            count_sites += 1
+    if not count_sites:
+        raise ValueError(
+            "Launch pricing requires an executable operation in the selected entry"
+        )
+    count: int = max(1, round(visits))
+    options["num_kernels_in_chain"] = (
+        count
+        if options.get("num_kernels_in_chain") is None
+        else strict_int(
+            options["num_kernels_in_chain"], "num_kernels_in_chain", min_val=1
+        )
+    )
+    timing: str = "kernel_est_us" if action == "launch" else "kernel_floor_us"
+    derived: bool = options.get(timing) is None
+    if derived:
+        options[timing] = (
+            floor_us / options["num_kernels_in_chain"]
+            if action == "launch"
+            else floor_us
+        )
+    return {
+        **subject.identity(target),
+        "workload_revision": subject.workload_revision(
+            **workload,
+            dtype=next(iter(groups)) if len(groups) == 1 else sorted(groups),
+            region=selected["id"] if selected is not None else None,
+        ),
+        "region": _descriptor(selected)
+        if selected is not None
+        else {"name": subject.name, "sites": count_sites},
+        "semantic_chain": {
+            "sites": count_sites,
+            "visits": visits,
+            "floor_us": floor_us,
+            "traffic_bytes": total_traffic,
+            "timing_source": "site_rooflines" if derived else "explicit",
+        },
+    }
+
+
+def forge_ir(
+    subject: SemanticInput | None,
+    target: ConstraintIR | GPU | str,
+    action: str,
+    *,
+    live: LiveModule | None = None,
+    family: str | None = None,
+    region: str | int | None = None,
+    batch_size: int = 1,
+    prompt_len: int = 1,
+    context_len: int | None = None,
+    training: bool = False,
+    **options: Any,
+) -> Site:
+    """Synthesize, price or refine a linked or explicit kernel problem."""
+    if subject is not None:
+        subject = SemanticInput.coerce(subject)
+    if live is not None and (
+        subject is not None or action not in ("fx_codegen", "fx-codegen")
+    ):
+        raise ValueError("A live module supplies the whole fx_codegen entry")
+    if family is not None and action != "scaffold":
+        raise ValueError("family selects the scaffold operation")
+    workload: Site = _workload(batch_size, prompt_len, context_len, training)
+    if action in ("fx_codegen", "fx-codegen"):
+        from proofline.compiler.semantic_codegen import lower_semantic_to_triton
+
+        if training:
+            raise ValueError("fx_codegen lowers an inference entry")
+        if region is not None:
+            raise ValueError(
+                "fx_codegen lowers a whole entry; use entry to choose the program"
+            )
+        entry: SemanticInput | LiveModule | None = live if live is not None else subject
+        if entry is None:
+            raise ValueError("fx_codegen requires an entry")
+        return lower_semantic_to_triton(entry, target, **workload, **options)
+    with physical(target, num_gpus=1) as bound:
+        if action == "scaffold":
+            operator: Operator = _operator(subject, family, region, workload, options)
+            result: Site = _scaffold(operator, bound.constraints, options, subject)
+            if operator.site is not None and subject is not None:
+                result["workload_revision"] = subject.workload_revision(
+                    **workload,
+                    region=operator.site["id"],
+                    dtype=result["workload_dtype"],
+                )
+            return result
+        if action in ("launch", "iterate"):
+            from proofline.compiler.kernel_forge import (
+                forge_iterate,
+                plan_launch_strategy,
+            )
+
+            identity: Site = (
+                _project_chain(
+                    subject, bound.constraints, action, workload, region, options
+                )
+                if subject is not None
+                else {}
+            )
+            execute = plan_launch_strategy if action == "launch" else forge_iterate
+            report: Site = execute(gpu=bound.constraints, **options)
+            report.update(identity)
+            return report
+        raise ValueError(f"Unknown forge action: {action!r}")

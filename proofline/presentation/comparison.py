@@ -266,3 +266,53 @@ def diff_reports(
         "metrics": rows,
         **({"trace_errors": errors} if errors else {}),
     }
+
+
+def counterfactual_effects(
+    comparison: dict[str, Any],
+    aa: dict[str, Any], ba: dict[str, Any], ab: dict[str, Any], bb: dict[str, Any],
+) -> dict[str, Any]:
+    """Attribute B/B minus A/A to model, hardware and their interaction.
+
+    Use the same raw keys and units as the gate. Exact subtraction matters:
+    very small interactions disappear when taking differences of rounded rows.
+    """
+    cells: dict[str, dict[str, Any]] = {
+        tag: applicable_metrics(report)
+        for tag, report in (("t00", aa), ("t10", ba), ("t01", ab), ("t11", bb))
+    }
+    errors: dict[str, str] = {
+        tag: message for tag, report in cells.items() if (message := report_error(report)) is not None
+    }
+    if errors:
+        return {"status": "incomplete", "trace_errors": errors, "metrics": []}
+
+    rows: list[dict[str, Any]] = []
+    accepted: set[str] = {row["key"] for row in comparison["metrics"]}
+    primary: dict[str, Any] | None = None
+    for metric in current_config().memoize(_policy)[0]:
+        if metric.key not in accepted:
+            continue
+        values: dict[str, Fraction] = {}
+        for tag, report in cells.items():
+            value: Fraction | None = _exact_finite_fraction(report.get(metric.source(report)))
+            if value is not None and value >= 0:
+                values[tag] = value
+        if len(values) != 4:
+            continue
+        t00, t10, t01, t11 = values.values()
+        values.update(
+            model=t10 - t00, hardware=t01 - t00,
+            interaction=t11 - t10 - t01 + t00, total=t11 - t00,
+        )
+        row: dict[str, Any] = {
+            "key": metric.key, "unit": metric.unit, "higher_is_better": metric.higher_is_better,
+            **{name: _delta_parts(val)[1] for name, val in values.items()},
+        }
+        rows.append(row)
+        if metric.key == comparison["primary_metric"]:
+            primary = row
+
+    if primary is None:
+        return {"status": "no_shared_primary_metric", "metrics": rows}
+    return {"status": "complete", "metric": primary["key"], **primary, "metrics": rows}

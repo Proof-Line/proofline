@@ -83,18 +83,15 @@ evaluate(
     return report(results, baseline);
 }
 
-py::tuple
-spatial_frontier(
+Spatial
+spatial_problem(
     std::array<Count, 5> dimensions,
     double width,
     Count max_registers,
-    py::handle hardware,
-    py::handle policy,
-    const std::vector<ExtentSpec>& rows
+    py::handle policy
 ) {
     const auto [h, w, c, batch, buffers] = dimensions;
-    const Machine m = machine(hardware);
-    const Spatial p{
+    return {
         h,
         w,
         c,
@@ -107,8 +104,21 @@ spatial_frontier(
         field<double>(policy, "saturation_pct"),
         field<std::size_t>(policy, "sample_limit")
     };
-    const auto channels = field<std::vector<Count>>(policy, "channels");
-    const auto warps = field<std::vector<Count>>(policy, "warps");
+}
+
+py::tuple
+spatial_frontier(
+    std::array<Count, 5> dimensions,
+    double width,
+    Count max_registers,
+    py::handle hardware,
+    py::handle policy,
+    const std::vector<ExtentSpec>& rows
+) {
+    const Machine m = machine(hardware);
+    const Spatial p = spatial_problem(dimensions, width, max_registers, policy);
+    const auto channels = schedule_adapter::spatial_axis<Count>(policy, "channels");
+    const auto warps = schedule_adapter::spatial_axis<Count>(policy, "warps");
     std::vector<Extent> extents;
     for (const auto& [th, tw, rh, rw, regs, halo, work] : rows) {
         extents.push_back({th, tw, rh, rw, regs, halo, work});
@@ -120,12 +130,65 @@ spatial_frontier(
     }
     return schedule_adapter::frontier(result);
 }
+
+py::tuple
+spatial_domain(
+    std::array<Count, 5> dimensions,
+    double width,
+    Count max_registers,
+    py::handle hardware,
+    py::handle policy,
+    py::function extent,
+    py::function registers
+) {
+    const Machine m = machine(hardware);
+    const Spatial p = spatial_problem(dimensions, width, max_registers, policy);
+    const auto tiles = schedule_adapter::spatial_axis<std::array<Count, 2>>(policy, "tiles");
+    const auto channels = schedule_adapter::spatial_axis<Count>(policy, "channels");
+    const auto warps = schedule_adapter::spatial_axis<Count>(policy, "warps");
+    const SpatialDomain domain{tiles, channels, warps, field<std::size_t>(policy, "alternatives")};
+    py::object current, winner = py::none();
+    const auto measure = [&](Count h, Count w) {
+        py::gil_scoped_acquire acquire;
+        current = extent(h, w);
+        const py::sequence row = current.cast<py::sequence>();
+        const Count rh = row[0].cast<Count>(), rw = row[1].cast<Count>();
+        if (rh <= 0 || rw <= 0)
+            throw std::invalid_argument("spatial input dimensions must be positive");
+        return Extent{
+            h,
+            w,
+            std::max(h, rh),
+            std::max(w, rw),
+            py::int_(registers(row[2])).cast<Count>(),
+            row[3].cast<double>(),
+            row[8].cast<double>()
+        };
+    };
+    const auto retain = [&] {
+        py::gil_scoped_acquire acquire;
+        winner = current;
+    };
+    SpatialReport result;
+    {
+        py::gil_scoped_release release;
+        result = solve_spatial(p, m, domain, measure, retain);
+    }
+    py::list shapes = schedule_adapter::spatial_shapes(result.extents, result.frontier);
+    return py::make_tuple(
+        winner,
+        shapes,
+        schedule_adapter::frontier(result.frontier),
+        schedule_adapter::spatial_coverage(result.coverage)
+    );
+}
 } // namespace
 
 void
 bind_schedule(py::module_& m) {
     m.def("search", &evaluate);
     m.def("spatial", &spatial_frontier);
+    m.def("spatial_domain", &spatial_domain);
     m.def(
         "partitions",
         [](Count tiles, Count iterations, Count workers) {

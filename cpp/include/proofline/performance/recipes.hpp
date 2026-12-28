@@ -6,8 +6,13 @@
 #include <array>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <variant>
+
+namespace proofline::resources {
+class ConstraintIR;
+}
 
 namespace proofline::performance {
 
@@ -59,6 +64,15 @@ public:
         std::vector<RecipeStage> stages
     );
 
+    // Declare the per-weight input explicitly. The original constructor
+    // preserves existing column ordinals and user-defined weight_bytes names.
+    OperatorRecipe(
+        std::string name,
+        std::vector<Assignment> assignments,
+        std::vector<RecipeStage> stages,
+        bool bind_weight_width
+    );
+
     [[nodiscard]] std::span<const std::string>
     names() const noexcept {
         return names_;
@@ -66,8 +80,18 @@ public:
 
     [[nodiscard]] std::vector<double> variables(const RecipeInputs& inputs) const;
     [[nodiscard]] RecipeGraph instantiate(const RecipeInputs& inputs) const;
+    // The projected form binds hardware facts at execution, keeping the
+    // editable assignment program independent of the selected machine.
+    [[nodiscard]] RecipeGraph project(
+        const resources::ConstraintIR& target,
+        std::string_view format,
+        double sdpa_backward_ratio,
+        Overrides overrides = {}
+    ) const;
 
 private:
+    [[nodiscard]] std::vector<double> frame(const RecipeInputs&, double weight_width) const;
+    [[nodiscard]] RecipeGraph evaluate(const RecipeInputs&, double weight_width) const;
     std::string name_;
     std::vector<std::string> names_;
     std::vector<Formula> assignments_;

@@ -27,3 +27,17 @@ Read `passed` first. The example exits 0 with `ok: true` and
 - Treat `summary.primary_root_cause` as a hypothesis. If repeats disagree,
   isolate randomness and mutable state before investigating a kernel race
   with `proofline skill verify-ptx`.
+
+## Compare two saved entries
+
+With the projection from `proofline skill paired`, start with a control:
+
+```sh
+proofline locate-error --from ir model.json model.json --entry Projection \
+  --input x=256,128:fp32 --constraints gpu.json --backend cpu --dtype fp32 --seed 7 \
+  --json
+```
+
+Change the second image and use `--candidate-entry` for a different root.
+Match the source roots, factories or synthetic state to the original
+benchmark. The live backend determines where errors are observed.

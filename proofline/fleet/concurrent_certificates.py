@@ -4,25 +4,31 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline._native import saturation, training
 from proofline.fleet.packing import (
     ConcurrentWorkloadSpec,
-    default_device,
     packing_options,
     plan_workloads,
+    tensor_demand,
 )
 from proofline.fleet.packing import format_bound as _format_concurrent
 from proofline.fleet.packing import spill_bw_gbs as _spill_bw_gbs
+from proofline.fleet.training_policy import bind_plan_target
 from proofline.graph.lean_utils import safe_lean_ident as _safe_id
 from proofline.graph.lean_utils import write_and_verify_lean
+from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
 
+if TYPE_CHECKING:
+    from proofline.fleet.system import SystemIR
 
+
+@bind_plan_target("analysis")
 def prove_concurrent_makespan_z3(
     workloads: Sequence[ConcurrentWorkloadSpec],
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     *,
     mode: str | None = None,
     vram_reserve_gib: float | None = None,
@@ -33,7 +39,8 @@ def prove_concurrent_makespan_z3(
     """
     import z3
 
-    device = gpu or default_device()
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
     plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
     bound: training.Bound = plan.bound
@@ -77,7 +84,7 @@ def prove_concurrent_makespan_z3(
         req_hbm = q_cold + (float(w.Q_l2_reused_bytes) if l2_thrash else 0.0)
         req_l2 = 0.0 if l2_thrash else float(w.Q_l2_reused_bytes)
 
-        solver.assert_and_track(wtc >= z3.RealVal(f"{float(w.W_tc_flops):.10g}"), f"job_{p}_tc_work")
+        solver.assert_and_track(wtc >= z3.RealVal(f"{tensor_demand(w, device):.10g}"), f"job_{p}_tc_work")
         solver.assert_and_track(walu >= z3.RealVal(f"{float(w.W_alu_flops):.10g}"), f"job_{p}_alu_work")
         solver.assert_and_track(wsfu >= z3.RealVal(f"{float(w.W_sfu_flops):.10g}"), f"job_{p}_sfu_work")
         solver.assert_and_track(qhbm >= z3.RealVal(f"{req_hbm:.10g}"), f"job_{p}_hbm_bytes")
@@ -136,9 +143,10 @@ def prove_concurrent_makespan_z3(
     }
 
 
+@bind_plan_target("analysis")
 def emit_concurrent_lean4_certificate(
     workloads: Sequence[ConcurrentWorkloadSpec],
-    gpu: GPU | None = None,
+    gpu: GPU | ConstraintIR | SystemIR | None = None,
     out_path: str = "ConcurrentCert.lean",
     *,
     mode: str | None = None,
@@ -146,7 +154,8 @@ def emit_concurrent_lean4_certificate(
     verify: bool = False,
 ) -> dict[str, Any]:
     """Emit a standalone Lean 4 (`import Std`) certificate for `P` concurrent workloads."""
-    device = gpu or default_device()
+    assert isinstance(gpu, GPU)
+    device: GPU = gpu
     mode, vram_reserve_gib = packing_options(mode, vram_reserve_gib)
     plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
     bound: training.Bound = plan.bound
@@ -160,7 +169,7 @@ def emit_concurrent_lean4_certificate(
     bw_hbm_us = max(1, math.ceil(float(device.BW) / 1e6))
     bw_pcie_us = max(1, math.ceil(max(1e9, _spill_bw_gbs(device) * 1e9) / 1e6))
 
-    w_tc = max(0, math.floor(sum(float(w.W_tc_flops) for w in workloads)))
+    w_tc = max(0, math.floor(sum(tensor_demand(w, device) for w in workloads)))
     w_alu = max(0, math.floor(sum(float(w.W_alu_flops) for w in workloads)))
     q_hbm = 0
     for idx, w in enumerate(workloads):

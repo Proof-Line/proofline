@@ -59,7 +59,7 @@ def _revalidate_plan_paired_benchmark(plan_d: dict[str, Any]) -> dict[str, Any] 
             "derived_evidence_tier": "UNMEASURED",
             "reason": "missing_or_invalid_paired_benchmark_payload",
         }
-    from proofline.experiments.bench import validate_bench_report
+    from proofline.experiments.measurement.validation import validate_bench_report
 
     exp_dev = plan_d.get("device") if isinstance(plan_d.get("device"), str) and plan_d["device"].strip() else None
     exp_dt = plan_d.get("dtype") if isinstance(plan_d.get("dtype"), str) and plan_d["dtype"].strip() else None

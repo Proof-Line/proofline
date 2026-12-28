@@ -1,4 +1,5 @@
 #include "frozen_internal.hpp"
+#include "machine_tiles.hpp"
 #include "proofline/semantics/operators.hpp"
 #include "structural_gain.hpp"
 
@@ -388,22 +389,36 @@ estimate(const Match& match, const Affine& form, const Actuals& actuals) {
     const auto& target =
         analysis.target ? *analysis.target : machine::nominal(analysis.settings.dtype);
     machine::Cost old, setup;
-    const auto product_cost =
-        [&](std::size_t rows, std::size_t k, std::size_t cols, std::size_t batch = 1) {
-            return machine::gemm(target, rows, k, cols, batch);
-        };
+    const auto layout = machine::storage(target, analysis.settings.dtype);
+    const auto domain = machine::tiles(target);
+    const auto stored = [&](Id id) {
+        // A module's synthetic weight port can be absent from lexical SSA.
+        if (const auto* read = match.body.computation.state(id))
+            return read->kind == semantics::StateKind::Parameter;
+        return machine::stored_parameter(terms, id);
+    };
+    const auto width_of = [&](Id id) { return stored(id) ? layout.weights : layout.activations; };
+    const schedule::GemmWidths setup_widths{layout.weights, layout.weights, layout.activations};
+    const schedule::GemmWidths linear_widths{
+        layout.activations,
+        layout.weights,
+        layout.activations
+    };
+    const auto prepare = [&](std::size_t rows, std::size_t k, std::size_t cols) {
+        return machine::gemm(target, domain, rows, k, cols, 1, setup_widths);
+    };
     const auto elementwise = [&](std::size_t rows, std::size_t columns, bool add) {
         const double count = static_cast<double>(rows) * columns;
         return machine::estimate(
             target,
-            {.work = count, .bytes = (add ? 3. : 2.) * count * target.element_bytes, .launches = 1}
+            {.work = count, .bytes = (add ? 3. : 2.) * count * layout.activations, .launches = 1}
         );
     };
     LiveStorage storage(match);
     const auto evaluate = [&](Id id, Matrix result, const machine::Cost& op) {
         old = machine::sequence(old, op);
         const double n = id == match.root.id ? 0. : static_cast<double>(result.rows) * result.cols;
-        storage.evaluate(id, n * target.element_bytes, op);
+        storage.evaluate(id, n * layout.activations, op);
     };
     for (const Id id : match.origins) {
         const auto& term = *terms.at(id);
@@ -434,24 +449,42 @@ estimate(const Match& match, const Affine& form, const Actuals& actuals) {
         // A left-hand weight in W @ X.mT broadcasts over X's leading
         // dimensions. For X @ W.mT those axes are already in x->rows.
         const auto batch = matrix_product(term) && y->rows > x->rows ? y->rows / x->rows : 1;
-        const auto original = product_cost(x->rows, x->cols, y->cols, batch);
+        const auto projection = semantics::projection(term, match.body.computation, terms);
+        const auto widths =
+            projection
+                ? schedule::
+                      GemmWidths{width_of(projection->input), width_of(projection->weight), layout.activations}
+                : linear_widths;
+        const double bias =
+            projection && projection->bias ? y->cols * width_of(*projection->bias) : 0.;
+        const auto original =
+            machine::gemm(target, domain, x->rows, x->cols, y->cols, batch, widths, bias);
         evaluate(id, *y, original);
         if (match.frozen_products.contains(id))
             setup = machine::sequence(setup, original);
         else if (const auto it = match.compositions.find(id); it != match.compositions.end()) {
             const auto channels = it->second ? x->rows : y->cols;
-            setup = machine::sequence(setup, product_cost(channels, x->cols, input->cols));
+            setup = machine::sequence(setup, prepare(channels, x->cols, input->cols));
             if (match.bias_products.contains(id))
-                setup = machine::sequence(setup, product_cost(1, x->cols, channels));
+                setup = machine::sequence(setup, prepare(1, x->cols, channels));
         }
     }
-    machine::Cost merged = product_cost(input->rows, input->cols, output->cols);
+    machine::Cost merged = machine::gemm(
+        target,
+        domain,
+        input->rows,
+        input->cols,
+        output->cols,
+        1,
+        linear_widths,
+        form.storage == Bias::Absent ? 0. : output->cols * layout.weights
+    );
     merged.setup_us = setup.us;
     old.peak_bytes = storage.peak;
     // Reusing an original bias (e.g. W_base + B @ A) is a reference,
     // while a composed or scaled bias occupies its own cached vector.
     const double width = static_cast<double>(input->cols) + (form.storage == Bias::Fresh);
-    merged.retained_bytes = width * output->cols * target.element_bytes;
+    merged.retained_bytes = width * output->cols * layout.weights;
     merged.peak_bytes = merged.retained_bytes + merged.peak_bytes.value_or(0.);
     return Estimate{old, merged};
 }

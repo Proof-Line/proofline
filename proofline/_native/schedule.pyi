@@ -1,7 +1,9 @@
-from typing import Any, Sequence
+from collections.abc import Callable, Sequence
+from typing import Any
 
 from proofline.scheduling.gemm_domain import Axes, Gemm, Machine
 from proofline.scheduling.policies import GemmPolicy, SpatialPolicy
+from proofline.scheduling.spatial import Extent as SpatialExtent
 
 Failure = tuple[str, dict[str, int], int, float, str]
 Extent = tuple[int, int, int, int, int, float, float]
@@ -28,6 +30,21 @@ def spatial(
     extents: Sequence[Extent],
     /,
 ) -> tuple[list[Point], list[Rejected]]: ...
+def spatial_domain(
+    dimensions: tuple[int, int, int, int, int],
+    element_bytes: float,
+    max_registers: int,
+    machine: Machine,
+    policy: SpatialPolicy,
+    extent: Callable[[int, int], SpatialExtent],
+    registers: Callable[[int], int],
+    /,
+) -> tuple[
+    SpatialExtent | None,
+    list[Extent],
+    tuple[list[Point], list[Rejected]],
+    dict[str, Any],
+]: ...
 def grouped_reuse(
     tiles_m: int,
     tiles_n: int,

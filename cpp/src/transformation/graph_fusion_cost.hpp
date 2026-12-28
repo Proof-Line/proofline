@@ -31,6 +31,34 @@ kernel_shape(const semantics::ValueType&, kernels::KernelFamily);
 [[nodiscard]] std::optional<kernels::LaunchShape>
 kernel_shape(const semantics::ValueType&, const kernels::KernelProgram&);
 
+// Only data inputs and the pointwise producer are revisited on a streamed
+// row. Affine parameters belong to the output pass, not to the statistics.
+struct RowWork {
+    std::size_t width;
+    double elements, data_bytes, prefix_ops{}, prefix_sfu{};
+    bool training{};
+};
+
+// One CTA owns a row. The full team limits residency; only warps
+// carrying payload issue the data scans. Repeated scans can hit cache,
+// but all requests still pay the local bandwidth wall.
+struct RowGrid {
+    double rows, payload_warps, resident_ctas, requested_bytes;
+    double scan_bytes{}, reread_bytes{};
+};
+
+[[nodiscard]] machine::Cost
+price_row_grid(const machine::Target&, RowGrid, machine::Cost compulsory);
+
+[[nodiscard]] machine::Cost estimate_row(
+    const machine::Target&,
+    const kernels::KernelProgram&,
+    kernels::Backend,
+    const kernels::Guard&,
+    const RowWork&,
+    machine::Cost single_pass
+);
+
 [[nodiscard]] inline std::optional<kernels::LaunchShape>
 kernel_shape(const semantics::Term& input, kernels::KernelFamily family) {
     return kernel_shape(input.type, family);
@@ -55,13 +83,15 @@ public:
           options_(options),
           locals_(locals),
           bound_(bound),
-          target_(options.target ? *options.target : machine::nominal(options.dtype)) {}
+          target_(options.target ? *options.target : machine::nominal(options.dtype)),
+          storage_(machine::storage(target_, options.dtype)) {}
 
     [[nodiscard]] const semantics::ValueType&
     type(Id id) const {
         return bound_ ? bound_->type(id) : operand_type(terms_, id);
     }
 
+    [[nodiscard]] std::optional<double> allocation(Id result, std::size_t element_bytes) const;
     [[nodiscard]] std::optional<double> local_peak(std::span<const Id> in_execution_order) const;
     [[nodiscard]] std::optional<machine::Cost> original(std::span<const Id>) const;
     [[nodiscard]] std::optional<machine::Cost>
@@ -79,6 +109,8 @@ private:
     const LocalBindings* locals_;
     const BoundTypes* bound_;
     const machine::Target& target_;
+    machine::ValueWidths storage_;
+    [[nodiscard]] double width(Id) const;
 
     struct Stage {
         Id result;

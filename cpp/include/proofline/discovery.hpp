@@ -3,6 +3,7 @@
 #include <array>
 #include <cstddef>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -44,6 +45,17 @@ std::array<Path, 3> contract(
     const std::unordered_map<char, double>& dimensions,
     Machine machine,
     bool exact
+);
+
+// Stored operands can differ in width. Intermediate tensors and the
+// output use Machine::element_bytes. One entry per read, even for aliases.
+std::array<Path, 3> contract_with_widths(
+    const std::vector<std::string>& operands,
+    const std::string& output,
+    const std::unordered_map<char, double>& dimensions,
+    Machine machine,
+    bool exact,
+    std::span<const double> operand_bytes
 );
 
 // Balance an optimal log-tile vector while respecting projected memory budgets.

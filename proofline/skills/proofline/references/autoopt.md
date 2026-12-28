@@ -29,3 +29,17 @@ Review `accepted` and `status.stop_status` after observation. Request
 another batch only for `CONTINUE` with pending work. Check
 `best_candidate_id` and `winning_code_available` before export. Without
 device observations, report the proposed trials and harness as the result.
+
+## Tune an operator from a saved model
+
+Use the projection from `proofline skill paired`:
+
+```sh
+proofline autoopt init --state operator.json --ir model.json --entry Projection \
+  --input x=256,128:bf16 --region 0 --constraints gpu.json --dtype bf16 --json
+proofline autoopt next --state operator.json --batch-size 2 --json
+```
+
+`--batch-size` on `init` binds workload B; on `next` it limits proposed
+trials. The session persists the selected site and machine. Use `plan`
+instead of `init` and omit `--state` for one portfolio.

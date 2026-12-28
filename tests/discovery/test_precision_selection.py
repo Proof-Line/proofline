@@ -76,3 +76,33 @@ def test_calibrated_uniform_can_rescue_a_budget_with_no_linear_assignment() -> N
     assert loose.assignment == [0, 1] and loose.feasible
     assert loose.predicted_error == 0.08 and loose.trial == replay.id
     assert loose.best_uniform == 0 and loose.cast_us == 0.0
+
+
+def test_measured_casts_retain_explicit_fanout_and_independent_heads() -> None:
+    # None requests the original sequential model. An empty graph means
+    # independent outputs, even if they happen to have adjacent layer IDs.
+    def measured_cast(edges: list[tuple[int, int, float]] | None) -> float:
+        session: selection.PrecisionSession = selection.start(
+            [
+                (100, [(1, 0.1, 2, 2), (0, 0, 10, 4)]),
+                (25, [(0, 0, 10, 4), (1, 0.2, 3, 2)]),
+            ],
+            recipe_count=2,
+            budgets=[0.15],
+            buckets=100,
+            bandwidth=4e8,
+            cast_traffic_ratio=1.0,
+            verify=True,
+            tighten=True,
+            edges=edges,
+        )
+        if edges is not None:
+            edges.clear()
+        session.observe(0, 0.0)
+        session.observe(1, None)
+        session.observe(2, 0.1)
+        return session.allocations[0].cast_us
+
+    assert measured_cast(None) == 1.0
+    assert measured_cast([]) == 0.0
+    assert measured_cast([(0, 1, 25.0), (0, 1, 25.0)]) == 0.5

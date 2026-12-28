@@ -16,6 +16,12 @@ main() {
     const Formula bytes = input("bytes");
     const Formula rate = input("rate");
     const Expression charge = choose(rate > 0, ceildiv(bytes, 16) / rate, 0).compile();
+    const Expression cost = (bytes * rate + (rate + rate) * rate).compile("opaque label");
+    assert(cost.nonnegative_degree("rate") == 2);
+    assert(cost.nonnegative_degree("bytes") == 1);
+    assert(cost.nonnegative_degree("other") == 0);
+    assert(!charge.nonnegative_degree("rate"));
+    assert(!(bytes - rate).compile().nonnegative_degree("rate"));
     assert(charge.evaluate(std::array{2., 17.}) == 1.);
     assert(charge.evaluate(std::array{0., 17.}) == 0.);
     const Expression chain = Formula::compare({"<", "<="}, {0, rate, bytes / rate}).compile();

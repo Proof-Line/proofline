@@ -4,10 +4,42 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.config import Catalog, effective_settings
+from proofline.scheduling.policies import Derived, Domain
+
+if TYPE_CHECKING:
+    from proofline._native.occupancy import Limits
+    from proofline.hardware.constraints import ConstraintIR
+
+
+@lru_cache(maxsize=256)
+def _register_grants(target: ConstraintIR, warps: int | None) -> tuple[int, ...]:
+    """Largest register grant for each attainable number of resident CTAs."""
+    from proofline._native.codegen import emitted_register_limit
+
+    limits: Limits = target.limits
+    if not limits.supported:
+        return ()
+    nvidia: bool = target.architecture_facts()["vendor"] == "nvidia"
+    # A standalone refinement can lack launch metadata. In that case the
+    # advice spans all hardware teams; a bound trial uses just its own team.
+    maximum: int = target.capacity().warps
+    teams: range = range(warps, warps + 1) if warps else range(1, maximum + 1)
+    grants: set[int] = set()
+    for team in teams:
+        if not 1 <= team <= maximum:
+            continue
+        last: int = min(limits.max_ctas, limits.max_warps // team)
+        for resident in range(1, last + 1):
+            budget: int | None = target.register_capacity(team, resident)
+            if not budget or (nvidia and emitted_register_limit(limits, team, budget) < 0):
+                break
+            grants.add(budget)
+    return tuple(sorted(grants, reverse=True))
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,7 +104,9 @@ class LaunchPolicy:
     def __post_init__(self) -> None:
         for field in ("pdl_archs", "graph_vendors", "graph_prefixes"):
             values: tuple[str, ...] = getattr(self, field)
-            if not isinstance(values, tuple) or any(not isinstance(v, str) or not v for v in values):
+            if not isinstance(values, tuple) or any(
+                not isinstance(v, str) or not v for v in values
+            ):
                 raise ValueError(f"{field} must be a sequence of names")
         for field in ("cpu_preset", "baseline_backend"):
             if not isinstance(getattr(self, field), str) or not getattr(self, field):
@@ -98,13 +132,13 @@ class LaunchPolicy:
 
 @dataclass(frozen=True, slots=True)
 class Tuning:
-    register_cliffs: tuple[int, ...]
-    tiles: tuple[int, ...]
-    attention_tiles: tuple[int, ...]
-    stages: tuple[int, ...]
+    register_cliffs: Domain
+    tiles: Domain
+    attention_tiles: Domain
+    stages: Domain
     autotune_limit: int
-    split_k: tuple[int, ...]
-    warps: tuple[int, ...]
+    split_k: Domain
+    warps: Domain
     regularization: float
     factor_bounds: tuple[float, float]
     max_iterations: int
@@ -128,14 +162,31 @@ class Tuning:
     register_overhead: int
     wave_efficiency_floor: float
     pipeline_penalties: tuple[float, ...]
-    fx_group_m: int
-    fx_tile: tuple[int, int, int]
-    fx_warps: int
-    fx_stages: int
+    fx_group_m: int | Derived
+    fx_tile: tuple[int, int, int] | Derived
+    fx_warps: int | Derived
+    fx_stages: int | Derived
+
+    def register_budgets(
+        self, target: ConstraintIR, warps: int | None = None
+    ) -> tuple[int, ...]:
+        if self.register_cliffs != "derive":
+            return self.register_cliffs
+        return _register_grants(target, warps)
 
     def __post_init__(self) -> None:
-        for field in ("register_cliffs", "tiles", "attention_tiles", "stages", "split_k", "warps", "fx_tile"):
-            values: tuple[int, ...] = getattr(self, field)
+        for field in (
+            "register_cliffs",
+            "tiles",
+            "attention_tiles",
+            "stages",
+            "split_k",
+            "warps",
+            "fx_tile",
+        ):
+            values: Domain = getattr(self, field)
+            if values == "derive":
+                continue
             if not isinstance(values, tuple) or not values:
                 raise ValueError(f"{field} must be a nonempty array")
             for value in values:
@@ -144,9 +195,11 @@ class Tuning:
                 sorted(set(values), reverse=field == "register_cliffs")
             ):
                 raise ValueError(f"{field} must be strictly ordered")
-        if len(self.fx_tile) != 3:
+        if self.fx_tile != "derive" and len(self.fx_tile) != 3:
             raise ValueError("fx_tile must contain M, N, K")
         for field in ("fx_group_m", "fx_warps", "fx_stages", "autotune_limit"):
+            if field != "autotune_limit" and getattr(self, field) == "derive":
+                continue
             strict_int(getattr(self, field), field, min_val=1)
         strict_int(self.spill_allowance, "spill_allowance", min_val=0)
         strict_int(self.register_overhead, "register_overhead", min_val=0)
@@ -179,7 +232,11 @@ class Tuning:
             strict_float(getattr(self, field), field, min_val=0, max_val=1)
         strict_float(self.generic_l2_ratio, "generic_l2_ratio", min_val=0)
         strict_float(
-            self.wave_efficiency_floor, "wave_efficiency_floor", min_val=0, exclusive_min=True, max_val=1
+            self.wave_efficiency_floor,
+            "wave_efficiency_floor",
+            min_val=0,
+            exclusive_min=True,
+            max_val=1,
         )
         for penalty in self.pipeline_penalties:
             strict_float(penalty, "pipeline_penalties", min_val=0)
@@ -187,7 +244,9 @@ class Tuning:
 
 HOSTS: Catalog[Host] = Catalog("launch_hosts", lambda key, row: Host(**row))
 BACKENDS: Catalog[Backend] = Catalog("launch_backends", lambda key, row: Backend(**row))
-LAUNCH: Catalog[LaunchPolicy] = Catalog("launch_policy", lambda key, row: LaunchPolicy(**row))
+LAUNCH: Catalog[LaunchPolicy] = Catalog(
+    "launch_policy", lambda key, row: LaunchPolicy(**row)
+)
 TUNING: Catalog[Tuning] = Catalog("tuning", lambda key, row: Tuning(**row))
 
 
@@ -201,10 +260,16 @@ def harness_parameters(
     options: dict[str, Any] = effective_settings("autoopt")
     return (
         strict_int(
-            options["harness_warmup"] if warmup is None else warmup, "harness_warmup", min_val=1, max_val=500
+            options["harness_warmup"] if warmup is None else warmup,
+            "harness_warmup",
+            min_val=1,
+            max_val=500,
         ),
         strict_int(
-            options["harness_iters"] if iters is None else iters, "harness_iters", min_val=3, max_val=5000
+            options["harness_iters"] if iters is None else iters,
+            "harness_iters",
+            min_val=3,
+            max_val=5000,
         ),
         strict_int(
             options["l2_flush_mb"] if l2_flush_mb is None else l2_flush_mb,
@@ -231,6 +296,13 @@ def validate_catalogs() -> None:
     ptxas_timeout()
     for key, policy in LAUNCH.items():
         if policy.cpu_preset not in GPU_PRESETS:
-            raise ValueError(f"launch_policy.{key}.cpu_preset: unknown device {policy.cpu_preset!r}")
-        if policy.baseline_backend not in BACKENDS or BACKENDS[policy.baseline_backend].cpu:
-            raise ValueError(f"launch_policy.{key}.baseline_backend: expected a GPU backend")
+            raise ValueError(
+                f"launch_policy.{key}.cpu_preset: unknown device {policy.cpu_preset!r}"
+            )
+        if (
+            policy.baseline_backend not in BACKENDS
+            or BACKENDS[policy.baseline_backend].cpu
+        ):
+            raise ValueError(
+                f"launch_policy.{key}.baseline_backend: expected a GPU backend"
+            )

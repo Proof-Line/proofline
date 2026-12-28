@@ -4,8 +4,13 @@ from __future__ import annotations
 
 import os
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from proofline.commands.kernel_inputs import (
+    kernel_fields,
+    mcp_kernel_input,
+    site_options,
+)
 from proofline.commands.mcp.arguments import (
     _materialize_fx_inputs,
     _opt_nonempty_str,
@@ -14,6 +19,7 @@ from proofline.commands.mcp.arguments import (
     _req_strict_float,
     _req_strict_int,
 )
+from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, device
 from proofline.commands.mcp.schema import (
     _FORGE_FAM_ENUM,
     _LAUNCH_MODE_ENUM,
@@ -27,13 +33,23 @@ from proofline.commands.mcp.schema import (
     _s,
 )
 from proofline.config import effective_settings
+from proofline.host.kernels import forge_ir
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU
 
 
 def description() -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("forge")
+    region: dict[str, Any] = kernel_fields()
+    entry: dict[str, Any] = kernel_fields(whole=True)
     properties: dict[str, Any] = {
+        **region,
+        **entry,
         "action": _s(enum=list(_ACTIONS)),
         "gpu": _ns(default=policy["gpu"]),
+        "constraints": CONSTRAINTS,
         "kernel_est_us": _n(0.0),
         "kernel_floor_us": _n(gt=0.0),
         "measured_us": _n(gt=0.0),
@@ -49,6 +65,9 @@ def description() -> dict[str, Any]:
         "backend": _s(enum=["triton", "cuda"], default=policy["backend"]),
         "include_launch_wrapper": _b(default=True),
         "max_regs_per_thread": _i(1, 255, default=policy["max_regs"]),
+        "max_workspace_bytes": _i(
+            0, desc="Limit split workspace before ranking (0 selects schedules without workspace)."
+        ),
         "m": _i(1),
         "n": _i(1),
         "k": _i(1),
@@ -59,6 +78,9 @@ def description() -> dict[str, Any]:
         "kv_len": _i(1),
         "head_dim": _i(1),
         "causal": _b(),
+        "causal_alignment": _s(enum=["top_left", "bottom_right"]),
+        "gated_mlp": _b(),
+        "routing_counts": {"type": "array", "items": _i(0)},
         "op_kind": _s(enum=_RED_OP_ENUM),
         "num_rows": _i(1),
         "hidden_dim": _i(1),
@@ -77,7 +99,6 @@ def description() -> dict[str, Any]:
         "error_report": _OBJ,
         "bench_report": _OBJ,
         "schedule_hint": _OBJ,
-        "target": _ns("PyTorch module factory spec ('file.py:Class(k=v)' or 'module:fn')"),
         "input_shape": _ns("Input tensor shape(s), e.g. '4,128' or '2,16,128;2,16,128'"),
         "max_rel_error": _n(
             gt=0.0, desc="Optional relative error budget for automatic mixed-precision planning"
@@ -99,13 +120,17 @@ def description() -> dict[str, Any]:
             "type": "object",
             "properties": properties,
             "required": ["action"],
+            **EXCLUSIVE_TARGET,
             "allOf": [
                 _act_branch(
                     "launch",
                     properties,
                     [
+                        *region,
+                        "dtype",
                         "kernel_est_us",
                         "gpu",
+                        "constraints",
                         "num_kernels_in_chain",
                         "static_shapes",
                         "has_host_sync",
@@ -114,19 +139,22 @@ def description() -> dict[str, Any]:
                         "smem_union_kb",
                         "regs_union",
                     ],
-                    req=["kernel_est_us"],
+                    extra={"anyOf": [{"required": ["kernel_est_us"], "not": {"required": ["dtype"]}}, {"required": ["ir"]}]},
                 ),
                 _act_branch(
                     "scaffold",
                     properties,
                     [
+                        *region,
                         "family",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "backend",
                         "include_launch_wrapper",
                         "static_shapes",
                         "max_regs_per_thread",
+                        "max_workspace_bytes",
                         "m",
                         "n",
                         "k",
@@ -137,6 +165,10 @@ def description() -> dict[str, Any]:
                         "kv_len",
                         "head_dim",
                         "causal",
+                        "causal_alignment",
+                        "gated_mlp",
+                        "routing_counts",
+                        "out_path",
                         "op_kind",
                         "num_rows",
                         "hidden_dim",
@@ -153,8 +185,11 @@ def description() -> dict[str, Any]:
                     "iterate",
                     properties,
                     [
+                        *region,
+                        "dtype",
                         "kernel_floor_us",
                         "gpu",
+                        "constraints",
                         "measured_us",
                         "current_launch_mode",
                         "num_kernels_in_chain",
@@ -170,22 +205,28 @@ def description() -> dict[str, Any]:
                         "bench_report",
                         "schedule_hint",
                     ],
-                    req=["kernel_floor_us"],
+                    extra={"anyOf": [{"required": ["kernel_floor_us"], "not": {"required": ["dtype"]}}, {"required": ["ir"]}]},
                 ),
                 _act_branch(
                     "fx_codegen",
                     properties,
                     [
-                        "target",
+                        *entry,
                         "input_shape",
                         "gpu",
+                        "constraints",
                         "dtype",
                         "max_rel_error",
                         "fuse_fp8_epilogue",
                         "verify_cpu",
                         "out_path",
                     ],
-                    req=["target", "input_shape"],
+                    req=["target"],
+                    extra={
+                        "if": {"properties": {"target": {"type": "string"}}},
+                        "then": {"required": ["input_shape"]},
+                        "else": {"not": {"required": ["input_shape"]}},
+                    },
                 ),
             ],
             "additionalProperties": False,
@@ -193,17 +234,25 @@ def description() -> dict[str, Any]:
     }
 
 
-def _launch(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
-    from proofline.compiler.kernel_forge import plan_launch_strategy
+def _query(args: dict[str, Any], target: GPU | ConstraintIR, **params: Any) -> dict[str, Any]:
+    subject, workload = mcp_kernel_input(args)
+    if subject is None and "dtype" in args and args["action"] in ("launch", "iterate"):
+        raise ValueError("dtype requires ir for chain pricing")
+    if subject is not None:
+        if "dtype" in args:
+            params["dtype"] = _req_nonempty_str(args, "dtype")
+        params = site_options(params, set(args))
+    return forge_ir(subject, target, args["action"], **workload, **params)
 
+
+def _launch(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("forge")
-    if "kernel_est_us" not in args:
+    if "kernel_est_us" not in args and "ir" not in args:
         raise ValueError("proofline_forge(launch) requires 'kernel_est_us'")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_forge")
-    return plan_launch_strategy(
-        _req_strict_float(args, "kernel_est_us", 0.0, min_val=0.0),
-        gpu_o,
+    return _query(
+        args, target,
+        kernel_est_us=_req_strict_float(args, "kernel_est_us", 0.0, min_val=0.0)
+        if "kernel_est_us" in args else None,
         num_kernels_in_chain=_req_strict_int(args, "num_kernels_in_chain", policy["kernels"], min_val=1),
         static_shapes=_req_strict_bool(args, "static_shapes", True),
         has_host_sync=_req_strict_bool(args, "has_host_sync", False),
@@ -218,23 +267,27 @@ def _launch(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
-    from proofline.compiler.kernel_forge import synthesize_kernel_scaffold
-
+def _scaffold(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("forge")
-    fam = _req_nonempty_str(args, "family")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_forge")
-    return synthesize_kernel_scaffold(
-        fam,
-        gpu_o,
+    fam: str = _req_nonempty_str(args, "family")
+    counts: Any = args.get("routing_counts")
+    if "routing_counts" in args and (
+        not isinstance(counts, list)
+        or not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in counts)
+    ):
+        raise ValueError("routing_counts must be a JSON array of non-negative integers")
+    return _query(
+        args, target, family=fam,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         backend=_req_nonempty_str(args, "backend", policy["backend"]),
         include_launch_wrapper=_req_strict_bool(args, "include_launch_wrapper", True),
         static_shapes=_req_strict_bool(args, "static_shapes", True),
         max_regs_per_thread=_req_strict_int(
             args, "max_regs_per_thread", policy["max_regs"], min_val=1, max_val=255
-        ),
+        ) if "max_regs_per_thread" in args else None,
+        max_workspace_bytes=_req_strict_int(args, "max_workspace_bytes", 0, min_val=0)
+        if "max_workspace_bytes" in args
+        else None,
         m=_req_strict_int(args, "m", policy["m"], min_val=1),
         n=_req_strict_int(args, "n", policy["n"], min_val=1),
         k=_req_strict_int(args, "k", policy["k"], min_val=1),
@@ -245,6 +298,9 @@ def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
         kv_len=_req_strict_int(args, "kv_len", policy["kv_len"], min_val=1),
         head_dim=_req_strict_int(args, "head_dim", policy["head_dim"], min_val=1),
         causal=_req_strict_bool(args, "causal", True),
+        causal_alignment=_req_nonempty_str(args, "causal_alignment", "bottom_right"),
+        gated_mlp=_req_strict_bool(args, "gated_mlp", True),
+        routing_counts=counts,
         op_kind=_req_nonempty_str(args, "op_kind", policy["op_kind"]),
         num_rows=_req_strict_int(args, "num_rows", policy["rows"], min_val=1),
         hidden_dim=_req_strict_int(args, "hidden_dim", policy["hidden"], min_val=1),
@@ -257,23 +313,20 @@ def _scaffold(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _iterate(args: dict[str, Any]) -> dict[str, Any]:
-    from proofline.host.analysis import _parse_single_gpu_spec
-    from proofline.compiler.kernel_forge import forge_iterate
-
+def _iterate(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     policy: dict[str, Any] = effective_settings("forge")
-    if "kernel_floor_us" not in args:
+    if "kernel_floor_us" not in args and "ir" not in args:
         raise ValueError("proofline_forge(iterate) requires 'kernel_floor_us'")
-    gpu_o = _parse_single_gpu_spec(_req_nonempty_str(args, "gpu", policy["gpu"]), command="proofline_forge")
     for dict_k in ("error_report", "bench_report", "schedule_hint"):
         if dict_k in args and not isinstance(args[dict_k], dict):
             raise ValueError(f"{dict_k} must be an object if provided")
     for str_k in ("ptx_source", "ptxas_log", "ncu_csv", "sass_dump"):
         if str_k in args and (not isinstance(args[str_k], str) or not args[str_k].strip()):
             raise ValueError(f"{str_k} must be a non-empty string if provided")
-    return forge_iterate(
-        _req_strict_float(args, "kernel_floor_us", 1.0, min_val=0.0, exclusive_min=True),
-        gpu_o,
+    return _query(
+        args, target,
+        kernel_floor_us=_req_strict_float(args, "kernel_floor_us", 1.0, min_val=0.0, exclusive_min=True)
+        if "kernel_floor_us" in args else None,
         measured_us=_req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True)
         if "measured_us" in args
         else None,
@@ -295,46 +348,33 @@ def _iterate(args: dict[str, Any]) -> dict[str, Any]:
     )
 
 
-def _fx_codegen(args: dict[str, Any]) -> dict[str, Any]:
+def _fx_codegen(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from proofline.cli import _instantiate_model
-    from proofline.host.analysis import _parse_single_gpu_spec
 
     policy: dict[str, Any] = effective_settings("forge")
-    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.compiler.fx_triton_codegen import LiveModule
 
-    gpu_o = _parse_single_gpu_spec(
-        _req_nonempty_str(args, "gpu", policy["fx_gpu"]), command="proofline_forge"
-    )
-    out_path = _opt_nonempty_str(args, "out_path")
-    out_abs: str | None = None
-    if out_path is not None:
-        out_abs = os.path.abspath(out_path)
-        if os.path.isdir(out_abs):
-            raise ValueError(f"'out_path' points to an existing directory: {out_path!r}")
-    _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
-    ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
-    rep_fx = lower_fx_module_to_triton(
-        mod,
-        ex_in,
-        gpu_o,
-        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        max_rel_error=_req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True)
+    subject, workload = mcp_kernel_input(args, whole=True)
+    options: dict[str, Any] = {
+        "dtype": _req_nonempty_str(args, "dtype", policy["dtype"]),
+        "max_rel_error": _req_strict_float(args, "max_rel_error", 1e-2, min_val=0.0, exclusive_min=True)
         if "max_rel_error" in args
         else None,
-        fuse_fp8_epilogue=_req_strict_bool(args, "fuse_fp8_epilogue", False),
-        verify_cpu=_req_strict_bool(args, "verify_cpu", True),
-    )
-    if out_abs is not None:
-        parent = os.path.dirname(out_abs)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(out_abs, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(str(rep_fx.get("combined_code", rep_fx.get("code", ""))))
-        rep_fx = {**rep_fx, "out_path": out_abs}
-    return rep_fx
+        "fuse_fp8_epilogue": _req_strict_bool(args, "fuse_fp8_epilogue", False),
+        "verify_cpu": _req_strict_bool(args, "verify_cpu", True),
+    }
+    if subject is None:
+        _lbl, mod = _instantiate_model(_req_nonempty_str(args, "target"), meta_init=False)
+        ex_in = _materialize_fx_inputs(_req_nonempty_str(args, "input_shape"))
+        options["live"] = LiveModule(mod, ex_in)
+    else:
+        if "input_shape" in args:
+            raise ValueError("Use inputs to bind a semantic target instead of input_shape")
+        options = site_options(options, set(args))
+    return forge_ir(subject, target, "fx_codegen", **workload, **options)
 
 
-_ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+_ACTIONS: dict[str, Callable[[dict[str, Any], GPU | ConstraintIR], dict[str, Any]]] = {
     "launch": _launch,
     "scaffold": _scaffold,
     "iterate": _iterate,
@@ -343,4 +383,21 @@ _ACTIONS: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
 
 
 def invoke(args: dict[str, Any]) -> dict[str, Any]:
-    return _ACTIONS[_req_nonempty_str(args, "action")](args)
+    out_path = _opt_nonempty_str(args, "out_path")
+    out_abs: str | None = None
+    if out_path is not None:
+        out_abs = os.path.abspath(out_path)
+        if os.path.isdir(out_abs):
+            raise ValueError(f"'out_path' points to an existing directory: {out_path!r}")
+    action: str = _req_nonempty_str(args, "action")
+    key: str = "fx_gpu" if action == "fx_codegen" else "gpu"
+    with device(args, effective_settings("forge")[key], "proofline_forge") as target:
+        report: dict[str, Any] = _ACTIONS[action](args, target)
+    if out_abs is not None and report.get("combined_code", report.get("code")) is not None:
+        parent = os.path.dirname(out_abs)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        with open(out_abs, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(str(report.get("combined_code", report.get("code", ""))))
+        report = {**report, "out_path": out_abs}
+    return report
