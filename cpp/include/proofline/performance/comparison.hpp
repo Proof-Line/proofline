@@ -103,4 +103,39 @@ struct ComparisonResult {
 
 [[nodiscard]] ComparisonResult compare(const ComparisonRequest& request);
 
+// Track D Unified Comparability Contract (BoundLadderComparability.lean):
+// 4-tier monotonic bound ladder and certified interval dominance separation.
+enum class BoundTier : std::uint8_t {
+    Uncond = 0,
+    AlgFamily = 1,
+    ScheduleClass = 2,
+    Measured = 3
+};
+
+enum class DominanceVerdict : std::uint8_t {
+    StrictDominanceAB = 0,
+    StrictDominanceBA = 1,
+    EngineeringDependentOverlap = 2,
+    TierMismatch = 3
+};
+
+struct IntervalReading {
+    BoundTier tier{BoundTier::Uncond};
+    SignedRatio lower;
+    SignedRatio upper;
+
+    [[nodiscard]] bool valid() const noexcept;
+};
+
+struct CertifiedComparison {
+    DominanceVerdict verdict{DominanceVerdict::TierMismatch};
+    SignedRatio certified_margin;
+    std::string reason;
+};
+
+[[nodiscard]] int compare_ratios(const SignedRatio& a, const SignedRatio& b);
+[[nodiscard]] SignedRatio subtract_ratios(const SignedRatio& a, const SignedRatio& b);
+[[nodiscard]] CertifiedComparison
+compare_certified(const IntervalReading& a, const IntervalReading& b);
+
 } // namespace proofline::performance

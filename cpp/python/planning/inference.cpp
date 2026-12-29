@@ -267,5 +267,25 @@ bind_inference(py::module_& m) {
 
     m.def("layer", &layer);
     m.def("evaluate_packed", &evaluate_packed, py::call_guard<py::gil_scoped_release>());
+
+    py::class_<SpeculativeBounds>(m, "SpeculativeBounds")
+        .def_readonly("impossible", &SpeculativeBounds::impossible)
+        .def_readonly("gamma_star", &SpeculativeBounds::gamma_star)
+        .def_readonly("autoregressive_latency", &SpeculativeBounds::autoregressive_latency)
+        .def_readonly("optimal_expected_latency", &SpeculativeBounds::optimal_expected_latency)
+        .def_readonly("optimal_speedup", &SpeculativeBounds::optimal_speedup)
+        .def_readonly("universal_speedup_ceiling", &SpeculativeBounds::universal_speedup_ceiling)
+        .def_readonly("universal_latency_floor", &SpeculativeBounds::universal_latency_floor);
+
+    m.def(
+        "speculative_decoding_bounds",
+        &speculative_decoding_bounds,
+        py::arg("alpha"),
+        py::arg("t_verify_0"),
+        py::arg("t_draft"),
+        py::arg("c_verify_slope") = 0.0,
+        py::arg("max_gamma") = 64,
+        "Exact speculative decoding optimal draft length, impossibility check, and universal ceiling."
+    );
 }
 } // namespace proofline::bindings

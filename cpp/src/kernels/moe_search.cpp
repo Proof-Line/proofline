@@ -424,4 +424,17 @@ search_moe(const MoeSearch& q, const MoeProblem& problem, std::size_t top_k) {
         top_k
     );
 }
+
+nongemm::Count
+moe_tile_quantized_rows_floor(
+    nongemm::Count total_assignments,
+    nongemm::Count active_experts,
+    nongemm::Count block_m
+) noexcept {
+    if (active_experts == 0 || block_m == 0)
+        return total_assignments;
+    if (active_experts > std::numeric_limits<nongemm::Count>::max() / block_m)
+        return std::numeric_limits<nongemm::Count>::max();
+    return std::max(total_assignments, active_experts * block_m);
+}
 } // namespace proofline::kernels

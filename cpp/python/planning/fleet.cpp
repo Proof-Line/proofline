@@ -314,6 +314,27 @@ bind_fleet(py::module_& m) {
 
     m.def("train", &train_many);
     m.def("mtbf_hours", &mtbf_hours);
+    m.def(
+        "zero_bubble_pipeline_lb",
+        &zero_bubble_pipeline_lb,
+        py::arg("pp"),
+        py::arg("microbatches"),
+        py::arg("t_f") = 1.0,
+        py::arg("t_x") = 1.0,
+        py::arg("t_w") = 1.0,
+        py::arg("t_p2p") = 0.0
+    );
+    m.def(
+        "dualpipe_pipeline_lb",
+        &dualpipe_pipeline_lb,
+        py::arg("pp"),
+        py::arg("microbatches"),
+        py::arg("t_f") = 1.0,
+        py::arg("t_x") = 1.0,
+        py::arg("t_w") = 1.0,
+        py::arg("t_p2p") = 0.0,
+        py::arg("split_w") = true
+    );
     m.def("normal_quantile", &normal_quantile);
     m.def("erlang_c", &erlang_c);
     m.def("wait", [](double mean, double cv, double arrival, Count servers, double rho) {

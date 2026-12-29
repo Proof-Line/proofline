@@ -133,5 +133,40 @@ bind_routing(py::module_& m) {
         py::arg("tiers"),
         py::call_guard<py::gil_scoped_release>()
     );
+    m.def(
+        "active_experts_capacity_lb",
+        &active_experts_capacity_lb,
+        py::arg("tokens"),
+        py::arg("top_k"),
+        py::arg("experts"),
+        py::arg("capacity"),
+        "Capacity-factor active-experts lower bound: min(E, max(k, ceil(T*k / C)))."
+    );
+    m.def(
+        "active_experts_cauchy_schwarz_lb",
+        &active_experts_cauchy_schwarz_lb,
+        py::arg("tokens"),
+        py::arg("top_k"),
+        py::arg("experts"),
+        py::arg("sum_sq_loads"),
+        "Cauchy-Schwarz active-experts lower bound: min(E, max(k, ceil((T*k)^2 / sum_e n_e^2)))."
+    );
+    m.def(
+        "padded_rows_tile_lb",
+        &padded_rows_tile_lb,
+        py::arg("tokens"),
+        py::arg("top_k"),
+        py::arg("active_experts"),
+        py::arg("block_m"),
+        "MMA grouped-GEMM tile-quantized row lower bound: max(T*k, active_experts * block_m)."
+    );
+    m.def(
+        "tiered_moe_offload_spill_lb",
+        &tiered_moe_offload_spill_lb,
+        py::arg("e_min"),
+        py::arg("e_gpu"),
+        py::arg("expert_bytes"),
+        "Mandatory PCIe expert-weight spill lower bound: max(0, e_min - e_gpu) * expert_bytes."
+    );
 }
 } // namespace proofline::bindings

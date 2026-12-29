@@ -99,12 +99,38 @@ account(const ReductionRequest& r, const ReductionGrid& grid, ReductionPlan& pla
     const double parameters = op.parameter_vectors * vector;
     const double per_row = exponential ? width : scalar ? width + 1 : 1;
     plan.traffic = rows * (read + write) + parameters;
+    // Track C (`FusionReductionLivenessBounds.lean` `row_reduction_total_io_lower_bound`):
+    // Non-scalar barrier-separated row reductions must re-read at least max(0, row_bytes - M_fast)
+    // per row after the statistics barrier. Against the HBM interface, conservatively shelter by
+    // both on-chip CTA storage and aggregate L2 cache so L2-resident rows are never over-charged.
+    double mandatory_reread = 0.;
+    if (!scalar) {
+        const double on_chip_cta =
+            std::max(0., r.limits.smem_per_cta)
+            + static_cast<double>(
+                  std::max<Size>(0, std::min(r.limits.register_words, r.limits.max_registers_per_cta))
+              )
+                  * 4.0;
+        const double on_chip_sm =
+            std::max({0., r.limits.smem_per_sm, r.limits.smem_per_cta})
+            + static_cast<double>(std::max<Size>(0, r.limits.register_words)) * 4.0;
+        const double per_row_spill =
+            on_chip_cta > 0. ? std::max(0., vector - on_chip_cta) : 0.;
+        if (per_row_spill > 0.) {
+            const double aggregate_shelter =
+                std::max(0., r.l2_bytes)
+                + std::max(1.0, r.machine.processors) * on_chip_sm;
+            const double hbm_spill = std::max(0., rows * vector - aggregate_shelter);
+            mandatory_reread = std::min(rows * per_row_spill, hbm_spill);
+        }
+    }
+    plan.mandatory_reread_bytes = mandatory_reread;
     plan.avoided_bytes = op.saved_vectors * elements * r.element_bytes;
     plan.alu = elements * op.alu_per_element;
     plan.first_scalar = rows * per_row;
     plan.second_scalar = rows * ((exponential ? 2 : 1) * per_row);
     plan.floor_seconds = std::max(
-        {plan.traffic / r.machine.bandwidth,
+        {(plan.traffic + mandatory_reread) / r.machine.bandwidth,
          plan.alu / r.machine.alu_rate,
          plan.first_scalar / r.machine.scalar_rate,
          r.machine.launch}
@@ -887,5 +913,32 @@ schedule_reduction(const ReductionRequest& r, const ReductionGrid& grid) {
     }
     ranking.finish(plan);
     return plan;
+}
+
+double
+row_reduction_multipass_io(
+    double rows,
+    double width,
+    double elem_bytes,
+    double fast_mem_bytes,
+    double barriers,
+    bool scalar_out,
+    double scalar_out_bytes
+) noexcept {
+    if (!(std::isfinite(rows) && rows > 0. && std::isfinite(width) && width > 0.
+          && std::isfinite(elem_bytes) && elem_bytes > 0.))
+        return 0.;
+    const double row_bytes = width * elem_bytes;
+    if (scalar_out) {
+        const double out_b =
+            (std::isfinite(scalar_out_bytes) && scalar_out_bytes > 0.) ? scalar_out_bytes : 0.;
+        return rows * (row_bytes + out_b);
+    }
+    const double fast_cap =
+        (std::isfinite(fast_mem_bytes) && fast_mem_bytes > 0.) ? fast_mem_bytes : 0.;
+    const double num_barriers =
+        (std::isfinite(barriers) && barriers > 0.) ? barriers : 0.;
+    const double reread = std::max(0., row_bytes - fast_cap);
+    return rows * (2. * row_bytes + num_barriers * reread);
 }
 } // namespace proofline::kernels

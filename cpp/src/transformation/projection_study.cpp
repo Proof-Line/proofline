@@ -94,16 +94,29 @@ struct Nest {
         const double alpha = std::accumulate(dual.begin(), dual.end(), 0.);
         if (alpha <= 1e-12)
             return 0;
-        double log_volume = 0;
-        for (std::size_t j = 0; j < atoms.size(); ++j) {
-            const double s = dual[j];
-            if (s > 0)
-                log_volume += s * std::log((3. * words * s) / (alpha * atoms[j]));
+        const auto eval_segment = [&](double s_words) -> double {
+            const double L = 2. * words + s_words;
+            double log_volume = 0;
+            for (std::size_t j = 0; j < atoms.size(); ++j) {
+                const double s = dual[j];
+                if (s > 0)
+                    log_volume += s * std::log((L * s) / (alpha * atoms[j]));
+            }
+            for (std::size_t i = 0; i < free.size(); ++i)
+                log_volume +=
+                    pricing.dual[atoms.size() + i] * std::log(problem.dimensions.at(free[i]));
+            const double volume = std::exp(std::min(log_volume, 700.));
+            return s_words * std::max(0., iterations / std::max(volume, 1.) - 1.);
+        };
+        double best = eval_segment(words);
+        // Track A (LoomisWhitneyGEMM.lean `hbl_optimal_segment_lift_{gemm,sdpa}`):
+        // Optimal segment budget S* = 2M / (alpha - 1) strictly dominates S = M for alpha > 1
+        // (1.414x at alpha = 3/2, 1.125x at alpha = 2, 1.622x at alpha = 4/3).
+        if (alpha > 1. + 1e-9) {
+            const double s_opt = (2. * words) / (alpha - 1.);
+            best = std::max(best, eval_segment(s_opt));
         }
-        for (std::size_t i = 0; i < free.size(); ++i)
-            log_volume += pricing.dual[atoms.size() + i] * std::log(problem.dimensions.at(free[i]));
-        const double volume = std::exp(std::min(log_volume, 700.));
-        return words * std::max(0., iterations / std::max(volume, 1.) - 1.);
+        return best;
     }
 
     std::vector<double>

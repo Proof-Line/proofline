@@ -120,4 +120,21 @@ main() {
             }
         }
     }
+
+    // Track C: Speculative decoding optimal draft length, impossibility iff, and universal ceiling.
+    {
+        const SpeculativeBounds sb = speculative_decoding_bounds(0.8, 10.0, 1.0, 0.0);
+        assert(!sb.impossible && sb.gamma_star == 6);
+        assert(close(sb.universal_speedup_ceiling, 5.0));
+        assert(close(sb.universal_latency_floor, 2.0));
+        assert(sb.optimal_speedup > 2.4 && sb.optimal_speedup < sb.universal_speedup_ceiling);
+        // Strictly beats gamma = 5 and gamma = 7.
+        const double l5 = (10.0 + 5.0) / ((1.0 - std::pow(0.8, 6.0)) / 0.2);
+        const double l7 = (10.0 + 7.0) / ((1.0 - std::pow(0.8, 8.0)) / 0.2);
+        assert(sb.optimal_expected_latency < l5 && sb.optimal_expected_latency < l7);
+
+        // Impossibility boundary: alpha * t_verify_0 <= t_draft + c_verify_slope.
+        const SpeculativeBounds imp = speculative_decoding_bounds(0.5, 10.0, 4.0, 1.0);
+        assert(imp.impossible && imp.gamma_star == 0 && imp.optimal_speedup == 1.0);
+    }
 }

@@ -272,5 +272,14 @@ bind_microarch(py::module_& module) {
             py::arg("schedule"),
             py::call_guard<py::gil_scoped_release>()
         );
+    module.def(
+        "pigeonhole_cta_makespan",
+        [](const std::vector<double>& cta_works, std::size_t n_sm) {
+            return pigeonhole_cta_makespan(cta_works, n_sm);
+        },
+        py::arg("cta_works"),
+        py::arg("n_sm"),
+        "Exact heterogeneous CTA wave makespan lower bound (average + suffix + 2-wave minimax)."
+    );
 }
 } // namespace proofline::bindings

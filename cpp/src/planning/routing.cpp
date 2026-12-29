@@ -281,4 +281,57 @@ place(const Footprint& model, const Cache& cache, const Tiers& tiers) {
         gpu_time + spill / link_bw
     };
 }
+
+Count
+active_experts_capacity_lb(Count tokens, Count top_k, Count experts, Count capacity) noexcept {
+    if (!tokens || !top_k || !experts)
+        return 0;
+    const Count base = std::min(experts, top_k);
+    if (!capacity)
+        return base;
+    if (tokens > std::numeric_limits<Count>::max() / top_k)
+        return experts;
+    const Count total = tokens * top_k;
+    return std::min(experts, std::max(base, ceil_div(total, capacity)));
+}
+
+Count
+active_experts_cauchy_schwarz_lb(
+    Count tokens,
+    Count top_k,
+    Count experts,
+    double sum_sq_loads
+) noexcept {
+    if (!tokens || !top_k || !experts)
+        return 0;
+    const Count base = std::min(experts, top_k);
+    if (!(sum_sq_loads > 0.0 && std::isfinite(sum_sq_loads)))
+        return base;
+    const double s = static_cast<double>(tokens) * static_cast<double>(top_k);
+    const double cs = std::ceil((s * s) / sum_sq_loads);
+    if (!std::isfinite(cs) || cs >= static_cast<double>(experts))
+        return experts;
+    return std::min(experts, std::max(base, static_cast<Count>(cs)));
+}
+
+Count
+padded_rows_tile_lb(Count tokens, Count top_k, Count active_experts, Count block_m) noexcept {
+    if (!block_m)
+        return tokens * top_k;
+    const Count assign = tokens <= std::numeric_limits<Count>::max() / std::max<Count>(1, top_k)
+                             ? tokens * top_k
+                             : std::numeric_limits<Count>::max();
+    const Count tiled =
+        active_experts <= std::numeric_limits<Count>::max() / block_m
+            ? active_experts * block_m
+            : std::numeric_limits<Count>::max();
+    return std::max(assign, tiled);
+}
+
+double
+tiered_moe_offload_spill_lb(Count e_min, Count e_gpu, double expert_bytes) noexcept {
+    if (e_min <= e_gpu || !(expert_bytes > 0.0 && std::isfinite(expert_bytes)))
+        return 0.0;
+    return static_cast<double>(e_min - e_gpu) * expert_bytes;
+}
 } // namespace proofline::routing

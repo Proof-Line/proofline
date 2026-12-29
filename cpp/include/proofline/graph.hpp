@@ -47,6 +47,17 @@ struct SdpaDesc {
     bool g_k{true};
     bool g_v{true};
     bool allow_saved_p{false};
+    // Wave-2 exact MLA shared-latent, unified allow_p_mat & mixed-precision backward widths:
+    bool mla_shared_kv{false};
+    bool allow_p_mat{true};
+    double b_p{0.};
+    double b_do{0.};
+    double b_lse{0.};
+    double b_dq{0.};
+    double b_dk{0.};
+    double b_dv{0.};
+    double d_latent{0.};
+    double d_rope{0.};
 };
 
 using Contraction = std::variant<std::monostate, GemmDesc, SdpaDesc>;
@@ -191,6 +202,19 @@ sdpa_active_counts(double n_q, double n_k, bool causal, bool bottom_right = fals
     double p_eff = 1.,
     bool warm_end = false,
     bool backward = false
+) noexcept;
+
+// Wave-2 RMW C-spill hybrid bound (`LoomisWhitneyGEMM.lean` `rmw_hybrid_cold_bound` / `rmw_double_cold_bound`):
+// 2 * sqrt(b_a * b_b * b_c) * (w_once + sqrt(2) * w_rmw) / sqrt(m_domain) (cold zero-loss; warm - 2*p*M).
+[[nodiscard]] double gemm_rmw_hybrid_io(
+    double w_once,
+    double w_rmw,
+    double m_domain,
+    double b_a = 2.,
+    double b_b = 2.,
+    double b_c = 2.,
+    double p_eff = 1.,
+    bool warm_end = false
 ) noexcept;
 
 [[nodiscard]] double sdpa_compulsory_fwd(const SdpaDesc& desc) noexcept;

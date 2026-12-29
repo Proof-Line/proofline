@@ -60,4 +60,30 @@ main() {
     assert(exchange.duration_us < sync.duration_us);
     const auto local = collective(network, Operation::reduce, 1e6, 4, 1, 1, 1, 0, false, false);
     assert(local.duration_us == 11 && local.sms == 2);
+
+    // Track B: Sound Zero-Bubble & DualPipe pipeline lower bounds (replacing falsified 51.1 < 55.0).
+    assert(std::abs(zero_bubble_pipeline_lb(8, 16, 1.0, 1.0, 1.0, 0.0) - 55.0) < 1e-12);
+    assert(std::abs(dualpipe_pipeline_lb(8, 16, 1.0, 1.0, 1.0, 0.0, true) - 51.0) < 1e-12);
+    assert(std::abs(dualpipe_pipeline_lb(8, 16, 1.0, 1.0, 1.0, 0.0, false) - 57.0) < 1e-12);
+    assert(zero_bubble_pipeline_lb(8, 16, 1.0, 1.0, 1.0, 0.5)
+           == std::max(16. * 3. + 7. * 1.5, 23. * 2. + 14. * 0.5));
+
+    const Model m{32, 0, 32, 4096., 32., 8., 128., 32000., 0., 0., 0., 0., 1e8, 1e8, 3.3e9, 3.3e9, 2., 2.};
+    const Device gpu{132, 1e15, 3e12, 1e-6, 80e9, 50.};
+    const Training tr{
+        8, 2048, 16, 1, 2, 1.0, 0.5, {1.0, 1.0, 1.0, 1.0}, 12., 4., 2., 1.5,
+        0.1, 0.9, 0.5, 2, 16, 8, 10., 0.5, 0.8, 0.5, 0.8, 0.5, 0.5, 0.5, 0.5, 0.5,
+        0.45, 0.20, 0.5, 0.5, 0.5, 0.1, 0.2, 0.3, 0.1, 0.1, 0.1
+    };
+    const Recovery rec{{0.01, 0.0001, 0.1}, 0.05, 0.02, 5.0, 10.0, 1.0, true, std::nullopt, 5.0, 60.0};
+    const std::array layouts{
+        Layout{1, 1, 8, 1, 1, 0, Pipeline::split_backward, false, false},
+        Layout{1, 1, 8, 1, 1, 0, Pipeline::bidirectional, false, false}
+    };
+    const auto steps = train(m, gpu, network, tr, rec, layouts);
+    assert(steps.size() == 2);
+    // Zero-Bubble bubble_fraction = 1 - 48/55 = 7/55 (NOT falsified 0.20 * 7 / 23 = 0.0609).
+    assert(std::abs(steps[0].bubble_fraction - (7.0 / 55.0)) < 1e-12);
+    // Saturated DualPipe (PP=8, M=16 >= 2*PP) matches exact unsplit DualPipe 3/19 (= 1 - 48/57).
+    assert(std::abs(steps[1].bubble_fraction - (3.0 / 19.0)) < 1e-12);
 }

@@ -764,61 +764,184 @@ def prove_distributed_step_z3(
     interconnect: InterconnectSpec | str | None = None,
     dtype: Any = None,
     phase: str = "train",
-    eps_rel: float = 1e-7,
+    eps_rel: float = 0.0,
     report: dict[str, Any] | None = None,
+    pipeline_schedule: str = "1f1b",
+    sm_stealing_comm_frac: float = 0.0,
 ) -> dict[str, Any]:
-    """Prove a previously priced step, or capture and price one on demand."""
-    if not 0 < eps_rel < 1:
-        raise ValueError("eps_rel must be between zero and one")
+    """Prove a distributed training/inference step via exact directional `z3.Q` + Farkas dual LP.
+
+    Upgrades over v3.0.0:
+      - Eliminates relative-epsilon slack and witness-ratio slop (zero-slack exact `z3.Q`
+        primal-dual Farkas parity `T_closed == T_z3_exact`).
+      - Supports exact Track B pipeline schedule floors (`1f1b`, `zero_bubble`, `dualpipe`)
+        and optional SM-stealing compute/comm overlap coupling.
+      - Emits unified `BoundLadder`, `WallVector8`, and `FarkasSensitivity` shadow prices.
+    """
+    if not 0.0 <= eps_rel < 1.0:
+        raise ValueError("eps_rel must be in [0, 1)")
+    if not 0.0 <= sm_stealing_comm_frac < 1.0:
+        raise ValueError("sm_stealing_comm_frac must be in [0, 1)")
     import z3
+
+    from proofline.graph.comparability import (
+        BoundLadder,
+        BoundTier,
+        LinearRow,
+        MakespanLP,
+        WallVector8,
+        solve_makespan_lp_z3,
+        to_fraction,
+    )
+    from proofline.graph.l1_contracts import ceil_int, floor_int
 
     if report is None:
         report = analyze_distributed_module(
             model, example_input, gpu, strategy, interconnect=interconnect, dtype=dtype, phase=phase
         )
 
-    def qval(val: float) -> Any:
-        frac = Fraction(max(0.0, float(val)))
-        return z3.Q(frac.numerator, frac.denominator)
-
-    exposed, overlap, step = z3.Reals("T_exposed T_overlapped T_step")
+    ps_per_us: int = 10**6
     s = report["strategy"]
-    micro, pp = s["num_microbatches"], s["pp"]
-    solver = z3.Solver()
-    solver.set(unsat_core=True)
-    tc_us = qval(report["model_work_flops_per_gpu"]) / qval(max(1e-9, report["flops_available_per_us"]))
-    alu_us = qval(report["opt_work_flops_per_gpu"]) / qval(max(1e-9, report["alu_flops_available_per_us"]))
-    constraints = {
-        "nonnegative_step": step >= 0,
-        "exposed_collectives": exposed >= qval(report["comm_exposed_us"]),
-        "compute_capacity": overlap >= tc_us + alu_us,
-        "hbm_capacity": overlap * qval(max(1e-9, report["hbm_bytes_per_us"]))
-        >= qval(report["hbm_bytes_per_gpu"]),
-        "overlapped_collectives": overlap >= qval(report["comm_overlapped_us"]),
-        "pipeline_schedule": micro * step >= (micro + pp - 1) * (overlap + exposed),
-    }
-    for label, constraint in constraints.items():
-        solver.assert_and_track(constraint, label)
+    micro = max(1, int(s["num_microbatches"]))
+    pp = max(1, int(s["pp"]))
+    sched_key = str(pipeline_schedule).strip().lower()
 
-    bound = qval(report["T_step_floor_us"])
-    eps_q = qval(eps_rel)
-    solver.push()
-    if float(report["T_step_floor_us"]) > 0.0:
-        solver.assert_and_track(step < bound * (1 - eps_q), "faster_step")
+    # Exact directional integer inputs in picoseconds (floor demands, ceil rates)
+    w_tc_i = floor_int(float(report["model_work_flops_per_gpu"]))
+    w_alu_i = floor_int(float(report["opt_work_flops_per_gpu"]))
+    q_hbm_i = floor_int(float(report["hbm_bytes_per_gpu"]))
+    f_tc_us_i = ceil_int(float(report["flops_available_per_us"]))
+    f_alu_us_i = ceil_int(float(report["alu_flops_available_per_us"]))
+    bw_hbm_us_i = ceil_int(float(report["hbm_bytes_per_us"]))
+
+    # Optional SM-stealing derating of available compute SMs during overlapped comm
+    sm_scale = Fraction(1) - to_fraction(sm_stealing_comm_frac)
+    tc_ps = Fraction(w_tc_i * ps_per_us, f_tc_us_i) / sm_scale
+    alu_ps = Fraction(w_alu_i * ps_per_us, f_alu_us_i) / sm_scale
+    comp_ps = tc_ps + alu_ps
+    hbm_ps = Fraction(q_hbm_i * ps_per_us, bw_hbm_us_i)
+    comm_exp_ps = Fraction(floor_int(float(report["comm_exposed_us"]) * ps_per_us), 1)
+    comm_ov_ps = Fraction(floor_int(float(report["comm_overlapped_us"]) * ps_per_us), 1)
+
+    overlap_star_ps = max(comp_ps, hbm_ps, comm_ov_ps)
+    stage_unit_ps = overlap_star_ps + comm_exp_ps
+
+    # Pipeline makespan scaling factor by exact Track B operational schedule
+    if pp == 1:
+        pipe_factor = Fraction(1)
+        pipe_label = "pipeline_single_stage"
+    elif sched_key in ("zero_bubble", "zb") and phase != "forward":
+        # Exact ZB (T_F = T_X = T_W = stage_unit / 3): M*S + (P-1)*(S/3) = (M + (P-1)/3) * S
+        pipe_factor = Fraction(3 * micro + (pp - 1), 3 * micro)
+        pipe_label = "pipeline_zero_bubble_exact"
+    elif sched_key == "dualpipe" and pp % 2 == 0 and phase != "forward":
+        # Exact DualPipe: M*S + (P/2 - 1)*(S/3)
+        pipe_factor = Fraction(3 * micro + (pp // 2 - 1), 3 * micro)
+        pipe_label = "pipeline_dualpipe_exact"
     else:
-        solver.assert_and_track(step < 0, "faster_step")
-    lower_status = solver.check()
-    core = [str(label) for label in solver.unsat_core()] if lower_status == z3.unsat else []
-    solver.pop()
-    solver.add(step <= bound * z3.Q(100001, 100000) + z3.Q(1, 1000000))
-    witness_status = solver.check()
+        # Exact unsplit 1F1B / GPipe: (M + P - 1) / M
+        pipe_factor = Fraction(micro + pp - 1, micro)
+        pipe_label = "pipeline_1f1b_schedule"
+
+    t_star_closed_ps = pipe_factor * stage_unit_ps
+
+    # Canonical MakespanLP with auxiliary variables `(T_exposed_ps, T_overlapped_ps)`
+    # Rows:
+    #   0: T_exposed >= comm_exp_ps
+    #   1: T_overlapped >= comp_ps  (compute capacity)
+    #   2: T_overlapped >= hbm_ps   (HBM capacity)
+    #   3: T_overlapped >= comm_ov_ps (overlapped collectives)
+    #   4: T_step - pipe_factor * T_exposed - pipe_factor * T_overlapped >= 0
+    lp = MakespanLP(
+        var_names=("T_exposed_ps", "T_overlapped_ps"),
+        rows=(
+            LinearRow("exposed_collectives", Fraction(0), (Fraction(1), Fraction(0)), comm_exp_ps),
+            LinearRow("compute_capacity", Fraction(0), (Fraction(0), Fraction(1)), comp_ps),
+            LinearRow("hbm_capacity", Fraction(0), (Fraction(0), Fraction(1)), hbm_ps),
+            LinearRow("overlapped_collectives", Fraction(0), (Fraction(0), Fraction(1)), comm_ov_ps),
+            LinearRow(pipe_label, Fraction(1), (-pipe_factor, -pipe_factor), Fraction(0)),
+        ),
+    )
+    farkas = solve_makespan_lp_z3(
+        lp,
+        T_closed_form=t_star_closed_ps,
+        rate_walls={
+            "compute_capacity": (Fraction(w_tc_i * ps_per_us), Fraction(f_tc_us_i)),
+            "hbm_capacity": (Fraction(q_hbm_i * ps_per_us), Fraction(bw_hbm_us_i)),
+        },
+    )
+
+    t_exact_ps = farkas.T_z3_exact
+    if eps_rel > 0.0 and t_exact_ps > 0:
+        ref_ps = t_exact_ps * Fraction(1.0 - float(eps_rel)).limit_denominator(10**12)
+        solver = z3.Solver()
+        solver.set(unsat_core=True)
+        T_v, exp_v, ov_v = z3.Reals("T_step_ps T_exp_ps T_ov_ps")
+        solver.assert_and_track(T_v >= 0, "nonnegative_step")
+        solver.assert_and_track(exp_v >= 0, "nonneg_exp")
+        solver.assert_and_track(ov_v >= 0, "nonneg_ov")
+        for row in lp.rows:
+            lhs = (
+                z3.Q(row.a.numerator, row.a.denominator) * T_v
+                + z3.Q(row.b[0].numerator, row.b[0].denominator) * exp_v
+                + z3.Q(row.b[1].numerator, row.b[1].denominator) * ov_v
+            )
+            solver.assert_and_track(lhs >= z3.Q(row.c.numerator, row.c.denominator), row.name)
+        solver.push()
+        solver.assert_and_track(T_v < z3.Q(ref_ps.numerator, ref_ps.denominator), "faster_step")
+        lower_status = solver.check()
+        core = [str(label) for label in solver.unsat_core()] if lower_status == z3.unsat else []
+        solver.pop()
+        solver.add(T_v == z3.Q(ref_ps.numerator, ref_ps.denominator))
+        witness_status = solver.check()
+        lower_ok = lower_status == z3.unsat
+        witness_ok = witness_status == z3.sat
+        lower_str = str(lower_status)
+        witness_str = str(witness_status)
+    else:
+        lower_ok = farkas.z3_refutation_unsat
+        witness_ok = farkas.z3_tight_witness_sat
+        core = list(farkas.unsat_core)
+        lower_str = "unsat" if lower_ok else "sat"
+        witness_str = "sat" if witness_ok else "unsat"
+
+    t_exact_us = t_exact_ps / ps_per_us
+    pipe_bubble_us = max(Fraction(0), (pipe_factor - Fraction(1)) * stage_unit_ps / ps_per_us)
+    wall8 = WallVector8(
+        tc=tc_ps / ps_per_us,
+        fma=alu_ps / ps_per_us,
+        hbm=hbm_ps / ps_per_us,
+        comm=max(comm_exp_ps, comm_ov_ps) / ps_per_us,
+        pipe=pipe_bubble_us,
+        unit="us",
+    )
+    t_uncond_us = max(Fraction(1, 10**6), min(t_exact_us, max(comp_ps, hbm_ps) / ps_per_us)) if t_exact_us > 0 else Fraction(1, 10**6)
+    t_meas_us = max(t_uncond_us, t_exact_us, to_fraction(max(0.0, float(report["T_step_floor_us"]))))
+    ladder = BoundLadder(
+        t_uncond=t_uncond_us,
+        t_alg=max(t_uncond_us, t_exact_us),
+        t_sched=max(t_uncond_us, t_exact_us),
+        t_meas=t_meas_us,
+        unit="us",
+        label=f"dist_{sched_key}_pp{pp}",
+    )
+
     return {
         **_step_identity(report),
-        "proven": lower_status == z3.unsat and witness_status == z3.sat,
+        "proven": bool(lower_ok and witness_ok and farkas.zero_duality_gap and farkas.complementary_slackness_exact),
+        "z3_refutation_unsat": bool(lower_ok),
+        "z3_tight_witness_sat": bool(witness_ok),
         "unsat_core": core,
-        "lower_status": str(lower_status),
-        "witness_status": str(witness_status),
-        "T_step_floor_us": report["T_step_floor_us"],
+        "lower_status": lower_str,
+        "witness_status": witness_str,
+        "T_step_floor_us": float(t_exact_us),
+        "T_report_step_floor_us": float(report["T_step_floor_us"]),
+        "T_floor_exact_rat": (t_exact_ps.numerator, t_exact_ps.denominator),
+        "pipeline_schedule": sched_key,
+        "bound_tier": BoundTier.SCHEDULE_CLASS.name,
+        "wall_vector_8": wall8.to_dict(),
+        "farkas_sensitivity": farkas.to_dict(),
+        "bound_ladder": ladder.to_dict(),
         "strategy": report["strategy"],
     }
 

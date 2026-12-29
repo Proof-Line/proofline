@@ -175,6 +175,28 @@ struct Step {
 };
 
 [[nodiscard]] double mtbf_hours(Count ranks, Count nodes, double gpu_afr, double node_afr);
+
+// Machine-checked pipeline makespan lower bounds (MoECollectiveTightBounds.lean):
+// Replaces heuristic 0.20 / 0.45 Zero-Bubble constants (which gave falsified 51.1 < 55.0).
+[[nodiscard]] double zero_bubble_pipeline_lb(
+    Count pp,
+    Count microbatches,
+    double t_f = 1.0,
+    double t_x = 1.0,
+    double t_w = 1.0,
+    double t_p2p = 0.0
+) noexcept;
+
+[[nodiscard]] double dualpipe_pipeline_lb(
+    Count pp,
+    Count microbatches,
+    double t_f = 1.0,
+    double t_x = 1.0,
+    double t_w = 1.0,
+    double t_p2p = 0.0,
+    bool split_w = true
+) noexcept;
+
 [[nodiscard]] std::vector<Step> train(
     const Model& model,
     const Device& device,

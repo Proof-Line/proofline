@@ -235,30 +235,118 @@ def _evaluate_projection(
             "strong_duality_verified": True,
         }
 
-    # Optional independent Z3 verification of asymptotic fractional edge cover optimality
-    z3_cert: dict[str, Any] = {"requested": bool(verify_z3), "verified": False}
+    # Optimal-segment HBL tightening (Track A `hbl_optimal_segment_lift`: S* = 2M/(alpha - 1))
+    from proofline.graph.comparability import (
+        BoundTier,
+        WallVector8,
+        solve_makespan_lp_z3,
+        to_fraction,
+    )
+    from proofline.scheduling.tight_bounds import hbl_optimal_segment_lift
+
+    alpha_float = float(alpha_rat)
+    opt_seg_lift: float = hbl_optimal_segment_lift(alpha_float) if alpha_float > 1.0 else 1.0
+    for lvl_name, lvl_dict in levels_out.items():
+        q_raw = float(lvl_dict["q_hbl_lower_bound_bytes"])
+        m_bytes = float(lvl_dict["fast_mem_bytes"])
+        q_opt_seg = max(comp_bytes, q_raw * opt_seg_lift) if (free_indices and alpha_float > 1.0) else q_raw
+        # Exact marginal sensitivity dQ*/dM = -(alpha - 1) * Q* / M (when HBL exceeds compulsory)
+        dq_dm = (
+            -(alpha_float - 1.0) * q_opt_seg / m_bytes
+            if (alpha_float > 1.0 and m_bytes > 0.0 and q_opt_seg > comp_bytes)
+            else 0.0
+        )
+        lvl_dict["optimal_segment_budget_bytes"] = (
+            round(2.0 * m_bytes / (alpha_float - 1.0), 2) if alpha_float > 1.0 else round(m_bytes, 2)
+        )
+        lvl_dict["optimal_segment_lift_x"] = round(opt_seg_lift, 6)
+        lvl_dict["q_hbl_optimal_segment_bytes"] = round(q_opt_seg, 2)
+        lvl_dict["q_hbl_optimal_segment_mb"] = round(q_opt_seg / 1e6, 4)
+        lvl_dict["farkas_dQ_dM_bytes_per_byte"] = round(dq_dm, 6)
+
+    # Optional independent exact `z3.Q` verification of:
+    #  1) Asymptotic fractional edge cover primal & Farkas dual optimality (`sum s_j == alpha_rat`),
+    #  2) Finite dimension-capped Shearer feasibility (`sum_{j: i in phi_j} s_j + z_i >= 1`),
+    #  3) Multi-tier memory/compute Farkas makespan shadow prices.
+    z3_cert: dict[str, Any] = {
+        "requested": bool(verify_z3),
+        "verified": False,
+        "optimal_segment_lift_x": round(opt_seg_lift, 6),
+        "bound_tier": BoundTier.UNCOND.name,
+    }
     if verify_z3:
         try:
             import z3
 
-            opt = z3.Optimize()
             projections: list[list[int]] = study.projections
+            # 1) Primal fractional edge cover in exact z3.Q
+            opt = z3.Optimize()
             s_vars = [z3.Real(f"s_{j}") for j in range(len(projections))]
             for sv in s_vars:
                 opt.add(sv >= 0)
             for axis_idx in range(len(free_indices)):
                 cov_terms = [s_vars[j] for j, projection in enumerate(projections) if axis_idx in projection]
-                opt.add(z3.Sum(cov_terms) >= 1)
-            obj = z3.Sum(s_vars) if s_vars else z3.RealVal(1)
+                opt.add(z3.Sum(cov_terms) >= z3.Q(1, 1))
+            obj = z3.Sum(s_vars) if s_vars else z3.Q(1, 1)
             opt.minimize(obj)
-            if opt.check() == z3.sat:
+
+            # 2) Exact Farkas dual of edge cover (`maximize sum u_i` s.t. `sum_{i in phi_j} u_i <= 1`)
+            dopt = z3.Optimize()
+            u_vars = [z3.Real(f"u_{i}") for i in range(len(free_indices))]
+            for uv in u_vars:
+                dopt.add(uv >= 0)
+            for projection in projections:
+                if projection:
+                    dopt.add(z3.Sum([u_vars[i] for i in projection]) <= z3.Q(1, 1))
+            dobj = z3.Sum(u_vars) if u_vars else z3.Q(1, 1)
+            dopt.maximize(dobj)
+
+            # 3) Verify dimension-capped Shearer cover `(s, z)` at every tier satisfies `sum s + z >= 1`
+            shearer_levels_ok = True
+            for lvl_name in names:
+                lvl_d = levels_out[lvl_name]
+                cov_map = lvl_d["primal_cover_s"]
+                cap_map = lvl_d["primal_dim_caps_z"]
+                s_lvl = [Fraction(cov_map[label]) for label in tensor_names] if cov_map else []
+                for axis_idx, ch in enumerate(free_indices):
+                    cov_sum = sum(
+                        (s_lvl[j] for j, proj in enumerate(projections) if axis_idx in proj and j < len(s_lvl)),
+                        Fraction(0),
+                    )
+                    z_val = Fraction(cap_map.get(ch, "0"))
+                    if cov_sum + z_val < Fraction(1):
+                        shearer_levels_ok = False
+
+            if opt.check() == z3.sat and dopt.check() == z3.sat:
                 m_z3 = opt.model()
+                dm_z3 = dopt.model()
                 z3_alpha = m_z3.evaluate(obj, model_completion=True).as_fraction()
+                z3_dual_alpha = dm_z3.evaluate(dobj, model_completion=True).as_fraction()
+                # Multi-tier WallVector8 + Farkas LP check
+                peak_f = max(1.0, float(dev.peak_flops(dk)))
+                bw_hbm = max(1.0, float(dev.BW))
+                bw_l2 = max(bw_hbm, float(getattr(dev, "l2_bw_gbs", 0.0) or 0.0) * 1e9)
+                t_tc_us = to_fraction(total_flops / peak_f * 1e6)
+                t_hbm_us = to_fraction(levels_out["l2_to_hbm"]["q_hbl_optimal_segment_bytes"] / bw_hbm * 1e6)
+                t_l2_us = to_fraction(levels_out["smem_sm"]["q_hbl_optimal_segment_bytes"] / bw_l2 * 1e6)
+                wall8 = WallVector8(tc=t_tc_us, hbm=t_hbm_us, l2_smem=t_l2_us, unit="us")
+                farkas_tier = solve_makespan_lp_z3(wall8.to_makespan_lp(), T_closed_form=wall8.wall_max())
                 z3_cert = {
                     "requested": True,
-                    "verified": (Fraction(z3_alpha.numerator, z3_alpha.denominator) == alpha_rat),
+                    "verified": (
+                        Fraction(z3_alpha.numerator, z3_alpha.denominator) == alpha_rat
+                        and Fraction(z3_dual_alpha.numerator, z3_dual_alpha.denominator) == alpha_rat
+                        and shearer_levels_ok
+                        and farkas_tier.proven
+                    ),
                     "z3_alpha": str(z3_alpha),
+                    "z3_dual_alpha": str(z3_dual_alpha),
                     "simplex_alpha": str(alpha_rat),
+                    "shearer_dim_caps_verified": shearer_levels_ok,
+                    "optimal_segment_lift_x": round(opt_seg_lift, 6),
+                    "bound_tier": BoundTier.UNCOND.name,
+                    "wall_vector_8": wall8.to_dict(),
+                    "farkas_sensitivity": farkas_tier.to_dict(),
                 }
         except ImportError:
             z3_cert = {"requested": True, "verified": False, "note": "z3-solver not installed"}

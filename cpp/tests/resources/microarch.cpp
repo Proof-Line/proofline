@@ -3,6 +3,7 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <vector>
 
 namespace {
 void
@@ -68,4 +69,16 @@ main() {
     // SMEM occupancy infeasibility check
     ScheduleConfig sched_oom{.tile_m = 128, .tile_n = 128, .smem_per_cta_bytes = 256e3};
     check(!evaluate_schedule(deep_stage, rtx, deep_sc, sched_oom).schedule_feasible);
+
+    // Track A: Dell'Amico-Martello 2-wave minimax pairing inside pigeonhole_cta_makespan.
+    // {31, 27, 23, 19, 17, 15} on P=4 SMs: avg=33, suffix-sum=36, 2-wave minimax=w[2]+w[5]=38!
+    const std::array<double, 6> dm_work{31., 27., 23., 19., 17., 15.};
+    check(std::abs(pigeonhole_cta_makespan(dm_work, 4) - 38.0) < 1e-12);
+
+    // Bimodal H100 132-SM chunked prefill witness: 132 heavy + 66 medium tiles -> 2-wave pairing
+    // strictly beats suffix sum (1,082,432 vs 933,952).
+    std::vector<double> bimodal;
+    bimodal.insert(bimodal.end(), 132, 819200.0);
+    bimodal.insert(bimodal.end(), 66, 263232.0);
+    check(std::abs(pigeonhole_cta_makespan(bimodal, 132) - 1082432.0) < 1e-6);
 }

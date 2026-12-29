@@ -7,6 +7,30 @@ from proofline.graph.autodiff_bounds import trace_torch_module as trace_torch_mo
 from proofline.graph.bounds import CompiledDAG as CompiledDAG
 from proofline.graph.bounds import compile_dag as compile_dag
 from proofline.graph.bounds import evaluate_dag_bounds as evaluate_dag_bounds
+from proofline.graph.comparability import BoundLadder as BoundLadder
+from proofline.graph.comparability import BoundTier as BoundTier
+from proofline.graph.comparability import DominanceVerdict as DominanceVerdict
+from proofline.graph.comparability import FarkasSensitivity as FarkasSensitivity
+from proofline.graph.comparability import IntervalCert as IntervalCert
+from proofline.graph.comparability import LinearRow as LinearRow
+from proofline.graph.comparability import MakespanLP as MakespanLP
+from proofline.graph.comparability import MultiObjCert as MultiObjCert
+from proofline.graph.comparability import ParetoDominanceCert as ParetoDominanceCert
+from proofline.graph.comparability import WallKind as WallKind
+from proofline.graph.comparability import WallVector8 as WallVector8
+from proofline.graph.comparability import (
+    build_coupled_vram_remat_lp as build_coupled_vram_remat_lp,
+)
+from proofline.graph.comparability import build_zb_pipeline_lp as build_zb_pipeline_lp
+from proofline.graph.comparability import (
+    certified_pareto_frontier as certified_pareto_frontier,
+)
+from proofline.graph.comparability import (
+    classify_interval_pair as classify_interval_pair,
+)
+from proofline.graph.comparability import classify_pareto_pair as classify_pareto_pair
+from proofline.graph.comparability import compare_certified as compare_certified
+from proofline.graph.comparability import solve_makespan_lp_z3 as solve_makespan_lp_z3
 from proofline.graph.custom_ops import CustomModuleSpec as CustomModuleSpec
 from proofline.graph.custom_ops import CustomOpCost as CustomOpCost
 from proofline.graph.custom_ops import CustomOpSpec as CustomOpSpec

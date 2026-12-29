@@ -54,8 +54,43 @@ main() {
     }
     try {
         static_cast<void>(frontier(std::array{1.0, 2.0, 3.0}, 2));
-    } catch (const std::invalid_argument&) {
-        return 0;
-    }
-    return 3;
+        return 3;
+    } catch (const std::invalid_argument&) {}
+
+    // Track D: Same-tier interval Pareto frontier (MLA vs GQA strict dominance,
+    // H100/MI300X/RTX5090 overlap, and cross-tier mixing rejection).
+    using namespace proofline::pareto;
+    constexpr int kUncond = 0;
+    constexpr int kAlgFamily = 1;
+    constexpr int kScheduleClass = 2;
+    constexpr int kMeasured = 3;
+    const std::vector<IntervalBox> mla_vs_gqa{
+        {kAlgFamily, {{1.0, 1.5}, {0.2, 0.3}, {10.0, 12.0}}},
+        {kAlgFamily, {{1.6, 2.0}, {0.4, 0.5}, {14.0, 18.0}}}
+    };
+    const CertifiedFrontierResult r_dom = certified_frontier(mla_vs_gqa);
+    if (r_dom.tier_mismatch || r_dom.frontier_indices != std::vector<std::size_t>{0}
+        || r_dom.strictly_dominated.size() != 1 || r_dom.strictly_dominated[0].index != 1
+        || r_dom.strictly_dominated[0].dominator != 0
+        || r_dom.strictly_dominated[0].margins.size() != 3)
+        return 4;
+
+    const std::vector<IntervalBox> gpus{
+        {kScheduleClass, {{10.0, 14.0}, {100.0, 120.0}}},
+        {kScheduleClass, {{11.0, 15.0}, {90.0, 110.0}}},
+        {kScheduleClass, {{12.0, 16.0}, {40.0, 50.0}}}
+    };
+    const CertifiedFrontierResult r_ov = certified_frontier(gpus);
+    if (r_ov.tier_mismatch || r_ov.frontier_indices != std::vector<std::size_t>{0, 1, 2}
+        || !r_ov.strictly_dominated.empty())
+        return 5;
+
+    const std::vector<IntervalBox> mixed_tiers{
+        {kUncond, {{1.0, 2.0}}},
+        {kMeasured, {{3.0, 4.0}}}
+    };
+    const CertifiedFrontierResult r_tm = certified_frontier(mixed_tiers);
+    if (!r_tm.tier_mismatch || !r_tm.frontier_indices.empty() || r_tm.error.empty())
+        return 6;
+    return 0;
 }

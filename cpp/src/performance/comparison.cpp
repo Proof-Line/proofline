@@ -229,4 +229,89 @@ compare(const ComparisonRequest& request) {
     return result;
 }
 
+int
+compare_ratios(const SignedRatio& a, const SignedRatio& b) {
+    return order(a, b);
+}
+
+SignedRatio
+subtract_ratios(const SignedRatio& a, const SignedRatio& b) {
+    // Exact a - b over common denominator a.denominator * b.denominator.
+    Magnitude left = multiply(a.numerator, b.denominator);
+    Magnitude right = multiply(b.numerator, a.denominator);
+    Magnitude denom = multiply(a.denominator, b.denominator);
+    if (denom.empty())
+        denom = {1};
+    auto add_mag = [](const Magnitude& x, const Magnitude& y) -> Magnitude {
+        const std::size_t n = std::max(x.size(), y.size());
+        Magnitude out;
+        out.reserve(n + 1);
+        unsigned carry = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const unsigned sum = (i < x.size() ? x[i] : 0u) + (i < y.size() ? y[i] : 0u) + carry;
+            out.push_back(static_cast<std::uint8_t>(sum));
+            carry = sum >> 8;
+        }
+        if (carry)
+            out.push_back(static_cast<std::uint8_t>(carry));
+        trim(out);
+        return out;
+    };
+    if (a.negative == b.negative) {
+        const int cmp = order(left, right);
+        if (cmp == 0)
+            return SignedRatio{{}, {1}, false};
+        if (cmp > 0)
+            return SignedRatio{difference(std::move(left), right), std::move(denom), a.negative};
+        return SignedRatio{difference(std::move(right), left), std::move(denom), !a.negative};
+    }
+    Magnitude sum = add_mag(left, right);
+    const bool neg = a.negative && !sum.empty();
+    return SignedRatio{std::move(sum), std::move(denom), neg};
+}
+
+bool
+IntervalReading::valid() const noexcept {
+    if (lower.denominator.empty() || upper.denominator.empty())
+        return false;
+    return order(lower, upper) <= 0;
+}
+
+CertifiedComparison
+compare_certified(const IntervalReading& a, const IntervalReading& b) {
+    if (!a.valid() || !b.valid()) {
+        throw std::invalid_argument("IntervalReading requires lower <= upper with positive denominators");
+    }
+    if (a.tier != b.tier) {
+        return CertifiedComparison{
+            DominanceVerdict::TierMismatch,
+            SignedRatio{{}, {1}, false},
+            "Cross-tier comparison forbidden: BoundTier(A) != BoundTier(B)"
+        };
+    }
+    // Lower is better (minimization convention matching BoundLadderComparability.lean):
+    // StrictDominanceAB iff A.upper < B.lower (margin = B.lower - A.upper > 0).
+    if (order(a.upper, b.lower) < 0) {
+        return CertifiedComparison{
+            DominanceVerdict::StrictDominanceAB,
+            subtract_ratios(b.lower, a.upper),
+            "Certified strict dominance A < B: upper(A) < lower(B)"
+        };
+    }
+    if (order(b.upper, a.lower) < 0) {
+        return CertifiedComparison{
+            DominanceVerdict::StrictDominanceBA,
+            subtract_ratios(a.lower, b.upper),
+            "Certified strict dominance B < A: upper(B) < lower(A)"
+        };
+    }
+    const SignedRatio& lo_max = order(a.lower, b.lower) >= 0 ? a.lower : b.lower;
+    const SignedRatio& hi_min = order(a.upper, b.upper) <= 0 ? a.upper : b.upper;
+    return CertifiedComparison{
+        DominanceVerdict::EngineeringDependentOverlap,
+        subtract_ratios(hi_min, lo_max),
+        "Intervals overlap: ordering is engineering-dependent"
+    };
+}
+
 } // namespace proofline::performance

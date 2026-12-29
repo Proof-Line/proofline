@@ -50,6 +50,12 @@ from proofline.scheduling.non_gemm_common import (
 )
 from proofline.scheduling.nongemm_policy import Attention, explicit, resolve_policy
 from proofline.scheduling.policies import DotBackend
+from proofline.scheduling.tight_bounds import (
+    mixed_precision_online_sdpa_io,
+    sdpa_backward_online_io,
+    sdpa_unified_spill_io,
+    sram_split_bilinear_min_rate,
+)
 
 
 def _audit_smem_matrix_layout(rows: int, cols: int, elem_bytes: int, dev: GPU) -> dict[str, Any]:
@@ -499,6 +505,121 @@ def _solve_attention_schedule_impl(
         ir, best["num_stages"] if best else 2, op_family="attention"
     )
     isa: str = instruction["instruction_family"]
+
+    # Machine-checked Lean 4 tight SDPA I/O & bilinear SRAM split bounds (CausalFlashAttentionIO.lean)
+    sram_cap_b: float = float(domain.get("shared_bytes_per_cta") or 0)
+    is_mla: bool = mla_rank_i is not None
+    sdpa_fwd_online = mixed_precision_online_sdpa_io(
+        b_i,
+        hq_i,
+        hkv_i,
+        ql_i,
+        logical_kv,
+        d_qk,
+        d_v,
+        sram_cap_b,
+        b_q=b_q,
+        b_k=b_kv,
+        b_v=b_kv,
+        b_o=b_q,
+        causal=causal_b,
+        alignment=causal_alignment,
+        mla=is_mla,
+    )
+    sdpa_fwd_unified = sdpa_unified_spill_io(
+        b_i,
+        hq_i,
+        hkv_i,
+        ql_i,
+        logical_kv,
+        d_qk,
+        d_v,
+        sram_cap_b,
+        b_q=b_q,
+        b_k=b_kv,
+        b_v=b_kv,
+        b_o=b_q,
+        causal=causal_b,
+        alignment=causal_alignment,
+        mla=is_mla,
+    )
+    sdpa_bwd_online = sdpa_backward_online_io(
+        b_i,
+        hq_i,
+        hkv_i,
+        ql_i,
+        logical_kv,
+        d_qk,
+        d_v,
+        sram_cap_b,
+        b_q=b_q,
+        b_k=b_kv,
+        b_v=b_kv,
+        b_o=b_q,
+        b_do=b_q,
+        b_dq=b_q,
+        b_dk=b_q,
+        b_dv=b_q,
+        causal=causal_b,
+        alignment=causal_alignment,
+        mla=is_mla,
+        d_latent=mla_rank_i,
+        d_rope=mla_rope_i,
+    )
+    sram_bilinear: dict[str, float] | None = None
+    c_q_row: float = float(d_qk) * b_q + float(d_v) * b_q
+    if sram_cap_b > 0.0 and c_q_row > 0.0 and kv_bytes_per_pos > 0.0:
+        try:
+            sram_bilinear = sram_split_bilinear_min_rate(
+                c_q_row, kv_bytes_per_pos, 4.0, sram_cap_b, c_q_row, kv_bytes_per_pos
+            )
+        except ValueError:
+            sram_bilinear = None
+
+    def _finite_or_none(val: Any) -> float | None:
+        try:
+            fv = float(val)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return fv if (fv == fv and abs(fv) != float("inf")) else None
+
+    t_fwd_online_us = _finite_or_none(max(t_lb_s, sdpa_fwd_online["tight_io_bytes"] / bw) * 1e6)
+    t_fwd_unified_us = _finite_or_none(max(t_lb_s, sdpa_fwd_unified["tight_io_bytes"] / bw) * 1e6)
+    tight_io_bounds: dict[str, Any] = {
+        "sram_cap_bytes": sram_cap_b,
+        "online_sdpa_fwd": {
+            "c_q_bytes": _finite_or_none(sdpa_fwd_online.get("c_q")),
+            "c_k_bytes": _finite_or_none(sdpa_fwd_online.get("c_k")),
+            "compulsory_bytes": _finite_or_none(sdpa_fwd_online.get("compulsory_bytes")),
+            "hk_bytes": _finite_or_none(sdpa_fwd_online.get("hk_bytes")),
+            "tight_io_bytes": _finite_or_none(sdpa_fwd_online.get("tight_io_bytes")),
+            "floor_us": round(t_fwd_online_us, 3) if t_fwd_online_us is not None else None,
+        },
+        "unified_spill_fwd": {
+            "hk_bytes": _finite_or_none(sdpa_fwd_unified.get("hk_bytes")),
+            "tight_io_bytes": _finite_or_none(sdpa_fwd_unified.get("tight_io_bytes")),
+            "m_materialization_crossover_bytes": _finite_or_none(
+                sdpa_fwd_unified.get("m_materialization_crossover_bytes")
+            ),
+            "online_coeff_lt_mat_coeff": sdpa_fwd_unified.get("online_coeff_lt_mat_coeff"),
+            "floor_us": round(t_fwd_unified_us, 3) if t_fwd_unified_us is not None else None,
+        },
+        "online_sdpa_bwd": {
+            "best_partition": sdpa_bwd_online.get("best_partition"),
+            "row_coeff": _finite_or_none(sdpa_bwd_online.get("row_coeff")),
+            "bmin_collapsed_coeff": _finite_or_none(sdpa_bwd_online.get("bmin_collapsed_coeff")),
+            "lift_vs_bmin_coeff": _finite_or_none(sdpa_bwd_online.get("lift_vs_bmin_coeff")),
+            "compulsory_bytes": _finite_or_none(sdpa_bwd_online.get("compulsory_bytes")),
+            "online_bwd_bytes": _finite_or_none(sdpa_bwd_online.get("online_bwd_bytes")),
+            "tight_io_bytes": _finite_or_none(sdpa_bwd_online.get("tight_io_bytes")),
+        },
+        "sram_bilinear_split": (
+            {k: _finite_or_none(v) for k, v in sram_bilinear.items()}
+            if sram_bilinear is not None
+            else None
+        ),
+    }
+
     report: dict[str, Any] = {
         "target": tgt_str,
         "op_family": "attention",
@@ -546,6 +667,7 @@ def _solve_attention_schedule_impl(
         "best_schedule": _strip_private(best) if best else None,
         "top_candidates": [_strip_private(c) for c in top_candidates],
         "rejected_candidates": rejected[:8],
+        "tight_io_bounds": tight_io_bounds,
         "alerts": alerts,
         "evidence": {
             "shapes_causal_pairs_flops_compulsory_hbm": "DERIVED",

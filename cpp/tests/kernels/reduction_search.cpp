@@ -113,4 +113,27 @@ main() {
     const ReductionPlan forced = schedule_reduction(request, 1, 64);
     assert(forced.feasible == 0 && forced.attempted == 5);
     assert(forced.rejections.at("workspace_cap_exceeded") == forced.attempted);
+
+    // Track C: Multi-pass row-reduction I/O lower bound (`FusionReductionLivenessBounds.lean`).
+    // H=131072 BF16 (262144 B/row), M_fast=64 KiB -> 524288 + 196608 = 720896 B (1.375x).
+    const double mp_io = row_reduction_multipass_io(1., 131072., 2., 65536., 1., false);
+    assert(mp_io == 720896.);
+    // Scalar output reductions can stream in 1 pass (zero mandatory re-read).
+    assert(row_reduction_multipass_io(4., 131072., 2., 65536., 1., true, 4.) == 4. * (262144. + 4.));
+
+    // Wide batch spilling both CTA fast storage and L2 triggers mandatory_reread_bytes > 0 in plan.
+    ReductionRequest spill_req{
+        2.,
+        {1e14, 1e13, 1e12, 1e12, 1e-6, 132},
+        {32, 64, 32, 1024, 255, 65536, 65536, 4, 256, 256, 1024, 227 * 1024, 228 * 1024, true},
+        50e6,
+        255,
+        1,
+        {RowPattern::normalized, 5, 1, 0},
+        {{64, 128, 256}, 2048, {1}, 28, 36, 36, 32, 34, 8, .7, .05, .5, .25}
+    };
+    const ReductionPlan spill_plan = schedule_reduction(spill_req, 512, 300000);
+    assert(spill_plan.mandatory_reread_bytes > 0.);
+    assert(spill_plan.floor_seconds >= (spill_plan.traffic + spill_plan.mandatory_reread_bytes)
+                                           / spill_req.machine.bandwidth - 1e-15);
 }

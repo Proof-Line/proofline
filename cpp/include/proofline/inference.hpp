@@ -133,4 +133,25 @@ struct PackedResult {
     Count batch,
     Count speculative_tokens
 );
+
+// Machine-checked speculative decoding optimal draft length & impossibility certificate
+// (`ServingDecodeKVCacheBounds.lean`: `speculative_global_optimal_gamma`,
+// `speculative_impossibility_iff`, `speculative_speedup_universal_ceiling`).
+struct SpeculativeBounds {
+    bool impossible{false};
+    Count gamma_star{0};
+    double autoregressive_latency{0.};
+    double optimal_expected_latency{0.};
+    double optimal_speedup{1.};
+    double universal_speedup_ceiling{1.};
+    double universal_latency_floor{0.};
+};
+
+[[nodiscard]] SpeculativeBounds speculative_decoding_bounds(
+    double alpha,
+    double t_verify_0,
+    double t_draft,
+    double c_verify_slope = 0.0,
+    Count max_gamma = 64
+);
 } // namespace proofline::inference

@@ -260,4 +260,74 @@ frontier(Values rows, Index columns, Values tolerance) {
             result.push_back(i);
     return result;
 }
+
+bool
+Interval::valid() const noexcept {
+    return std::isfinite(lower) && std::isfinite(upper) && lower <= upper;
+}
+
+CertifiedFrontierResult
+certified_frontier(std::span<const IntervalBox> candidates) {
+    CertifiedFrontierResult result;
+    if (candidates.empty())
+        return result;
+
+    const int common_tier = candidates.front().tier;
+    const std::size_t dims = candidates.front().objectives.size();
+    if (dims == 0)
+        throw std::invalid_argument("IntervalBox must have at least one objective");
+
+    for (std::size_t i = 0; i < candidates.size(); ++i) {
+        const IntervalBox& box = candidates[i];
+        if (box.objectives.size() != dims)
+            throw std::invalid_argument("All IntervalBox candidates must share objective count");
+        for (std::size_t o = 0; o < dims; ++o) {
+            if (!box.objectives[o].valid())
+                throw std::invalid_argument(
+                    "Invalid objective interval: requires finite lower <= upper"
+                );
+        }
+        if (box.tier != common_tier) {
+            result.tier_mismatch = true;
+            result.error =
+                "Cross-tier Pareto comparison forbidden: candidate "
+                + std::to_string(i)
+                + " tier does not match candidate 0";
+            return result;
+        }
+    }
+
+    const auto strict_dominates =
+        [&](const IntervalBox& a, const IntervalBox& b, std::vector<double>& margins) -> bool {
+        bool has_strict = false;
+        margins.clear();
+        margins.reserve(dims);
+        for (std::size_t o = 0; o < dims; ++o) {
+            if (a.objectives[o].upper > b.objectives[o].lower)
+                return false;
+            if (a.objectives[o].upper < b.objectives[o].lower)
+                has_strict = true;
+            margins.push_back(b.objectives[o].lower - a.objectives[o].upper);
+        }
+        return has_strict;
+    };
+
+    std::vector<double> margins;
+    for (std::size_t b = 0; b < candidates.size(); ++b) {
+        bool dominated = false;
+        for (std::size_t a = 0; a < candidates.size(); ++a) {
+            if (a == b)
+                continue;
+            if (strict_dominates(candidates[a], candidates[b], margins)) {
+                result.strictly_dominated.push_back(DominatedEntry{b, a, std::move(margins)});
+                margins = {};
+                dominated = true;
+                break;
+            }
+        }
+        if (!dominated)
+            result.frontier_indices.push_back(b);
+    }
+    return result;
+}
 } // namespace proofline::pareto

@@ -128,7 +128,21 @@ struct ReductionPlan {
     // Winners in RowStrategy order, independent of display limit.
     std::array<std::optional<ReductionSchedule>, 4> winners;
     ReductionDomain domain{};
+    double mandatory_reread_bytes{};
 };
+
+// Machine-checked multi-pass row-reduction I/O lower bound
+// (`FusionReductionLivenessBounds.lean` `row_reduction_total_io_lower_bound`):
+// 2*row_bytes + barriers * max(0, row_bytes - fast_mem_bytes) for vector-output reductions.
+[[nodiscard]] double row_reduction_multipass_io(
+    double rows,
+    double width,
+    double elem_bytes,
+    double fast_mem_bytes,
+    double barriers = 1.0,
+    bool scalar_out = false,
+    double scalar_out_bytes = 4.0
+) noexcept;
 
 // (Shard count, load width) before projecting indivisible wave populations.
 // Wide-integer hosts may saturate rows and width at UINT64_MAX here.

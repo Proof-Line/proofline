@@ -100,4 +100,10 @@ evaluate(std::span<const Stage> stages, const Machine& machine, const Scenario& 
     const Scenario& scenario,
     const ScheduleConfig& schedule
 );
+
+// Exact heterogeneous CTA makespan lower bound combining average, suffix-sum pigeonhole,
+// and Dell'Amico-Martello 2-wave minimax heavy+light pairing
+// (`CausalFlashAttentionIO.lean` `cta_two_wave_minimax_bound`).
+[[nodiscard]] double
+pigeonhole_cta_makespan(std::span<const double> cta_works, std::size_t n_sm);
 } // namespace proofline::microarch

@@ -3,6 +3,7 @@
 #include <cassert>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 
 using namespace proofline::performance;
 
@@ -61,4 +62,35 @@ main() {
     result = compare(request);
     assert(!result.passed && result.reason == GateReason::IncompleteTrace);
     assert(result.changes.empty() && result.rejected.empty() && !result.primary);
+
+    // Track D: Same-tier certified interval dominance and cross-tier rejection.
+    const auto ratio = [](long long v) { return *Reading(v).value(); };
+    const IntervalReading a{BoundTier::AlgFamily, ratio(10), ratio(12)};
+    const IntervalReading b{BoundTier::AlgFamily, ratio(15), ratio(20)};
+    assert(a.valid() && b.valid());
+    const CertifiedComparison ab = compare_certified(a, b);
+    assert(ab.verdict == DominanceVerdict::StrictDominanceAB);
+    assert(!ab.certified_margin.negative && compare_ratios(ab.certified_margin, ratio(3)) == 0);
+    const CertifiedComparison ba = compare_certified(b, a);
+    assert(ba.verdict == DominanceVerdict::StrictDominanceBA);
+    assert(!ba.certified_margin.negative && compare_ratios(ba.certified_margin, ratio(3)) == 0);
+
+    const IntervalReading overlap{BoundTier::AlgFamily, ratio(12), ratio(18)};
+    const CertifiedComparison ov = compare_certified(a, overlap);
+    assert(ov.verdict == DominanceVerdict::EngineeringDependentOverlap);
+    assert(compare_ratios(ov.certified_margin, ratio(0)) == 0);
+
+    const IntervalReading other_tier{BoundTier::Measured, ratio(15), ratio(20)};
+    const CertifiedComparison tm = compare_certified(a, other_tier);
+    assert(tm.verdict == DominanceVerdict::TierMismatch);
+
+    const IntervalReading invalid{BoundTier::Uncond, ratio(20), ratio(10)};
+    assert(!invalid.valid());
+    bool caught_invalid = false;
+    try {
+        (void)compare_certified(invalid, other_tier);
+    } catch (const std::invalid_argument&) {
+        caught_invalid = true;
+    }
+    assert(caught_invalid);
 }

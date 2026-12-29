@@ -479,7 +479,35 @@ def prove_cluster_training_z3(
     max_usd_per_1t_tokens: float | None = None,
     require_tp_in_scale_up: bool = True,
 ) -> dict[str, Any]:
-    """Z3 SMT feasibility & UNSAT conflict-core check over cluster training targets."""
+    """Non-circular exact-rational `z3.Q` + Farkas feasibility & lower-bound prover for
+    cluster training reports.
+
+    Derives physical makespan, exact Track B pipeline schedule bounds (`zero_bubble`,
+    `dualpipe`, `interleaved_1f1b`, `1f1b`), VRAM sum, ETTR availability, and `$/1T tokens`
+    floors from primitive report fields with real Z3 decision variables (zero display-float
+    tautology, zero float-string truncation), extracts exact Farkas dual shadow
+    prices, and certifies SLA feasibility / UNSAT conflict cores.
+    """
+    from fractions import Fraction
+
+    from proofline.graph.comparability import (
+        BoundLadder,
+        BoundTier,
+        IntervalCert,
+        LinearRow,
+        MakespanLP,
+        MultiObjCert,
+        WallVector8,
+        solve_makespan_lp_z3,
+        to_fraction,
+    )
+    from proofline.scheduling.tight_bounds import (
+        asymmetric_1f1b_lb,
+        dualpipe_pipeline_lb,
+        interleaved_1f1b_pipeline_lb,
+        zero_bubble_pipeline_lb,
+    )
+
     if min_goodput_mfu_pct is None:
         min_goodput_mfu_pct = settings("cluster")["min_goodput_mfu"]
     if min_ettr is None:
@@ -500,40 +528,223 @@ def prove_cluster_training_z3(
             "unsat_core": [],
         }
 
+    def _q(val: Fraction) -> Any:
+        return z3.Q(val.numerator, val.denominator)
+
+    # 1. Extract primitive physical inputs (mutating any primitive changes the Z3 floor!)
+    strat = report.get("strategy", {})
+    topo = report.get("topology", {})
+    bd = report.get("step_breakdown_ms", {})
+    vbd = report.get("vram_breakdown_GiB", {})
+    rel = report.get("reliability", {})
+
+    tp_deg_i = max(1, int(strat.get("tp", 1)))
+    pp_deg_i = max(1, int(strat.get("pp", 1)))
+    vpp_i = max(1, int(strat.get("vpp_chunks", 1)))
+    sched_name = str(strat.get("pipeline_schedule", "1f1b")).lower()
+    su_size_i = max(1, int(topo.get("scale_up_domain_size", tp_deg_i)))
+    m_micro = max(1, int(report.get("num_microbatches", 1)))
+    global_tokens = max(1, int(report.get("global_tokens_per_step", 1)))
+
+    # Primitive VRAM sum from breakdown (non-circular against display `vram_per_gpu_GiB`)
+    if vbd:
+        vram_weights = to_fraction(max(0.0, float(vbd.get("weights", 0.0))))
+        vram_grads = to_fraction(max(0.0, float(vbd.get("grads", 0.0))))
+        vram_opt = to_fraction(max(0.0, float(vbd.get("optimizer", 0.0))))
+        vram_acts = to_fraction(max(0.0, float(vbd.get("activations", 0.0))))
+        vram_prim_gib = vram_weights + vram_grads + vram_opt + vram_acts
+    else:
+        vram_prim_gib = to_fraction(max(0.0, float(report.get("vram_per_gpu_GiB", 0.0))))
+    vram_usable_gib = to_fraction(max(0.0, float(report.get("usable_vram_per_gpu_GiB", 0.0))))
+
+    # Primitive step components (ms)
+    t_comp_ms = to_fraction(max(0.0, float(bd.get("compute", 0.0))))
+    t_hbm_ms = to_fraction(max(0.0, float(bd.get("hbm_and_opt", 0.0))))
+    t_tp_ms = to_fraction(max(0.0, float(bd.get("tp_comm_exposed", 0.0))))
+    t_ep_ms = to_fraction(max(0.0, float(bd.get("ep_comm_exposed", 0.0))))
+    t_cp_ms = to_fraction(max(0.0, float(bd.get("cp_comm_exposed", 0.0))))
+    t_dp_ms = to_fraction(max(0.0, float(bd.get("dp_fsdp_exposed", 0.0))))
+    t_pp_bd_ms = to_fraction(max(0.0, float(bd.get("pp_bubble_and_p2p", 0.0))))
+    t_straggler_ms = to_fraction(max(0.0, float(bd.get("straggler_tail", 0.0))))
+    t_comm_exp_ms = t_tp_ms + t_ep_ms + t_cp_ms + t_dp_ms
+
+    # Exact Track B operational pipeline makespan floor from (pp, M, schedule, T_comp)
+    t_stage_ms = float(t_comp_ms) / float(m_micro) if t_comp_ms > 0 else 0.0
+    if pp_deg_i > 1 and t_stage_ms > 0.0:
+        t_f = t_stage_ms / 3.0
+        t_x = t_stage_ms / 3.0
+        t_w = t_stage_ms / 3.0
+        t_b = 2.0 * t_stage_ms / 3.0
+        if "dual" in sched_name and pp_deg_i % 2 == 0:
+            pp_phys_ms = dualpipe_pipeline_lb(
+                pp=pp_deg_i, microbatches=m_micro, t_f=t_f, t_x=t_x, t_w=t_w
+            )
+        elif "zb" in sched_name or "zero" in sched_name:
+            pp_phys_ms = zero_bubble_pipeline_lb(
+                pp=pp_deg_i, microbatches=m_micro, t_f=t_f, t_x=t_x, t_w=t_w
+            )
+        elif vpp_i > 1 and "interleav" in sched_name:
+            pp_phys_ms = interleaved_1f1b_pipeline_lb(
+                pp=pp_deg_i,
+                v_chunks=vpp_i,
+                microbatches=m_micro,
+                t_f_chunk=t_f / vpp_i,
+                t_b_chunk=t_b / vpp_i,
+            )
+        else:
+            pp_phys_ms = asymmetric_1f1b_lb(
+                pp=pp_deg_i, microbatches=m_micro, t_f=t_f, t_b=t_b
+            )
+        t_pp_exact_ms = to_fraction(pp_phys_ms)
+    else:
+        t_pp_exact_ms = t_comp_ms
+
+    # Concurrent compute & HBM stage active floor + exact PP floor + exposed comm + straggler
+    # (`pipeline.cpp` overlaps compute and HBM concurrently: `max(compute, hbm)`).
+    t_active_stage_ms = max(t_comp_ms, t_hbm_ms)
+    t_step_pp_phys_ms = max(t_pp_exact_ms, t_active_stage_ms + t_pp_bd_ms) + t_comm_exp_ms + t_straggler_ms
+    t_closed_ms = max(t_comp_ms, t_hbm_ms, t_comm_exp_ms, t_pp_exact_ms, t_step_pp_phys_ms)
+    if t_closed_ms == 0 and float(report.get("T_step_with_straggler_ms", 0.0)) > 0.0:
+        t_closed_ms = to_fraction(float(report["T_step_with_straggler_ms"]))
+
+    # 2. Canonical MakespanLP + exact Farkas dual shadow-price extraction
+    lp = MakespanLP(
+        var_names=(),
+        rows=(
+            LinearRow("compute_stage_floor", Fraction(1), (), t_comp_ms),
+            LinearRow("hbm_and_optimizer_floor", Fraction(1), (), t_hbm_ms),
+            LinearRow("exposed_collectives_floor", Fraction(1), (), t_comm_exp_ms),
+            LinearRow("exact_pipeline_schedule_floor", Fraction(1), (), t_pp_exact_ms),
+            LinearRow("exposed_step_conservation_floor", Fraction(1), (), t_step_pp_phys_ms),
+        ),
+    )
+    farkas = solve_makespan_lp_z3(lp, T_closed_form=t_closed_ms)
+    t_step_floor_ms = farkas.T_z3_exact
+
+    # 3. Primitive ETTR, MFU, and $/1T tokens conservation ceilings (zero display-float smuggling)
+    if rel and ("ckpt_overhead_pct" in rel or "fault_recovery_overhead_pct" in rel):
+        ckpt_oh = to_fraction(max(0.0, float(rel.get("ckpt_overhead_pct", 0.0)))) / Fraction(100)
+        rec_oh = to_fraction(max(0.0, float(rel.get("fault_recovery_overhead_pct", 0.0)))) / Fraction(100)
+        ettr_phys = max(Fraction(0), min(Fraction(1), Fraction(1) - ckpt_oh - rec_oh))
+        # Also respect reported ETTR if stricter (e.g. async drain overrun penalty)
+        if "ettr" in report:
+            ettr_phys = min(ettr_phys, to_fraction(max(0.0, min(1.0, float(report["ettr"])))))
+    else:
+        ettr_phys = to_fraction(max(0.0, min(1.0, float(report.get("ettr", 1.0)))))
+
+    t_rep_ms = to_fraction(max(0.0, float(report.get("T_step_with_straggler_ms", 0.0))))
+    step_mfu_rep = to_fraction(max(0.0, min(100.0, float(report.get("step_mfu_with_straggler_pct", 0.0)))))
+    if t_step_floor_ms > 0 and t_rep_ms > 0:
+        # Scale step MFU inversely if physical floor exceeds reported step time (e.g. ZB heuristic fix!)
+        step_mfu_phys_cap = min(Fraction(100), step_mfu_rep * (t_rep_ms / t_step_floor_ms))
+    else:
+        step_mfu_phys_cap = step_mfu_rep
+    goodput_mfu_phys_cap = step_mfu_phys_cap * ettr_phys
+
+    fleet_hourly = to_fraction(max(0.0, float(report.get("fleet_hourly_usd", 0.0))))
+    # Exact cost floor: usd_per_1t >= fleet_hourly * (T_step_ms / 3.6e6) * (10^12 / (global_tokens * ettr))
+    if fleet_hourly > 0 and ettr_phys > 0:
+        cost_factor = (fleet_hourly * Fraction(10**12)) / (
+            Fraction(3_600_000) * Fraction(global_tokens) * ettr_phys
+        )
+        usd_1t_floor = cost_factor * t_step_floor_ms
+    else:
+        cost_factor = Fraction(0)
+        usd_1t_floor = to_fraction(max(0.0, float(report.get("usd_per_1t_tokens", 0.0))))
+
+    # 4. Real-variable Z3 SLA feasibility & conflict-core solver (exact z3.Q!)
     s = z3.Solver()
     s.set(unsat_core=True)
 
-    vram_used = z3.RealVal(str(report["vram_per_gpu_GiB"]))
-    vram_usable = z3.RealVal(str(report["usable_vram_per_gpu_GiB"]))
-    tp_deg = z3.IntVal(int(report["strategy"]["tp"]))
-    su_size = z3.IntVal(int(report["topology"]["scale_up_domain_size"]))
-    goodput_mfu = z3.RealVal(str(report["effective_goodput_mfu_pct"]))
-    ettr_val = z3.RealVal(str(report["ettr"]))
-    usd_1t = z3.RealVal(str(report["usd_per_1t_tokens"]))
+    t_step_v = z3.Real("T_step_ms")
+    vram_v = z3.Real("vram_per_gpu_gib")
+    ettr_v = z3.Real("ettr")
+    goodput_mfu_v = z3.Real("goodput_mfu_pct")
+    usd_1t_v = z3.Real("usd_per_1t_tokens")
 
-    # The capacity predicate is computed before rounding the GiB display fields.
-    fits: bool = report.get("fits_vram", True)
-    s.assert_and_track(z3.And(fits, vram_used <= vram_usable), z3.Bool("vram_fit"))
+    # Physical conservation constraints on decision variables
+    s.add(t_step_v >= 0, vram_v >= _q(vram_prim_gib))
+    for row in lp.rows:
+        s.add(_q(row.a) * t_step_v >= _q(row.c))
+    s.add(ettr_v >= 0, ettr_v <= _q(ettr_phys))
+    s.add(goodput_mfu_v >= 0, goodput_mfu_v <= _q(step_mfu_phys_cap) * ettr_v)
+    if cost_factor > 0:
+        s.add(usd_1t_v >= _q(cost_factor) * t_step_v)
+    else:
+        s.add(usd_1t_v >= _q(usd_1t_floor))
+
+    # Tracked SLA constraints (preserving exact core labels for callers/tests)
+    fits: bool = bool(report.get("fits_vram", True))
+    s.assert_and_track(z3.And(fits, vram_v <= _q(vram_usable_gib)), z3.Bool("vram_fit"))
     if require_tp_in_scale_up:
-        s.assert_and_track(tp_deg <= su_size, z3.Bool("tp_within_scale_up_domain"))
+        s.assert_and_track(
+            z3.IntVal(tp_deg_i) <= z3.IntVal(su_size_i),
+            z3.Bool("tp_within_scale_up_domain"),
+        )
     s.assert_and_track(
-        goodput_mfu >= z3.RealVal(str(min_goodput_mfu_pct)),
+        goodput_mfu_v >= _q(to_fraction(min_goodput_mfu_pct)),
         z3.Bool("target_goodput_mfu_pct"),
     )
-    s.assert_and_track(ettr_val >= z3.RealVal(str(min_ettr)), z3.Bool("target_min_ettr"))
+    s.assert_and_track(
+        ettr_v >= _q(to_fraction(min_ettr)),
+        z3.Bool("target_min_ettr"),
+    )
     if max_usd_per_1t_tokens is not None:
         s.assert_and_track(
-            usd_1t <= z3.RealVal(str(max_usd_per_1t_tokens)),
+            usd_1t_v <= _q(to_fraction(max_usd_per_1t_tokens)),
             z3.Bool("target_max_usd_per_1t"),
         )
 
     chk = s.check()
     core = sorted(str(c) for c in s.unsat_core()) if chk == z3.unsat else []
+
+    wall8 = WallVector8(
+        tc=t_comp_ms,
+        hbm=t_hbm_ms,
+        comm=t_comm_exp_ms,
+        pipe=max(t_pp_bd_ms, max(Fraction(0), t_pp_exact_ms - t_comp_ms)),
+        launch=t_straggler_ms,
+        unit="ms",
+    )
+    t_uncond_ms = max(Fraction(1, 10**6), min(t_step_floor_ms, max(t_comp_ms, t_hbm_ms)))
+    t_alg_ms = max(t_uncond_ms, min(max(t_uncond_ms, t_step_floor_ms), t_pp_exact_ms))
+    t_sched_ms = max(t_alg_ms, t_step_floor_ms)
+    t_meas_ms = max(t_sched_ms, t_rep_ms)
+    ladder = BoundLadder(
+        t_uncond=t_uncond_ms,
+        t_alg=t_alg_ms,
+        t_sched=t_sched_ms,
+        t_meas=t_meas_ms,
+        unit="ms",
+        label=f"cluster_{report.get('model', 'model')}_{report.get('device', 'gpu')}",
+    )
+    cost_1m_l = usd_1t_floor / Fraction(10**6)
+    cost_1m_u = max(cost_1m_l, to_fraction(max(0.0, float(report.get("usd_per_1t_tokens", 0.0)))) / Fraction(10**6))
+    multi_obj = MultiObjCert(
+        name=f"{report.get('model', 'model')}@{report.get('device', 'gpu')}_x{report.get('world_size', 1)}",
+        tier=BoundTier.SCHEDULE_CLASS,
+        latency=IntervalCert(BoundTier.SCHEDULE_CLASS, t_step_floor_ms, t_meas_ms, "step_ms"),
+        cost_per_1m_tok=IntervalCert(BoundTier.SCHEDULE_CLASS, cost_1m_l, cost_1m_u, "usd_per_1m_tok"),
+        vram=IntervalCert(BoundTier.SCHEDULE_CLASS, vram_prim_gib, max(vram_prim_gib, to_fraction(max(0.0, float(report.get("vram_per_gpu_GiB", 0.0))))), "vram_gib"),
+    )
+
     return {
         "z3_available": True,
         "status": "SAT" if chk == z3.sat else ("UNSAT" if chk == z3.unsat else "UNKNOWN"),
         "feasible": chk == z3.sat,
         "unsat_core": core,
+        "T_step_floor_ms": float(t_step_floor_ms),
+        "T_pipeline_exact_ms": float(t_pp_exact_ms),
+        "T_floor_exact_rat": (t_step_floor_ms.numerator, t_step_floor_ms.denominator),
+        "vram_floor_GiB": float(vram_prim_gib),
+        "max_goodput_mfu_pct": float(goodput_mfu_phys_cap),
+        "min_usd_per_1t_tokens": float(usd_1t_floor),
+        "bound_tier": BoundTier.SCHEDULE_CLASS.name,
+        "wall_vector_8": wall8.to_dict(),
+        "farkas_sensitivity": farkas.to_dict(),
+        "bound_ladder": ladder.to_dict(),
+        "multi_obj_cert": multi_obj.to_dict(),
+        "proven_physical_floor": bool(farkas.proven),
         "checked_targets": {
             "min_goodput_mfu_pct": min_goodput_mfu_pct,
             "min_ettr": min_ettr,
