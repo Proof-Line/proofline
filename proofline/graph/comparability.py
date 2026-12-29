@@ -63,7 +63,7 @@ def _import_z3() -> Any:
         import z3  # type: ignore
     except Exception as exc:  # pragma: no cover - optional dependency
         raise ImportError(
-            "Exact Z3 Farkas/Pareto certification requires `z3-solver` (`pip install proofline[formal]`)."
+            'Exact Z3 Farkas/Pareto certification requires `z3-solver` (`python -m pip install "z3-solver>=4.12"`).'
         ) from exc
     return z3
 
