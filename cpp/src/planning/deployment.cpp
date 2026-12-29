@@ -229,10 +229,13 @@ disaggregate(std::span<const Batch> grid, Count replicas, Count degree, const Bu
             std::min(n * pre, (replicas - n) * decode) * budget.scenario.generated
         );
     };
-    const double crossing = replicas * decode / (pre + decode);
+    const double denom = pre + decode;
+    const double crossing = denom > 0.0 ? (replicas * decode / denom) : 1.0;
     const Count low =
-        crossing >= double(replicas - 1) ? replicas - 1 : static_cast<Count>(crossing);
-    Count n = std::max<Count>(1, low);
+        !std::isfinite(crossing) || crossing >= double(replicas - 1)
+            ? replicas - 1
+            : (crossing <= 1.0 ? Count{1} : static_cast<Count>(crossing));
+    Count n = std::clamp<Count>(low, Count{1}, replicas - 1);
     if (low + 1 < replicas && display_rate(rate(low + 1)) > display_rate(rate(n)))
         n = low + 1;
     return Split{degree, n, replicas - n, *selected, rate(n)};

@@ -113,6 +113,23 @@ pigeonhole_cta_max_work(std::vector<double> cta_works, std::size_t n_sm) {
         const double sum_k = pref[hi + 1] - pref[lo];
         bound = std::max(bound, sum_k);
     }
+    // Track A Wave-2 (`CausalFlashAttentionIO.lean` `cta_two_wave_minimax_bound`):
+    // Dell'Amico-Martello 2-wave minimax heavy+light pairing for P < m <= min(N, 2*P):
+    //   min(w[m-3] + w[m-2] + w[m-1], w[2*P - m + i] + w[m - 1 - i]) <= makespan.
+    // Strictly tightens suffix_sum on heterogeneous causal / bimodal chunked-prefill CTA grids.
+    if (n > n_sm && n_sm <= 2048) {
+        const std::size_t m_hi = std::min(n, 2 * n_sm);
+        for (std::size_t m = n_sm + 1; m <= m_hi; ++m) {
+            const double triple =
+                (m >= 3) ? (cta_works[m - 3] + cta_works[m - 2] + cta_works[m - 1])
+                         : std::numeric_limits<double>::infinity();
+            const std::size_t span = m - n_sm;
+            for (std::size_t i = 0; i < span; ++i) {
+                const double pair = cta_works[2 * n_sm - m + i] + cta_works[m - 1 - i];
+                bound = std::max(bound, std::min(triple, pair));
+            }
+        }
+    }
     return bound;
 }
 
@@ -502,5 +519,10 @@ evaluate_schedule(
         result.spill_us
     });
     return result;
+}
+
+double
+pigeonhole_cta_makespan(std::span<const double> cta_works, std::size_t n_sm) {
+    return pigeonhole_cta_max_work(std::vector<double>(cta_works.begin(), cta_works.end()), n_sm);
 }
 } // namespace proofline::microarch

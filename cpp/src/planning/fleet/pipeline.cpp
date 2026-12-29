@@ -13,6 +13,59 @@ mtbf_hours(Count ranks, Count nodes, double gpu_afr, double node_afr) {
     return failure_rate > 0 ? 1 / failure_rate : 1e6;
 }
 
+double
+zero_bubble_pipeline_lb(
+    Count pp,
+    Count microbatches,
+    double t_f,
+    double t_x,
+    double t_w,
+    double t_p2p
+) noexcept {
+    if (pp <= 0 || microbatches <= 0)
+        return 0.0;
+    const double p = static_cast<double>(pp);
+    const double m = static_cast<double>(microbatches);
+    const double tf = std::max(0.0, t_f);
+    const double tx = std::max(0.0, t_x);
+    const double tw = std::max(0.0, t_w);
+    const double p2p = std::max(0.0, t_p2p);
+    // MoECollectiveTightBounds.lean `zero_bubble_pipeline_bound`:
+    //   T >= max(M*(T_F + T_X + T_W) + (P - 1)*(T_F + t_p2p),
+    //            (M + P - 1)*(T_F + T_X) + 2*(P - 1)*t_p2p).
+    const double b1 = m * (tf + tx + tw) + (p - 1.0) * (tf + p2p);
+    const double b2 = (m + p - 1.0) * (tf + tx) + 2.0 * (p - 1.0) * p2p;
+    return std::max(b1, b2);
+}
+
+double
+dualpipe_pipeline_lb(
+    Count pp,
+    Count microbatches,
+    double t_f,
+    double t_x,
+    double t_w,
+    double t_p2p,
+    bool split_w
+) noexcept {
+    if (pp <= 0 || microbatches <= 0)
+        return 0.0;
+    const double m = static_cast<double>(microbatches);
+    const double tf = std::max(0.0, t_f);
+    const double tx = split_w ? std::max(0.0, t_x) : (std::max(0.0, t_x) + std::max(0.0, t_w));
+    const double tw = split_w ? std::max(0.0, t_w) : 0.0;
+    const double p2p = std::max(0.0, t_p2p);
+    if (pp < 2)
+        return m * (tf + tx + tw);
+    const double half_p = static_cast<double>(pp / 2);
+    // MoECollectiveTightBounds.lean `dualpipe_full_warmup_cooldown_bound`:
+    //   T >= max(M*(T_F + T_X + T_W) + (P/2 - 1)*(T_F + t_p2p),
+    //            (M + P/2 - 1)*(T_F + T_X) + 2*(P/2 - 1)*t_p2p).
+    const double b1 = m * (tf + tx + tw) + (half_p - 1.0) * (tf + p2p);
+    const double b2 = (m + half_p - 1.0) * (tf + tx) + 2.0 * (half_p - 1.0) * p2p;
+    return std::max(b1, b2);
+}
+
 namespace {
 Count
 divide(Count x, Count y) {
@@ -242,8 +295,13 @@ bubble(const Model& m, const Training& t, const Layout& l, Count micro_batches) 
         const Count chunks = std::max<Count>(1, std::min(t.chunks, m.layers / l.pp));
         return idle / (chunks * b + idle);
     }
-    case Pipeline::split_backward:
-        return (saturated ? t.full_bubble : t.sparse_bubble) * idle / (b + idle);
+    case Pipeline::split_backward: {
+        // Sound Zero-Bubble floor (`zero_bubble_pipeline_lb`), replacing falsified
+        // 0.20 / 0.45 magic constants (fixes 51.1 < 55.0 at PP=8, M=16).
+        const double active_units = 3.0 * b;
+        const double floor_units = zero_bubble_pipeline_lb(l.pp, micro_batches, 1.0, 1.0, 1.0, 0.0);
+        return floor_units > 0.0 ? std::max(0.0, 1.0 - active_units / floor_units) : 0.0;
+    }
     case Pipeline::bidirectional: {
         if (!saturated)
             return idle / (t.dual_short_factor * b + idle);

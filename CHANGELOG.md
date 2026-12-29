@@ -48,8 +48,38 @@ All notable changes to Proofline are documented here.
   FMA-blocking `_rn` intrinsics, and SFU congestion; `proofline skill microkernel`
   codifies the Tool + Agent co-design workflow for L1 numerical identities and
   L2 vendor-native micro-kernels.
+- **Full-stack formally verified lower bounds, non-circular `z3.Q` Farkas provers & Unified Comparability Contract**:
+  - Promoted 10 standalone `import Std` Lean 4.37.1 proof modules into `proofs/`
+    (**949** machine-checked theorems, zero Mathlib, zero `sorry`, standard axioms
+    only): `LoomisWhitneyGEMM.lean`, `CausalFlashAttentionIO.lean`,
+    `KTierHierarchyBounds.lean`, `BinomialRematerialization.lean`,
+    `MicrokernelMinimaxSFU.lean`, `MoECollectiveTightBounds.lean`,
+    `FusionReductionLivenessBounds.lean`, `ServingDecodeKVCacheBounds.lean`,
+    `NumericalRoundoffLaunchBounds.lean`, and `BoundLadderComparability.lean`.
+  - Tightened and fixed soundness across the C++23 and Python lower-bound stack
+    (`proofline.scheduling.tight_bounds` + native `cpp/`): zero-deadzone cold
+    GEMM & fused-epilogue / RMW I/O bounds, mixed-precision `cQ`/`cK` & DeepSeek-V3
+    MLA shared-latent SDPA bounds (including backward `{Q}|{KV}` partition and
+    unified `allow_p_mat` crossover), optimal HBL segment `S* = 2M/(alpha - 1)`,
+    exact 2-wave minimax causal CTA & Little's Law in-flight / SMEM bank-conflict
+    bounds, Griewank-Walther Revolve & VRAM-coupled Farkas rematerialization,
+    continuous SFU-to-FMA offload + 9 de la Vallee Poussin minimax degree certs,
+    exact Zero-Bubble / DualPipe / Interleaved-1F1B / SM-stealing / node-dedup MoE
+    bounds, multi-pass row-reduction & Sethi-Ullman liveness bounds, coupled
+    KV-VRAM / paged-KV / speculative-decoding `gamma*` / PD-disaggregation bounds,
+    Higham tree/blocked roundoff & precision-bandwidth Pareto floors, and 2-stage
+    tandem-queue max-plus launch-hiding bounds.
+  - Upgraded all 6 lower-bound Z3 provers (`formal_prover.py`, `contractions.py`,
+    `cluster_training.py`, `distributed.py`, `concurrent_certificates.py`,
+    `serving/certificates.py`) to exact directional `z3.Q` integer/rational
+    conservation with zero float-string truncation or relative slop, and added the
+    3-pillar Unified Comparability Contract (`proofline.graph.comparability` +
+    C++ `compare_certified` / `certified_frontier`): 4-tier monotonic `BoundLadder`,
+    unified 8-wall `WallVector8` with exact Farkas shadow prices (`T_closed == T_z3`),
+    and certified interval / multi-objective `ParetoDominanceCert`.
 - Added `proofline/__main__.py` so `python -m proofline ...` invokes the CLI
   directly alongside the `proofline` console script.
+- Switched project license in v3.0.0 to Creative Commons Attribution-NonCommercial 4.0 International (`CC-BY-NC-4.0`; see `LICENSE`).
 
 ### Fixed
 

@@ -1,6 +1,7 @@
 #include "proofline/transformation/projection_study.hpp"
 
 #include <cassert>
+#include <cmath>
 
 using namespace proofline::transformation::projection;
 
@@ -34,4 +35,10 @@ main() {
     const auto diagonal = analyze(repeated, gpu, policy);
     assert(diagonal.study.free_axes == "j");
     assert(diagonal.study.compulsory == 2 * (64 + 32 + 4));
+
+    // Track A: Optimal segment budget S* = 2M / (alpha - 1) delivers ~1.414x lift on GEMM (alpha = 3/2)
+    // vs legacy fixed S = M (LoomisWhitneyGEMM.lean `hbl_optimal_segment_lift_gemm`).
+    const double words_l1 = 131072. / 2.;
+    const double old_s_eq_m_io = 2. * words_l1 * (std::pow(4096., 3.) / std::pow(words_l1, 1.5) - 1.);
+    assert(sized.study.levels[1].minimum_io > 1.41 * old_s_eq_m_io);
 }

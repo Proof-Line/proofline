@@ -175,6 +175,16 @@ attach_contraction(py::handle op, graph::Node& node) {
             .g_k = get_bool("k_carries_grad", node.costs.gradient_input),
             .g_v = get_bool("v_carries_grad", node.costs.gradient_input),
             .allow_saved_p = get_bool("allow_saved_p", false),
+            .mla_shared_kv = get_bool("mla_shared_kv", false),
+            .allow_p_mat = get_bool("allow_p_mat", true),
+            .b_p = get_double("b_p", 0.0),
+            .b_do = get_double("b_do", 0.0),
+            .b_lse = get_double("b_lse", 0.0),
+            .b_dq = get_double("b_dq", 0.0),
+            .b_dk = get_double("b_dk", 0.0),
+            .b_dv = get_double("b_dv", 0.0),
+            .d_latent = get_double("d_latent", 0.0),
+            .d_rope = get_double("d_rope", 0.0),
         };
     }
 }
@@ -271,7 +281,17 @@ bind_graph(py::module_& m) {
                         bool g_q,
                         bool g_k,
                         bool g_v,
-                        bool allow_saved_p) {
+                        bool allow_saved_p,
+                        bool mla_shared_kv,
+                        bool allow_p_mat,
+                        double b_p,
+                        double b_do,
+                        double b_lse,
+                        double b_dq,
+                        double b_dk,
+                        double b_dv,
+                        double d_latent,
+                        double d_rope) {
                 return SdpaDesc{
                     batch,
                     h_q,
@@ -289,7 +309,17 @@ bind_graph(py::module_& m) {
                     g_q,
                     g_k,
                     g_v,
-                    allow_saved_p
+                    allow_saved_p,
+                    mla_shared_kv,
+                    allow_p_mat,
+                    b_p,
+                    b_do,
+                    b_lse,
+                    b_dq,
+                    b_dk,
+                    b_dv,
+                    d_latent,
+                    d_rope
                 };
             }),
             py::arg("batch") = 1.0,
@@ -308,7 +338,17 @@ bind_graph(py::module_& m) {
             py::arg("g_q") = true,
             py::arg("g_k") = true,
             py::arg("g_v") = true,
-            py::arg("allow_saved_p") = false
+            py::arg("allow_saved_p") = false,
+            py::arg("mla_shared_kv") = false,
+            py::arg("allow_p_mat") = true,
+            py::arg("b_p") = 0.0,
+            py::arg("b_do") = 0.0,
+            py::arg("b_lse") = 0.0,
+            py::arg("b_dq") = 0.0,
+            py::arg("b_dk") = 0.0,
+            py::arg("b_dv") = 0.0,
+            py::arg("d_latent") = 0.0,
+            py::arg("d_rope") = 0.0
         )
         .def_readwrite("batch", &SdpaDesc::batch)
         .def_readwrite("h_q", &SdpaDesc::h_q)
@@ -321,7 +361,9 @@ bind_graph(py::module_& m) {
         .def_readwrite("bottom_right", &SdpaDesc::bottom_right)
         .def_readwrite("g_q", &SdpaDesc::g_q)
         .def_readwrite("g_k", &SdpaDesc::g_k)
-        .def_readwrite("g_v", &SdpaDesc::g_v);
+        .def_readwrite("g_v", &SdpaDesc::g_v)
+        .def_readwrite("mla_shared_kv", &SdpaDesc::mla_shared_kv)
+        .def_readwrite("allow_p_mat", &SdpaDesc::allow_p_mat);
 
     py::class_<TierEstimate>(m, "TierEstimate")
         .def_readonly("level_name", &TierEstimate::level_name)
@@ -502,6 +544,18 @@ bind_graph(py::module_& m) {
         py::arg("p_eff") = 1.0,
         py::arg("warm_end") = false,
         py::arg("backward") = false
+    );
+    m.def(
+        "gemm_rmw_hybrid_io",
+        &gemm_rmw_hybrid_io,
+        py::arg("w_once"),
+        py::arg("w_rmw"),
+        py::arg("m_domain"),
+        py::arg("b_a") = 2.0,
+        py::arg("b_b") = 2.0,
+        py::arg("b_c") = 2.0,
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false
     );
     m.def(
         "sdpa_compulsory_bwd",

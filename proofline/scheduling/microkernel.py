@@ -46,6 +46,13 @@ from proofline.scheduling.causal_tiles import (
     attention_grid,
 )
 from proofline.scheduling.layout_analyzer import analyze_smem_bank_conflicts
+from proofline.scheduling.tight_bounds import (
+    arch_resident_warps,
+    estrin_critical_path_cycles,
+    littles_law_effective_bw,
+    microkernel_optimal_offload,
+    occupancy_cliff_veto,
+)
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -761,13 +768,13 @@ def _swizzle_summary(bn: int, hd: int, elem_bytes: int, dev: GPU, cap: ArchCapab
 
 
 @lru_cache(maxsize=64)
-def _cached_estrin_approx(
+def _cached_estrin_with_cert(
     fn_name: str,
     domain: tuple[float, float],
     tol: float,
     max_degree: int = 7,
-) -> dict[str, Any] | None:
-    """Cached Estrin-only scalar approximation lookup (skips slow VarPro families)."""
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Cached Estrin-only scalar approximation + Lean minimax degree certificate lookup."""
     synth = synthesize_scalar_approx(
         fn_name,
         domain=domain,
@@ -776,7 +783,22 @@ def _cached_estrin_approx(
         families=("estrin_poly",),
     )
     estrin = synth.get("best_by_family", {}).get("estrin_poly")
-    return dict(estrin) if isinstance(estrin, dict) else None
+    cert_meta = synth.get("certified_min_degree")
+    return (
+        dict(estrin) if isinstance(estrin, dict) else None,
+        dict(cert_meta) if isinstance(cert_meta, dict) else None,
+    )
+
+
+def _cached_estrin_approx(
+    fn_name: str,
+    domain: tuple[float, float],
+    tol: float,
+    max_degree: int = 7,
+) -> dict[str, Any] | None:
+    """Cached Estrin-only scalar approximation lookup (skips slow VarPro families)."""
+    estrin, _ = _cached_estrin_with_cert(fn_name, domain, tol, max_degree)
+    return estrin
 
 
 def _synthesize_offload_bundle(
@@ -796,7 +818,7 @@ def _synthesize_offload_bundle(
     if tol is None:
         d = dtype.lower()
         tol = 5e-5 if d in ("bf16", "fp16", "fp8", "fp8_e4m3", "fp8_e5m2", "fp4", "nvfp4", "mxfp4") else 1e-6
-    estrin = _cached_estrin_approx(
+    estrin, cert_meta = _cached_estrin_with_cert(
         spec.sfu_offload_function,
         spec.sfu_offload_domain,
         float(tol),
@@ -804,15 +826,20 @@ def _synthesize_offload_bundle(
     )
     if not isinstance(estrin, dict):
         return None, "unavailable", None, None
+    degree_p = int(estrin.get("degree_p", 0))
+    estrin_crit_cycles = float(estrin_critical_path_cycles(degree_p, 4.0))
     scalar_fit: dict[str, Any] = {
         "function": spec.sfu_offload_function,
         "domain": list(spec.sfu_offload_domain),
+        "degree_p": degree_p,
         "fma_count": int(estrin["fma_ops"]),
         "dep_depth": int(estrin["dep_depth"]),
+        "estrin_critical_path_cycles": estrin_crit_cycles,
         "sfu_count": int(estrin["sfu_ops"]),
         "max_abs_err": float(estrin["max_abs_err"]),
         "target_max_abs_err": float(tol),
         "meets_eps": bool(estrin.get("meets_eps", False)),
+        "certified_min_degree": cert_meta,
     }
     if not scalar_fit["meets_eps"]:
         err = scalar_fit["max_abs_err"]
@@ -839,8 +866,11 @@ def _synthesize_offload_bundle(
             "backend": emit_backend,
             "fn_name": fn_name,
             "certified": True,
+            "degree_p": degree_p,
             "fma_count": int(estrin["fma_ops"]),
             "dep_depth": int(estrin["dep_depth"]),
+            "estrin_critical_path_cycles": estrin_crit_cycles,
+            "certified_min_degree": cert_meta,
             "sfu_count": int(estrin["sfu_ops"]),
             "max_abs_err": float(estrin["max_abs_err"]),
             "target_max_abs_err": float(tol),
@@ -1124,6 +1154,82 @@ def plan_microkernel_squeeze(
                     units_after = {**units, "sfu": sfu_us_offload, "fma": fma_us_offload}
                     dominant_after = max(units_after, key=units_after.__getitem__)
 
+                    # Machine-checked Wave-2 tight microkernel bounds (MicrokernelMinimaxSFU.lean & KTierHierarchyBounds.lean)
+                    saved_per_elem = saved_fwd + (saved_bwd if training else 0.0)
+                    s_off_total = active_elems * saved_per_elem
+                    estrin_crit_cyc = (
+                        float(offload["estrin_critical_path_cycles"])
+                        if offload_applied and offload is not None
+                        else 0.0
+                    )
+                    cont_offload: dict[str, Any] | None = None
+                    cliff_info: dict[str, Any] | None = None
+                    if offload_applied and offload is not None and s_off_total > 0.0 and offload_fma_cost > 0.0:
+                        d_ratio = (offload_fma_cost * (2.0 if training else 1.0)) / saved_per_elem
+                        s_fixed_ops = max(0.0, sfu_ops_base - s_off_total)
+                        r_sfu_us = max(sfu_rate * 1e-6, 1e-12)
+                        r_fma_us = max(fma_rate * 1e-6, 1e-12)
+                        r_iss_us = r_fma_us + r_sfu_us
+                        base_mk_params = {
+                            "t_tc": mma_us,
+                            "t_hbm": hbm_us,
+                            "s_fixed": s_fixed_ops,
+                            "s_off": s_off_total,
+                            "f_0": fma_ops_base,
+                            "i_0": sfu_ops_base + fma_ops_base,
+                            "r_sfu": r_sfu_us,
+                            "r_fma": r_fma_us,
+                            "r_issue": r_iss_us,
+                            "d_fma": d_ratio,
+                            "c_issue": max(0.0, d_ratio - 1.0),
+                        }
+                        cont_offload = microkernel_optimal_offload(**base_mk_params)
+                        estrin_depth_i = max(1, int(offload.get("dep_depth", 1)))
+                        est_regs_offload = min(cap.max_regs_per_thread_hw, est_regs + 4 * estrin_depth_i)
+                        regs_per_sm_32b = (
+                            int(round(float(cap.max_regfile_kb) * 256.0))
+                            if cap.max_regfile_kb is not None and cap.max_regfile_kb > 0.0
+                            else max(int(cap.max_regs_per_cta_hw), 65536)
+                        )
+                        reg_gran = max(1, int(cap.reg_alloc_granularity_per_warp))
+                        warps_base = arch_resident_warps(
+                            regs_per_sm_32b, max(1, cap.warp_size), reg_gran, cap.max_warps_per_sm, max(1, est_regs)
+                        )
+                        warps_offload = arch_resident_warps(
+                            regs_per_sm_32b, max(1, cap.warp_size), reg_gran, cap.max_warps_per_sm, max(1, est_regs_offload)
+                        )
+                        cliff_hbm_scale = 1.0
+                        if cap.occupancy_model_supported and est_regs_offload > est_regs:
+                            occ_off = compute_sm_occupancy(
+                                regs_per_thread=est_regs_offload,
+                                threads_per_cta=threads,
+                                smem_bytes_per_cta=smem_b,
+                                device=ir,
+                            )
+                            off_ctas = int(occ_off.get("resident_ctas_per_sm") or 0)
+                            if off_ctas <= 0:
+                                cliff_hbm_scale = float(active_ctas + 1)
+                            elif off_ctas < active_ctas:
+                                cliff_hbm_scale = float(active_ctas) / float(off_ctas)
+                        elif warps_offload < warps_base:
+                            cliff_hbm_scale = float(warps_base) / float(max(1, warps_offload))
+                        cliff_mk_params = {**base_mk_params, "t_hbm": hbm_us * cliff_hbm_scale}
+                        cliff_info = occupancy_cliff_veto(
+                            base_params=base_mk_params, cliff_params=cliff_mk_params
+                        )
+                        cliff_info["base_regs_per_thread"] = est_regs
+                        cliff_info["offload_regs_per_thread"] = est_regs_offload
+                        cliff_info["base_resident_warps"] = warps_base
+                        cliff_info["offload_resident_warps"] = warps_offload
+                        cliff_info["cliff_hbm_scale"] = round(cliff_hbm_scale, 4)
+
+                    ll_bw = littles_law_effective_bw(
+                        q_bytes=hbm_bytes,
+                        latency_s=max(1.0, float(cap.est_dram_latency_ns)) * 1e-9,
+                        inflight_cap_bytes=max(1.0, float(sm_count * smem_b * active_ctas)),
+                        peak_bw_bps=bw_bytes_s,
+                    )
+
                     cand: dict[str, Any] = {
                         "BM": bm,
                         "BN": bn,
@@ -1147,6 +1253,45 @@ def plan_microkernel_squeeze(
                         "unit_us_after_offload": {k: round(v, 2) for k, v in units_after.items()},
                         "dominant_unit": dominant_base,
                         "dominant_unit_after_offload": dominant_after,
+                        "estrin_critical_path_cycles": estrin_crit_cyc,
+                        "continuous_sfu_offload": (
+                            {
+                                "rho_star": round(float(cont_offload["rho_star"]), 4),
+                                "makespan_0_us": round(float(cont_offload["makespan_0"]), 2),
+                                "makespan_1_us": round(float(cont_offload["makespan_1"]), 2),
+                                "makespan_star_us": round(float(cont_offload["makespan_star"]), 2),
+                                "is_zero_gain": bool(cont_offload["is_zero_gain"]),
+                                "beats_both_binary": bool(cont_offload["beats_both_binary"]),
+                                "speedup_vs_no_offload": round(float(cont_offload["speedup_vs_no_offload"]), 3),
+                                "speedup_vs_binary_best": round(float(cont_offload["speedup_vs_binary_best"]), 3),
+                            }
+                            if cont_offload is not None
+                            else None
+                        ),
+                        "occupancy_cliff_veto": (
+                            {
+                                "cliff_vetoed": bool(cliff_info["cliff_vetoed"]),
+                                "coupled_rho_star": round(float(cliff_info["coupled_rho_star"]), 4),
+                                "coupled_makespan_us": round(float(cliff_info["coupled_makespan_star"]), 2),
+                                "base_regs_per_thread": int(cliff_info["base_regs_per_thread"]),
+                                "offload_regs_per_thread": int(cliff_info["offload_regs_per_thread"]),
+                                "base_resident_warps": int(cliff_info["base_resident_warps"]),
+                                "offload_resident_warps": int(cliff_info["offload_resident_warps"]),
+                                "cliff_hbm_scale": float(cliff_info["cliff_hbm_scale"]),
+                                "false_speedup_eliminated_ratio": round(
+                                    float(cliff_info["false_speedup_eliminated_ratio"]), 3
+                                ),
+                            }
+                            if cliff_info is not None
+                            else None
+                        ),
+                        "littles_law_bw_bound": {
+                            "effective_bw_ceiling_gbs": round(ll_bw["effective_bw_ceiling_bps"] / 1e9, 2),
+                            "bdp_bytes": round(ll_bw["bdp_bytes"], 1),
+                            "bdp_starved": bool(ll_bw["bdp_starved"]),
+                            "coupled_makespan_us": round(ll_bw["coupled_makespan_seconds"] * 1e6, 2),
+                            "lift_vs_peak_bw": round(ll_bw["lift_vs_peak_bw"], 3),
+                        },
                     }
                     if gemm_bk is not None:
                         cand["BK"] = gemm_bk
@@ -1261,6 +1406,15 @@ def plan_microkernel_squeeze(
         "sfu_offload_note": offload_note,
         "sfu_scalar_fit": scalar_fit,
         "sfu_offload": offload,
+        "tight_bounds_summary": {
+            "continuous_sfu_offload": best["continuous_sfu_offload"] if best else None,
+            "occupancy_cliff_veto": best["occupancy_cliff_veto"] if best else None,
+            "estrin_critical_path_cycles": best["estrin_critical_path_cycles"] if best else 0.0,
+            "littles_law_bw_bound": best["littles_law_bw_bound"] if best else None,
+            "certified_min_degree": (
+                scalar_fit.get("certified_min_degree") if isinstance(scalar_fit, dict) else None
+            ),
+        },
         "tool_vs_agent_handoff": {
             "skill_topic": "proofline skill microkernel",
             "proofline_deterministic_scope": [

@@ -28,10 +28,106 @@ stacks(double count, std::span<const Stack> candidates) {
         if (!(c.efficiency > 0))
             throw std::invalid_argument("Backend efficiency must be positive");
         const double body = c.ideal / c.efficiency;
-        const double overlap = c.overlap_fraction * std::min(c.dispatch, body) * (count - 1);
+        const double frac = std::clamp(c.overlap_fraction, 0.0, 1.0);
+        const double overlap = frac * std::min(c.dispatch, body) * std::max(0.0, count - 1.0);
         result.push_back(
             {body, c.dispatch * count - overlap, count * (c.dispatch + body) - overlap, overlap}
         );
+    }
+    return result;
+}
+
+double
+serial_chain_max_plus_lb(double dispatch_us, std::span<const double> durations_us) noexcept {
+    const std::size_t k = durations_us.size();
+    if (k == 0)
+        return 0.0;
+    const double alpha = std::max(0.0, dispatch_us);
+    double suffix = 0.0;
+    double best = 0.0;
+    for (std::size_t idx = k; idx > 0; --idx) {
+        const std::size_t j = idx - 1;
+        suffix += std::max(0.0, durations_us[j]);
+        best = std::max(best, static_cast<double>(j + 1) * alpha + suffix);
+    }
+    return best;
+}
+
+double
+launch_dag_lb(
+    double dispatch_us,
+    std::span<const double> durations_us,
+    double crit_path_us,
+    std::size_t num_graphs,
+    double graph_dispatch_us,
+    double hw_node_us
+) noexcept {
+    const std::size_t k = durations_us.size();
+    if (k == 0)
+        return 0.0;
+    const double alpha = std::max(0.0, dispatch_us);
+    double min_dur = std::numeric_limits<double>::infinity();
+    double sum_dur = 0.0;
+    for (const double d : durations_us) {
+        const double v = std::max(0.0, d);
+        min_dur = std::min(min_dur, v);
+        sum_dur += v;
+    }
+    const double cp = crit_path_us >= 0.0 ? crit_path_us : sum_dur;
+    if (num_graphs == 0) {
+        // Eager host-queue + DAG critical-path floor:
+        //   max(K * alpha + min_dur, alpha + cp, serial_chain_max_plus if crit_path < 0).
+        double floor_val = std::max(static_cast<double>(k) * alpha + min_dur, alpha + cp);
+        if (crit_path_us < 0.0) {
+            floor_val = std::max(floor_val, serial_chain_max_plus_lb(alpha, durations_us));
+        }
+        return floor_val;
+    }
+    const double a_g = graph_dispatch_us > 0.0 ? graph_dispatch_us : alpha;
+    const double a_hw = std::max(0.0, hw_node_us);
+    const std::size_t g = std::min(k, num_graphs);
+    if (g == 1) {
+        // Single captured graph (`cuda_graph_launch_reduction_ceiling`):
+        // 1 host submission + (k - 1) device hardware node steps.
+        double floor_val = std::max(
+            a_g + cp,
+            a_g + static_cast<double>(k - 1) * a_hw + min_dur
+        );
+        if (crit_path_us < 0.0) {
+            double suffix = 0.0;
+            for (std::size_t idx = k; idx > 0; --idx) {
+                const std::size_t j = idx - 1;
+                suffix += std::max(0.0, durations_us[j]);
+                floor_val = std::max(floor_val, a_g + static_cast<double>(j) * a_hw + suffix);
+            }
+        }
+        return floor_val;
+    }
+    // Multi-graph submission (`cuda_graph_multi_submission_ceiling`):
+    // Host submissions overlap earlier graph hardware dispatch -> do NOT add (k - g) * a_hw!
+    double floor_val = std::max(a_g + cp, static_cast<double>(g) * a_g + min_dur);
+    if (crit_path_us < 0.0) {
+        floor_val = std::max(floor_val, a_g + sum_dur);
+    }
+    return floor_val;
+}
+
+std::vector<Timing>
+stacks_lower_bound(double count, std::span<const Stack> candidates) {
+    std::vector<Timing> result;
+    result.reserve(candidates.size());
+    const double k = std::max(0.0, count);
+    for (const auto& c : candidates) {
+        if (!(c.efficiency > 0))
+            throw std::invalid_argument("Backend efficiency must be positive");
+        const double body = c.ideal / c.efficiency;
+        const double alpha = std::max(0.0, c.dispatch);
+        // Exact homogeneous 2-stage tandem-queue floor (`homogeneous_serial_chain_floor`):
+        // wall = max(k * alpha + body, alpha + k * body) for k >= 1.
+        const double wall = k <= 0.0 ? 0.0 : std::max(k * alpha + body, alpha + k * body);
+        const double overlap = std::max(0.0, k * (alpha + body) - wall);
+        const double overhead = std::max(0.0, k * alpha - overlap);
+        result.push_back({body, overhead, wall, overlap});
     }
     return result;
 }

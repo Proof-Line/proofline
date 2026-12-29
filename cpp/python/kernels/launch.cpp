@@ -62,6 +62,44 @@ bind_launch(py::module_& m) {
         },
         Unlocked{}
     );
+    m.def(
+        "stack_lower_bounds",
+        [](double count, const std::vector<std::array<double, 4>>& rows) {
+            std::vector<std::tuple<double, double, double>> out;
+            out.reserve(rows.size());
+            for (const Timing& timing : stacks_lower_bound(count, decode<Stack>(rows)))
+                out.emplace_back(timing.body, timing.overlap, timing.wall);
+            return out;
+        },
+        Unlocked{}
+    );
+    m.def(
+        "serial_chain_max_plus_lb",
+        [](double dispatch_us, const std::vector<double>& durations_us) {
+            return serial_chain_max_plus_lb(dispatch_us, durations_us);
+        },
+        py::arg("dispatch_us"),
+        py::arg("durations_us")
+    );
+    m.def(
+        "launch_dag_lb",
+        [](double dispatch_us,
+           const std::vector<double>& durations_us,
+           double crit_path_us,
+           std::size_t num_graphs,
+           double graph_dispatch_us,
+           double hw_node_us) {
+            return launch_dag_lb(
+                dispatch_us, durations_us, crit_path_us, num_graphs, graph_dispatch_us, hw_node_us
+            );
+        },
+        py::arg("dispatch_us"),
+        py::arg("durations_us"),
+        py::arg("crit_path_us") = -1.0,
+        py::arg("num_graphs") = std::size_t{0},
+        py::arg("graph_dispatch_us") = 0.0,
+        py::arg("hw_node_us") = 0.0
+    );
     m.def("predict", [](const Factors& factors, const Factors& features) {
         return predict(factors, {features[0], features[1], features[2], features[3], 0.0});
     });

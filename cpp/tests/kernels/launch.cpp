@@ -31,4 +31,24 @@ main() {
         throw std::runtime_error("Independent observations must calibrate exactly");
     if (std::abs(predict(model.factors, {1, 2, 1, 2, 0}) - 20) > 1e-8)
         throw std::runtime_error("Incorrect calibrated prediction");
+
+    // Track C: 2-stage tandem-queue max-plus launch lower bounds & multi-graph soundness.
+    const std::array<double, 3> front_heavy{20., 2., 2.};
+    if (std::abs(serial_chain_max_plus_lb(10., front_heavy) - 34.) > 1e-9)
+        throw std::runtime_error("Tandem queue must not overcount front-heavy chain");
+    const std::array<double, 3> mid_heavy{2., 20., 2.};
+    if (std::abs(serial_chain_max_plus_lb(10., mid_heavy) - 42.) > 1e-9)
+        throw std::runtime_error("Tandem queue failed to tighten mid-heavy chain");
+
+    const std::array<double, 4> four_tiny{1., 1., 1., 1.};
+    if (std::abs(launch_dag_lb(10., four_tiny, -1., 1, 10., 5.) - 26.) > 1e-9)
+        throw std::runtime_error("Single-graph launch floor mismatch");
+    // Multi-graph (K=4, G=2): host submissions overlap earlier hardware dispatch (21 <= 27, never 31).
+    if (std::abs(launch_dag_lb(10., four_tiny, -1., 2, 10., 5.) - 21.) > 1e-9)
+        throw std::runtime_error("Multi-graph launch floor unsoundly summed (K-G)*a_hw");
+
+    const auto lb = stacks_lower_bound(4, {&stack, 1});
+    // body = 4 * (5 / 0.5) = 40; max-plus floor = max(4*2 + 10, 2 + 40) = 42 <= 45 (calibrated).
+    if (std::abs(lb.at(0).wall - 42.) > 1e-9 || lb.at(0).wall > stacks(4, {&stack, 1}).at(0).wall)
+        throw std::runtime_error("stacks_lower_bound violated tandem-queue floor");
 }

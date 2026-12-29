@@ -556,4 +556,57 @@ evaluate_packed(
     }
     return {pre_work, pre_time, decode_time, verify_time};
 }
+
+SpeculativeBounds
+speculative_decoding_bounds(
+    double alpha,
+    double t_verify_0,
+    double t_draft,
+    double c_verify_slope,
+    Count max_gamma
+) {
+    if (!(alpha >= 0.0 && alpha < 1.0 && std::isfinite(alpha)))
+        throw std::invalid_argument("speculative alpha must lie in [0, 1)");
+    if (!(t_verify_0 > 0.0 && std::isfinite(t_verify_0)
+          && t_draft > 0.0 && std::isfinite(t_draft)
+          && c_verify_slope >= 0.0 && std::isfinite(c_verify_slope)))
+        throw std::invalid_argument("speculative latency parameters must be finite and valid");
+    const double step = t_draft + c_verify_slope;
+    const bool impossible = alpha * t_verify_0 <= step;
+    const double univ_speedup = 1.0 / (1.0 - alpha);
+    const double univ_floor = (1.0 - alpha) * t_verify_0;
+    if (alpha == 0.0 || impossible) {
+        return SpeculativeBounds{
+            true,
+            0,
+            t_verify_0,
+            t_verify_0,
+            1.0,
+            univ_speedup,
+            univ_floor
+        };
+    }
+    const double ratio = t_verify_0 / step;
+    Count gamma_star = 0;
+    double geom_sum = 1.0;
+    double a_pow = alpha; // alpha^(gamma + 1)
+    while (gamma_star < max_gamma) {
+        const double phi = (geom_sum - static_cast<double>(gamma_star) * a_pow) / a_pow;
+        if (phi >= ratio)
+            break;
+        ++gamma_star;
+        geom_sum += a_pow;
+        a_pow *= alpha;
+    }
+    const double opt_lat = (t_verify_0 + step * static_cast<double>(gamma_star)) / geom_sum;
+    return SpeculativeBounds{
+        false,
+        gamma_star,
+        t_verify_0,
+        opt_lat,
+        t_verify_0 / opt_lat,
+        univ_speedup,
+        univ_floor
+    };
+}
 } // namespace proofline::inference

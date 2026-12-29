@@ -102,4 +102,28 @@ struct Placement {
 };
 
 [[nodiscard]] Placement place(const Footprint& model, const Cache& cache, const Tiers& tiers);
+
+// Machine-checked MoE active-expert, MMA tile-padding & tiered-offload lower bounds
+// (`MoECollectiveTightBounds.lean`: `capacity_factor_active_experts_bound`,
+// `cauchy_schwarz_active_experts`, `moe_tile_quantization_rows_bound`,
+// `upgraded_tiered_moe_offload_spill`).
+[[nodiscard]] Count active_experts_capacity_lb(
+    Count tokens,
+    Count top_k,
+    Count experts,
+    Count capacity
+) noexcept;
+
+[[nodiscard]] Count active_experts_cauchy_schwarz_lb(
+    Count tokens,
+    Count top_k,
+    Count experts,
+    double sum_sq_loads
+) noexcept;
+
+[[nodiscard]] Count
+padded_rows_tile_lb(Count tokens, Count top_k, Count active_experts, Count block_m) noexcept;
+
+[[nodiscard]] double
+tiered_moe_offload_spill_lb(Count e_min, Count e_gpu, double expert_bytes) noexcept;
 } // namespace proofline::routing

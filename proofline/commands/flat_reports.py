@@ -67,6 +67,57 @@ def _microarch(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -
     return u_out
 
 
+def _format_comparability_lines(cert: dict[str, Any]) -> list[str]:
+    """Render additive Track D BoundLadder / WallVector8 / Farkas / Dominance summary lines."""
+    lines: list[str] = []
+    details = cert.get("details") if isinstance(cert.get("details"), dict) else {}
+    tier = cert.get("bound_tier") or details.get("bound_tier")
+    ladder = cert.get("bound_ladder") or details.get("bound_ladder")
+    wall8 = cert.get("wall_vector_8") or details.get("wall_vector_8")
+    farkas = cert.get("farkas_sensitivity") or details.get("farkas_sensitivity")
+    dom = cert.get("dominance_cert") or details.get("dominance_cert")
+
+    if isinstance(ladder, dict):
+        u = str(ladder.get("unit", "us"))
+        status = "SOUND" if ladder.get("is_sound", True) else "FALSIFIED"
+        lines.append(
+            f"  [Ladder:{status}] uncond={ladder.get('uncond', 0.0):.3f}{u} "
+            f"<= alg={ladder.get('alg_family', 0.0):.3f}{u} "
+            f"<= sched={ladder.get('schedule_class', 0.0):.3f}{u} "
+            f"<= meas={ladder.get('measured', 0.0):.3f}{u} "
+            f"(eta={ladder.get('efficiency_sched', 0.0) * 100.0:.1f}%)"
+        )
+    elif tier:
+        lines.append(f"  [Tier] {tier}")
+
+    if isinstance(wall8, dict) and isinstance(wall8.get("walls"), dict):
+        w = wall8["walls"]
+        u = str(wall8.get("unit", "us"))
+        sp = wall8.get("max_single_wall_speedup")
+        sp_s = f"{sp:.2f}x" if isinstance(sp, (int, float)) else "inf"
+        lines.append(
+            f"  [Wall8] 1st={wall8.get('dominant_wall')}({wall8.get('wall_max', 0.0):.2f}{u}) "
+            f"2nd={wall8.get('second_wall')}({wall8.get('T_2nd', 0.0):.2f}{u}) "
+            f"max_1wall_gain={sp_s} | "
+            f"TC={w.get('TC', 0.0):.2f} FMA={w.get('FMA', 0.0):.2f} SFU={w.get('SFU', 0.0):.2f} "
+            f"HBM={w.get('HBM', 0.0):.2f} L2={w.get('L2_SMEM', 0.0):.2f} "
+            f"Comm={w.get('Comm', 0.0):.2f} Pipe={w.get('Pipe', 0.0):.2f} Launch={w.get('Launch', 0.0):.2f}"
+        )
+
+    if isinstance(farkas, dict):
+        phys = farkas.get("physical_sensitivities") or {}
+        active_phys = [f"{k}={v:.4g}" for k, v in phys.items() if v != 0]
+        if active_phys:
+            lines.append("  [Farkas] " + ", ".join(active_phys))
+
+    if isinstance(dom, dict):
+        lines.append(
+            f"  [Dominance] {dom.get('system_a')} vs {dom.get('system_b')}: "
+            f"{dom.get('verdict')} ({dom.get('reason', '')})"
+        )
+    return lines
+
+
 def _formal(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> Report:
     from proofline.graph import formal_prover
     from proofline.host.analysis import certificate_payload
@@ -89,6 +140,8 @@ def _formal(a: argparse.Namespace, models: dict[str, ComputeDAG], gpu: GPU) -> R
                         cert["unsat_core"],
                     )
                 )
+                for line in _format_comparability_lines(cert):
+                    print(line)
         if a.emit_lean:
             out_p = a.emit_lean if len(models) == 1 else f"{a.emit_lean}.{mname}.lean"
             lres = formal_prover.emit_lean4_certificate(

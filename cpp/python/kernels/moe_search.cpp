@@ -187,5 +187,13 @@ bind_moe_search(py::module_& m) {
         .def_readonly("best_by_strategy", &MoePlan::best_by_strategy)
         .def_property_readonly("attempted", &MoePlan::attempted);
     m.def("search", &solve);
+    m.def(
+        "moe_tile_quantized_rows_floor",
+        &moe_tile_quantized_rows_floor,
+        py::arg("total_assignments"),
+        py::arg("active_experts"),
+        py::arg("block_m"),
+        "Exact MMA grouped-GEMM tile-quantized row lower bound: max(total_assignments, active_experts * block_m)."
+    );
 }
 } // namespace proofline::bindings

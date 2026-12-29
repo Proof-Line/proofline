@@ -1,9 +1,10 @@
-"""Lower exact concurrent-resource bounds to Z3 and Lean, before display rounding."""
+"""Lower exact concurrent-resource bounds to Z3 (`z3.Q` + Farkas) and Lean, before display rounding."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from fractions import Fraction
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import saturation, training
@@ -16,6 +17,15 @@ from proofline.fleet.packing import (
 from proofline.fleet.packing import format_bound as _format_concurrent
 from proofline.fleet.packing import spill_bw_gbs as _spill_bw_gbs
 from proofline.fleet.training_policy import bind_plan_target
+from proofline.graph.comparability import (
+    BoundLadder,
+    BoundTier,
+    LinearRow,
+    MakespanLP,
+    WallVector8,
+    solve_makespan_lp_z3,
+)
+from proofline.graph.l1_contracts import ceil_int, floor_int
 from proofline.graph.lean_utils import safe_lean_ident as _safe_id
 from proofline.graph.lean_utils import write_and_verify_lean
 from proofline.hardware.constraints import ConstraintIR
@@ -23,6 +33,10 @@ from proofline.hardware.devices import GPU
 
 if TYPE_CHECKING:
     from proofline.fleet.system import SystemIR
+
+_PS_PER_S: int = 10**12
+_PS_PER_US: int = 10**6
+_SFU_EMU_FP32_COST: int = 7  # Conservative Estrin FP32 FMA cost when SFU emulation enabled
 
 
 @bind_plan_target("analysis")
@@ -32,10 +46,20 @@ def prove_concurrent_makespan_z3(
     *,
     mode: str | None = None,
     vram_reserve_gib: float | None = None,
-    eps_rel: float = 1e-7,
+    eps_rel: float = 0.0,
+    allow_sfu_emulation: bool = False,
+    target_us: float | None = None,
 ) -> dict[str, Any]:
-    """Formally certify via Z3 SMT that under 5-unit hardware conservation + Pigeonhole VRAM spill,
-    no concurrent schedule of `workloads` can finish faster than `T_concurrent_floor_us`.
+    """Formally certify via exact-rational `z3.Q` SMT + Farkas dual LP that under
+    simultaneous multi-unit hardware conservation (independent HBM & L2 memory ports,
+    TC, ALU, SFU, PCIe/VRAM pigeonhole spill, critical path, and launch queue), no
+    concurrent schedule of `workloads` can finish faster than the certified floor.
+
+    Fixes:
+      - Eliminates unsound HBM+L2 serialization (models simultaneous `max(Q_hbm/B_hbm, Q_l2/B_l2)`
+        matching `KTierHierarchyBounds.ktier_makespan`).
+      - Eliminates float-string truncation and relative-epsilon slack in favor of
+        exact directional integer `z3.Q` arithmetic and zero-slack primal-dual Farkas parity.
     """
     import z3
 
@@ -45,38 +69,31 @@ def prove_concurrent_makespan_z3(
     plan: saturation.CoSchedule = plan_workloads(workloads, device, mode, vram_reserve_gib)
     bound: training.Bound = plan.bound
     rep: dict[str, Any] = _format_concurrent(plan, workloads, device, mode, vram_reserve_gib)
-    t_floor_us: float = max(bound.ceilings) * 1e6
     l2_thrash: bool = bound.evicted
     same_name_fwd: bool = plan.shared_weights
 
-    f_tc_us = float(device.peak_flops("bf16")) / 1e6
-    f_alu_us = float(device.peak_flops("fp32")) / 1e6
-    f_sfu_us = float(device.sfu_flops()) / 1e6
-    bw_hbm_us = float(device.BW) / 1e6
-    bw_l2_us = max(bw_hbm_us, (float(getattr(device, "l2_bw_gbs", 0.0) or 0.0) * 1e9) / 1e6)
-    bw_pcie_us = max(1e3, _spill_bw_gbs(device) * 1e3)
-    spill_b = bound.spill
+    # Exact directional integer rates [units / s] (ceiling) and demands [units] (floor)
+    f_tc_s: int = ceil_int(float(device.peak_flops("bf16")))
+    f_alu_s: int = ceil_int(float(device.peak_flops("fp32")))
+    f_sfu_s: int = ceil_int(float(device.sfu_flops()))
+    bw_hbm_s: int = ceil_int(float(device.BW))
+    l2_bw_raw: float = float(getattr(device, "l2_bw_gbs", 0.0) or 0.0) * 1e9
+    bw_l2_s: int = ceil_int(max(float(device.BW), l2_bw_raw))
+    bw_pcie_s: int = ceil_int(max(1e9, _spill_bw_gbs(device) * 1e9))
+    tau_launch_ps: int = floor_int(float(getattr(device, "tau_graph", 0.0) or 0.0) * _PS_PER_S)
 
-    solver = z3.Solver()
-    solver.set(unsat_core=True)
-    T_conc = z3.Real("T_conc_us")
-    solver.assert_and_track(T_conc >= 0, "non_negative_makespan")
+    w_tc_tot: int = 0
+    w_alu_tot: int = 0
+    w_sfu_tot: int = 0
+    q_hbm_tot: int = 0
+    q_l2_tot: int = 0
+    q_pcie_tot: int = floor_int(float(bound.spill))
+    crit_max_ps: int = 0
+    launch_count_tot: int = 0
 
-    tc_vars, alu_vars, sfu_vars, hbm_vars, l2_vars, pcie_vars = [], [], [], [], [], []
     for p, w in enumerate(workloads):
-        s_p = z3.Real(f"start_job_{p}")
-        e_p = z3.Real(f"end_job_{p}")
-        solver.assert_and_track(s_p >= 0, f"job_{p}_start_ge0")
-        solver.assert_and_track(e_p <= T_conc, f"job_{p}_end_le_T")
-        crit_us = bound.ceilings[0] * 1e6 if same_name_fwd else float(w.T_crit_solo_s) * 1e6
-        solver.assert_and_track(e_p - s_p >= z3.RealVal(f"{crit_us:.10g}"), f"job_{p}_critical_path")
-
-        wtc = z3.Real(f"wtc_{p}")
-        walu = z3.Real(f"walu_{p}")
-        wsfu = z3.Real(f"wsfu_{p}")
-        qhbm = z3.Real(f"qhbm_{p}")
-        ql2 = z3.Real(f"ql2_{p}")
-        qpcie = z3.Real(f"qpcie_{p}")
+        crit_s = float(bound.ceilings[0]) if same_name_fwd else float(w.T_crit_solo_s)
+        crit_max_ps = max(crit_max_ps, floor_int(crit_s * _PS_PER_S))
 
         q_cold = float(w.Q_hbm_cold_bytes)
         if same_name_fwd and p > 0:
@@ -84,61 +101,177 @@ def prove_concurrent_makespan_z3(
         req_hbm = q_cold + (float(w.Q_l2_reused_bytes) if l2_thrash else 0.0)
         req_l2 = 0.0 if l2_thrash else float(w.Q_l2_reused_bytes)
 
-        solver.assert_and_track(wtc >= z3.RealVal(f"{tensor_demand(w, device):.10g}"), f"job_{p}_tc_work")
-        solver.assert_and_track(walu >= z3.RealVal(f"{float(w.W_alu_flops):.10g}"), f"job_{p}_alu_work")
-        solver.assert_and_track(wsfu >= z3.RealVal(f"{float(w.W_sfu_flops):.10g}"), f"job_{p}_sfu_work")
-        solver.assert_and_track(qhbm >= z3.RealVal(f"{req_hbm:.10g}"), f"job_{p}_hbm_bytes")
-        solver.assert_and_track(ql2 >= z3.RealVal(f"{req_l2:.10g}"), f"job_{p}_l2_bytes")
-        solver.assert_and_track(qpcie >= z3.RealVal(f"{float(w.Q_pcie_bytes):.10g}"), f"job_{p}_pcie_bytes")
+        w_tc_tot += floor_int(tensor_demand(w, device))
+        w_alu_tot += floor_int(float(w.W_alu_flops))
+        w_sfu_tot += floor_int(float(w.W_sfu_flops))
+        q_hbm_tot += floor_int(req_hbm)
+        q_l2_tot += floor_int(req_l2)
+        q_pcie_tot += floor_int(float(w.Q_pcie_bytes))
+        launch_count_tot += max(0, int(getattr(w, "n_kernels", 0) or 0))
 
-        tc_vars.append(wtc)
-        alu_vars.append(walu)
-        sfu_vars.append(wsfu)
-        hbm_vars.append(qhbm)
-        l2_vars.append(ql2)
-        pcie_vars.append(qpcie)
+    # Build canonical zero-slack MakespanLP in exact picoseconds
+    t_tc_ps = Fraction(w_tc_tot * _PS_PER_S, f_tc_s)
+    t_alu_base_ps = Fraction(w_alu_tot * _PS_PER_S, f_alu_s)
+    t_sfu_strict_ps = Fraction(w_sfu_tot * _PS_PER_S, f_sfu_s)
+    t_hbm_ps = Fraction(q_hbm_tot * _PS_PER_S, bw_hbm_s)
+    t_l2_ps = Fraction(q_l2_tot * _PS_PER_S, bw_l2_s)
+    t_pcie_ps = Fraction(q_pcie_tot * _PS_PER_S, bw_pcie_s)
+    t_crit_ps = Fraction(crit_max_ps, 1)
+    t_launch_ps = Fraction(launch_count_tot * tau_launch_ps, 1) if launch_count_tot > 0 else Fraction(0)
 
-    solver.assert_and_track(
-        z3.Sum(tc_vars) <= z3.RealVal(f"{f_tc_us:.10g}") * T_conc, "shared_tensor_core_ceiling"
-    )
-    solver.assert_and_track(
-        z3.Sum(alu_vars) <= z3.RealVal(f"{f_alu_us:.10g}") * T_conc, "shared_fp32_alu_ceiling"
-    )
-    solver.assert_and_track(z3.Sum(sfu_vars) <= z3.RealVal(f"{f_sfu_us:.10g}") * T_conc, "shared_sfu_ceiling")
-    solver.assert_and_track(
-        z3.Sum(hbm_vars) / z3.RealVal(f"{bw_hbm_us:.10g}") + z3.Sum(l2_vars) / z3.RealVal(f"{bw_l2_us:.10g}")
-        <= T_conc,
-        "shared_hbm_and_l2_bandwidth_ceiling",
-    )
-    solver.assert_and_track(
-        z3.RealVal(f"{spill_b:.10g}") + z3.Sum(pcie_vars) <= z3.RealVal(f"{bw_pcie_us:.10g}") * T_conc,
-        "shared_pcie_and_vram_pigeonhole_spill_ceiling",
-    )
-
-    solver.push()
-    if t_floor_us > 0.0:
-        solver.assert_and_track(
-            T_conc < z3.RealVal(f"{t_floor_us * (1.0 - eps_rel):.10g}"), "claim_beating_concurrent_floor"
+    if allow_sfu_emulation and w_sfu_tot > 0:
+        # Variable `y_sfu_hw in [0, w_sfu_tot]`: SFU ops executed on HW SFU;
+        # remainder `(w_sfu_tot - y_sfu_hw)` emulated on FP32 ALU at cost `_SFU_EMU_FP32_COST`.
+        # Exact analytical optimum of max(y/R_sfu, (W_alu + c*(N - y))/R_alu):
+        c_emu = Fraction(_SFU_EMU_FP32_COST)
+        y_cross = (
+            Fraction(w_alu_tot) + c_emu * Fraction(w_sfu_tot)
+        ) / (Fraction(f_alu_s, f_sfu_s) + c_emu)
+        y_opt = min(Fraction(w_sfu_tot), max(Fraction(0), y_cross))
+        t_sfu_eff_ps = y_opt * Fraction(_PS_PER_S, f_sfu_s)
+        t_alu_eff_ps = (
+            Fraction(w_alu_tot) + c_emu * (Fraction(w_sfu_tot) - y_opt)
+        ) * Fraction(_PS_PER_S, f_alu_s)
+        t_closed_ps = max(
+            t_tc_ps, t_alu_eff_ps, t_sfu_eff_ps, t_hbm_ps, t_l2_ps, t_pcie_ps, t_crit_ps, t_launch_ps
         )
-        ref_res = solver.check()
-        core = [str(x) for x in solver.unsat_core()] if ref_res == z3.unsat else []
+        lp = MakespanLP(
+            var_names=("sfu_hw_ops",),
+            rows=(
+                LinearRow("shared_tensor_core_ceiling", Fraction(1), (Fraction(0),), t_tc_ps),
+                LinearRow(
+                    "shared_fp32_alu_sfu_farkas_ceiling",
+                    Fraction(f_alu_s, _PS_PER_S),
+                    (c_emu,),
+                    Fraction(w_alu_tot) + c_emu * Fraction(w_sfu_tot),
+                ),
+                LinearRow(
+                    "shared_sfu_hw_ceiling",
+                    Fraction(f_sfu_s, _PS_PER_S),
+                    (Fraction(-1),),
+                    Fraction(0),
+                ),
+                LinearRow("sfu_hw_le_total", Fraction(0), (Fraction(-1),), Fraction(-w_sfu_tot)),
+                LinearRow("shared_hbm_bandwidth_ceiling", Fraction(1), (Fraction(0),), t_hbm_ps),
+                LinearRow("shared_l2_bandwidth_ceiling", Fraction(1), (Fraction(0),), t_l2_ps),
+                LinearRow("shared_pcie_and_vram_spill_ceiling", Fraction(1), (Fraction(0),), t_pcie_ps),
+                LinearRow("solo_critical_path_ceiling", Fraction(1), (Fraction(0),), t_crit_ps),
+                LinearRow("host_launch_queue_ceiling", Fraction(1), (Fraction(0),), t_launch_ps),
+            ),
+        )
     else:
-        ref_res = z3.unsat
-        core = ["zero_workload"]
-    solver.pop()
+        t_sfu_eff_ps = t_sfu_strict_ps
+        t_alu_eff_ps = t_alu_base_ps
+        t_closed_ps = max(
+            t_tc_ps, t_alu_eff_ps, t_sfu_eff_ps, t_hbm_ps, t_l2_ps, t_pcie_ps, t_crit_ps, t_launch_ps
+        )
+        lp = MakespanLP(
+            var_names=(),
+            rows=(
+                LinearRow("shared_tensor_core_ceiling", Fraction(1), (), t_tc_ps),
+                LinearRow("shared_fp32_alu_ceiling", Fraction(1), (), t_alu_eff_ps),
+                LinearRow("shared_sfu_ceiling", Fraction(1), (), t_sfu_eff_ps),
+                LinearRow("shared_hbm_bandwidth_ceiling", Fraction(1), (), t_hbm_ps),
+                LinearRow("shared_l2_bandwidth_ceiling", Fraction(1), (), t_l2_ps),
+                LinearRow("shared_pcie_and_vram_spill_ceiling", Fraction(1), (), t_pcie_ps),
+                LinearRow("solo_critical_path_ceiling", Fraction(1), (), t_crit_ps),
+                LinearRow("host_launch_queue_ceiling", Fraction(1), (), t_launch_ps),
+            ),
+        )
 
-    solver.push()
-    solver.assert_and_track(
-        T_conc <= z3.RealVal(f"{t_floor_us * (1.0 + 1e-5) + 1e-6:.10g}"), "tight_concurrent_witness"
+    farkas = solve_makespan_lp_z3(
+        lp,
+        T_closed_form=t_closed_ps,
+        rate_walls={
+            "shared_tensor_core_ceiling": (Fraction(w_tc_tot * _PS_PER_S), Fraction(f_tc_s)),
+            "shared_hbm_bandwidth_ceiling": (Fraction(q_hbm_tot * _PS_PER_S), Fraction(bw_hbm_s)),
+            "shared_l2_bandwidth_ceiling": (Fraction(q_l2_tot * _PS_PER_S), Fraction(bw_l2_s)),
+            "shared_pcie_and_vram_spill_ceiling": (Fraction(q_pcie_tot * _PS_PER_S), Fraction(bw_pcie_s)),
+        },
     )
-    sat_res = solver.check()
-    solver.pop()
+
+    t_star_ps: Fraction = farkas.T_z3_exact
+    # Optional explicit target or eps_rel refutation check (default eps_rel=0.0 -> zero slack!)
+    if target_us is not None or eps_rel > 0.0:
+        if target_us is not None:
+            ref_ps = Fraction(float(target_us)).limit_denominator(10**12) * _PS_PER_US
+        else:
+            ref_ps = t_star_ps * Fraction(max(0.0, 1.0 - float(eps_rel))).limit_denominator(10**12)
+        ref_solver = z3.Solver()
+        ref_solver.set(unsat_core=True)
+        T_r = z3.Real("T_conc_ps")
+        xr = [z3.Real(f"x_{i}") for i in range(len(lp.var_names))]
+        ref_solver.assert_and_track(T_r >= 0, "non_negative_makespan")
+        for i, xv in enumerate(xr):
+            ref_solver.assert_and_track(xv >= 0, f"non_neg_{lp.var_names[i]}")
+        for row in lp.rows:
+            lhs = z3.Q(row.a.numerator, row.a.denominator) * T_r
+            terms = [z3.Q(bi.numerator, bi.denominator) * xv for bi, xv in zip(row.b, xr) if bi != 0]
+            if terms:
+                lhs = lhs + z3.Sum(terms)
+            ref_solver.assert_and_track(lhs >= z3.Q(row.c.numerator, row.c.denominator), row.name)
+        ref_solver.assert_and_track(
+            T_r < z3.Q(ref_ps.numerator, ref_ps.denominator), "claim_beating_concurrent_floor"
+        )
+        ref_res = ref_solver.check()
+        ref_unsat = ref_res == z3.unsat
+        core = [str(x) for x in ref_solver.unsat_core()] if ref_unsat else []
+        wit_solver = z3.Solver()
+        T_w = z3.Real("T_conc_wit_ps")
+        xw = [z3.Real(f"xw_{i}") for i in range(len(lp.var_names))]
+        wit_solver.add(T_w == z3.Q(ref_ps.numerator, ref_ps.denominator))
+        for xv in xw:
+            wit_solver.add(xv >= 0)
+        for row in lp.rows:
+            lhs = z3.Q(row.a.numerator, row.a.denominator) * T_w
+            terms = [z3.Q(bi.numerator, bi.denominator) * xv for bi, xv in zip(row.b, xw) if bi != 0]
+            if terms:
+                lhs = lhs + z3.Sum(terms)
+            wit_solver.add(lhs >= z3.Q(row.c.numerator, row.c.denominator))
+        wit_sat = wit_solver.check() == z3.sat
+    else:
+        ref_unsat = farkas.z3_refutation_unsat
+        wit_sat = farkas.z3_tight_witness_sat
+        core = list(farkas.unsat_core)
+
+    wall8 = WallVector8(
+        tc=t_tc_ps / _PS_PER_US,
+        fma=t_alu_eff_ps / _PS_PER_US,
+        sfu=t_sfu_eff_ps / _PS_PER_US,
+        hbm=t_hbm_ps / _PS_PER_US,
+        l2_smem=t_l2_ps / _PS_PER_US,
+        comm=t_pcie_ps / _PS_PER_US,
+        pipe=Fraction(0),
+        launch=max(t_crit_ps, t_launch_ps) / _PS_PER_US,
+        unit="us",
+    )
+
+    t_floor_exact_us = t_star_ps / _PS_PER_US
+    t_serial_us = Fraction(float(rep.get("T_serial_queue_us", float(t_floor_exact_us)))).limit_denominator(10**9)
+    t_uncond_us = max(Fraction(1, 10**6), min(t_floor_exact_us, wall8.wall_max()))
+    t_alg_sched_us = max(t_uncond_us, t_floor_exact_us)
+    t_meas_ref = max(t_alg_sched_us, t_serial_us)
+    ladder = BoundLadder(
+        t_uncond=t_uncond_us,
+        t_alg=t_alg_sched_us,
+        t_sched=t_alg_sched_us,
+        t_meas=t_meas_ref,
+        unit="us",
+        label=f"concurrent_{device.name}_{len(workloads)}jobs",
+    )
 
     return {
         **rep,
-        "z3_refutation_unsat": ref_res == z3.unsat,
-        "z3_tight_witness_sat": sat_res == z3.sat,
-        "proven": bool(ref_res == z3.unsat and sat_res == z3.sat),
+        "T_concurrent_floor_us": float(t_floor_exact_us),
+        "T_floor_exact_rat": (t_star_ps.numerator, t_star_ps.denominator),
+        "bound_tier": BoundTier.SCHEDULE_CLASS.name,
+        "wall_vector_8": wall8.to_dict(),
+        "farkas_sensitivity": farkas.to_dict(),
+        "bound_ladder": ladder.to_dict(),
+        "hbm_l2_concurrent_ports": True,
+        "z3_refutation_unsat": bool(ref_unsat),
+        "z3_tight_witness_sat": bool(wit_sat),
+        "proven": bool(ref_unsat and wit_sat and farkas.zero_duality_gap and farkas.complementary_slackness_exact),
         "unsat_core": core,
     }
 

@@ -47,7 +47,9 @@ contraction_attributes(const graph::Contraction& contraction) {
             "q_carries_grad"_a = a->g_q,
             "k_carries_grad"_a = a->g_k,
             "v_carries_grad"_a = a->g_v,
-            "allow_saved_p"_a = a->allow_saved_p
+            "allow_saved_p"_a = a->allow_saved_p,
+            "mla_shared_kv"_a = a->mla_shared_kv,
+            "allow_p_mat"_a = a->allow_p_mat
         );
     return {};
 }

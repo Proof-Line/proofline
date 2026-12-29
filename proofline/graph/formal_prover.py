@@ -386,97 +386,288 @@ def _tier_hk_bytes(
     persistent_internal: bool = False,
     layout: StorageLayout | None = None,
 ) -> int:
-    """Theorem 5.1 multi-operator superadditive Hong-Kung / SDPA I/O lower bound [bytes] on `iface`."""
+    """Tightened Track A multi-operator Hong-Kung / mixed-precision SDPA I/O lower bound [bytes].
+
+    Upgrades over v3.0.0:
+      - GEMM: uses Track A `gemm_cold_zero_loss_io` (eliminating `L=M+S` soundness bug and
+        parallel `-P*S` dead zone) and `gemm_unmaterialized_io` for fused epilogues.
+      - SDPA: uses Track A weighted `mixed_precision_online_sdpa_io` / `sdpa_unified_spill_io`
+        and 5-partition `sdpa_backward_online_io` (fixing `b_min` collapse 2.15-3.01x AND
+        DeepSeek-V3 MLA 1.89x fwd / 1.308x bwd overcount).
+      - K-tier: guards shared-input persistent mixed-op summation (KTierHierarchyBounds) and
+        applies cache-line / sector alignment `alignUp(line_size_bytes, q)` when configured.
+    """
+    from proofline.scheduling.tight_bounds import (
+        gemm_cold_zero_loss_io,
+        gemm_unmaterialized_io,
+        mixed_precision_online_sdpa_io,
+        sdpa_backward_online_io,
+        sdpa_unified_spill_io,
+    )
+
     m_dom_raw = iface.capacity_below_domain
     if not math.isfinite(m_dom_raw) or m_dom_raw <= 0.0:
         return 0
     # Conservative ceiling on fast capacity ensures we NEVER overestimate tiled spill!
     m_dom = float(ceil_int(m_dom_raw))
-    p_eff = max(1.0, float(iface.effective_domains))
+    p_eff = max(1, int(ceil_int(max(1.0, float(iface.effective_domains)))))
     include_bwd = mode is not Phase.FORWARD
-    is_pers = False
     n_nodes = len(nodes)
 
-    best_q = 0.0
-    for s in (m_dom, 2.0 * m_dom, 4.0 * m_dom):
-        r_sum = 0.0
-        L = m_dom + s
-        for idx, node in enumerate(nodes):
-            is_internal = persistent_internal and (idx + 1 < n_nodes)
-            if node.kind == "gemm":
-                m = float(node.attrs.get("m", 0) or 0)
-                n = float(node.attrs.get("n", 0) or 0)
-                k = float(node.attrs.get("k", 0) or 0)
-                batch = float(node.attrs.get("batch", 1) or 1)
-                if m > 0.0 and n > 0.0 and k > 0.0 and batch > 0.0:
-                    b_a, b_b, b_c = _node_elem_bytes(node, device, dag_dtype, layout=layout)
-                    b_prod = math.sqrt(b_a * b_b * b_c)
-                    aliased = bool(node.attrs.get("aliased_ab", False))
-                    out_mat = bool(node.attrs.get("output_materialized", True)) and not is_internal
-                    w_mul = batch * m * n * k
-                    # Forward segment ratio
+    # Track per-node tight I/O floors and group sibling nodes sharing parent inputs so we
+    # never unsafely sum HK across shared-input persistent dot products (KTierHierarchyBounds).
+    per_node_q: list[float] = []
+    parent_groups: dict[tuple[int, ...], float] = {}
+    independent_sum: float = 0.0
+    max_single_q: float = 0.0
+
+    for idx, node in enumerate(nodes):
+        is_internal = persistent_internal and (idx + 1 < n_nodes)
+        node_q = 0.0
+        if node.kind == "gemm":
+            m = int(round(float(node.attrs.get("m", 0) or 0)))
+            n = int(round(float(node.attrs.get("n", 0) or 0)))
+            k = int(round(float(node.attrs.get("k", 0) or 0)))
+            batch = max(1, int(round(float(node.attrs.get("batch", 1) or 1))))
+            if m > 0 and n > 0 and k > 0:
+                b_a, b_b, b_c = _node_elem_bytes(node, device, dag_dtype, layout=layout)
+                aliased = bool(node.attrs.get("aliased_ab", False))
+                out_mat = bool(node.attrs.get("output_materialized", True)) and not is_internal
+                if not aliased:
                     if out_mat:
-                        if aliased:
-                            f_seg = (2.0 * math.sqrt(2.0) / (min(b_a, b_b) * math.sqrt(b_c))) * ((L / 3.0) ** 1.5)
-                        else:
-                            f_seg = (1.0 / b_prod) * ((L / 3.0) ** 1.5)
+                        q_fwd = gemm_cold_zero_loss_io(
+                            m,
+                            n,
+                            k,
+                            m_dom,
+                            b_a=b_a,
+                            b_b=b_b,
+                            b_c=b_c,
+                            batch=batch,
+                            p_eff=p_eff,
+                            cold=not is_warm,
+                        )
                     else:
-                        part_m = 2.0 if aliased else 1.0
-                        comp_m = 4.0 if aliased else 1.0
-                        f_part = part_m * (((m_dom + L) / 3.0) ** 1.5) / b_prod
-                        f_comp = comp_m * (L * L) / (4.0 * k * b_a * b_b)
-                        f_seg = f_part + f_comp
-                    if f_seg > 0.0:
-                        r_sum += w_mul / f_seg
-                    # Backward segment ratio
+                        q_fwd = float(
+                            gemm_unmaterialized_io(
+                                m,
+                                n,
+                                k,
+                                m_dom,
+                                b_a=b_a,
+                                b_b=b_b,
+                                b_c=b_c,
+                                batch=batch,
+                                p_eff=p_eff,
+                                cold=not is_warm,
+                            )["volume_bound_bytes"]
+                        )
+                    q_bwd = 0.0
                     if include_bwd and (node.requires_grad_in or node.requires_grad_param):
-                        if aliased:
-                            b_mult = 1.0
-                        else:
-                            b_mult = (1.0 if node.requires_grad_in else 0.0) + (
-                                1.0 if node.requires_grad_param else 0.0
+                        b_mult = (1 if node.requires_grad_in else 0) + (
+                            1 if node.requires_grad_param else 0
+                        )
+                        if b_mult > 0:
+                            q_bwd = b_mult * gemm_cold_zero_loss_io(
+                                m,
+                                n,
+                                k,
+                                m_dom,
+                                b_a=b_a,
+                                b_b=b_b,
+                                b_c=b_c,
+                                batch=batch,
+                                p_eff=p_eff,
+                                cold=not is_warm,
                             )
-                        f_seg_b = (1.0 / b_prod) * ((L / 3.0) ** 1.5)
-                        if f_seg_b > 0.0 and b_mult > 0.0:
-                            r_sum += (b_mult * w_mul) / f_seg_b
-            elif node.kind == "sdpa":
-                n_q = float(node.attrs.get("n_q", node.attrs.get("m", 0)) or 0)
-                n_k = float(node.attrs.get("n_kv", node.attrs.get("n", 0)) or 0)
-                b_heads = float(node.attrs.get("b_heads", 1) or 1)
-                d_q = float(node.attrs.get("d_qk", node.attrs.get("d", 0)) or 0)
-                d_v = float(node.attrs.get("d_v", d_q) or d_q)
-                if n_q > 0.0 and n_k > 0.0 and b_heads > 0.0 and d_q > 0.0 and d_v > 0.0:
-                    b_a, b_b, b_c = _node_elem_bytes(node, device, dag_dtype, layout=layout)
-                    b_min = min(b_a, b_b, b_c)
-                    causal = bool(node.attrs.get("is_causal", False))
-                    if not causal:
-                        pairs_h = n_q * n_k
-                    elif n_q <= n_k:
-                        pairs_h = 0.5 * n_q * (n_q + 1.0)
-                    else:
-                        pairs_h = n_k * n_q - 0.5 * n_k * (n_k - 1.0)
-                    n_pairs = b_heads * pairs_h
-                    l_words = L / b_min
-                    d_eff_sq = (d_q + d_v) ** 2 if d_v <= d_q else 4.0 * d_q * d_v
-                    f_seg = _sdpa_f_seg_exact(l_words, d_v, d_eff_sq)
-                    if f_seg > 0.0:
-                        r_sum += (n_pairs * d_v) / f_seg
-                    if include_bwd and node.requires_grad_in:
-                        d_out_b = d_v + 2.0 * d_q
-                        d_q_b = 2.0 * d_q + d_v
-                        d_k_b = 2.0 * d_q + 2.0 * d_v
-                        d_dqdk_sq = (2.0 * d_q + d_v) ** 2
-                        d_eff_b = min(d_q_b * d_k_b, d_dqdk_sq + d_eff_sq)
-                        f_seg_b = _sdpa_f_seg_exact(l_words, d_out_b, d_eff_b)
-                        if f_seg_b > 0.0:
-                            r_sum += (n_pairs * d_out_b) / f_seg_b
-        if r_sum > 0.0:
-            if p_eff == 1.0:
-                q_s = s * (math.ceil(r_sum) - 1.0) - (m_dom if is_warm else 0.0)
+                    node_q = q_fwd + q_bwd
+                else:
+                    # Aliased symmetric GEMM (`A @ A^T`): conservative 2*sqrt(2) factor
+                    b_prod = math.sqrt(b_a * b_b * b_c)
+                    w_mul = float(batch * m * n * k)
+                    for s in (m_dom, 2.0 * m_dom, 4.0 * m_dom):
+                        L = m_dom + s
+                        f_seg = (2.0 * math.sqrt(2.0) / (min(b_a, b_b) * math.sqrt(b_c))) * (
+                            (L / 3.0) ** 1.5
+                        )
+                        r_val = w_mul / f_seg if f_seg > 0.0 else 0.0
+                        if include_bwd and (node.requires_grad_in or node.requires_grad_param):
+                            f_seg_b = (1.0 / b_prod) * ((L / 3.0) ** 1.5)
+                            r_val += w_mul / f_seg_b if f_seg_b > 0.0 else 0.0
+                        q_s = (
+                            s * (math.ceil(r_val) - 1.0) - (m_dom if is_warm else 0.0)
+                            if p_eff == 1
+                            else s * r_val - (s + (m_dom if is_warm else 0.0)) * p_eff
+                        )
+                        node_q = max(node_q, q_s)
+        elif node.kind == "sdpa":
+            n_q = int(round(float(node.attrs.get("n_q", node.attrs.get("m", 0)) or 0)))
+            n_k = int(round(float(node.attrs.get("n_kv", node.attrs.get("n", 0)) or 0)))
+            b_heads = max(1, int(round(float(node.attrs.get("b_heads", 1) or 1))))
+            d_q = int(round(float(node.attrs.get("d_qk", node.attrs.get("d", 0)) or 0)))
+            d_v = int(round(float(node.attrs.get("d_v", d_q) or d_q)))
+            if n_q > 0 and n_k > 0 and d_q > 0 and d_v > 0:
+                b_a, b_b, b_c = _node_elem_bytes(node, device, dag_dtype, layout=layout)
+                b_q = float(node.attrs.get("b_q", b_a) or b_a)
+                b_k = float(node.attrs.get("b_k", b_b) or b_b)
+                b_v = float(node.attrs.get("b_v", b_b) or b_b)
+                b_o = float(node.attrs.get("b_o", b_c) or b_c)
+                b_p = float(node.attrs.get("b_p", 0.0) or 0.0) or min(b_q, b_k, b_v, b_o)
+                causal = bool(node.attrs.get("is_causal", False))
+                alignment = "bottom_right" if bool(node.attrs.get("bottom_right", True)) else "top_left"
+                is_mla = bool(
+                    node.attrs.get("is_mla", False)
+                    or node.attrs.get("mla", False)
+                    or node.attrs.get("mla_shared_kv", False)
+                )
+                # Unconditional L1 allows P materialization unless explicitly disallowed.
+                allow_p_mat = bool(node.attrs.get("allow_p_mat", True))
+                h_q = max(1, int(round(float(node.attrs.get("h_q", b_heads) or b_heads))))
+                h_kv = max(1, int(round(float(node.attrs.get("h_kv", h_q) or h_q))))
+                batch_sdpa = max(1, b_heads // h_q) if b_heads >= h_q else 1
+                if allow_p_mat:
+                    sdpa_res = sdpa_unified_spill_io(
+                        batch_sdpa,
+                        h_q,
+                        h_kv,
+                        n_q,
+                        n_k,
+                        d_q,
+                        d_v,
+                        m_dom,
+                        b_q=b_q,
+                        b_k=b_k,
+                        b_v=b_v,
+                        b_o=b_o,
+                        b_p=b_p,
+                        causal=causal,
+                        alignment=alignment,
+                        mla=is_mla,
+                        p_eff=p_eff,
+                        cold=not is_warm,
+                    )
+                else:
+                    sdpa_res = mixed_precision_online_sdpa_io(
+                        batch_sdpa,
+                        h_q,
+                        h_kv,
+                        n_q,
+                        n_k,
+                        d_q,
+                        d_v,
+                        m_dom,
+                        b_q=b_q,
+                        b_k=b_k,
+                        b_v=b_v,
+                        b_o=b_o,
+                        causal=causal,
+                        alignment=alignment,
+                        mla=is_mla,
+                        p_eff=p_eff,
+                        cold=not is_warm,
+                    )
+                q_fwd_sdpa = float(sdpa_res["hk_bytes"])
+                n_pairs_sdpa = float(sdpa_res.get("active_pairs", 0.0) or 0.0)
+                # Exact d_v-slicing AM-GM soundness cap (matches graph.cpp / #110):
+                # For non-MLA with s* = d_q * sqrt((b_q*b_k)/(b_o*b_v)) < d_v,
+                # d_v-sliced FA2 achieves coeff = d_q * d_v * (sqrt(b_q*b_v) + sqrt(b_k*b_o))^2.
+                if (
+                    not is_mla
+                    and n_pairs_sdpa > 0.0
+                    and b_o > 0.0
+                    and b_v > 0.0
+                    and (float(d_v) * float(d_v) * b_o * b_v > float(d_q) * float(d_q) * b_q * b_k)
+                ):
+                    coeff_slice = float(d_q * d_v) * (
+                        math.sqrt(b_q * b_v) + math.sqrt(b_k * b_o)
+                    ) ** 2
+                    if allow_p_mat and b_p > 0.0:
+                        coeff_slice = min(coeff_slice, 2.0 * b_p * m_dom)
+                    q_slice_raw = (coeff_slice * n_pairs_sdpa) / m_dom
+                    q_slice = q_slice_raw if not is_warm else max(0.0, q_slice_raw - float(p_eff) * m_dom)
+                    q_fwd_sdpa = min(q_fwd_sdpa, q_slice)
+                q_bwd_sdpa = 0.0
+                if include_bwd and node.requires_grad_in:
+                    g_q = bool(node.attrs.get("g_q", True))
+                    g_k = bool(node.attrs.get("g_k", True))
+                    g_v = bool(node.attrs.get("g_v", True))
+                    b_do = float(node.attrs.get("b_do", b_o) or b_o)
+                    b_dq = float(node.attrs.get("b_dq", b_q) or b_q)
+                    b_dk = float(node.attrs.get("b_dk", b_k) or b_k)
+                    b_dv = float(node.attrs.get("b_dv", b_v) or b_v)
+                    b_lse = float(node.attrs.get("b_lse", 0.0) or 0.0)
+                    bwd_res = sdpa_backward_online_io(
+                        batch_sdpa,
+                        h_q,
+                        h_kv,
+                        n_q,
+                        n_k,
+                        d_q,
+                        d_v,
+                        m_dom,
+                        b_q=b_q,
+                        b_k=b_k,
+                        b_v=b_v,
+                        b_o=b_o,
+                        b_do=b_do,
+                        b_lse=b_lse,
+                        b_dq=b_dq,
+                        b_dk=b_dk,
+                        b_dv=b_dv,
+                        grad_q=g_q,
+                        grad_k=g_k,
+                        grad_v=g_v,
+                        causal=causal,
+                        alignment=alignment,
+                        mla=is_mla,
+                        p_eff=p_eff,
+                        cold=not is_warm,
+                    )
+                    q_bwd_sdpa = float(bwd_res["online_bwd_bytes"])
+                    if n_pairs_sdpa > 0.0:
+                        bwd_coeff = float(bwd_res.get("row_coeff", 0.0) or 0.0)
+                        if (
+                            not is_mla
+                            and g_v
+                            and not g_q
+                            and not g_k
+                            and b_do > 0.0
+                            and b_dv > 0.0
+                            and (float(d_v) * float(d_v) * b_do * b_dv > float(d_q) * float(d_q) * b_q * b_k)
+                        ):
+                            bwd_coeff = min(
+                                bwd_coeff,
+                                float(d_q * d_v) * (math.sqrt(b_q * b_dv) + math.sqrt(b_k * b_do)) ** 2,
+                            )
+                        if allow_p_mat and b_p > 0.0:
+                            bwd_coeff = min(bwd_coeff, 2.0 * b_p * m_dom)
+                        if bwd_coeff > 0.0:
+                            q_bwd_cap_raw = (bwd_coeff * n_pairs_sdpa) / m_dom
+                            q_bwd_cap = (
+                                q_bwd_cap_raw
+                                if not is_warm
+                                else max(0.0, q_bwd_cap_raw - float(p_eff) * m_dom)
+                            )
+                            q_bwd_sdpa = min(q_bwd_sdpa, q_bwd_cap)
+                node_q = q_fwd_sdpa + q_bwd_sdpa
+
+        per_node_q.append(node_q)
+        if node_q > max_single_q:
+            max_single_q = node_q
+        if node_q > 0.0:
+            pkey = tuple(sorted(set(node.parents)))
+            if pkey:
+                # Sibling nodes sharing identical parents take max (guards shared-input overcount)
+                parent_groups[pkey] = max(parent_groups.get(pkey, 0.0), node_q)
             else:
-                q_s = s * r_sum - (s + (m_dom if is_warm else 0.0)) * p_eff
-            if q_s > best_q:
-                best_q = q_s
+                independent_sum += node_q
+
+    if persistent_internal:
+        best_q = max_single_q
+    elif is_warm:
+        best_q = max_single_q
+    else:
+        best_q = max(max_single_q, independent_sum + sum(parent_groups.values()))
 
     # Honor explicit scalar Q_hk on hand-built legacy nodes lacking geometric shapes.
     if iface.tier_class == "main_memory":
@@ -492,9 +683,13 @@ def _tier_hk_bytes(
                 if include_bwd and (node.requires_grad_in or node.requires_grad_param) and node.Q_hk_bwd > node.Q_bwd_store:
                     mono_bwd_max = max(mono_bwd_max, float(node.Q_hk_bwd))
         if mono_fwd_max > 0.0 or mono_bwd_max > 0.0:
-            best_q = max(best_q, mono_fwd_max + (mono_bwd_max if is_pers else 0.0), mono_bwd_max)
+            best_q = max(best_q, mono_fwd_max, mono_bwd_max)
 
-    return floor_int(best_q)
+    q_int = floor_int(best_q)
+    line_bytes = int(getattr(iface, "line_size_bytes", 0) or 0)
+    if q_int > 0 and line_bytes > 1:
+        q_int = ((q_int + line_bytes - 1) // line_bytes) * line_bytes
+    return q_int
 
 
 def _resolve_tier_residency(
@@ -809,6 +1004,7 @@ def prove_unconditional_l1_z3(
         remat_tc_by_fmt: dict[str, list[Any]] = {}
         remat_alu_by_fmt: dict[str, list[Any]] = {}
         act_store_terms: list[Any] = []
+        act_vram_terms: list[Any] = []
         for idx, sb, rw, uses_tc, dt in remat_items:
             rv = z3.Real(f"remat_frac_{idx}")
             ctx_add(rv >= 0, f"remat_ge0_{idx}")
@@ -823,6 +1019,7 @@ def prove_unconditional_l1_z3(
                     alu_rates[dt] = ceil_int(device_alu_flops(device, dt))
                 remat_alu_by_fmt.setdefault(dt, []).append(rv * _q(rw))
             act_store_terms.append((_q(1) - rv) * _q(2 * sb))
+            act_vram_terms.append((_q(1) - rv) * _q(sb))
 
         # [A1] Mixed-precision shared Tensor Core conservation
         all_tc_fmts = sorted(set(tc_formats) | set(remat_tc_by_fmt.keys()))
@@ -890,7 +1087,14 @@ def prove_unconditional_l1_z3(
             if tm["is_host"]:
                 spill_v = z3.Real("vram_spill_bytes")
                 ctx_add(spill_v >= 0, "non_negative_spill")
-                ctx_add(spill_v >= _q(req_vram_bytes - usable_vram_bytes), "pigeonhole_vram_overflow")
+                if act_vram_terms:
+                    # Track B `coupled_farkas_remat_bound`: couple saved activations to VRAM capacity!
+                    ctx_add(
+                        spill_v >= _q(req_vram_bytes) + z3.Sum(act_vram_terms) - _q(usable_vram_bytes),
+                        "pigeonhole_vram_overflow",
+                    )
+                else:
+                    ctx_add(spill_v >= _q(req_vram_bytes - usable_vram_bytes), "pigeonhole_vram_overflow")
                 ctx_add(
                     _q(eff_spill_transfers) * spill_v * _q(_PS_PER_S, bw_bps) <= T_ps,
                     "offload_pigeonhole_ceiling",
@@ -921,6 +1125,92 @@ def prove_unconditional_l1_z3(
             T_ps,
             single_scalar_loss=single_scalar_loss,
         )
+
+        # [A5] Barrier-cut additive epoch conservation under `single_scalar_loss=True`
+        # (Track B `barrier_cut_additive_roofline`: strictly separates ancestors of diff_outputs
+        # from backward ops while leaving non-ancestor frozen branches free across [0, T_ps]).
+        if single_scalar_loss and is_train and not use_recovery_lp and dag.nodes:
+            id_to_i = {nd.id: i for i, nd in enumerate(dag.nodes)}
+            ch_map: list[list[int]] = [[] for _ in dag.nodes]
+            par_map: list[tuple[int, ...]] = [
+                tuple(id_to_i[p] for p in dict.fromkeys(nd.parents) if p in id_to_i)
+                for nd in dag.nodes
+            ]
+            for i, ps in enumerate(par_map):
+                for p in ps:
+                    ch_map[p].append(i)
+            raw_do = dag.notes.get("diff_output_node_ids")
+            if isinstance(raw_do, (list, tuple)) and raw_do:
+                diff_o = {id_to_i[nid] for nid in raw_do if nid in id_to_i}
+            else:
+                diff_o = {
+                    i
+                    for i, nd in enumerate(dag.nodes)
+                    if (nd.requires_grad_in or nd.requires_grad_param) and not ch_map[i]
+                }
+            # Reverse BFS from diff_o to find nodes strictly required before loss_join
+            fwd_anc: set[int] = set(diff_o)
+            stack = list(diff_o)
+            while stack:
+                cur = stack.pop()
+                for p in par_map[cur]:
+                    if p not in fwd_anc:
+                        fwd_anc.add(p)
+                        stack.append(p)
+            bwd_set = {
+                i
+                for i, nd in enumerate(dag.nodes)
+                if (nd.requires_grad_in or nd.requires_grad_param)
+                and (floor_int(nd.W_bwd_dx) + floor_int(nd.W_bwd_dw) > 0 or floor_int(nd.Q_bwd_store) > 0)
+            }
+            if fwd_anc and bwd_set:
+                t_fwd_ep = z3.Real("T_barrier_fwd_epoch_ps")
+                t_bwd_ep = z3.Real("T_barrier_bwd_epoch_ps")
+                ctx_add(t_fwd_ep >= 0, "barrier_fwd_ge0")
+                ctx_add(t_bwd_ep >= 0, "barrier_bwd_ge0")
+                ctx_add(t_fwd_ep + t_bwd_ep <= T_ps, "barrier_cut_epoch_sum")
+                # Per-epoch TC/ALU compute conservation (exact split of forward vs backward FLOPs)
+                fwd_tc_t: list[Any] = []
+                bwd_tc_t: list[Any] = []
+                fwd_alu_t: list[Any] = []
+                bwd_alu_t: list[Any] = []
+                for i, (nd, u) in enumerate(zip(dag.nodes, node_units)):
+                    prec = u["precision"]
+                    dt = prec.compute_dtype
+                    if i in fwd_anc:
+                        wf = floor_int(nd.W_fwd)
+                        if wf > 0:
+                            if prec.uses_tensor_core and dt in tc_rates:
+                                fwd_tc_t.append(_q(wf * _PS_PER_S, tc_rates[dt]))
+                            elif dt in alu_rates:
+                                fwd_alu_t.append(_q(wf * _PS_PER_S, alu_rates[dt]))
+                    if i in bwd_set:
+                        wb = (floor_int(nd.W_bwd_dx) if nd.requires_grad_in else 0) + (
+                            floor_int(nd.W_bwd_dw) if nd.requires_grad_param else 0
+                        )
+                        if wb > 0:
+                            if prec.uses_tensor_core and dt in tc_rates:
+                                bwd_tc_t.append(_q(wb * _PS_PER_S, tc_rates[dt]))
+                            elif dt in alu_rates:
+                                bwd_alu_t.append(_q(wb * _PS_PER_S, alu_rates[dt]))
+                if fwd_tc_t:
+                    ctx_add(z3.Sum(fwd_tc_t) <= t_fwd_ep, "barrier_fwd_tc_ceiling")
+                if fwd_alu_t:
+                    ctx_add(z3.Sum(fwd_alu_t) <= t_fwd_ep, "barrier_fwd_alu_ceiling")
+                if bwd_tc_t:
+                    ctx_add(z3.Sum(bwd_tc_t) <= t_bwd_ep, "barrier_bwd_tc_ceiling")
+                if bwd_alu_t:
+                    ctx_add(z3.Sum(bwd_alu_t) <= t_bwd_ep, "barrier_bwd_alu_ceiling")
+                # Per-epoch unavoidable main-memory boundary I/O (only when cold main memory exists)
+                main_tms = [tm for tm in tier_meta if not tm["is_host"] and tm["iface"].tier_class == "main_memory" and tm["regime"] == "cold"]
+                if main_tms:
+                    main_bw = main_tms[0]["bw_bps"]
+                    q_fwd_bnd = bnds["in_bytes"] + bnds["param_bytes"] + bnds["out_bytes"]
+                    q_bwd_bnd = bnds["trainable_param_bytes"] + bnds["diff_in_bytes"] + bnds["diff_out_bytes"]
+                    if q_fwd_bnd > 0:
+                        ctx_add(_q(q_fwd_bnd * _PS_PER_S, main_bw) <= t_fwd_ep, "barrier_fwd_hbm_boundary")
+                    if q_bwd_bnd > 0:
+                        ctx_add(_q(q_bwd_bnd * _PS_PER_S, main_bw) <= t_bwd_ep, "barrier_bwd_hbm_boundary")
         return T_ps
 
     # Step 1: Optimize for exact rational minimum T_star_ps
@@ -990,6 +1280,46 @@ def prove_unconditional_l1_z3(
     if dom_wall == "tier:host_pcie" or dom_wall == "tier:nvme_swap":
         dom_wall = "pcie_offload"
 
+    # Track D unified WallVector8 + Farkas shadow-price summary
+    from proofline.graph.comparability import (
+        BoundTier,
+        WallVector8,
+        solve_makespan_lp_z3,
+    )
+
+    t_alu_ps = sum(
+        (
+            Fraction(
+                sum(u["w_alu"] for u in node_units if u["precision"].compute_dtype == q) * _PS_PER_S,
+                alu_rates[q],
+            )
+            for q in alu_formats
+        ),
+        Fraction(0),
+    )
+    t_sfu_ps = Fraction(sum(n_k for _, n_k in sfu_classes) * _PS_PER_S, sfu_rate) if sfu_classes else Fraction(0)
+    t_hbm_ps = max(
+        (wall_ps.get(f"tier:{tm['iface'].level_name}", Fraction(0)) for tm in tier_meta if not tm["is_host"] and tm["iface"].tier_class == "main_memory"),
+        default=Fraction(0),
+    )
+    t_l2_ps = max(
+        (wall_ps.get(f"tier:{tm['iface'].level_name}", Fraction(0)) for tm in tier_meta if not tm["is_host"] and tm["iface"].tier_class == "shared_cache"),
+        default=Fraction(0),
+    )
+    t_pcie_ps = wall_ps.get("pcie_offload", Fraction(0))
+    wall8 = WallVector8(
+        tc=t_tc_ps / _PS_PER_US,
+        fma=t_alu_ps / _PS_PER_US,
+        sfu=t_sfu_ps / _PS_PER_US,
+        hbm=t_hbm_ps / _PS_PER_US,
+        l2_smem=t_l2_ps / _PS_PER_US,
+        comm=t_pcie_ps / _PS_PER_US,
+        pipe=Fraction(0),
+        launch=ad_ps / _PS_PER_US,
+        unit="us",
+    )
+    farkas_summary = solve_makespan_lp_z3(wall8.to_makespan_lp(), T_closed_form=wall8.wall_max())
+
     return L1Certificate(
         bound_kind="unconditional",
         equivalence=eq_contract,
@@ -1005,6 +1335,9 @@ def prove_unconditional_l1_z3(
         z3_tight_witness_sat=(wit_res == z3.sat),
         unsat_core=core,
         details={
+            "bound_tier": BoundTier.UNCOND.name,
+            "wall_vector_8": wall8.to_dict(),
+            "farkas_sensitivity": farkas_summary.to_dict(),
             "T_opt_us": float(t_star_frac) / _PS_PER_US,
             "T_opt_exact_rat": (t_star_frac.numerator, t_star_frac.denominator),
             "tc_formats": tc_formats,
@@ -1173,10 +1506,15 @@ def _stage_cta_wave_spec(
 
     sorted_buckets = sorted(work_counts.items(), key=lambda kv: kv[0], reverse=True)
     if n_cta <= 4096:
+        from proofline.scheduling.tight_bounds import cta_two_wave_minimax_floor
+
         raw_ctas: list[int] = []
         for w_val, cnt in sorted_buckets:
             raw_ctas.extend([w_val] * cnt)
-        sm_max_work = heterogeneous_pigeonhole_wave_work(raw_ctas, n_sm)
+        sm_max_work = max(
+            heterogeneous_pigeonhole_wave_work(raw_ctas, n_sm),
+            int(cta_two_wave_minimax_floor(raw_ctas, n_sm)["best_lb"]),
+        )
         w_min = raw_ctas[-1] if raw_ctas else 0
     else:
         # Exact grouped pigeonhole over sorted_buckets (fast O(1) for huge grids)
@@ -1477,6 +1815,9 @@ def prove_schedule_l1_z3(
         z3_tight_witness_sat=(wit_res == z3.sat),
         unsat_core=core,
         details={
+            "bound_tier": "SCHEDULE_CLASS",
+            "wall_vector_8": base_details.get("wall_vector_8"),
+            "farkas_sensitivity": base_details.get("farkas_sensitivity"),
             "schedule_feasible": True,
             "T_uncond_floor_us": base_cert.T_floor_us,
             "T_wave_total_us": float(wave_total_ps) / _PS_PER_US,
@@ -2294,6 +2635,26 @@ def prove_lower_bound_z3(
     t_abs_us = float(t_star_frac) / _PS_PER_US
     t_stage_us = max(t_abs_us, float(ev["T_stage_floor_us"]))
 
+    from proofline.graph.comparability import BoundTier, WallVector8, solve_makespan_lp_z3
+
+    w_tot_ps = Fraction(
+        sum(
+            floor_int(n.W_fwd)
+            + (0 if mode is Phase.FORWARD else floor_int(n.W_bwd_dx) + floor_int(n.W_bwd_dw))
+            for n in dag.nodes
+        )
+        * _PS_PER_S,
+        f_eff_s,
+    )
+    q_hbm_ps = Fraction(q_base_bytes * _PS_PER_S, bw_s)
+    wall8_lb = WallVector8(
+        tc=w_tot_ps / _PS_PER_US,
+        hbm=q_hbm_ps / _PS_PER_US,
+        launch=Fraction(ad_crit_ps, _PS_PER_US),
+        unit="us",
+    )
+    farkas_lb = solve_makespan_lp_z3(wall8_lb.to_makespan_lp(), T_closed_form=wall8_lb.wall_max())
+
     return {
         "model": dag.name,
         "device": device.name,
@@ -2309,6 +2670,9 @@ def prove_lower_bound_z3(
         "T_stage_floor_us": t_stage_us,
         "max_throughput_hz": (1e6 / t_abs_us) if t_abs_us > 0.0 else float("inf"),
         "binding": ev["binding"],
+        "bound_tier": BoundTier.UNCOND.name,
+        "wall_vector_8": wall8_lb.to_dict(),
+        "farkas_sensitivity": farkas_lb.to_dict(),
         "z3_refutation_unsat": (ref_res == z3.unsat),
         "z3_tight_witness_sat": (wit_res == z3.sat),
         "proven": (ref_res == z3.unsat) and (wit_res == z3.sat),
@@ -2399,6 +2763,9 @@ def prove_microarch_bound_z3(
         "T_offload_us": t_offload_us if spill_b > 0 else float(rep["T_offload_us"]),
         "dominant_wall": dom_wall,
         "per_tier_us": cert.per_tier_us,
+        "bound_tier": cert.details.get("bound_tier", "SCHEDULE_CLASS" if schedule is not None else "UNCOND"),
+        "wall_vector_8": cert.details.get("wall_vector_8"),
+        "farkas_sensitivity": cert.details.get("farkas_sensitivity"),
         "z3_refutation_unsat": cert.z3_refutation_unsat,
         "z3_tight_witness_sat": cert.z3_tight_witness_sat,
         "proven": cert.proven,
@@ -2452,6 +2819,7 @@ def prove_rewrite_family_z3(
         "n_rewrite_groups": int(eq_cert.details.get("n_rewrite_groups", 0)),
         "selected_rewrites": dict(eq_cert.details.get("selected_rewrites", {})),
         "prescriptions": list(eq_cert.details.get("prescriptions", [])),
+        "bound_tier": "ALG_FAMILY",
         "z3_refutation_unsat": eq_cert.z3_refutation_unsat,
         "z3_tight_witness_sat": eq_cert.z3_tight_witness_sat,
         "proven": eq_cert.proven,
@@ -2480,7 +2848,11 @@ def prove_canonical_bound_z3(
     bw_s = ceil_int(float(device.BW))
     tau_ps = floor_int(float(device.tau_graph) * 1e12)
 
-    q_min_bytes = floor_int(float(ev["Q_canonical_min_MB"]) * 1e6)
+    q_min_bytes = (
+        floor_int(int(ev["Q_canonical_min_bytes"]))
+        if "Q_canonical_min_bytes" in ev
+        else floor_int(float(ev["Q_canonical_min_MB"]) * 1e6)
+    )
     s_persist = floor_int(float(ev["S_persistent_steps"]))
 
     def _build_canon(ctx_add: Callable[[BoolRef, str], None]) -> Any:
@@ -2538,10 +2910,34 @@ def prove_canonical_bound_z3(
     wit_solver.add(T_wit == _q_frac(ref_frac))
     wit_res = wit_solver.check()
 
+    from proofline.graph.comparability import BoundTier, WallVector8, solve_makespan_lp_z3
+
+    w_canon_ps = Fraction(
+        sum(
+            floor_int(n.W_fwd)
+            + (0 if is_fwd else (floor_int(n.W_bwd_dx) if n.requires_grad_in else 0) + floor_int(n.W_bwd_dw))
+            for n in canon.nodes
+        )
+        * _PS_PER_S,
+        f_eff_s,
+    )
+    q_canon_ps = Fraction(q_min_bytes * _PS_PER_S, bw_s)
+    l_canon_ps = Fraction(s_persist * tau_ps, 1)
+    wall8_c = WallVector8(
+        tc=w_canon_ps / _PS_PER_US,
+        hbm=q_canon_ps / _PS_PER_US,
+        launch=l_canon_ps / _PS_PER_US,
+        unit="us",
+    )
+    farkas_c = solve_makespan_lp_z3(wall8_c.to_makespan_lp(), T_closed_form=wall8_c.wall_max())
+
     return {
         **ev,
         "T_floor_exact_rat": (t_star_frac.numerator, t_star_frac.denominator),
         "T_floor_ps_int": rat_floor_int(t_star_frac),
+        "bound_tier": BoundTier.UNCOND.name,
+        "wall_vector_8": wall8_c.to_dict(),
+        "farkas_sensitivity": farkas_c.to_dict(),
         "z3_refutation_unsat": (ref_res == z3.unsat),
         "z3_tight_witness_sat": (wit_res == z3.sat),
         "proven": (ref_res == z3.unsat) and (wit_res == z3.sat),

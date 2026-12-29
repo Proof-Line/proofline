@@ -68,4 +68,12 @@ struct MoePlan {
 [[nodiscard]] MoePlan
 search_moe(const MoeSearch& request, const MoeProblem& problem, std::size_t top_k);
 
+// Exact MMA grouped-GEMM tile-quantized row lower bound (`moe_tile_quantization_rows_bound`):
+// max(total_assignments, active_experts * block_m).
+[[nodiscard]] nongemm::Count moe_tile_quantized_rows_floor(
+    nongemm::Count total_assignments,
+    nongemm::Count active_experts,
+    nongemm::Count block_m
+) noexcept;
+
 } // namespace proofline::kernels

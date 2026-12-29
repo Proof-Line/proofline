@@ -35,5 +35,11 @@ main() {
     const MoePlan rejected = search_moe(small, domain, 3);
     assert(rejected.register_rejections == 36 && rejected.choices.empty());
     assert(!rejected.best_by_strategy[0]);
+
+    // Track B: MMA grouped-GEMM tile-quantized row floor (`moe_tile_quantization_rows_bound`).
+    assert(moe_tile_quantized_rows_floor(16, 8, 64) == 512);
+    assert(moe_tile_quantized_rows_floor(1024, 8, 64) == 1024);
+    assert(moe_tile_quantized_rows_floor(100, 0, 64) == 100);
+    assert(moe_tile_quantized_rows_floor(100, 10, 0) == 100);
     return 0;
 }

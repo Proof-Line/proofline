@@ -45,4 +45,16 @@ main() {
     tiers.unified = true;
     const Placement unified = place(model, cache, tiers);
     assert(!unified.fits && unified.hybrid_seconds == unified.stream_seconds);
+
+    // Track B: MoE capacity-factor, Cauchy-Schwarz active experts, MMA tile padding, offload spill.
+    assert(active_experts_capacity_lb(2048, 8, 256, 80) == 205);
+    assert(active_experts_capacity_lb(1, 8, 256, 80) == 8);
+    // Cauchy-Schwarz: 4 tokens, top_k=2 => S=8; loads {4, 4} => sum_sq=32 => ceil(64/32)=2;
+    // loads {2,2,2,2} => sum_sq=16 => ceil(64/16)=4.
+    assert(active_experts_cauchy_schwarz_lb(4, 2, 16, 32.) == 2);
+    assert(active_experts_cauchy_schwarz_lb(4, 2, 16, 16.) == 4);
+    assert(padded_rows_tile_lb(16, 2, 8, 64) == 512);
+    assert(padded_rows_tile_lb(1024, 2, 8, 64) == 2048);
+    assert(tiered_moe_offload_spill_lb(205, 64, 44e6) == 141. * 44e6);
+    assert(tiered_moe_offload_spill_lb(32, 64, 44e6) == 0.);
 }

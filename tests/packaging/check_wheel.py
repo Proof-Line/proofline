@@ -356,8 +356,39 @@ def main() -> None:
         )
         document: str = html.read_text(encoding="utf-8")
         assert "<style>" in document and "<script>" in document
+
+    # Verify zero-dependency stdlib math bounds & Unified Comparability Contract
+    # (must work in torch-free, numpy-free, z3-free native wheel environments).
+    from fractions import Fraction
+    from proofline.graph import comparability
+    from proofline.scheduling import tight_bounds
+
+    assert tight_bounds.revolve_min_recomp(80, 4) == 274
+    assert tight_bounds.row_reduction_multipass_io(
+        1, 131072, 2, 65536
+    )["tight_io_per_row"] == 720896
+    ladder_a = comparability.BoundLadder(
+        t_uncond=Fraction(100),
+        t_alg=Fraction(120),
+        t_sched=Fraction(150),
+        t_meas=Fraction(180),
+        label="candidate_a",
+    )
+    ladder_b = comparability.BoundLadder(
+        t_uncond=Fraction(200),
+        t_alg=Fraction(220),
+        t_sched=Fraction(250),
+        t_meas=Fraction(300),
+        label="candidate_b",
+    )
+    assert ladder_a.is_sound and ladder_b.is_sound
+    cert = comparability.compare_certified(
+        ladder_a.as_interval(comparability.BoundTier.SCHEDULE_CLASS),
+        ladder_b.as_interval(comparability.BoundTier.SCHEDULE_CLASS),
+    )
+    assert cert.verdict is comparability.DominanceVerdict.STRICT_DOMINANCE_AB
     assert GPU_PRESETS["h100"] == h100
-    assert not {"torch", "numpy"}.intersection(sys.modules)
+    assert not {"torch", "numpy", "z3"}.intersection(sys.modules)
     print(f"Verified proofline {package.version} using {extension}")
 
 

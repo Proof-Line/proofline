@@ -172,5 +172,50 @@ bind_comparison(py::module_& m) {
                 return compare(request);
             }
         );
+
+    py::enum_<BoundTier>(m, "BoundTier")
+        .value("UNCOND", BoundTier::Uncond)
+        .value("ALG_FAMILY", BoundTier::AlgFamily)
+        .value("SCHEDULE_CLASS", BoundTier::ScheduleClass)
+        .value("MEASURED", BoundTier::Measured);
+
+    py::enum_<DominanceVerdict>(m, "DominanceVerdict")
+        .value("STRICT_DOMINANCE_AB", DominanceVerdict::StrictDominanceAB)
+        .value("STRICT_DOMINANCE_BA", DominanceVerdict::StrictDominanceBA)
+        .value("ENGINEERING_DEPENDENT_OVERLAP", DominanceVerdict::EngineeringDependentOverlap)
+        .value("TIER_MISMATCH", DominanceVerdict::TierMismatch);
+
+    py::class_<IntervalReading>(m, "IntervalReading")
+        .def(
+            py::init([](BoundTier tier, py::handle lower, py::handle upper) {
+                const Reading lo = reading(lower);
+                const Reading hi = reading(upper);
+                if (!lo.value() || !hi.value())
+                    throw py::value_error("IntervalReading bounds must be finite numbers");
+                return IntervalReading{tier, *lo.value(), *hi.value()};
+            }),
+            py::arg("tier"),
+            py::arg("lower"),
+            py::arg("upper")
+        )
+        .def_readonly("tier", &IntervalReading::tier)
+        .def_property_readonly("lower", [](const IntervalReading& r) { return fraction(r.lower); })
+        .def_property_readonly("upper", [](const IntervalReading& r) { return fraction(r.upper); })
+        .def("valid", &IntervalReading::valid);
+
+    py::class_<CertifiedComparison>(m, "CertifiedComparison")
+        .def_readonly("verdict", &CertifiedComparison::verdict)
+        .def_property_readonly("certified_margin", [](const CertifiedComparison& c) {
+            return fraction(c.certified_margin);
+        })
+        .def_readonly("reason", &CertifiedComparison::reason);
+
+    m.def(
+        "compare_certified",
+        &compare_certified,
+        py::arg("a"),
+        py::arg("b"),
+        "Certified same-tier interval dominance comparison (rejects cross-tier mixing)."
+    );
 }
 } // namespace proofline::bindings

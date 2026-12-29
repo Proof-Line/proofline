@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -9,11 +10,12 @@ using namespace proofline::graph;
 using namespace proofline::resources;
 
 void
-check(bool condition) {
+check_at(bool condition, int line) {
     if (!condition) {
-        throw std::runtime_error("graph cost invariant failed");
+        throw std::runtime_error("graph cost invariant failed at line " + std::to_string(line));
     }
 }
+#define check(cond) check_at((cond), __LINE__)
 
 void
 malformed(std::vector<Node> nodes) {
@@ -155,6 +157,179 @@ main() {
     );
     const Estimate frozen_est = frozen_plan.evaluate(rtx_cold, Phase::TrainStore);
     check(frozen_est.compulsory < 37.6e6);
+
+    // Track A: Sharp GEMM S=2M bound (zero -(p-1)*2M parallel cold dead zone, 0.0 for tiny GEMM,
+    // exact 960^3 FP32 110,559,232 B), empty-dim guard, RMW hybrid sqrt(2).
+    {
+        const GemmDesc d_tiny{.m = 32., .n = 32., .k = 32., .batch = 1.,
+                              .b_a = 2., .b_b = 2., .b_c = 2.};
+        check(gemm_hk_exact(d_tiny, 384. * 1024., 1., false, false) == 0.);
+
+        const GemmDesc g960{.m = 960., .n = 960., .k = 960., .batch = 1.,
+                            .b_a = 4., .b_b = 4., .b_c = 4.};
+        check(std::abs(gemm_hk_exact(g960, 16. * 1024., 1., false, false) - 110559232.0) < 1.0);
+
+        const GemmDesc g4096{.m = 4096., .n = 4096., .k = 4096., .batch = 1.,
+                             .b_a = 2., .b_b = 2., .b_c = 2.};
+        const double m_sm = 228. * 1024.;
+        const double q_cold_p1 = gemm_hk_exact(g4096, m_sm, 1., false, false);
+        const double q_cold_p132 = gemm_hk_exact(g4096, m_sm, 132., false, false);
+        const double expected_cold_s2m =
+            2.0 * std::sqrt(8.0) * (4096. * 4096. * 4096.) / std::sqrt(m_sm) - 2.0 * m_sm;
+        check(std::abs(q_cold_p132 - expected_cold_s2m) < 1e-2);
+        check(std::abs(q_cold_p1 - q_cold_p132) <= 2.0 * m_sm); // Zero -(p-1)*2M parallel dead zone!
+        const double q_warm_p132 = gemm_hk_exact(g4096, m_sm, 132., true, false);
+        check(std::abs((q_cold_p132 - q_warm_p132) - 2.0 * 132. * m_sm) < 1e-2);
+
+        // Empty-dim guard: m=0/n=0/batch=0 -> 0; k=0 forward keeps C write, backward -> 0.
+        GemmDesc empty_m = g4096;
+        empty_m.m = 0.;
+        check(gemm_io_exact(empty_m, m_sm, 1., false, false) == 0.);
+        GemmDesc zero_k = g4096;
+        zero_k.k = 0.;
+        check(gemm_io_exact(zero_k, m_sm, 1., false, false) == 4096. * 4096. * 2.);
+        check(gemm_io_exact(zero_k, m_sm, 1., false, true) == 0.);
+
+        // RMW hybrid sqrt(2) lift over write-once.
+        const double w = 4096. * 4096. * 4096.;
+        const double q_once = gemm_rmw_hybrid_io(w, 0., m_sm, 2., 2., 2., 1., false);
+        const double q_rmw = gemm_rmw_hybrid_io(0., w, m_sm, 2., 2., 2., 1., false);
+        check(std::abs(q_rmw / q_once - std::sqrt(2.0)) < 1e-12);
+    }
+
+    // Track A: Weighted mixed-precision SDPA, AM-GM d_v-slicing, MLA shared-KV overcount fix,
+    // {Q}|{KV} 5-partition bwd, CE-6 7-mask constants, and allow_p_mat crossover.
+    {
+        // Mixed-precision BF16 Q/O + INT4 KV: weighted coeff 65536 vs collapsed b_min 16384 (4x).
+        const SdpaDesc mp_sdpa{.batch = 1., .h_q = 32., .h_kv = 32., .n_q = 8192., .n_k = 8192.,
+                               .d_q = 128., .d_v = 128., .b_q = 2., .b_k = 0.5, .b_v = 0.5, .b_o = 2.,
+                               .allow_p_mat = false};
+        const double m_sm = 228. * 1024.;
+        const double q_mp = sdpa_hk_fwd_exact(mp_sdpa, m_sm, 1., false);
+        const double expected_mp = 32. * 8192. * 8192. * (512. * 128.) / m_sm - m_sm;
+        check(std::abs(q_mp - expected_mp) <= m_sm);
+
+        // CE-3b & Fuzz idx=56: d_v > d_q slicing AM-GM soundness (must stay <= concrete FA2 schedule!).
+        const SdpaDesc dv_wide{.batch = 1., .h_q = 4., .h_kv = 4., .n_q = 4096., .n_k = 4096.,
+                               .d_q = 32., .d_v = 256., .b_q = 2., .b_k = 2., .b_v = 2., .b_o = 2.};
+        check(sdpa_io_fwd_exact(dv_wide, 128. * 1024., 1., false) <= 83886080.0 * 1.0001);
+        const SdpaDesc fuzz56{.batch = 1., .h_q = 8., .h_kv = 1., .n_q = 2048., .n_k = 1024.,
+                              .d_q = 16., .d_v = 256., .b_q = 4., .b_k = 4., .b_v = 4., .b_o = 4.,
+                              .causal = true, .bottom_right = false};
+        check(sdpa_io_fwd_exact(fuzz56, 131072.0, 1., false) <= 67108864.0);
+
+        // DeepSeek-V3 absorbed MLA: shared latent eliminates 1.889x overcount.
+        const SdpaDesc mla_unshared{.batch = 1., .h_q = 128., .h_kv = 1., .n_q = 8192., .n_k = 8192.,
+                                    .d_q = 576., .d_v = 512., .b_q = 2., .b_k = 2., .b_v = 2., .b_o = 2.,
+                                    .mla_shared_kv = false, .allow_p_mat = false};
+        SdpaDesc mla_shared = mla_unshared;
+        mla_shared.mla_shared_kv = true;
+        mla_shared.d_latent = 512.;
+        mla_shared.d_rope = 64.;
+        const double q_unsh = sdpa_hk_fwd_exact(mla_unshared, m_sm, 1., false);
+        const double q_sh = sdpa_hk_fwd_exact(mla_shared, m_sm, 1., false);
+        check(std::abs((q_unsh + m_sm) / (q_sh + m_sm) - (2176.0 / 1152.0)) < 1e-4);
+
+        // Backward 5-partition: {Q}|{KV} strictly beats all other 4 partitions (26*d^2 vs 28*d^2 & 30*d^2).
+        const SdpaDesc bwd_q_kv{.batch = 1., .h_q = 1., .h_kv = 1., .n_q = 4096., .n_k = 4096.,
+                                .d_q = 128., .d_v = 128., .b_q = 2., .b_k = 0.5, .b_v = 0.5, .b_o = 2.,
+                                .g_q = true, .g_k = true, .g_v = true, .allow_p_mat = false,
+                                .b_do = 2., .b_dq = 2., .b_dk = 2., .b_dv = 2.};
+        const double q_bwd_5 = sdpa_hk_bwd_exact(bwd_q_kv, m_sm, 1., false);
+        const double expected_bwd_5 = 4096. * 4096. * (26. * 128. * 128.) / m_sm - m_sm;
+        check(std::abs(q_bwd_5 - expected_bwd_5) <= m_sm);
+
+        // CE-6: dV-only backward at N=8192, d=64, b=2, M=256KiB matches C=4.0 exactly with +M.
+        const SdpaDesc ce6_dv{.batch = 1., .h_q = 1., .h_kv = 1., .n_q = 8192., .n_k = 8192.,
+                              .d_q = 64., .d_v = 64., .b_q = 2., .b_k = 2., .b_v = 2., .b_o = 2.,
+                              .g_q = false, .g_k = false, .g_v = true};
+        const double ce6_mem = 256. * 1024.;
+        const double ce6_base = (8192. * 8192. * 64. * 64. * 4.) / ce6_mem;
+        const double ce6_ratio = (sdpa_io_bwd_exact(ce6_dv, ce6_mem, 1., false, false) + ce6_mem) / ce6_base;
+        check(std::abs(ce6_ratio - 4.0) < 1e-2);
+
+        // Unified allow_p_mat crossover at large d (hybrid sdpa_f_seg_exact is ~1.05 GB < 1.172 GB,
+        // strictly below online-only ~2.75 GB while beating loose 2*b_p*N^2 = 134 MB).
+        SdpaDesc large_d_online = large_d;
+        large_d_online.allow_p_mat = false;
+        const double q_ld_mat = sdpa_hk_fwd_exact(large_d, 100. * 1024., 1., false);
+        const double q_ld_onl = sdpa_hk_fwd_exact(large_d_online, 100. * 1024., 1., false);
+        check(q_ld_mat < 1.172e9 && q_ld_mat < 0.5 * q_ld_onl);
+    }
+
+    // Track A/B: K-tier Limit.top unbounded warm shelter, persistent multi-stage HK max guard,
+    // and Phase::TrainOptimal coupled VRAM + PCIe spill water-filling.
+    {
+        MemoryHierarchy top_h;
+        top_h.tiers.push_back(MemoryTier{
+            .level_name = "unbounded_inner",
+            .tier_class = TierClass::OnChipLocal,
+            .capacity_per_domain_bytes = std::numeric_limits<double>::infinity(),
+            .bandwidth_bps = 1e15,
+            .num_domains = 1,
+            .persists_across_launches = true,
+        });
+        top_h.tiers.push_back(MemoryTier{
+            .level_name = "backing",
+            .tier_class = TierClass::MainMemory,
+            .capacity_per_domain_bytes = std::numeric_limits<double>::infinity(),
+            .bandwidth_bps = 1e12,
+            .num_domains = 1,
+        });
+        const Machine warm_top{1e15, 1e12, 0., 0., top_h, CacheRegime::Warm, true};
+        const Estimate e_top = rms_plan.evaluate(warm_top, Phase::Forward);
+        check(std::isfinite(e_top.floor) && e_top.tiers.size() == 1
+              && e_top.tiers[0].compulsory_bytes == 0.);
+
+        // Persistent multi-stage HK max guard (8 identical GEMMs must not sum 8x in persistent mode).
+        const GemmDesc g_small{.m = 512., .n = 512., .k = 512., .batch = 1.,
+                               .b_a = 2., .b_b = 2., .b_c = 2.};
+        std::vector<Node> eight_gemms;
+        for (int i = 0; i < 8; ++i) {
+            Costs c{};
+            c.work = 2. * 512. * 512. * 512.;
+            c.traffic = gemm_compulsory_fwd(g_small);
+            c.contraction = g_small;
+            eight_gemms.push_back(Node{i, c, i > 0 ? std::vector<Id>{i - 1} : std::vector<Id>{}});
+        }
+        const Plan p8(eight_gemms, {.inputs = 512. * 512. * 2., .parameters = 512. * 512. * 2.,
+                                    .outputs = 512. * 512. * 2.});
+        const Estimate pers8 = p8.evaluate(rtx_cold, Phase::PersistentForward);
+        const double single_l2_hk = gemm_hk_exact(g_small, 384. * 1024., 170., false, false);
+        check(pers8.tiers[0].hk_bytes <= single_l2_hk * 1.0001);
+
+        // TrainOptimal coupled VRAM/remat/HostInterconnect spill: tight 100 MB VRAM, 80 MB static,
+        // 4 layers each saving 20 MB (total 80 MB saved -> 60 MB PCIe spill if stored!).
+        const auto tight_vram_h = MemoryHierarchy::from_legacy_gpu(
+            228. * 1024., 50e6, 6e12, 100e6, 2e12, 132, 4.0, 32e9
+        );
+        const Machine tight_gpu{500e12, 2e12, 1e-6, 5e-6, tight_vram_h, CacheRegime::Cold, true};
+        std::vector<Node> remat_chain;
+        for (int i = 0; i < 4; ++i) {
+            Costs c{};
+            c.work = 1e10;
+            c.dx = 1e10;
+            c.dw = 1e10;
+            c.traffic = 20e6;
+            c.store_traffic = 20e6;
+            c.remat_traffic = 20e6;
+            c.saved_bytes = 20e6;
+            c.recompute_work = 1e10;
+            remat_chain.push_back(Node{i, c, i > 0 ? std::vector<Id>{i - 1} : std::vector<Id>{}});
+        }
+        const Plan vram_plan(
+            remat_chain,
+            {.inputs = 20e6, .parameters = 40e6, .outputs = 20e6,
+             .diff_inputs = 20e6, .trainable_parameters = 40e6, .diff_outputs = 20e6,
+             .has_grad_boundary = true}
+        );
+        const Estimate est_store = vram_plan.evaluate(tight_gpu, Phase::TrainStore);
+        const Estimate est_remat = vram_plan.evaluate(tight_gpu, Phase::TrainRemat);
+        const Estimate est_opt = vram_plan.evaluate(tight_gpu, Phase::TrainOptimal);
+        check(est_opt.floor <= std::min(est_store.floor, est_remat.floor) + 1e-12);
+        // TrainStore spills across PCIe (HostInterconnect), so it is slower than TrainRemat/TrainOptimal!
+        check(est_store.floor > est_opt.floor);
+    }
 
     malformed({{0, {}, {1}}, {1, {}, {0}}});
     malformed({{2, {}, {99}}});

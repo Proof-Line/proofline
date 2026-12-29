@@ -142,9 +142,22 @@ bind_reduction_search(py::module_& m) {
         .def_readonly("first_scalar", &Plan::first_scalar)
         .def_readonly("second_scalar", &Plan::second_scalar)
         .def_readonly("floor_seconds", &Plan::floor_seconds)
+        .def_readonly("mandatory_reread_bytes", &Plan::mandatory_reread_bytes)
         .def_property_readonly("capacity", [](const Plan& p) {
             return std::pair{p.capacity.register_elements, p.capacity.shared_elements};
         });
+    m.def(
+        "row_reduction_multipass_io",
+        &row_reduction_multipass_io,
+        py::arg("rows"),
+        py::arg("width"),
+        py::arg("elem_bytes"),
+        py::arg("fast_mem_bytes"),
+        py::arg("barriers") = 1.0,
+        py::arg("scalar_out") = false,
+        py::arg("scalar_out_bytes") = 4.0,
+        "Machine-checked multi-pass row-reduction I/O lower bound."
+    );
     py::class_<ReductionRequest>(m, "Request")
         .def(
             py::init(&request),
