@@ -48,7 +48,8 @@ cache, output projection and embedding tables independently, as in
 uses prompt latency rather than a placeholder decode time.
 
 For a **saved decoder**, add `--advise` and/or `--formal-z3` (requires
-`proofline[formal]`) to analyze the prompt graph. The `graph_scope` field
+`z3-solver>=4.12` via `python -m pip install "z3-solver>=4.12"` or local
+`pip install -e ".[formal]"`) to analyze the prompt graph. The `graph_scope` field
 records its batch size, prompt length and **graph** precision (`--dtype`).
 The forward certificate and ranked rewrites cover this graph; the generation
 report separately includes the continuation. Changing only `--gen-len` changes

@@ -132,7 +132,9 @@ def _on_target(
 
 def _require_z3() -> None:
     if z3 is None:
-        raise ImportError("z3-solver is required for Z3 proofs; install `proofline[formal]`.")
+        raise ImportError(
+            'z3-solver is required for Z3 proofs; install via `python -m pip install "z3-solver>=4.12"` (or local `.[formal]`).'
+        )
 
 
 def _q(num: int, den: int = 1) -> Any:
@@ -2953,7 +2955,9 @@ def prove_canonical_bound_z3(
 def derive_symbolic_bounds(op_kind: str = "gemm") -> dict[str, Any]:
     """Derive symbolic closed-form forward/backward bounds and crossover thresholds using SymPy."""
     if sp is None:
-        raise ImportError("Symbolic bounds require SymPy; install proofline[formal].")
+        raise ImportError(
+            'Symbolic bounds require SymPy; install via `python -m pip install "sympy>=1.12"` (or local `.[formal]`).'
+        )
     key = op_kind.lower().strip()
     F, BW, tau, M_sram, b = sp.symbols("F BW tau M_sram b", positive=True, real=True)
 
