@@ -42,6 +42,7 @@ from proofline.scheduling.tight_bounds import (
     CERTIFIED_SFU_DEGREE_TABLE,
     certify_min_estrin_degree,
     estrin_critical_path_cycles,
+    exp2_shift_scaled_error_lb,
 )
 
 if TYPE_CHECKING:
@@ -845,6 +846,14 @@ def _cached_certified_min_degree(
             if cert["min_degree_lb"] > table_deg:
                 table_deg = int(cert["min_degree_lb"])
             matched_certs.append(str(cert["lean_theorem"]))
+        elif name == "exp2" and c_lo == -1 and c_hi == 0:
+            k_hi = math.floor(hi_f)
+            if lo_f <= Fraction(k_hi - 1, 1) and Fraction(k_hi, 1) <= hi_f:
+                scaled_lb = exp2_shift_scaled_error_lb(cert["certified_error_lb"], k_hi)
+                if scaled_lb > eps_f:
+                    if cert["min_degree_lb"] > table_deg:
+                        table_deg = int(cert["min_degree_lb"])
+                    matched_certs.append(f"{cert['lean_theorem']}@shift({k_hi})")
 
     search_cap = min(max_degree, 6)
     min_deg = table_deg

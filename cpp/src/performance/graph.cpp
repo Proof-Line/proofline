@@ -183,19 +183,33 @@ sdpa_k_read_row(const SdpaDesc& d, bool needs_v) noexcept {
     return d.d_q * b_k + (needs_v ? d.d_v * b_v : 0.);
 }
 
-// Weighted mixed-precision & MLA forward product c_Q * c_K (`CausalFlashAttentionIO.lean`).
-// Eliminates b_min collapse (up to 4x on BF16 Q/O + INT4 KV) and MLA 1.89x overcount.
+// Weighted mixed-precision, MLA, and AM-GM d_v-sliced forward quadratic coefficient.
+// - Eliminates b_min collapse (up to 4x on BF16 Q/O + INT4 KV)
+// - Eliminates DeepSeek-V3 MLA 1.889x overcount (`mla_shared_kv = true`)
+// - Accounts for d_v-sliced FlashAttention when d_q * sqrt((b_q*b_k)/(b_o*b_v)) < d_v
+//   (exact AM-GM minimum d_q * d_v * (sqrt(b_q*b_v) + sqrt(b_k*b_o))^2; recovers 4*d_q*d_v*b^2).
 [[nodiscard]] double
 sdpa_fwd_weighted_coeff(const SdpaDesc& d) noexcept {
     const double b_q = std::max(d.b_q, 0.);
+    const double b_k = std::max(d.b_k, 0.);
+    const double b_v = std::max(d.b_v, 0.);
     const double b_o = std::max(d.b_o, 0.);
     const double c_q = d.d_q * b_q + d.d_v * b_o;
     const double c_k = sdpa_k_read_row(d, true);
-    return c_q * c_k;
+    double coeff = c_q * c_k;
+    if (!d.mla_shared_kv && b_o > 0. && b_v > 0.) {
+        const double s_star = d.d_q * std::sqrt((b_q * b_k) / (b_o * b_v));
+        if (s_star < d.d_v) {
+            const double s_term = std::sqrt(b_q * b_v) + std::sqrt(b_k * b_o);
+            coeff = std::min(coeff, d.d_q * d.d_v * s_term * s_term);
+        }
+    }
+    return coeff;
 }
 
 // Exact minimum backward quadratic coefficient across ALL 5 set partitions of {dQ, dK, dV},
-// including {dQ} | {dK, dV} (`CausalFlashAttentionIO.lean` `bwdRowCoeff`).
+// including {dQ} | {dK, dV} (`CausalFlashAttentionIO.lean` `bwdRowCoeff`) and d_v-slicing
+// for the column-decoupled dV-only group.
 [[nodiscard]] double
 sdpa_bwd_weighted_coeff(const SdpaDesc& d) noexcept {
     if (!(d.g_q || d.g_k || d.g_v)) {
@@ -216,7 +230,15 @@ sdpa_bwd_weighted_coeff(const SdpaDesc& d) noexcept {
         const double x = d.d_q * b_q + d.d_v * b_do + (gq ? d.d_q * b_dq : 0.);
         const double y =
             sdpa_k_read_row(d, gq || gk) + (gk ? d.d_q * b_dk : 0.) + (gv ? d.d_v * b_dv : 0.);
-        return x * y;
+        double price = x * y;
+        if (!d.mla_shared_kv && !gq && !gk && gv && b_do > 0. && b_dv > 0.) {
+            const double s_star = d.d_q * std::sqrt((b_q * b_k) / (b_do * b_dv));
+            if (s_star < d.d_v) {
+                const double s_term = std::sqrt(b_q * b_dv) + std::sqrt(b_k * b_do);
+                price = std::min(price, d.d_q * d.d_v * s_term * s_term);
+            }
+        }
+        return price;
     };
 
     if (d.g_q && d.g_k && d.g_v) {
@@ -258,11 +280,91 @@ sdpa_effective_bp(const SdpaDesc& d) noexcept {
     return std::min({std::max(d.b_q, 0.), std::max(d.b_k, 0.), std::max(d.b_v, 0.), std::max(d.b_o, 0.)});
 }
 
+// Exact closed-form stationary segment budget S* = u* M in [M, 4M] for Theorem 2.4
+// unmaterialized fused-epilogue GEMM (`LoomisWhitneyGEMM.lean`).
+// Minimizes (f_part(S) + f_comp(S)) / S over all S > 0 via the strictly monotonic root
+// (A_p / 2) * sqrt(2 + u) * (4 - u) = A_c * (u^2 - 1) on u in [1, 4].
+[[nodiscard]] double
+unmat_gemm_optimal_s(const GemmDesc& d, double m_domain) noexcept {
+    if (!std::isfinite(m_domain) || m_domain <= 0. || d.k <= 0.) {
+        return m_domain;
+    }
+    const double b_a = std::max(d.b_a, 1e-12);
+    const double b_b = std::max(d.b_b, 1e-12);
+    const double b_c = std::max(d.b_c, 1e-12);
+    const double part_mult = d.aliased_ab ? 2.0 : 1.0;
+    const double comp_mult = d.aliased_ab ? 4.0 : 1.0;
+    const double a_p = part_mult * std::sqrt(m_domain) / (3.0 * std::sqrt(3.0) * std::sqrt(b_a * b_b * b_c));
+    const double a_c = comp_mult * m_domain / (4.0 * d.k * b_a * b_b);
+    if (a_c <= 0.)
+        return 4.0 * m_domain;
+    if (a_p <= 0.)
+        return m_domain;
+    double lo = 1.0, hi = 4.0;
+    for (int iter = 0; iter < 48; ++iter) {
+        const double u = 0.5 * (lo + hi);
+        const double deriv_num = 0.5 * a_p * std::sqrt(2.0 + u) * (u - 4.0) + a_c * (u * u - 1.0);
+        if (deriv_num < 0.0) {
+            lo = u;
+        } else {
+            hi = u;
+        }
+    }
+    return 0.5 * (lo + hi) * m_domain;
+}
+
+[[nodiscard]] double
+sdpa_segment_ratio(
+    const SdpaDesc& d,
+    double m_domain,
+    double s_bytes,
+    bool backward
+) noexcept {
+    if (!std::isfinite(m_domain) || m_domain <= 0. || s_bytes <= 0.) {
+        return 0.;
+    }
+    if (d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0. || d.d_q <= 0. || d.d_v <= 0.) {
+        return 0.;
+    }
+    if (backward && !(d.g_q || d.g_k || d.g_v)) {
+        return 0.;
+    }
+    const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
+    const double n_pairs = d.batch * d.h_q * act.pairs_per_head;
+    const double raw_coeff = backward ? sdpa_bwd_weighted_coeff(d) : sdpa_fwd_weighted_coeff(d);
+    if (n_pairs <= 0. || raw_coeff <= 0.) {
+        return 0.;
+    }
+    const double L = m_domain + s_bytes;
+    if (!d.allow_p_mat) {
+        return (4.0 * raw_coeff * n_pairs) / (L * L);
+    }
+    const double b_p = sdpa_effective_bp(d);
+    const double b_min = std::min({
+        std::max(d.b_q, 0.),
+        std::max(d.b_k, 0.),
+        std::max(d.b_v, 0.),
+        std::max(d.b_o, 0.)
+    });
+    const double b_ref = (b_p > 0. && b_min > 0.) ? std::min(b_p, b_min) : std::max(b_p, b_min);
+    if (b_ref <= 0.) {
+        return 0.;
+    }
+    const double l_words = L / b_ref;
+    const double d_eff_sq = raw_coeff / (b_ref * b_ref);
+    const double d_out =
+        !backward
+            ? d.d_v
+            : ((d.g_v ? d.d_v : 0.) + ((d.g_q ? 1.0 : 0.) + (d.g_k ? 1.0 : 0.)) * d.d_q);
+    const double f_seg = sdpa_f_seg_exact(l_words, d_out, d_eff_sq);
+    return f_seg > 0. ? (n_pairs * d_out) / f_seg : 0.;
+}
+
 // Theorem 5.1 (guarded): multi-operator HK bound across GEMM + SDPA stages.
 // Persistent multi-stage graphs may share inputs across stages (KTierHierarchyBounds.lean
 // 8-dot-product 544 B < 640 B counterexample), so persistent multi-stage takes max across
-// stages rather than summing independent ratios; sequential materialized stages use cold
-// zero-loss per-stage floors (or warm -2*p*M / -p*M).
+// stages rather than summing independent ratios; sequential materialized stages use
+// unified superadditive segment accumulation with zero -(p-1)*S cold dead zone.
 [[nodiscard]] double
 graph_hk_for_tier(
     std::span<const Costs> stages,
@@ -300,22 +402,52 @@ graph_hk_for_tier(
         return best;
     }
 
-    // Sequential materialized stages (or single stage): sum exact per-stage floors.
-    Sum total_hk;
-    for (const Costs& c : stages) {
+    // Sequential materialized stages (or single stage): unified superadditive segment ratio.
+    const std::array<double, 3> budgets{m_domain, 2.0 * m_domain, 4.0 * m_domain};
+    double best = 0.;
+    for (const double s : budgets) {
+        Sum segments;
+        for (const Costs& c : stages) {
+            if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
+                segments.add(gemm_segment_ratio(*g, m_domain, s, false, false));
+                if (include_backward) {
+                    segments.add(gemm_segment_ratio(*g, m_domain, s, true, false));
+                }
+            } else if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
+                segments.add(sdpa_segment_ratio(*a, m_domain, s, false));
+                if (include_backward) {
+                    segments.add(sdpa_segment_ratio(*a, m_domain, s, true));
+                }
+            }
+        }
+        const double r = segments.value();
+        if (r <= 0.) {
+            continue;
+        }
+        double q_s = 0.;
+        if (p == 1.0) {
+            q_s = s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0);
+        } else {
+            q_s = s * std::max(0.0, r - 1.0) - (warm_end ? 2.0 * p * m_domain : 0.0);
+        }
+        best = std::max(best, q_s);
+    }
+    // Also never fall below single-stage exact closed-form optimum (e.g. unmaterialized S*).
+    if (stages.size() == 1) {
+        const Costs& c = stages.front();
         if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
-            total_hk.add(gemm_hk_exact(*g, m_domain, p, warm_end, false));
+            best = std::max(best, gemm_hk_exact(*g, m_domain, p, warm_end, false));
             if (include_backward) {
-                total_hk.add(gemm_hk_exact(*g, m_domain, p, warm_end, true));
+                best = std::max(best, gemm_hk_exact(*g, m_domain, p, warm_end, true));
             }
         } else if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
-            total_hk.add(sdpa_hk_fwd_exact(*a, m_domain, p, warm_end));
+            best = std::max(best, sdpa_hk_fwd_exact(*a, m_domain, p, warm_end));
             if (include_backward) {
-                total_hk.add(sdpa_hk_bwd_exact(*a, m_domain, p, warm_end));
+                best = std::max(best, sdpa_hk_bwd_exact(*a, m_domain, p, warm_end));
             }
         }
     }
-    return total_hk.value();
+    return best;
 }
 
 struct CheckpointItem {
@@ -480,41 +612,28 @@ gemm_hk_exact(
     const double p = std::max(1.0, p_eff);
     const bool materialized = backward || d.output_materialized;
     if (materialized) {
-        double mult = 1.0;
-        if (backward) {
-            if (d.aliased_ab) {
-                mult = (d.g_a || d.g_b) ? 1.0 : 0.0;
-            } else {
-                mult = (d.g_a ? 1.0 : 0.0) + (d.g_b ? 1.0 : 0.0);
-            }
-        }
-        if (mult <= 0.) {
+        // Sharp S = 2*M Hong-Kung segment bound (constant 2*sqrt(bA*bB*bC)/sqrt(M),
+        // SYRK aliased 1/sqrt(2)): returns 0.0 when the entire GEMM fits in M (r <= 1),
+        // exact 2*M*(ceil(r)-1) at p=1, and eliminates the -(p-1)*2*M cold parallel
+        // dead zone (`gemm_parallel_cold_zero_deadzone`) when p > 1 and !warm_end.
+        const double s = 2.0 * m_domain;
+        const double r = gemm_segment_ratio(d, m_domain, s, backward, false);
+        if (r <= 0.) {
             return 0.;
         }
-        const double b_a = std::max(d.b_a, 1e-12);
-        const double b_b = std::max(d.b_b, 1e-12);
-        const double b_c = std::max(d.b_c, 1e-12);
-        const double w_mul = mult * d.batch * d.m * d.n * d.k;
-        double q_vol = 0.;
-        if (d.aliased_ab && !backward) {
-            // SYRK-sound aliased constant 1/sqrt(2).
-            const double b_x = std::min(b_a, b_b);
-            q_vol = (b_x * std::sqrt(b_c) / std::sqrt(2.0)) * w_mul / std::sqrt(m_domain);
-        } else {
-            // LoomisWhitneyGEMM.lean `gemm_cold_zero_loss_square_bound` &
-            // `gemm_parallel_cold_zero_deadzone`: exact 2*sqrt(bA*bB*bC)*W / sqrt(M)
-            // with ZERO -M / -P*S dead zone when cold, and -2*P*M when warm.
-            q_vol = (2.0 * std::sqrt(b_a * b_b * b_c) * w_mul) / std::sqrt(m_domain);
+        if (p == 1.0) {
+            return std::max(0.0, s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0));
         }
-        return warm_end ? std::max(0.0, q_vol - 2.0 * p * m_domain) : q_vol;
+        const double q_cold = s * std::max(0.0, r - 1.0);
+        return warm_end ? std::max(0.0, q_cold - 2.0 * p * m_domain) : q_cold;
     }
 
     // Theorem 2.4 unmaterialized fused-epilogue GEMM (`unmat_gemm_io_lower`):
-    // Sweep segment budgets S around M to capture optimal S* (e.g. ~3M).
-    const std::array<double, 7> ratios{0.5, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0};
+    // Exact closed-form stationary point S* = u* M in [M, 4M] plus lower bracket M
+    // (small-W boundary safety), replacing the heuristic 7-point sweep.
+    const double s_opt = unmat_gemm_optimal_s(d, m_domain);
     double best = 0.;
-    for (const double ratio : ratios) {
-        const double s = ratio * m_domain;
+    for (const double s : {s_opt, m_domain}) {
         const double r = gemm_segment_ratio(d, m_domain, s, backward, false);
         if (r <= 0.) {
             continue;
@@ -522,7 +641,7 @@ gemm_hk_exact(
         const double q_s =
             p == 1.0
                 ? s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0)
-                : s * std::max(0.0, r - p) - (warm_end ? p * m_domain : 0.0);
+                : s * std::max(0.0, r - 1.0) - (warm_end ? 2.0 * p * m_domain : 0.0);
         best = std::max(best, q_s);
     }
     return best;
@@ -642,23 +761,20 @@ sdpa_hk_fwd_exact(const SdpaDesc& d, double m_domain, double p_eff, bool warm_en
     if (!std::isfinite(m_domain) || m_domain <= 0.) {
         return 0.;
     }
-    if (d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0. || d.d_q <= 0. || d.d_v <= 0.) {
-        return 0.;
-    }
     const double p = std::max(1.0, p_eff);
-    const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
-    const double n_pairs = d.batch * d.h_q * act.pairs_per_head;
-    const double raw_coeff = sdpa_fwd_weighted_coeff(d);
-    if (n_pairs <= 0. || raw_coeff <= 0.) {
-        return 0.;
+    double best = 0.;
+    for (const double s : {m_domain, 2.0 * m_domain}) {
+        const double r = sdpa_segment_ratio(d, m_domain, s, false);
+        if (r <= 0.) {
+            continue;
+        }
+        const double q_s =
+            p == 1.0
+                ? s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0)
+                : s * std::max(0.0, r - 1.0) - (warm_end ? p * m_domain : 0.0);
+        best = std::max(best, q_s);
     }
-    // CausalFlashAttentionIO.lean `sdpa_trace_allow_p_mat_cold` & `mixed_precision_online_sdpa_io_cold`:
-    //   min(c_Q * c_K, 2 * b_P * M) * N_pairs <= M * Q  (cold zero-loss; warm - p*M).
-    const double b_p = sdpa_effective_bp(d);
-    const double coeff =
-        (d.allow_p_mat && b_p > 0.) ? std::min(raw_coeff, 2.0 * b_p * m_domain) : raw_coeff;
-    const double q_raw = (coeff * n_pairs) / m_domain;
-    return warm_end ? std::max(0.0, q_raw - p * m_domain) : q_raw;
+    return best;
 }
 
 double
@@ -666,24 +782,20 @@ sdpa_hk_bwd_exact(const SdpaDesc& d, double m_domain, double p_eff, bool warm_en
     if (!std::isfinite(m_domain) || m_domain <= 0.) {
         return 0.;
     }
-    if (d.batch <= 0. || d.h_q <= 0. || d.n_q <= 0. || d.n_k <= 0. || d.d_q <= 0. || d.d_v <= 0.) {
-        return 0.;
-    }
-    if (!(d.g_q || d.g_k || d.g_v)) {
-        return 0.;
-    }
     const double p = std::max(1.0, p_eff);
-    const SdpaActiveCounts act = sdpa_active_counts(d.n_q, d.n_k, d.causal, d.bottom_right);
-    const double n_pairs = d.batch * d.h_q * act.pairs_per_head;
-    const double raw_coeff = sdpa_bwd_weighted_coeff(d);
-    if (n_pairs <= 0. || raw_coeff <= 0.) {
-        return 0.;
+    double best = 0.;
+    for (const double s : {m_domain, 2.0 * m_domain}) {
+        const double r = sdpa_segment_ratio(d, m_domain, s, true);
+        if (r <= 0.) {
+            continue;
+        }
+        const double q_s =
+            p == 1.0
+                ? s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0)
+                : s * std::max(0.0, r - 1.0) - (warm_end ? p * m_domain : 0.0);
+        best = std::max(best, q_s);
     }
-    const double b_p = sdpa_effective_bp(d);
-    const double coeff =
-        (d.allow_p_mat && b_p > 0.) ? std::min(raw_coeff, 2.0 * b_p * m_domain) : raw_coeff;
-    const double q_raw = (coeff * n_pairs) / m_domain;
-    return warm_end ? std::max(0.0, q_raw - p * m_domain) : q_raw;
+    return best;
 }
 
 double
@@ -980,8 +1092,9 @@ Plan::evaluate(const Machine& machine, Phase phase) const {
                         unbounded_below ? 0. : std::max(0., static_live + extra_saved_bytes - m_agg);
                     q_comp = std::max(q_comp, 2.0 * q_spill);
                 } else if (!unbounded_below) {
-                    const double shelter = is_warm ? m_agg : 0.;
-                    q_comp += std::max(0., 2.0 * extra_saved_bytes - 2.0 * shelter);
+                    // Internal saved activations are produced and consumed inside the graph,
+                    // so inner tiers (m_agg) shelter them in both Cold and Warm regimes.
+                    q_comp += std::max(0., 2.0 * extra_saved_bytes - 2.0 * m_agg);
                 }
             }
             double q_hk = graph_hk_for_tier(
@@ -1055,7 +1168,7 @@ Plan::evaluate(const Machine& machine, Phase phase) const {
     };
 
     Estimate result;
-    Sum forward_time, backward_time, checkpoint_time;
+    Sum forward_time, backward_time, store_backward_time, checkpoint_time;
     double remat_work = backward_work_;
     double remat_kept_saved = 0.;
     std::vector<CheckpointItem> checkpoint_items;
@@ -1086,6 +1199,17 @@ Plan::evaluate(const Machine& machine, Phase phase) const {
         }
         if (train) {
             if (gradients) {
+                const double store_bwd_t =
+                    roofline::evaluate(
+                        c.dx + c.dw,
+                        std::max(c.store_traffic, c.tiled_backward),
+                        c.gradient_steps,
+                        f,
+                        bw,
+                        tau
+                    )
+                        .seconds;
+                store_backward_time.add(store_bwd_t);
                 const double traffic = phase == Phase::TrainStore
                                            ? std::max(c.store_traffic, c.tiled_backward)
                                            : c.remat_traffic;
@@ -1286,6 +1410,11 @@ Plan::evaluate(const Machine& machine, Phase phase) const {
         break;
     }
     result.stages += backward_time.value();
+    if (phase == Phase::TrainOptimal) {
+        // Storing all activations is a feasible schedule when VRAM permits (or spills via host);
+        // keep TrainOptimal stage sum <= TrainStore stage sum before clamping with result.floor.
+        result.stages = std::min(result.stages, result.forward_stages + store_backward_time.value());
+    }
 
     if (has_ktier) {
         const double active_saved =

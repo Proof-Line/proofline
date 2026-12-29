@@ -512,6 +512,7 @@ def _tier_hk_bytes(
                 b_k = float(node.attrs.get("b_k", b_b) or b_b)
                 b_v = float(node.attrs.get("b_v", b_b) or b_b)
                 b_o = float(node.attrs.get("b_o", b_c) or b_c)
+                b_p = float(node.attrs.get("b_p", 0.0) or 0.0) or min(b_q, b_k, b_v, b_o)
                 causal = bool(node.attrs.get("is_causal", False))
                 alignment = "bottom_right" if bool(node.attrs.get("bottom_right", True)) else "top_left"
                 is_mla = bool(
@@ -519,7 +520,8 @@ def _tier_hk_bytes(
                     or node.attrs.get("mla", False)
                     or node.attrs.get("mla_shared_kv", False)
                 )
-                allow_p_mat = bool(node.attrs.get("allow_saved_p", node.attrs.get("allow_p_mat", False)))
+                # Unconditional L1 allows P materialization unless explicitly disallowed.
+                allow_p_mat = bool(node.attrs.get("allow_p_mat", True))
                 h_q = max(1, int(round(float(node.attrs.get("h_q", b_heads) or b_heads))))
                 h_kv = max(1, int(round(float(node.attrs.get("h_kv", h_q) or h_q))))
                 batch_sdpa = max(1, b_heads // h_q) if b_heads >= h_q else 1
@@ -537,12 +539,12 @@ def _tier_hk_bytes(
                         b_k=b_k,
                         b_v=b_v,
                         b_o=b_o,
+                        b_p=b_p,
                         causal=causal,
                         alignment=alignment,
                         mla=is_mla,
                         p_eff=p_eff,
                         cold=not is_warm,
-                        allow_p_mat=True,
                     )
                 else:
                     sdpa_res = mixed_precision_online_sdpa_io(
@@ -565,8 +567,35 @@ def _tier_hk_bytes(
                         cold=not is_warm,
                     )
                 q_fwd_sdpa = float(sdpa_res["hk_bytes"])
+                n_pairs_sdpa = float(sdpa_res.get("active_pairs", 0.0) or 0.0)
+                # Exact d_v-slicing AM-GM soundness cap (matches graph.cpp / #110):
+                # For non-MLA with s* = d_q * sqrt((b_q*b_k)/(b_o*b_v)) < d_v,
+                # d_v-sliced FA2 achieves coeff = d_q * d_v * (sqrt(b_q*b_v) + sqrt(b_k*b_o))^2.
+                if (
+                    not is_mla
+                    and n_pairs_sdpa > 0.0
+                    and b_o > 0.0
+                    and b_v > 0.0
+                    and (float(d_v) * float(d_v) * b_o * b_v > float(d_q) * float(d_q) * b_q * b_k)
+                ):
+                    coeff_slice = float(d_q * d_v) * (
+                        math.sqrt(b_q * b_v) + math.sqrt(b_k * b_o)
+                    ) ** 2
+                    if allow_p_mat and b_p > 0.0:
+                        coeff_slice = min(coeff_slice, 2.0 * b_p * m_dom)
+                    q_slice_raw = (coeff_slice * n_pairs_sdpa) / m_dom
+                    q_slice = q_slice_raw if not is_warm else max(0.0, q_slice_raw - float(p_eff) * m_dom)
+                    q_fwd_sdpa = min(q_fwd_sdpa, q_slice)
                 q_bwd_sdpa = 0.0
                 if include_bwd and node.requires_grad_in:
+                    g_q = bool(node.attrs.get("g_q", True))
+                    g_k = bool(node.attrs.get("g_k", True))
+                    g_v = bool(node.attrs.get("g_v", True))
+                    b_do = float(node.attrs.get("b_do", b_o) or b_o)
+                    b_dq = float(node.attrs.get("b_dq", b_q) or b_q)
+                    b_dk = float(node.attrs.get("b_dk", b_k) or b_k)
+                    b_dv = float(node.attrs.get("b_dv", b_v) or b_v)
+                    b_lse = float(node.attrs.get("b_lse", 0.0) or 0.0)
                     bwd_res = sdpa_backward_online_io(
                         batch_sdpa,
                         h_q,
@@ -580,6 +609,14 @@ def _tier_hk_bytes(
                         b_k=b_k,
                         b_v=b_v,
                         b_o=b_o,
+                        b_do=b_do,
+                        b_lse=b_lse,
+                        b_dq=b_dq,
+                        b_dk=b_dk,
+                        b_dv=b_dv,
+                        grad_q=g_q,
+                        grad_k=g_k,
+                        grad_v=g_v,
                         causal=causal,
                         alignment=alignment,
                         mla=is_mla,
@@ -587,6 +624,31 @@ def _tier_hk_bytes(
                         cold=not is_warm,
                     )
                     q_bwd_sdpa = float(bwd_res["online_bwd_bytes"])
+                    if n_pairs_sdpa > 0.0:
+                        bwd_coeff = float(bwd_res.get("row_coeff", 0.0) or 0.0)
+                        if (
+                            not is_mla
+                            and g_v
+                            and not g_q
+                            and not g_k
+                            and b_do > 0.0
+                            and b_dv > 0.0
+                            and (float(d_v) * float(d_v) * b_do * b_dv > float(d_q) * float(d_q) * b_q * b_k)
+                        ):
+                            bwd_coeff = min(
+                                bwd_coeff,
+                                float(d_q * d_v) * (math.sqrt(b_q * b_dv) + math.sqrt(b_k * b_do)) ** 2,
+                            )
+                        if allow_p_mat and b_p > 0.0:
+                            bwd_coeff = min(bwd_coeff, 2.0 * b_p * m_dom)
+                        if bwd_coeff > 0.0:
+                            q_bwd_cap_raw = (bwd_coeff * n_pairs_sdpa) / m_dom
+                            q_bwd_cap = (
+                                q_bwd_cap_raw
+                                if not is_warm
+                                else max(0.0, q_bwd_cap_raw - float(p_eff) * m_dom)
+                            )
+                            q_bwd_sdpa = min(q_bwd_sdpa, q_bwd_cap)
                 node_q = q_fwd_sdpa + q_bwd_sdpa
 
         per_node_q.append(node_q)

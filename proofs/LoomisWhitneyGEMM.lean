@@ -2302,4 +2302,1271 @@ end
 #print axioms rmw_hybrid_warm_bound
 #print axioms gemm_w2_fused_and_rmw_witness
 
+/-! ## 10. Universal Rational HBL Optimal Segment (`∀ α = p/q > 1, ∀ M > 0, ∀ S > 0`)
+
+Generalizes `hbl_optimal_segment_lift_gemm` (`α = 3/2`) and `hbl_optimal_segment_lift_sdpa`
+(`α = 2`) to ANY rational HBL exponent `α = p / q > 1` (`0 < q < p`) and ANY positive
+fast-memory size `M > 0` and segment budget `S > 0`.
+
+First builds pure-`Nat` finite products, discrete Bernoulli inequalities, arbitrary-arity
+AM-GM (`amgm_fin`), and 2-value weighted AM-GM (`weighted_amgm_nat` + strict variant)
+with zero Mathlib and zero real-number axioms. -/
+
+section UniversalBounds
+
+private theorem pow_mono_left {a b : Nat} (n : Nat) (h : a ≤ b) : a ^ n ≤ b ^ n := by
+  induction n with
+  | zero => simp
+  | succ n ih =>
+    simpa [Nat.pow_succ] using Nat.mul_le_mul ih h
+
+private theorem pow_strict_mono_left {a b : Nat} (n : Nat) (hn : 0 < n) (h : a < b) :
+    a ^ n < b ^ n := by
+  cases n with
+  | zero => omega
+  | succ k =>
+    induction k with
+    | zero => simpa using h
+    | succ k ih =>
+      have hk : a ^ (k + 1) < b ^ (k + 1) := ih (by omega)
+      have hb : 0 < b ^ (k + 1) := Nat.pow_pos (by omega)
+      rw [Nat.pow_succ, Nat.pow_succ]
+      calc
+        a ^ (k + 1) * a ≤ a ^ (k + 1) * b := Nat.mul_le_mul_left _ (by omega)
+        _ < b ^ (k + 1) * b := Nat.mul_lt_mul_of_pos_right hk (by omega)
+
+private theorem unpow_le {a b n : Nat} (hn : 0 < n) (h : a ^ n ≤ b ^ n) : a ≤ b := by
+  by_cases hab : a ≤ b
+  · exact hab
+  · have hlt : b ^ n < a ^ n := pow_strict_mono_left n hn (by omega)
+    omega
+
+private theorem bernoulli_homog (n u d : Nat) :
+    u ^ (n + 1) + (n + 1) * u ^ n * d ≤ (u + d) ^ (n + 1) := by
+  induction n with
+  | zero => simp
+  | succ k ih =>
+    rw [Nat.pow_succ (u + d)]
+    have hmul := Nat.mul_le_mul_right (u + d) ih
+    have hexp :
+        (u ^ (k + 1) + (k + 1) * u ^ k * d) * (u + d) =
+          u ^ (k + 1 + 1) + (k + 1 + 1) * u ^ (k + 1) * d + (k + 1) * u ^ k * (d * d) := by
+      simp only [Nat.pow_succ, Nat.add_mul, Nat.mul_add]
+      grind
+    omega
+
+private theorem bernoulli_homog_strict (n u d : Nat) (hn : 1 ≤ n) (hu : 0 < u) (hd : 0 < d) :
+    u ^ (n + 1) + (n + 1) * u ^ n * d < (u + d) ^ (n + 1) := by
+  cases n with
+  | zero => omega
+  | succ k =>
+    rw [Nat.pow_succ (u + d)]
+    have ih := bernoulli_homog k u d
+    have hmul := Nat.mul_le_mul_right (u + d) ih
+    have hexp :
+        (u ^ (k + 1) + (k + 1) * u ^ k * d) * (u + d) =
+          u ^ (k + 1 + 1) + (k + 1 + 1) * u ^ (k + 1) * d + (k + 1) * u ^ k * (d * d) := by
+      simp only [Nat.pow_succ, Nat.add_mul, Nat.mul_add]
+      grind
+    have hpos : 0 < (k + 1) * u ^ k * (d * d) :=
+      Nat.mul_pos (Nat.mul_pos (by omega) (Nat.pow_pos hu)) (Nat.mul_pos hd hd)
+    omega
+
+private theorem bernoulli_dual (n u d : Nat) :
+    u * (u + (n + 1) * d) ^ n ≤ (u + n * d) ^ (n + 1) := by
+  induction n generalizing u with
+  | zero => simp
+  | succ k ih =>
+    by_cases hud : u + d = 0
+    · have hu : u = 0 := by omega
+      subst hu; simp
+    · have hpos : 0 < u + d := by omega
+      have hih := ih (u + d)
+      have h1 : u + d + (k + 1) * d = u + (k + 2) * d := by grind
+      have h2 : u + d + k * d = u + (k + 1) * d := by grind
+      rw [h1, h2] at hih
+      have hmul :
+          (u + d) * (u * (u + (k + 2) * d) ^ (k + 1)) ≤
+            (u + d) * (u + (k + 1) * d) ^ (k + 2) := by
+        have hstep1 :
+            (u + d) * (u * (u + (k + 2) * d) ^ (k + 1)) =
+              (u * (u + (k + 2) * d)) * ((u + d) * (u + (k + 2) * d) ^ k) := by
+          rw [Nat.pow_succ]; ac_rfl
+        have hstep2 :
+            u * (u + (k + 2) * d) ≤ (u + d) * (u + (k + 1) * d) := by
+          have : (u + d) * (u + (k + 1) * d) = u * (u + (k + 2) * d) + (k + 1) * d * d := by grind
+          omega
+        calc
+          (u + d) * (u * (u + (k + 2) * d) ^ (k + 1))
+              = (u * (u + (k + 2) * d)) * ((u + d) * (u + (k + 2) * d) ^ k) := hstep1
+          _ ≤ (u * (u + (k + 2) * d)) * (u + (k + 1) * d) ^ (k + 1) :=
+              Nat.mul_le_mul_left _ hih
+          _ ≤ ((u + d) * (u + (k + 1) * d)) * (u + (k + 1) * d) ^ (k + 1) :=
+              Nat.mul_le_mul_right _ hstep2
+          _ = (u + d) * (u + (k + 1) * d) ^ (k + 2) := by
+              rw [Nat.pow_succ (u + (k + 1) * d) (k + 1)]; ac_rfl
+      exact Nat.le_of_mul_le_mul_left hmul hpos
+
+private theorem bernoulli_dual_strict (n u d : Nat) (hn : 1 ≤ n) (hu : 0 < u) (hd : 0 < d) :
+    u * (u + (n + 1) * d) ^ n < (u + n * d) ^ (n + 1) := by
+  cases n with
+  | zero => omega
+  | succ k =>
+    have hpos : 0 < u + d := by omega
+    have hih := bernoulli_dual k (u + d) d
+    have h1 : u + d + (k + 1) * d = u + (k + 2) * d := by grind
+    have h2 : u + d + k * d = u + (k + 1) * d := by grind
+    rw [h1, h2] at hih
+    have hstep2 : u * (u + (k + 2) * d) < (u + d) * (u + (k + 1) * d) := by
+      have : (u + d) * (u + (k + 1) * d) = u * (u + (k + 2) * d) + (k + 1) * (d * d) := by grind
+      have hp : 0 < (k + 1) * (d * d) := Nat.mul_pos (by omega) (Nat.mul_pos hd hd)
+      omega
+    have hpowpos : 0 < (u + (k + 1) * d) ^ (k + 1) := Nat.pow_pos (by omega)
+    have hmul :
+        (u + d) * (u * (u + (k + 2) * d) ^ (k + 1)) <
+          (u + d) * (u + (k + 1) * d) ^ (k + 2) := by
+      have hstep1 :
+          (u + d) * (u * (u + (k + 2) * d) ^ (k + 1)) =
+            (u * (u + (k + 2) * d)) * ((u + d) * (u + (k + 2) * d) ^ k) := by
+        rw [Nat.pow_succ]; ac_rfl
+      calc
+        (u + d) * (u * (u + (k + 2) * d) ^ (k + 1))
+            = (u * (u + (k + 2) * d)) * ((u + d) * (u + (k + 2) * d) ^ k) := hstep1
+        _ ≤ (u * (u + (k + 2) * d)) * (u + (k + 1) * d) ^ (k + 1) :=
+            Nat.mul_le_mul_left _ hih
+        _ < ((u + d) * (u + (k + 1) * d)) * (u + (k + 1) * d) ^ (k + 1) :=
+            Nat.mul_lt_mul_of_pos_right hstep2 hpowpos
+        _ = (u + d) * (u + (k + 1) * d) ^ (k + 2) := by
+            rw [Nat.pow_succ (u + (k + 1) * d) (k + 1)]; ac_rfl
+    exact Nat.lt_of_mul_lt_mul_left hmul
+
+/-- Elementary 1-vs-`n` weighted AM-GM in pure `Nat`:
+    `(n + 1)^(n + 1) * x * y^n ≤ (x + n * y)^(n + 1)`. -/
+theorem amgm_1_n (n x y : Nat) :
+    (n + 1) ^ (n + 1) * (x * y ^ n) ≤ (x + n * y) ^ (n + 1) := by
+  by_cases hxy : y ≤ x
+  · let d := x - y
+    have hx : x = y + d := by omega
+    have hsum : x + n * y = (n + 1) * y + d := by grind
+    rw [hsum]
+    have hb := bernoulli_homog n ((n + 1) * y) d
+    have hmul :
+        (n + 1) ^ (n + 1) * (x * y ^ n) =
+          ((n + 1) * y) ^ (n + 1) + (n + 1) * ((n + 1) * y) ^ n * d := by
+      rw [hx, Nat.mul_pow, Nat.mul_pow, Nat.pow_succ (n + 1), Nat.pow_succ y]
+      grind
+    omega
+  · let d := y - x
+    have hy : y = x + d := by omega
+    have h1 : (n + 1) * x + n * d = x + n * y := by grind
+    have h2 : (n + 1) * x + (n + 1) * d = (n + 1) * y := by grind
+    have hd := bernoulli_dual n ((n + 1) * x) d
+    rw [h1, h2] at hd
+    have hmul : (n + 1) ^ (n + 1) * (x * y ^ n) = ((n + 1) * x) * ((n + 1) * y) ^ n := by
+      rw [Nat.mul_pow, Nat.pow_succ (n + 1)]; ac_rfl
+    rw [hmul]
+    exact hd
+
+/-- Strict 1-vs-`n` weighted AM-GM when `1 ≤ n` and `x ≠ y`. -/
+theorem amgm_1_n_strict (n x y : Nat) (hn : 1 ≤ n) (hne : x ≠ y) :
+    (n + 1) ^ (n + 1) * (x * y ^ n) < (x + n * y) ^ (n + 1) := by
+  by_cases hx0 : x = 0
+  · subst hx0
+    have hy : 0 < y := by omega
+    simp only [Nat.zero_mul, Nat.mul_zero, Nat.zero_add]
+    exact Nat.pow_pos (Nat.mul_pos (by omega) hy)
+  · by_cases hy0 : y = 0
+    · subst hy0
+      have hx : 0 < x := by omega
+      have h0 : 0 ^ n = 0 := Nat.zero_pow (by omega)
+      simp only [h0, Nat.mul_zero, Nat.add_zero]
+      exact Nat.pow_pos hx
+    · have hxpos : 0 < x := by omega
+      have hypos : 0 < y := by omega
+      by_cases hxy : y ≤ x
+      · let d := x - y
+        have hdpos : 0 < d := by omega
+        have hx : x = y + d := by omega
+        have hsum : x + n * y = (n + 1) * y + d := by grind
+        rw [hsum]
+        have hb := bernoulli_homog_strict n ((n + 1) * y) d hn (Nat.mul_pos (by omega) hypos) hdpos
+        have hmul :
+            (n + 1) ^ (n + 1) * (x * y ^ n) =
+              ((n + 1) * y) ^ (n + 1) + (n + 1) * ((n + 1) * y) ^ n * d := by
+          rw [hx, Nat.mul_pow, Nat.mul_pow, Nat.pow_succ (n + 1), Nat.pow_succ y]
+          grind
+        omega
+      · let d := y - x
+        have hdpos : 0 < d := by omega
+        have hy : y = x + d := by omega
+        have h1 : (n + 1) * x + n * d = x + n * y := by grind
+        have h2 : (n + 1) * x + (n + 1) * d = (n + 1) * y := by grind
+        have hd := bernoulli_dual_strict n ((n + 1) * x) d hn (Nat.mul_pos (by omega) hxpos) hdpos
+        rw [h1, h2] at hd
+        have hmul : (n + 1) ^ (n + 1) * (x * y ^ n) = ((n + 1) * x) * ((n + 1) * y) ^ n := by
+          rw [Nat.mul_pow, Nat.pow_succ (n + 1)]; ac_rfl
+        rw [hmul]
+        exact hd
+
+/-- **Exact Pure-`Nat` 2-Value Weighted AM-GM**:
+    For all nonnegative integers `q, r, x, y`,
+    `(q + r)^(q + r) * (x^q * y^r) ≤ (q * x + r * y)^(q + r)`. -/
+theorem weighted_amgm_nat (q r x y : Nat) :
+    (q + r) ^ (q + r) * (x ^ q * y ^ r) ≤ (q * x + r * y) ^ (q + r) := by
+  induction q with
+  | zero =>
+    simp [Nat.mul_pow]
+  | succ q ih =>
+    by_cases hqr : q + r = 0
+    · have hq0 : q = 0 := by omega
+      have hr0 : r = 0 := by omega
+      subst hq0; subst hr0; simp
+    · let n := q + r
+      have hn : 0 < n := by omega
+      let S := q * x + r * y
+      have hstep := amgm_1_n n (n * x) S
+      have hscale :
+          n ^ (n + 1) * ((n + 1) ^ (n + 1) * (x ^ (q + 1) * y ^ r)) ≤
+            n ^ (n + 1) * ((q + 1) * x + r * y) ^ (n + 1) := by
+        have h1 :
+            n ^ (n + 1) * ((n + 1) ^ (n + 1) * (x ^ (q + 1) * y ^ r)) =
+              (n + 1) ^ (n + 1) * ((n * x) * (n ^ n * (x ^ q * y ^ r))) := by
+          rw [Nat.pow_succ n, Nat.pow_succ x]; ac_rfl
+        have h2 : (n * x + n * S) ^ (n + 1) = n ^ (n + 1) * ((q + 1) * x + r * y) ^ (n + 1) := by
+          have : n * x + n * S = n * ((q + 1) * x + r * y) := by
+            simp only [S]; grind
+          rw [this, Nat.mul_pow]
+        calc
+          n ^ (n + 1) * ((n + 1) ^ (n + 1) * (x ^ (q + 1) * y ^ r))
+              = (n + 1) ^ (n + 1) * ((n * x) * (n ^ n * (x ^ q * y ^ r))) := h1
+          _ ≤ (n + 1) ^ (n + 1) * ((n * x) * S ^ n) :=
+              Nat.mul_le_mul_left _ (Nat.mul_le_mul_left _ ih)
+          _ ≤ (n * x + n * S) ^ (n + 1) := hstep
+          _ = n ^ (n + 1) * ((q + 1) * x + r * y) ^ (n + 1) := h2
+      have hgoal := Nat.le_of_mul_le_mul_left hscale (Nat.pow_pos hn)
+      have hidx : q + 1 + r = n + 1 := by omega
+      simpa [hidx] using hgoal
+
+/-- Strict 2-value weighted AM-GM when both weights are positive and `x ≠ y`. -/
+theorem weighted_amgm_nat_strict (q r x y : Nat) (hq : 0 < q) (hr : 0 < r) (hne : x ≠ y) :
+    (q + r) ^ (q + r) * (x ^ q * y ^ r) < (q * x + r * y) ^ (q + r) := by
+  by_cases hx0 : x = 0
+  · subst hx0
+    have hy : 0 < y := by omega
+    have h0 : 0 ^ q = 0 := Nat.zero_pow hq
+    simp only [h0, Nat.zero_mul, Nat.mul_zero, Nat.zero_add]
+    exact Nat.pow_pos (Nat.mul_pos hr hy)
+  · by_cases hy0 : y = 0
+    · subst hy0
+      have hx : 0 < x := by omega
+      have h0 : 0 ^ r = 0 := Nat.zero_pow hr
+      simp only [h0, Nat.mul_zero, Nat.add_zero]
+      exact Nat.pow_pos (Nat.mul_pos hq hx)
+    · cases q with
+      | zero => omega
+      | succ q' =>
+        induction q' with
+        | zero =>
+          have h := amgm_1_n_strict r x y hr hne
+          have h1 : 1 + r = r + 1 := by omega
+          simpa [h1] using h
+        | succ k ih =>
+          have hlt := ih (by omega)
+          let q := k + 1
+          let n := q + r
+          have hn : 0 < n := by omega
+          let S := q * x + r * y
+          have hstep := amgm_1_n n (n * x) S
+          have hnxpos : 0 < (n + 1) ^ (n + 1) * (n * x) :=
+            Nat.mul_pos (Nat.pow_pos (by omega)) (Nat.mul_pos hn (by omega))
+          have hscale :
+              n ^ (n + 1) * ((n + 1) ^ (n + 1) * (x ^ (q + 1) * y ^ r)) <
+                n ^ (n + 1) * ((q + 1) * x + r * y) ^ (n + 1) := by
+            have h1 :
+                n ^ (n + 1) * ((n + 1) ^ (n + 1) * (x ^ (q + 1) * y ^ r)) =
+                  ((n + 1) ^ (n + 1) * (n * x)) * (n ^ n * (x ^ q * y ^ r)) := by
+              rw [Nat.pow_succ n, Nat.pow_succ x]; ac_rfl
+            have h2 : (n * x + n * S) ^ (n + 1) = n ^ (n + 1) * ((q + 1) * x + r * y) ^ (n + 1) := by
+              have : n * x + n * S = n * ((q + 1) * x + r * y) := by
+                simp only [S]; grind
+              rw [this, Nat.mul_pow]
+            calc
+              n ^ (n + 1) * ((n + 1) ^ (n + 1) * (x ^ (q + 1) * y ^ r))
+                  = ((n + 1) ^ (n + 1) * (n * x)) * (n ^ n * (x ^ q * y ^ r)) := h1
+              _ < ((n + 1) ^ (n + 1) * (n * x)) * S ^ n :=
+                  Nat.mul_lt_mul_of_pos_left hlt hnxpos
+              _ = (n + 1) ^ (n + 1) * ((n * x) * S ^ n) := by ac_rfl
+              _ ≤ (n * x + n * S) ^ (n + 1) := hstep
+              _ = n ^ (n + 1) * ((q + 1) * x + r * y) ^ (n + 1) := h2
+          have hgoal := Nat.lt_of_mul_lt_mul_left hscale
+          have hidx : k + 1 + 1 + r = n + 1 := by omega
+          simpa [q, hidx] using hgoal
+
+/-- **Universal Rational HBL Optimal Segment Theorem (`∀ α = p/q > 1, ∀ M > 0, ∀ S > 0`)**:
+    For ANY rational HBL exponent `α = p / q > 1` (`0 < q < p`), ANY memory size `M > 0`,
+    and ANY segment budget `S`, the stationary segment `S* = 2 * q * M / (p - q)` globally
+    maximizes `S / (2 * M + S)^(p / q)` across ALL `S`:
+      `S^q * (2 * p * M)^p ≤ (2 * q * M)^q * (p - q)^(p - q) * (2 * M + S)^p`. -/
+theorem hbl_optimal_segment_universal (p q M S : Nat) (hq : 0 < q) (hlt : q < p) (hM : 0 < M) :
+    S ^ q * (2 * p * M) ^ p ≤
+      (2 * q * M) ^ q * (p - q) ^ (p - q) * (2 * M + S) ^ p := by
+  have _ := hM
+  let r := p - q
+  have hr : 0 < r := by omega
+  have hqr : q + r = p := by omega
+  have hw := weighted_amgm_nat q r (r * S) (2 * q * M)
+  rw [hqr] at hw
+  have hsum : q * (r * S) + r * (2 * q * M) = q * r * (2 * M + S) := by grind
+  rw [hsum] at hw
+  have hfac : 0 < r ^ q * q ^ r := Nat.mul_pos (Nat.pow_pos hr) (Nat.pow_pos hq)
+  have hmul := Nat.mul_le_mul_right ((2 * M) ^ q) hw
+  have hlhs :
+      p ^ p * ((r * S) ^ q * (2 * q * M) ^ r) * (2 * M) ^ q =
+        (r ^ q * q ^ r) * (S ^ q * (2 * p * M) ^ p) := by
+    have h2m : (2 * M) ^ r * (2 * M) ^ q = (2 * M) ^ p := by
+      rw [← Nat.pow_add, Nat.add_comm r q, hqr]
+    have h2pm : (2 * p * M) ^ p = p ^ p * (2 * M) ^ p := by
+      have : 2 * p * M = p * (2 * M) := by ac_rfl
+      rw [this, Nat.mul_pow]
+    have h2qm : (2 * q * M) ^ r = q ^ r * (2 * M) ^ r := by
+      have : 2 * q * M = q * (2 * M) := by ac_rfl
+      rw [this, Nat.mul_pow]
+    rw [Nat.mul_pow, h2qm, h2pm, ← h2m]
+    ac_rfl
+  have hrhs :
+      (q * r * (2 * M + S)) ^ p * (2 * M) ^ q =
+        (r ^ q * q ^ r) * ((2 * q * M) ^ q * r ^ r * (2 * M + S) ^ p) := by
+    have hqp : q ^ p = q ^ q * q ^ r := by rw [← Nat.pow_add, hqr]
+    have hrp : r ^ p = r ^ q * r ^ r := by rw [← Nat.pow_add, hqr]
+    have h2qm : (2 * q * M) ^ q = q ^ q * (2 * M) ^ q := by
+      have : 2 * q * M = q * (2 * M) := by ac_rfl
+      rw [this, Nat.mul_pow]
+    rw [Nat.mul_pow, Nat.mul_pow, hqp, hrp, h2qm]
+    ac_rfl
+  rw [hlhs, hrhs] at hmul
+  exact Nat.le_of_mul_le_mul_left hmul hfac
+
+/-- Strict global optimality of `S* = 2 * q * M / (p - q)` whenever `(p - q) * S ≠ 2 * q * M`. -/
+theorem hbl_optimal_segment_strict_opt (p q M S : Nat)
+    (hq : 0 < q) (hlt : q < p) (hM : 0 < M) (hne : (p - q) * S ≠ 2 * q * M) :
+    S ^ q * (2 * p * M) ^ p <
+      (2 * q * M) ^ q * (p - q) ^ (p - q) * (2 * M + S) ^ p := by
+  let r := p - q
+  have hr : 0 < r := by omega
+  have hqr : q + r = p := by omega
+  have hw := weighted_amgm_nat_strict q r (r * S) (2 * q * M) hq hr hne
+  rw [hqr] at hw
+  have hsum : q * (r * S) + r * (2 * q * M) = q * r * (2 * M + S) := by grind
+  rw [hsum] at hw
+  have hmul := Nat.mul_lt_mul_of_pos_right hw (Nat.pow_pos (by omega : 0 < 2 * M) : 0 < (2 * M) ^ q)
+  have hlhs :
+      p ^ p * ((r * S) ^ q * (2 * q * M) ^ r) * (2 * M) ^ q =
+        (r ^ q * q ^ r) * (S ^ q * (2 * p * M) ^ p) := by
+    have h2m : (2 * M) ^ r * (2 * M) ^ q = (2 * M) ^ p := by
+      rw [← Nat.pow_add, Nat.add_comm r q, hqr]
+    have h2pm : (2 * p * M) ^ p = p ^ p * (2 * M) ^ p := by
+      have : 2 * p * M = p * (2 * M) := by ac_rfl
+      rw [this, Nat.mul_pow]
+    have h2qm : (2 * q * M) ^ r = q ^ r * (2 * M) ^ r := by
+      have : 2 * q * M = q * (2 * M) := by ac_rfl
+      rw [this, Nat.mul_pow]
+    rw [Nat.mul_pow, h2qm, h2pm, ← h2m]
+    ac_rfl
+  have hrhs :
+      (q * r * (2 * M + S)) ^ p * (2 * M) ^ q =
+        (r ^ q * q ^ r) * ((2 * q * M) ^ q * r ^ r * (2 * M + S) ^ p) := by
+    have hqp : q ^ p = q ^ q * q ^ r := by rw [← Nat.pow_add, hqr]
+    have hrp : r ^ p = r ^ q * r ^ r := by rw [← Nat.pow_add, hqr]
+    have h2qm : (2 * q * M) ^ q = q ^ q * (2 * M) ^ q := by
+      have : 2 * q * M = q * (2 * M) := by ac_rfl
+      rw [this, Nat.mul_pow]
+    rw [Nat.mul_pow, Nat.mul_pow, hqp, hrp, h2qm]
+    ac_rfl
+  rw [hlhs, hrhs] at hmul
+  exact Nat.lt_of_mul_lt_mul_left hmul
+
+/-- For ANY rational exponent `α = p/q > 1` with `p ≠ 3 * q` (`S* ≠ M`), optimizing at `S*`
+    strictly improves over Proofline's hardcoded `S = M` for ALL `M > 0`. -/
+theorem hbl_optimal_segment_strict_lift_over_M (p q M : Nat)
+    (hq : 0 < q) (hlt : q < p) (hne : p ≠ 3 * q) (hM : 0 < M) :
+    M ^ q * (2 * p * M) ^ p <
+      (2 * q * M) ^ q * (p - q) ^ (p - q) * (3 * M) ^ p := by
+  have hne' : (p - q) * M ≠ 2 * q * M := by
+    intro heq
+    have heq' : (p - q) * M = (2 * q) * M := by grind
+    have hsub : p - q = 2 * q := Nat.eq_of_mul_eq_mul_right hM heq'
+    omega
+  have h := hbl_optimal_segment_strict_opt p q M M hq hlt hM hne'
+  have h3 : 2 * M + M = 3 * M := by omega
+  simpa [h3] using h
+
+/-- Corollaries recovering GEMM (`α = 3/2`, `S* = 4M`), SDPA (`α = 2`, `S* = 2M`),
+    and 4-tensor contractions (`α = 4/3`, `S* = 6M`, `1.622x` lift) directly from the
+    universal theorem. -/
+theorem hbl_universal_corollaries (M S : Nat) (hM : 0 < M) :
+    (S ^ 2 * (6 * M) ^ 3 ≤ (4 * M) ^ 2 * (2 * M + S) ^ 3) ∧
+    (S * (4 * M) ^ 2 ≤ (2 * M) * (2 * M + S) ^ 2) ∧
+    (S ^ 3 * (8 * M) ^ 4 ≤ (6 * M) ^ 3 * (2 * M + S) ^ 4) ∧
+    (M ^ 3 * (8 * M) ^ 4 < (6 * M) ^ 3 * (3 * M) ^ 4) := by
+  have hgemm := hbl_optimal_segment_universal 3 2 M S (by omega) (by omega) hM
+  have hsdpa := hbl_optimal_segment_universal 2 1 M S (by omega) (by omega) hM
+  have h4 := hbl_optimal_segment_universal 4 3 M S (by omega) (by omega) hM
+  have h4lift := hbl_optimal_segment_strict_lift_over_M 4 3 M (by omega) (by omega) (by omega) hM
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simpa using hgemm
+  · simpa using hsdpa
+  · simpa using h4
+  · simpa using h4lift
+
+/-! ## 11. Universal Closed-Form Unmaterialized GEMM Optimal Segment (Theorem 2.4)
+
+Certifies exact global optimality for both branches of Proofline Theorem 2.4
+(`F_part ∝ (2M + S)^(3/2)` minimized at `S* = 4M`, `F_comp ∝ (M + S)^2` minimized at `S* = M`),
+proves that ALL budgets outside `[M, 4M]` are strictly dominated on BOTH terms simultaneously,
+and proves strict monotonicity of the stationary condition on `[M, 4M]`, guaranteeing a unique
+global optimum `S* = u* M ∈ [M, 4M]` for every `(M, K, b_A, b_B, b_C)`. -/
+
+/-- Pure `F_part` global optimality: `S* = 4M` uniquely maximizes `S / (2M + S)^(3/2)` over all `S`. -/
+theorem unmat_fpart_global_opt (M S : Nat) (hM : 0 < M) :
+    S ^ 2 * (6 * M) ^ 3 ≤ (4 * M) ^ 2 * (2 * M + S) ^ 3 := by
+  simpa using hbl_optimal_segment_universal 3 2 M S (by omega) (by omega) hM
+
+theorem unmat_fpart_strict_opt (M S : Nat) (hM : 0 < M) (hne : S ≠ 4 * M) :
+    S ^ 2 * (6 * M) ^ 3 < (4 * M) ^ 2 * (2 * M + S) ^ 3 := by
+  have hne' : (3 - 2) * S ≠ 2 * 2 * M := by omega
+  simpa using hbl_optimal_segment_strict_opt 3 2 M S (by omega) (by omega) hM hne'
+
+/-- Pure `F_comp` global optimality: `S* = M` uniquely maximizes `S / (M + S)^2` over all `S`. -/
+theorem unmat_fcomp_global_opt (M S : Nat) : 4 * M * S ≤ (M + S) ^ 2 := by
+  have h := fourProduct M S
+  have hsq : (M + S) ^ 2 = (M + S) * (M + S) := by simp [Nat.pow_succ]
+  rw [hsq, Nat.mul_assoc]; exact h
+
+theorem unmat_fcomp_strict_opt (M S : Nat) (hne : S ≠ M) : 4 * M * S < (M + S) ^ 2 := by
+  by_cases hle : M ≤ S
+  · let d := S - M
+    have hd : 0 < d := by omega
+    have hS : S = M + d := by omega
+    have hid : (M + S) ^ 2 = 4 * M * S + d * d := by
+      rw [hS]; simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul]; grind
+    have hpos : 0 < d * d := Nat.mul_pos hd hd
+    omega
+  · let d := M - S
+    have hd : 0 < d := by omega
+    have hM : M = S + d := by omega
+    have hid : (M + S) ^ 2 = 4 * M * S + d * d := by
+      rw [hM]; simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul]; grind
+    have hpos : 0 < d * d := Nat.mul_pos hd hd
+    omega
+
+/-- Below `M`, `S = M` strictly dominates ANY `0 < S < M` on BOTH `F_part` and `F_comp`
+    simultaneously, so the Theorem 2.4 global optimum can never satisfy `S* < M`. -/
+theorem unmat_opt_bracket_below_M (M S : Nat) (hS : 0 < S) (hlt : S < M) :
+    27 * M * S ^ 2 < (2 * M + S) ^ 3 ∧ 4 * M * S < (M + S) ^ 2 := by
+  refine ⟨?_, unmat_fcomp_strict_opt M S (by omega)⟩
+  let d := M - S
+  have hd : 0 < d := by omega
+  have hM : M = S + d := by omega
+  have hid : (2 * M + S) ^ 3 = 27 * M * S ^ 2 + d * (8 * d * d + 36 * d * S + 27 * S * S) := by
+    rw [hM]; simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul]; grind
+  have hss : 0 < 27 * S * S := Nat.mul_pos (Nat.mul_pos (by omega) hS) hS
+  have hpos : 0 < d * (8 * d * d + 36 * d * S + 27 * S * S) :=
+    Nat.mul_pos hd (by omega)
+  omega
+
+/-- Above `4M`, `S = 4M` strictly dominates ANY `S > 4M` on BOTH `F_part` and `F_comp`
+    simultaneously, so the Theorem 2.4 global optimum can never satisfy `S* > 4M`. -/
+theorem unmat_opt_bracket_above_4M (M S : Nat) (hM : 0 < M) (hgt : 4 * M < S) :
+    27 * M * S ^ 2 < 2 * (2 * M + S) ^ 3 ∧ 25 * M * S < 4 * (M + S) ^ 2 := by
+  let d := S - 4 * M
+  have hd : 0 < d := by omega
+  have hS : S = 4 * M + d := by omega
+  refine ⟨?_, ?_⟩
+  · have hid : 2 * (2 * M + S) ^ 3 = 27 * M * S ^ 2 + d * d * (9 * M + 2 * d) := by
+      rw [hS]; simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul]; grind
+    have hpos : 0 < d * d * (9 * M + 2 * d) :=
+      Nat.mul_pos (Nat.mul_pos hd hd) (by omega)
+    omega
+  · have hid : 4 * (M + S) ^ 2 = 25 * M * S + d * (15 * M + 4 * d) := by
+      rw [hS]; simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul]; grind
+    have hpos : 0 < d * (15 * M + 4 * d) := Nat.mul_pos hd (by omega)
+    omega
+
+/-- Strict monotonicity of the Theorem 2.4 stationary condition on `[M, 4M]`:
+    as `S` increases from `S1` to `S2` in `[M, 4M]`, the `F_part` derivative magnitude
+    `(2M + S) * (4M - S)^2` strictly decreases while the `F_comp` derivative magnitude
+    `S^2 - M^2` strictly increases, certifying uniqueness of `S* ∈ [M, 4M]`. -/
+theorem unmat_stationary_monotone (M S1 S2 : Nat)
+    (h1 : M ≤ S1) (h12 : S1 < S2) (h2 : S2 ≤ 4 * M) :
+    (2 * M + S2) * (4 * M - S2) ^ 2 < (2 * M + S1) * (4 * M - S1) ^ 2 ∧
+    S1 ^ 2 - M ^ 2 < S2 ^ 2 - M ^ 2 := by
+  refine ⟨?_, ?_⟩
+  · let r := 4 * M - S2
+    let d := S2 - S1
+    have hd : 0 < d := by omega
+    have hr1 : 4 * M - S1 = r + d := by omega
+    have hle3 : r + d ≤ 3 * M := by omega
+    let t := 3 * M - (r + d)
+    have h2s1' : 2 * M + S1 = r + d + 2 * t := by omega
+    have h2s2' : 2 * M + S2 = r + 2 * d + 2 * t := by omega
+    rw [hr1, h2s1', h2s2']
+    have hid :
+        (r + d + 2 * t) * (r + d) ^ 2 =
+          (r + 2 * d + 2 * t) * r ^ 2 +
+            d * (r * r + 3 * r * d + d * d + 4 * t * r + 2 * t * d) := by
+      simp only [Nat.pow_succ, Nat.pow_zero, Nat.one_mul]; grind
+    have hdd : 0 < d * d := Nat.mul_pos hd hd
+    have hpos : 0 < d * (r * r + 3 * r * d + d * d + 4 * t * r + 2 * t * d) :=
+      Nat.mul_pos hd (by omega)
+    change (r + 2 * d + 2 * t) * r ^ 2 < (r + d + 2 * t) * (r + d) ^ 2
+    omega
+  · have hsq1 : M ^ 2 ≤ S1 ^ 2 := pow_mono_left 2 h1
+    have hsq12 : S1 ^ 2 < S2 ^ 2 := pow_strict_mono_left 2 (by omega) h12
+    omega
+
+/-! ## 12. Universal `d`-Dimensional Discrete Loomis-Whitney Inequality (`∀ d ≥ 2`)
+
+Proves the general `d`-dimensional discrete Loomis-Whitney inequality in pure `Nat`
+(`import Std` only, zero Mathlib) for ALL `d = k + 2 ≥ 2`:
+  `(boxSum (k + 2) dims v) ^ (k + 1) ≤ ∏_{r : Fin (k + 2)} boxSum (k + 1) (dropCoord r dims) (proj r)`
+via:
+1. Arbitrary-arity pure-`Nat` AM-GM (`amgm_fin`, from `amgm_1_n`);
+2. Exact pure-`Nat` `m`-factor discrete Hölder inequality (`holder_fin`, from `amgm_fin` +
+   binomial expansion `add_pow_eq_sum_binom`);
+3. Induction on `k` (dimension `d = k + 2`) slicing along `Fin.last (k + 1)` and applying
+   `holder_fin (k + 1)`!
+Recovers 3D GEMM (`k = 1`, `|S|^2 ≤ |π_0|·|π_1|·|π_2|`) and 4D attention/contraction
+(`k = 2`, `|S|^3 ≤ |π_0|·|π_1|·|π_2|·|π_3|`) as immediate corollaries. -/
+
+def prodFin : (m : Nat) → (Fin m → Nat) → Nat
+  | 0, _ => 1
+  | m + 1, g => prodFin m (fun i => g i.castSucc) * g (Fin.last m)
+
+def sumFin : (m : Nat) → (Fin m → Nat) → Nat
+  | 0, _ => 0
+  | m + 1, g => sumFin m (fun i => g i.castSucc) + g (Fin.last m)
+
+private theorem prodFin_congr {m : Nat} {f g : Fin m → Nat}
+    (h : ∀ i, f i = g i) : prodFin m f = prodFin m g := by
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    simp only [prodFin, ih (fun i => h i.castSucc), h (Fin.last m)]
+
+private theorem prodFin_mono {m : Nat} {f g : Fin m → Nat}
+    (h : ∀ i, f i ≤ g i) : prodFin m f ≤ prodFin m g := by
+  induction m with
+  | zero => exact Nat.le_refl 1
+  | succ m ih =>
+    exact Nat.mul_le_mul (ih (fun i => h i.castSucc)) (h (Fin.last m))
+
+private theorem prodFin_mul {m : Nat} (f g : Fin m → Nat) :
+    prodFin m (fun i => f i * g i) = prodFin m f * prodFin m g := by
+  induction m with
+  | zero => simp [prodFin]
+  | succ m ih =>
+    simp only [prodFin, ih]; ac_rfl
+
+private theorem prodFin_const (m c : Nat) : prodFin m (fun _ => c) = c ^ m := by
+  induction m with
+  | zero => simp [prodFin]
+  | succ m ih => simp [prodFin, ih, Nat.pow_succ]
+
+private theorem prodFin_pos {m : Nat} {f : Fin m → Nat}
+    (h : ∀ i, 0 < f i) : 0 < prodFin m f := by
+  induction m with
+  | zero => exact Nat.zero_lt_one
+  | succ m ih => exact Nat.mul_pos (ih (fun i => h i.castSucc)) (h (Fin.last m))
+
+private theorem prodFin_eq_zero_of_exists {m : Nat} {f : Fin m → Nat}
+    (r : Fin m) (hr : f r = 0) : prodFin m f = 0 := by
+  induction m with
+  | zero => exact Fin.elim0 r
+  | succ m ih =>
+    by_cases hl : r = Fin.last m
+    · subst hl; simp [prodFin, hr]
+    · have hlt : r.val < m := by
+        have := r.isLt
+        have hne : r.val ≠ m := fun heq => hl (Fin.ext heq)
+        omega
+      have hcast : (⟨r.val, hlt⟩ : Fin m).castSucc = r := Fin.ext rfl
+      have h0 : prodFin m (fun i => f i.castSucc) = 0 :=
+        ih (f := fun i => f i.castSucc) ⟨r.val, hlt⟩ (by rw [hcast]; exact hr)
+      simp [prodFin, h0]
+
+private theorem exists_zero_of_prodFin_eq_zero {m : Nat} {f : Fin m → Nat}
+    (h : prodFin m f = 0) : ∃ r : Fin m, f r = 0 := by
+  induction m with
+  | zero => simp [prodFin] at h
+  | succ m ih =>
+    simp only [prodFin] at h
+    rcases Nat.mul_eq_zero.mp h with h1 | h2
+    · obtain ⟨r, hr⟩ := ih h1
+      exact ⟨r.castSucc, hr⟩
+    · exact ⟨Fin.last m, h2⟩
+
+private theorem sumFin_congr {m : Nat} {f g : Fin m → Nat}
+    (h : ∀ i, f i = g i) : sumFin m f = sumFin m g := by
+  induction m with
+  | zero => rfl
+  | succ m ih =>
+    simp only [sumFin, ih (fun i => h i.castSucc), h (Fin.last m)]
+
+private theorem sumFin_const (m c : Nat) : sumFin m (fun _ => c) = m * c := by
+  induction m with
+  | zero => simp [sumFin]
+  | succ m ih => simp [sumFin, ih, Nat.succ_mul]
+
+private theorem sumFin_add {m : Nat} (f g : Fin m → Nat) :
+    sumFin m (fun i => f i + g i) = sumFin m f + sumFin m g := by
+  induction m with
+  | zero => rfl
+  | succ m ih => simp only [sumFin, ih]; ac_rfl
+
+private theorem sumN_sumFin_swap (n m : Nat) (f : Nat → Fin m → Nat) :
+    sumN n (fun i => sumFin m (fun r => f i r)) =
+      sumFin m (fun r => sumN n (fun i => f i r)) := by
+  induction n with
+  | zero =>
+    simp only [sumN]
+    have h0 : sumFin m (fun _ => 0) = 0 := by simp [sumFin_const]
+    exact h0.symm
+  | succ n ih =>
+    simp only [sumN, ih, ← sumFin_add]
+
+/-- **Arbitrary-Arity Pure-`Nat` AM-GM (`amgm_fin`)**:
+    For all `m : Nat` and `a : Fin m → Nat`, `m^m * ∏ a_r ≤ (∑ a_r)^m`. -/
+theorem amgm_fin (m : Nat) (a : Fin m → Nat) :
+    m ^ m * prodFin m a ≤ (sumFin m a) ^ m := by
+  induction m with
+  | zero => simp [prodFin, sumFin]
+  | succ m ih =>
+    cases m with
+    | zero =>
+      simp [prodFin, sumFin]
+    | succ k =>
+      let n := k + 1
+      have hn : 0 < n := by omega
+      let S := sumFin n (fun i => a i.castSucc)
+      let P := prodFin n (fun i => a i.castSucc)
+      let x := a (Fin.last n)
+      have hih : n ^ n * P ≤ S ^ n := ih (fun i => a i.castSucc)
+      have hstep := amgm_1_n n (n * x) S
+      have hscale :
+          n ^ (n + 1) * ((n + 1) ^ (n + 1) * (P * x)) ≤
+            n ^ (n + 1) * (S + x) ^ (n + 1) := by
+        have h1 :
+            n ^ (n + 1) * ((n + 1) ^ (n + 1) * (P * x)) =
+              (n + 1) ^ (n + 1) * ((n * x) * (n ^ n * P)) := by
+          rw [Nat.pow_succ n]; ac_rfl
+        have h2 : (n * x + n * S) ^ (n + 1) = n ^ (n + 1) * (S + x) ^ (n + 1) := by
+          have : n * x + n * S = n * (S + x) := by grind
+          rw [this, Nat.mul_pow]
+        calc
+          n ^ (n + 1) * ((n + 1) ^ (n + 1) * (P * x))
+              = (n + 1) ^ (n + 1) * ((n * x) * (n ^ n * P)) := h1
+          _ ≤ (n + 1) ^ (n + 1) * ((n * x) * S ^ n) :=
+              Nat.mul_le_mul_left _ (Nat.mul_le_mul_left _ hih)
+          _ ≤ (n * x + n * S) ^ (n + 1) := hstep
+          _ = n ^ (n + 1) * (S + x) ^ (n + 1) := h2
+      exact Nat.le_of_mul_le_mul_left hscale (Nat.pow_pos hn)
+
+/-- Product of `g` over all indices except `r` (avoiding division in pure `Nat`). -/
+def prodExcept : {m : Nat} → (r : Fin m) → (Fin m → Nat) → Nat
+  | 0, r, _ => Fin.elim0 r
+  | m + 1, r, g =>
+    if h : r.val < m then
+      prodExcept ⟨r.val, h⟩ (fun i => g i.castSucc) * g (Fin.last m)
+    else
+      prodFin m (fun i => g i.castSucc)
+
+private theorem mul_prodExcept {m : Nat} (r : Fin m) (g : Fin m → Nat) :
+    g r * prodExcept r g = prodFin m g := by
+  induction m with
+  | zero => exact Fin.elim0 r
+  | succ m ih =>
+    by_cases h : r.val < m
+    · simp only [prodExcept, h, dite_true, prodFin]
+      have hih := ih ⟨r.val, h⟩ (fun i => g i.castSucc)
+      have hcast : (⟨r.val, h⟩ : Fin m).castSucc = r := Fin.ext rfl
+      calc
+        g r * (prodExcept ⟨r.val, h⟩ (fun i => g i.castSucc) * g (Fin.last m))
+            = (g (⟨r.val, h⟩ : Fin m).castSucc * prodExcept ⟨r.val, h⟩ (fun i => g i.castSucc)) *
+                g (Fin.last m) := by
+              rw [hcast]; ac_rfl
+        _ = prodFin m (fun i => g i.castSucc) * g (Fin.last m) := by rw [hih]
+    · have hl : r = Fin.last m := Fin.ext (by have := r.isLt; simp only [Fin.val_last]; omega)
+      subst hl
+      simp only [prodExcept, Fin.val_last, Nat.lt_irrefl, dite_false, prodFin]
+      exact Nat.mul_comm _ _
+
+private theorem prodFin_prodExcept (m : Nat) (g : Fin m → Nat) (hm : 1 ≤ m) :
+    prodFin m (fun r => prodExcept r g) = (prodFin m g) ^ (m - 1) := by
+  by_cases hz : prodFin m g = 0
+  · obtain ⟨r0, hr0⟩ := exists_zero_of_prodFin_eq_zero hz
+    cases m with
+    | zero => omega
+    | succ k =>
+      cases k with
+      | zero =>
+        have h0 : r0 = 0 := Fin.ext (by have := r0.isLt; omega)
+        subst h0
+        simp [prodFin, prodExcept]
+      | succ k' =>
+        have hex : ∃ r1 : Fin (k' + 2), r1 ≠ r0 := by
+          by_cases h0 : r0.val = 0
+          · refine ⟨⟨1, by omega⟩, fun h => ?_⟩
+            have hv := congrArg Fin.val h
+            simp only at hv
+            omega
+          · refine ⟨⟨0, by omega⟩, fun h => ?_⟩
+            have hv := congrArg Fin.val h
+            simp only at hv
+            omega
+        obtain ⟨r1, hne⟩ := hex
+        have hpe0 : ∀ {n : Nat} (a b : Fin n) (f : Fin n → Nat), a ≠ b → f b = 0 → prodExcept a f = 0 := by
+          intro n
+          induction n with
+          | zero => intro a; exact Fin.elim0 a
+          | succ n ihn =>
+            intro a b f hab hfb
+            by_cases ha : a.val < n
+            · simp only [prodExcept, ha, dite_true]
+              by_cases hb : b.val < n
+              · have hne' : (⟨a.val, ha⟩ : Fin n) ≠ ⟨b.val, hb⟩ := fun h => by
+                  have hv : a.val = b.val := congrArg (fun x : Fin n => x.val) h
+                  exact hab (Fin.ext hv)
+                have hcb : (⟨b.val, hb⟩ : Fin n).castSucc = b := Fin.ext rfl
+                have hz' := ihn ⟨a.val, ha⟩ ⟨b.val, hb⟩ (fun i => f i.castSucc) hne' (by rw [hcb]; exact hfb)
+                simp [hz']
+              · have hbl : b = Fin.last n := Fin.ext (by have := b.isLt; simp only [Fin.val_last]; omega)
+                subst hbl
+                simp [hfb]
+            · simp only [prodExcept, ha, dite_false]
+              have hal : a = Fin.last n := Fin.ext (by have := a.isLt; simp only [Fin.val_last]; omega)
+              have hb : b.val < n := by
+                have := b.isLt
+                have hne' : b.val ≠ n := fun h => hab (by
+                  rw [hal]
+                  exact Fin.ext (by simp only [Fin.val_last]; exact h.symm))
+                omega
+              have hcb : (⟨b.val, hb⟩ : Fin n).castSucc = b := Fin.ext rfl
+              exact prodFin_eq_zero_of_exists (f := fun i => f i.castSucc) ⟨b.val, hb⟩ (by rw [hcb]; exact hfb)
+        have hlhs0 : prodFin (k' + 2) (fun r => prodExcept r g) = 0 :=
+          prodFin_eq_zero_of_exists (f := fun r => prodExcept r g) r1 (hpe0 r1 r0 g hne hr0)
+        rw [hlhs0, hz, Nat.zero_pow (by omega)]
+  · have hpos : 0 < prodFin m g := by omega
+    have hmul : prodFin m g * prodFin m (fun r => prodExcept r g) = (prodFin m g) ^ m := by
+      rw [← prodFin_mul]
+      calc
+        prodFin m (fun r => g r * prodExcept r g) = prodFin m (fun _ => prodFin m g) :=
+          prodFin_congr (fun r => mul_prodExcept r g)
+        _ = (prodFin m g) ^ m := prodFin_const m _
+    have hpow : (prodFin m g) ^ m = prodFin m g * (prodFin m g) ^ (m - 1) := by
+      cases m with
+      | zero => omega
+      | succ k => rw [Nat.pow_succ, Nat.mul_comm]; rfl
+    rw [hpow] at hmul
+    exact Nat.eq_of_mul_eq_mul_left hpos hmul
+
+/-- Binomial coefficients in pure `Nat` for `binomial_merge`. -/
+def binom : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, k + 1 => binom n k + binom n (k + 1)
+
+private theorem binom_gt {n k : Nat} (h : n < k) : binom n k = 0 := by
+  induction n generalizing k with
+  | zero =>
+    cases k with
+    | zero => omega
+    | succ k => rfl
+  | succ n ih =>
+    cases k with
+    | zero => omega
+    | succ k =>
+      simp only [binom]
+      rw [ih (show n < k by omega), ih (show n < k + 1 by omega)]
+
+private theorem add_pow_eq_sum_binom (m x y : Nat) :
+    (x + y) ^ m = sumN (m + 1) (fun i => binom m i * x ^ i * y ^ (m - i)) := by
+  induction m with
+  | zero => simp [sumN, binom]
+  | succ m ih =>
+    rw [Nat.pow_succ, ih, Nat.mul_add, ← sumRight, ← sumRight]
+    have hshift :
+        sumN (m + 1) (fun i => binom m i * x ^ i * y ^ (m - i) * x) =
+          sumN (m + 2) (fun i => match i with
+            | 0 => 0
+            | j + 1 => binom m j * x ^ (j + 1) * y ^ (m - j)) := by
+      have aux : ∀ k,
+          sumN (k + 1) (fun i => match i with
+            | 0 => 0
+            | j + 1 => binom m j * x ^ (j + 1) * y ^ (m - j)) =
+            sumN k (fun i => binom m i * x ^ i * y ^ (m - i) * x) := by
+        intro k
+        induction k with
+        | zero => simp [sumN]
+        | succ k ihk =>
+          change sumN (k + 1) (fun i => match i with
+              | 0 => 0
+              | j + 1 => binom m j * x ^ (j + 1) * y ^ (m - j)) +
+              binom m k * x ^ (k + 1) * y ^ (m - k) =
+            sumN k (fun i => binom m i * x ^ i * y ^ (m - i) * x) +
+              binom m k * x ^ k * y ^ (m - k) * x
+          rw [ihk, Nat.pow_succ]
+          ac_rfl
+      exact (aux (m + 1)).symm
+    have hpad :
+        sumN (m + 1) (fun i => binom m i * x ^ i * y ^ (m - i) * y) =
+          sumN (m + 2) (fun i => binom m i * x ^ i * y ^ (m + 1 - i)) := by
+      have hcongr : ∀ k, k ≤ m + 1 →
+          sumN k (fun i => binom m i * x ^ i * y ^ (m - i) * y) =
+            sumN k (fun i => binom m i * x ^ i * y ^ (m + 1 - i)) := by
+        intro k hk
+        induction k with
+        | zero => rfl
+        | succ k ihk =>
+          simp only [sumN, ihk (by omega)]
+          have hsub : m + 1 - k = (m - k) + 1 := by omega
+          rw [hsub, Nat.pow_succ]
+          ac_rfl
+      have hlast : binom m (m + 1) * x ^ (m + 1) * y ^ (m + 1 - (m + 1)) = 0 := by
+        rw [binom_gt (show m < m + 1 by omega), Nat.zero_mul, Nat.zero_mul]
+      calc
+        sumN (m + 1) (fun i => binom m i * x ^ i * y ^ (m - i) * y)
+            = sumN (m + 1) (fun i => binom m i * x ^ i * y ^ (m + 1 - i)) :=
+              hcongr (m + 1) (Nat.le_refl _)
+        _ = sumN (m + 1) (fun i => binom m i * x ^ i * y ^ (m + 1 - i)) + 0 :=
+              (Nat.add_zero _).symm
+        _ = sumN (m + 2) (fun i => binom m i * x ^ i * y ^ (m + 1 - i)) := by
+              rw [← hlast]; rfl
+    rw [hshift, hpad, ← sumAdd]
+    have hcomb : ∀ k,
+        sumN k (fun i =>
+          (match i with | 0 => 0 | j + 1 => binom m j * x ^ (j + 1) * y ^ (m - j)) +
+          binom m i * x ^ i * y ^ (m + 1 - i)) =
+        sumN k (fun i => binom (m + 1) i * x ^ i * y ^ (m + 1 - i)) := by
+      intro k
+      induction k with
+      | zero => rfl
+      | succ k ihk =>
+        simp only [sumN, ihk]
+        cases k with
+        | zero => simp [binom]
+        | succ j =>
+          have hsub : m + 1 - (j + 1) = m - j := by omega
+          rw [hsub]
+          simp only [binom, Nat.add_mul]
+    exact hcomb (m + 2)
+
+private theorem binomial_merge {d K w1 w2 c1 c2 : Nat} (hd : 0 < d)
+    (h1 : w1 ^ d * K ≤ c1 ^ d) (h2 : w2 ^ d * K ≤ c2 ^ d) :
+    (w1 + w2) ^ d * K ≤ (c1 + c2) ^ d := by
+  rw [add_pow_eq_sum_binom d w1 w2, add_pow_eq_sum_binom d c1 c2, ← sumRight]
+  apply sumMono
+  intro i hi
+  have hterm : w1 ^ i * w2 ^ (d - i) * K ≤ c1 ^ i * c2 ^ (d - i) := by
+    apply unpow_le hd
+    have hlhs :
+        (w1 ^ i * w2 ^ (d - i) * K) ^ d =
+          (w1 ^ d * K) ^ i * (w2 ^ d * K) ^ (d - i) := by
+      have hKd : K ^ i * K ^ (d - i) = K ^ d := by
+        rw [← Nat.pow_add]; congr 1; omega
+      rw [Nat.mul_pow, Nat.mul_pow, Nat.mul_pow, Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul,
+          ← Nat.pow_mul, ← Nat.pow_mul, Nat.mul_comm i d, Nat.mul_comm (d - i) d]
+      calc
+        w1 ^ (d * i) * w2 ^ (d * (d - i)) * K ^ d
+            = w1 ^ (d * i) * w2 ^ (d * (d - i)) * (K ^ i * K ^ (d - i)) := by rw [hKd]
+        _ = (w1 ^ (d * i) * K ^ i) * (w2 ^ (d * (d - i)) * K ^ (d - i)) := by ac_rfl
+    have hrhs : (c1 ^ i * c2 ^ (d - i)) ^ d = (c1 ^ d) ^ i * (c2 ^ d) ^ (d - i) := by
+      rw [Nat.mul_pow, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul, ← Nat.pow_mul,
+          Nat.mul_comm i d, Nat.mul_comm (d - i) d]
+    rw [hlhs, hrhs]
+    exact Nat.mul_le_mul (pow_mono_left i h1) (pow_mono_left (d - i) h2)
+  have hre : binom d i * w1 ^ i * w2 ^ (d - i) * K = binom d i * (w1 ^ i * w2 ^ (d - i) * K) := by
+    ac_rfl
+  have hre2 : binom d i * c1 ^ i * c2 ^ (d - i) = binom d i * (c1 ^ i * c2 ^ (d - i)) := by
+    ac_rfl
+  rw [hre, hre2]
+  exact Nat.mul_le_mul_left _ hterm
+
+private theorem sum_pow_merge {d K : Nat} (hd : 0 < d) (n : Nat) (w c : Nat → Nat)
+    (h : ∀ i, i < n → (w i) ^ d * K ≤ (c i) ^ d) :
+    (sumN n w) ^ d * K ≤ (sumN n c) ^ d := by
+  induction n with
+  | zero =>
+    simp [sumN, Nat.zero_pow hd]
+  | succ n ih =>
+    simp only [sumN]
+    exact binomial_merge hd (ih (fun i hi => h i (by omega))) (h n (by omega))
+
+/-- **Pure-`Nat` Arbitrary-Arity Discrete Hölder's Inequality (`holder_fin`)**:
+    For all `m ≥ 1`, `n : Nat`, `w : Nat → Nat`, and `a : Fin m → Nat → Nat`,
+    if `(w i)^m ≤ ∏_{r : Fin m} a r i` for all `i < n`, then
+    `(∑_{i < n} w i)^m ≤ ∏_{r : Fin m} (∑_{i < n} a r i)`. -/
+theorem holder_fin (m : Nat) (hm : 1 ≤ m) (n : Nat) (w : Nat → Nat) (a : Fin m → Nat → Nat)
+    (h : ∀ i, i < n → (w i) ^ m ≤ prodFin m (fun r => a r i)) :
+    (sumN n w) ^ m ≤ prodFin m (fun r => sumN n (fun i => a r i)) := by
+  let S : Fin m → Nat := fun r => sumN n (fun i => a r i)
+  let P := prodFin m S
+  by_cases hP : P = 0
+  · obtain ⟨r0, hr0⟩ := exists_zero_of_prodFin_eq_zero hP
+    have hzero : ∀ i, i < n → w i = 0 := by
+      intro i hi
+      have hari : a r0 i = 0 := by
+        have hle : a r0 i ≤ sumN n (fun j => a r0 j) := by
+          clear hr0 hP h
+          induction n with
+          | zero => omega
+          | succ n ihn =>
+            simp only [sumN]
+            by_cases heq : i = n
+            · subst heq; omega
+            · have := ihn (by omega); omega
+        have : sumN n (fun j => a r0 j) = 0 := hr0
+        omega
+      have hp0 : prodFin m (fun r => a r i) = 0 :=
+        prodFin_eq_zero_of_exists (f := fun r => a r i) r0 hari
+      have hwi := h i hi
+      rw [hp0] at hwi
+      have hwm : (w i) ^ m = 0 := by omega
+      by_cases hw0 : w i = 0
+      · exact hw0
+      · have hpos := Nat.pow_pos (show 0 < w i by omega) (n := m)
+        omega
+    have hsum0 : sumN n w = 0 := by
+      have hle := sumMono n w (fun _ => 0) (fun i hi => by rw [hzero i hi]; exact Nat.le_refl 0)
+      rw [sumConst, Nat.mul_zero] at hle
+      omega
+    rw [hsum0, Nat.zero_pow (by omega)]
+    exact Nat.zero_le _
+  · have hPpos : 0 < P := by omega
+    let K := m ^ m * P ^ (m - 1)
+    have hKpos : 0 < K := Nat.mul_pos (Nat.pow_pos (by omega)) (Nat.pow_pos hPpos)
+    let c : Nat → Nat := fun i => sumFin m (fun r => a r i * prodExcept r S)
+    have hpoint : ∀ i, i < n → (w i) ^ m * K ≤ (c i) ^ m := by
+      intro i hi
+      have ham := amgm_fin m (fun r => a r i * prodExcept r S)
+      have hprod :
+          prodFin m (fun r => a r i * prodExcept r S) =
+            prodFin m (fun r => a r i) * P ^ (m - 1) := by
+        rw [prodFin_mul, prodFin_prodExcept m S hm]
+      rw [hprod] at ham
+      calc
+        (w i) ^ m * K = m ^ m * ((w i) ^ m * P ^ (m - 1)) := by
+          simp only [K]; ac_rfl
+        _ ≤ m ^ m * (prodFin m (fun r => a r i) * P ^ (m - 1)) :=
+          Nat.mul_le_mul_left _ (Nat.mul_le_mul_right _ (h i hi))
+        _ ≤ (c i) ^ m := ham
+    have hmerged := sum_pow_merge (by omega : 0 < m) n w c hpoint
+    have hsumc : sumN n c = m * P := by
+      calc
+        sumN n c = sumFin m (fun r => sumN n (fun i => a r i * prodExcept r S)) :=
+          sumN_sumFin_swap n m (fun i r => a r i * prodExcept r S)
+        _ = sumFin m (fun r => S r * prodExcept r S) :=
+          sumFin_congr (fun r => sumRight n (prodExcept r S) (fun i => a r i))
+        _ = sumFin m (fun _ => P) :=
+          sumFin_congr (fun r => mul_prodExcept r S)
+        _ = m * P := sumFin_const m P
+    rw [hsumc, Nat.mul_pow] at hmerged
+    have hrhs : m ^ m * P ^ m = P * K := by
+      have hPm : P ^ m = P * P ^ (m - 1) := by
+        cases m with
+        | zero => omega
+        | succ k => rw [Nat.pow_succ, Nat.mul_comm]; rfl
+      simp only [K, hPm]; ac_rfl
+    rw [hrhs] at hmerged
+    exact Nat.le_of_mul_le_mul_right hmerged hKpos
+
+/-- Append a coordinate `t` at the final axis `Fin.last d`. -/
+def snocCoord {d : Nat} (x : Fin d → Nat) (t : Nat) : Fin (d + 1) → Nat :=
+  fun i => if h : i.val < d then x ⟨i.val, h⟩ else t
+
+/-- Drop coordinate `r` from a `(d + 1)`-dimensional tuple/vector. -/
+def dropCoord {d : Nat} (r : Fin (d + 1)) (x : Fin (d + 1) → Nat) : Fin d → Nat :=
+  fun i => x (if h : i.val < r.val then ⟨i.val, by have := i.isLt; omega⟩ else ⟨i.val + 1, by have := i.isLt; omega⟩)
+
+/-- Finite `d`-dimensional box sum over `∏_{r : Fin d} [0, dims r)`. -/
+def boxSum : (d : Nat) → (dims : Fin d → Nat) → ((Fin d → Nat) → Nat) → Nat
+  | 0, _, f => f Fin.elim0
+  | d + 1, dims, f =>
+    sumN (dims (Fin.last d)) (fun t =>
+      boxSum d (fun i => dims i.castSucc) (fun x => f (snocCoord x t)))
+
+private def InBox {d : Nat} (dims : Fin d → Nat) (x : Fin d → Nat) : Prop :=
+  ∀ r : Fin d, x r < dims r
+
+private theorem inBox_snoc {d : Nat} {dims : Fin (d + 1) → Nat}
+    {x : Fin d → Nat} {t : Nat}
+    (hx : InBox (fun i => dims i.castSucc) x) (ht : t < dims (Fin.last d)) :
+    InBox dims (snocCoord x t) := by
+  intro r
+  by_cases h : r.val < d
+  · simp only [snocCoord, h, dite_true]
+    have hcast : (⟨r.val, h⟩ : Fin d).castSucc = r := Fin.ext rfl
+    have h1 : x ⟨r.val, h⟩ < dims (⟨r.val, h⟩ : Fin d).castSucc := hx ⟨r.val, h⟩
+    rw [hcast] at h1
+    exact h1
+  · have hl : r = Fin.last d := Fin.ext (by have := r.isLt; simp only [Fin.val_last]; omega)
+    subst hl
+    simp only [snocCoord, Fin.val_last, Nat.lt_irrefl, dite_false]
+    exact ht
+
+private theorem boxSum_mono (d : Nat) (dims : Fin d → Nat) (f g : (Fin d → Nat) → Nat)
+    (h : ∀ x, InBox dims x → f x ≤ g x) : boxSum d dims f ≤ boxSum d dims g := by
+  induction d with
+  | zero =>
+    exact h Fin.elim0 (fun r => Fin.elim0 r)
+  | succ d ih =>
+    simp only [boxSum]
+    apply sumMono
+    intro t ht
+    exact ih _ _ _ (fun x hx => h (snocCoord x t) (inBox_snoc hx ht))
+
+private theorem dropCoord_last {d : Nat} (x : Fin d → Nat) (t : Nat) :
+    dropCoord (Fin.last d) (snocCoord x t) = x := by
+  funext i
+  have hi : i.val < d := i.isLt
+  simp [dropCoord, snocCoord, hi]
+
+private theorem dropCoord_last_dims {d : Nat} (dims : Fin (d + 1) → Nat) :
+    dropCoord (Fin.last d) dims = fun i => dims i.castSucc := by
+  funext i
+  have hi : i.val < d := i.isLt
+  simp only [dropCoord, Fin.val_last, hi, dite_true]
+  rfl
+
+private theorem dropCoord_castSucc_snoc {d : Nat} (r : Fin (d + 1)) (x : Fin (d + 1) → Nat) (t : Nat) :
+    dropCoord r.castSucc (snocCoord x t) = snocCoord (dropCoord r x) t := by
+  funext i
+  by_cases hi : i.val < d
+  · by_cases hir : i.val < r.val
+    · have hlt : i.val < d + 1 := by omega
+      simp [dropCoord, snocCoord, Fin.castSucc, hi, hir, hlt]
+    · have hlt : i.val + 1 < d + 1 := by omega
+      simp [dropCoord, snocCoord, Fin.castSucc, hi, hir, hlt]
+  · have hieq : i.val = d := by have := i.isLt; omega
+    have hnir : ¬ i.val < r.val := by have := r.isLt; omega
+    have hnot : ¬ i.val + 1 < d + 1 := by omega
+    simp [dropCoord, snocCoord, Fin.castSucc, hi, hnir, hnot]
+
+private theorem dropCoord_castSucc_dims {d : Nat} (r : Fin (d + 1)) (dims : Fin (d + 2) → Nat) :
+    (fun i : Fin d => dropCoord r.castSucc dims i.castSucc) =
+      dropCoord r (fun j : Fin (d + 1) => dims j.castSucc) := by
+  funext i
+  by_cases hir : i.val < r.val
+  · simp [dropCoord, Fin.castSucc, hir]
+  · simp [dropCoord, Fin.castSucc, hir]
+
+private theorem dropCoord_castSucc_last {d : Nat} (r : Fin (d + 1)) (dims : Fin (d + 2) → Nat) :
+    dropCoord r.castSucc dims (Fin.last d) = dims (Fin.last (d + 1)) := by
+  have hnir : ¬ d < r.val := by have := r.isLt; omega
+  simp only [dropCoord, Fin.val_last, Fin.val_castSucc, hnir, dite_false]
+  rfl
+
+private theorem prodFin_scale_zero (Alast : Nat) :
+    ∀ (m : Nat) (f : Fin (m + 1) → Nat),
+      prodFin (m + 1) (fun r => if r.val = 0 then Alast * f r else f r) =
+        Alast * prodFin (m + 1) f
+  | 0, f => by simp [prodFin]
+  | m + 1, f => by
+    change prodFin (m + 1) (fun r => if r.castSucc.val = 0 then Alast * f r.castSucc else f r.castSucc) *
+        (if (Fin.last (m + 1)).val = 0 then Alast * f (Fin.last (m + 1)) else f (Fin.last (m + 1))) =
+      Alast * (prodFin (m + 1) (fun r => f r.castSucc) * f (Fin.last (m + 1)))
+    have hne : (Fin.last (m + 1)).val ≠ 0 := by simp
+    simp only [hne, ite_false, Fin.val_castSucc]
+    rw [prodFin_scale_zero Alast m (fun i => f i.castSucc)]
+    ac_rfl
+
+/-- `boxSum` of a codimension-1 projection along `r.castSucc` splits as a `sumN` over the last axis. -/
+private theorem boxSum_drop_castSucc {d : Nat} (r : Fin (d + 1))
+    (dims : Fin (d + 2) → Nat) (g : (Fin (d + 1) → Nat) → Nat) :
+    boxSum (d + 1) (dropCoord r.castSucc dims) g =
+      sumN (dims (Fin.last (d + 1))) (fun t =>
+        boxSum d (dropCoord r (fun j => dims j.castSucc)) (fun y => g (snocCoord y t))) := by
+  simp only [boxSum, dropCoord_castSucc_last, dropCoord_castSucc_dims]
+
+/-- **Universal `d`-Dimensional Discrete Loomis-Whitney Inequality (`∀ d = k + 2 ≥ 2`)**:
+    For ANY dimension `d = k + 2 ≥ 2`, ANY box extents `dims : Fin (k + 2) → Nat`,
+    ANY 0/1 indicator tensor `v : (Fin (k + 2) → Nat) → Nat` (`∀ x, v x ≤ 1`),
+    and ANY `k + 2` codimension-1 projection masks `proj` covering `v`
+    (`∀ x ∈ Box, ∀ r, v x ≤ proj r (dropCoord r x)`):
+      `(boxSum (k + 2) dims v) ^ (k + 1) ≤ ∏_{r : Fin (k + 2)} boxSum (k + 1) (dropCoord r dims) (proj r)`. -/
+theorem loomisWhitney_ndim :
+    ∀ (k : Nat) (dims : Fin (k + 2) → Nat)
+      (v : (Fin (k + 2) → Nat) → Nat)
+      (proj : (r : Fin (k + 2)) → (Fin (k + 1) → Nat) → Nat),
+      (∀ x, InBox dims x → v x ≤ 1) →
+      (∀ x, InBox dims x → ∀ r : Fin (k + 2), v x ≤ proj r (dropCoord r x)) →
+      (boxSum (k + 2) dims v) ^ (k + 1) ≤
+        prodFin (k + 2) (fun r => boxSum (k + 1) (dropCoord r dims) (proj r))
+  | 0, dims, v, proj, h01, hcov => by
+    -- Base case d = 2: boxSum 2 dims v ≤ area(proj 0) * area(proj 1)
+    rw [Nat.pow_one]
+    have hprod2 :
+        prodFin 2 (fun r => boxSum 1 (dropCoord r dims) (proj r)) =
+          boxSum 1 (dropCoord (0 : Fin 2) dims) (proj 0) *
+            boxSum 1 (dropCoord (Fin.last 1) dims) (proj (Fin.last 1)) := by
+      have hz : (Fin.last 0 : Fin 1).castSucc = (0 : Fin 2) := rfl
+      simp only [prodFin, Nat.one_mul, hz]
+    rw [hprod2]
+    simp only [boxSum]
+    have h0_eq : dropCoord (0 : Fin 2) dims (Fin.last 0) = dims (Fin.last 1) := rfl
+    have h1_eq : dropCoord (Fin.last 1) dims (Fin.last 0) = dims (0 : Fin 2) := rfl
+    have hsum1 :
+        sumN (dropCoord (0 : Fin 2) dims (Fin.last 0)) (fun t => proj 0 (snocCoord Fin.elim0 t)) *
+          sumN (dropCoord (Fin.last 1) dims (Fin.last 0)) (fun s => proj (Fin.last 1) (snocCoord Fin.elim0 s)) =
+        sumN (dims (Fin.last 1)) (fun t =>
+          proj 0 (snocCoord Fin.elim0 t) *
+            sumN (dims (0 : Fin 2)) (fun s => proj (Fin.last 1) (snocCoord Fin.elim0 s))) := by
+      rw [h0_eq, h1_eq, ← sumRight]
+    rw [hsum1]
+    apply sumMono
+    intro t ht
+    rw [← sumLeft]
+    apply sumMono
+    intro s hs
+    have hin : InBox dims (snocCoord (snocCoord Fin.elim0 s) t) :=
+      inBox_snoc (inBox_snoc (fun r => Fin.elim0 r) hs) ht
+    have hv01 := h01 _ hin
+    have hc0 := hcov _ hin 0
+    have hc1 := hcov _ hin (Fin.last 1)
+    have hd0 : dropCoord (0 : Fin 2) (snocCoord (snocCoord Fin.elim0 s) t) = snocCoord Fin.elim0 t := by
+      funext i
+      have hi : i = 0 := Fin.ext (by have := i.isLt; simp only [Fin.val_zero]; omega)
+      subst hi
+      simp [dropCoord, snocCoord]
+    have hd1 : dropCoord (Fin.last 1) (snocCoord (snocCoord Fin.elim0 s) t) = snocCoord Fin.elim0 s := by
+      funext i
+      have hi : i = 0 := Fin.ext (by have := i.isLt; simp only [Fin.val_zero]; omega)
+      subst hi
+      simp [dropCoord, snocCoord]
+    rw [hd0] at hc0
+    rw [hd1] at hc1
+    by_cases hvz : v (snocCoord (snocCoord Fin.elim0 s) t) = 0
+    · rw [hvz]; exact Nat.zero_le _
+    · have hv1 : v (snocCoord (snocCoord Fin.elim0 s) t) = 1 := by omega
+      rw [hv1] at hc0 hc1 ⊢
+      exact Nat.mul_le_mul hc0 hc1
+  | k + 1, dims, v, proj, h01, hcov => by
+    -- Inductive step d = k + 3: slice along last coordinate t < dims (Fin.last (k + 2))
+    let T := dims (Fin.last (k + 2))
+    let dims' : Fin (k + 2) → Nat := fun i => dims i.castSucc
+    let W : Nat → Nat := fun t => boxSum (k + 2) dims' (fun x => v (snocCoord x t))
+    let Alast := boxSum (k + 2) (dropCoord (Fin.last (k + 2)) dims) (proj (Fin.last (k + 2)))
+    let sliceArea : Fin (k + 2) → Nat → Nat := fun r t =>
+      boxSum (k + 1) (dropCoord r dims') (fun y => proj r.castSucc (snocCoord y t))
+    have hslice_ih : ∀ t, t < T →
+        (W t) ^ (k + 1) ≤ prodFin (k + 2) (fun r => sliceArea r t) := by
+      intro t ht
+      exact loomisWhitney_ndim k dims'
+        (fun x => v (snocCoord x t))
+        (fun r y => proj r.castSucc (snocCoord y t))
+        (fun x hx => h01 (snocCoord x t) (inBox_snoc hx ht))
+        (fun x hx r => by
+          have hc := hcov (snocCoord x t) (inBox_snoc hx ht) r.castSucc
+          simpa [dropCoord_castSucc_snoc] using hc)
+    have hslice_last : ∀ t, t < T → W t ≤ Alast := by
+      intro t ht
+      have hdims_eq : dropCoord (Fin.last (k + 2)) dims = dims' := dropCoord_last_dims dims
+      simp only [W, Alast, hdims_eq]
+      apply boxSum_mono
+      intro x hx
+      have hc := hcov (snocCoord x t) (inBox_snoc hx ht) (Fin.last (k + 2))
+      simpa [dropCoord_last] using hc
+    -- Multiply IH by W t ≤ Alast and absorb constant Alast into factor 0 of (k + 2)-factor Hölder!
+    let a : Fin (k + 2) → Nat → Nat := fun r t =>
+      if r.val = 0 then Alast * sliceArea r t else sliceArea r t
+    have hprod_a : ∀ t, prodFin (k + 2) (fun r => a r t) =
+        Alast * prodFin (k + 2) (fun r => sliceArea r t) :=
+      fun t => prodFin_scale_zero Alast (k + 1) (fun r => sliceArea r t)
+    have hpoint : ∀ t, t < T → (W t) ^ (k + 2) ≤ prodFin (k + 2) (fun r => a r t) := by
+      intro t ht
+      rw [hprod_a t, Nat.pow_succ]
+      calc
+        (W t) ^ (k + 1) * W t ≤ prodFin (k + 2) (fun r => sliceArea r t) * Alast :=
+          Nat.mul_le_mul (hslice_ih t ht) (hslice_last t ht)
+        _ = Alast * prodFin (k + 2) (fun r => sliceArea r t) := Nat.mul_comm _ _
+    have hhold := holder_fin (k + 2) (by omega) T W a hpoint
+    have hsum_a : prodFin (k + 2) (fun r => sumN T (fun t => a r t)) =
+        Alast * prodFin (k + 2) (fun r => sumN T (fun t => sliceArea r t)) := by
+      have hfactor : ∀ r : Fin (k + 2),
+          sumN T (fun t => a r t) =
+            if r.val = 0 then Alast * sumN T (fun t => sliceArea r t)
+            else sumN T (fun t => sliceArea r t) := by
+        intro r
+        by_cases hr0 : r.val = 0
+        · simp only [a, hr0, ite_true]
+          exact sumLeft T Alast (fun t => sliceArea r t)
+        · simp only [a, hr0, ite_false]
+      rw [prodFin_congr hfactor]
+      exact prodFin_scale_zero Alast (k + 1) (fun r => sumN T (fun t => sliceArea r t))
+    rw [hsum_a] at hhold
+    have hrhs_eq :
+        prodFin (k + 3) (fun r => boxSum (k + 2) (dropCoord r dims) (proj r)) =
+          Alast * prodFin (k + 2) (fun r => sumN T (fun t => sliceArea r t)) := by
+      change prodFin (k + 2) (fun r => boxSum (k + 2) (dropCoord r.castSucc dims) (proj r.castSucc)) * Alast =
+        Alast * prodFin (k + 2) (fun r => sumN T (fun t => sliceArea r t))
+      rw [Nat.mul_comm]
+      congr 1
+      exact prodFin_congr (fun r => boxSum_drop_castSucc r dims (proj r.castSucc))
+    rw [hrhs_eq]
+    exact hhold
+
+/-- **3D GEMM Corollary (`d = 3`, `k = 1`)** of `loomisWhitney_ndim`:
+    `|S|^2 ≤ |π_0(S)| · |π_1(S)| · |π_2(S)|`. -/
+theorem loomisWhitney_3d_cor (dims : Fin 3 → Nat)
+    (v : (Fin 3 → Nat) → Nat) (proj : (r : Fin 3) → (Fin 2 → Nat) → Nat)
+    (h01 : ∀ x, InBox dims x → v x ≤ 1)
+    (hcov : ∀ x, InBox dims x → ∀ r : Fin 3, v x ≤ proj r (dropCoord r x)) :
+    (boxSum 3 dims v) ^ 2 ≤
+      prodFin 3 (fun r => boxSum 2 (dropCoord r dims) (proj r)) :=
+  loomisWhitney_ndim 1 dims v proj h01 hcov
+
+/-- **4D Attention / 4-Way Tensor Contraction Corollary (`d = 4`, `k = 2`)** of `loomisWhitney_ndim`:
+    `|S|^3 ≤ |π_0(S)| · |π_1(S)| · |π_2(S)| · |π_3(S)|`. -/
+theorem loomisWhitney_4d_cor (dims : Fin 4 → Nat)
+    (v : (Fin 4 → Nat) → Nat) (proj : (r : Fin 4) → (Fin 3 → Nat) → Nat)
+    (h01 : ∀ x, InBox dims x → v x ≤ 1)
+    (hcov : ∀ x, InBox dims x → ∀ r : Fin 4, v x ≤ proj r (dropCoord r x)) :
+    (boxSum 4 dims v) ^ 3 ≤
+      prodFin 4 (fun r => boxSum 3 (dropCoord r dims) (proj r)) :=
+  loomisWhitney_ndim 2 dims v proj h01 hcov
+
+/-- Non-vacuous concrete 4D unit-cube witness (`dims = [2, 2, 2, 2]`, `|S| = 16`,
+    each 3D projection `|π_r| = 8`, attaining exact equality `16^3 = 4096 = 8^4`)! -/
+theorem loomisWhitney_4d_tight_witness :
+    let dims : Fin 4 → Nat := fun _ => 2
+    let v : (Fin 4 → Nat) → Nat := fun _ => 1
+    let proj : (r : Fin 4) → (Fin 3 → Nat) → Nat := fun _ _ => 1
+    boxSum 4 dims v = 16 ∧
+    prodFin 4 (fun r => boxSum 3 (dropCoord r dims) (proj r)) = 4096 ∧
+    (boxSum 4 dims v) ^ 3 = prodFin 4 (fun r => boxSum 3 (dropCoord r dims) (proj r)) := by
+  decide
+
+end UniversalBounds
+
+#print axioms amgm_1_n
+#print axioms amgm_1_n_strict
+#print axioms weighted_amgm_nat
+#print axioms weighted_amgm_nat_strict
+#print axioms hbl_optimal_segment_universal
+#print axioms hbl_optimal_segment_strict_opt
+#print axioms hbl_optimal_segment_strict_lift_over_M
+#print axioms hbl_universal_corollaries
+#print axioms unmat_fpart_global_opt
+#print axioms unmat_fpart_strict_opt
+#print axioms unmat_fcomp_global_opt
+#print axioms unmat_fcomp_strict_opt
+#print axioms unmat_opt_bracket_below_M
+#print axioms unmat_opt_bracket_above_4M
+#print axioms unmat_stationary_monotone
+#print axioms amgm_fin
+#print axioms holder_fin
+#print axioms loomisWhitney_ndim
+#print axioms loomisWhitney_3d_cor
+#print axioms loomisWhitney_4d_cor
+#print axioms loomisWhitney_4d_tight_witness
+
 end PerfRuler.GEMM

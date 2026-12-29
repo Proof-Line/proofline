@@ -79,6 +79,7 @@ All notable changes to Proofline are documented here.
     and certified interval / multi-objective `ParetoDominanceCert`.
 - Added `proofline/__main__.py` so `python -m proofline ...` invokes the CLI
   directly alongside the `proofline` console script.
+- Switched project license in v3.0.0 to Creative Commons Attribution-NonCommercial 4.0 International (`CC-BY-NC-4.0`; see `LICENSE`).
 
 ### Fixed
 

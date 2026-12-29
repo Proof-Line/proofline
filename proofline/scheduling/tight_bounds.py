@@ -85,6 +85,11 @@ __all__ = [
     "certify_min_estrin_degree",
     "estrin_critical_path_cycles",
     "resident_warps",
+    "aligned_warp_regs",
+    "arch_resident_warps",
+    "arch_occupancy_cliff_drop",
+    "fractional_strictly_beats_binary_check",
+    "exp2_shift_scaled_error_lb",
     "occupancy_cliff_veto",
     "kport_allreduce_lb",
     "kport_unidirectional_collective_lb",
@@ -341,11 +346,27 @@ def gemm_unmaterialized_io(
         q_vol, fp, fc = _seg_eval(float(s_bytes))
         s_best = float(s_bytes)
     else:
-        cand_ratios = [0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.0, 8.0]
-        q_vol, fp, fc = 0.0, 0.0, 0.0
-        s_best = 2.0 * m_fast_bytes
-        for r in cand_ratios:
-            s_try = r * m_fast_bytes
+        # Universal Theorem 2.4 global optimum `u* = S*/M in [1, 4]` solving the strictly monotonic
+        # equation `(A_p / 2) * sqrt(2 + u) * (4 - u) = A_c * (u^2 - 1)` (LoomisWhitneyGEMM.lean).
+        a_p = math.sqrt(m_fast_bytes) / math.sqrt(27.0 * b_a * b_b * b_c)
+        a_c = m_fast_bytes / (4.0 * float(k) * b_a * b_b)
+        lo_u, hi_u = 1.0, 4.0
+        for _ in range(60):
+            mid_u = 0.5 * (lo_u + hi_u)
+            lhs = 0.5 * a_p * math.sqrt(2.0 + mid_u) * (4.0 - mid_u)
+            rhs = a_c * (mid_u * mid_u - 1.0)
+            if lhs > rhs:
+                lo_u = mid_u
+            else:
+                hi_u = mid_u
+        u_star = 0.5 * (lo_u + hi_u)
+        s_star = u_star * m_fast_bytes
+        q_vol, fp, fc = _seg_eval(s_star)
+        s_best = s_star
+        # Every `S > 0` gives a sound `unmat_gemm_io_lower` floor; taking the max across the
+        # asymptotic continuous optimum `u*` and integer `S/M` grid points captures finite-`p` shifts too.
+        for u_try in (1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0):
+            s_try = u_try * m_fast_bytes
             q_try, fp_try, fc_try = _seg_eval(s_try)
             if q_try > q_vol:
                 q_vol, fp, fc, s_best = q_try, fp_try, fc_try, s_try
@@ -649,6 +670,21 @@ def mixed_precision_online_sdpa_io(
     c_q = float(d_q) * b_q + float(d_v) * b_o
     c_k = max(float(d_q) * b_k, float(d_v) * b_v) if mla else (float(d_q) * b_k + float(d_v) * b_v)
 
+    # Exact d_v-slicing AM-GM minimum over integer slice widths `s in [1, d_v]` (non-MLA):
+    # splitting V & O into width `s_clamped = min(d_v, max(1, d_q * sqrt((b_q*b_k)/(b_o*b_v))))`
+    # minimizes `(d_v / s) * (d_q*b_q + s*b_o) * (d_q*b_k + s*b_v)` (sound for all d_v >= 1!).
+    if (not mla) and d_v > 1:
+        s_cont = float(d_q) * math.sqrt((b_q * b_k) / (b_o * b_v))
+        if s_cont < float(d_v):
+            if s_cont >= 1.0:
+                raw_coeff = float(d_q * d_v) * ((math.sqrt(b_q * b_v) + math.sqrt(b_k * b_o)) ** 2)
+            else:
+                raw_coeff = float(d_v) * (float(d_q) * b_q + b_o) * (float(d_q) * b_k + b_v)
+        else:
+            raw_coeff = c_q * c_k
+    else:
+        raw_coeff = c_q * c_k
+
     q_reads = float(batch) * (
         float(h_q) * float(n_q_eff) * float(d_q) * b_q
         + float(h_kv) * float(n_k_eff) * c_k
@@ -667,17 +703,18 @@ def mixed_precision_online_sdpa_io(
             "tight_io_bytes": comp,
             "c_q": c_q,
             "c_k": c_k,
+            "online_coeff": raw_coeff,
             "active_pairs": n_pairs,
         }
 
-    q_online_raw = (n_pairs * c_q * c_k) / m_fast_bytes
+    q_online_raw = (n_pairs * raw_coeff) / m_fast_bytes
     q_online = q_online_raw if cold else max(0.0, q_online_raw - float(max(1, int(p_eff))) * m_fast_bytes)
 
     if not allow_p_mat:
         q_hk = q_online
     else:
         bp_eff = min(b_q, b_k, b_v, b_o) if b_p is None else float(b_p)
-        coeff = min(c_q * c_k, 2.0 * bp_eff * m_fast_bytes)
+        coeff = min(raw_coeff, 2.0 * bp_eff * m_fast_bytes)
         q_mat_raw = (coeff * n_pairs) / m_fast_bytes
         q_hk = q_mat_raw if cold else max(0.0, q_mat_raw - float(max(1, int(p_eff))) * m_fast_bytes)
 
@@ -687,6 +724,7 @@ def mixed_precision_online_sdpa_io(
         "tight_io_bytes": max(comp, q_hk),
         "c_q": c_q,
         "c_k": c_k,
+        "online_coeff": raw_coeff,
         "active_pairs": n_pairs,
     }
 
@@ -763,12 +801,17 @@ def sdpa_unified_spill_io(
         allow_p_mat=True,
         b_p=b_p,
     )
-    if math.isfinite(m_fast_bytes) and m_fast_bytes > 0.0 and "c_q" in out:
+    if math.isfinite(m_fast_bytes) and m_fast_bytes > 0.0 and "online_coeff" in out:
         bp_eff = min(b_q, b_k, b_v, b_o) if b_p is None else float(b_p)
-        cross = sdpa_allow_p_mat_crossovers(
-            out["c_q"], out["c_k"], bp_eff, m_fast_bytes, h_q=h_q, h_kv=h_kv, n_q=n_q, n_k=n_k
+        raw_c = float(out["online_coeff"])
+        m_mat_threshold = raw_c / (2.0 * bp_eff)
+        out.update(
+            {
+                "m_materialization_crossover_bytes": m_mat_threshold,
+                "online_coeff_lt_mat_coeff": raw_c < (2.0 * bp_eff * m_fast_bytes),
+                "mat_coeff_lt_online_coeff": (2.0 * bp_eff * m_fast_bytes) < raw_c,
+            }
         )
-        out.update(cross)
     return out
 
 
@@ -845,6 +888,13 @@ def sdpa_backward_online_io(
     def _group_price(gq: bool, gk: bool, gv: bool) -> float:
         if not (gq or gk or gv):
             return 0.0
+        # Exact d_v-slicing AM-GM minimum over integer slice widths `s in [1, d_v]` for dV-only (non-MLA)
+        if (not gq) and (not gk) and gv and (not mla) and d_v > 1:
+            s_cont = float(d_q) * math.sqrt((b_q * b_k) / (b_do * b_dv))
+            if s_cont < float(d_v):
+                if s_cont >= 1.0:
+                    return float(d_q * d_v) * ((math.sqrt(b_q * b_dv) + math.sqrt(b_k * b_do)) ** 2)
+                return float(d_v) * (float(d_q) * b_q + b_do) * (float(d_q) * b_k + b_dv)
         x = float(d_q) * b_q + float(d_v) * b_do + (float(d_q) * b_dq if gq else 0.0)
         y = _k_read(gq or gk) + _kv_write(gk, gv)
         return x * y
@@ -1818,6 +1868,11 @@ def microkernel_optimal_offload(
     t_opt = makespan(rho_star)
     t_bin = min(t_0, t_1)
     is_zero_gain = t_sfu(0.0) <= max(t_floor, t_fma(0.0), t_iss(0.0)) + 1e-15
+    beats_both_binary = (
+        max(t_floor, t_fma(0.0), t_iss(0.0)) < t_sfu(0.0) - 1e-15
+        and max(t_floor, t_sfu(1.0)) < max(t_fma(1.0), t_iss(1.0)) - 1e-15
+        and (c_issue > 0.0 or t_iss(0.0) < t_fma(1.0) - 1e-15)
+    )
     return {
         "rho_fma": rho_fma,
         "rho_iss": rho_iss,
@@ -1827,8 +1882,49 @@ def microkernel_optimal_offload(
         "makespan_star": t_opt,
         "makespan_binary_best": t_bin,
         "is_zero_gain": is_zero_gain,
+        "beats_both_binary": beats_both_binary,
         "speedup_vs_no_offload": t_0 / max(t_opt, 1e-18),
         "speedup_vs_binary_best": t_bin / max(t_opt, 1e-18),
+    }
+
+
+def fractional_strictly_beats_binary_check(
+    *,
+    t_tc: float,
+    t_hbm: float,
+    s_fixed: float,
+    s_off: float,
+    f_0: float,
+    i_0: float,
+    r_sfu: float,
+    r_fma: float,
+    r_issue: float,
+    d_fma: float,
+    c_issue: float,
+) -> dict[str, Any]:
+    """Universal full-parameter criterion for `makespan(rho*) < min(makespan(0), makespan(1))`.
+
+    Directly mirrors Lean `fractional_strictly_beats_binary_iff` & `_pos_issue`.
+    """
+    res = microkernel_optimal_offload(
+        t_tc=t_tc,
+        t_hbm=t_hbm,
+        s_fixed=s_fixed,
+        s_off=s_off,
+        f_0=f_0,
+        i_0=i_0,
+        r_sfu=r_sfu,
+        r_fma=r_fma,
+        r_issue=r_issue,
+        d_fma=d_fma,
+        c_issue=c_issue,
+    )
+    return {
+        "beats_both_binary": bool(res["beats_both_binary"]),
+        "rho_star": float(res["rho_star"]),
+        "makespan_star": float(res["makespan_star"]),
+        "makespan_binary_best": float(res["makespan_binary_best"]),
+        "speedup_vs_binary_best": float(res["speedup_vs_binary_best"]),
     }
 
 
@@ -2021,11 +2117,22 @@ def certify_min_estrin_degree(
         if cert["function"] != fn_name:
             continue
         c_lo, c_hi = Fraction(str(cert["domain"][0])), Fraction(str(cert["domain"][1]))
-        # Sub-domain monotonicity: any minimax impossibility on [c_lo, c_hi] <= [lo_f, hi_f] holds on [lo_f, hi_f]
+        # Universal monotonic superset inheritance (`minimax_degree_domain_monotone`)
         if lo_f <= c_lo and c_hi <= hi_f and cert["certified_error_lb"] > eps_frac:
             if cert["min_degree_lb"] > min_degree_lb:
                 min_degree_lb = cert["min_degree_lb"]
             matched_lean_certs.append(cert["lean_theorem"])
+        # Universal exp2 shift scaling law (`exp2_neg_shift_scaling_law`, `exp2_pos_shift_and_neg_domain_laws`):
+        # if `[lo_f, hi_f]` contains a shifted unit interval `[k - 1, k]` (`k = floor(hi_f)`),
+        # `exp2` on `[k - 1, k]` scales error by exact `2^k` relative to `[-1, 0]`!
+        elif fn_name == "exp2" and c_lo == -1 and c_hi == 0:
+            k_hi = math.floor(hi_f)
+            if lo_f <= Fraction(k_hi - 1, 1) and Fraction(k_hi, 1) <= hi_f:
+                scaled_lb = exp2_shift_scaled_error_lb(cert["certified_error_lb"], k_hi)
+                if scaled_lb > eps_frac:
+                    if cert["min_degree_lb"] > min_degree_lb:
+                        min_degree_lb = cert["min_degree_lb"]
+                    matched_lean_certs.append(f"{cert['lean_theorem']}@shift({k_hi})")
 
     per_degree: list[dict[str, Any]] = []
     if fn_name in ("log2_1p", "exp2", "sigmoid", "tanh"):
@@ -2117,6 +2224,65 @@ def resident_warps(reg_file_warps: int, regs_per_thread: int, max_warps: int) ->
     if reg_file_warps < 0 or regs_per_thread <= 0 or max_warps < 0:
         raise ValueError("invalid register-file parameters")
     return min(max_warps, reg_file_warps // regs_per_thread)
+
+
+def aligned_warp_regs(warp_size: int, reg_alloc_granularity: int, regs_per_thread: int) -> int:
+    """Architecture-aligned per-warp register consumption (`alignedWarpRegs`)."""
+    if warp_size <= 0 or reg_alloc_granularity <= 0 or regs_per_thread <= 0:
+        raise ValueError("warp_size, reg_alloc_granularity, and regs_per_thread must be positive")
+    return ceil_div(regs_per_thread * warp_size, reg_alloc_granularity) * reg_alloc_granularity
+
+
+def arch_resident_warps(
+    regs_per_sm: int,
+    warp_size: int,
+    reg_alloc_granularity: int,
+    max_warps_per_sm: int,
+    regs_per_thread: int,
+) -> int:
+    """Universal architecture-parametric resident warps per SM/CU (`archResidentWarps`)."""
+    if regs_per_sm < 0 or max_warps_per_sm < 0:
+        raise ValueError("regs_per_sm and max_warps_per_sm must be non-negative")
+    per_warp = aligned_warp_regs(warp_size, reg_alloc_granularity, regs_per_thread)
+    return min(max_warps_per_sm, regs_per_sm // per_warp)
+
+
+def arch_occupancy_cliff_drop(
+    regs_per_sm: int,
+    warp_size: int,
+    reg_alloc_granularity: int,
+    max_warps_per_sm: int,
+    r1: int,
+    r2: int,
+) -> dict[str, Any]:
+    """Exact universal register-occupancy cliff drop predicate (`archResidentWarps_strict_drop_iff`)."""
+    if r1 <= 0 or r2 < r1:
+        raise ValueError("require 0 < r1 <= r2")
+    a1 = aligned_warp_regs(warp_size, reg_alloc_granularity, r1)
+    a2 = aligned_warp_regs(warp_size, reg_alloc_granularity, r2)
+    q1 = regs_per_sm // a1
+    q2 = regs_per_sm // a2
+    w1 = min(max_warps_per_sm, q1)
+    w2 = min(max_warps_per_sm, q2)
+    strict_drop = (q2 < max_warps_per_sm) and (q2 < q1)
+    return {
+        "aligned_regs_r1": a1,
+        "aligned_regs_r2": a2,
+        "warps_r1": w1,
+        "warps_r2": w2,
+        "strict_cliff_drop": strict_drop,
+        "hbm_hiding_degradation_ratio": (w1 / w2) if (w2 > 0 and strict_drop) else (math.inf if w2 == 0 and w1 > 0 else 1.0),
+    }
+
+
+def exp2_shift_scaled_error_lb(base_error_lb: Fraction | int | float, shift_k: int) -> Fraction:
+    """Exact `exp2` shift scaling law (`exp2_neg_shift_scaling_law` / `exp2_pos_shift_and_neg_domain_laws`):
+    scales a minimax error lower bound certified on `[-1, 0]` to `[shift_k - 1, shift_k]` by `2^shift_k`.
+    """
+    base = _to_fraction(base_error_lb)
+    if shift_k >= 0:
+        return base * Fraction(1 << shift_k, 1)
+    return base / Fraction(1 << (-shift_k), 1)
 
 
 def occupancy_cliff_veto(

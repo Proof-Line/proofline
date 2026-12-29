@@ -22,7 +22,7 @@ English · [简体中文](README.zh-CN.md)
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.0-red.svg" alt="License: MITNC-1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey.svg" alt="License: CC BY-NC 4.0"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
   <a href="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml"><img src="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-3.0.0-0f766e.svg" alt="v3.0.0"></a>
@@ -178,7 +178,7 @@ Contribute a 15-second hardware calibration in two commands: `proofline calibrat
 ## Contributing & License
 
 Contributions, hardware calibration profiles, and reproducible benchmarks are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md), [CHANGELOG.md](CHANGELOG.md), and [benchmarks/community/README.md](benchmarks/community/README.md).
-Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
+Released under the [Creative Commons Attribution-NonCommercial 4.0 International License (CC BY-NC 4.0)](LICENSE) (`CC-BY-NC-4.0`).
 
 ### Contributors
 

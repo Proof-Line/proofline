@@ -417,16 +417,54 @@ def prove_llm_trajectory_z3(
     unique_tok = max(0, total_seq - prefix_tok)
     paged_unique_tok = _ceil_div(unique_tok, page_sz) * page_sz
     paged_prefix_tok = _ceil_div(prefix_tok, page_sz) * page_sz
-    kv_per_tok = max(1, floor_int(float(getattr(estimate, "kv_bytes_per_token", 0.0) or 0.0)))
-    if kv_per_tok <= 1:
-        # Fallback from decoder config directly (2 * n_layers * n_kv_heads * d_head * b_kv)
-        n_layers = max(1, int(getattr(decoder, "n_layers", 1)))
-        n_kv = max(1, int(getattr(decoder, "n_kv_heads", getattr(decoder, "n_heads", 1))))
-        d_head = max(1, int(getattr(decoder, "d_head", 128)))
-        b_kv = max(1, floor_int(float(getattr(bound, "kv_bytes", 2.0) or 2.0)))
-        kv_per_tok = 2 * n_layers * n_kv * d_head * b_kv
+    kv_retained_b = float(getattr(estimate, "kv_retained", None) or 0.0)
+    kv_per_tok_est = (
+        floor_int(kv_retained_b / float(b_sz * total_seq))
+        if (kv_retained_b > 0.0 and total_seq > 0)
+        else 0
+    )
+    kv_per_tok_attr = floor_int(float(getattr(estimate, "kv_bytes_per_token", None) or 0.0))
+    kv_per_tok = max(kv_per_tok_attr, kv_per_tok_est)
+    if kv_per_tok <= 0:
+        # Fallback from decoder config directly (handles Optional[int] None fields + MLA)
+        n_layers = max(1, int(getattr(decoder, "n_layers", None) or 1))
+        b_kv_f = float(getattr(bound, "kv_bytes", None) or 2.0)
+        if getattr(decoder, "is_mla", False):
+            kv_elems = max(
+                1,
+                int(getattr(decoder, "kv_lora_rank", None) or 0)
+                + int(getattr(decoder, "rope_width", None) or 0),
+            )
+            kv_per_tok = max(1, floor_int(float(n_layers * kv_elems) * b_kv_f))
+        else:
+            n_kv_raw = (
+                getattr(decoder, "kv_heads", None)
+                or getattr(decoder, "n_kv_heads", None)
+                or getattr(decoder, "n_q_heads", None)
+                or getattr(decoder, "n_heads", None)
+                or 1
+            )
+            d_k_raw = getattr(decoder, "head_dim", None) or getattr(decoder, "d_head", None) or 128
+            d_v_raw = getattr(decoder, "value_head_dim", None) or d_k_raw
+            kv_per_tok = max(
+                1,
+                floor_int(
+                    float(
+                        n_layers
+                        * max(1, int(n_kv_raw))
+                        * (max(1, int(d_k_raw)) + max(1, int(d_v_raw)))
+                    )
+                    * b_kv_f
+                ),
+            )
     usable_vram_b = ceil_int(device.usable_vram_bytes())
-    weight_b = floor_int(float(getattr(estimate, "weight_bytes", 0.0) or 0.0))
+    weight_b = floor_int(
+        float(
+            getattr(estimate, "weights_bytes", None)
+            or getattr(estimate, "weight_bytes", None)
+            or 0.0
+        )
+    )
     v_kv_free = max(0, usable_vram_b - weight_b - paged_prefix_tok * kv_per_tok)
     kv_per_req_paged = max(1, paged_unique_tok * kv_per_tok)
     b_max_vram = v_kv_free // kv_per_req_paged

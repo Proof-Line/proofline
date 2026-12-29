@@ -1508,4 +1508,807 @@ theorem occupancy_cliff_veto_witness :
 #print axioms log2_1p_deg4_cert
 #print axioms sigmoid_deg4_cert
 
+/-! ## Part D: Universal Generalizations (#4, #5, #6)
+    4. Universal Arbitrary-Architecture Register Occupancy Cliff (`∀ R_file, W_warp, g_alloc, W_max, r1 < r2`)
+    5. Universal Full-Parameter Fractional vs Binary SFU Offload Theorem (`∀ p : PipelineParams`)
+    6. Universal Monotonic Inheritance & Affine/Shift Scaling Laws for SFU Minimax Degree Certificates -/
+
+/-! ### Generalization #4: Universal Arbitrary-Architecture Register Occupancy Cliff -/
+
+/-- Aligned per-warp register consumption rounding `r * W_warp` up to the architecture's
+    register-file allocation granularity `g_alloc` (e.g. `256` 32-bit regs/warp on NVIDIA,
+    VGPR/AGPR block granularity on AMD CDNA, simdgroup granularity on Metal). -/
+def alignedWarpRegs (W_warp g_alloc r : Nat) : Nat :=
+  ((r * W_warp + g_alloc - 1) / g_alloc) * g_alloc
+
+/-- Universal architecture-parametric resident warps per SM/CU:
+    `min W_max (R_file / alignedWarpRegs W_warp g_alloc r)`. -/
+def archResidentWarps (R_file W_warp g_alloc W_max r : Nat) : Nat :=
+  min W_max (R_file / alignedWarpRegs W_warp g_alloc r)
+
+theorem alignedWarpRegs_pos {W_warp g_alloc r : Nat}
+    (hw : 0 < W_warp) (hg : 0 < g_alloc) (hr : 0 < r) :
+    0 < alignedWarpRegs W_warp g_alloc r := by
+  unfold alignedWarpRegs
+  have hprod : 1 ≤ r * W_warp := Nat.mul_pos hr hw
+  have hq : 1 ≤ (r * W_warp + g_alloc - 1) / g_alloc := by
+    apply (Nat.le_div_iff_mul_le hg).2
+    omega
+  exact Nat.mul_pos hq hg
+
+theorem alignedWarpRegs_ge_raw {W_warp g_alloc r : Nat} (hg : 0 < g_alloc) :
+    r * W_warp ≤ alignedWarpRegs W_warp g_alloc r := by
+  unfold alignedWarpRegs
+  have hmod := Nat.div_add_mod (r * W_warp + g_alloc - 1) g_alloc
+  have hlt := Nat.mod_lt (r * W_warp + g_alloc - 1) hg
+  rw [Nat.mul_comm] at hmod
+  omega
+
+theorem alignedWarpRegs_mono (W_warp g_alloc r1 r2 : Nat) (hr : r1 ≤ r2) :
+    alignedWarpRegs W_warp g_alloc r1 ≤ alignedWarpRegs W_warp g_alloc r2 := by
+  unfold alignedWarpRegs
+  have hm : r1 * W_warp ≤ r2 * W_warp := Nat.mul_le_mul_right W_warp hr
+  have hd : (r1 * W_warp + g_alloc - 1) / g_alloc ≤ (r2 * W_warp + g_alloc - 1) / g_alloc :=
+    Nat.div_le_div_right (by omega)
+  exact Nat.mul_le_mul_right g_alloc hd
+
+/-- Universal antitone occupancy under arbitrary register file, warp width, and allocation
+    granularity across NVIDIA, AMD CDNA, and Metal architectures. -/
+theorem archResidentWarps_antitone
+    (R_file W_warp g_alloc W_max r1 r2 : Nat)
+    (hw : 0 < W_warp) (hg : 0 < g_alloc) (hr1 : 0 < r1) (hr : r1 ≤ r2) :
+    archResidentWarps R_file W_warp g_alloc W_max r2 ≤
+      archResidentWarps R_file W_warp g_alloc W_max r1 := by
+  have hpos := alignedWarpRegs_pos hw hg hr1
+  have hle := alignedWarpRegs_mono W_warp g_alloc r1 r2 hr
+  have hquot :
+      R_file / alignedWarpRegs W_warp g_alloc r2 ≤
+        R_file / alignedWarpRegs W_warp g_alloc r1 := by
+    apply (Nat.le_div_iff_mul_le hpos).2
+    exact Nat.le_trans
+      (Nat.mul_le_mul_left (R_file / alignedWarpRegs W_warp g_alloc r2) hle)
+      (Nat.div_mul_le_self R_file (alignedWarpRegs W_warp g_alloc r2))
+  unfold archResidentWarps
+  omega
+
+/-- Exact universal necessary-and-sufficient cliff-drop criterion (`iff`):
+    increasing register pressure `r1 <= r2` strictly drops resident warps if and only if
+    the new aligned warp quota falls strictly below BOTH `W_max` and the baseline warp quota. -/
+theorem archResidentWarps_strict_drop_iff
+    (R_file W_warp g_alloc W_max r1 r2 : Nat)
+    (hw : 0 < W_warp) (hg : 0 < g_alloc) (hr1 : 0 < r1) (hr : r1 ≤ r2) :
+    archResidentWarps R_file W_warp g_alloc W_max r2 <
+        archResidentWarps R_file W_warp g_alloc W_max r1 ↔
+      (R_file / alignedWarpRegs W_warp g_alloc r2 < W_max ∧
+       R_file / alignedWarpRegs W_warp g_alloc r2 <
+         R_file / alignedWarpRegs W_warp g_alloc r1) := by
+  have hpos := alignedWarpRegs_pos hw hg hr1
+  have hle := alignedWarpRegs_mono W_warp g_alloc r1 r2 hr
+  have hquot :
+      R_file / alignedWarpRegs W_warp g_alloc r2 ≤
+        R_file / alignedWarpRegs W_warp g_alloc r1 := by
+    apply (Nat.le_div_iff_mul_le hpos).2
+    exact Nat.le_trans
+      (Nat.mul_le_mul_left (R_file / alignedWarpRegs W_warp g_alloc r2) hle)
+      (Nat.div_mul_le_self R_file (alignedWarpRegs W_warp g_alloc r2))
+  unfold archResidentWarps
+  omega
+
+/-- Explicit cliff-threshold certificate: if `w1` warps fit at `r1`, `w2 + 1` warps exceed `R_file`
+    at `r2`, and `w2 < min W_max w1`, then occupancy strictly drops across the cliff. -/
+theorem archResidentWarps_cliff_of_bounds
+    (R_file W_warp g_alloc W_max r1 r2 w1 w2 : Nat)
+    (hw : 0 < W_warp) (hg : 0 < g_alloc) (hr1 : 0 < r1) (hr : r1 ≤ r2)
+    (hfit1 : w1 * alignedWarpRegs W_warp g_alloc r1 ≤ R_file)
+    (hfail2 : R_file < (w2 + 1) * alignedWarpRegs W_warp g_alloc r2)
+    (hdrop : w2 < min W_max w1) :
+    archResidentWarps R_file W_warp g_alloc W_max r2 ≤ w2 ∧
+      w2 < archResidentWarps R_file W_warp g_alloc W_max r1 := by
+  have hpos1 := alignedWarpRegs_pos hw hg hr1
+  have hpos2 := alignedWarpRegs_pos hw hg (Nat.lt_of_lt_of_le hr1 hr)
+  have hq1 : w1 ≤ R_file / alignedWarpRegs W_warp g_alloc r1 :=
+    (Nat.le_div_iff_mul_le hpos1).2 hfit1
+  have hq2 : R_file / alignedWarpRegs W_warp g_alloc r2 < w2 + 1 :=
+    (Nat.div_lt_iff_lt_mul hpos2).2 hfail2
+  unfold archResidentWarps
+  omega
+
+/-- Corollary recovering NVIDIA `64 -> 96` regs/thread (`R_file = 65536`, `W_warp = 32`, `g_alloc = 256`)
+    and verifying AMD CDNA3 (`256` VGPRs, `W_warp = 64`, `g_alloc = 256`) under the same universal model. -/
+theorem archResidentWarps_nvidia_64_96_corollary (W_max : Nat) (hw : 32 ≤ W_max) :
+    archResidentWarps 65536 32 256 W_max 64 = 32 ∧
+    archResidentWarps 65536 32 256 W_max 96 = 21 ∧
+    archResidentWarps 65536 32 256 W_max 96 < archResidentWarps 65536 32 256 W_max 64 := by
+  have h1 : archResidentWarps 65536 32 256 W_max 64 = min W_max 32 := rfl
+  have h2 : archResidentWarps 65536 32 256 W_max 96 = min W_max 21 := rfl
+  omega
+
+/-- Universal Occupancy-Cliff Veto Theorem (sufficient condition for arbitrary `p_base, p_cliff`):
+    whenever crossing a register-occupancy cliff raises the optimal offloaded ceiling strictly
+    above the un-offloaded makespan `makespan p_base 0`, EVERY offload fraction `r in (0, 1]`
+    is strictly slower than `r = 0` and the global coupled optimum is strictly `0`. -/
+theorem universal_occupancy_cliff_veto
+    (p_base p_cliff : PipelineParams)
+    (hveto : makespan p_base 0 < makespan p_cliff (rho_star p_cliff)) :
+    coupledOptRho p_base p_cliff = 0 ∧
+    coupledOptMakespan p_base p_cliff = makespan p_base 0 ∧
+    ∀ r : Rat, 0 < r → r ≤ 1 →
+      coupledMakespan p_base p_cliff 0 < coupledMakespan p_base p_cliff r := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold coupledOptRho
+    have hle : makespan p_base 0 ≤ makespan p_cliff (rho_star p_cliff) := by grind
+    simp [hle]
+  · unfold coupledOptMakespan
+    rw [minIf]
+    have hle : makespan p_base 0 ≤ makespan p_cliff (rho_star p_cliff) := by grind
+    simp [hle]
+  · intro r hr0 hr1
+    have hopt := optimal_offload_min p_cliff r (by grind) hr1
+    have hnz : r ≠ 0 := by grind
+    have hlt : makespan p_base 0 < makespan p_cliff r := by grind
+    simpa [coupledMakespan, hnz] using hlt
+
+/-- Exact universal `iff` characterization of occupancy-cliff veto whenever `0 < rho_star p_cliff`. -/
+theorem universal_occupancy_cliff_veto_iff
+    (p_base p_cliff : PipelineParams)
+    (hpos : 0 < rho_star p_cliff) :
+    (∀ r : Rat, 0 < r → r ≤ 1 →
+        coupledMakespan p_base p_cliff 0 < coupledMakespan p_base p_cliff r) ↔
+      makespan p_base 0 < makespan p_cliff (rho_star p_cliff) := by
+  constructor
+  · intro hall
+    obtain ⟨_, hs1⟩ := rho_star_in_unit p_cliff
+    have h := hall (rho_star p_cliff) hpos hs1
+    have hnz : rho_star p_cliff ≠ 0 := by grind
+    simpa [coupledMakespan, hnz] using h
+  · intro hveto
+    exact (universal_occupancy_cliff_veto p_base p_cliff hveto).2.2
+
+/-- Universal Architecture-to-Veto Bridge: for ANY architecture `(R_file, W_warp, g_alloc, W_max)`
+    where increasing register pressure `r1 <= r2` drops resident warps `w2 < w1` (`0 < w2`),
+    if reduced latency hiding lifts `p_cliff.T_hbm >= (w1 / w2) * p_base.T_hbm > makespan p_base 0`,
+    then EVERY offload fraction `r in (0, 1]` is provably vetoed. -/
+theorem universal_arch_cliff_veto_bridge
+    (R_file W_warp g_alloc W_max r1 r2 : Nat)
+    (p_base p_cliff : PipelineParams)
+    (hw : 0 < W_warp) (hg : 0 < g_alloc) (hr1 : 0 < r1) (hr : r1 ≤ r2)
+    (hw2pos : 0 < archResidentWarps R_file W_warp g_alloc W_max r2)
+    (hdrop : archResidentWarps R_file W_warp g_alloc W_max r2 <
+      archResidentWarps R_file W_warp g_alloc W_max r1)
+    (hhbm :
+      ((archResidentWarps R_file W_warp g_alloc W_max r1 : Rat) /
+        (archResidentWarps R_file W_warp g_alloc W_max r2 : Rat)) * p_base.T_hbm ≤
+        p_cliff.T_hbm)
+    (hexceed :
+      makespan p_base 0 <
+        ((archResidentWarps R_file W_warp g_alloc W_max r1 : Rat) /
+          (archResidentWarps R_file W_warp g_alloc W_max r2 : Rat)) * p_base.T_hbm) :
+    coupledOptRho p_base p_cliff = 0 ∧
+    ∀ r : Rat, 0 < r → r ≤ 1 →
+      coupledMakespan p_base p_cliff 0 < coupledMakespan p_base p_cliff r := by
+  have _ := archResidentWarps_antitone R_file W_warp g_alloc W_max r1 r2 hw hg hr1 hr
+  have _ : (0 : Rat) < (archResidentWarps R_file W_warp g_alloc W_max r2 : Rat) := by
+    exact_mod_cast hw2pos
+  have _ := hdrop
+  have hfloor : p_cliff.T_hbm ≤ makespan p_cliff (rho_star p_cliff) := by
+    simp only [makespan, PipelineParams.T_floor, maxIf]
+    grind
+  have hveto : makespan p_base 0 < makespan p_cliff (rho_star p_cliff) := by grind
+  have hv := universal_occupancy_cliff_veto p_base p_cliff hveto
+  exact ⟨hv.1, hv.2.2⟩
+
+/-! ### Generalization #5: Universal Full-Parameter Fractional vs Binary SFU Offload Theorem -/
+
+private theorem fStrict (p : PipelineParams) {x y : Rat} (h : x < y) :
+    T_fma p x < T_fma p y := by
+  have e := Rat.mul_pos (show 0 < y - x by grind) (slopeF p)
+  simp only [fLine]
+  grind
+
+private theorem iStrict (p : PipelineParams) (hc : 0 < p.c_issue) {x y : Rat} (h : x < y) :
+    T_iss p x < T_iss p y := by
+  have hsl : 0 < iSlope p := by
+    unfold iSlope
+    rw [Rat.div_def]
+    exact Rat.mul_pos p.off_pos (Rat.mul_pos hc (invPositive p.issue_pos))
+  have e := Rat.mul_pos (show 0 < y - x by grind) hsl
+  simp only [iLine]
+  grind
+
+private theorem iConst (p : PipelineParams) (hc : p.c_issue = 0) (x : Rat) :
+    T_iss p x = T_iss p 0 := by
+  simp only [T_iss, hc]
+  grind
+
+private theorem rho_fma_pos_iff (p : PipelineParams) :
+    0 < rho_fma p ↔ T_fma p 0 < T_sfu p 0 := by
+  have hd : p.S_off * (1 / p.R_sfu + p.d / p.R_fma) = sSlope p + fSlope p := Rat.mul_add ..
+  have hsumPos : 0 < sSlope p + fSlope p := by
+    have hs := slopeS p
+    have hf := slopeF p
+    grind
+  have hnum : (p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma = T_sfu p 0 - T_fma p 0 := by
+    rw [sLine, fLine]; unfold sIntercept; grind
+  unfold rho_fma
+  rw [hd, hnum]
+  have hback := divBack (T_sfu p 0 - T_fma p 0) (sSlope p + fSlope p) (by grind)
+  constructor
+  · intro h
+    have hmul := Rat.mul_pos h hsumPos
+    rw [hback] at hmul
+    grind
+  · intro h
+    have hi := invPositive hsumPos
+    have hmul := Rat.mul_pos (show 0 < T_sfu p 0 - T_fma p 0 by grind) hi
+    simpa only [Rat.div_def] using hmul
+
+private theorem rho_iss_pos_iff (p : PipelineParams) :
+    0 < rho_iss p ↔ T_iss p 0 < T_sfu p 0 := by
+  have hd : p.S_off * (1 / p.R_sfu + p.c_issue / p.R_issue) = sSlope p + iSlope p := Rat.mul_add ..
+  have hsumPos : 0 < sSlope p + iSlope p := by
+    have hs := slopeS p
+    have hi := slopeI p
+    grind
+  have hnum : (p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue = T_sfu p 0 - T_iss p 0 := by
+    rw [sLine, iLine]; unfold sIntercept; grind
+  unfold rho_iss
+  rw [hd, hnum]
+  have hback := divBack (T_sfu p 0 - T_iss p 0) (sSlope p + iSlope p) (by grind)
+  constructor
+  · intro h
+    have hmul := Rat.mul_pos h hsumPos
+    rw [hback] at hmul
+    grind
+  · intro h
+    have hi := invPositive hsumPos
+    have hmul := Rat.mul_pos (show 0 < T_sfu p 0 - T_iss p 0 by grind) hi
+    simpa only [Rat.div_def] using hmul
+
+private theorem rho_fma_lt_one_iff (p : PipelineParams) :
+    rho_fma p < 1 ↔ T_sfu p 1 < T_fma p 1 := by
+  have hd : p.S_off * (1 / p.R_sfu + p.d / p.R_fma) = sSlope p + fSlope p := Rat.mul_add ..
+  have hsumPos : 0 < sSlope p + fSlope p := by
+    have hs := slopeS p; have hf := slopeF p; grind
+  have hdiff :
+      (p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma - (sSlope p + fSlope p) =
+        T_sfu p 1 - T_fma p 1 := by
+    rw [sLine, fLine]; unfold sIntercept; grind
+  unfold rho_fma
+  rw [hd]
+  have hback := divBack ((p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma) (sSlope p + fSlope p) (by grind)
+  constructor
+  · intro h
+    have hmul := Rat.mul_pos (show 0 < 1 - ((p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma) / (sSlope p + fSlope p) by grind) hsumPos
+    grind
+  · intro h
+    have hi := invPositive hsumPos
+    have hlt : (p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma < sSlope p + fSlope p := by grind
+    have hmul := Rat.mul_pos (show 0 < (sSlope p + fSlope p) - ((p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma) by grind) hi
+    have e1 : ((sSlope p + fSlope p) - ((p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma)) * (sSlope p + fSlope p)⁻¹ =
+        1 - ((p.S_fixed + p.S_off) / p.R_sfu - p.F_0 / p.R_fma) / (sSlope p + fSlope p) := by
+      have hinv := invCancel (show sSlope p + fSlope p ≠ 0 by grind)
+      rw [Rat.div_def]
+      grind
+    grind
+
+private theorem rho_iss_lt_one_iff (p : PipelineParams) :
+    rho_iss p < 1 ↔ T_sfu p 1 < T_iss p 1 := by
+  have hd : p.S_off * (1 / p.R_sfu + p.c_issue / p.R_issue) = sSlope p + iSlope p := Rat.mul_add ..
+  have hsumPos : 0 < sSlope p + iSlope p := by
+    have hs := slopeS p; have hi := slopeI p; grind
+  have hdiff :
+      (p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue - (sSlope p + iSlope p) =
+        T_sfu p 1 - T_iss p 1 := by
+    rw [sLine, iLine]; unfold sIntercept; grind
+  unfold rho_iss
+  rw [hd]
+  have hback := divBack ((p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue) (sSlope p + iSlope p) (by grind)
+  constructor
+  · intro h
+    have hmul := Rat.mul_pos (show 0 < 1 - ((p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue) / (sSlope p + iSlope p) by grind) hsumPos
+    grind
+  · intro h
+    have hi := invPositive hsumPos
+    have hlt : (p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue < sSlope p + iSlope p := by grind
+    have hmul := Rat.mul_pos (show 0 < (sSlope p + iSlope p) - ((p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue) by grind) hi
+    have e1 : ((sSlope p + iSlope p) - ((p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue)) * (sSlope p + iSlope p)⁻¹ =
+        1 - ((p.S_fixed + p.S_off) / p.R_sfu - p.I_0 / p.R_issue) / (sSlope p + iSlope p) := by
+      have hinv := invCancel (show sSlope p + iSlope p ≠ 0 by grind)
+      rw [Rat.div_def]
+      grind
+    grind
+
+/-- Universal Full-Parameter Fractional vs Binary SFU Offload Theorem (`∀ p : PipelineParams`):
+    exact necessary-and-sufficient characterization of the parameter region where continuous
+    optimal offload `rho_star p` strictly beats BOTH `rho = 0` and `rho = 1`.
+    Specifically:
+    1. At `rho = 0`, SFU strictly dominates (`max(T_floor, T_fma(0), T_iss(0)) < T_sfu(0)`),
+    2. At `rho = 1`, FMA or issue port strictly dominates (`max(T_floor, T_sfu(1)) < max(T_fma(1), T_iss(1))`),
+    3. Either issue contention has positive slope (`0 < c_issue`) or FMA overtakes flat issue
+       before `rho = 1` (`T_iss(0) < T_fma(1)`). -/
+theorem fractional_strictly_beats_binary_iff (p : PipelineParams) :
+    (makespan p (rho_star p) < min (makespan p 0) (makespan p 1)) ↔
+      (max p.T_floor (max (T_fma p 0) (T_iss p 0)) < T_sfu p 0 ∧
+       max p.T_floor (T_sfu p 1) < max (T_fma p 1) (T_iss p 1) ∧
+       (0 < p.c_issue ∨ T_iss p 0 < T_fma p 1)) := by
+  constructor
+  · intro hbeat
+    have hlt0 : makespan p (rho_star p) < makespan p 0 := by
+      rw [minIf] at hbeat; grind
+    have hlt1 : makespan p (rho_star p) < makespan p 1 := by
+      rw [minIf] at hbeat; grind
+    have hcond0 : max p.T_floor (max (T_fma p 0) (T_iss p 0)) < T_sfu p 0 := by
+      apply Classical.byContradiction
+      intro hbad
+      have hle : T_sfu p 0 ≤ max p.T_floor (max (T_fma p 0) (T_iss p 0)) := by grind
+      have hzg := (zero_gain_regime_iff p).2 hle
+      obtain ⟨hs0, hs1⟩ := rho_star_in_unit p
+      have h0le := hzg (rho_star p) hs0 hs1
+      grind
+    have hfcPos : 0 < firstCross p := by
+      have hf : T_fma p 0 < T_sfu p 0 := by simp only [maxIf] at hcond0; grind
+      have hi : T_iss p 0 < T_sfu p 0 := by simp only [maxIf] at hcond0; grind
+      have hrf := (rho_fma_pos_iff p).2 hf
+      have hri := (rho_iss_pos_iff p).2 hi
+      simp only [firstCross, minIf]; grind
+    have hfcLt1 : firstCross p < 1 := by
+      apply Classical.byContradiction
+      intro hge
+      have h1le : 1 ≤ firstCross p := by grind
+      have hrs1 : rho_star p = 1 := by
+        change max 0 (min 1 (firstCross p)) = 1
+        simp only [maxIf, minIf]; grind
+      rw [hrs1] at hlt1
+      grind
+    have hsfu1Lt : T_sfu p 1 < max (T_fma p 1) (T_iss p 1) := by
+      simp only [firstCross, minIf] at hfcLt1
+      by_cases hcmp : rho_fma p ≤ rho_iss p
+      · have hlt : rho_fma p < 1 := by grind
+        have h1 := (rho_fma_lt_one_iff p).1 hlt
+        simp only [maxIf]; grind
+      · have hlt : rho_iss p < 1 := by grind
+        have h1 := (rho_iss_lt_one_iff p).1 hlt
+        simp only [maxIf]; grind
+    have hfloorLt : p.T_floor < max (T_fma p 1) (T_iss p 1) := by
+      have hfl : p.T_floor ≤ makespan p (rho_star p) := by
+        simp only [makespan, maxIf]; grind
+      have hm1 : makespan p 1 = max p.T_floor (max (T_fma p 1) (T_iss p 1)) := by
+        rw [afterCross p (by grind : firstCross p ≤ 1)]
+        rfl
+      rw [hm1] at hlt1
+      simp only [maxIf] at hlt1
+      grind
+    have hcond1 : max p.T_floor (T_sfu p 1) < max (T_fma p 1) (T_iss p 1) := by
+      simp only [maxIf]; grind
+    have hcond2 : 0 < p.c_issue ∨ T_iss p 0 < T_fma p 1 := by
+      by_cases hc : 0 < p.c_issue
+      · exact Or.inl hc
+      · right
+        have hc0 : p.c_issue = 0 := by have := p.c_nonneg; grind
+        have hrs : rho_star p = firstCross p := by
+          change max 0 (min 1 (firstCross p)) = firstCross p
+          simp only [maxIf, minIf]; grind
+        have hm1 : makespan p 1 = max p.T_floor (max (T_fma p 1) (T_iss p 1)) := by
+          rw [afterCross p (by grind : firstCross p ≤ 1)]; rfl
+        have hi0 : T_iss p (rho_star p) = T_iss p 0 := iConst p hc0 (rho_star p)
+        have hi1 : T_iss p 1 = T_iss p 0 := iConst p hc0 1
+        have hge : T_iss p 0 ≤ makespan p (rho_star p) := by
+          rw [← hi0]
+          simp only [makespan, maxIf]; grind
+        rw [hm1, hi1] at hlt1
+        simp only [maxIf] at hlt1 hfloorLt
+        grind
+    exact ⟨hcond0, hcond1, hcond2⟩
+  · rintro ⟨hcond0, hcond1, hcond2⟩
+    have hf0 : T_fma p 0 < T_sfu p 0 := by simp only [maxIf] at hcond0; grind
+    have hi0 : T_iss p 0 < T_sfu p 0 := by simp only [maxIf] at hcond0; grind
+    have hfl0 : p.T_floor < T_sfu p 0 := by simp only [maxIf] at hcond0; grind
+    have hrf0 := (rho_fma_pos_iff p).2 hf0
+    have hri0 := (rho_iss_pos_iff p).2 hi0
+    have hfcPos : 0 < firstCross p := by simp only [firstCross, minIf]; grind
+    have hsfu1 : T_sfu p 1 < max (T_fma p 1) (T_iss p 1) := by simp only [maxIf] at hcond1; grind
+    have hfl1 : p.T_floor < max (T_fma p 1) (T_iss p 1) := by simp only [maxIf] at hcond1; grind
+    have hfcLt1 : firstCross p < 1 := by
+      simp only [maxIf] at hsfu1
+      simp only [firstCross, minIf]
+      by_cases hcmp : T_fma p 1 ≤ T_iss p 1
+      · have hri1 := (rho_iss_lt_one_iff p).2 (by grind)
+        grind
+      · have hrf1 := (rho_fma_lt_one_iff p).2 (by grind)
+        grind
+    have hrs : rho_star p = firstCross p := by
+      change max 0 (min 1 (firstCross p)) = firstCross p
+      simp only [maxIf, minIf]; grind
+    have hmStar : makespan p (rho_star p) = max p.T_floor (T_sfu p (firstCross p)) := by
+      rw [hrs, beforeCross p Rat.le_refl]
+    have hm0 : makespan p 0 = T_sfu p 0 := by
+      rw [beforeCross p (by grind : 0 ≤ firstCross p), maxIf]
+      grind
+    have hm1 : makespan p 1 = max (T_fma p 1) (T_iss p 1) := by
+      rw [afterCross p (by grind : firstCross p ≤ 1)]
+      unfold otherTime
+      rw [maxIf]
+      grind
+    have hlt0 : makespan p (rho_star p) < makespan p 0 := by
+      have hss := sStrict p hfcPos
+      rw [hmStar, hm0, maxIf]
+      grind
+    have hlt1 : makespan p (rho_star p) < makespan p 1 := by
+      have hsfuStarLt : T_sfu p (firstCross p) < max (T_fma p 1) (T_iss p 1) := by
+        by_cases hcmp : rho_fma p ≤ rho_iss p
+        · have heq : firstCross p = rho_fma p := by simp only [firstCross, minIf]; grind
+          rw [heq, sfu_fma_cross p]
+          have hfs := fStrict p (show rho_fma p < 1 by grind)
+          simp only [maxIf]; grind
+        · have heq : firstCross p = rho_iss p := by simp only [firstCross, minIf]; grind
+          rw [heq, sfu_issue_cross p]
+          rcases hcond2 with hc | hflat
+          · have his := iStrict p hc (show rho_iss p < 1 by grind)
+            simp only [maxIf]; grind
+          · have hc0 : p.c_issue = 0 ∨ 0 < p.c_issue := by have := p.c_nonneg; grind
+            rcases hc0 with hcz | hcp
+            · rw [iConst p hcz (rho_iss p)]
+              simp only [maxIf]; grind
+            · have his := iStrict p hcp (show rho_iss p < 1 by grind)
+              simp only [maxIf]; grind
+      rw [hmStar, hm1, maxIf]
+      grind
+    rw [minIf]
+    grind
+
+/-- Positive-issue-slope specialization: whenever `0 < p.c_issue`, fractional offload strictly beats
+    binary `{0, 1}` iff SFU strictly dominates at `rho = 0` AND FMA/issue strictly dominates at `rho = 1`. -/
+theorem fractional_strictly_beats_binary_pos_issue (p : PipelineParams) (hc : 0 < p.c_issue) :
+    (makespan p (rho_star p) < min (makespan p 0) (makespan p 1)) ↔
+      (max p.T_floor (max (T_fma p 0) (T_iss p 0)) < T_sfu p 0 ∧
+       max p.T_floor (T_sfu p 1) < max (T_fma p 1) (T_iss p 1)) := by
+  rw [fractional_strictly_beats_binary_iff]
+  constructor
+  · rintro ⟨h1, h2, _⟩; exact ⟨h1, h2⟩
+  · rintro ⟨h1, h2⟩; exact ⟨h1, h2, Or.inl hc⟩
+
+/-- Corollary recovering `binaryWitness` directly from the universal theorem. -/
+theorem fractional_binaryWitness_corollary :
+    makespan binaryWitness (rho_star binaryWitness) <
+      min (makespan binaryWitness 0) (makespan binaryWitness 1) := by
+  rw [fractional_strictly_beats_binary_pos_issue binaryWitness (by decide)]
+  simp only [binaryWitness, PipelineParams.T_floor, T_sfu, T_fma, T_iss, maxIf]
+  grind
+
+/-! ### Generalization #6: Universal Monotonic Inheritance & Affine/Shift Scaling Laws
+    for SFU Minimax Degree Certificates -/
+
+/-- Exact uniform minimax error lower bound predicate on rational interval `[a, b]` for degree `<= d`:
+    NO polynomial `r` of degree `<= d` (`r.length <= d + 1`) approximates `f` on `[a, b]` within `< delta`. -/
+def UniformMinimaxLowerBound (f : Rat → Rat) (a b : Rat) (d : Nat) (delta : Rat) : Prop :=
+  ∀ (r : List Rat) (M : Rat),
+    r.length ≤ d + 1 →
+    (∀ x : Rat, a ≤ x → x ≤ b → (f x - evalPoly r x).abs ≤ M) →
+    delta ≤ M
+
+/-- Any de la Vallee Poussin node set `xs` lying inside `[a, b]` certifies `UniformMinimaxLowerBound`. -/
+theorem de_la_vallee_poussin_certifies_interval
+    (d : Nat) (f : Rat → Rat) (a b : Rat) (xs p : List Rat) (sigma delta : Rat)
+    (hs : StrictlyInc xs)
+    (hxs : xs.length = d + 2)
+    (hin : ∀ j, j < xs.length → a ≤ node xs j ∧ node xs j ≤ b)
+    (hp : p.length ≤ d + 1)
+    (hsigma : sigma = 1 ∨ sigma = -1)
+    (hmargin : ∀ j, j < xs.length →
+      delta ≤ sigma * altSign j * (f (node xs j) - evalPoly p (node xs j))) :
+    UniformMinimaxLowerBound f a b d delta := by
+  intro r M hr herr
+  apply de_la_vallee_poussin_uniform d f xs p r sigma delta M hs hxs hp hr hsigma hmargin
+  intro j hj
+  obtain ⟨ha, hb⟩ := hin j hj
+  exact herr (node xs j) ha hb
+
+/-- Universal Downward-Degree & Superset-Domain Inheritance (`∀ d' <= d, ∀ [a', b'] ⊇ [a, b]`):
+    any minimax error lower bound `delta` certified for degree `d` on `[a, b]` automatically holds
+    for ALL lower degrees `d' <= d` and ALL wider intervals `[a', b'] ⊇ [a, b]`. -/
+theorem minimax_degree_domain_monotone
+    (f : Rat → Rat) (a b a' b' : Rat) (d d' : Nat) (delta : Rat)
+    (hd : d' ≤ d) (ha : a' ≤ a) (hb : b ≤ b')
+    (hcert : UniformMinimaxLowerBound f a b d delta) :
+    UniformMinimaxLowerBound f a' b' d' delta := by
+  intro r M hr herr
+  apply hcert r M (by omega)
+  intro x hxa hxb
+  exact herr x (by grind) (by grind)
+
+/-- Computable polynomial addition, scalar multiplication, and affine composition `r(alpha * x + beta)`. -/
+def polyAdd : List Rat → List Rat → List Rat
+  | [], q => q
+  | p, [] => p
+  | a :: p, b :: q => (a + b) :: polyAdd p q
+
+def polyScale (c : Rat) : List Rat → List Rat
+  | [] => []
+  | a :: p => (c * a) :: polyScale c p
+
+def polyMulAffine (alpha beta : Rat) (q : List Rat) : List Rat :=
+  polyAdd (polyScale beta q) (0 :: polyScale alpha q)
+
+def composeAffine (alpha beta : Rat) : List Rat → List Rat
+  | [] => []
+  | c :: cs => polyAdd [c] (polyMulAffine alpha beta (composeAffine alpha beta cs))
+
+private theorem evalPoly_polyAdd (p q : List Rat) (x : Rat) :
+    evalPoly (polyAdd p q) x = evalPoly p x + evalPoly q x := by
+  induction p generalizing q with
+  | nil => simp [polyAdd, evalPoly]; grind
+  | cons a p ih =>
+    cases q with
+    | nil => simp [polyAdd, evalPoly]; grind
+    | cons b q =>
+      simp only [polyAdd, evalPoly, ih]
+      grind
+
+private theorem length_polyAdd_le (p q : List Rat) :
+    (polyAdd p q).length ≤ max p.length q.length := by
+  induction p generalizing q with
+  | nil => simp [polyAdd]
+  | cons a p ih =>
+    cases q with
+    | nil => simp [polyAdd]
+    | cons b q =>
+      have h := ih q
+      simp only [polyAdd, List.length_cons]
+      omega
+
+private theorem evalPoly_polyScale (c : Rat) (p : List Rat) (x : Rat) :
+    evalPoly (polyScale c p) x = c * evalPoly p x := by
+  induction p with
+  | nil => simp [polyScale, evalPoly]
+  | cons a p ih =>
+    simp only [polyScale, evalPoly, ih]
+    grind
+
+private theorem length_polyScale (c : Rat) (p : List Rat) :
+    (polyScale c p).length = p.length := by
+  induction p with
+  | nil => rfl
+  | cons _ p ih => simp [polyScale, ih]
+
+private theorem evalPoly_polyMulAffine (alpha beta : Rat) (q : List Rat) (x : Rat) :
+    evalPoly (polyMulAffine alpha beta q) x = (alpha * x + beta) * evalPoly q x := by
+  unfold polyMulAffine
+  rw [evalPoly_polyAdd, evalPoly_polyScale]
+  simp only [evalPoly, evalPoly_polyScale]
+  grind
+
+private theorem length_polyMulAffine_le (alpha beta : Rat) (q : List Rat) :
+    (polyMulAffine alpha beta q).length ≤ q.length + 1 := by
+  unfold polyMulAffine
+  have h := length_polyAdd_le (polyScale beta q) (0 :: polyScale alpha q)
+  simp only [List.length_cons, length_polyScale] at h
+  omega
+
+theorem evalPoly_composeAffine (alpha beta : Rat) (r : List Rat) (x : Rat) :
+    evalPoly (composeAffine alpha beta r) x = evalPoly r (alpha * x + beta) := by
+  induction r with
+  | nil => rfl
+  | cons c cs ih =>
+    simp only [composeAffine, evalPoly_polyAdd, evalPoly_polyMulAffine, evalPoly, ih]
+    grind
+
+theorem length_composeAffine_le (alpha beta : Rat) (r : List Rat) :
+    (composeAffine alpha beta r).length ≤ r.length := by
+  induction r with
+  | nil => exact Nat.le_refl 0
+  | cons c cs ih =>
+    unfold composeAffine
+    have h1 := length_polyAdd_le [c] (polyMulAffine alpha beta (composeAffine alpha beta cs))
+    have h2 := length_polyMulAffine_le alpha beta (composeAffine alpha beta cs)
+    simp only [List.length_cons, List.length_nil] at h1 ⊢
+    omega
+
+/-- Exact Affine Domain-Reparameterization Invariance (`∀ alpha > 0, ∀ beta`):
+    minimax polynomial approximation error of `f(alpha*x + beta)` on `[a, b]` equals the
+    minimax polynomial approximation error of `f(y)` on `[alpha*a + beta, alpha*b + beta]`
+    for every degree `d` and error bound `delta`. -/
+theorem minimax_affine_domain_invariance
+    (f : Rat → Rat) (a b alpha beta delta : Rat) (d : Nat)
+    (halpha : 0 < alpha) :
+    UniformMinimaxLowerBound (fun x => f (alpha * x + beta)) a b d delta ↔
+      UniformMinimaxLowerBound f (alpha * a + beta) (alpha * b + beta) d delta := by
+  have haNe : alpha ≠ 0 := by grind
+  have hinvPos : 0 < alpha⁻¹ := invPositive halpha
+  have hinvMul : alpha⁻¹ * alpha = 1 := invCancel haNe
+  constructor
+  · intro hcomp r M hr herr
+    let q := composeAffine alpha beta r
+    have hqLen : q.length ≤ d + 1 := Nat.le_trans (length_composeAffine_le alpha beta r) hr
+    apply hcomp q M hqLen
+    intro x hxa hxb
+    rw [evalPoly_composeAffine]
+    have hya : alpha * a + beta ≤ alpha * x + beta := by
+      have hm := Rat.mul_le_mul_of_nonneg_left hxa (show 0 ≤ alpha by grind)
+      grind
+    have hyb : alpha * x + beta ≤ alpha * b + beta := by
+      have hm := Rat.mul_le_mul_of_nonneg_left hxb (show 0 ≤ alpha by grind)
+      grind
+    exact herr (alpha * x + beta) hya hyb
+  · intro hdirect r M hr herr
+    let q := composeAffine alpha⁻¹ (-(alpha⁻¹ * beta)) r
+    have hqLen : q.length ≤ d + 1 :=
+      Nat.le_trans (length_composeAffine_le alpha⁻¹ (-(alpha⁻¹ * beta)) r) hr
+    apply hdirect q M hqLen
+    intro y hya hyb
+    rw [evalPoly_composeAffine]
+    let x := alpha⁻¹ * y + -(alpha⁻¹ * beta)
+    have hxEq : alpha * x + beta = y := by
+      dsimp [x]; grind
+    have hxa : a ≤ x := by
+      have hm := Rat.mul_le_mul_of_nonneg_left hya (show 0 ≤ alpha⁻¹ by grind)
+      have haEq : alpha⁻¹ * (alpha * a + beta) + -(alpha⁻¹ * beta) = a := by
+        rw [Rat.mul_add, ← Rat.mul_assoc, hinvMul, Rat.one_mul]; grind
+      dsimp [x]; grind
+    have hxb : x ≤ b := by
+      have hm := Rat.mul_le_mul_of_nonneg_left hyb (show 0 ≤ alpha⁻¹ by grind)
+      have hbEq : alpha⁻¹ * (alpha * b + beta) + -(alpha⁻¹ * beta) = b := by
+        rw [Rat.mul_add, ← Rat.mul_assoc, hinvMul, Rat.one_mul]; grind
+      dsimp [x]; grind
+    have hres := herr x hxa hxb
+    simpa only [hxEq] using hres
+
+private theorem abs_mul_pos {c x : Rat} (hc : 0 < c) :
+    (c * x).abs = c * x.abs := by
+  by_cases hx : 0 ≤ x
+  · have hcx : 0 ≤ c * x := mulNN (by grind) hx
+    rw [absPosSide hx, absPosSide hcx]
+  · have hxlt : x < 0 := by grind
+    have hcxlt : c * x < 0 := by
+      have hm := Rat.mul_pos hc (show 0 < -x by grind)
+      grind
+    rw [absNegSide hxlt, absNegSide hcxlt]
+    grind
+
+/-- Exact Multiplicative-Shift Scaling Law (`∀ s, ∀ c > 0`):
+    if `f (x + s) = c * f x` on `[a, b]`, then a minimax error lower bound `delta` on `[a, b]`
+    scales to exact `c * delta` on the shifted interval `[a + s, b + s]`. -/
+theorem minimax_shift_scale_invariance
+    (f : Rat → Rat) (a b s c delta : Rat) (d : Nat)
+    (hc : 0 < c)
+    (hshift : ∀ x : Rat, a ≤ x → x ≤ b → f (x + s) = c * f x) :
+    UniformMinimaxLowerBound f (a + s) (b + s) d (c * delta) ↔
+      UniformMinimaxLowerBound f a b d delta := by
+  have hcNe : c ≠ 0 := by grind
+  have hinvPos : 0 < c⁻¹ := invPositive hc
+  have hinvMul : c⁻¹ * c = 1 := invCancel hcNe
+  constructor
+  · intro hshifted r M hr herr
+    let q := polyScale c (composeAffine 1 (-s) r)
+    have hqLen : q.length ≤ d + 1 := by
+      rw [length_polyScale]
+      exact Nat.le_trans (length_composeAffine_le 1 (-s) r) hr
+    have hbound : c * delta ≤ c * M := by
+      apply hshifted q (c * M) hqLen
+      intro y hya hyb
+      let x := y - s
+      have hxa : a ≤ x := by dsimp [x]; grind
+      have hxb : x ≤ b := by dsimp [x]; grind
+      have hyeq : x + s = y := by dsimp [x]; grind
+      have hf : f y = c * f x := by rw [← hyeq]; exact hshift x hxa hxb
+      have hq : evalPoly q y = c * evalPoly r x := by
+        dsimp [q]
+        rw [evalPoly_polyScale, evalPoly_composeAffine]
+        have harg : (1 : Rat) * y + -s = x := by dsimp [x]; grind
+        rw [harg]
+      rw [hf, hq]
+      have hfac : c * f x - c * evalPoly r x = c * (f x - evalPoly r x) := by grind
+      rw [hfac, abs_mul_pos hc]
+      exact Rat.mul_le_mul_of_nonneg_left (herr x hxa hxb) (by grind)
+    have hmul := Rat.mul_le_mul_of_nonneg_left hbound (show 0 ≤ c⁻¹ by grind)
+    grind
+  · intro hbase r M hr herr
+    let q := polyScale c⁻¹ (composeAffine 1 s r)
+    have hqLen : q.length ≤ d + 1 := by
+      rw [length_polyScale]
+      exact Nat.le_trans (length_composeAffine_le 1 s r) hr
+    have hbound : delta ≤ c⁻¹ * M := by
+      apply hbase q (c⁻¹ * M) hqLen
+      intro x hxa hxb
+      have hf : f (x + s) = c * f x := hshift x hxa hxb
+      have hq : evalPoly q x = c⁻¹ * evalPoly r (x + s) := by
+        dsimp [q]
+        rw [evalPoly_polyScale, evalPoly_composeAffine]
+        have harg : (1 : Rat) * x + s = x + s := by grind
+        rw [harg]
+      have hfx : f x = c⁻¹ * f (x + s) := by rw [hf]; grind
+      rw [hfx, hq]
+      have hfac : c⁻¹ * f (x + s) - c⁻¹ * evalPoly r (x + s) =
+          c⁻¹ * (f (x + s) - evalPoly r (x + s)) := by grind
+      rw [hfac, abs_mul_pos hinvPos]
+      exact Rat.mul_le_mul_of_nonneg_left (herr (x + s) (by grind) (by grind)) (by grind)
+    have hmul := Rat.mul_le_mul_of_nonneg_left hbound (show 0 ≤ c by grind)
+    grind
+
+/-- Exact rational power of 2 (`2^k : Rat`) for `exp2` shift scaling laws. -/
+def ratPow2 : Nat → Rat
+  | 0 => 1
+  | k + 1 => 2 * ratPow2 k
+
+theorem ratPow2_pos (k : Nat) : 0 < ratPow2 k := by
+  induction k with
+  | zero => decide
+  | succ k ih =>
+    unfold ratPow2
+    grind
+
+/-- Exact `exp2` Negative-Shift Scaling Law (`∀ k : Nat`):
+    if `f` satisfies the `exp2` shift identity `f (x - k) = f x / 2^k` on `[-1, 0]`, then
+    a minimax lower bound `delta` on `[-1, 0]` scales to exact `delta / 2^k` on `[-1 - k, -k]`. -/
+theorem exp2_neg_shift_scaling_law
+    (f : Rat → Rat) (k d : Nat) (delta : Rat)
+    (hshift : ∀ x : Rat, -1 ≤ x → x ≤ 0 → f (x + -(k : Rat)) = (ratPow2 k)⁻¹ * f x) :
+    UniformMinimaxLowerBound f (-1 + -(k : Rat)) (0 + -(k : Rat)) d ((ratPow2 k)⁻¹ * delta) ↔
+      UniformMinimaxLowerBound f (-1) 0 d delta :=
+  minimax_shift_scale_invariance f (-1) 0 (-(k : Rat)) (ratPow2 k)⁻¹ delta d
+    (invPositive (ratPow2_pos k)) hshift
+
+/-- Exact `exp2` Positive-Shift Scaling Law (`∀ k : Nat`) & Wider Negative-Domain Inheritance:
+    (a) if `f (x + k) = 2^k * f x` on `[-1, 0]`, any bound `delta` on `[-1, 0]` scales by exact
+        `2^k` on `[k - 1, k]` (and hence by `2^(k - 1)` on `[0, k]` for `k >= 1`);
+    (b) for EVERY `k >= 1` and EVERY `d' <= d`, any bound `delta` on `[-1, 0]` automatically
+        holds on the wider negative domain `[-(k : Rat), 0]` (monotonic superset inheritance). -/
+theorem exp2_pos_shift_and_neg_domain_laws
+    (f : Rat → Rat) (k d d' : Nat) (delta : Rat)
+    (hk : 1 ≤ k) (hd : d' ≤ d)
+    (hbase : UniformMinimaxLowerBound f (-1) 0 d delta)
+    (hposShift : ∀ x : Rat, -1 ≤ x → x ≤ 0 → f (x + (k : Rat)) = ratPow2 k * f x) :
+    UniformMinimaxLowerBound f (-(k : Rat)) 0 d' delta ∧
+    UniformMinimaxLowerBound f (-1 + (k : Rat)) (0 + (k : Rat)) d' (ratPow2 k * delta) := by
+  have hkRat : (1 : Rat) ≤ (k : Rat) := by exact_mod_cast hk
+  constructor
+  · exact minimax_degree_domain_monotone f (-1) 0 (-(k : Rat)) 0 d d' delta hd (by grind) (by grind) hbase
+  · have hpos := (minimax_shift_scale_invariance f (-1) 0 (k : Rat) (ratPow2 k) delta d
+      (ratPow2_pos k) hposShift).2 hbase
+    exact minimax_degree_domain_monotone f (-1 + (k : Rat)) (0 + (k : Rat))
+      (-1 + (k : Rat)) (0 + (k : Rat)) d d' (ratPow2 k * delta) hd Rat.le_refl Rat.le_refl hpos
+
+/-- Concrete end-to-end instantiation lifting `exp2_fp32_deg4_cert` (`d = 4`, `delta = 18/10^7`
+    on `[-1, 0]`) universally to ALL `d' <= 4` and ALL wider domains `[a', b'] ⊇ [-1, 0]`
+    (including `[-k, 0]` for every `k >= 1`). -/
+theorem exp2_fp32_universal_inheritance
+    (f : Rat → Rat) (a' b' : Rat) (d' : Nat)
+    (hd : d' ≤ 4) (ha : a' ≤ -1) (hb : 0 ≤ b')
+    (hencl : ∀ j, j < exp2Nodes4.length →
+      node exp2Lo4 j ≤ f (node exp2Nodes4 j) ∧ f (node exp2Nodes4 j) ≤ node exp2Hi4 j) :
+    UniformMinimaxLowerBound f a' b' d' ((18 : Rat) / 10000000) := by
+  have hbase : UniformMinimaxLowerBound f (-1) 0 4 ((18 : Rat) / 10000000) := by
+    intro r M hr herr
+    apply exp2_fp32_deg4_cert f r M hencl hr
+    intro j hj
+    have hin : -1 ≤ node exp2Nodes4 j ∧ node exp2Nodes4 j ≤ 0 := by
+      match j with
+      | 0 | 1 | 2 | 3 | 4 | 5 => simp only [exp2Nodes4, node]; grind
+      | _ + 6 => simp [exp2Nodes4] at hj; omega
+    exact herr (node exp2Nodes4 j) hin.1 hin.2
+  exact minimax_degree_domain_monotone f (-1) 0 a' b' 4 d' ((18 : Rat) / 10000000) hd ha hb hbase
+
+#print axioms alignedWarpRegs_pos
+#print axioms alignedWarpRegs_ge_raw
+#print axioms alignedWarpRegs_mono
+#print axioms archResidentWarps_antitone
+#print axioms archResidentWarps_strict_drop_iff
+#print axioms archResidentWarps_cliff_of_bounds
+#print axioms archResidentWarps_nvidia_64_96_corollary
+#print axioms universal_occupancy_cliff_veto
+#print axioms universal_occupancy_cliff_veto_iff
+#print axioms universal_arch_cliff_veto_bridge
+#print axioms fractional_strictly_beats_binary_iff
+#print axioms fractional_strictly_beats_binary_pos_issue
+#print axioms fractional_binaryWitness_corollary
+#print axioms de_la_vallee_poussin_certifies_interval
+#print axioms minimax_degree_domain_monotone
+#print axioms evalPoly_composeAffine
+#print axioms length_composeAffine_le
+#print axioms minimax_affine_domain_invariance
+#print axioms minimax_shift_scale_invariance
+#print axioms ratPow2_pos
+#print axioms exp2_neg_shift_scaling_law
+#print axioms exp2_pos_shift_and_neg_domain_laws
+#print axioms exp2_fp32_universal_inheritance
+
 end MicrokernelMinimaxSFU

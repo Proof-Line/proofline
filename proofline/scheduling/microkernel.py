@@ -47,11 +47,11 @@ from proofline.scheduling.causal_tiles import (
 )
 from proofline.scheduling.layout_analyzer import analyze_smem_bank_conflicts
 from proofline.scheduling.tight_bounds import (
+    arch_resident_warps,
     estrin_critical_path_cycles,
     littles_law_effective_bw,
     microkernel_optimal_offload,
     occupancy_cliff_veto,
-    resident_warps,
 )
 
 if TYPE_CHECKING:
@@ -1191,10 +1191,12 @@ def plan_microkernel_squeeze(
                             if cap.max_regfile_kb is not None and cap.max_regfile_kb > 0.0
                             else max(int(cap.max_regs_per_cta_hw), 65536)
                         )
-                        reg_file_warps = max(1, regs_per_sm_32b // max(1, cap.warp_size))
-                        warps_base = resident_warps(reg_file_warps, max(1, est_regs), cap.max_warps_per_sm)
-                        warps_offload = resident_warps(
-                            reg_file_warps, max(1, est_regs_offload), cap.max_warps_per_sm
+                        reg_gran = max(1, int(cap.reg_alloc_granularity_per_warp))
+                        warps_base = arch_resident_warps(
+                            regs_per_sm_32b, max(1, cap.warp_size), reg_gran, cap.max_warps_per_sm, max(1, est_regs)
+                        )
+                        warps_offload = arch_resident_warps(
+                            regs_per_sm_32b, max(1, cap.warp_size), reg_gran, cap.max_warps_per_sm, max(1, est_regs_offload)
                         )
                         cliff_hbm_scale = 1.0
                         if cap.occupancy_model_supported and est_regs_offload > est_regs:
@@ -1259,6 +1261,7 @@ def plan_microkernel_squeeze(
                                 "makespan_1_us": round(float(cont_offload["makespan_1"]), 2),
                                 "makespan_star_us": round(float(cont_offload["makespan_star"]), 2),
                                 "is_zero_gain": bool(cont_offload["is_zero_gain"]),
+                                "beats_both_binary": bool(cont_offload["beats_both_binary"]),
                                 "speedup_vs_no_offload": round(float(cont_offload["speedup_vs_no_offload"]), 3),
                                 "speedup_vs_binary_best": round(float(cont_offload["speedup_vs_binary_best"]), 3),
                             }

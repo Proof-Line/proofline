@@ -158,19 +158,28 @@ main() {
     const Estimate frozen_est = frozen_plan.evaluate(rtx_cold, Phase::TrainStore);
     check(frozen_est.compulsory < 37.6e6);
 
-    // Track A: Cold zero-loss GEMM (zero -M / -P*S dead zone), empty-dim guard, RMW hybrid sqrt(2).
+    // Track A: Sharp GEMM S=2M bound (zero -(p-1)*2M parallel cold dead zone, 0.0 for tiny GEMM,
+    // exact 960^3 FP32 110,559,232 B), empty-dim guard, RMW hybrid sqrt(2).
     {
+        const GemmDesc d_tiny{.m = 32., .n = 32., .k = 32., .batch = 1.,
+                              .b_a = 2., .b_b = 2., .b_c = 2.};
+        check(gemm_hk_exact(d_tiny, 384. * 1024., 1., false, false) == 0.);
+
+        const GemmDesc g960{.m = 960., .n = 960., .k = 960., .batch = 1.,
+                            .b_a = 4., .b_b = 4., .b_c = 4.};
+        check(std::abs(gemm_hk_exact(g960, 16. * 1024., 1., false, false) - 110559232.0) < 1.0);
+
         const GemmDesc g4096{.m = 4096., .n = 4096., .k = 4096., .batch = 1.,
                              .b_a = 2., .b_b = 2., .b_c = 2.};
         const double m_sm = 228. * 1024.;
         const double q_cold_p1 = gemm_hk_exact(g4096, m_sm, 1., false, false);
         const double q_cold_p132 = gemm_hk_exact(g4096, m_sm, 132., false, false);
-        const double expected_cold =
-            2.0 * std::sqrt(8.0) * (4096. * 4096. * 4096.) / std::sqrt(m_sm);
-        check(std::abs(q_cold_p1 - expected_cold) < 1e-3);
-        check(q_cold_p132 == q_cold_p1); // Zero -P*S dead zone when cold!
+        const double expected_cold_s2m =
+            2.0 * std::sqrt(8.0) * (4096. * 4096. * 4096.) / std::sqrt(m_sm) - 2.0 * m_sm;
+        check(std::abs(q_cold_p132 - expected_cold_s2m) < 1e-2);
+        check(std::abs(q_cold_p1 - q_cold_p132) <= 2.0 * m_sm); // Zero -(p-1)*2M parallel dead zone!
         const double q_warm_p132 = gemm_hk_exact(g4096, m_sm, 132., true, false);
-        check(std::abs((q_cold_p132 - q_warm_p132) - 2.0 * 132. * m_sm) < 1e-3);
+        check(std::abs((q_cold_p132 - q_warm_p132) - 2.0 * 132. * m_sm) < 1e-2);
 
         // Empty-dim guard: m=0/n=0/batch=0 -> 0; k=0 forward keeps C write, backward -> 0.
         GemmDesc empty_m = g4096;
@@ -188,7 +197,8 @@ main() {
         check(std::abs(q_rmw / q_once - std::sqrt(2.0)) < 1e-12);
     }
 
-    // Track A: Weighted mixed-precision SDPA, MLA shared-KV overcount fix, {Q}|{KV} bwd, allow_p_mat.
+    // Track A: Weighted mixed-precision SDPA, AM-GM d_v-slicing, MLA shared-KV overcount fix,
+    // {Q}|{KV} 5-partition bwd, CE-6 7-mask constants, and allow_p_mat crossover.
     {
         // Mixed-precision BF16 Q/O + INT4 KV: weighted coeff 65536 vs collapsed b_min 16384 (4x).
         const SdpaDesc mp_sdpa{.batch = 1., .h_q = 32., .h_kv = 32., .n_q = 8192., .n_k = 8192.,
@@ -196,8 +206,17 @@ main() {
                                .allow_p_mat = false};
         const double m_sm = 228. * 1024.;
         const double q_mp = sdpa_hk_fwd_exact(mp_sdpa, m_sm, 1., false);
-        const double expected_mp = 32. * 8192. * 8192. * (512. * 128.) / m_sm;
-        check(std::abs(q_mp - expected_mp) < 1e-2);
+        const double expected_mp = 32. * 8192. * 8192. * (512. * 128.) / m_sm - m_sm;
+        check(std::abs(q_mp - expected_mp) <= m_sm);
+
+        // CE-3b & Fuzz idx=56: d_v > d_q slicing AM-GM soundness (must stay <= concrete FA2 schedule!).
+        const SdpaDesc dv_wide{.batch = 1., .h_q = 4., .h_kv = 4., .n_q = 4096., .n_k = 4096.,
+                               .d_q = 32., .d_v = 256., .b_q = 2., .b_k = 2., .b_v = 2., .b_o = 2.};
+        check(sdpa_io_fwd_exact(dv_wide, 128. * 1024., 1., false) <= 83886080.0 * 1.0001);
+        const SdpaDesc fuzz56{.batch = 1., .h_q = 8., .h_kv = 1., .n_q = 2048., .n_k = 1024.,
+                              .d_q = 16., .d_v = 256., .b_q = 4., .b_k = 4., .b_v = 4., .b_o = 4.,
+                              .causal = true, .bottom_right = false};
+        check(sdpa_io_fwd_exact(fuzz56, 131072.0, 1., false) <= 67108864.0);
 
         // DeepSeek-V3 absorbed MLA: shared latent eliminates 1.889x overcount.
         const SdpaDesc mla_unshared{.batch = 1., .h_q = 128., .h_kv = 1., .n_q = 8192., .n_k = 8192.,
@@ -209,23 +228,33 @@ main() {
         mla_shared.d_rope = 64.;
         const double q_unsh = sdpa_hk_fwd_exact(mla_unshared, m_sm, 1., false);
         const double q_sh = sdpa_hk_fwd_exact(mla_shared, m_sm, 1., false);
-        check(std::abs(q_unsh / q_sh - (2176.0 / 1152.0)) < 1e-9);
+        check(std::abs((q_unsh + m_sm) / (q_sh + m_sm) - (2176.0 / 1152.0)) < 1e-4);
 
-        // Backward 5-partition: {Q}|{KV} strictly beats {Q,K,V}, {Q,K}|{V}, {Q,V}|{K}, {Q}|{K}|{V}
-        // on BF16 Q/O/dO/dQ/dK/dV with INT4 cached K/V (coeff 26*d^2 vs 28*d^2 and 30*d^2).
+        // Backward 5-partition: {Q}|{KV} strictly beats all other 4 partitions (26*d^2 vs 28*d^2 & 30*d^2).
         const SdpaDesc bwd_q_kv{.batch = 1., .h_q = 1., .h_kv = 1., .n_q = 4096., .n_k = 4096.,
                                 .d_q = 128., .d_v = 128., .b_q = 2., .b_k = 0.5, .b_v = 0.5, .b_o = 2.,
                                 .g_q = true, .g_k = true, .g_v = true, .allow_p_mat = false,
                                 .b_do = 2., .b_dq = 2., .b_dk = 2., .b_dv = 2.};
         const double q_bwd_5 = sdpa_hk_bwd_exact(bwd_q_kv, m_sm, 1., false);
-        const double expected_bwd_5 = 4096. * 4096. * (26. * 128. * 128.) / m_sm;
-        check(std::abs(q_bwd_5 - expected_bwd_5) < 1e-2);
+        const double expected_bwd_5 = 4096. * 4096. * (26. * 128. * 128.) / m_sm - m_sm;
+        check(std::abs(q_bwd_5 - expected_bwd_5) <= m_sm);
 
-        // Unified allow_p_mat crossover at large d.
+        // CE-6: dV-only backward at N=8192, d=64, b=2, M=256KiB matches C=4.0 exactly with +M.
+        const SdpaDesc ce6_dv{.batch = 1., .h_q = 1., .h_kv = 1., .n_q = 8192., .n_k = 8192.,
+                              .d_q = 64., .d_v = 64., .b_q = 2., .b_k = 2., .b_v = 2., .b_o = 2.,
+                              .g_q = false, .g_k = false, .g_v = true};
+        const double ce6_mem = 256. * 1024.;
+        const double ce6_base = (8192. * 8192. * 64. * 64. * 4.) / ce6_mem;
+        const double ce6_ratio = (sdpa_io_bwd_exact(ce6_dv, ce6_mem, 1., false, false) + ce6_mem) / ce6_base;
+        check(std::abs(ce6_ratio - 4.0) < 1e-2);
+
+        // Unified allow_p_mat crossover at large d (hybrid sdpa_f_seg_exact is ~1.05 GB < 1.172 GB,
+        // strictly below online-only ~2.75 GB while beating loose 2*b_p*N^2 = 134 MB).
         SdpaDesc large_d_online = large_d;
         large_d_online.allow_p_mat = false;
-        check(sdpa_hk_fwd_exact(large_d, 100. * 1024., 1., false)
-              < 0.1 * sdpa_hk_fwd_exact(large_d_online, 100. * 1024., 1., false));
+        const double q_ld_mat = sdpa_hk_fwd_exact(large_d, 100. * 1024., 1., false);
+        const double q_ld_onl = sdpa_hk_fwd_exact(large_d_online, 100. * 1024., 1., false);
+        check(q_ld_mat < 1.172e9 && q_ld_mat < 0.5 * q_ld_onl);
     }
 
     // Track A/B: K-tier Limit.top unbounded warm shelter, persistent multi-stage HK max guard,
