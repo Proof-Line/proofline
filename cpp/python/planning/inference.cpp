@@ -275,6 +275,9 @@ bind_inference(py::module_& m) {
     py::class_<SpeculativeBounds>(m, "SpeculativeBounds")
         .def_readonly("impossible", &SpeculativeBounds::impossible)
         .def_readonly("gamma_star", &SpeculativeBounds::gamma_star)
+        .def_readonly("max_gamma", &SpeculativeBounds::max_gamma)
+        .def_readonly("search_truncated", &SpeculativeBounds::search_truncated)
+        .def_readonly("expected_output_tokens", &SpeculativeBounds::expected_output_tokens)
         .def_readonly("autoregressive_latency", &SpeculativeBounds::autoregressive_latency)
         .def_readonly("optimal_expected_latency", &SpeculativeBounds::optimal_expected_latency)
         .def_readonly("optimal_speedup", &SpeculativeBounds::optimal_speedup)
@@ -289,7 +292,8 @@ bind_inference(py::module_& m) {
         py::arg("t_draft"),
         py::arg("c_verify_slope") = 0.0,
         py::arg("max_gamma") = 64,
-        "Exact speculative decoding optimal draft length, impossibility check, and universal ceiling."
+        "Floating steady-state linear-cost model on [0,max_gamma]. Alpha is conditional prefix "
+        "acceptance; output includes one base token. Not a finite-request or protocol proof."
     );
 }
 } // namespace proofline::bindings
