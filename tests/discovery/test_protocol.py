@@ -136,3 +136,165 @@ def test_reject_invalid_control_flow_even_when_unreachable() -> None:
     ):
         with pytest.raises(ValueError):
             run_protocol(transaction(), **kwargs)
+
+
+def serial() -> dict[str, Any]:
+    # No proposals or transactions: a direct reference with the same two-symbol dependencies.
+    blocks = transaction()["blocks"]
+    return {
+        "entry": "loop",
+        "blocks": {
+            "loop": blocks["loop"],
+            "choose": blocks["choose"],
+            "a": {"op": "emit", "value": "a", "next": "red"},
+            "b": {"op": "emit", "value": "b", "next": "blue"},
+            "red": blocks["red"],
+            "blue": blocks["blue"],
+            "done": blocks["done"],
+        },
+    }
+
+
+def test_exact_law_and_conservation_against_independent_serial_paths() -> None:
+    result = pl.verify_protocol(transaction(), serial(), horizon=4, include_laws=True)
+    assert result["status"] == "MATCH" and result["equivalent"] is True
+    assert result["total_variation"] == "0" and result["counterexample"] is None
+    candidate = result["candidate"]
+    assert candidate["status"] == "COMPLETE" and candidate["support"] == 4
+    assert (
+        candidate["program_revision"]
+        == run_protocol(transaction(), horizon=4)["program_revision"]
+    )
+    assert candidate["program_revision"] != result["reference"]["program_revision"]
+    assert candidate["peak_pending"] == 2 and result["reference"]["peak_pending"] == 0
+    assert candidate["expected_visits"]["discard"] == "2"
+    assert candidate["expected_visits"]["red"] == "2/3"
+    assert candidate["expected_symbols"] == {
+        "proposed": "4",
+        "committed": "2",
+        "discarded": "2",
+        "direct": "2",
+    }
+    assert (
+        candidate["law"]
+        == result["reference"]["law"]
+        == [
+            {"output": list(word), "mass": mass}
+            for word, mass in [
+                ("arar", "1/9"),
+                ("arbs", "2/9"),
+                ("bsar", "2/9"),
+                ("bsbs", "4/9"),
+            ]
+        ]
+    )
+    assert (
+        pl.verify_protocol(transaction(), serial(), horizon=0, max_steps=2)[
+            "equivalent"
+        ]
+        is True
+    )
+
+
+def test_identical_per_position_marginals_can_have_disjoint_support() -> None:
+    ref = serial()
+    blocks = ref["blocks"]
+    blocks["choose"]["choices"] = {"a": "1/2", "b": "1/2"}
+    blocks["red"]["value"], blocks["blue"]["value"] = "a", "b"
+    wrong = deepcopy(ref)
+    wrong["blocks"]["red"]["value"], wrong["blocks"]["blue"]["value"] = "b", "a"
+    result = pl.verify_protocol(wrong, ref, horizon=4)
+    assert result["status"] == "MISMATCH" and result["equivalent"] is False
+    assert result["total_variation"] == "1"
+    assert result["counterexample"] == {
+        "prefix": ["a", "a"],
+        "candidate_mass": "0",
+        "reference_mass": "1/2",
+    }
+
+
+def test_a_single_rare_bad_state_blocks_equivalence_and_reports_a_path() -> None:
+    bad = transaction()
+    bad["blocks"]["choose"]["choices"] = {
+        "a": "1/100000000000000000",
+        "b": "99999999999999999/100000000000000000",
+    }
+    bad["blocks"]["a"]["next"] = "apply"
+    assert run_protocol(bad, horizon=2)["status"] == "HALTED"
+    result = pl.verify_protocol(bad, serial(), horizon=2)
+    assert result["status"] == "INVALID"
+    assert result["equivalent"] is result["total_variation"] is None
+    fault = result["candidate"]
+    assert fault["trace"] == ["loop", "choose", "a", "apply"]
+    assert fault["state_mass"] == "1/100000000000000000"
+    assert fault["state"]["pending"] == ["a"] and fault["state"]["approved"] == 0
+    assert "law" not in fault and "expected_symbols" not in fault
+    assert (
+        pl.verify_protocol(serial(), bad, horizon=2)["reference"]["status"] == "INVALID"
+    )
+    bad["blocks"]["choose"]["choices"] = {"a": 0, "b": 1}
+    assert pl.verify_protocol(bad, serial(), horizon=2)["status"] == "MISMATCH"
+
+
+def test_frontier_merges_require_equal_authorizations_and_pending_symbols() -> None:
+    x = transaction()
+    blocks = x["blocks"]
+    blocks["tail"]["next"] = "split"
+    blocks["split"] = {"op": "draw", "choices": {"test": "1/2", "skip": "1/2"}}
+    blocks["skip"] = {
+        "op": "branch",
+        "field": "first_pending",
+        "equals": "a",
+        "yes": "apply",
+        "no": "test",
+    }
+    report = pl.verify_protocol(x, serial(), horizon=2)
+    assert report["candidate"]["state_mass"] == "1/6"
+    assert report["candidate"]["state"]["pending"] == ["a", "never"]
+    assert report["candidate"]["trace"][-2:] == ["skip", "apply"]
+
+
+def test_partial_termination_cannot_be_normalized_as_success() -> None:
+    immediate = {"entry": "done", "blocks": {"done": {"op": "halt"}}}
+    mixed = {
+        "entry": "draw",
+        "blocks": {
+            "draw": {"op": "draw", "choices": {"done": "1/2", "loop": "1/2"}},
+            "loop": {"op": "draw", "choices": {"loop": 1}},
+            "done": {"op": "halt"},
+        },
+    }
+    for kwargs, reason in [
+        ({"max_steps": 8}, "step_limit"),
+        ({"max_transitions": 3}, "transition_limit"),
+    ]:
+        result = pl.verify_protocol(
+            mixed, immediate, horizon=0, include_laws=True, **kwargs
+        )
+        assert result["status"] == result["candidate"]["status"] == "INCONCLUSIVE"
+        assert result["equivalent"] is None and result["total_variation"] is None
+        assert (
+            result["candidate"]["reason"] == reason and "law" not in result["candidate"]
+        )
+    # Nearly sure termination is not a certificate under these finite limits.
+    mixed["blocks"]["loop"]["choices"] = {
+        "done": "99999999999999999/100000000000000000",
+        "loop": "1/100000000000000000",
+    }
+    limit = pl.verify_protocol(immediate, mixed, horizon=0)
+    assert (
+        limit["reference"]["reason"] == "rational_limit" and limit["equivalent"] is None
+    )
+    mixed["blocks"]["loop"]["choices"] = {"done": 1}
+    result = pl.verify_protocol(
+        mixed, immediate, horizon=0, include_laws=True, max_steps=3, max_transitions=5
+    )
+    assert result["candidate"]["law"] == [{"output": [], "mass": "1"}]
+    assert result["candidate"]["transitions"] == 5 and result["equivalent"] is True
+    for kwargs in (
+        {"max_transitions": True},
+        {"max_transitions": 0},
+        {"include_laws": 1},
+    ):
+        with pytest.raises(ValueError):
+            pl.verify_protocol(mixed, immediate, horizon=0, **kwargs)
