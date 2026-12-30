@@ -19,6 +19,8 @@ def _normalize_gpu_model_tokens(raw_name: Any) -> tuple[str, ...] | None:
         return (name.split(":")[0],)
     rules: DeviceNames = DEVICE_NAMES["matching"]
     name = rules.annotations.sub(" ", name)
+    # Drivers and preset labels spell the same revision as 5090DV2, 5090D V2 or 5090 D V2.
+    name = re.sub(r"(?<=\d)[\s_-]*d[\s_-]*v(\d+)(?![a-z0-9])", r" d v\1", name)
     tokens: list[str] = []
     for token in re.split(r"[/_\-,():\s]+", name):
         if not token or token in rules.ignored:

@@ -273,7 +273,12 @@ def _resolve_gpu_arg(gpu: GPU | str | None) -> GPU:
         # Auto-detection is optional on hosts without working runtime drivers.
         backend = ""
     for pattern, preset in current_policy().detect.get(backend, ()):
-        if pattern == "*" or all(token in name for token in pattern.lower().split()):
+        if pattern.startswith("="):
+            from proofline.experiments.measurement.device import _gpu_devices_match
+
+            if _gpu_devices_match(pattern[1:], name):
+                return GPU_PRESETS[preset]
+        elif pattern == "*" or all(token in name for token in pattern.lower().split()):
             return GPU_PRESETS[preset]
     return default_gpu()
 

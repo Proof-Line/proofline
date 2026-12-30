@@ -317,6 +317,16 @@ keys. Loading supports pre-1.4.1 decimal-GB measurements with
 `vram_detected=true` and no unit. Saved profiles retain hardware fields,
 capability flags, format rates, hourly cost, fit intercept and category prices.
 
+For the RTX 5090 D V2, `rtx5090dv2` models 24 GiB and 1,344 GB/s.
+The advisor checks `=RTX 5090 D V2` before the generic `5090` rule.
+The leading `=` requests the same model identity check used by replay,
+so spacing variants select `rtx5090dv2_measured`. Its calibration
+comes from one board at factory settings. The 4096³ GEMMs reached 226.30
+TFLOP/s for BF16, 213.77 for FP16 and 103.45 for TF32. The three-stream
+memory test reached 1,173.56 GB/s. The MXFP8 measurement applies only to
+`mxfp8`. Generic FP8, FP4 and peer bandwidth retain the specification
+profile's assumptions. The 55.6 GB/s host transfer only sets `host_bw_gbs`.
+
 `fit_simple` fits overhead beyond the compute/memory lower bound as a
 per-operation slope plus an intercept. `fit_category` groups ATen names using
 the [ordered category rules](../proofline/config/data/calibration_rules.json)
