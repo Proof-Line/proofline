@@ -298,3 +298,68 @@ def test_partial_termination_cannot_be_normalized_as_success() -> None:
     ):
         with pytest.raises(ValueError):
             pl.verify_protocol(mixed, immediate, horizon=0, **kwargs)
+
+
+def test_direct_redraw_is_biased_even_with_identical_acceptance_and_no_state_faults() -> (
+    None
+):
+    from examples.protocols import single
+
+    correct = pl.verify_protocol(**single(), include_laws=True)
+    wrong = pl.verify_protocol(**single(redraw=True), include_laws=True)
+    assert correct["status"] == "MATCH" and wrong["status"] == "MISMATCH"
+    assert (
+        wrong["candidate"]["expected_symbols"]
+        == correct["candidate"]["expected_symbols"]
+    )
+    assert wrong["candidate"]["expected_symbols"]["committed"] == "3/5"
+    assert wrong["candidate"]["law"] == [
+        {"output": ["A"], "mass": "11/25"},
+        {"output": ["B"], "mass": "21/50"},
+        {"output": ["C"], "mass": "7/50"},
+    ]
+    assert wrong["counterexample"] == {
+        "prefix": ["A"],
+        "candidate_mass": "11/25",
+        "reference_mass": "3/5",
+    }
+    assert wrong["total_variation"] == "4/25"
+
+
+def test_joint_and_sequential_checks_have_different_commit_structures() -> None:
+    from examples.protocols import two_drafts
+
+    sequential, joint = [
+        pl.verify_protocol(**two_drafts(joint=mode), include_laws=True)
+        for mode in (False, True)
+    ]
+    assert sequential["status"] == joint["status"] == "MATCH"
+    assert sequential["reference"] == joint["reference"]
+    assert (
+        sequential["candidate"]["program_revision"]
+        != joint["candidate"]["program_revision"]
+    )
+    assert sequential["candidate"]["expected_symbols"]["committed"] == "7/8"
+    assert joint["candidate"]["expected_symbols"]["committed"] == "1"
+    assert sequential["candidate"]["expected_visits"]["drop0"] == "1/8"
+    assert joint["candidate"]["expected_visits"]["finish_commit"] == "1/2"
+    # Recompute all paths directly from the three independent conditional tables.
+    for report in (sequential, joint):
+        law = report["candidate"]["law"]
+        assert len(law) == 8
+        for row in law:
+            a, b, c = map(int, row["output"])
+            first = (1, 3)[a]
+            second = ((1, 3), (2, 2))[a][b]
+            third = ((1, 4), (3, 2))[b][c]
+            assert Fraction(row["mass"]) == Fraction(first * second * third, 4 * 4 * 5)
+
+    # Disjoint support: both guesses are always discarded, even if a later
+    # conditional row would have a perfect match. No division by zero.
+    for mode in (False, True):
+        request = two_drafts(joint=mode, first=Fraction(1), draft=Fraction(0))
+        report = pl.verify_protocol(**request)
+        assert (
+            report["equivalent"]
+            and report["candidate"]["expected_symbols"]["discarded"] == "2"
+        )
