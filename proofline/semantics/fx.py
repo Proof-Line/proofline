@@ -47,6 +47,9 @@ _RANDOM: frozenset[str] = _names(
     "rand rand_like randn randn_like randint randint_like randperm normal bernoulli "
     "multinomial poisson rrelu"
 )
+# The tracer must recognize the same random factories as the effect model,
+# including calls whose shapes and other operands are all concrete.
+_RANDOM_FUNCTIONS = frozenset(getattr(torch, name) for name in _RANDOM if hasattr(torch, name))
 _DROPOUT: frozenset[str] = _names(
     "dropout dropout1d dropout2d dropout3d alpha_dropout feature_alpha_dropout"
 )

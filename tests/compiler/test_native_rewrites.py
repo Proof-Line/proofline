@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 from io import BytesIO
 from typing import Any
 
@@ -454,6 +455,86 @@ def test_data_dependent_buffer_branch_is_not_frozen_by_tracing() -> None:
     with pytest.raises(fx.proxy.TraceError):
         optimize_fx_module(model, torch.zeros(1))
     assert model.toggle.item() == 0
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_random_buffer_factory_is_live_across_calls_and_reload(semantics: str) -> None:
+    class RandomUpdate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            self.count.copy_(torch.rand(self.count.shape))
+            return x + self.count
+
+    def calls(module):
+        result = []
+        for _ in range(2):
+            result.append((module(x).clone(), module.count.clone()))
+        return result, torch.rand(1), torch.get_rng_state()
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(123)
+        state = torch.get_rng_state()
+        model = RandomUpdate()
+        x = torch.zeros(1)
+        graph, _ = optimize_fx_module(model, x, semantics=semantics)
+        assert torch.equal(torch.get_rng_state(), state)
+        assert not model.count.item() and not graph.count.item()
+        expected = calls(model)
+        torch.set_rng_state(state)
+        torch.testing.assert_close(calls(graph), expected, rtol=0, atol=0)
+        saved = BytesIO()
+        torch.save(graph, saved)
+        saved.seek(0)
+        torch.set_rng_state(state)
+        loaded = torch.load(saved, weights_only=False)
+        assert torch.equal(torch.get_rng_state(), state)
+        torch.testing.assert_close(calls(loaded), expected, rtol=0, atol=0)
+
+
+def test_constant_shape_draws_are_not_shared_eliminated_or_sampled_by_tracing() -> None:
+    class Draws(nn.Module):
+        def forward(self, x):
+            torch.rand(3)  # unused but consumes RNG
+            return x + torch.randn(2) - torch.randn(2) + torch.randint(0, 5, size=(2,))
+
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(321)
+        model = Draws()
+        x = torch.zeros(2)
+        state = torch.get_rng_state()
+        graph, _ = optimize_fx_module(model, x)
+        assert torch.equal(torch.get_rng_state(), state)
+        expected = model(x), model(x), torch.rand(1)
+        torch.set_rng_state(state)
+        torch.testing.assert_close((graph(x), graph(x), torch.rand(1)), expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("kind", ["reset", "python", "private", "untraced"])
+def test_untraced_generator_use_fails_closed(kind: str) -> None:
+    generator = torch.Generator().manual_seed(7)
+
+    class Concrete(nn.Module):
+        def forward(self, x):
+            if kind == "reset":
+                torch.random.default_generator.manual_seed(345)
+                return x + torch.rand(1)
+            if kind == "python":
+                return x + random.random()
+            if kind == "private":
+                return x + torch.rand(1, generator=generator)
+            return x + torch.empty(1).uniform_()
+
+    state = torch.get_rng_state()
+    private = generator.get_state()
+    py_state = random.getstate()
+    with pytest.raises(fx.proxy.TraceError, match="random"):
+        optimize_fx_module(Concrete(), torch.zeros(1))
+    assert torch.equal(torch.get_rng_state(), state)
+    assert torch.equal(generator.get_state(), private)
+    assert random.getstate() == py_state
 
 
 def test_fx_probe_preserves_buffer_state_and_rng_across_two_calls() -> None:

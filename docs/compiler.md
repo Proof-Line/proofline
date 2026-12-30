@@ -143,12 +143,18 @@ shape-specific evaluation snapshot. Its shape probe uses independent inputs,
 parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
 storage relationships within a snapshot. Branches on fixed buffer geometry
-(`shape`, `size`, `ndim`, `dim`, `numel`) can specialize, but reads, random
-draws and writes involving the buffer tensor remain in the graph. Keep this
-geometry fixed across calls. Python branches on buffer **values** that FX
-cannot trace raise `TraceError` rather than freezing one execution. Use the
-[source exporter](source-export.md)
-for runtime specialization and a loadable replacement with live parameters.
+(`shape`, `size`, `ndim`, `dim`, `numel`) can specialize. Keep this geometry
+fixed across calls. The tracer records random factories such as
+`torch.rand(self.count.shape)` even with no symbolic operands: the draw and
+a subsequent buffer write must happen at runtime, including after FX
+deserialization. Unused draws also advance the stream. Unsupported concrete
+seeded ATen operations, explicit private generators on these factories,
+detected changes to the default CPU or Python random state during tracing,
+and untraceable branches on buffer **values** raise `TraceError` rather
+than silently freezing one execution. FX is not a sandbox for external
+state, custom generators or arbitrary Python side effects. Use the
+[source exporter](source-export.md) for runtime specialization and a
+loadable replacement with live parameters.
 
 For native callers, `transformation::rewrites::plan_rewrites` operates on a
 single region and its traits in topological order. Operator signatures intern
