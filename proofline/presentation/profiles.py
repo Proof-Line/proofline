@@ -13,6 +13,7 @@ from typing import Any
 from proofline.config import Catalog
 from proofline.hardware.devices import GPU, GPU_PRESETS, Cost, score
 from proofline.hardware.formats import format_spec
+from proofline.hardware.profiles import sanitize_profile
 
 
 @dataclass(frozen=True)
@@ -116,16 +117,7 @@ def format_profile_submission(profile_path: str | Path) -> dict[str, Any]:
         "mps_recommended_max_gb",
     }
 
-    def _sanitize_json_val(v: Any) -> Any:
-        if isinstance(v, float) and not math.isfinite(v):
-            return None
-        if isinstance(v, dict):
-            return {k: _sanitize_json_val(val) for k, val in v.items()}
-        if isinstance(v, list):
-            return [_sanitize_json_val(val) for val in v]
-        return v
-
-    sanitized: dict[str, Any] = {k: _sanitize_json_val(v) for k, v in raw.items() if k in safe_keys}
+    sanitized: dict[str, Any] = {k: sanitize_profile(v) for k, v in raw.items() if k in safe_keys}
     # Flatten references so the recipient does not need the sender's private catalogs.
     if "extends" in raw:
         sanitized.update(asdict(gpu), vram_unit="GiB")

@@ -11,16 +11,14 @@ from typing import Any, Callable, ParamSpec, Protocol, Sequence, TypeGuard
 
 from proofline._native import nongemm, occupancy
 from proofline._utils import ceil_div as _ceil_div
+from proofline._utils import strict_bool
 from proofline.config import current_config
 from proofline.hardware.constraints import ConstraintIR, _host_device
 from proofline.hardware.devices import GPU
 from proofline.scheduling.defaults import ScheduleDefaults
 
 
-def _require_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a bool, got {val!r}")
-    return val
+_require_bool = strict_bool
 
 
 def _require_str(val: Any, name: str) -> str:

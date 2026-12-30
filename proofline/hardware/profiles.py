@@ -16,6 +16,17 @@ if TYPE_CHECKING:
     from proofline.hardware.devices import GPU
 
 
+def sanitize_profile(value: Any) -> Any:
+    """Replace nonfinite readings without changing profile keys or opaque values."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return None
+    if isinstance(value, dict):
+        return {k: sanitize_profile(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [sanitize_profile(v) for v in value]
+    return value
+
+
 def _number(value: Any, label: str, *, positive: bool = False) -> float:
     if isinstance(value, bool):
         raise ValueError(f"{label} must be a number, got {value!r}")

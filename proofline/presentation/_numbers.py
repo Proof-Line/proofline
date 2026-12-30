@@ -7,6 +7,8 @@ from decimal import ROUND_HALF_EVEN, Context, Decimal
 from fractions import Fraction
 from typing import Any
 
+from proofline._utils import opt_finite_nonneg
+
 
 def _exact_finite_fraction(val: Any) -> Fraction | None:
     """Convert any finite int/float (never bool) into an exact rational `Fraction`."""
@@ -19,28 +21,12 @@ def _exact_finite_fraction(val: Any) -> Fraction | None:
     return Fraction(val)
 
 
+_finite_nonneg_float = opt_finite_nonneg
+
+
 def _finite_pos_float(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    try:
-        fv = float(val)
-    except OverflowError:
-        return None
-    if not math.isfinite(fv) or fv <= 0.0:
-        return None
-    return fv
-
-
-def _finite_nonneg_float(val: Any) -> float | None:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        return None
-    try:
-        fv = float(val)
-    except OverflowError:
-        return None
-    if not math.isfinite(fv) or fv < 0.0:
-        return None
-    return fv
+    value = opt_finite_nonneg(val)
+    return value if value is not None and value > 0.0 else None
 
 
 _SUBNORMAL_MIN = 2.2250738585072014e-308
