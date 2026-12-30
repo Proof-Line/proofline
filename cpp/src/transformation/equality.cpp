@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <numeric>
 #include <optional>
@@ -256,6 +257,8 @@ public:
             if (!changed)
                 break;
         }
+        if (result.nodes > result.classes)
+            joint_search(result.joint);
         const Id root = graph_.root();
         if (!best_[root])
             return;
@@ -308,6 +311,140 @@ private:
         current.dependencies.emplace_back(id, index);
         current.total.wall_us = pricing_.wall(current.total);
         return current;
+    }
+
+    // Enumerate reachable assignments, not the Cartesian product of *all*
+    // classes. The local solution remains an incumbent, never a constraint.
+    // A class is assigned once on first visit; subsequent uses share it.
+    void
+    joint_search(JointStats& stats) {
+        const JointLimits& limits = pricing_.policy.joint;
+        if (!limits.trials) {
+            stats.stop = JointStop::Disabled;
+            return;
+        }
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto expired = [&] {
+            const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
+            return elapsed.count() >= limits.timeout_ms;
+        };
+        const Id n = graph_.size();
+        std::vector<Id> parent(n, n);
+        std::vector<bool> shared(n);
+        for (Id id = 0; id < n; ++id) {
+            for (const Term& term : graph_[id].nodes) {
+                for (Id child : term.inputs) {
+                    if (parent[child] != n && parent[child] != id)
+                        shared[child] = true;
+                    parent[child] = id;
+                }
+            }
+        }
+        // Try opportunities to share non-leaf work early, even when that
+        // alternative is more expensive in isolation. Never prune by this hint.
+        std::vector<std::vector<Id>> order(n);
+        for (Id id = 0; id < n; ++id) {
+            const auto& nodes = graph_[id].nodes;
+            auto& choices = order[id];
+            for (Id i = 0; i < nodes.size(); ++i)
+                if (costs_[id][i].stability.stable)
+                    choices.push_back(i);
+            if (choices.size() <= 1)
+                continue;
+            if (best_[id]) {
+                const auto local = std::ranges::find(choices, best_[id]->index);
+                std::rotate(choices.begin(), local, local + 1);
+            }
+            std::stable_partition(choices.begin(), choices.end(), [&](Id i) {
+                return std::ranges::any_of(nodes[i].inputs, [&](Id child) {
+                    return shared[child] && !graph_[child].nodes.front().inputs.empty();
+                });
+            });
+        }
+
+        struct Frame {
+            Id id;
+            Id next{};
+        };
+        enum class Mark { New, Visiting, Done };
+        std::vector<Mark> marks(n);
+        std::vector<Id> position(n), decisions;
+        std::vector<Frame> stack;
+        auto& winner = best_[graph_.root()];
+        Choice trial{};
+        for (;;) {
+            if (stats.trials >= limits.trials) {
+                stats.stop = JointStop::TrialLimit;
+                return;
+            }
+            if (expired()) {
+                stats.stop = JointStop::Deadline;
+                return;
+            }
+            ++stats.trials;
+            std::ranges::fill(marks, Mark::New);
+            decisions.clear();
+            trial.dependencies.clear();
+            trial.total = {};
+            stack.clear();
+            stack.push_back({graph_.root()});
+            while (!stack.empty()) {
+                if (stats.visits >= limits.visits) {
+                    stats.stop = JointStop::VisitLimit;
+                    return;
+                }
+                if (++stats.visits % 128 == 0 && expired()) {
+                    stats.stop = JointStop::Deadline;
+                    return;
+                }
+                stats.peak_depth = std::max(stats.peak_depth, stack.size());
+                auto& [id, next] = stack.back();
+                if (order[id].empty())
+                    break; // No stable realization of this input.
+                if (marks[id] == Mark::New) {
+                    marks[id] = Mark::Visiting;
+                    if (order[id].size() > 1)
+                        decisions.push_back(id);
+                }
+                const Id index = order[id][position[id]];
+                const auto& inputs = graph_[id].nodes[index].inputs;
+                if (next < inputs.size()) {
+                    const Id child = inputs[next++];
+                    if (marks[child] == Mark::Visiting) {
+                        ++stats.cycles;
+                        break;
+                    }
+                    if (marks[child] == Mark::New)
+                        stack.push_back({child});
+                } else {
+                    marks[id] = Mark::Done;
+                    trial.dependencies.emplace_back(id, index);
+                    accumulate(trial.total, costs_[id][index]);
+                    stack.pop_back();
+                }
+            }
+            if (stack.empty()) {
+                ++stats.scored;
+                trial.index = trial.dependencies.back().second;
+                trial.total.wall_us = pricing_.wall(trial.total);
+                if (!winner || improves(trial.total, winner->total))
+                    winner = trial;
+            }
+            // Backtrack over the current DFS prefix. Reset every abandoned
+            // choice, including branches that disappear after the next pivot.
+            while (!decisions.empty()) {
+                const Id id = decisions.back();
+                if (++position[id] < order[id].size())
+                    break;
+                position[id] = 0;
+                decisions.pop_back();
+            }
+            if (decisions.empty()) {
+                stats.stop = JointStop::Exhausted;
+                return;
+            }
+        }
     }
 
     TensorExpression

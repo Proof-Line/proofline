@@ -87,10 +87,23 @@ struct OperatorCost {
     Formula work, traffic, kernels;
 };
 
+// These limits apply only to joint refinement after local extraction.
+struct JointLimits {
+    std::size_t trials{512}, visits{32768}, timeout_ms{50};
+};
+
+enum class JointStop { Unique, Disabled, Exhausted, TrialLimit, VisitLimit, Deadline };
+
+struct JointStats {
+    JointStop stop{JointStop::Unique};
+    std::size_t trials{}, scored{}, visits{}, cycles{}, peak_depth{};
+};
+
 struct SearchPolicy {
     RewritePolicy rewrites;
     std::map<std::string, OperatorCost> costs;
     std::map<std::string, Amplification> amplification;
+    JointLimits joint{};
 };
 
 struct Target {
@@ -117,6 +130,7 @@ struct Discovery {
     Assessment baseline, candidate;
     std::vector<Rejected> rejected;
     std::size_t classes{}, nodes{}, applications{};
+    JointStats joint{};
 };
 
 // Saturate a private e-graph and extract a stable DAG using the supplied

@@ -1,4 +1,5 @@
 #include "proofline/transformation/equality.hpp"
+#include "joint_cases.hpp"
 
 #include <cassert>
 #include <stdexcept>
@@ -92,9 +93,11 @@ main() {
     const auto guarded = eq::discover(shared, policy, target, budget, false, 200);
     assert(guarded.candidate.wall_us <= guarded.baseline.wall_us);
     assert(guarded.candidate.kernels == 4);
+    joint_cases::check(policy, target, budget, eq::Amplification{ten, one, {}, true});
 
     const eq::Discovery capped = eq::discover(chain, policy, target, budget, true, 5);
     assert(capped.applications == 0 && capped.nodes == 5 && capped.classes == 5);
+    assert(capped.joint.stop == eq::JointStop::Unique && !capped.joint.trials);
 
     // Transpose exchanges the final axes of a batched value. The involution
     // needs just a union even when input construction used the full budget.
@@ -112,6 +115,7 @@ main() {
     assert(cancelled.selected.values.front().term.symbol == "tokens");
     assert(cancelled.selected.values.front().shape == twice.values.front().shape);
     assert(cancelled.classes == 2 && cancelled.applications == 1);
+    assert(cancelled.joint.cycles == 1 && cancelled.joint.scored == 1);
 
     eq::TensorExpression invalid = chain;
     invalid.values.front().term.inputs = {0};
