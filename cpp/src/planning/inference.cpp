@@ -491,7 +491,8 @@ Plan::sweep(Replica replica, std::span<const Count> batches) const {
         // A prompt-only batch processes all requests together. There is no
         // decode step to amortize the prompt or collective latency over.
         for (const Count batch : batches) {
-            points.push_back({batch, prefill_ms(batch), 0, 0, 0});
+            const double duration = prefill_ms(batch);
+            points.push_back({batch, duration, 0, 0, 0, duration});
         }
         return points;
     }
@@ -503,7 +504,7 @@ Plan::sweep(Replica replica, std::span<const Count> batches) const {
             integrate(decode, device, request.generated).seconds * 1e3 / steps;
         const double pure =
             computation + (replica.latency_seconds + replica.seconds_per_token * batch) * 1e3;
-        points.push_back(generation_point(replica, batch, steps, ttft, pure));
+        points.push_back(generation_point(replica, batch, steps, ttft, pure, prefill_ms(batch)));
     }
     return points;
 }

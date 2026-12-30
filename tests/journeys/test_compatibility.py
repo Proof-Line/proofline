@@ -138,7 +138,7 @@ def test_public_cli_serving_decision() -> None:
     assert report["vram_weights_GiB"] == pytest.approx(624.941, abs=0.001)
     assert report["kv_per_seq_MiB"] == pytest.approx(154.406, abs=0.001)
     assert [row["device"] for row in report["economics"]] == ["MI355X", "B200", "H200"]
-    assert report["best_usd_per_1m_output_tokens"] == pytest.approx(0.0801, abs=0.00005)
+    assert report["best_usd_per_1m_output_tokens"] == pytest.approx(0.4679, abs=0.00005)
 
 
 def test_resume_session_written_before_native_migration(tmp_path: Path) -> None:
