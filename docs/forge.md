@@ -123,6 +123,15 @@ report carries the linked program's original revision. Compare the resulting
 kernels by their dispatch geometry and workload, not by equating revisions
 from two different source dialects.
 
+For a live module, capture and shape propagation use private copies and
+preserve the module's training flags. If a snapshot cannot be made, lowering
+fails rather than probing the original. The CPU FP32 witness runs the
+reference and the selected group sequence from independent inputs and
+state, compares tensor shapes and values, and checks the final inputs,
+parameters, buffers and CPU RNG state. A buffer update can require a
+fallback even if its return value is unused. This is a sample check of the
+group semantics, not execution of the generated device kernels.
+
 ## Native launch application
 
 The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives

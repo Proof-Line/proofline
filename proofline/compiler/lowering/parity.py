@@ -91,39 +91,52 @@ def _verify_cpu_semantic_parity(
     """Execute the exact lowered group sequence in PyTorch FP32 on CPU vs original `model(sample_input)`."""
     import torch
 
-    # Check if inputs & model params are already float32; if mixed/bf16/fp16, compare in FP32 consistently
-    has_lowp = any(t.is_floating_point() and t.dtype != torch.float32 for t in cpu_args) or any(
-        p.is_floating_point() and p.dtype != torch.float32 for p in model_ref.parameters()
-    )
-    ref_mod = copy.deepcopy(model_ref).cpu()
-    if has_lowp:
-        ref_mod = ref_mod.float()
-    fp32_args = tuple(t.detach().cpu().float() if (torch.is_tensor(t) and t.is_floating_point()) else t.detach().cpu() for t in cpu_args)
+    from proofline.compiler.fx_rewrites import _copy_state
 
-    rng_before = torch.random.get_rng_state()
-    with torch.no_grad():
-        ref_out = ref_mod(*fp32_args)
-    rng_after_ref = torch.random.get_rng_state()
-    torch.random.set_rng_state(rng_before)
+    # Neither execution may start from the other one's final state. In
+    # particular, an output may be a live view of a mutated input or buffer.
+    reference = _copy_state(model_ref).cpu().float()
+    lowered = _copy_state(reference)
+    args = tuple(t.detach().cpu().float() if t.is_floating_point() else t.detach().cpu() for t in cpu_args)
+    expected_args, actual_args = copy.deepcopy(args), copy.deepcopy(args)
 
-    # Seed execution environment with placeholders & get_attr parameters/buffers in FP32
+    def tensors(module, inputs):
+        return (*inputs, *module.parameters(), *module.buffers())
+
+    def versions(module, inputs):
+        return tuple(None if t.is_inference() else t._version for t in tensors(module, inputs))
+
+    expected_versions = versions(reference, expected_args)
+    actual_versions = versions(lowered, actual_args)
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        ref_out = reference(*expected_args)
+        expected_rng = torch.random.get_rng_state()
+
     env: dict[Any, Any] = {}
-    ph_idx = 0
-    for n in gm.graph.nodes:
-        if n.op == "placeholder":
-            env[n] = fp32_args[ph_idx]
-            ph_idx += 1
-        elif n.op == "get_attr":
-            val = _resolve_module_attr(ref_mod, str(n.target))
-            if torch.is_tensor(val):
-                val = val.detach().cpu().float() if val.is_floating_point() else val.detach().cpu()
-            env[n] = val
+    placeholders = iter(actual_args)
+    for node in gm.graph.nodes:
+        if node.op == "placeholder":
+            env[node] = next(placeholders)
+        elif node.op == "get_attr":
+            env[node] = _resolve_module_attr(lowered, str(node.target))
 
-    with torch.no_grad():
-        try:
-            return _verify_group_sequence(list(gm.graph.nodes), groups, env, ref_out, ref_mod)
-        finally:
-            torch.random.set_rng_state(rng_after_ref)
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        result = _verify_group_sequence(list(gm.graph.nodes), groups, env, ref_out, lowered)
+        same_rng = torch.equal(expected_rng, torch.random.get_rng_state())
+
+    def modified(module, inputs, initial):
+        return tuple(a != b for a, b in zip(versions(module, inputs), initial))
+
+    left, right = tensors(reference, expected_args), tensors(lowered, actual_args)
+    if (
+        not same_rng
+        or len(left) != len(right)
+        or modified(reference, expected_args, expected_versions) != modified(lowered, actual_args, actual_versions)
+        or any(a.dtype != b.dtype or a.stride() != b.stride() or not torch.equal(a, b)
+               for a, b in zip(left, right))
+    ):
+        result.update(verified=False, error="CPU input, module state or RNG effects differ")
+    return result
 
 
 def _verify_group_sequence(
@@ -328,7 +341,7 @@ def _verify_group_sequence(
     for rt, lt in zip(ref_tensors, low_tensors):
         rt32 = rt.detach().cpu().to(torch.float32).reshape(-1)
         lt32 = lt.detach().cpu().to(torch.float32).reshape(-1)
-        if rt32.shape != lt32.shape:
+        if rt.shape != lt.shape:
             return {
                 "verified": False,
                 "max_abs_diff": None,

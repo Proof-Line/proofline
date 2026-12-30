@@ -68,6 +68,85 @@ def test_mutation_preserves_intervening_observation_order() -> None:
     ]
 
 
+def test_live_lowering_keeps_per_call_buffer_effects_in_the_launcher() -> None:
+    class Counter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            if self.count.shape[0] == 1:
+                self.count.add_(1)
+            return x + self.count
+
+    original = Counter()
+    report = lower_fx_module_to_triton(original, torch.zeros(4, 8), "h100", dtype="fp32")
+    assert not original.count.item()
+    assert "add_(1)" in report["combined_code"]
+    assert report["summary"]["n_fallback_ops"] >= 1
+    assert report["cpu_semantic_parity"]["verified"]
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_live_lowering_isolates_mutable_inputs_and_rng(verify: bool) -> None:
+    class Dirty(nn.Module):
+        def forward(self, x):
+            return x.add_(torch.rand_like(x))
+
+    x = torch.zeros(4, 8)
+    state = torch.random.get_rng_state()
+    report = lower_fx_module_to_triton(Dirty(), x, "h100", dtype="fp32", verify_cpu=verify)
+    assert not x.any() and torch.equal(state, torch.random.get_rng_state())
+    assert report["cpu_semantic_parity"]["verified"] is (True if verify else None)
+
+
+def test_live_lowering_does_not_fall_back_to_the_original_on_copy_failure() -> None:
+    class Uncopyable(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def __deepcopy__(self, memo):
+            raise RuntimeError("no snapshot")
+
+        def forward(self, x):
+            self.count.add_(1)
+            return x + self.count
+
+    model = Uncopyable()
+    with pytest.raises(RuntimeError, match="no snapshot"):
+        lower_fx_module_to_triton(model, torch.zeros(4, 8), "h100")
+    assert model.count.item() == 0
+
+
+def test_cpu_verifier_detects_an_omitted_write_with_equal_outputs() -> None:
+    from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
+
+    class SideEffect(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            self.count.add_(1)
+            return x
+
+    original = SideEffect()
+    graph = fx.symbolic_trace(nn.Identity())
+    parity = _verify_cpu_semantic_parity(original, graph, (torch.ones(2),), [])
+    assert not parity["verified"] and "state" in parity["error"]
+    assert original.count.item() == 0
+
+
+def test_cpu_verifier_does_not_flatten_away_a_shape_mismatch() -> None:
+    from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
+
+    original = nn.Flatten(start_dim=0)
+    graph = fx.symbolic_trace(nn.Identity())
+    parity = _verify_cpu_semantic_parity(original, graph, (torch.ones(2, 2),), [])
+    assert not parity["verified"] and "shape" in parity["error"]
+
+
 def test_row_column_and_scalar_inputs_survive_a_shared_exit() -> None:
     class Broadcast(nn.Module):
         def forward(

@@ -223,10 +223,13 @@ class KernelInvocation:
 
 def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelInvocation:
     import torch
-    import torch.fx as fx
-    import torch.nn as nn
-    from torch.fx.passes.shape_prop import ShapeProp
+    from torch import nn
 
+    from proofline.compiler.fx_rewrites import (
+        _copy_state,
+        _propagate_shapes,
+        _trace_snapshot,
+    )
     from proofline.host.ir import _revision, workload_revision
 
     model, sample_input = live.model, live.sample_input
@@ -234,20 +237,17 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     if not isinstance(model, nn.Module):
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
-    cpu_args = tuple(t.detach().cpu() for t in raw_args)
+    cpu_args = copy.deepcopy(tuple(t.detach().cpu() for t in raw_args))
 
-    # Trace a deep copy on CPU without mutating original model weights or buffers
-    try:
-        model_copy = copy.deepcopy(model).cpu()
-    except Exception:
-        model_copy = model
-    try:
-        gm = fx.symbolic_trace(model_copy)
-    except Exception as exc:
-        raise ValueError(f"torch.fx.symbolic_trace failed on {type(model).__name__}: {exc}") from exc
-
-    with torch.no_grad():
-        ShapeProp(gm).propagate(*cpu_args)
+    # Never substitute the live caller on a failed copy. Preserve the
+    # requested training flags, including mixed-mode submodules.
+    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+        model_copy = _copy_state(model).cpu()
+        try:
+            gm = _trace_snapshot(model_copy, evaluate=False)
+        except Exception as exc:
+            raise ValueError(f"torch.fx.symbolic_trace failed on {type(model).__name__}: {exc}") from exc
+        _propagate_shapes(gm, cpu_args)
 
     program: KernelProgram = KernelProgram.capture(gm)
     # The live dialect binds state by path. Value bytes and runtime object

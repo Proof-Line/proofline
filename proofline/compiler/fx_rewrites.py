@@ -367,8 +367,10 @@ class _BufferTracer(fx.Tracer):
         return super().proxy(node)
 
 
-def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
-    snapshot = _copy_state(model).eval()
+def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModule:
+    snapshot = _copy_state(model)
+    if evaluate:
+        snapshot.eval()
     if next(snapshot.buffers(), None) is None:
         return fx.symbolic_trace(snapshot)
     tracer = _BufferTracer()
