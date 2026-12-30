@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from proofline._rational import optional_z3 as _try_import_z3
 from proofline.evidence._fp_bounds import _validate_positive_int
 from proofline.evidence.ptx.budgets import BUDGETS
 
@@ -12,14 +13,6 @@ _INT32_MIN = -(1 << 31)
 # ---------------------------------------------------------------------------
 # Pillar 2: Z3 Symbolic Witnesses (int32 offset, reachable loop wrap, TMA overlap)
 # ---------------------------------------------------------------------------
-
-
-def _try_import_z3() -> Any | None:
-    try:
-        import z3
-        return z3
-    except Exception:
-        return None
 
 
 def _signed32(val: int) -> int:

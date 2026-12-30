@@ -38,6 +38,9 @@ from dataclasses import dataclass, field
 from fractions import Fraction
 from typing import Any
 
+from proofline._rational import from_z3 as _z3_val_to_frac
+from proofline._rational import optional_z3 as _try_import_z3
+from proofline._rational import z3_rational as _z3_q
 from proofline.graph.comparability import (
     BoundTier,
     IntervalCert,
@@ -82,27 +85,6 @@ def _dtype_bytes(dtype: str) -> float:
     if key not in _DTYPE_BYTES:
         raise ValueError(f"Unsupported dtype {dtype!r}; expected one of {sorted(_DTYPE_BYTES)}")
     return _DTYPE_BYTES[key]
-
-
-def _try_import_z3() -> Any | None:
-    try:
-        import z3  # type: ignore
-
-        return z3
-    except Exception:
-        return None
-
-
-def _z3_q(z3_mod: Any, val: Fraction) -> Any:
-    return z3_mod.Q(val.numerator, val.denominator)
-
-
-def _z3_val_to_frac(v: Any) -> Fraction:
-    if hasattr(v, "as_fraction"):
-        return v.as_fraction()
-    if hasattr(v, "as_long"):
-        return Fraction(int(v.as_long()), 1)
-    return Fraction(str(v))
 
 
 # ============================================================================

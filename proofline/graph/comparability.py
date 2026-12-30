@@ -33,6 +33,10 @@ from enum import Enum
 from fractions import Fraction
 from typing import Any
 
+from proofline._rational import fraction_pair as _frac_pair
+from proofline._rational import from_z3 as _z3_val_to_frac
+from proofline._rational import z3_rational as _z3_q
+
 
 # ============================================================================
 # Exact Rational Helpers
@@ -50,10 +54,6 @@ def to_fraction(x: int | float | str | Fraction) -> Fraction:
     return Fraction(float(x)).limit_denominator(10**12)
 
 
-def _frac_pair(val: Fraction) -> tuple[int, int]:
-    return (val.numerator, val.denominator)
-
-
 def _rdot(u: Sequence[Fraction], v: Sequence[Fraction]) -> Fraction:
     return sum((a * b for a, b in zip(u, v)), Fraction(0))
 
@@ -66,16 +66,6 @@ def _import_z3() -> Any:
             'Exact Z3 Farkas/Pareto certification requires `z3-solver` (`python -m pip install "z3-solver>=4.12"`).'
         ) from exc
     return z3
-
-
-def _z3_q(z3_mod: Any, val: Fraction) -> Any:
-    return z3_mod.Q(val.numerator, val.denominator)
-
-
-def _z3_val_to_frac(v: Any) -> Fraction:
-    if hasattr(v, "as_fraction"):
-        return v.as_fraction()
-    return Fraction(str(v))
 
 
 # ============================================================================
