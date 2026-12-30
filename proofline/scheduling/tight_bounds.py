@@ -1,8 +1,8 @@
 """Canonical stdlib-only evaluators for Proofline v3.0.0 machine-checked Lean 4 tight lower bounds.
 
 Zero external dependencies (pure Python stdlib only: `math`, `decimal`, `fractions`, `dataclasses`).
-Every formula in this module corresponds 1-to-1 to a machine-checked Lean 4.37.1 theorem in
-`proofs/` (zero Mathlib, zero custom axioms, `-DwarningAsError=true`):
+The following Lean sources cover core mathematical statements, not Python execution,
+finite search budgets, numerical sampling or fitted hardware inputs:
 
 - **Track A (I/O & Memory Hierarchy):**
   `proofs/LoomisWhitneyGEMM.lean`, `proofs/CausalFlashAttentionIO.lean`,
@@ -3016,9 +3016,11 @@ def prefix_sharing_kv_bounds(
 
 def speculative_geom_sum(alpha: Fraction | int | float, gamma: int) -> Fraction:
     """Exact `E[tau(gamma, alpha)] = sum_{j=0}^{gamma} alpha^j`."""
-    if gamma < 0:
-        raise ValueError("gamma must be non-negative")
+    if type(gamma) is not int or gamma < 0:
+        raise ValueError("gamma must be a non-negative integer")
     a = _to_fraction(alpha)
+    if isinstance(alpha, bool) or not 0 <= a <= 1:
+        raise ValueError("alpha must lie in [0, 1]")
     s = Fraction(0)
     p = Fraction(1)
     for _ in range(gamma + 1):
@@ -3042,8 +3044,18 @@ def speculative_decoding_exact_bounds(
     t_v0: Fraction | int | float,
     t_d: Fraction | int | float,
     c_v: Fraction | int | float = Fraction(0),
+    *,
+    max_gamma: int | None = None,
 ) -> dict[str, Any]:
-    """Exact rational speculative decoding expected-latency floor, optimal `gamma*`, and impossibility."""
+    """Stationary cost per output token under constant conditional acceptance.
+
+    The shortest minimizer wins ties. No finite-horizon or distributional
+    correctness claim follows from this scalar cost model.
+    """
+    if max_gamma is not None and (type(max_gamma) is not int or max_gamma < 0):
+        raise ValueError("max_gamma must be a non-negative integer")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float, Fraction)) for v in (alpha, t_v0, t_d, c_v)):
+        raise ValueError("Acceptance and latency parameters must be numbers")
     a = _to_fraction(alpha)
     tv0 = _to_fraction(t_v0)
     td = _to_fraction(t_d)
@@ -3054,21 +3066,27 @@ def speculative_decoding_exact_bounds(
         raise ValueError("t_v0 > 0, t_d > 0, c_v >= 0 required")
     step = td + cv
 
-    def lat(g: int) -> Fraction:
-        return (tv0 + step * g) / speculative_geom_sum(a, g)
-
-    impossible = a * tv0 <= step
-    if a == 0 or impossible:
-        gamma_star = 0
-    else:
-        ratio = tv0 / step
-        gamma_star = 0
-        while speculative_phi(a, gamma_star) < ratio:
-            gamma_star += 1
-    opt_lat = lat(gamma_star)
+    # Adjacent comparison of (V+g*step)/sum(alpha**i). The first
+    # non-improving increment is globally decisive in this model.
+    gamma_star = 0
+    output = Fraction(1)
+    next_mass = a
+    truncated = False
+    while step * output < (tv0 + step * gamma_star) * next_mass:
+        if gamma_star == max_gamma:
+            truncated = True
+            break
+        gamma_star += 1
+        output += next_mass
+        next_mass *= a
+    opt_lat = (tv0 + step * gamma_star) / output
     return {
-        "impossible": impossible,
+        "impossible": a * tv0 <= step,
         "gamma_star": gamma_star,
+        "max_gamma": max_gamma,
+        "search_truncated": truncated,
+        "expected_output_tokens": output,
+        "scope": "steady_state_conditional_acceptance_linear_cost",
         "autoregressive_latency": tv0,
         "optimal_expected_latency": opt_lat,
         "optimal_speedup": tv0 / opt_lat,

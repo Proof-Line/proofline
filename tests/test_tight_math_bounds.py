@@ -822,7 +822,11 @@ def test_z3_serving_moe_rtx5090_spill_and_trajectory() -> None:
     assert traj["proven"] is True
     assert traj["farkas_sensitivity"]["closed_form_parity"] is True
     assert traj["speculative_bound"] is not None
-    assert traj["speculative_bound"]["optimal_gamma"] == 6
+    assert traj["proof_scope"] == "base_prefill_decode_latency_only"
+    spec = traj["speculative_bound"]
+    assert spec["optimal_gamma"] == 3 and spec["steady_state_gamma"] == 6
+    assert spec["horizon_limited"] and spec["search_truncated"]
+    assert not spec["finite_request_optimum_proven"] and not spec["steady_state_truncated"]
 
 
 def test_z3_formal_prover_and_contractions_exact_q() -> None:

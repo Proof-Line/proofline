@@ -7,6 +7,8 @@ from fractions import Fraction
 from typing import Any
 
 from proofline._native import inference
+from proofline._utils import strict_float, strict_int
+from proofline.scheduling.tight_bounds import speculative_decoding_exact_bounds
 from proofline.config import settings
 from proofline.graph.comparability import (
     BoundLadder,
@@ -252,31 +254,23 @@ def _speculative_exact_bound(
     t_verify_slope: Fraction = Fraction(0),
     max_gamma: int = 32,
 ) -> dict[str, Any]:
-    """Track C `ServingDecodeKVCacheBounds` exact rational speculative decoding optimal `gamma*`."""
-    if alpha < 0 or alpha >= 1:
-        raise ValueError(f"alpha must lie in [0, 1), got {alpha}")
-    # Impossibility condition: alpha * t_verify_0 <= t_draft + t_verify_slope
-    impossible = (alpha * t_verify_0) <= (t_draft + t_verify_slope)
-    best_gamma = 0
-    best_lat = t_verify_0
-    geom = Fraction(1)  # sum_{k=0}^{g} alpha^k; at g=0 it is 1
-    alpha_pow = Fraction(1)
-    for g in range(1, max_gamma + 1):
-        alpha_pow *= alpha
-        geom += alpha_pow
-        lat_g = (Fraction(g) * t_draft + t_verify_0 + Fraction(g) * t_verify_slope) / geom
-        if lat_g < best_lat:
-            best_lat = lat_g
-            best_gamma = g
-    universal_floor = (Fraction(1) - alpha) * t_verify_0
+    """Serialize the rational steady-state calculation separately from the proof."""
+    result = speculative_decoding_exact_bounds(
+        alpha, t_verify_0, t_draft, t_verify_slope, max_gamma=max_gamma
+    )
     return {
+        "scope": result["scope"],
         "alpha": float(alpha),
-        "speculative_impossible": impossible,
-        "optimal_gamma": best_gamma,
-        "optimal_tpot_ratio_vs_baseline": float(best_lat / t_verify_0) if t_verify_0 > 0 else 1.0,
-        "max_speedup_x": float(t_verify_0 / best_lat) if best_lat > 0 else 1.0,
-        "universal_speedup_ceiling_x": float(Fraction(1) / (Fraction(1) - alpha)),
-        "universal_latency_floor": float(universal_floor),
+        "alpha_unit": "conditional_prefix_acceptance",
+        "speculative_impossible": result["impossible"],
+        "optimal_gamma": result["gamma_star"],
+        "max_gamma": result["max_gamma"],
+        "search_truncated": result["search_truncated"],
+        "expected_output_tokens": float(result["expected_output_tokens"]),
+        "optimal_tpot_ratio_vs_baseline": float(result["optimal_expected_latency"] / t_verify_0),
+        "max_speedup_x": float(result["optimal_speedup"]),
+        "universal_speedup_ceiling_x": float(result["universal_speedup_ceiling"]),
+        "universal_latency_floor": float(result["universal_latency_floor"]),
     }
 
 
@@ -293,14 +287,21 @@ def prove_llm_trajectory_z3(
     shared_prefix_tokens: int = 0,
     spec_alpha: float | None = None,
     spec_draft_ratio: float = 0.1,
+    spec_max_gamma: int = 32,
 ) -> dict[str, Any]:
     """Prove via exact directional integer `z3.Q` + Farkas dual over causal Prefill + `T_gen`
     Decode steps that no valid schedule can complete faster than `T_e2e_total_ms`.
 
     Also computes Track C coupled KV-cache VRAM batch ceiling (with paged-KV fragmentation
-    and shared-prefix deduplication) and optional exact speculative decoding `gamma*`.
+    and shared-prefix deduplication) and optional stationary speculation model.
+    Neither is part of the base latency proof.
     """
     import z3
+
+    spec_max_gamma = strict_int(spec_max_gamma, "spec_max_gamma", min_val=0)
+    strict_float(spec_draft_ratio, "spec_draft_ratio", exclusive_min=0.0)
+    if spec_alpha is not None and strict_float(spec_alpha, "spec_alpha", min_val=0) >= 1:
+        raise ValueError("spec_alpha must lie in [0, 1)")
 
     model = prepared_model(cfg)
     decoder = decoder_config(model)
@@ -472,9 +473,23 @@ def prove_llm_trajectory_z3(
     spec_info: dict[str, Any] | None = None
     if spec_alpha is not None and t_gen > 0:
         tpot_base = t_decode_exact_ps / Fraction(t_gen)
-        alpha_f = to_fraction(spec_alpha)
-        draft_f = tpot_base * to_fraction(spec_draft_ratio)
-        spec_info = _speculative_exact_bound(alpha_f, tpot_base, draft_f)
+        alpha_f = Fraction(str(spec_alpha))
+        draft_f = tpot_base * Fraction(str(spec_draft_ratio))
+        # A complete cycle can emit up to gamma+1 tokens. Do not propose
+        # a window that cannot fit even at the start of this request.
+        steady = _speculative_exact_bound(alpha_f, tpot_base, draft_f, max_gamma=spec_max_gamma)
+        limit = min(t_gen - 1, spec_max_gamma)
+        spec_info = _speculative_exact_bound(alpha_f, tpot_base, draft_f, max_gamma=limit)
+        spec_info.update(
+            configured_max_gamma=spec_max_gamma,
+            steady_state_gamma=steady["optimal_gamma"],
+            steady_state_truncated=steady["search_truncated"],
+            horizon_limited=steady["optimal_gamma"] > limit,
+            finite_request_optimum_proven=False,
+            latency_unit="ps_per_output_token",
+            draft_cost_ratio=float(spec_draft_ratio),
+            evidence="model_only",
+        )
 
     wall8 = WallVector8(
         tc=(sum(step_tc_ps, Fraction(0)) / _PS_PER_US),
@@ -514,6 +529,7 @@ def prove_llm_trajectory_z3(
             "kv_bytes_per_req_paged": kv_per_req_paged,
         },
         "speculative_bound": spec_info,
+        "proof_scope": "base_prefill_decode_latency_only",
         "z3_refutation_unsat": bool(unsat),
         "z3_tight_witness_sat": bool(sat),
         "unsat_core": core,
