@@ -98,6 +98,8 @@ main() {
     const eq::Discovery capped = eq::discover(chain, policy, target, budget, true, 5);
     assert(capped.applications == 0 && capped.nodes == 5 && capped.classes == 5);
     assert(capped.joint.stop == eq::JointStop::Unique && !capped.joint.trials);
+    assert(capped.node_limit_hit && !capped.fixed_point && capped.rounds == 1);
+    assert(result.fixed_point && !result.node_limit_hit && result.rounds > 1);
 
     // Transpose exchanges the final axes of a batched value. The involution
     // needs just a union even when input construction used the full budget.

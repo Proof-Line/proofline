@@ -62,6 +62,41 @@ def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFi
         assert cleared["hbl_multilevel_bound"]["atomic_dims"] == []
 
 
+@pytest.mark.parametrize("trials, stop", [(0, "disabled"), (1, "trial_limit"), (512, "exhausted")])
+def test_joint_extraction_replays_across_interfaces(
+    capsys: pytest.CaptureFixture[str], trials: int, stop: str
+) -> None:
+    from proofline import discover_egraph_from_expr
+
+    expr = "A @ (B @ C) + Softmax(A @ (B @ D))"
+    tensors = {k: {"shape": [512 if k == "A" else 384, 384], "const": False} for k in "ABCD"}
+    with use_config({"catalogs": {"algebra": {"egraph": {"max_joint_trials": trials}}}}):
+        report = discover_egraph_from_expr(expr, tensors, "h100", dtype="bf16")
+        assert report == _request(
+            capsys, "discover", "expr", expr, "--tensors", json.dumps(tensors), "--gpu", "h100", "--dtype", "bf16"
+        )
+        assert report == dispatch(
+            "proofline_discover",
+            {"action": "expr", "expression": expr, "tensors": tensors, "gpu": "h100", "dtype": "bf16"},
+        )
+    stats = report["egraph_stats"]
+    joint = stats["joint_search"]
+    assert stats["saturation_fixed_point"] and not stats["node_limit_hit"]
+    assert joint["stop"] == stop and joint["max_trials"] == trials
+    assert joint["complete"] is (stop == "exhausted")
+    assert joint["scored"] == joint["trials"] == min(9, trials)
+    assert stats["selection_source"] == ("joint" if trials else "local")
+    assert report["numerical_equivalence_witness"]["verified"] is True
+    assert report["baseline"]["wall_us"] == 8.011
+    assert report["discovered"]["wall_us"] == (6.755 if trials else 8.011)
+    if trials:
+        assert report["discovered"]["kernels"] == 5
+        terms = report["selected_dag"]["terms"]
+        products = [term for term in terms if term["op"] == "matmul"]
+        assert len(products) == 3
+        assert products[1]["inputs"][0] == products[2]["inputs"][0]
+
+
 def test_monoid_lowering_switches_follow_active_catalog(capsys: pytest.CaptureFixture[str]) -> None:
     expression: str = "x=sum_k(A[i,k]*B[j,k]); sum_j(exp(x)*C[j,d])/sum_j(exp(x))"
     base: tuple[str, ...] = (

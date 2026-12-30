@@ -45,7 +45,21 @@ class Rejected:
     unstable: bool
     assessment: Assessment
 
+class JointStats:
+    stop: str
+    trials: int
+    scored: int
+    visits: int
+    cycles: int
+    peak_depth: int
+    improved_local: bool
+
 class Discovery:
+    joint: JointStats
+    rounds: int
+    node_limit_hit: bool
+    fixed_point: bool
+    retained_input: bool
     candidate: Assessment
     baseline: Assessment
     rejected: list[Rejected]

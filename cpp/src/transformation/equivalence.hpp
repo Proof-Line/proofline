@@ -15,7 +15,8 @@ struct EquivalenceClass {
 };
 
 struct Statistics {
-    std::size_t classes{}, nodes{};
+    std::size_t classes{}, nodes{}, rounds{};
+    bool node_limit_hit{}, fixed_point{};
     bool operator==(const Statistics&) const = default;
 };
 
@@ -47,6 +48,7 @@ private:
     std::deque<EquivalenceClass> classes_;
     std::map<Term, Id> lookup_;
     std::size_t limit_;
+    Statistics progress_{};
     Id root_{};
     std::vector<std::pair<Id, Term>> pending_;
     std::vector<std::pair<Id, Id>> identities_;

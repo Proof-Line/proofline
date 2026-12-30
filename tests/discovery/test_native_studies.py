@@ -50,6 +50,7 @@ def test_precision_failure_keeps_the_original_witness_and_reason() -> None:
     assert report["numerical_equivalence_witness"]["verified"]
     assert report["baseline"]["expression"] == report["discovered"]["expression"]
     assert not report["discovered"]["stability"]["stable"]
+    assert report["egraph_stats"]["selection_source"] == "input"
     assert not report["rewrite_improved"]
 
 

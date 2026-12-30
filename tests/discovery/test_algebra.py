@@ -77,6 +77,28 @@ def test_isolated_rewrite_set_and_stability_policy() -> None:
     assert discover_egraph_rewrites("lora_linear")["rewrite_improved"]
 
 
+def test_joint_limits_are_independent_of_rewrite_limits() -> None:
+    def run(**limits: int) -> dict[str, Any]:
+        with use_config({"catalogs": {"algebra": {"egraph": limits}}}):
+            return proofline.discover_egraph_from_expr(
+                "A @ (B @ C)", {k: {"shape": [32, 32]} for k in "ABC"}, "h100"
+            )["egraph_stats"]
+
+    stopped = run(max_joint_visits=1, joint_timeout_ms=1000)
+    joint = stopped["joint_search"]
+    assert stopped["saturation_fixed_point"] and stopped["selection_source"] == "local"
+    assert not joint["complete"] and joint["stop"] == "visit_limit" and not joint["scored"]
+    assert joint["max_visits"] == joint["visits"] == 1 and joint["timeout_ms"] == 1000
+    capped = run(max_expression_nodes=5)
+    assert capped["node_limit_hit"] and not capped["saturation_fixed_point"]
+    assert capped["joint_search"]["complete"] and capped["joint_search"]["stop"] == "unique"
+    off = run(max_iterations=0)
+    assert not off["node_limit_hit"] and not off["saturation_fixed_point"] and not off["saturation_rounds"]
+    for key, value in (("max_joint_trials", -1), ("max_joint_visits", 0), ("joint_timeout_ms", True)):
+        with pytest.raises(ConfigError, match=key):
+            run(**{key: value})
+
+
 def test_fx_pass_program_controls_real_model_lowering() -> None:
     import torch
     from torch import nn

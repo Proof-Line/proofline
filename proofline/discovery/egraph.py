@@ -259,7 +259,7 @@ def discover_egraph_from_expr(
     verify_numeric: bool | None = None,
     max_rel_error_budget: float | None = None,
 ) -> dict[str, Any]:
-    """Parse an arbitrary user tensor expression into `TensorEGraph`, saturate, and extract DAG-optimal form.
+    """Saturate a tensor expression and search for a stable DAG within the configured budgets.
 
     Supported expression syntax (parsed safely via `ast.parse`, never `eval()`):
       - Binary ops: `A @ B` (matmul), `A + B` (add), `s * A` (scalar scale)
@@ -334,6 +334,7 @@ def evaluate_expression(
     result: equality.Discovery = projection.discover(
         search, budget, eval_mode, max_nodes, *target, dtype_bytes(dk)
     )
+    joint: equality.JointStats = result.joint
     base: equality.Assessment = result.baseline
     opt: equality.Assessment = result.candidate
     selected: TensorExpression = TensorExpression.from_selection(result, tensors)
@@ -386,6 +387,25 @@ def evaluate_expression(
             "eclasses": result.classes,
             "enodes": result.nodes,
             "rule_applications": result.applications,
+            "max_nodes": max_nodes,
+            "max_iterations": policy["max_iterations"],
+            "saturation_rounds": result.rounds,
+            "node_limit_hit": result.node_limit_hit,
+            "saturation_fixed_point": result.fixed_point,
+            "selection_source": "input" if result.retained_input else "joint" if joint.improved_local else "local",
+            "joint_search": {
+                "scope": "stable_acyclic_dags_in_generated_graph",
+                "complete": joint.stop in ("unique", "exhausted"),
+                "stop": joint.stop,
+                "trials": joint.trials,
+                "scored": joint.scored,
+                "visits": joint.visits,
+                "cycles": joint.cycles,
+                "peak_depth": joint.peak_depth,
+                "max_trials": policy["max_joint_trials"],
+                "max_visits": policy["max_joint_visits"],
+                "timeout_ms": policy["joint_timeout_ms"],
+            },
         },
         "baseline": {
             "expression": original.render(eval_mode),
