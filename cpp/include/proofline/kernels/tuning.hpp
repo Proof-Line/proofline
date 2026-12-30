@@ -95,6 +95,7 @@ struct Progress {
     std::optional<double> best_us;
     double efficiency{};
     Stop stop{Stop::Running};
+    double best_ci_half_width_us{};
 };
 
 struct Receipt {

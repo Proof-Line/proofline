@@ -107,8 +107,8 @@ bind_tuning(py::module_& m) {
                 double>(),
             py::arg("key"),
             py::arg("measured_us"),
-            py::arg("parity_passed"),
-            py::arg("ptx_blocked"),
+            py::arg("parity_passed").noconvert(),
+            py::arg("ptx_blocked").noconvert(),
             py::arg("evidence_id"),
             py::arg("instance_us") = std::vector<std::pair<std::string, double>>{},
             py::arg("ci_half_width_us") = 0.0,
@@ -150,6 +150,7 @@ bind_tuning(py::module_& m) {
         .def_readonly("stagnant", &Progress::stagnant)
         .def_readonly("winner", &Progress::winner)
         .def_readonly("best_us", &Progress::best_us)
+        .def_readonly("best_ci_half_width_us", &Progress::best_ci_half_width_us)
         .def_readonly("efficiency", &Progress::efficiency)
         .def_readonly("stop", &Progress::stop);
     py::class_<Forecast>(m, "Forecast")

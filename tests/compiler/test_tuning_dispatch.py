@@ -175,6 +175,18 @@ def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> No
         session.observe([{**item, "parity_passed": False}])
 
 
+def test_dispatch_compares_both_sides_of_interval(tmp_path: Path) -> None:
+    session = _create(tmp_path / "session.json")
+    first, second = list(session.state["candidates"])[:2]
+    session.record_trial(first, 100, parity_passed=True, ci_half_width_us=6,
+                         instance_us={"small": 100, "large": 100})
+    session.record_trial(second, 110, parity_passed=True,
+                         instance_us={"small": 95, "large": 90})
+    routes = session.export_dispatch_table()["routes"]
+    assert routes["small"]["candidate_id"] == first
+    assert routes["large"]["candidate_id"] == second
+
+
 def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
     import torch
 

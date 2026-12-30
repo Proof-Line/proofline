@@ -83,6 +83,7 @@ class Progress:
     stagnant: int
     winner: str | None
     best_us: float | None
+    best_ci_half_width_us: float
     efficiency: float
     stop: Stop
 

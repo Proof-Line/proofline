@@ -701,6 +701,10 @@ class OperatorOptSession:
         global_row: Mapping[str, Any] = cands.get(global_id) or {} if global_id else {}
         global_inst: Mapping[str, Any] = global_row.get("instance_us") or {}
 
+        def relative_ci(cid: str) -> float:
+            trial = trials_by_cid[cid]
+            return float(trial.get("ci_half_width_us", 0.0)) / float(trial["measured_us"])
+
         routes: dict[str, Any] = {}
         for inst, info in sorted(per_inst.items()):
             sp_cid: str = str(info["candidate_id"])
@@ -711,13 +715,9 @@ class OperatorOptSession:
             gain_pct: float = 0.0
             if global_id and sp_cid != global_id and inst in global_inst:
                 gb_us: float = float(global_inst[inst])
-                sp_trial: Mapping[str, Any] = trials_by_cid.get(sp_cid) or {}
-                sp_gm: float = float(sp_trial.get("measured_us") or 0.0)
-                sp_ci_hw: float = float(sp_trial.get("ci_half_width_us") or 0.0)
-                rel_ci: float = (sp_ci_hw / sp_gm) if (sp_gm > 0.0 and sp_ci_hw > 0.0) else 0.0
                 gain_frac: float = (gb_us - sp_us) / max(gb_us, 1e-9)
                 clears_margin: bool = gain_frac >= max(0.0, float(min_specialization_gain))
-                clears_ci: bool = (rel_ci <= 0.0) or (sp_us * (1.0 + rel_ci) < gb_us)
+                clears_ci = sp_us * (1.0 + relative_ci(sp_cid)) < gb_us * (1.0 - relative_ci(global_id))
                 if clears_margin and clears_ci:
                     gain_pct = round(gain_frac * 100.0, 2)
                 else:

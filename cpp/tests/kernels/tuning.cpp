@@ -15,6 +15,21 @@ main() {
         {"d", "r1", 14, {}},
         {"e", "r1", 15, {}}
     };
+    {
+        TuningSession checked("run", policy, portfolio);
+        const Observation first{{"run", "a", "r1"}, 100., true, false, "pass", {}, 5.};
+        const Observation blocked{{"run", "b", "r1"}, 2., true, true, "ptx"};
+        const auto initial = checked.observe(std::vector{first, blocked});
+        assert(initial[0].promoted && !initial[1].promoted);
+        TuningSession restored("run", policy, portfolio, checked.observations());
+        const Observation overlap{{"run", "c", "r2"}, 96., true, false, "overlap"};
+        const Observation faster{{"run", "d", "r1"}, 90., true, false, "faster", {}, 2.};
+        const auto next = restored.observe(std::vector{overlap, faster});
+        assert(next[0].noisy_skip && !next[0].promoted);
+        assert(next[1].promoted && restored.progress().best_ci_half_width_us == 2.);
+        assert(restored.calibration().ratios.size() == 2);
+        assert(restored.frontier().pareto_ids == std::vector<std::string>{"d"});
+    }
     TuningSession session("run", policy, portfolio);
     const Batch first = session.next_batch(12);
     assert(
