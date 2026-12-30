@@ -515,6 +515,76 @@ def _project_microkernel_site(
     return resolved_family, derived, identity
 
 
+def _microkernel(
+    subject: SemanticInput | None,
+    target: ConstraintIR,
+    action: str,
+    family: str | None,
+    region: str | int | None,
+    workload: Site,
+    options: Site,
+) -> Site:
+    """Project once per device, sharing geometry between source audits and plans."""
+    from proofline.scheduling.microkernel import microkernel_matrix, plan_microkernel_squeeze
+
+    phase = options.get("phase")
+    if phase is not None and phase not in ("training", "inference"):
+        raise ValueError(f"phase must be 'training' or 'inference', got {phase!r}")
+    training = (
+        phase == "training" if phase is not None
+        else bool(workload.get("training") or options.get("include_backward", True))
+    )
+    requested = family or options.get("microkernel_family")
+    if "num_q_heads" in options:
+        options.setdefault("num_heads", options["num_q_heads"])
+    fields: tuple[str, ...] = (
+        "dtype", "batch", "num_heads", "q_len", "kv_len", "head_dim",
+        "causal", "causal_alignment", "op_kind",
+    )
+    if action == "microkernel":
+        fields += ("emit_sfu_offload", "sfu_max_abs_err", "top_k")
+    geometry = {k: options[k] for k in fields if options.get(k) is not None}
+    targets = options.get("compare_gpus")
+    if targets is None:
+        targets = options.get("compare_targets")
+
+    def run(device: ConstraintIR) -> Site:
+        resolved = requested
+        params = geometry.copy()
+        identity: Site = {}
+        if subject is not None:
+            resolved, params, identity = _project_microkernel_site(
+                subject, device, requested, region, workload, params
+            )
+        if action == "microkernel":
+            if resolved is None:
+                raise ValueError("microkernel requires a family or a Semantic IR (--ir)")
+            if targets is not None:
+                params["top_k"] = 3
+            report = plan_microkernel_squeeze(device, resolved, training=training, **params)
+        else:
+            from proofline.evidence.kernel_source_audit import audit_microkernel_source
+
+            if options.get("source") is None:
+                raise ValueError("audit_kernel requires 'source' (file path or inline kernel source)")
+            if subject is None:
+                params.setdefault("dtype", effective_settings("forge")["dtype"])
+            report = audit_microkernel_source(
+                options["source"], device, family=requested, default_family=resolved,
+                filename=options.get("filename"), training=training, **params,
+            )
+        report.update(identity)
+        return report
+
+    if targets is None or action != "microkernel":
+        return run(target)
+    plans: list[Site] = []
+    for selected in targets:
+        with physical(selected, num_gpus=1) as bound:
+            plans.append(run(bound.constraints))
+    return microkernel_matrix(plans)
+
+
 def forge_ir(
     subject: SemanticInput | None,
     target: ConstraintIR | GPU | str,
@@ -585,228 +655,9 @@ def forge_ir(
             report: Site = execute(gpu=bound.constraints, **options)
             report.update(identity)
             return report
-        if action == "microkernel":
-            from proofline.scheduling.microkernel import (
-                compare_microkernel_targets,
-                plan_microkernel_squeeze,
-            )
-
-            opts = dict(options)
-            compare_targets = opts.pop("compare_gpus", None)
-            if compare_targets is None:
-                compare_targets = opts.pop("compare_targets", None)
-            phase = opts.pop("phase", None)
-            if phase is not None:
-                if phase not in ("training", "inference"):
-                    raise ValueError(f"phase must be 'training' or 'inference', got {phase!r}")
-                include_bwd = phase == "training"
-            else:
-                include_bwd = True if training else bool(opts.pop("include_backward", True))
-            opts.pop("include_backward", None)
-            if "num_q_heads" in opts and "num_heads" not in opts:
-                opts["num_heads"] = opts.pop("num_q_heads")
-            else:
-                opts.pop("num_q_heads", None)
-            mk_family: str | None = family or opts.pop("microkernel_family", None)
-            opts.pop("microkernel_family", None)
-
-            if subject is not None:
-                resolved_fam, derived, identity = _project_microkernel_site(
-                    subject, bound.constraints, mk_family, region, workload, opts
-                )
-                call_kwargs = {
-                    k: v
-                    for k, v in derived.items()
-                    if k
-                    in (
-                        "dtype",
-                        "batch",
-                        "num_heads",
-                        "q_len",
-                        "kv_len",
-                        "head_dim",
-                        "causal",
-                        "causal_alignment",
-                        "op_kind",
-                        "emit_sfu_offload",
-                        "sfu_max_abs_err",
-                        "top_k",
-                    )
-                    and v is not None
-                }
-                if compare_targets is not None:
-                    plans: list[Site] = []
-                    for tgt in compare_targets:
-                        with physical(tgt, num_gpus=1) as b_i:
-                            _, d_i, id_i = _project_microkernel_site(
-                                subject, b_i.constraints, resolved_fam, region, workload, opts
-                            )
-                            kw_i = {
-                                k: v
-                                for k, v in d_i.items()
-                                if k
-                                in (
-                                    "dtype",
-                                    "batch",
-                                    "num_heads",
-                                    "q_len",
-                                    "kv_len",
-                                    "head_dim",
-                                    "causal",
-                                    "causal_alignment",
-                                    "op_kind",
-                                    "emit_sfu_offload",
-                                    "sfu_max_abs_err",
-                                )
-                                and v is not None
-                            }
-                            pl_i = plan_microkernel_squeeze(
-                                b_i.constraints,
-                                resolved_fam,
-                                training=include_bwd,
-                                top_k=3,
-                                **kw_i,
-                            )
-                            pl_i.update(id_i)
-                            plans.append(pl_i)
-                    rows: list[Site] = []
-                    for pl in plans:
-                        best = pl["best_schedule"]
-                        rows.append(
-                            {
-                                "device": pl["device"],
-                                "vendor": pl["vendor"],
-                                "arch": pl["arch"],
-                                "backend": pl["fragment_contract"]["native_backend"],
-                                "warp_size": pl["hardware_envelope"]["warp_size"],
-                                "smem_cap_kb": pl["hardware_envelope"]["smem_limit_per_cta_kb"],
-                                "fragment_row_lanes": pl["fragment_contract"]["fragment_row_lanes"],
-                                "best_tile": f"{best['BM']}x{best['BN']}x{best['HD']}" if best else None,
-                                "best_stages": best["num_stages"] if best else None,
-                                "occupancy_pct": best["occupancy_pct"] if best else 0.0,
-                                "dominant_unit": best["dominant_unit"] if best else None,
-                                "est_base_us": best["est_base_us"] if best else None,
-                                "est_offload_us": best["est_with_sfu_offload_us"] if best else None,
-                                "sfu_offload_speedup": best["sfu_offload_est_speedup"] if best else None,
-                                "constraint_revision": pl.get("constraint_revision"),
-                                "dtype_warnings": pl["dtype_warnings"],
-                            }
-                        )
-                    return {
-                        "kind": "microkernel_multi_target_comparison",
-                        "evidence_level": "ANALYTICAL_ZERO_GPU",
-                        "semantic_revision": subject.revision,
-                        "binding_revision": subject.binding_revision,
-                        "region": identity["region"],
-                        "family": resolved_fam,
-                        "dtype": str(call_kwargs.get("dtype", "bf16")).lower(),
-                        "training": include_bwd,
-                        "rows": rows,
-                        "plans": plans,
-                    }
-                rep = plan_microkernel_squeeze(
-                    bound.constraints,
-                    resolved_fam,
-                    training=include_bwd,
-                    **call_kwargs,
-                )
-                rep.update(identity)
-                return rep
-
-            if mk_family is None:
-                raise ValueError("microkernel requires a family or a Semantic IR (--ir)")
-            call_kwargs = {
-                k: v
-                for k, v in opts.items()
-                if k
-                in (
-                    "dtype",
-                    "batch",
-                    "num_heads",
-                    "q_len",
-                    "kv_len",
-                    "head_dim",
-                    "causal",
-                    "causal_alignment",
-                    "op_kind",
-                    "emit_sfu_offload",
-                    "sfu_max_abs_err",
-                    "top_k",
-                )
-                and v is not None
-            }
-            if compare_targets is not None:
-                call_kwargs.pop("top_k", None)
-                return compare_microkernel_targets(
-                    compare_targets, mk_family, training=include_bwd, **call_kwargs
-                )
-            return plan_microkernel_squeeze(
-                bound.constraints, mk_family, training=include_bwd, **call_kwargs
-            )
-
-        if action in ("audit_kernel", "audit-kernel"):
-            from proofline.evidence.kernel_source_audit import audit_microkernel_source
-
-            opts = dict(options)
-            source_obj = opts.pop("source", None)
-            if source_obj is None:
-                raise ValueError("audit_kernel requires 'source' (file path or inline kernel source)")
-            phase = opts.pop("phase", None)
-            if phase is not None:
-                if phase not in ("training", "inference"):
-                    raise ValueError(f"phase must be 'training' or 'inference', got {phase!r}")
-                include_bwd = phase == "training"
-            else:
-                include_bwd = True if training else bool(opts.pop("include_backward", True))
-            opts.pop("include_backward", None)
-            filename = opts.pop("filename", None)
-            mk_family = family or opts.pop("microkernel_family", None)
-            opts.pop("microkernel_family", None)
-            if "num_q_heads" in opts and "num_heads" not in opts:
-                opts["num_heads"] = opts.pop("num_q_heads")
-            else:
-                opts.pop("num_q_heads", None)
-
-            if subject is not None:
-                resolved_fam, derived, identity = _project_microkernel_site(
-                    subject, bound.constraints, mk_family, region, workload, opts
-                )
-                audit_fam = mk_family if mk_family is not None else None
-                rep = audit_microkernel_source(
-                    source_obj,
-                    bound.constraints,
-                    dtype=str(derived.get("dtype", "bf16")),
-                    family=audit_fam,
-                    default_family=resolved_fam,
-                    filename=filename,
-                    batch=int(derived["batch"]) if "batch" in derived else 4,
-                    num_heads=int(derived["num_heads"]) if "num_heads" in derived else 12,
-                    q_len=int(derived["q_len"]) if "q_len" in derived else 2048,
-                    kv_len=int(derived["kv_len"]) if "kv_len" in derived else None,
-                    head_dim=int(derived["head_dim"]) if "head_dim" in derived else None,
-                    causal=bool(derived.get("causal", True)),
-                    causal_alignment=str(derived.get("causal_alignment") or "bottom_right"),
-                    op_kind=str(derived["op_kind"]) if derived.get("op_kind") else None,
-                    training=include_bwd,
-                )
-                rep.update(identity)
-                return rep
-
-            return audit_microkernel_source(
-                source_obj,
-                bound.constraints,
-                dtype=str(opts.get("dtype") or effective_settings("forge")["dtype"]),
-                family=mk_family,
-                filename=filename,
-                batch=int(opts["batch"]) if opts.get("batch") is not None else 4,
-                num_heads=int(opts["num_heads"]) if opts.get("num_heads") is not None else 12,
-                q_len=int(opts["q_len"]) if opts.get("q_len") is not None else 2048,
-                kv_len=int(opts["kv_len"]) if opts.get("kv_len") is not None else None,
-                head_dim=int(opts["head_dim"]) if opts.get("head_dim") is not None else None,
-                causal=bool(opts.get("causal", True)),
-                causal_alignment=str(opts.get("causal_alignment") or "bottom_right"),
-                op_kind=str(opts["op_kind"]) if opts.get("op_kind") else None,
-                training=include_bwd,
+        if action in ("microkernel", "audit_kernel", "audit-kernel"):
+            return _microkernel(
+                subject, bound.constraints, action, family, region, workload, options
             )
 
         raise ValueError(f"Unknown forge action: {action!r}")

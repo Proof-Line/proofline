@@ -1455,8 +1455,6 @@ def compare_microkernel_targets(
     sfu_max_abs_err: float | None = None,
 ) -> dict[str, Any]:
     """Compare micro-kernel squeeze plans across multiple GPU vendors and generations."""
-    if not targets:
-        raise ValueError("targets must contain at least one device or ConstraintIR")
     plans: list[dict[str, Any]] = [
         plan_microkernel_squeeze(
             t,
@@ -1477,6 +1475,14 @@ def compare_microkernel_targets(
         )
         for t in targets
     ]
+    return microkernel_matrix(plans)
+
+
+def microkernel_matrix(plans: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize the actual per-device plans, including any linked site identities."""
+    if not plans:
+        raise ValueError("targets must contain at least one device or ConstraintIR")
+    first = plans[0]
     rows: list[dict[str, Any]] = []
     for pl in plans:
         best = pl["best_schedule"]
@@ -1496,15 +1502,17 @@ def compare_microkernel_targets(
                 "est_base_us": best["est_base_us"] if best else None,
                 "est_offload_us": best["est_with_sfu_offload_us"] if best else None,
                 "sfu_offload_speedup": best["sfu_offload_est_speedup"] if best else None,
+                **({"constraint_revision": pl["constraint_revision"]} if "region" in pl else {}),
                 "dtype_warnings": pl["dtype_warnings"],
             }
         )
     return {
         "kind": "microkernel_multi_target_comparison",
         "evidence_level": "ANALYTICAL_ZERO_GPU",
-        "family": str(family).strip().lower(),
-        "dtype": str(dtype).strip().lower(),
-        "training": bool(training),
+        **{k: first[k] for k in ("semantic_revision", "binding_revision", "region") if k in first},
+        "family": first["family"],
+        "dtype": first["dtype"],
+        "training": first["training"],
         "rows": rows,
         "plans": plans,
     }
