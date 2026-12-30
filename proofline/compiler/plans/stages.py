@@ -255,15 +255,6 @@ def _estimate_stage_act_and_weight_bytes_exact(
     )
 
 
-def _estimate_stage_act_and_weight_bytes(
-    node: OpNode, fam: str, b_act: float, b_wt: float
-) -> tuple[float, float]:
-    a_fr, w_fr = _estimate_stage_act_and_weight_bytes_exact(
-        node, fam, Fraction(b_act), Fraction(b_wt)
-    )
-    return _fr_to_float(a_fr, "act_out_bytes"), _fr_to_float(w_fr, "wt_load_bytes")
-
-
 class StageRecord(TypedDict):
     """Exact stage demands for ranking and their bounded display projections."""
 

@@ -187,24 +187,3 @@ def serving_input(
     if isinstance(target, serving_ir.Model):
         return target
     return decoder_input(target, online=online)
-
-
-def resolve_serving_model(
-    target: ServingInput,
-    *,
-    online: bool,
-    entry: str,
-    inputs: LinkFacts | None,
-    members: LinkFacts | None,
-    bindings: LinkFacts | None,
-) -> serving_ir.Model:
-    return prepared_model(
-        serving_input(
-            target,
-            online=online,
-            entry=entry,
-            inputs=inputs,
-            members=members,
-            bindings=bindings,
-        )
-    )

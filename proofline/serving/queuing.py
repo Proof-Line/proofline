@@ -564,7 +564,6 @@ def _evaluate_traffic_on_params(
     ttft_floor_s = ttft_floor_ms / 1000.0
     mu_prefill_rps = float(params["mu_prefill_rps"])
     mu_compute_rps = float(params["mu_compute_rps"])
-    mu_kv_rps = float(params["mu_kv_rps"])
     mu_service_rps = float(params["mu_service_rps"])
     saturated_output_tok_per_s = float(params["saturated_output_tok_per_s"])
     saturated_usd_per_1m = float(params["saturated_usd_per_1m"])

@@ -308,46 +308,6 @@ def _dag_boundary_bytes(dag: ComputeDAG, mode: Phase) -> dict[str, int]:
     }
 
 
-def _sdpa_f_seg_exact(L: float, d_out: float, d_eff_sq: float) -> float:
-    """Exact segment-capacity upper bound for SDPA (matches `graph.cpp:sdpa_f_seg_exact`)."""
-    if L <= 0.0 or d_out <= 0.0 or d_eff_sq <= 0.0 or not math.isfinite(L):
-        return 0.0
-
-    def _eval_u(u: float) -> float:
-        r = max(0.0, L - u)
-        fused = (d_out * r * r) / (4.0 * d_eff_sq)
-        mat = min(d_out * u, 0.5 * r * math.sqrt(max(0.0, u)))
-        return fused + mat
-
-    u_sw = max(0.0, min(L, L + 2.0 * d_out * d_out - 2.0 * d_out * math.sqrt(L + d_out * d_out)))
-    best = max(_eval_u(0.0), _eval_u(u_sw), _eval_u(L))
-    u_hi = L / 3.0
-    if u_sw < u_hi:
-        l_32 = L * math.sqrt(L)
-        kappa = (d_out * math.sqrt(L)) / (4.0 * d_eff_sq)
-
-        def _h(y: float) -> float:
-            one_m = 1.0 - y * y
-            return l_32 * (kappa * one_m * one_m + 0.5 * one_m * y)
-
-        def _hp(y: float) -> float:
-            y2 = y * y
-            return l_32 * (-4.0 * kappa * y * (1.0 - y2) + 0.5 * (1.0 - 3.0 * y2))
-
-        lo = math.sqrt(max(0.0, u_sw / L))
-        hi = 1.0 / math.sqrt(3.0)
-        if _hp(lo) > 0.0:
-            for _ in range(48):
-                mid = 0.5 * (lo + hi)
-                if _hp(mid) > 0.0:
-                    lo = mid
-                else:
-                    hi = mid
-            best = max(best, _h(0.5 * (lo + hi)))
-    # Conservative 1 + 1e-12 multiplier on f_seg ensures r = work / f_seg never overestimates.
-    return best * (1.0 + 1e-12)
-
-
 def _node_elem_bytes(
     node: OpNode,
     device: GPU,
