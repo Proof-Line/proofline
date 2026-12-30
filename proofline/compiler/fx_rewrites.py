@@ -389,11 +389,11 @@ def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
     return fx.GraphModule(snapshot, graph)
 
 
-def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
+def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:
     # Even eval-mode parameters can be written (e.g. embedding max_norm).
     # Transplant only metadata; the probe must not advance executable state.
     probe = _copy_state(gm)
-    ShapeProp(probe).propagate(*inputs)
+    ShapeProp(probe).propagate(*copy.deepcopy(inputs))
     for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
         if "tensor_meta" in observed.meta:
             node.meta["tensor_meta"] = observed.meta["tensor_meta"]
@@ -428,7 +428,7 @@ def optimize_fx_module(
         ):
             inputs: tuple[torch.Tensor, ...]
             if supplied and all(torch.is_tensor(x) for x in supplied):
-                inputs = copy.deepcopy(tuple(x.detach() for x in supplied))
+                inputs = tuple(x.detach() for x in supplied)
             else:
                 inputs = (torch.zeros(*example_input, dtype=torch.float32),)
             _propagate_shapes(gm, inputs)

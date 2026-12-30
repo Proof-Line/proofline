@@ -345,7 +345,15 @@ follows value edges and preserves shared producers. A view or unsupported
 producer becomes an input boundary rather than a guessed algebraic rewrite.
 `site_ids` and `boundary_site_ids` refer to the original linked graph.
 Live FX discovery and recurrence tracing keep their model factories;
-all discovery actions accept a saved physical target.
+all discovery actions accept a saved physical target. The live CPU FP32
+algebraic passes require a pure FX region: they can bake weights into new
+modules and remove unused expressions. If the region reports writes,
+randomness, host observations or opaque calls, discovery keeps an untouched
+evaluation copy (`promoted=false`, `kept_original_reason=fx_effect_barrier`)
+and recurrence detection declines classification. This does not disable
+[effect-aware canonical rewrites](compiler.md) on such graphs. Numeric
+witnesses for eligible rewrites check output structure, aliases and values
+on isolated examples, not arbitrary inputs.
 
 In Python, call `Engine(machine).discover(subject, action="einsum", region=1)`
 or `discover_ir(subject, machine, ...)`. The MCP tool `proofline_discover`

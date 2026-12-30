@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 from proofline._utils import strict_float as _strict_float
 from proofline.discovery.policies import ALGEBRA, api_flag
@@ -13,6 +14,36 @@ from proofline.discovery.stability import (
 )
 from proofline.discovery.target import Target, study_target
 from proofline.hardware.devices import GPU
+
+
+def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...], bool]:
+    """Capture on private FP32 CPU state; these discovery passes require a pure graph."""
+    import torch
+
+    from proofline.compiler.fx_rewrites import (
+        _copy_state,
+        _propagate_shapes,
+        _trace_snapshot,
+    )
+    from proofline.semantics import Effect, capture_fx
+
+    if torch.is_tensor(example_input):
+        example_input = (example_input,)
+    elif not isinstance(example_input, (tuple, list)):
+        raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
+    if not example_input:
+        raise ValueError("example_input sequence must not be empty")
+    args = tuple(
+        (t.detach().cpu().float() if t.is_floating_point() else t.detach().cpu())
+        if torch.is_tensor(t) else t
+        for t in example_input
+    )
+    original = _copy_state(model).cpu().float().eval()
+    graph = _trace_snapshot(original)
+    pure = all(op.effect == Effect.PURE for op in capture_fx(graph).operations)
+    if pure:
+        _propagate_shapes(graph, args)
+    return original, graph, args, pure
 
 
 def discover_fx_rewrites(
@@ -42,15 +73,13 @@ def discover_fx_rewrites(
       5. Runs real CPU FP32 numerical parity witness comparing original vs rewritten `GraphModule`.
     """
     import torch
-    import torch.fx as fx
-    from torch.fx.passes.shape_prop import ShapeProp
 
-    from proofline.compiler.canonical import optimize_fx_module
+    from proofline.compiler.fx_rewrites import _copy_state, optimize_fx_module
     from proofline.discovery.fx_passes import RewriteSession
     from proofline.graph.meter import analyze
     from proofline.graph.trace import require_complete_report
 
-    with study_target(gpu) as target:
+    with study_target(gpu) as target, torch.random.fork_rng(devices=[]):
         dev: GPU = target.gpu
         dk = _norm_dtype(dtype)
         verify_numeric = api_flag("verify_numeric", verify_numeric)
@@ -59,56 +88,44 @@ def discover_fx_rewrites(
         _strict_float(rtol, "rtol", min_val=0.0)
         _strict_float(atol, "atol", min_val=0.0)
 
-        # Prepare example input(s) on CPU in FP32 for exact tracing & witness
-        if isinstance(example_input, (tuple, list)):
-            if len(example_input) == 0:
-                raise ValueError("example_input sequence must not be empty")
-            ex_args = tuple(t.detach().cpu().float() if torch.is_tensor(t) else t for t in example_input)
-        elif torch.is_tensor(example_input):
-            ex_args = (example_input.detach().cpu().float(),)
-        else:
-            raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
-
-        orig_model = copy.deepcopy(model).cpu().float().eval()
+        orig_model, gm, ex_args, pure = _cpu_trace(model, example_input)
         in_for_analyze = ex_args if len(ex_args) > 1 else ex_args[0]
-        before_cost = analyze(orig_model, in_for_analyze, dev, quiet=True, dtype=dk)
 
-        require_complete_report(before_cost)
-        gm = fx.symbolic_trace(copy.deepcopy(orig_model))
-        ShapeProp(gm).propagate(*ex_args)
+        def cost(module):
+            result = analyze(_copy_state(module), copy.deepcopy(in_for_analyze), dev, quiet=True, dtype=dk)
+            require_complete_report(result)
+            return result
+
+        before_cost = cost(orig_model)
         policy: Mapping[str, Any] = ALGEBRA["fx"]
-        session: RewriteSession = RewriteSession(gm, policy["absorption_ratio"])
-        session.apply(policy["passes"])
-
-        # Pass D: Chain canonical FX optimizer (single-input models only; multi-input keeps our GraphModule)
+        session = RewriteSession(gm, policy["absorption_ratio"])
         canonical_stats: dict[str, Any] = {}
-        if len(ex_args) == 1 and policy["chain_canonical"]:
-            gm, canonical_stats = optimize_fx_module(gm, ex_args[0])
+        if pure:
+            # These passes bake weights and use FX's effect-unaware DCE.
+            session.apply(policy["passes"])
+            if len(ex_args) == 1 and policy["chain_canonical"]:
+                gm, canonical_stats = optimize_fx_module(gm, ex_args[0])
+        after_cost = cost(gm) if pure else before_cost
 
-        after_cost = analyze(gm, in_for_analyze, dev, quiet=True, dtype=dk)
-
-        require_complete_report(after_cost)
-
-        # Numerical parity witness on real CPU FP32 tensors
         parity: dict[str, Any] = {"checked": False}
-        if verify_numeric:
+        if pure and verify_numeric:
+            from proofline.experiments.measurement.parity import _compare_output_trees
+
             with torch.no_grad():
-                y_ref = orig_model(*ex_args)
-                y_opt = gm(*ex_args)
-            if torch.is_tensor(y_ref) and torch.is_tensor(y_opt):
-                diff = (y_ref.float() - y_opt.float()).abs()
-                max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0
-                denom = y_ref.float().abs().clamp(min=1e-8)
-                max_rel = float((diff / denom).max().item()) if diff.numel() > 0 else 0.0
-                ok_close = bool(torch.allclose(y_ref.float(), y_opt.float(), rtol=rtol, atol=atol))
-                parity = {
-                    "checked": True,
-                    "passed": ok_close,
-                    "max_abs_diff_fp32": float(f"{max_abs:.4e}"),
-                    "max_rel_diff_fp32": float(f"{max_rel:.4e}"),
-                    "rtol": rtol,
-                    "atol": atol,
-                }
+                y_ref = _copy_state(orig_model)(*copy.deepcopy(ex_args))
+                y_opt = _copy_state(gm)(*copy.deepcopy(ex_args))
+            witness = _compare_output_trees(
+                y_ref, y_opt, rtol=rtol, atol=atol, require_dtype_match=True
+            )
+            parity = {
+                "checked": True,
+                "passed": witness["passed"],
+                "reason": witness["reason"],
+                "max_abs_diff_fp32": witness["max_abs_diff"],
+                "max_rel_diff_fp32": witness["max_rel_diff"],
+                "rtol": rtol,
+                "atol": atol,
+            }
 
         b_fl = float(before_cost["W_GFLOP"]) * 1e9
         a_fl = float(after_cost["W_GFLOP"]) * 1e9
@@ -120,10 +137,12 @@ def discover_fx_rewrites(
         # Safety gate: never promote a rewritten FX graph if symbolic tracing unpacked a C++ fast-path
         # (e.g. TransformerEncoderLayer) and made the modeled latency floor strictly worse, or failed parity.
         parity_ok = (not parity.get("checked")) or bool(parity.get("passed"))
-        regressed = (a_us > b_us * policy["promotion_ratio"]) or (not parity_ok)
+        regressed = not pure or (a_us > b_us * policy["promotion_ratio"]) or (not parity_ok)
         returned_mod: Any = orig_model if regressed else gm
         kept_reason = None
-        if not parity_ok:
+        if not pure:
+            kept_reason = "fx_effect_barrier"
+        elif not parity_ok:
             kept_reason = "numerical_parity_failed"
         elif a_us > b_us * policy["promotion_ratio"]:
             kept_reason = "fx_symbolic_trace_regressed_floor"
@@ -184,24 +203,14 @@ def detect_recurrence_semiring_in_module(
         the exact blocking FX node(s), and routes honestly to `persistent_megakernel`.
     """
     import torch
-    import torch.fx as fx
-    import torch.nn as nn
-    from torch.fx.passes.shape_prop import ShapeProp
+    from torch import fx, nn
 
-    with study_target(gpu) as target:
+    with study_target(gpu) as target, torch.random.fork_rng(devices=[]):
         dev: GPU = target.gpu
         dk = _norm_dtype(dtype)
-        if isinstance(example_input, (tuple, list)):
-            if not example_input:
-                raise ValueError("example_input sequence must not be empty")
-            ex_args = tuple(t.detach().cpu().float() if torch.is_tensor(t) else t for t in example_input)
-        elif torch.is_tensor(example_input):
-            ex_args = (example_input.detach().cpu().float(),)
-        else:
-            raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
-
-        gm = fx.symbolic_trace(copy.deepcopy(model).cpu().float().eval())
-        ShapeProp(gm).propagate(*ex_args)
+        _, gm, _, pure = _cpu_trace(model, example_input)
+        if not pure:
+            raise ValueError("Cannot classify a recurrence across FX effects or opaque operations")
         modules = dict(gm.named_modules())
 
         _NONLINEAR_NAMES: frozenset[str] = frozenset(ALGEBRA["fx"]["nonlinear_names"])

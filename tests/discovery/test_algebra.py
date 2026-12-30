@@ -112,6 +112,59 @@ def test_fx_pass_program_controls_real_model_lowering() -> None:
         torch.testing.assert_close(optimized(sample), model(sample), rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("verify", [True, False])
+def test_fx_discovery_never_freezes_a_buffer_update(verify: bool) -> None:
+    import torch
+    from torch import nn
+
+    class Counter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            if self.count.shape[0] == 1:
+                self.count.add_(1)
+            return x + self.count
+
+    model = Counter()
+    x = torch.zeros(1)
+    out, report = discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+    assert not model.count.item() and not out.count.item()
+    assert [out(x).item() for _ in range(2)] == [1, 2]
+    assert not model.count.item()
+    assert not report["promoted"] and report["kept_original_reason"] == "fx_effect_barrier"
+
+
+def test_fx_discovery_probes_use_private_inputs_rng_and_structured_witnesses() -> None:
+    import torch
+    from torch import nn
+
+    from proofline import detect_recurrence_semiring_in_module
+
+    class Dirty(nn.Module):
+        def forward(self, x):
+            return x.add_(torch.rand_like(x))
+
+    x = torch.zeros(4, 8)
+    rng = torch.random.get_rng_state()
+    _, report = discover_fx_rewrites(Dirty(), x, "h100")
+    assert not x.any() and torch.equal(rng, torch.random.get_rng_state())
+    assert not report["promoted"]
+    with pytest.raises(ValueError, match="effect"):
+        detect_recurrence_semiring_in_module(Dirty(), x, "h100")
+    assert not x.any() and torch.equal(rng, torch.random.get_rng_state())
+
+    class Pair(nn.Module):
+        def forward(self, x):
+            y = x.sin()
+            return y, y
+
+    _, report = discover_fx_rewrites(Pair(), x, "h100")
+    witness = report["numerical_parity"]
+    assert witness["checked"] and witness["passed"] and witness["max_abs_diff_fp32"] == 0
+
+
 def test_projection_lp_uses_exact_wide_integer_prices() -> None:
     triangle: list[list[int]] = [[0, 1], [1, 2], [0, 2]]
     for bound in (1, 2**62):
