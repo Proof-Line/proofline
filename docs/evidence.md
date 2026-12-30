@@ -13,7 +13,10 @@ inline model as `target` (or `ir`), its `entry` and linkage facts, and the
 inline `constraints`. A live PyTorch selector with `--input` (MCP
 `target` with `input_spec`) is captured once and follows the same projection.
 The stage estimate and canonical floor use that single invocation, including
-the sampled branch. Select one evidence source:
+the sampled branch. For training-mode **forward** pairs use `gap --train`
+or MCP `eval_mode: false`: live capture and replay use that mode together.
+Saved images are not recaptured; the opposite mode remains a mismatch.
+Select one evidence source:
 
 | CLI | MCP | Compared quantity |
 | --- | --- | --- |
