@@ -374,6 +374,14 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
         iters=3,
     )
     assert observation["parity_passed"] and observation["measured_us"] > 0
+    for change in (
+        {"worker_spec": {}}, {"worker_dtype": "bf16"}, {"speedup_vs_ref_x": 0},
+        {"rtol": 1e6}, {"atol": 1e6}, {"timed_pairs": 2},
+    ):
+        with pytest.raises(ValueError):
+            session.observe([{**observation, **change}])
+    with pytest.raises(ValueError, match="Incomplete"):
+        session.observe([{k: v for k, v in observation.items() if k != "measured_ci95_us"}])
     result: dict[str, Any] = session.observe([observation])
     # CPU clock jitter is not deterministic. The decision must follow the
     # actual interval, not silently promote a noisy result.

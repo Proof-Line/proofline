@@ -134,7 +134,7 @@ def _measure(
         type(warmup) is not int
         or not 0 <= warmup <= 500
         or type(iters) is not int
-        or not 1 <= iters <= 5000
+        or not 3 <= iters <= 5000
         or type(l2_flush_mb) is not int
         or not 0 <= l2_flush_mb <= 512
         or not all(

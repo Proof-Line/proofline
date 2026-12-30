@@ -64,6 +64,7 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
 
 
 _WORKER_FIELDS = (
+    "worker_protocol", "worker_spec", "worker_dtype", "timed_pairs",
     "measurement_device", "measurement_device_name", "measurement_dtype",
     "parity_status", "parity_checks", "parity_checked", "parity", "speedup_valid",
     "ref_median_us", "speedup_vs_ref_x", "rtol", "atol", "max_rel_diff", "failure",
@@ -93,8 +94,22 @@ def _worker_evidence(
     for name in ("rtol", "atol", "max_rel_diff"):
         if name in row:
             strict_float(row[name], name, min_val=0.0)
-    if "parity_checks" in row:
-        strict_int(row["parity_checks"], "parity_checks", min_val=2)
+    if "worker_protocol" in row or "parity_checks" in row or "ref_median_us" in row:
+        if row.get("worker_protocol") != 2 or _digest(row.get("worker_spec")) != _digest(query.spec):
+            raise ValueError("Worker protocol or specification mismatch; regenerate the harness")
+        if not row.get("worker_dtype") or _dtype_key(row["worker_dtype"]) != _dtype_key(query.dtype):
+            raise ValueError("Worker target dtype mismatch")
+        pairs = strict_int(row.get("timed_pairs"), "timed_pairs", min_val=3, max_val=5000)
+        strict_int(row.get("parity_checks"), "parity_checks", min_val=pairs + 2)
+        if any(k not in row for k in (
+            "measurement_device", "measured_ci95_us", "parity_status", "speedup_valid",
+            "rtol", "atol", "max_abs_diff", "max_rel_diff",
+        )):
+            raise ValueError("Incomplete AutoOpt worker evidence")
+        baseline = strict_float(row.get("ref_median_us"), "ref_median_us", exclusive_min=0.0)
+        speedup = strict_float(row.get("speedup_vs_ref_x"), "speedup_vs_ref_x", exclusive_min=0.0)
+        if not math.isclose(baseline / measured, speedup, rel_tol=1e-12):
+            raise ValueError("Worker speedup conflicts with measured_us")
     if (row.get("rtol") == 0 and "atol" in row and passed
             and (row.get("max_abs_diff") or 0) > row["atol"]):
         raise ValueError("max_abs_diff exceeds the absolute-only parity tolerance")

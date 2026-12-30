@@ -21,6 +21,7 @@ from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
 )
+from proofline.compiler.tuning.harness import worker_defaults
 from proofline.compiler.tuning.mutations import Mutation, prepare_mutation
 from proofline.compiler.tuning.neighbors import (
     generate_merged_candidates,
@@ -507,6 +508,12 @@ class OperatorOptSession:
                 Measurement.read(row, query=query, heldout_names=heldout_names)
                 for row in observations
             ]
+            if any("rtol" in row.details or "atol" in row.details for row in rows):
+                limits = worker_defaults(state)
+                for row in rows:
+                    for name in ("rtol", "atol"):
+                        if name in row.details and (name not in limits or row.details[name] > limits[name]):
+                            raise ValueError(f"Worker {name} exceeds the pinned tolerance")
             return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(

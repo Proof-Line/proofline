@@ -24,6 +24,10 @@ def test_inputs_and_output_views_do_not_cross_calls(bench):
     out = bench(lambda a: a, lambda a: a.zero_(), (x,))
     assert not out["parity_passed"] and out["max_abs_diff"] == 2.0
     assert x.tolist() == [1.0, 2.0]
+    with pytest.raises(ValueError, match="tolerances"):
+        bench(torch.sin, torch.sin, (x,), rtol=1e9)
+    with pytest.raises(ValueError, match="timing"):
+        bench(torch.sin, torch.sin, (x,), iters=1)
     # Numerically correct is insufficient if it writes through an alias.
     out = bench(lambda a: a + 1, lambda a: a.add_(1), (x,))
     assert not out["parity_passed"] and "mutation" in out["failure"]

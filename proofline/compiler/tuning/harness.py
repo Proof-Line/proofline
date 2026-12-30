@@ -46,14 +46,19 @@ def emit_operator_bench_harness(
     return header + _worker(wu, it, l2_mb, rtol, atol)
 
 
-def upgrade_harness(state: Mapping[str, Any], identity: Mapping[str, Any]) -> str:
-    """Regenerate an old worker, retaining its literal defaults without executing it."""
+def worker_defaults(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Read the pinned literal defaults without executing saved worker code."""
     options: dict[str, Any] = {}
     for node in ast.parse(state.get("bench_harness_code", "")).body:
         if isinstance(node, ast.FunctionDef) and node.name == "benchmark_candidate":
             for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
                 if arg.arg in ("rtol", "atol", "warmup", "iters", "l2_flush_mb") and isinstance(default, ast.Constant):
                     options[arg.arg] = default.value
+    return options
+
+
+def upgrade_harness(state: Mapping[str, Any], identity: Mapping[str, Any]) -> str:
+    options = worker_defaults(state)
     return emit_operator_bench_harness(
         state["spec"], list(state["candidates"].values()), dtype=state["dtype"], identity=identity, **options
     )
@@ -67,7 +72,10 @@ def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
 def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_flush_mb={l2_mb},
                         rtol={rtol}, atol={atol}, trial_key=None, cases=(), input_factory=None):
     """Time the primary inputs. Use cases for tails and input_factory(seed) for extra samples."""
+    if rtol > {rtol} or atol > {atol}:
+        raise ValueError("cannot relax the worker's pinned tolerances")
     row = _measure(ref_fn, cand_fn, inputs, warmup, iters, l2_flush_mb, rtol, atol, cases, input_factory)
+    row.update(worker_protocol=2, worker_spec=OPERATOR_SPEC, worker_dtype=TARGET_DTYPE, timed_pairs=iters)
     if trial_key is not None:
         row["trial_key"] = dict(trial_key)
     return {{**OPERATOR_IDENTITY, **row}}

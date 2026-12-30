@@ -527,6 +527,11 @@ tuples at seeds 0 and 1. Only the primary case is timed. These finite checks
 are not a proof or a sandbox: the worker must bind the requested implementation,
 provide a trusted reference and isolate external effects such as file I/O
 or mutable globals. It records the execution device separately from the target.
+Use at least three timing pairs. Overrides may tighten but not loosen the
+session tolerances. Preserve the full worker row: its protocol version,
+specification, target precision, check count, median, speedup and interval
+are cross-checked at submission. Do not submit a failed call with a null
+latency as a measurement.
 
 A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
