@@ -97,6 +97,27 @@ def test_modules_record_runtime_effects_without_calling_hooks() -> None:
     assert dropout.storage == bn.storage
 
 
+def test_module_storage_versions_include_implicit_writes_without_extra_operands() -> None:
+    root = nn.Module()
+    root.table = nn.Embedding(2, 2, max_norm=1.)
+    root.linear = nn.Linear(2, 2, bias=False)
+    root.linear.weight = root.table.weight
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    i = graph.placeholder("i")
+    graph.call_module("linear", (x,))
+    graph.call_module("table", (i,))
+    weight = graph.get_attr("linear.weight")
+    y = graph.call_module("linear", (x,))
+    graph.output((y, weight))
+    _, _, first, mutation, explicit, second, out = capture_fx(fx.GraphModule(root, graph)).operations
+    assert first.inputs == second.inputs == [0]
+    assert first.reads_mutable_state and second.reads_mutable_state
+    assert first.state_versions == [0] and second.state_versions == [1]
+    assert mutation.effect == Effect.STATE and mutation.version == 0
+    assert explicit.version == out.input_versions[-1] == 1
+
+
 def test_tied_state_and_distinct_equal_values() -> None:
     root: nn.Module = nn.Module()
     weight: torch.Tensor = torch.ones(8)

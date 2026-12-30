@@ -19,7 +19,7 @@ bind_region(py::module_& m) {
         .value("STATE", Effect::State)
         .value("HOST", Effect::Host)
         .value("OPAQUE", Effect::Opaque);
-    using Row = std::tuple<
+    using LegacyRow = std::tuple<
         Id,
         std::string,
         std::vector<Id>,
@@ -31,11 +31,15 @@ bind_region(py::module_& m) {
         std::string,
         std::vector<Id>
     >;
+    using Row =
+        decltype(std::tuple_cat(LegacyRow{}, std::tuple<std::vector<Id>, std::vector<Id>>{}));
     py::class_<Operation>(m, "Operation")
         .def_readonly("id", &Operation::id)
         .def_readonly("name", &Operation::name)
         .def_readonly("inputs", &Operation::inputs)
         .def_readonly("input_versions", &Operation::input_versions)
+        .def_readonly("state_versions", &Operation::state_versions)
+        .def_readonly("reads_mutable_state", &Operation::reads_mutable_state)
         .def_readonly("parents", &Operation::parents)
         .def_readonly("users", &Operation::users)
         .def_readonly("uses", &Operation::uses)
@@ -56,8 +60,16 @@ bind_region(py::module_& m) {
                 // one bound C++ object per instruction only to copy it back.
                 std::vector<Instruction> instructions;
                 instructions.reserve(rows.size());
-                for (const py::handle row : rows)
-                    instructions.push_back(std::make_from_tuple<Instruction>(py::cast<Row>(row)));
+                for (const py::handle row : rows) {
+                    if (py::len(row) == std::tuple_size_v<LegacyRow>)
+                        instructions.push_back(
+                            std::make_from_tuple<Instruction>(py::cast<LegacyRow>(row))
+                        );
+                    else
+                        instructions.push_back(
+                            std::make_from_tuple<Instruction>(py::cast<Row>(row))
+                        );
+                }
                 py::gil_scoped_release release;
                 return Region(std::move(instructions), std::move(outputs), std::move(assumptions));
             }),

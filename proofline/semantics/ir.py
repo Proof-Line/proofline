@@ -21,3 +21,5 @@ class Instruction(NamedTuple):
     shape: Sequence[int] | None = None
     dtype: str = ""
     writes: Sequence[int] = ()
+    state_reads: Sequence[int] = ()
+    state_writes: Sequence[int] = ()

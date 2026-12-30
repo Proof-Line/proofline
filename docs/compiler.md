@@ -151,6 +151,12 @@ the operator and literal argument structure; value IDs are compared separately
 after substitution. Reads across writes, opaque calls and RNG transitions
 belong to distinct epochs. Observed outputs and escaping views keep their
 storage identity; side effects remain live even without explicit data users.
+Implicit module reads are tracked separately from positional operands.
+The region versions explicit and implicit accesses to the same storage
+together, even when the first access precedes a parameter lookup. Packing
+and folding must not freeze weights or running statistics that can change
+during execution. Host observations such as `data_ptr()` protect the
+observed storage (including views) from merging.
 These conditions matter because [FX dead-code removal](https://docs.pytorch.org/docs/2.16/fx.html#torch.fx.Graph.eliminate_dead_code)
 relies on supplied effect knowledge.
 

@@ -118,6 +118,8 @@ def _module(module: nn.Module, first: int | None) -> tuple[Effect, int | None]:
                 return Effect.RANDOM, None
         if getattr(module, "inplace", False):
             return Effect.WRITE, first
+        if kind in (nn.Embedding, nn.EmbeddingBag):
+            return (Effect.STATE if module.max_norm is not None else Effect.PURE), None
         if isinstance(module, nn.modules.batchnorm._BatchNorm):
             if module.training and module.track_running_stats:
                 return Effect.STATE, None
@@ -214,6 +216,15 @@ def _call(
     else:
         return Effect.OPAQUE, None
 
+    if target in (nn.functional.embedding, nn.functional.embedding_bag):
+        weight = _argument(node, "weight", 1, None)
+        if _argument(node, "max_norm", 3, None) is None:
+            return Effect.PURE, None
+        if isinstance(weight, fx.Node):
+            destinations.append(ids[weight])
+            return Effect.STATE, None
+        return Effect.OPAQUE, None
+
     out: Any = node.kwargs.get("out")
     if out is not None:
         return _writes([out], ids, destinations)
@@ -265,6 +276,15 @@ def capture_fx(gm: fx.GraphModule) -> Region:
     instructions: list[Instruction] = []
     outputs: list[int] = []
     storage_ids: dict[Any, int] = {}
+
+    def storage_of(tensor: torch.Tensor) -> int:
+        try:
+            key = tensor.untyped_storage()
+        except (RuntimeError, NotImplementedError):
+            # Sparse/wrapper tensors can be storage-less; preserve object ties.
+            key = id(tensor)
+        return storage_ids.setdefault(key, len(storage_ids))
+
     for node, index in ids.items():
         inputs: list[int] = []
 
@@ -282,10 +302,23 @@ def capture_fx(gm: fx.GraphModule) -> Region:
         alias: int | None = None
         effect: Effect = Effect.PURE
         destinations: list[int] = []
+        reads: list[int] = []
+        writes: list[int] = []
         if node.op == "output":
             outputs.extend(inputs)
         elif node.op == "call_module":
-            effect, alias = _module(gm.get_submodule(str(node.target)), first)
+            module = gm.get_submodule(str(node.target))
+            effect, alias = _module(module, first)
+            # Parameters are not positional tensor arguments. Their storage
+            # tokens can nevertheless coincide with explicit get_attr values.
+            reads = [storage_of(t) for t in (*module.parameters(), *module.buffers())]
+            if effect == Effect.OPAQUE:
+                writes = reads
+            elif effect == Effect.STATE:
+                if isinstance(module, nn.modules.batchnorm._BatchNorm):
+                    writes = [storage_of(t) for t in module.buffers()]
+                else:
+                    writes = [storage_of(module.weight)]
         elif node.op in ("call_function", "call_method"):
             effect, alias = _call(node, ids, first, destinations)
 
@@ -301,11 +334,7 @@ def capture_fx(gm: fx.GraphModule) -> Region:
         dtype: str = str(getattr(metadata, "dtype", "")).removeprefix("torch.")
         storage: int | None = None
         if node.op in ("placeholder", "get_attr") and isinstance(value, torch.Tensor):
-            try:
-                storage = storage_ids.setdefault(value.untyped_storage(), index)
-            except (RuntimeError, NotImplementedError):
-                # Sparse/wrapper tensors can be storage-less; preserve object ties.
-                storage = storage_ids.setdefault(id(value), index)
+            storage = storage_of(value)
         target: str = (
             node.target
             if isinstance(node.target, str)
@@ -324,6 +353,8 @@ def capture_fx(gm: fx.GraphModule) -> Region:
                 shape,
                 dtype,
                 destinations,
+                reads,
+                writes,
             )
         )
     return Region(instructions, outputs)

@@ -193,6 +193,70 @@ def test_frozen_heads_remain_frozen_after_packing() -> None:
     assert [out.requires_grad for out in graph(x)] == [False, False, True]
 
 
+@pytest.mark.parametrize("mode", ["exact", "algebraic", "numerical"])
+@pytest.mark.parametrize("functional", [False, True])
+def test_embedding_read_survives_later_renorm(mode: str, functional: bool) -> None:
+    class Snapshot(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding.from_pretrained(torch.tensor([[3., 4.], [0., 0.]]), max_norm=1.)
+
+        def forward(self, i):
+            saved = self.emb.weight + 0
+            if functional:
+                nn.functional.embedding(i, self.emb.weight, max_norm=1.)
+            else:
+                self.emb(i)
+            return saved.sum()
+
+    graph, _ = optimize_fx_module(Snapshot(), torch.tensor([1]), semantics=mode)
+    assert [graph(torch.tensor([0])).item() for _ in range(2)] == pytest.approx([7., 1.4])
+
+
+@pytest.mark.parametrize("mutable", [False, True])
+def test_static_pack_requires_immutable_implicit_state(mutable: bool) -> None:
+    class Tied(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding.from_pretrained(
+                torch.tensor([[3., 4.], [0., 0.]]), freeze=False, max_norm=1. if mutable else None
+            )
+            self.a = nn.Linear(2, 2, bias=False)
+            self.b = nn.Linear(2, 2, bias=False)
+            self.a.weight = self.emb.weight
+
+        def forward(self, i, x):
+            self.emb(i)
+            return self.a(x).sum() + self.b(x).sum()
+
+    model = Tied()
+    x = torch.ones(1, 2)
+    graph, stats = optimize_fx_module(model, (torch.tensor([1]), x))
+    assert stats["fused_shared_input_linear_groups"] == (0 if mutable else 1)
+    for _ in range(2):
+        torch.testing.assert_close(graph(torch.tensor([0]), x), model(torch.tensor([0]), x))
+
+
+def test_folding_cannot_freeze_mutable_weights() -> None:
+    class Tied(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.emb = nn.Embedding.from_pretrained(torch.tensor([[3., 4.], [0., 0.]]), max_norm=1.)
+            self.projection = nn.Linear(2, 2, bias=False)
+            self.projection.weight = self.emb.weight
+            self.norm = nn.BatchNorm1d(2)
+
+        def forward(self, i, x):
+            self.emb(i)
+            return self.norm(self.projection(x))
+
+    model = Tied().eval()
+    x = torch.ones(1, 2)
+    graph, stats = optimize_fx_module(model, (torch.tensor([1]), x))
+    assert stats["eval_bn_folded"] == 0
+    torch.testing.assert_close(graph(torch.tensor([0]), x), model(torch.tensor([0]), x))
+
+
 @pytest.mark.parametrize("with_buffer", [False, True])
 def test_fx_probe_does_not_renormalize_parameters_before_first_call(with_buffer: bool) -> None:
     class Renorm(nn.Module):

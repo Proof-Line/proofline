@@ -63,6 +63,23 @@ main() {
     assert(state.at(3).version == 0 && state.at(1).observable && state.at(2).observable);
     assert((state.at(4).input_versions == std::vector<std::size_t>{0, 1, 1, 0}));
 
+    const Region implicit(
+        {{.id = 0, .name = "early", .state_reads = {42}},
+         {.id = 1, .name = "change", .effect = Effect::State, .state_writes = {42}},
+         {.id = 2, .name = "tied", .storage = 42},
+         {.id = 3, .name = "again", .effect = Effect::State, .writes = {2}, .state_writes = {42}},
+         {.id = 4, .name = "late", .inputs = {2}, .state_reads = {42, 13}},
+         {.id = 5, .name = "fixed", .state_reads = {13}}},
+        {4}
+    );
+    assert(implicit.at(0).reads_mutable_state && implicit.at(0).state_versions[0] == 0);
+    assert(implicit.at(2).observable && implicit.at(2).version == 1);
+    assert(implicit.at(2).uses == 2 && implicit.at(3).inputs.empty());
+    assert((implicit.at(2).users == std::vector<Id>{3, 4}));
+    assert(implicit.at(4).input_versions[0] == 2);
+    assert((implicit.at(4).state_versions == std::vector<std::size_t>{2, 0}));
+    assert(!implicit.at(5).reads_mutable_state);
+
     for (const std::vector<Instruction>& invalid : std::vector<std::vector<Instruction>>{
              {{0, "x", {}}, {0, "y", {0}}},
              {{0, "x", {1}}, {1, "y", {}}},

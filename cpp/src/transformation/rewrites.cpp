@@ -134,10 +134,14 @@ private:
     fold_pairs() {
         for (const Operation& op : region_.operations()) {
             Value& norm = at(op.id);
-            if (norm.traits.kind != Kind::BatchNorm || op.barrier || op.inputs.size() != 1)
+            if (norm.traits.kind != Kind::BatchNorm
+                || op.barrier
+                || op.reads_mutable_state
+                || op.inputs.size() != 1)
                 continue;
             Value& affine = at(op.inputs.front());
             if (affine.op.barrier
+                || affine.op.reads_mutable_state
                 || affine.op.uses != 1
                 || affine.escapes
                 || affine.epoch != norm.epoch
@@ -328,6 +332,7 @@ private:
             const Value& v = at(op.id);
             if (v.consumed
                 || op.barrier
+                || op.reads_mutable_state
                 || v.traits.kind != Kind::Linear
                 || v.inputs.size() != 1
                 || protected_.contains(op.storage))

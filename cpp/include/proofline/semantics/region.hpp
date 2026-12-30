@@ -32,6 +32,10 @@ struct Instruction {
     // Additional destinations for a multi-buffer mutation. No tuple
     // result should be treated as an alias of its first element.
     std::vector<Id> writes;
+    // Implicit module state uses external storage tokens, not value IDs.
+    // A parameter can be used before its first explicit get_attr.
+    std::vector<Id> state_reads;
+    std::vector<Id> state_writes;
 };
 
 struct Operation {
@@ -52,6 +56,8 @@ struct Operation {
     // Version at read time can differ from the defining op after a write
     // through an alias. Values and versions are aligned with input occurrences.
     std::vector<std::size_t> input_versions;
+    std::vector<std::size_t> state_versions;
+    bool reads_mutable_state{};
 };
 
 // An immutable, host-independent snapshot. Operation order is the supplied

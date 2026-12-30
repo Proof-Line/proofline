@@ -12,6 +12,7 @@ namespace {
 struct AliasSet {
     std::size_t version{};
     bool observable{};
+    bool opaque_access{};
 };
 
 } // namespace
@@ -57,12 +58,12 @@ Region::Region(
         op.shape = std::move(instruction.shape);
         op.dtype = std::move(instruction.dtype);
         op.parents.reserve(op.inputs.size());
-        op.input_versions.reserve(op.inputs.size());
         for (const Id input : op.inputs) {
             const std::size_t producer = preceding(input);
             Operation& parent = operations_[producer];
             ++parent.uses;
-            op.input_versions.push_back(sets[roots[producer]].version);
+            if (op.effect == Effect::Opaque)
+                sets[roots[producer]].opaque_access = true;
             if (parent.users.empty() || parent.users.back() != id) {
                 parent.users.push_back(id);
                 op.parents.push_back(input);
@@ -82,32 +83,60 @@ Region::Region(
         }
 
         roots[position] = root;
-        AliasSet& state = sets[root];
-        if (op.effect == Effect::Write)
-            ++state.version;
-        if (!instruction.writes.empty()) {
-            if (op.effect != Effect::Write && op.effect != Effect::State)
-                throw std::invalid_argument("write destinations require a write or state effect");
-            // A stateful operation such as embedding renormalization writes
-            // its table and produces a fresh result. Only the table changes
-            // version. An in-place operation also writes its result storage.
-            std::unordered_set<std::size_t> written;
-            if (op.effect == Effect::Write)
-                written.insert(root);
-            for (const Id target : instruction.writes) {
-                const std::size_t alias = roots[preceding(target)];
-                if (written.insert(alias).second) {
-                    ++sets[alias].version;
-                    sets[alias].observable = true;
-                }
+        op.storage = root == position ? id : operations_[root].id;
+        for (const Id target : instruction.writes) {
+            // Keep a write-only destination live without changing the
+            // ordered data operands or the corresponding input_versions.
+            Operation& parent = operations_[preceding(target)];
+            if (parent.users.empty() || parent.users.back() != id) {
+                parent.users.push_back(id);
+                op.parents.push_back(target);
+                ++parent.uses;
             }
         }
-        state.observable |= op.barrier;
-        op.version = state.version;
-        op.storage = root == position ? id : operations_[root].id;
         if (!index_.emplace(id, position).second)
             throw std::invalid_argument("duplicate operation id " + std::to_string(id));
         operations_.push_back(std::move(op));
+    }
+
+    // Resolve all explicit aliases before replaying state. A module can write
+    // its table before the graph ever names it as a data operand.
+    const auto slot = [&](Id key) {
+        const auto [it, inserted] = external.try_emplace(key, sets.size());
+        if (inserted)
+            sets.emplace_back();
+        return it->second;
+    };
+    for (std::size_t i = 0; i < n; ++i) {
+        Operation& op = operations_[i];
+        const Instruction& instruction = instructions[i];
+        op.input_versions.reserve(op.inputs.size());
+        for (const Id input : op.inputs)
+            op.input_versions.push_back(sets[roots[index_.at(input)]].version);
+        for (const Id key : instruction.state_reads) {
+            const auto index = slot(key);
+            op.state_versions.push_back(sets[index].version);
+        }
+        if (!instruction.writes.empty() || !instruction.state_writes.empty()) {
+            if (op.effect != Effect::Write
+                && op.effect != Effect::State
+                && op.effect != Effect::Opaque)
+                throw std::invalid_argument("write destinations require a write or state effect");
+            std::unordered_set<std::size_t> written;
+            if (op.effect == Effect::Write)
+                written.insert(roots[i]);
+            for (const Id target : instruction.writes)
+                written.insert(roots[index_.at(target)]);
+            for (const Id key : instruction.state_writes)
+                written.insert(slot(key));
+            for (const auto index : written) {
+                ++sets[index].version;
+                sets[index].observable = true;
+            }
+        } else if (op.effect == Effect::Write)
+            ++sets[roots[i]].version;
+        sets[roots[i]].observable |= op.barrier;
+        op.version = sets[roots[i]].version;
     }
 
     for (const Id output : outputs_) {
@@ -116,8 +145,13 @@ Region::Region(
             throw std::invalid_argument("missing output value " + std::to_string(output));
         sets[roots[found->second]].observable = true;
     }
-    for (std::size_t i = 0; i < n; ++i)
+    for (std::size_t i = 0; i < n; ++i) {
         operations_[i].observable = sets[roots[i]].observable;
+        for (const Id key : instructions[i].state_reads) {
+            const AliasSet& state = sets[external.at(key)];
+            operations_[i].reads_mutable_state |= state.version != 0 || state.opaque_access;
+        }
+    }
 }
 
 const Operation&
