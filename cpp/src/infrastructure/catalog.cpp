@@ -23,6 +23,7 @@ struct Preset {
 
     Fields channels;
     Fields measurements;
+    Fields overrides;
 
     [[nodiscard]] Device
     device() const {
@@ -53,10 +54,14 @@ struct Preset {
         hardware::Channels rates;
         for (const auto& [name, value] : channels)
             rates.emplace(name, value);
+        decltype(Device::overrides) format_rates;
+        format_rates.reserve(overrides.size());
+        for (const auto& [name, value] : overrides)
+            format_rates.emplace_back(name, value);
         return infrastructure::read_device(
             "catalog:" + std::string(key),
             std::move(rates),
-            {},
+            std::move(format_rates),
             number,
             optional,
             text

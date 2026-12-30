@@ -23,6 +23,14 @@ main() {
         assert(idle == target && idle.revision() == target.revision());
     }
 
+    const ResourceProfile& dv2 = builtin_target("rtx5090dv2");
+    const ResourceProfile& measured_dv2 = builtin_target("rtx5090dv2_measured");
+    assert(dv2.peak_flops("fp16") == dv2.peak_flops("bf16"));
+    assert(measured_dv2.peak_flops("bf16") == 226.30e12);
+    assert(measured_dv2.peak_flops("fp16") == 213.77e12);
+    assert(measured_dv2.peak_flops("mxfp8") == 554.51e12);
+    assert(measured_dv2.peak_flops("fp8") == dv2.peak_flops("fp8"));
+
     const ConstraintIR hopper = builtin_constraints("h100");
     const ConstraintIR pin = hopper;
     assert(&pin.profile() == &hopper.profile());
