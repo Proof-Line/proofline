@@ -301,7 +301,7 @@ def emit_bound_ladder_cert(
         "uncond": rat_pair(ladder.t_uncond),
         "alg": rat_pair(ladder.t_alg),
         "sched": rat_pair(ladder.t_sched),
-        "measured": rat_pair(ladder.t_meas),
+        "measured": rat_pair(ladder.at_tier(BoundTier.MEASURED)),
     }
     witness = {
         "alg_tax": rat_pair(gaps["algorithmic_tax"]),

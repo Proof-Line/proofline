@@ -709,12 +709,10 @@ def prove_cluster_training_z3(
     t_uncond_ms = max(Fraction(1, 10**6), min(t_step_floor_ms, max(t_comp_ms, t_hbm_ms)))
     t_alg_ms = max(t_uncond_ms, min(max(t_uncond_ms, t_step_floor_ms), t_pp_exact_ms))
     t_sched_ms = max(t_alg_ms, t_step_floor_ms)
-    t_meas_ms = max(t_sched_ms, t_rep_ms)
     ladder = BoundLadder(
         t_uncond=t_uncond_ms,
         t_alg=t_alg_ms,
         t_sched=t_sched_ms,
-        t_meas=t_meas_ms,
         unit="ms",
         label=f"cluster_{report.get('model', 'model')}_{report.get('device', 'gpu')}",
     )
@@ -723,7 +721,7 @@ def prove_cluster_training_z3(
     multi_obj = MultiObjCert(
         name=f"{report.get('model', 'model')}@{report.get('device', 'gpu')}_x{report.get('world_size', 1)}",
         tier=BoundTier.SCHEDULE_CLASS,
-        latency=IntervalCert(BoundTier.SCHEDULE_CLASS, t_step_floor_ms, t_meas_ms, "step_ms"),
+        latency=IntervalCert(BoundTier.SCHEDULE_CLASS, t_step_floor_ms, max(t_sched_ms, t_rep_ms), "step_ms"),
         cost_per_1m_tok=IntervalCert(BoundTier.SCHEDULE_CLASS, cost_1m_l, cost_1m_u, "usd_per_1m_tok"),
         vram=IntervalCert(BoundTier.SCHEDULE_CLASS, vram_prim_gib, max(vram_prim_gib, to_fraction(max(0.0, float(report.get("vram_per_gpu_GiB", 0.0))))), "vram_gib"),
     )
@@ -743,7 +741,7 @@ def prove_cluster_training_z3(
         "wall_vector_8": wall8.to_dict(),
         "farkas_sensitivity": farkas.to_dict(),
         "bound_ladder": ladder.to_dict(),
-        "multi_obj_cert": multi_obj.to_dict(),
+        "multi_obj_cert": {**multi_obj.to_dict(), "scope": "model_only", "upper_source": "report_estimate_or_floor"},
         "proven_physical_floor": bool(farkas.proven),
         "checked_targets": {
             "min_goodput_mfu_pct": min_goodput_mfu_pct,
