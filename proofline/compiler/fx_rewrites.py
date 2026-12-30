@@ -7,6 +7,7 @@ import random
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from types import GetSetDescriptorType
 from typing import Any, NoReturn, TypeVar
 
 import torch
@@ -374,6 +375,16 @@ def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[_ModuleState
 
 
 class _ValueProxy(fx.Proxy):
+    def __getattr__(self, name: str) -> Any:
+        if name == "_version":
+            # Cloning state is itself a write; the counter isn't portable.
+            raise fx.proxy.TraceError("Cannot preserve tensor._version during FX capture")
+        # FX normally delays getattr until the result is used, in case it
+        # becomes a method call. A property read cannot move past a write.
+        if isinstance(getattr(torch.Tensor, name, None), (property, GetSetDescriptorType)):
+            return self.tracer.create_proxy("call_function", getattr, (self, name), {})
+        return super().__getattr__(name)
+
     def __setattr__(self, name: str, value: Any) -> None:
         # Assigning to e.g. weight.data modifies the proxy, not the tensor;
         # FX does not generate a runtime assignment.
@@ -418,14 +429,14 @@ _FACTORIES = _RANDOM_FUNCTIONS | {
 class _TraceFactories(TorchFunctionMode):
     """Fresh allocations and draws must run on each call, even with no Proxy operands."""
 
-    def __init__(self, tracer: fx.Tracer, state: dict[int, str]) -> None:
+    def __init__(self, tracer: fx.Tracer, effects: _ConcreteEffects) -> None:
         super().__init__()
         self.tracer = tracer
-        self.state = state
+        self.effects = effects
 
     def __torch_function__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         kw = kwargs or {}
-        if args and id(args[0]) in self.state and getattr(func, "__name__", "") in {
+        if args and id(args[0]) in self.effects.state and getattr(func, "__name__", "") in {
             "__set__", "__delete__", "requires_grad_",
         }:
             raise fx.proxy.TraceError("Cannot change concrete tensor attributes during FX capture")
@@ -433,6 +444,10 @@ class _TraceFactories(TorchFunctionMode):
             if kw.get("generator") is not None:
                 raise fx.proxy.TraceError("Cannot capture a private random generator")
             return self.tracer.create_proxy("call_function", func, args, kw)
+        # Metadata queries such as size() may never reach ATen. Mixed
+        # symbolic operations, on the other hand, will be recorded by FX.
+        if not any(issubclass(t, fx.Proxy) for t in types):
+            self.effects.check_state(func, args, kw)
         return func(*args, **kw)
 
 
@@ -446,12 +461,18 @@ class _ConcreteEffects(TorchDispatchMode):
     def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         if overload_effects(func).seeded:
             raise fx.proxy.TraceError(f"Cannot execute a concrete random operation during FX capture: {func}")
+        self.check_state(func, args, kwargs)
+        return func(*args, **(kwargs or {}))
+
+    def check_state(self, func: Any, args: tuple, kwargs: Any) -> None:
         # Iterating buffers()/parameters() bypasses FX attribute proxies.
         # Even a concrete *read* can freeze a value that changes next call.
         for tensor in _iter_tensors((args, kwargs)):
             if (name := self.state.get(id(tensor))) is not None:
-                raise fx.proxy.TraceError(f"Concrete access to {name} during FX capture: {func}")
-        return func(*args, **(kwargs or {}))
+                reader = getattr(func, "__name__", type(func).__name__)
+                if reader == "__get__":
+                    reader = getattr(func.__self__, "__name__", reader)
+                raise fx.proxy.TraceError(f"Concrete access to {name} during FX capture: {reader}")
 
 
 class _BufferTracer(fx.Tracer):
@@ -469,7 +490,7 @@ class _BufferTracer(fx.Tracer):
         try:
             with _fixed_bindings(root, self) as state:
                 effects = _ConcreteEffects(state)
-                with _TraceFactories(self, effects.state), effects:
+                with _TraceFactories(self, effects), effects:
                     graph = super().trace(root, concrete_args)
         finally:
             # Generator resets and Python random calls bypass tensor dispatch.

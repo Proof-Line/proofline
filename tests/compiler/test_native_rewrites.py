@@ -813,6 +813,91 @@ def test_buffer_shape_specialization_rejects_self_resizing_state() -> None:
     assert model.count.shape == (2,) and not model.count.any()
 
 
+@pytest.mark.parametrize("query", ["registry", "size", "len", "stride", "numel", "version", "proxy_version"])
+def test_raw_tensor_metadata_cannot_bypass_fx_state_tracking(query: str) -> None:
+    class Raw(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cell", torch.zeros(2, 3))
+            self.alias = [self.cell]
+
+        def forward(self, x):
+            t = self.alias[0]
+            if query == "registry":
+                value = self._buffers["cell"].shape[0]
+            elif query == "size":
+                value = next(self.buffers()).size(0)
+            elif query == "len":
+                value = len(t)
+            elif query == "stride":
+                value = t.stride(0)
+            elif query == "numel":
+                value = torch.numel(input=t)
+            elif query == "version":
+                value = t._version
+            else:
+                value = self.cell._version
+            if query == "numel":
+                self.cell.resize_(1)
+            else:
+                self.cell.zero_().transpose_(0, 1)
+            return x + value
+
+    x = torch.zeros(1)
+    eager = Raw()
+    assert len({eager(x).item() for _ in range(3)}) > 1
+    model = Raw()
+    with pytest.raises(fx.proxy.TraceError, match="FX capture"):
+        optimize_fx_module(model, x)
+    assert model.cell is model.alias[0] and model.cell.shape == (2, 3) and model.cell._version == 0
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+@pytest.mark.parametrize("attr", ["shape", "ndim"])
+def test_deferred_tensor_metadata_is_read_before_alias_write(semantics: str, attr: str) -> None:
+    class Observe(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cell", torch.zeros(2, 3))
+
+        def forward(self, x):
+            t = self.cell.zero_()
+            if attr == "shape":
+                before = t.shape
+                self.cell.transpose_(0, 1)
+                return x + before[0]
+            before = t.ndim
+            t.unsqueeze_(0)
+            return x + before
+
+    x = torch.zeros(1)
+    first, _ = optimize_fx_module(Observe(), x, semantics=semantics)
+    saved = BytesIO()
+    torch.save(first, saved)
+    saved.seek(0)
+    for gm in (first, torch.load(saved, weights_only=False)):
+        eager = Observe()
+        for _ in range(3):
+            torch.testing.assert_close(gm(x), eager(x))
+            torch.testing.assert_close(gm.cell, eager.cell, check_stride=True)
+
+
+def test_concrete_tensor_operand_of_symbolic_add_is_not_a_metadata_read() -> None:
+    class Add(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.offset = torch.ones(1)
+
+        def forward(self, x):
+            return torch.add(self.offset, x)
+
+    x = torch.zeros(1)
+    graph, _ = optimize_fx_module(Add(), x)
+    assert graph(x).item() == 1
+    graph.offset.add_(1)
+    assert graph(x).item() == 2
+
+
 class _ShapeChain(nn.Module):
     def __init__(self, how: str):
         super().__init__()

@@ -170,7 +170,11 @@ even if the first output matches or numerical verification is disabled.
 Capture does not silently turn a replacement into a copy. Access parameters and buffers
 through their module attributes, not by computing on concrete tensors
 obtained from registry iteration. Capture rejects these untraced tensor
-operations and direct assignments to tensor properties such as `.data`.
+operations, including concrete metadata reads through aliases. Symbolic
+property reads such as `shape` on intermediate tensors happen before later
+writes, not when the property is first used. Tensor `_version` counters
+are not portable across copies; reading them, or assigning to properties
+such as `.data`, is unsupported.
 
 A temporary tensor must not become a persistent buffer. The tracer records
 common factories such as `torch.zeros`, `torch.ones`, `torch.full`,
