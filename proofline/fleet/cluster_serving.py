@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import cluster_serving as serving
@@ -149,6 +152,56 @@ class ServingStudy:
     policy: profiles.Serving
 
 
+def _revision(scope: str, payload: object) -> str:
+    data = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return f"{scope}-v1:" + hashlib.sha256(data.encode()).hexdigest()
+
+
+def _histogram(
+    buckets: list[tuple[float, float, float]],
+) -> tuple[tuple[float, float, float], ...]:
+    if not buckets:
+        return ()
+    scale = max(w for w, _, _ in buckets)
+    grouped: dict[tuple[float, float], list[float]] = {}
+    for w, p, g in buckets:
+        grouped.setdefault((p, g), []).append(w / scale)
+    total = math.fsum(w / scale for w, _, _ in buckets)
+    rows = tuple((math.fsum(v) / total, p, g) for (p, g), v in sorted(grouped.items()))
+    if any(w == 0 for w, _, _ in rows):
+        raise ValueError("request_mix weight range loses a positive probability")
+    return rows
+
+
+def _kv_profile(demand: Demand, per_token: float) -> dict[str, Any]:
+    buckets = [
+        {
+            "prompt_len": int(p),
+            "gen_len": int(g),
+            "probability": w,
+            "peak_kv_MiB": (p + g) * per_token / _MIB,
+        }
+        for w, p, g in demand.histogram
+    ]
+    ordered = sorted((row["peak_kv_MiB"], row["probability"]) for row in buckets)
+
+    def quantile(q: float) -> float | None:
+        cumulative = 0.0
+        for size, probability in ordered:
+            cumulative += probability
+            if cumulative >= q:
+                return size
+        return ordered[-1][0] if ordered else None
+
+    return {
+        "request_mix": buckets or None,
+        "max_request_kv_MiB": ordered[-1][0] if ordered else None,
+        "kv_per_req_p95_MiB": quantile(0.95),
+        "kv_per_req_p99_MiB": quantile(0.99),
+        "kv_scope": "full_context_histogram" if buckets else "mean_only",
+    }
+
+
 def _throughput(row: serving.Throughput) -> dict[str, Any]:
     return {
         "meets_p99_slo": row.meets_slo,
@@ -223,7 +276,20 @@ def _placement(
                     "decode_straggler_p99_mult": round(row.straggler, 4),
                 }
             )
+    admission = row.admission
+    if admission is not None:
+        mask = admission.fits
+        result.update(
+            mean_request_fits=admission.mean_fits,
+            max_kv_batch_per_replica=admission.max_batch,
+            prefill_kv_budget_MiB=max(0., admission.prefill_budget) / _MIB,
+            decode_kv_budget_MiB=max(0., admission.decode_budget) / _MIB,
+            request_mix_fits=mask or None,
+            all_requests_fit_individually=all(mask) if mask else None,
+            unservable_request_fraction=admission.unservable_fraction if mask else None,
+        )
     if row.limit:
+        result["meets_p99_slo"] = False
         result["reason"] = row.limit
         return result
     result.update(_throughput(row.throughput))
@@ -356,6 +422,8 @@ def analyze_cluster_inference(
         for idx, bucket in enumerate(request_mix):
             if not isinstance(bucket, Mapping):
                 raise TypeError(f"request_mix[{idx}] must be an object")
+            if set(bucket) - {"prompt_len", "gen_len", "weight"}:
+                raise ValueError(f"request_mix[{idx}] has unknown fields")
             if "prompt_len" not in bucket or "gen_len" not in bucket:
                 raise ValueError(f"request_mix[{idx}] requires prompt_len and gen_len")
             buckets.append(
@@ -379,11 +447,11 @@ def analyze_cluster_inference(
     demand: Demand = Demand(
         prompt=prompt,
         generation=generation,
-        prompt_cv=prompt_len_cv,
-        generation_cv=gen_len_cv,
-        histogram=tuple(buckets),
-        arrival_qps=arrival_qps,
-        arrival_cv=arrival_cv,
+        prompt_cv=0.0 if buckets else float(prompt_len_cv),
+        generation_cv=0.0 if buckets else float(gen_len_cv),
+        histogram=_histogram(buckets),
+        arrival_qps=float(arrival_qps) if arrival_qps is not None else None,
+        arrival_cv=float(arrival_cv),
         ttft_slo_ms=ttft_slo,
         tpot_slo_ms=tpot_slo,
         depth=tuple((norm_depth or {}).items()),
@@ -440,6 +508,7 @@ def analyze_cluster_inference(
         return _sanitize_json(
             {
                 "kind": "cluster_inference",
+                "traffic_revision": _revision("traffic", asdict(demand)),
                 **bound.identity,
                 **(
                     {"fleet_hourly_usd": ws * bound.hourly_usd}
@@ -452,6 +521,9 @@ def analyze_cluster_inference(
                 "world_size": ws,
                 "topology": bound.topology.to_dict(),
                 "workload": {
+                    **_kv_profile(demand, rank.kv_per_token),
+                    "arrival_qps": demand.arrival_qps,
+                    "arrival_cv": demand.arrival_cv,
                     "prompt_len_mean": round(requests.prompts.mean, 1),
                     "prompt_len_cv": round(requests.prompt_cv, 3),
                     "prompt_len_p99": round(requests.prompts.p99, 1),
