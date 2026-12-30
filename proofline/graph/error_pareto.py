@@ -42,6 +42,9 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from proofline._rational import fraction_pair as _frac_pair
+from proofline._rational import z3_rational as _z3_q
+
 
 # ============================================================================
 # Exact Rational & Power-of-Two Helpers
@@ -136,14 +139,6 @@ def _import_z3() -> Any:
             '(`python -m pip install "z3-solver>=4.12"`).'
         ) from exc
     return z3
-
-
-def _z3_q(z3_mod: Any, val: Fraction) -> Any:
-    return z3_mod.Q(val.numerator, val.denominator)
-
-
-def _frac_pair(val: Fraction) -> tuple[int, int]:
-    return (val.numerator, val.denominator)
 
 
 # ============================================================================
