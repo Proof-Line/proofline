@@ -2,6 +2,7 @@
 #include "proofline/semantics/value_kind.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <stdexcept>
 
@@ -367,6 +368,185 @@ check_host_demand() {
     assert(!host_only(program.functions.front().terms.at(2)));
 }
 
+void
+check_shapeless_propagation() {
+    // Wall 3 Regression 5: shape-less dtype/device/layout must propagate through
+    // multi-hop helper chains c(b(a(x))) without stopping early.
+    const Function a{.symbol = "a", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}};
+    const Function b{.symbol = "b", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}};
+    const Function c{.symbol = "c", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}};
+    const Function root{
+        .symbol = "main",
+        .parameters = {"x"},
+        .terms =
+            {arg(0, "x"),
+             {.id = 1, .op = "call", .inputs = {0}, .target = "a"},
+             {.id = 2, .op = "call", .inputs = {1}, .target = "b"},
+             {.id = 3, .op = "call", .inputs = {2}, .target = "c"}},
+        .outputs = {3}
+    };
+    const ValueType input{std::nullopt, "fp16", "cuda:2", "contiguous"};
+    const auto linked = link_program({{}, {a, b, c, root}}, {"main", {{"x", input}}});
+    const auto& out_type = linked.functions.back().facts.at(3).type;
+    assert(!out_type.shape);
+    assert(out_type.dtype == "fp16");
+    assert(out_type.device == "cuda:2");
+    assert(out_type.layout == "contiguous");
+}
+
+void
+check_no_conflict_resurrection() {
+    // Wall 3 Regression 6: conflicting callers (fp16@cuda:2, bf16@cuda:0, fp32@cpu)
+    // and delayed helper return (wrap(x) vs y) MUST NEVER resurrect fp32@cpu.
+    const Function wrap{
+        .symbol = "wrap", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}
+    };
+    const Function helper{
+        .symbol = "helper", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}
+    };
+    // Case A: 3 direct callers with shape=nullopt (previously resurrected fp32@cpu!).
+    {
+        const Function root{
+            .symbol = "main",
+            .parameters = {"a", "b", "c"},
+            .terms =
+                {arg(0, "a"),
+                 arg(1, "b"),
+                 arg(2, "c"),
+                 {.id = 3, .op = "call", .inputs = {0}, .target = "helper"},
+                 {.id = 4, .op = "call", .inputs = {1}, .target = "helper"},
+                 {.id = 5, .op = "call", .inputs = {2}, .target = "helper"}},
+            .outputs = {5}
+        };
+        const auto linked = link_program(
+            {{}, {helper, root}},
+            {"main",
+             {{"a", {std::nullopt, "fp16", "cuda:2"}},
+              {"b", {std::nullopt, "bf16", "cuda:0"}},
+              {"c", {std::nullopt, "fp32", "cpu"}}}}
+        );
+        const auto& formal = linked.functions.front().inputs.at("x");
+        assert(formal.dtype.empty() && formal.device.empty());
+    }
+    // Case B: delayed wrap(fp16@cuda:2) + direct fp32@cpu.
+    {
+        const Function root{
+            .symbol = "main",
+            .parameters = {"a", "b"},
+            .terms =
+                {arg(0, "a"),
+                 arg(1, "b"),
+                 {.id = 2, .op = "call", .inputs = {0}, .target = "wrap"},
+                 {.id = 3, .op = "call", .inputs = {2}, .target = "helper"},
+                 {.id = 4, .op = "call", .inputs = {1}, .target = "helper"}},
+            .outputs = {3}
+        };
+        const auto linked = link_program(
+            {{}, {wrap, helper, root}},
+            {"main",
+             {{"a", {std::nullopt, "fp16", "cuda:2"}}, {"b", {std::nullopt, "fp32", "cpu"}}}}
+        );
+        const auto it = std::ranges::find(linked.functions, "helper", &FunctionFacts::symbol);
+        assert(it != linked.functions.end());
+        assert(it->inputs.at("x").dtype.empty());
+        assert(it->inputs.at("x").device.empty());
+    }
+    // Case C: same backend different ordinals cuda:2 + cuda:0 -> "cuda".
+    {
+        const Function root{
+            .symbol = "main",
+            .parameters = {"a", "b"},
+            .terms =
+                {arg(0, "a"),
+                 arg(1, "b"),
+                 {.id = 2, .op = "call", .inputs = {0}, .target = "helper"},
+                 {.id = 3, .op = "call", .inputs = {1}, .target = "helper"}},
+            .outputs = {2}
+        };
+        const auto linked = link_program(
+            {{}, {helper, root}},
+            {"main",
+             {{"a", {std::nullopt, "fp16", "cuda:2"}}, {"b", {std::nullopt, "fp16", "cuda:0"}}}}
+        );
+        const auto& formal = linked.functions.front().inputs.at("x");
+        assert(formal.dtype == "fp16" && formal.device == "cuda");
+    }
+}
+
+void
+check_permutation_invariance() {
+    // Wall 3 Regression 7: Exhaustive 4! = 24 call-order permutations must produce
+    // bitwise identical joined formal types across shape, dtype, device, and layout.
+    const Function helper{
+        .symbol = "helper", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}
+    };
+    const std::array<std::pair<std::string, ValueType>, 4> args{{
+        {"p0", {Shape{"4", "8"}, "fp16", "cuda:2", "contiguous"}},
+        {"p1", {Shape{"16", "8"}, "fp16", "cuda:0", "strided"}},
+        {"p2", {Shape{"4", "8"}, "bf16", "cpu", "channels_last"}},
+        {"p3", {std::nullopt, "fp32", "cuda:2", ""}},
+    }};
+    std::array<std::size_t, 4> perm{0, 1, 2, 3};
+    std::optional<ValueType> baseline;
+    do {
+        Function root{.symbol = "main", .parameters = {"p0", "p1", "p2", "p3"}};
+        for (std::size_t k = 0; k < 4; ++k)
+            root.terms.push_back(arg(static_cast<Id>(k), args[k].first));
+        for (std::size_t k = 0; k < 4; ++k)
+            root.terms.push_back(
+                {.id = static_cast<Id>(4 + k),
+                 .op = "call",
+                 .inputs = {static_cast<Id>(perm[k])},
+                 .target = "helper"}
+            );
+        root.outputs = {7};
+        InputTypes bindings;
+        for (const auto& [name, vt] : args)
+            bindings.emplace(name, vt);
+        const auto linked = link_program({{}, {helper, root}}, {"main", bindings});
+        const auto& joined = linked.functions.front().inputs.at("x");
+        if (!baseline)
+            baseline = joined;
+        else
+            assert(joined == *baseline);
+        assert(!joined.shape && joined.dtype.empty() && joined.device.empty()
+               && joined.layout == "strided");
+    } while (std::next_permutation(perm.begin(), perm.end()));
+
+    // Also verify 3! = 6 permutations for same-rank mixed-axis + same-backend + view layout.
+    const std::array<std::pair<std::string, ValueType>, 3> ranked{{
+        {"q0", {Shape{"4", "16"}, "fp16", "cuda:0", "contiguous"}},
+        {"q1", {Shape{"12", "16"}, "fp16", "cuda:2", "channels_last"}},
+        {"q2", {Shape{"4", "16"}, "fp16", "cuda:0", ""}},
+    }};
+    std::array<std::size_t, 3> p3{0, 1, 2};
+    std::optional<ValueType> base3;
+    do {
+        Function root{.symbol = "main", .parameters = {"q0", "q1", "q2"}};
+        for (std::size_t k = 0; k < 3; ++k)
+            root.terms.push_back(arg(static_cast<Id>(k), ranked[k].first));
+        for (std::size_t k = 0; k < 3; ++k)
+            root.terms.push_back(
+                {.id = static_cast<Id>(3 + k),
+                 .op = "call",
+                 .inputs = {static_cast<Id>(p3[k])},
+                 .target = "helper"}
+            );
+        root.outputs = {5};
+        InputTypes bindings;
+        for (const auto& [name, vt] : ranked)
+            bindings.emplace(name, vt);
+        const auto linked = link_program({{}, {helper, root}}, {"main", bindings});
+        const auto& joined = linked.functions.front().inputs.at("x");
+        if (!base3)
+            base3 = joined;
+        else
+            assert(joined == *base3);
+        assert(joined.shape == Shape({"x_axis0", "16"}));
+        assert(joined.dtype == "fp16" && joined.device == "cuda" && joined.layout == "strided");
+    } while (std::next_permutation(p3.begin(), p3.end()));
+}
+
 } // namespace
 
 int
@@ -381,6 +561,9 @@ main() {
     check_host_demand();
     check_sequential_slots();
     check_container_axes();
+    check_shapeless_propagation();
+    check_no_conflict_resurrection();
+    check_permutation_invariance();
     auto& calls = program.functions.back().terms;
     std::swap(calls[3], calls[4]);
     check_calls(program);

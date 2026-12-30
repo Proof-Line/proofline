@@ -28,6 +28,7 @@ from fractions import Fraction
 import hashlib
 import hmac
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -57,6 +58,9 @@ SUPPORTED_CLAIM_KINDS: tuple[str, ...] = (
     "queuing_stability",
     "error_budget",
     "schedule_gap",
+    "gemm_hk_floor",
+    "ktier_aligned_floor",
+    "revolve_remat_floor",
 )
 
 RationalLike = int | float | str | Fraction
@@ -670,6 +674,214 @@ def emit_schedule_gap_cert(
     )
 
 
+def _exact_floor_sqrt_rat(value: Fraction, scale: int = 1_000_000_000) -> Fraction:
+    """Return an exact rational `r >= 0` guaranteed to satisfy `r^2 <= value`."""
+    if value <= 0:
+        return Fraction(0)
+    scaled = (value.numerator * scale * scale) // value.denominator
+    return Fraction(math.isqrt(scaled), scale)
+
+
+def emit_gemm_hk_floor_cert(
+    *,
+    m_mem_bytes: RationalLike,
+    work_macs: RationalLike,
+    b_a: RationalLike,
+    b_b: RationalLike,
+    b_c: RationalLike,
+    q_comp_bytes: RationalLike,
+    bandwidth_bps: RationalLike,
+    q_hk_bytes: RationalLike | None = None,
+    q_claim_bytes: RationalLike | None = None,
+    t_claim_s: RationalLike | None = None,
+    subject: str = "",
+) -> ProofCarryingCertificate:
+    """Emit a zero-`sqrt` `gemm_hk_floor` certificate certifying the Lean-4-proved
+    cold-start Loomis-Whitney square-law floor `M * q_hk^2 <= 4 * bA * bB * bC * W^2`."""
+    m_mem = _to_exact_fraction(m_mem_bytes)
+    work = _to_exact_fraction(work_macs)
+    ba = _to_exact_fraction(b_a)
+    bb = _to_exact_fraction(b_b)
+    bc = _to_exact_fraction(b_c)
+    q_comp = _to_exact_fraction(q_comp_bytes)
+    bw = _to_exact_fraction(bandwidth_bps)
+
+    if q_hk_bytes is not None:
+        q_hk = _to_exact_fraction(q_hk_bytes)
+    elif m_mem > 0 and ba > 0 and bb > 0 and bc > 0 and work >= 0:
+        rhs_sq = (Fraction(4) * ba * bb * bc * work * work) / m_mem
+        q_hk = _exact_floor_sqrt_rat(rhs_sq)
+    else:
+        q_hk = Fraction(0)
+
+    q_claim = _to_exact_fraction(q_claim_bytes) if q_claim_bytes is not None else max(q_comp, q_hk)
+    if t_claim_s is not None:
+        t_claim = _to_exact_fraction(t_claim_s)
+    elif bw > 0:
+        t_claim = q_claim / bw
+    else:
+        t_claim = Fraction(0)
+
+    payload = {
+        "m_mem_bytes": rat_pair(m_mem),
+        "work_macs": rat_pair(work),
+        "b_a": rat_pair(ba),
+        "b_b": rat_pair(bb),
+        "b_c": rat_pair(bc),
+        "q_comp_bytes": rat_pair(q_comp),
+        "q_claim_bytes": rat_pair(q_claim),
+        "bandwidth_bps": rat_pair(bw),
+        "t_claim_s": rat_pair(t_claim),
+    }
+    witness = {
+        "q_hk_bytes": rat_pair(q_hk),
+    }
+    return ProofCarryingCertificate.create(
+        claim_kind="gemm_hk_floor",
+        subject=subject or "gemm_hk_floor",
+        payload=payload,
+        witness=witness,
+    )
+
+
+def emit_ktier_aligned_floor_cert(
+    *,
+    q_raw_bytes: RationalLike,
+    line_bytes: RationalLike,
+    bandwidth_bps: RationalLike,
+    k_lines: int | None = None,
+    q_aligned_bytes: RationalLike | None = None,
+    t_claim_s: RationalLike | None = None,
+    subject: str = "",
+) -> ProofCarryingCertificate:
+    """Emit a `ktier_aligned_floor` certificate certifying cache-line-aligned
+    K-tier byte traffic (`KTierHierarchyBounds.lean:line_granularity_sound`)."""
+    q_raw = _to_exact_fraction(q_raw_bytes)
+    line = _to_exact_fraction(line_bytes)
+    bw = _to_exact_fraction(bandwidth_bps)
+
+    if k_lines is None:
+        if q_raw <= 0 or line <= 0:
+            k_val = 0
+        else:
+            ratio = q_raw / line
+            k_val = (ratio.numerator + ratio.denominator - 1) // ratio.denominator
+    else:
+        if not _is_strict_int(k_lines) or k_lines < 0:
+            raise ValueError(f"k_lines must be a non-negative int, got {k_lines!r}")
+        k_val = int(k_lines)
+
+    q_aligned = (
+        _to_exact_fraction(q_aligned_bytes)
+        if q_aligned_bytes is not None
+        else Fraction(k_val) * line
+    )
+    t_claim = (
+        _to_exact_fraction(t_claim_s)
+        if t_claim_s is not None
+        else (q_aligned / bw if bw > 0 else Fraction(0))
+    )
+
+    payload = {
+        "q_raw_bytes": rat_pair(q_raw),
+        "line_bytes": rat_pair(line),
+        "q_aligned_bytes": rat_pair(q_aligned),
+        "bandwidth_bps": rat_pair(bw),
+        "t_claim_s": rat_pair(t_claim),
+    }
+    witness = {
+        "k_lines": k_val,
+    }
+    return ProofCarryingCertificate.create(
+        claim_kind="ktier_aligned_floor",
+        subject=subject or "ktier_aligned_floor",
+        payload=payload,
+        witness=witness,
+    )
+
+
+def emit_revolve_remat_floor_cert(
+    *,
+    layers: int,
+    slots: int,
+    t_fwd_unit_s: RationalLike,
+    rep_count: int | None = None,
+    r_claim: int | None = None,
+    t_claim_s: RationalLike | None = None,
+    subject: str = "",
+) -> ProofCarryingCertificate:
+    """Emit a `revolve_remat_floor` certificate certifying Griewank-Walther
+    binomial rematerialization (`BinomialRematerialization.lean:minRecomp`)."""
+    if not (_is_strict_int(layers) and layers >= 1):
+        raise ValueError(f"layers must be int >= 1, got {layers!r}")
+    if not (_is_strict_int(slots) and slots >= 0):
+        raise ValueError(f"slots must be int >= 0, got {slots!r}")
+    t_fwd = _to_exact_fraction(t_fwd_unit_s)
+
+    if rep_count is None:
+        if layers <= 1:
+            t_val = 0
+        elif slots == 0:
+            raise ValueError("slots must be >= 1 when layers > 1 for finite repetition count")
+        else:
+            t_val = 1
+            while math.comb(slots + t_val, slots) < layers:
+                t_val += 1
+    else:
+        if not (_is_strict_int(rep_count) and rep_count >= 0):
+            raise ValueError(f"rep_count must be int >= 0, got {rep_count!r}")
+        t_val = int(rep_count)
+
+    r_exact = max(0, t_val * layers - math.comb(slots + t_val, slots + 1))
+    r_val = r_exact if r_claim is None else int(r_claim)
+    t_claim = (
+        _to_exact_fraction(t_claim_s)
+        if t_claim_s is not None
+        else Fraction(r_val) * t_fwd
+    )
+
+    payload = {
+        "layers": int(layers),
+        "slots": int(slots),
+        "r_claim": r_val,
+        "t_fwd_unit_s": rat_pair(t_fwd),
+        "t_claim_s": rat_pair(t_claim),
+    }
+    witness = {
+        "rep_count": t_val,
+    }
+    return ProofCarryingCertificate.create(
+        claim_kind="revolve_remat_floor",
+        subject=subject or "revolve_remat_floor",
+        payload=payload,
+        witness=witness,
+    )
+
+
+def certify_analysis_lower_bound(
+    claim_kind: str,
+    *,
+    verify_lean: bool = False,
+    lean_exe: str | Path | None = None,
+    **kwargs: Any,
+) -> tuple[ProofCarryingCertificate, VerificationResult, LeanVerificationResult | None]:
+    """Emit and zero-trust verify a `pcc-v1` lower-bound certificate (with optional live Lean 4 check)."""
+    if claim_kind == "gemm_hk_floor":
+        cert = emit_gemm_hk_floor_cert(**kwargs)
+    elif claim_kind == "ktier_aligned_floor":
+        cert = emit_ktier_aligned_floor_cert(**kwargs)
+    elif claim_kind == "revolve_remat_floor":
+        cert = emit_revolve_remat_floor_cert(**kwargs)
+    else:
+        raise ValueError(
+            f"Unsupported analysis lower-bound claim_kind: {claim_kind!r}; "
+            "expected 'gemm_hk_floor', 'ktier_aligned_floor', or 'revolve_remat_floor'"
+        )
+    py_res = verify_certificate(cert)
+    lean_res = verify_certificate_lean(cert, lean_exe=lean_exe) if verify_lean else None
+    return cert, py_res, lean_res
+
+
 # ============================================================================
 # Zero-Trust Standalone Python Verifier
 # ============================================================================
@@ -1123,6 +1335,148 @@ def _verify_schedule_gap(
             failures.append(f"exact_abs_gap_witness: witness {w_abs} != {ub - lb}")
 
 
+def _verify_gemm_hk_floor(
+    payload: Mapping[str, Any],
+    witness: Mapping[str, Any],
+    passed: list[str],
+    failures: list[str],
+) -> None:
+    m_mem = _parse_exact_rat(payload.get("m_mem_bytes"), "payload.m_mem_bytes", failures)
+    work = _parse_exact_rat(payload.get("work_macs"), "payload.work_macs", failures)
+    ba = _parse_exact_rat(payload.get("b_a"), "payload.b_a", failures)
+    bb = _parse_exact_rat(payload.get("b_b"), "payload.b_b", failures)
+    bc = _parse_exact_rat(payload.get("b_c"), "payload.b_c", failures)
+    q_comp = _parse_exact_rat(payload.get("q_comp_bytes"), "payload.q_comp_bytes", failures)
+    q_hk = _parse_exact_rat(witness.get("q_hk_bytes"), "witness.q_hk_bytes", failures)
+    q_claim = _parse_exact_rat(payload.get("q_claim_bytes"), "payload.q_claim_bytes", failures)
+    bw = _parse_exact_rat(payload.get("bandwidth_bps"), "payload.bandwidth_bps", failures)
+    t_claim = _parse_exact_rat(payload.get("t_claim_s"), "payload.t_claim_s", failures)
+    if None in (m_mem, work, ba, bb, bc, q_comp, q_hk, q_claim, bw, t_claim):
+        return
+    assert (
+        m_mem is not None and work is not None and ba is not None and bb is not None
+        and bc is not None and q_comp is not None and q_hk is not None
+        and q_claim is not None and bw is not None and t_claim is not None
+    )
+    if m_mem > 0 and ba > 0 and bb > 0 and bc > 0 and bw > 0:
+        passed.append("positive_parameters")
+    else:
+        failures.append("positive_parameters: m_mem, b_a, b_b, b_c, bandwidth_bps must be > 0")
+    if work >= 0 and q_comp >= 0 and q_hk >= 0 and q_claim >= 0 and t_claim >= 0:
+        passed.append("nonneg_quantities")
+    else:
+        failures.append("nonneg_quantities: work, q_comp, q_hk, q_claim, t_claim must be >= 0")
+    lhs = m_mem * q_hk * q_hk
+    rhs = Fraction(4) * ba * bb * bc * work * work
+    if lhs <= rhs:
+        passed.append("loomis_whitney_square_law")
+    else:
+        failures.append(f"loomis_whitney_square_law: M*q_hk^2 ({lhs}) > 4*bA*bB*bC*W^2 ({rhs})")
+    if q_claim <= q_comp or q_claim <= q_hk:
+        passed.append("traffic_floor_valid")
+    else:
+        failures.append(f"traffic_floor_valid: q_claim ({q_claim}) > max(q_comp, q_hk)")
+    if t_claim * bw <= q_claim:
+        passed.append("time_floor_valid")
+    else:
+        failures.append(f"time_floor_valid: t_claim * bw ({t_claim * bw}) > q_claim ({q_claim})")
+
+
+def _verify_ktier_aligned_floor(
+    payload: Mapping[str, Any],
+    witness: Mapping[str, Any],
+    passed: list[str],
+    failures: list[str],
+) -> None:
+    q_raw = _parse_exact_rat(payload.get("q_raw_bytes"), "payload.q_raw_bytes", failures)
+    line = _parse_exact_rat(payload.get("line_bytes"), "payload.line_bytes", failures)
+    q_aligned = _parse_exact_rat(payload.get("q_aligned_bytes"), "payload.q_aligned_bytes", failures)
+    bw = _parse_exact_rat(payload.get("bandwidth_bps"), "payload.bandwidth_bps", failures)
+    t_claim = _parse_exact_rat(payload.get("t_claim_s"), "payload.t_claim_s", failures)
+    k_lines = witness.get("k_lines")
+    if not _is_strict_int(k_lines) or k_lines < 0:
+        failures.append(f"witness.k_lines: expected non-negative strict int, got {k_lines!r}")
+        return
+    if None in (q_raw, line, q_aligned, bw, t_claim):
+        return
+    assert (
+        q_raw is not None and line is not None and q_aligned is not None
+        and bw is not None and t_claim is not None
+    )
+    if q_raw >= 0 and line > 0 and bw > 0 and t_claim >= 0:
+        passed.append("valid_domain")
+    else:
+        failures.append("valid_domain: require q_raw >= 0, line > 0, bw > 0, t_claim >= 0")
+    ceil_ok = (q_raw == 0 and k_lines == 0) or (
+        q_raw > 0
+        and k_lines > 0
+        and Fraction(k_lines - 1) * line < q_raw <= Fraction(k_lines) * line
+    )
+    if ceil_ok:
+        passed.append("exact_line_ceiling")
+    else:
+        failures.append(f"exact_line_ceiling: k_lines={k_lines} is not ceil({q_raw}/{line})")
+    if q_aligned == Fraction(k_lines) * line:
+        passed.append("exact_aligned_bytes")
+    else:
+        failures.append(f"exact_aligned_bytes: {q_aligned} != {k_lines} * {line}")
+    if t_claim * bw <= q_aligned:
+        passed.append("time_floor_valid")
+    else:
+        failures.append(f"time_floor_valid: t_claim * bw ({t_claim * bw}) > q_aligned ({q_aligned})")
+
+
+def _verify_revolve_remat_floor(
+    payload: Mapping[str, Any],
+    witness: Mapping[str, Any],
+    passed: list[str],
+    failures: list[str],
+) -> None:
+    layers = payload.get("layers")
+    slots = payload.get("slots")
+    r_claim = payload.get("r_claim")
+    rep_count = witness.get("rep_count")
+    t_fwd = _parse_exact_rat(payload.get("t_fwd_unit_s"), "payload.t_fwd_unit_s", failures)
+    t_claim = _parse_exact_rat(payload.get("t_claim_s"), "payload.t_claim_s", failures)
+    for fname, val in (
+        ("payload.layers", layers),
+        ("payload.slots", slots),
+        ("payload.r_claim", r_claim),
+        ("witness.rep_count", rep_count),
+    ):
+        if not _is_strict_int(val) or val < 0:
+            failures.append(f"{fname}: expected non-negative strict int, got {val!r}")
+    if failures or t_fwd is None or t_claim is None:
+        return
+    assert (
+        isinstance(layers, int) and isinstance(slots, int)
+        and isinstance(r_claim, int) and isinstance(rep_count, int)
+    )
+    if layers >= 1 and t_fwd > 0 and t_claim >= 0:
+        passed.append("valid_domain")
+    else:
+        failures.append("valid_domain: require layers >= 1, t_fwd > 0, t_claim >= 0")
+    shell_ok = (rep_count == 0 and layers <= 1) or (
+        rep_count >= 1
+        and math.comb(slots + rep_count - 1, slots) < layers <= math.comb(slots + rep_count, slots)
+    )
+    if shell_ok:
+        passed.append("binomial_shell_optimal")
+    else:
+        failures.append(
+            f"binomial_shell_optimal: rep_count={rep_count} does not bracket layers={layers} for slots={slots}"
+        )
+    r_exact = max(0, rep_count * layers - math.comb(slots + rep_count, slots + 1))
+    if r_claim <= r_exact:
+        passed.append("griewank_walther_bound")
+    else:
+        failures.append(f"griewank_walther_bound: r_claim ({r_claim}) > R* ({r_exact})")
+    if t_claim <= Fraction(r_claim) * t_fwd:
+        passed.append("time_floor_valid")
+    else:
+        failures.append(f"time_floor_valid: t_claim ({t_claim}) > {r_claim} * {t_fwd}")
+
+
 def verify_certificate(
     cert_dict: ProofCarryingCertificate | Mapping[str, Any] | str,
 ) -> VerificationResult:
@@ -1209,6 +1563,12 @@ def verify_certificate(
             _verify_error_budget(payload, witness, passed, failures)
         elif claim_kind == "schedule_gap":
             _verify_schedule_gap(payload, witness, passed, failures)
+        elif claim_kind == "gemm_hk_floor":
+            _verify_gemm_hk_floor(payload, witness, passed, failures)
+        elif claim_kind == "ktier_aligned_floor":
+            _verify_ktier_aligned_floor(payload, witness, passed, failures)
+        elif claim_kind == "revolve_remat_floor":
+            _verify_revolve_remat_floor(payload, witness, passed, failures)
 
     verified = digest_ok and len(failures) == 0 and len(passed) > 0
     return VerificationResult(
@@ -1334,6 +1694,49 @@ def to_lean_witness_text(
             if field in witness:
                 n, d = _raw_pair_tokens(witness.get(field), field)
                 lines.append(f"{key} {n} {d}")
+    elif kind == "gemm_hk_floor":
+        for key, src_map, field in (
+            ("M_MEM", payload, "m_mem_bytes"),
+            ("WORK", payload, "work_macs"),
+            ("B_A", payload, "b_a"),
+            ("B_B", payload, "b_b"),
+            ("B_C", payload, "b_c"),
+            ("Q_COMP", payload, "q_comp_bytes"),
+            ("Q_HK", witness, "q_hk_bytes"),
+            ("Q_CLAIM", payload, "q_claim_bytes"),
+            ("BW", payload, "bandwidth_bps"),
+            ("T_CLAIM", payload, "t_claim_s"),
+        ):
+            n, d = _raw_pair_tokens(src_map.get(field), field)
+            lines.append(f"{key} {n} {d}")
+    elif kind == "ktier_aligned_floor":
+        for key, field in (
+            ("Q_RAW", "q_raw_bytes"),
+            ("LINE_BYTES", "line_bytes"),
+            ("Q_ALIGNED", "q_aligned_bytes"),
+            ("BW", "bandwidth_bps"),
+            ("T_CLAIM", "t_claim_s"),
+        ):
+            n, d = _raw_pair_tokens(payload.get(field), field)
+            lines.append(f"{key} {n} {d}")
+        k_lines = witness.get("k_lines")
+        if not _is_strict_int(k_lines) or k_lines < 0:
+            raise ValueError(f"ktier_aligned_floor witness.k_lines must be non-negative int, got {k_lines!r}")
+        lines.append(f"K_LINES {k_lines}")
+    elif kind == "revolve_remat_floor":
+        for key, src_map, field in (
+            ("LAYERS", payload, "layers"),
+            ("SLOTS", payload, "slots"),
+            ("REP_COUNT", witness, "rep_count"),
+            ("R_CLAIM", payload, "r_claim"),
+        ):
+            val = src_map.get(field)
+            if not _is_strict_int(val) or val < 0:
+                raise ValueError(f"revolve_remat_floor {field} must be non-negative int, got {val!r}")
+            lines.append(f"{key} {val}")
+        for key, field in (("T_FWD_UNIT", "t_fwd_unit_s"), ("T_CLAIM", "t_claim_s")):
+            n, d = _raw_pair_tokens(payload.get(field), field)
+            lines.append(f"{key} {n} {d}")
 
     return "\n".join(lines) + "\n"
 
@@ -1348,10 +1751,10 @@ def _is_runnable_lean(path: Path) -> bool:
             capture_output=True,
             encoding="utf-8",
             errors="replace",
-            timeout=10,
+            timeout=30,
             check=False,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
     return proc.returncode == 0 and "Lean" in (proc.stdout or "")
 
@@ -1484,13 +1887,17 @@ __all__ = [
     "LeanVerificationResult",
     "ProofCarryingCertificate",
     "VerificationResult",
+    "certify_analysis_lower_bound",
     "compute_certificate_digest",
     "default_lean_checker_path",
     "emit_bound_ladder_cert",
     "emit_error_budget_cert",
     "emit_farkas_wall_cert",
+    "emit_gemm_hk_floor_cert",
+    "emit_ktier_aligned_floor_cert",
     "emit_pareto_separation_cert",
     "emit_queuing_stability_cert",
+    "emit_revolve_remat_floor_cert",
     "emit_schedule_gap_cert",
     "find_lean_executable",
     "rat_pair",

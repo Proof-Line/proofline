@@ -190,6 +190,18 @@ main() {
         check(gemm_io_exact(zero_k, m_sm, 1., false, false) == 4096. * 4096. * 2.);
         check(gemm_io_exact(zero_k, m_sm, 1., false, true) == 0.);
 
+        // Zero-deadzone cold-start square bound in gemm_io_exact (`gemm_cold_zero_loss_square_bound`):
+        const double expected_zero_loss =
+            2.0 * std::sqrt(8.0) * (4096. * 4096. * 4096.) / std::sqrt(m_sm);
+        check(gemm_io_exact(g4096, m_sm, 132., false, false) >= expected_zero_loss - 1e-2);
+        check(gemm_io_exact(g4096, m_sm, 132., false, false) > q_cold_p132);
+
+        // Cache-line granularity helper (`KTierHierarchyBounds.lean:line_granularity_sound`):
+        check(proofline::resources::align_up_line_bytes(128.0, 0.0) == 0.0);
+        check(proofline::resources::align_up_line_bytes(128.0, 128.0) == 128.0);
+        check(proofline::resources::align_up_line_bytes(128.0, 129.0) == 256.0);
+        check(proofline::resources::align_up_line_bytes(0.0, 129.0) == 129.0);
+
         // RMW hybrid sqrt(2) lift over write-once.
         const double w = 4096. * 4096. * 4096.;
         const double q_once = gemm_rmw_hybrid_io(w, 0., m_sm, 2., 2., 2., 1., false);

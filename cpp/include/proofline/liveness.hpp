@@ -23,4 +23,9 @@ struct Peak {
 // Allocate before releasing inputs consumed for the last time. Output sinks,
 // saved activations and inputs with no recorded consumer remain resident.
 [[nodiscard]] Peak peak_live(std::span<const Allocation> nodes, graph::Boundary boundary);
+
+// FusionReductionLivenessBounds.lean schedule-independent DAG liveness lower bound:
+// every valid topological schedule must hold at least the parameter footprint plus
+// max(inputs + outputs, max_v (bytes(v) + sum_{unique p in parents(v)} bytes(p))).
+[[nodiscard]] double min_cut_liveness_lb(std::span<const Allocation> nodes, graph::Boundary boundary);
 } // namespace proofline::liveness

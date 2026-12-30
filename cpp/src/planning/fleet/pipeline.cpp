@@ -287,7 +287,6 @@ bubble(const Model& m, const Training& t, const Layout& l, Count micro_batches) 
         return 0;
     const double idle = static_cast<double>(l.pp - 1);
     const double b = static_cast<double>(micro_batches);
-    const bool saturated = micro_batches / 2 >= l.pp;
     switch (l.pipeline) {
     case Pipeline::simple:
         return idle / (b + idle);
@@ -303,10 +302,15 @@ bubble(const Model& m, const Training& t, const Layout& l, Count micro_batches) 
         return floor_units > 0.0 ? std::max(0.0, 1.0 - active_units / floor_units) : 0.0;
     }
     case Pipeline::bidirectional: {
-        if (!saturated)
+        // Unsaturated DualPipe (M < 2*PP) retains the published short-schedule
+        // estimate; saturated DualPipe uses the Lean-4-proved `dualpipe_pipeline_lb`
+        // (`MoECollectiveTightBounds.lean:346`, exact 3/19 at PP=8, M=16).
+        if (micro_batches / 2 < l.pp)
             return idle / (t.dual_short_factor * b + idle);
-        const double effective = std::max(0.0, 0.5 * l.pp - 1);
-        return effective / (b + std::max(1.0, effective));
+        const double active_units = 3.0 * b;
+        const double floor_units =
+            dualpipe_pipeline_lb(l.pp, micro_batches, 1.0, 1.0, 1.0, 0.0, false);
+        return floor_units > 0.0 ? std::max(0.0, 1.0 - active_units / floor_units) : 0.0;
     }
     }
     throw std::invalid_argument("pipeline: unknown schedule");

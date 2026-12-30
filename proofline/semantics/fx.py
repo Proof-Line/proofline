@@ -225,6 +225,19 @@ def _call(
         return Effect.PURE, first
     if name in _PURE:
         return Effect.PURE, None
+    if name in ("embedding", "embedding_bag"):
+        max_norm: Any = (
+            _argument(node, "max_norm", 3, None)
+            if name == "embedding"
+            else _argument(node, "max_norm", 4, None)
+        )
+        if max_norm is not None:
+            weight: Any = _argument(node, "weight", 1, None)
+            if isinstance(weight, fx.Node):
+                destinations.append(ids[weight])
+                return Effect.STATE, None
+            return Effect.OPAQUE, None
+        return Effect.OPAQUE, None
     if name in (
         "item",
         "_local_scalar_dense",
@@ -232,6 +245,10 @@ def _call(
         "numpy",
         "data_ptr",
         "nonzero",
+        "storage",
+        "untyped_storage",
+        "_typed_storage",
+        "is_set_to",
     ):
         return Effect.HOST, None
     if name in _DROPOUT:

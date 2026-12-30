@@ -40,7 +40,10 @@ bind_rewrites(py::module_& m) {
                 bool,
                 std::optional<double>,
                 bool,
-                double
+                double,
+                bool,
+                bool,
+                bool
             >(),
             py::arg("kind"),
             py::arg("signature") = 0,
@@ -50,8 +53,19 @@ bind_rewrites(py::module_& m) {
             py::arg("bias") = false,
             py::arg("scalar") = py::none(),
             py::arg("scalar_first") = false,
-            py::arg("alpha") = 1.0
+            py::arg("alpha") = 1.0,
+            py::arg("observes_identity") = false,
+            py::arg("observes_layout") = false,
+            py::arg("contiguous_output") = false
         );
+    py::class_<VerificationIssue>(m, "VerificationIssue")
+        .def_readonly("edit_index", &VerificationIssue::edit_index)
+        .def_readonly("operation", &VerificationIssue::operation)
+        .def_readonly("invariant", &VerificationIssue::invariant)
+        .def_readonly("detail", &VerificationIssue::detail);
+    py::class_<VerificationReport>(m, "VerificationReport")
+        .def_readonly("valid", &VerificationReport::valid)
+        .def_readonly("issues", &VerificationReport::issues);
     py::class_<Edit>(m, "Edit")
         .def_readonly("action", &Edit::action)
         .def_readonly("members", &Edit::members)
@@ -70,6 +84,14 @@ bind_rewrites(py::module_& m) {
         [](const semantics::Region& region,
            const std::vector<Traits>& traits,
            const RewritePolicy& policy) { return plan_rewrites(region, traits, policy); },
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
+        "verify",
+        [](const semantics::Region& region,
+           const std::vector<Traits>& traits,
+           const RewritePolicy& policy,
+           const RewritePlan& plan) { return verify_rewrite_plan(region, traits, policy, plan); },
         py::call_guard<py::gil_scoped_release>()
     );
 }

@@ -36,4 +36,12 @@ main() {
     const Trajectory tokens = trajectory(wave, capacity, {}, 3, 4);
     assert(tokens.elapsed_us == 2 + 3 + 3 + 4);
     assert(tokens.bottleneck == "hbm_memory");
+
+    // MoECollectiveTightBounds.lean `multiport_allreduce_bound`:
+    // P=8 ranks, k=2 ports => ceil(log_3(8)) = 2 hops, bytes = 2*(7/8)*M, BW = 2*port_gbs.
+    const Transfer mp = multiport_allreduce_lb(16e6, 8, 2, 100.0, 5.0);
+    assert(mp.latency_us == 10.0);
+    assert(std::abs(mp.bytes - 28e6) < 1e-6);
+    assert(std::abs(mp.bandwidth_us - 140.0) < 1e-6);
+    assert(multiport_allreduce_lb(16e6, 1, 2, 100.0, 5.0).bytes == 0.0);
 }

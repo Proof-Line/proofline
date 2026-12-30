@@ -37,6 +37,17 @@ Transfer collective(
     double skew
 );
 
+// MoECollectiveTightBounds.lean `multiport_allreduce_bound`:
+// Simultaneous k-port allreduce lower bound with exact ceil(log_{k+1}(P)) hops
+// and aggregate port bandwidth k * port_gbs.
+[[nodiscard]] Transfer multiport_allreduce_lb(
+    double message,
+    Count ranks,
+    Count ports,
+    double port_gbs,
+    double alpha_us
+);
+
 struct Layout {
     Count dp;
     Count tp;

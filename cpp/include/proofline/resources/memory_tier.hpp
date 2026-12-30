@@ -36,6 +36,7 @@ struct MemoryTier {
     double latency_s{};                 // L2 latency span tau_{lat,l} [s]
     double q_half_bytes{};              // L2 Hockney cold saturation knee Q_{l,1/2} [bytes]
     std::size_t sub_ports_per_domain{1};// L2 active-domain bandwidth scaling ports per domain
+    double line_size_bytes{0.0};        // Optional cache-line/sector granularity L [bytes] (0 => byte-exact)
 
     bool operator==(const MemoryTier&) const = default;
 };
@@ -54,7 +55,19 @@ struct ResolvedInterface {
     double latency_s{};
     double q_half_bytes{};
     std::size_t sub_ports_per_domain{1};
+    double line_size_bytes{0.0};
 };
+
+// KTierHierarchyBounds.lean `line_granularity_sound`: align positive byte
+// transfers upward to the physical cache-line / sector granularity L > 0.
+[[nodiscard]] inline double
+align_up_line_bytes(double line_size_bytes, double q_bytes) noexcept {
+    if (!(std::isfinite(line_size_bytes) && line_size_bytes > 0.0)
+        || !(std::isfinite(q_bytes) && q_bytes > 0.0)) {
+        return std::max(0.0, q_bytes);
+    }
+    return std::ceil(q_bytes / line_size_bytes) * line_size_bytes;
+}
 
 // Conservative default unified L1+SMEM capacity per SM [bytes] when a preset only records opt-in SMEM.
 [[nodiscard]] inline double
@@ -157,7 +170,8 @@ struct MemoryHierarchy {
                 .persists_below = inner.persists_across_launches,
                 .latency_s = outer.latency_s,
                 .q_half_bytes = outer.q_half_bytes,
-                .sub_ports_per_domain = std::max<std::size_t>(1, outer.sub_ports_per_domain)
+                .sub_ports_per_domain = std::max<std::size_t>(1, outer.sub_ports_per_domain),
+                .line_size_bytes = outer.line_size_bytes
             });
         }
         return out;

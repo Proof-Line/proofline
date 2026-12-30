@@ -1292,6 +1292,309 @@ theorem scheduleGap_ratio_and_mip_bounds (w : ScheduleGapWitness)
     grind
   exact ⟨hRatio, hMip⟩
 
+/-! ## Section 9B: Certificate Kinds 7–9 (Exact-Rational Lower-Bound Floors) -/
+
+/-! ### Kind 7: `gemm_hk_floor` (Zero-`sqrt` Loomis-Whitney / Hong-Kung Square-Law Floor) -/
+
+structure GemmHkFloorWitness where
+  mMem : ExactRat
+  work : ExactRat
+  bA : ExactRat
+  bB : ExactRat
+  bC : ExactRat
+  qComp : ExactRat
+  qHk : ExactRat
+  qClaim : ExactRat
+  bw : ExactRat
+  tClaim : ExactRat
+  deriving Repr
+
+/-- Mathematical specification for `gemm_hk_floor`:
+    certifies both compulsory (`qComp`) and zero-`sqrt` cold-start Loomis-Whitney
+    (`M * qHk^2 ≤ 4 * bA * bB * bC * W^2`) byte floors plus `tClaim ≤ qClaim / bw`. -/
+def SpecGemmHkFloor (w : GemmHkFloorWitness) : Prop :=
+  0 < w.mMem.toRat ∧
+  0 ≤ w.work.toRat ∧
+  0 < w.bA.toRat ∧
+  0 < w.bB.toRat ∧
+  0 < w.bC.toRat ∧
+  0 ≤ w.qComp.toRat ∧
+  0 ≤ w.qHk.toRat ∧
+  0 ≤ w.qClaim.toRat ∧
+  0 < w.bw.toRat ∧
+  0 ≤ w.tClaim.toRat ∧
+  w.mMem.toRat * (w.qHk.toRat * w.qHk.toRat) ≤
+    4 * (w.bA.toRat * w.bB.toRat * w.bC.toRat) * (w.work.toRat * w.work.toRat) ∧
+  (w.qClaim.toRat ≤ w.qComp.toRat ∨ w.qClaim.toRat ≤ w.qHk.toRat) ∧
+  w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat
+
+def checkGemmHkFloor (w : GemmHkFloorWitness) : Bool :=
+  let lhs := w.mMem.mul (w.qHk.mul w.qHk)
+  let rhs := (ExactRat.ofInt 4).mul (((w.bA.mul w.bB).mul w.bC).mul (w.work.mul w.work))
+  ExactRat.zero.ltb w.mMem &&
+  ExactRat.zero.leb w.work &&
+  ExactRat.zero.ltb w.bA &&
+  ExactRat.zero.ltb w.bB &&
+  ExactRat.zero.ltb w.bC &&
+  ExactRat.zero.leb w.qComp &&
+  ExactRat.zero.leb w.qHk &&
+  ExactRat.zero.leb w.qClaim &&
+  ExactRat.zero.ltb w.bw &&
+  ExactRat.zero.leb w.tClaim &&
+  lhs.leb rhs &&
+  (w.qClaim.leb w.qComp || w.qClaim.leb w.qHk) &&
+  (w.tClaim.mul w.bw).leb w.qClaim
+
+theorem checkGemmHkFloor_sound (w : GemmHkFloorWitness)
+    (h : checkGemmHkFloor w = true) : SpecGemmHkFloor w := by
+  simp only [checkGemmHkFloor, Bool.and_eq_true, Bool.or_eq_true, ExactRat.leb_iff_toRat,
+    ExactRat.ltb_iff_toRat, ExactRat.toRat_zero, ExactRat.toRat_ofInt, ExactRat.toRat_mul] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩
+  have hTime : w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat :=
+    (rat_div_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h9) |> fun _ => by
+      have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h9).mp
+      rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
+      exact this h13
+  have hSq : w.mMem.toRat * (w.qHk.toRat * w.qHk.toRat) ≤
+      4 * (w.bA.toRat * w.bB.toRat * w.bC.toRat) * (w.work.toRat * w.work.toRat) := by
+    have h4 : ((4 : Int) : Rat) = (4 : Rat) := rfl
+    rw [h4] at h11
+    grind
+  exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hSq, h12, hTime⟩
+
+theorem checkGemmHkFloor_complete (w : GemmHkFloorWitness)
+    (h : SpecGemmHkFloor w) : checkGemmHkFloor w = true := by
+  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13⟩
+  have hTimeMul : w.tClaim.toRat * w.bw.toRat ≤ w.qClaim.toRat := by
+    have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h9).mpr h13
+    rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
+    exact this
+  have hSq : w.mMem.toRat * (w.qHk.toRat * w.qHk.toRat) ≤
+      ((4 : Int) : Rat) * (w.bA.toRat * w.bB.toRat * w.bC.toRat * (w.work.toRat * w.work.toRat)) := by
+    have h4 : ((4 : Int) : Rat) = (4 : Rat) := rfl
+    rw [h4]
+    grind
+  simp only [checkGemmHkFloor, Bool.and_eq_true, Bool.or_eq_true, ExactRat.leb_iff_toRat,
+    ExactRat.ltb_iff_toRat, ExactRat.toRat_zero, ExactRat.toRat_ofInt, ExactRat.toRat_mul]
+  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, hSq⟩, h12⟩, hTimeMul⟩
+
+/-- **Physical Soundness Corollary (`gemmHkFloor_physical_sound`)**:
+    Any schedule moving `qTrue ≥ 0` bytes obeying both compulsory and Loomis-Whitney
+    square-law bounds and taking `tTrue ≥ qTrue / bw` cannot beat `w.tClaim`. -/
+theorem gemmHkFloor_physical_sound (w : GemmHkFloorWitness)
+    (h : checkGemmHkFloor w = true) {qTrue tTrue : Rat}
+    (hqNN : 0 ≤ qTrue) (hComp : w.qComp.toRat ≤ qTrue)
+    (hLW : 4 * (w.bA.toRat * w.bB.toRat * w.bC.toRat) * (w.work.toRat * w.work.toRat) ≤
+           w.mMem.toRat * (qTrue * qTrue))
+    (hTime : qTrue / w.bw.toRat ≤ tTrue) :
+    w.tClaim.toRat ≤ tTrue := by
+  rcases checkGemmHkFloor_sound w h with ⟨hM, _, _, _, _, _, hqHkNN, _, hBw, _, hSq, hOr, hT⟩
+  have hQle : w.qClaim.toRat ≤ qTrue := by
+    cases hOr with
+    | inl hc => grind
+    | inr hhk =>
+      have hMsq : w.mMem.toRat * (w.qHk.toRat * w.qHk.toRat) ≤ w.mMem.toRat * (qTrue * qTrue) := by
+        grind
+      have hSqLe : w.qHk.toRat * w.qHk.toRat ≤ qTrue * qTrue := by
+        have h1 : (w.qHk.toRat * w.qHk.toRat) * w.mMem.toRat ≤ (qTrue * qTrue) * w.mMem.toRat := by
+          grind
+        exact (rat_scale_le_iff _ _ hM).mp h1
+      have hHkLe : w.qHk.toRat ≤ qTrue := by
+        by_cases hle : w.qHk.toRat ≤ qTrue
+        · exact hle
+        · have hlt : qTrue < w.qHk.toRat := by grind
+          have hpos : 0 < w.qHk.toRat - qTrue := by grind
+          have hsum : 0 < w.qHk.toRat + qTrue := by grind
+          have hdiff : 0 < (w.qHk.toRat - qTrue) * (w.qHk.toRat + qTrue) := rat_mul_pos hpos hsum
+          grind
+      grind
+  have hDivLe : w.qClaim.toRat / w.bw.toRat ≤ qTrue / w.bw.toRat := by
+    apply (rat_scale_le_iff _ _ hBw).mp
+    rw [rat_div_mul_cancel _ (by grind), rat_div_mul_cancel _ (by grind)]
+    exact hQle
+  grind
+
+/-! ### Kind 8: `ktier_aligned_floor` (Cache-Line-Aligned K-Tier Floor) -/
+
+structure KTierAlignedFloorWitness where
+  qRaw : ExactRat
+  lineBytes : ExactRat
+  kLines : Nat
+  qAligned : ExactRat
+  bw : ExactRat
+  tClaim : ExactRat
+  deriving Repr
+
+def SpecKTierAlignedFloor (w : KTierAlignedFloorWitness) : Prop :=
+  0 ≤ w.qRaw.toRat ∧
+  0 < w.lineBytes.toRat ∧
+  0 < w.bw.toRat ∧
+  0 ≤ w.tClaim.toRat ∧
+  ((w.qRaw.toRat = 0 ∧ w.kLines = 0) ∨
+   (0 < w.qRaw.toRat ∧ 0 < w.kLines ∧
+    ((w.kLines - 1 : Nat) : Rat) * w.lineBytes.toRat < w.qRaw.toRat ∧
+    w.qRaw.toRat ≤ (w.kLines : Rat) * w.lineBytes.toRat)) ∧
+  w.qAligned.toRat = (w.kLines : Rat) * w.lineBytes.toRat ∧
+  w.tClaim.toRat ≤ w.qAligned.toRat / w.bw.toRat
+
+def checkKTierAlignedFloor (w : KTierAlignedFloorWitness) : Bool :=
+  let kRat := ExactRat.ofInt (w.kLines : Int)
+  let kPrevRat := ExactRat.ofInt ((w.kLines - 1 : Nat) : Int)
+  let ceilOk :=
+    (w.qRaw.eqb ExactRat.zero && decide (w.kLines = 0)) ||
+    (ExactRat.zero.ltb w.qRaw && decide (0 < w.kLines) &&
+      (kPrevRat.mul w.lineBytes).ltb w.qRaw && w.qRaw.leb (kRat.mul w.lineBytes))
+  ExactRat.zero.leb w.qRaw &&
+  ExactRat.zero.ltb w.lineBytes &&
+  ExactRat.zero.ltb w.bw &&
+  ExactRat.zero.leb w.tClaim &&
+  ceilOk &&
+  w.qAligned.eqb (kRat.mul w.lineBytes) &&
+  (w.tClaim.mul w.bw).leb w.qAligned
+
+private theorem natCast_intCast_rat (n : Nat) : (((n : Int) : Rat)) = (n : Rat) :=
+  rfl
+
+theorem checkKTierAlignedFloor_sound (w : KTierAlignedFloorWitness)
+    (h : checkKTierAlignedFloor w = true) : SpecKTierAlignedFloor w := by
+  simp only [checkKTierAlignedFloor, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.eqb_iff_toRat, ExactRat.toRat_zero,
+    ExactRat.toRat_ofInt, ExactRat.toRat_mul, natCast_intCast_rat] at h
+  rcases h with ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩
+  have hCeil :
+      (w.qRaw.toRat = 0 ∧ w.kLines = 0) ∨
+      (0 < w.qRaw.toRat ∧ 0 < w.kLines ∧
+       ((w.kLines - 1 : Nat) : Rat) * w.lineBytes.toRat < w.qRaw.toRat ∧
+       w.qRaw.toRat ≤ (w.kLines : Rat) * w.lineBytes.toRat) := by
+    cases h5 with
+    | inl h0 => exact Or.inl h0
+    | inr hp => rcases hp with ⟨⟨⟨ha, hb⟩, hc⟩, hd⟩; exact Or.inr ⟨ha, hb, hc, hd⟩
+  have hTime : w.tClaim.toRat ≤ w.qAligned.toRat / w.bw.toRat := by
+    have := (rat_scale_le_iff w.tClaim.toRat (w.qAligned.toRat / w.bw.toRat) h3).mp
+    rw [rat_div_mul_cancel w.qAligned.toRat (by grind)] at this
+    exact this h7
+  exact ⟨h1, h2, h3, h4, hCeil, h6, hTime⟩
+
+theorem checkKTierAlignedFloor_complete (w : KTierAlignedFloorWitness)
+    (h : SpecKTierAlignedFloor w) : checkKTierAlignedFloor w = true := by
+  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7⟩
+  have hTimeMul : w.tClaim.toRat * w.bw.toRat ≤ w.qAligned.toRat := by
+    have := (rat_scale_le_iff w.tClaim.toRat (w.qAligned.toRat / w.bw.toRat) h3).mpr h7
+    rw [rat_div_mul_cancel w.qAligned.toRat (by grind)] at this
+    exact this
+  simp only [checkKTierAlignedFloor, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.eqb_iff_toRat, ExactRat.toRat_zero,
+    ExactRat.toRat_ofInt, ExactRat.toRat_mul, natCast_intCast_rat]
+  refine ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, ?_⟩, h6⟩, hTimeMul⟩
+  cases h5 with
+  | inl h0 => exact Or.inl h0
+  | inr hp => rcases hp with ⟨ha, hb, hc, hd⟩; exact Or.inr ⟨⟨⟨ha, hb⟩, hc⟩, hd⟩
+
+/-- **Physical Soundness Corollary (`ktierAlignedFloor_physical_sound`)**:
+    Any physical trace transferring `nLines` cache lines of width `L` covering `qRaw`
+    cannot transfer fewer than `kLines` lines nor beat `w.tClaim`. -/
+theorem ktierAlignedFloor_physical_sound (w : KTierAlignedFloorWitness)
+    (h : checkKTierAlignedFloor w = true) {nLines : Nat} {tTrue : Rat}
+    (hCover : w.qRaw.toRat ≤ (nLines : Rat) * w.lineBytes.toRat)
+    (hTime : ((nLines : Rat) * w.lineBytes.toRat) / w.bw.toRat ≤ tTrue) :
+    w.kLines ≤ nLines ∧ w.tClaim.toRat ≤ tTrue := by
+  rcases checkKTierAlignedFloor_sound w h with ⟨_, hL, hBw, _, hCeil, hAlign, hT⟩
+  have hkLe : w.kLines ≤ nLines := by
+    cases hCeil with
+    | inl h0 => omega
+    | inr hp =>
+      rcases hp with ⟨_, hkPos, hPrevLt, _⟩
+      by_cases hle : w.kLines ≤ nLines
+      · exact hle
+      · have hNat : nLines ≤ w.kLines - 1 := by omega
+        have hRat : (nLines : Rat) ≤ ((w.kLines - 1 : Nat) : Rat) := by
+          rw [← natCast_intCast_rat, ← natCast_intCast_rat, rat_ofInt_le]
+          omega
+        have hMul : (nLines : Rat) * w.lineBytes.toRat ≤
+            ((w.kLines - 1 : Nat) : Rat) * w.lineBytes.toRat :=
+          Rat.mul_le_mul_of_nonneg_right hRat (by grind)
+        grind
+  have hkRat : (w.kLines : Rat) ≤ (nLines : Rat) := by
+    rw [← natCast_intCast_rat, ← natCast_intCast_rat, rat_ofInt_le]
+    omega
+  have hBytesLe : w.qAligned.toRat ≤ (nLines : Rat) * w.lineBytes.toRat := by
+    rw [hAlign]
+    exact Rat.mul_le_mul_of_nonneg_right hkRat (by grind)
+  have hDivLe : w.qAligned.toRat / w.bw.toRat ≤ ((nLines : Rat) * w.lineBytes.toRat) / w.bw.toRat := by
+    apply (rat_scale_le_iff _ _ hBw).mp
+    rw [rat_div_mul_cancel _ (by grind), rat_div_mul_cancel _ (by grind)]
+    exact hBytesLe
+  exact ⟨hkLe, by grind⟩
+
+/-! ### Kind 9: `revolve_remat_floor` (Binomial Griewank-Walther Recomputation Floor) -/
+
+/-- Exact binomial coefficient matching `BinomialRematerialization.lean`. -/
+def binom : Nat → Nat → Nat
+  | _, 0 => 1
+  | 0, _ + 1 => 0
+  | n + 1, k + 1 => binom n k + binom n (k + 1)
+
+structure RevolveRematFloorWitness where
+  layers : Nat
+  slots : Nat
+  repCount : Nat
+  rClaim : Nat
+  tFwdUnit : ExactRat
+  tClaim : ExactRat
+  deriving Repr
+
+def SpecRevolveRematFloor (w : RevolveRematFloorWitness) : Prop :=
+  1 ≤ w.layers ∧
+  0 < w.tFwdUnit.toRat ∧
+  0 ≤ w.tClaim.toRat ∧
+  ((w.repCount = 0 ∧ w.layers ≤ 1) ∨
+   (1 ≤ w.repCount ∧
+    binom (w.slots + (w.repCount - 1)) w.slots < w.layers ∧
+    w.layers ≤ binom (w.slots + w.repCount) w.slots)) ∧
+  w.rClaim ≤ w.repCount * w.layers - binom (w.slots + w.repCount) (w.slots + 1) ∧
+  w.tClaim.toRat ≤ (w.rClaim : Rat) * w.tFwdUnit.toRat
+
+def checkRevolveRematFloor (w : RevolveRematFloorWitness) : Bool :=
+  let shellOk :=
+    (decide (w.repCount = 0) && decide (w.layers ≤ 1)) ||
+    (decide (1 ≤ w.repCount) &&
+     decide (binom (w.slots + (w.repCount - 1)) w.slots < w.layers) &&
+     decide (w.layers ≤ binom (w.slots + w.repCount) w.slots))
+  let rExact := w.repCount * w.layers - binom (w.slots + w.repCount) (w.slots + 1)
+  decide (1 ≤ w.layers) &&
+  ExactRat.zero.ltb w.tFwdUnit &&
+  ExactRat.zero.leb w.tClaim &&
+  shellOk &&
+  decide (w.rClaim ≤ rExact) &&
+  w.tClaim.leb ((ExactRat.ofInt (w.rClaim : Int)).mul w.tFwdUnit)
+
+theorem checkRevolveRematFloor_sound (w : RevolveRematFloorWitness)
+    (h : checkRevolveRematFloor w = true) : SpecRevolveRematFloor w := by
+  simp only [checkRevolveRematFloor, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.toRat_zero,
+    ExactRat.toRat_ofInt, ExactRat.toRat_mul, natCast_intCast_rat] at h
+  rcases h with ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩
+  have hShell :
+      (w.repCount = 0 ∧ w.layers ≤ 1) ∨
+      (1 ≤ w.repCount ∧
+       binom (w.slots + (w.repCount - 1)) w.slots < w.layers ∧
+       w.layers ≤ binom (w.slots + w.repCount) w.slots) := by
+    cases h4 with
+    | inl h0 => exact Or.inl h0
+    | inr hp => rcases hp with ⟨⟨ha, hb⟩, hc⟩; exact Or.inr ⟨ha, hb, hc⟩
+  exact ⟨h1, h2, h3, hShell, h5, h6⟩
+
+theorem checkRevolveRematFloor_complete (w : RevolveRematFloorWitness)
+    (h : SpecRevolveRematFloor w) : checkRevolveRematFloor w = true := by
+  rcases h with ⟨h1, h2, h3, h4, h5, h6⟩
+  simp only [checkRevolveRematFloor, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.toRat_zero,
+    ExactRat.toRat_ofInt, ExactRat.toRat_mul, natCast_intCast_rat]
+  refine ⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, ?_⟩, h5⟩, h6⟩
+  cases h4 with
+  | inl h0 => exact Or.inl h0
+  | inr hp => rcases hp with ⟨ha, hb, hc⟩; exact Or.inr ⟨⟨ha, hb⟩, hc⟩
+
 /-! ## Section 10: Unified Certificate Sum Type & Master Soundness Theorem -/
 
 inductive CertificateWitness where
@@ -1301,54 +1604,72 @@ inductive CertificateWitness where
   | queuingStability (w : QueuingStabilityWitness)
   | errorBudget (w : ErrorBudgetWitness)
   | scheduleGap (w : ScheduleGapWitness)
+  | gemmHkFloor (w : GemmHkFloorWitness)
+  | ktierAlignedFloor (w : KTierAlignedFloorWitness)
+  | revolveRematFloor (w : RevolveRematFloorWitness)
   deriving Repr
 
 def CertificateWitness.kindName : CertificateWitness → String
-  | .boundLadder _      => "bound_ladder"
-  | .farkasWall _       => "farkas_wall"
-  | .paretoSeparation _ => "pareto_separation"
-  | .queuingStability _ => "queuing_stability"
-  | .errorBudget _      => "error_budget"
-  | .scheduleGap _      => "schedule_gap"
+  | .boundLadder _       => "bound_ladder"
+  | .farkasWall _        => "farkas_wall"
+  | .paretoSeparation _  => "pareto_separation"
+  | .queuingStability _  => "queuing_stability"
+  | .errorBudget _       => "error_budget"
+  | .scheduleGap _       => "schedule_gap"
+  | .gemmHkFloor _       => "gemm_hk_floor"
+  | .ktierAlignedFloor _ => "ktier_aligned_floor"
+  | .revolveRematFloor _ => "revolve_remat_floor"
 
 def SpecCertificate : CertificateWitness → Prop
-  | .boundLadder w      => SpecBoundLadder w
-  | .farkasWall w       => SpecFarkasWall w
-  | .paretoSeparation w => SpecParetoSeparation w
-  | .queuingStability w => SpecQueuingStability w
-  | .errorBudget w      => SpecErrorBudget w
-  | .scheduleGap w      => SpecScheduleGap w
+  | .boundLadder w       => SpecBoundLadder w
+  | .farkasWall w        => SpecFarkasWall w
+  | .paretoSeparation w  => SpecParetoSeparation w
+  | .queuingStability w  => SpecQueuingStability w
+  | .errorBudget w       => SpecErrorBudget w
+  | .scheduleGap w       => SpecScheduleGap w
+  | .gemmHkFloor w       => SpecGemmHkFloor w
+  | .ktierAlignedFloor w => SpecKTierAlignedFloor w
+  | .revolveRematFloor w => SpecRevolveRematFloor w
 
 def checkCertificate : CertificateWitness → Bool
-  | .boundLadder w      => checkBoundLadder w
-  | .farkasWall w       => checkFarkasWall w
-  | .paretoSeparation w => checkParetoSeparation w
-  | .queuingStability w => checkQueuingStability w
-  | .errorBudget w      => checkErrorBudget w
-  | .scheduleGap w      => checkScheduleGap w
+  | .boundLadder w       => checkBoundLadder w
+  | .farkasWall w        => checkFarkasWall w
+  | .paretoSeparation w  => checkParetoSeparation w
+  | .queuingStability w  => checkQueuingStability w
+  | .errorBudget w       => checkErrorBudget w
+  | .scheduleGap w       => checkScheduleGap w
+  | .gemmHkFloor w       => checkGemmHkFloor w
+  | .ktierAlignedFloor w => checkKTierAlignedFloor w
+  | .revolveRematFloor w => checkRevolveRematFloor w
 
 /-- **Master Certificate Checker Soundness Theorem**:
     for EVERY certificate kind, `checkCertificate c = true` implies `SpecCertificate c`. -/
 theorem checkCertificate_sound (c : CertificateWitness)
     (h : checkCertificate c = true) : SpecCertificate c := by
   cases c with
-  | boundLadder w      => exact checkBoundLadder_sound w h
-  | farkasWall w       => exact checkFarkasWall_sound w h
-  | paretoSeparation w => exact checkParetoSeparation_sound w h
-  | queuingStability w => exact checkQueuingStability_sound w h
-  | errorBudget w      => exact checkErrorBudget_sound w h
-  | scheduleGap w      => exact checkScheduleGap_sound w h
+  | boundLadder w       => exact checkBoundLadder_sound w h
+  | farkasWall w        => exact checkFarkasWall_sound w h
+  | paretoSeparation w  => exact checkParetoSeparation_sound w h
+  | queuingStability w  => exact checkQueuingStability_sound w h
+  | errorBudget w       => exact checkErrorBudget_sound w h
+  | scheduleGap w       => exact checkScheduleGap_sound w h
+  | gemmHkFloor w       => exact checkGemmHkFloor_sound w h
+  | ktierAlignedFloor w => exact checkKTierAlignedFloor_sound w h
+  | revolveRematFloor w => exact checkRevolveRematFloor_sound w h
 
 /-- Master Certificate Checker Completeness Theorem. -/
 theorem checkCertificate_complete (c : CertificateWitness)
     (h : SpecCertificate c) : checkCertificate c = true := by
   cases c with
-  | boundLadder w      => exact checkBoundLadder_complete w h
-  | farkasWall w       => exact checkFarkasWall_complete w h
-  | paretoSeparation w => exact checkParetoSeparation_complete w h
-  | queuingStability w => exact checkQueuingStability_complete w h
-  | errorBudget w      => exact checkErrorBudget_complete w h
-  | scheduleGap w      => exact checkScheduleGap_complete w h
+  | boundLadder w       => exact checkBoundLadder_complete w h
+  | farkasWall w        => exact checkFarkasWall_complete w h
+  | paretoSeparation w  => exact checkParetoSeparation_complete w h
+  | queuingStability w  => exact checkQueuingStability_complete w h
+  | errorBudget w       => exact checkErrorBudget_complete w h
+  | scheduleGap w       => exact checkScheduleGap_complete w h
+  | gemmHkFloor w       => exact checkGemmHkFloor_complete w h
+  | ktierAlignedFloor w => exact checkKTierAlignedFloor_complete w h
+  | revolveRematFloor w => exact checkRevolveRematFloor_complete w h
 
 /-! ## Section 11: Canonical Line-Based Witness Parser & Executable Verifier -/
 
@@ -1558,19 +1879,100 @@ private def parseScheduleGapLines (lines : List (List String)) :
   let relGapFrac := lookupField kvs "REL_GAP_FRAC"
   return { ub, lb, maxGapFrac, absGap, relGapFrac }
 
+private def parseGemmHkFloorLines (lines : List (List String)) :
+    Except String GemmHkFloorWitness := do
+  let mut kvs : List (String × ExactRat) := []
+  for toks in lines do
+    match toks with
+    | [k, n, d] =>
+      if k ∈ ["M_MEM", "WORK", "B_A", "B_B", "B_C", "Q_COMP", "Q_HK", "Q_CLAIM", "BW", "T_CLAIM"] then
+        let q ← parseExactRatTokens n d k
+        kvs ← insertUnique kvs k q
+      else
+        throw s!"unknown gemm_hk_floor key: {k}"
+    | _ => throw s!"malformed gemm_hk_floor line: {toks}"
+  let mMem ← requireField kvs "M_MEM"
+  let work ← requireField kvs "WORK"
+  let bA ← requireField kvs "B_A"
+  let bB ← requireField kvs "B_B"
+  let bC ← requireField kvs "B_C"
+  let qComp ← requireField kvs "Q_COMP"
+  let qHk ← requireField kvs "Q_HK"
+  let qClaim ← requireField kvs "Q_CLAIM"
+  let bw ← requireField kvs "BW"
+  let tClaim ← requireField kvs "T_CLAIM"
+  return { mMem, work, bA, bB, bC, qComp, qHk, qClaim, bw, tClaim }
+
+private def parseKTierAlignedFloorLines (lines : List (List String)) :
+    Except String KTierAlignedFloorWitness := do
+  let mut rats : List (String × ExactRat) := []
+  let mut nats : List (String × Nat) := []
+  for toks in lines do
+    match toks with
+    | [k, n, d] =>
+      if k ∈ ["Q_RAW", "LINE_BYTES", "Q_ALIGNED", "BW", "T_CLAIM"] then
+        let q ← parseExactRatTokens n d k
+        rats ← insertUnique rats k q
+      else
+        throw s!"unknown ktier_aligned_floor key: {k}"
+    | [k, v] =>
+      if k == "K_LINES" then
+        let n ← parseNatToken v k
+        nats ← insertUnique nats k n
+      else
+        throw s!"unknown ktier_aligned_floor key: {k}"
+    | _ => throw s!"malformed ktier_aligned_floor line: {toks}"
+  let qRaw ← requireField rats "Q_RAW"
+  let lineBytes ← requireField rats "LINE_BYTES"
+  let kLines ← requireField nats "K_LINES"
+  let qAligned ← requireField rats "Q_ALIGNED"
+  let bw ← requireField rats "BW"
+  let tClaim ← requireField rats "T_CLAIM"
+  return { qRaw, lineBytes, kLines, qAligned, bw, tClaim }
+
+private def parseRevolveRematFloorLines (lines : List (List String)) :
+    Except String RevolveRematFloorWitness := do
+  let mut rats : List (String × ExactRat) := []
+  let mut nats : List (String × Nat) := []
+  for toks in lines do
+    match toks with
+    | [k, n, d] =>
+      if k ∈ ["T_FWD_UNIT", "T_CLAIM"] then
+        let q ← parseExactRatTokens n d k
+        rats ← insertUnique rats k q
+      else
+        throw s!"unknown revolve_remat_floor key: {k}"
+    | [k, v] =>
+      if k ∈ ["LAYERS", "SLOTS", "REP_COUNT", "R_CLAIM"] then
+        let n ← parseNatToken v k
+        nats ← insertUnique nats k n
+      else
+        throw s!"unknown revolve_remat_floor key: {k}"
+    | _ => throw s!"malformed revolve_remat_floor line: {toks}"
+  let layers ← requireField nats "LAYERS"
+  let slots ← requireField nats "SLOTS"
+  let repCount ← requireField nats "REP_COUNT"
+  let rClaim ← requireField nats "R_CLAIM"
+  let tFwdUnit ← requireField rats "T_FWD_UNIT"
+  let tClaim ← requireField rats "T_CLAIM"
+  return { layers, slots, repCount, rClaim, tFwdUnit, tClaim }
+
 /-- Parse a canonical line-based certificate witness file into a typed `CertificateWitness`. -/
 def parseCertificateText (text : String) : Except String CertificateWitness := do
   match parseNonEmptyLines text with
   | [] => throw "empty certificate file"
   | ["KIND", kind] :: rest =>
     match kind with
-    | "bound_ladder"      => return .boundLadder (← parseBoundLadderLines rest)
-    | "farkas_wall"       => return .farkasWall (← parseFarkasWallLines rest)
-    | "pareto_separation" => return .paretoSeparation (← parseParetoLines rest)
-    | "queuing_stability" => return .queuingStability (← parseQueuingLines rest)
-    | "error_budget"      => return .errorBudget (← parseErrorBudgetLines rest)
-    | "schedule_gap"      => return .scheduleGap (← parseScheduleGapLines rest)
-    | other               => throw s!"unknown certificate kind: {other}"
+    | "bound_ladder"        => return .boundLadder (← parseBoundLadderLines rest)
+    | "farkas_wall"         => return .farkasWall (← parseFarkasWallLines rest)
+    | "pareto_separation"   => return .paretoSeparation (← parseParetoLines rest)
+    | "queuing_stability"   => return .queuingStability (← parseQueuingLines rest)
+    | "error_budget"        => return .errorBudget (← parseErrorBudgetLines rest)
+    | "schedule_gap"        => return .scheduleGap (← parseScheduleGapLines rest)
+    | "gemm_hk_floor"       => return .gemmHkFloor (← parseGemmHkFloorLines rest)
+    | "ktier_aligned_floor" => return .ktierAlignedFloor (← parseKTierAlignedFloorLines rest)
+    | "revolve_remat_floor" => return .revolveRematFloor (← parseRevolveRematFloorLines rest)
+    | other                 => throw s!"unknown certificate kind: {other}"
   | first :: _ =>
     throw s!"first directive must be 'KIND <kind>', got: {first}"
 
