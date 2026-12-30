@@ -199,6 +199,7 @@ from proofline.discovery.precision import (
 from proofline.discovery.precision import precision_sweep as precision_sweep
 from proofline.discovery.precision import print_precision_sweep as print_precision_sweep
 from proofline.discovery.precision_ir import pareto_ir as pareto_ir
+from proofline.discovery.protocol import run_protocol as run_protocol
 from proofline.discovery.semantic import discover_ir as discover_ir
 from proofline.discovery.sfu_approx import APPROX_FAMILIES as APPROX_FAMILIES
 from proofline.discovery.sfu_approx import TARGET_FUNCTIONS as TARGET_FUNCTIONS
