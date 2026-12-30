@@ -567,46 +567,40 @@ speculative_decoding_bounds(
 ) {
     if (!(alpha >= 0.0 && alpha < 1.0 && std::isfinite(alpha)))
         throw std::invalid_argument("speculative alpha must lie in [0, 1)");
-    if (!(t_verify_0 > 0.0 && std::isfinite(t_verify_0)
-          && t_draft > 0.0 && std::isfinite(t_draft)
-          && c_verify_slope >= 0.0 && std::isfinite(c_verify_slope)))
+    if (!(t_verify_0 > 0.0
+          && std::isfinite(t_verify_0)
+          && t_draft > 0.0
+          && std::isfinite(t_draft)
+          && c_verify_slope >= 0.0
+          && std::isfinite(c_verify_slope)))
         throw std::invalid_argument("speculative latency parameters must be finite and valid");
-    const double step = t_draft + c_verify_slope;
-    const bool impossible = alpha * t_verify_0 <= step;
-    const double univ_speedup = 1.0 / (1.0 - alpha);
-    const double univ_floor = (1.0 - alpha) * t_verify_0;
-    if (alpha == 0.0 || impossible) {
-        return SpeculativeBounds{
-            true,
-            0,
-            t_verify_0,
-            t_verify_0,
-            1.0,
-            univ_speedup,
-            univ_floor
-        };
+    const long double step = static_cast<long double>(t_draft) + c_verify_slope;
+    const bool impossible = alpha * t_verify_0 <= t_draft + c_verify_slope;
+    Count gamma = 0;
+    long double output = 1.;
+    long double next = alpha;
+    // Compare adjacent cost/output ratios without dividing by a vanishing
+    // power of alpha. Equality keeps the shorter window.
+    const auto improves = [&] {
+        return !impossible && step * output < (t_verify_0 + step * gamma) * next;
+    };
+    while (gamma < max_gamma && improves()) {
+        ++gamma;
+        output += next;
+        next *= alpha;
     }
-    const double ratio = t_verify_0 / step;
-    Count gamma_star = 0;
-    double geom_sum = 1.0;
-    double a_pow = alpha; // alpha^(gamma + 1)
-    while (gamma_star < max_gamma) {
-        const double phi = (geom_sum - static_cast<double>(gamma_star) * a_pow) / a_pow;
-        if (phi >= ratio)
-            break;
-        ++gamma_star;
-        geom_sum += a_pow;
-        a_pow *= alpha;
-    }
-    const double opt_lat = (t_verify_0 + step * static_cast<double>(gamma_star)) / geom_sum;
+    const long double latency = gamma == 0 ? t_verify_0 : (t_verify_0 + step * gamma) / output;
     return SpeculativeBounds{
-        false,
-        gamma_star,
+        impossible,
+        gamma,
         t_verify_0,
-        opt_lat,
-        t_verify_0 / opt_lat,
-        univ_speedup,
-        univ_floor
+        static_cast<double>(latency),
+        static_cast<double>(t_verify_0 / latency),
+        1.0 / (1.0 - alpha),
+        (1.0 - alpha) * t_verify_0,
+        max_gamma,
+        improves(),
+        static_cast<double>(output)
     };
 }
 } // namespace proofline::inference

@@ -125,6 +125,17 @@ main() {
     {
         const SpeculativeBounds sb = speculative_decoding_bounds(0.8, 10.0, 1.0, 0.0);
         assert(!sb.impossible && sb.gamma_star == 6);
+        assert(sb.max_gamma == 64 && !sb.search_truncated);
+        assert(close(sb.expected_output_tokens, (1. - std::pow(0.8, 7)) / .2));
+        const auto capped = speculative_decoding_bounds(.99, 10., .1);
+        assert(capped.gamma_star == 64 && capped.search_truncated);
+        const auto wide = speculative_decoding_bounds(.99, 10., .1, 0., 256);
+        assert(wide.gamma_star == 113 && !wide.search_truncated);
+        assert(wide.optimal_speedup > capped.optimal_speedup);
+        const auto exact = speculative_decoding_bounds(.99, 10., .1, 0., 113);
+        assert(!exact.search_truncated && exact.gamma_star == 113);
+        const auto disabled = speculative_decoding_bounds(.8, 10., 1., 0., 0);
+        assert(!disabled.impossible && disabled.search_truncated && disabled.gamma_star == 0);
         assert(close(sb.universal_speedup_ceiling, 5.0));
         assert(close(sb.universal_latency_floor, 2.0));
         assert(sb.optimal_speedup > 2.4 && sb.optimal_speedup < sb.universal_speedup_ceiling);
