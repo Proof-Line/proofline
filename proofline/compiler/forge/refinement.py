@@ -149,7 +149,8 @@ def _capture(
             "MATCH",
         )
         if (
-            (err_passed is not True and not rc)
+            benchmark_blocked(error_report)
+            or (err_passed is not True and not rc)
             or ("passed" in error_report and err_passed is not True)
             or (rc and rc not in pass_causes)
             or err_sum.get("passed", True) is not True

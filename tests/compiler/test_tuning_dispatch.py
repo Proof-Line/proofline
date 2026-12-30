@@ -213,7 +213,11 @@ def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> No
         session.observe([{**item, "parity_passed": False}])
 
 
-def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path: Path) -> None:
+@pytest.mark.parametrize("conflicting", [
+    {"passed": True, "summary": {"primary_root_cause": "NONDETERMINISM_OR_RACE"}},
+    {"passed": True, "checked": False},
+])
+def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path: Path, conflicting) -> None:
     path = tmp_path / "session.json"
     session = _create(path)
     key = session.next_batch(1)[0]["trial_key"]
@@ -232,7 +236,6 @@ def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path:
         with pytest.raises(ValueError):
             session.observe([{**item, **bad}])
         assert before == path.read_bytes()
-    conflicting = {"passed": True, "summary": {"primary_root_cause": "NONDETERMINISM_OR_RACE"}}
     report = session.observe([{**item, "error_report": conflicting}])
     assert not report["receipts"][0]["promoted"]
     assert report["status"]["calibration"]["ratios"] == []
@@ -279,8 +282,16 @@ def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> N
         with pytest.raises(ValueError):
             session.record_trial(cid, time, parity_passed=True, bench_report=bad)
     assert path.read_bytes() == before
+    with pytest.raises(ValueError, match="conflicts"):
+        session.record_trial(cid, measured, parity_passed=True, bench_report=evidence,
+                             measured_ci95_us=[0, measured * 1e6])
     result = session.record_trial(cid, measured, parity_passed=True, bench_report=evidence)
-    assert result["promoted"]
+    lo, hi = result["trial"]["measured_ci95_us"]
+    assert 0 < lo <= measured <= hi
+    noisy = max(measured - lo, hi - measured) / measured > session.state["max_rel_noise"]
+    assert result["noisy_skip"] == noisy
+    assert result["promoted"] == (not noisy)
+    assert OperatorOptSession.load(path).status()["best_candidate_id"] == (None if noisy else cid)
 
 
 def test_confidence_is_evidence_not_display_metadata(tmp_path: Path) -> None:

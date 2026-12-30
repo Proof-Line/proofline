@@ -192,8 +192,22 @@ class Measurement:
         diff: Any = row.get("max_abs_diff")
         if diff is not None:
             diff = strict_float(diff, "max_abs_diff", min_val=0.0)
-        ci_half_width, details = _confidence(row, measured)
-        details.update(_worker_evidence(row, query, key, measured, passed))
+        details = _worker_evidence(row, query, key, measured, passed)
+        report = row.get("bench_report")
+        if passed and isinstance(report, Mapping):
+            # The paired report's speedup ratio and delta intervals are not
+            # intervals on candidate latency. Use the replayed samples instead.
+            from proofline.compiler.tuning.worker import _bootstrap_ci95
+
+            interval = _bootstrap_ci95(report["raw_samples_us"]["candidate"])
+            if "measured_ci95_us" not in row:
+                row = {**row, "measured_ci95_us": interval}
+        else:
+            interval = None
+        ci_half_width, bounds = _confidence(row, measured)
+        if interval is not None and bounds["measured_ci95_us"] != interval:
+            raise ValueError("measured_ci95_us conflicts with bench_report samples")
+        details.update(bounds)
         raw_inst: dict[str, float] = _parse_timing_map(
             row.get("instance_us"), "instance_us"
         )

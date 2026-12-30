@@ -546,6 +546,8 @@ An attached `benchmark_pair` report is not a free-form pass flag. Run the
 intended implementation with `label_candidate=f"{candidate_id}@{revision}"`,
 include the same `trial_key` on the attached report, and use its raw candidate
 median. Replay must yield the `MEASURED` tier for the target device and dtype.
+AutoOpt uses the replayed candidate samples to bootstrap its median interval;
+the paired speedup and delta intervals estimate different quantities.
 Unchecked, contradictory, unbound or mismatched measurements cannot promote.
 CPU worker timings cannot be submitted as measurements of a GPU target.
 
