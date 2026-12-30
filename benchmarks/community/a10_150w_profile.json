@@ -1,0 +1,54 @@
+{
+  "version": 1,
+  "catalogs": {
+    "devices": {
+      "a10": {
+        "arch": "sm86",
+        "vendor": "nvidia",
+        "sm_count": 72,
+        "smem_per_sm_kb": 100,
+        "sram_bytes": 6291456,
+        "supports_fp8": false,
+        "supports_fp4": false,
+        "supports_bf16": true,
+        "tau_eager": 0.00000837731845676899,
+        "tau_graph": 0.0000011445120573043822,
+        "host_bw_gbs": 12.28221588900814,
+        "name": "NVIDIA A10",
+        "F": 125000000000000,
+        "BW": 600000000000,
+        "F_fp32": 31200000000000,
+        "F_tf32": 62500000000000,
+        "F_int8": 250000000000000,
+        "vram_gb": 24
+      },
+      "a10_measured": {
+        "arch": "sm86",
+        "vendor": "nvidia",
+        "sm_count": 72,
+        "smem_per_sm_kb": 100,
+        "sram_bytes": 6291456,
+        "supports_fp8": false,
+        "supports_fp4": false,
+        "supports_bf16": true,
+        "tau_eager": 0.00000837731845676899,
+        "tau_graph": 0.0000011445120573043822,
+        "host_bw_gbs": 12.28221588900814,
+        "name": "NVIDIA A10 measured",
+        "F": 79023654644930.3,
+        "F_fp32": 12856843110681.979,
+        "F_tf32": 38308245359812.914,
+        "F_int8": 145960225676056.38,
+        "F_sfu": 1608245356843.9294,
+        "BW": 487498157362.73126,
+        "format_rates": {
+          "bf16": 79023654644930.3,
+          "fp16": 76796912970014.42,
+          "fp64": 407391965484.618,
+          "fp16_accum": 73041674474898
+        },
+        "vram_gb": 22.06
+      }
+    }
+  }
+}

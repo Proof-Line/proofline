@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
@@ -680,6 +680,143 @@ def _measure_bandwidth(
     return add if add.bytes_per_second > copy.bytes_per_second else copy
 
 
+def _select_fp32_envelope(
+    candidates: Sequence[tuple[int, float | None, float]],
+) -> tuple[float, float, int]:
+    """Select the highest achieved strict-FP32 throughput across probe matrix sizes.
+
+    Using a single smaller probe (e.g. N=4096) can under-measure sustained FP32 peak on
+    GPUs where N=8192 achieves +15-17% higher throughput, causing calibrated latency
+    lower bounds to overestimate runtime on larger GEMMs. Taking the max envelope rate
+    across probed sizes preserves lower-bound soundness.
+    """
+    valid: list[tuple[int, float, float]] = [
+        (int(size), float(rate), float(spread))
+        for size, rate, spread in candidates
+        if rate is not None and math.isfinite(float(rate)) and float(rate) > 0.0
+    ]
+    if not valid:
+        raise RuntimeError("No valid strict-FP32 GEMM measurements available")
+    best_n, best_rate, best_spread = max(valid, key=lambda item: item[1])
+    return best_rate, best_spread, best_n
+
+
+def _parse_smi_float(token: str) -> float | None:
+    text = token.strip()
+    if not text or text.upper() in ("N/A", "[N/A]", "NOT SUPPORTED", "[NOT SUPPORTED]"):
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _parse_smi_active(token: str) -> bool | None:
+    text = token.strip().lower()
+    if not text or "n/a" in text or "not supported" in text:
+        return None
+    if text in ("active", "true", "1", "yes"):
+        return True
+    if text in ("not active", "false", "0", "no"):
+        return False
+    return None
+
+
+def _parse_nvidia_smi_telemetry(csv_line: str) -> dict[str, Any] | None:
+    """Parse a single `nvidia-smi --query-gpu=... --format=csv,noheader,nounits` row."""
+    parts = [p.strip() for p in csv_line.strip().splitlines()[0].split(",")] if csv_line.strip() else []
+    if len(parts) < 12:
+        return None
+    p_draw = _parse_smi_float(parts[0])
+    p_limit = _parse_smi_float(parts[1])
+    p_def = _parse_smi_float(parts[2])
+    p_min = _parse_smi_float(parts[3])
+    p_max = _parse_smi_float(parts[4])
+    sm_clk = _parse_smi_float(parts[5])
+    sm_max = _parse_smi_float(parts[6])
+    mem_clk = _parse_smi_float(parts[7])
+    temp_c = _parse_smi_float(parts[8])
+    sw_pwr = _parse_smi_active(parts[9])
+    hw_therm = _parse_smi_active(parts[10])
+    sw_therm = _parse_smi_active(parts[11])
+    clock_ratio = (
+        round(sm_clk / sm_max, 4)
+        if (sm_clk is not None and sm_max is not None and sm_max > 0.0)
+        else None
+    )
+    thermal_active = bool(hw_therm is True or sw_therm is True)
+    return {
+        "power_draw_w": round(p_draw, 2) if p_draw is not None else None,
+        "power_limit_w": round(p_limit, 2) if p_limit is not None else None,
+        "power_default_limit_w": round(p_def, 2) if p_def is not None else None,
+        "power_min_limit_w": round(p_min, 2) if p_min is not None else None,
+        "power_max_limit_w": round(p_max, 2) if p_max is not None else None,
+        "sm_clock_mhz": round(sm_clk, 1) if sm_clk is not None else None,
+        "sm_clock_max_mhz": round(sm_max, 1) if sm_max is not None else None,
+        "sustained_clock_ratio": clock_ratio,
+        "mem_clock_mhz": round(mem_clk, 1) if mem_clk is not None else None,
+        "temperature_c": round(temp_c, 1) if temp_c is not None else None,
+        "sw_power_cap_active": sw_pwr,
+        "hw_thermal_slowdown_active": hw_therm,
+        "sw_thermal_slowdown_active": sw_therm,
+        "thermal_throttle_active": thermal_active,
+    }
+
+
+def _build_calibration_notes(telemetry: dict[str, Any] | None) -> list[str]:
+    if not telemetry:
+        return []
+    notes: list[str] = []
+    if telemetry.get("sw_power_cap_active") is True:
+        draw = telemetry.get("power_draw_w")
+        lim = telemetry.get("power_limit_w")
+        sm_c = telemetry.get("sm_clock_mhz")
+        sm_m = telemetry.get("sm_clock_max_mhz")
+        ratio = telemetry.get("sustained_clock_ratio")
+        pwr_part = f"{draw:.1f} W / {lim:.1f} W" if (draw is not None and lim is not None) else "TDP limit"
+        clk_part = (
+            f", SM clock {sm_c:.0f} / {sm_m:.0f} MHz ({ratio * 100.0:.1f}%)"
+            if (sm_c is not None and sm_m is not None and ratio is not None)
+            else ""
+        )
+        notes.append(
+            f"GPU hit SW Power Cap during calibration ({pwr_part}{clk_part}); "
+            "calibrated FLOPs reflect sustained power-limited throughput rather than boost datasheet peak."
+        )
+    if telemetry.get("thermal_throttle_active") is True:
+        temp = telemetry.get("temperature_c")
+        t_part = f" at {temp:.0f} C" if temp is not None else ""
+        notes.append(
+            f"Thermal throttling observed during calibration{t_part}; calibrated rates may be lower than cool steady state."
+        )
+    return notes
+
+
+def _query_nvidia_telemetry(device_index: int) -> dict[str, Any] | None:
+    """Best-effort, zero-dependency NVML snapshot via `nvidia-smi`; never raises."""
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                "-i",
+                str(max(0, int(device_index))),
+                "--query-gpu=power.draw,power.limit,power.default_limit,power.min_limit,"
+                "power.max_limit,clocks.sm,clocks.max.sm,clocks.mem,temperature.gpu,"
+                "clocks_throttle_reasons.sw_power_cap,"
+                "clocks_throttle_reasons.hw_thermal_slowdown,"
+                "clocks_throttle_reasons.sw_thermal_slowdown",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=3.0,
+        )
+        return _parse_nvidia_smi_telemetry(out)
+    except Exception:
+        return None
+
+
 def _measure_transfer(device: torch.device, policy: Calibration) -> float:
     """Measure blocking host-to-device bandwidth in decimal GB/s."""
     host: torch.Tensor = torch.empty(
@@ -1062,12 +1199,37 @@ def measure(
     else:
         raise RuntimeError(f"Both bf16 and fp16 matmul failed on {dev_obj}")
 
-    # Apple Silicon executes FP32 at 1:1 with BF16, so keep full `n_gemm` on MPS to sustain boost clocks
+    # Apple Silicon executes FP32 at 1:1 with BF16, so keep full `n_gemm` on MPS to sustain boost clocks.
+    # On CUDA auto-calibration (`n is None`), probe both `n_gemm // 2` and `n_gemm` (when VRAM headroom
+    # allows) and retain the envelope peak rate so larger FP32 GEMMs never suffer lower-bound overestimation.
     n32 = n_gemm if (dev_type == "mps" and n is None) else max(128, n_gemm // 2)
+    fp32_sizes: list[int] = [n32]
+    if dev_type == "cuda" and n is None and n_gemm > n32:
+        need_bytes = 3 * int(n_gemm) * int(n_gemm) * 4
+        free_b = vram_bytes
+        try:
+            free_b, _ = torch.cuda.mem_get_info(dev_obj)
+        except Exception:
+            pass
+        if free_b <= 0 or need_bytes <= int(0.25 * free_b):
+            fp32_sizes.append(n_gemm)
+
+    fp32_candidates: list[tuple[int, float | None, float]] = []
     with _matmul_precision(dev_obj, tf32=False):
-        f_fp32, fp32_spread = _measure_gemm_dtype(dev_obj, n32, torch.float32, min_win_s)
-        if f_fp32 is None:
-            raise RuntimeError(f"fp32 matmul failed on {dev_obj}")
+        for size_32 in fp32_sizes:
+            rate_32, spread_32 = _measure_gemm_dtype(dev_obj, size_32, torch.float32, min_win_s)
+            fp32_candidates.append((size_32, rate_32, spread_32))
+    try:
+        f_fp32, fp32_spread, f_fp32_probe_n = _select_fp32_envelope(fp32_candidates)
+    except RuntimeError as exc:
+        raise RuntimeError(f"fp32 matmul failed on {dev_obj}") from exc
+
+    telemetry: dict[str, Any] | None = (
+        _query_nvidia_telemetry(int(dev_obj.index or 0))
+        if (dev_type == "cuda" and vendor == "nvidia")
+        else None
+    )
+    calibration_notes: list[str] = _build_calibration_notes(telemetry)
 
     f_sfu_val, sfu_method, sfu_spread = _measure_sfu_peak_stats(
         dev_obj, it_bw, min_window_s=min_win_s
@@ -1114,6 +1276,7 @@ def measure(
         "F_fp16_accum": f_fp16_accum,
         "F_fp32": f_fp32,
         "F_fp32_ieee": f_fp32,
+        "F_fp32_probe_n": int(f_fp32_probe_n),
         "F_sfu": f_sfu_val if (sfu_fused or dev_type == "cpu") else None,
         "F_sfu_unfused_fallback": None if (sfu_fused or dev_type == "cpu") else f_sfu_val,
         "sfu_is_register_fused": sfu_fused,
@@ -1136,6 +1299,10 @@ def measure(
         },
         "a0": 0.0,
     }
+    if telemetry is not None:
+        profile["telemetry"] = telemetry
+    if calibration_notes:
+        profile["calibration_notes"] = calibration_notes
     if extended_capability is not None:
         rates, spreads = _measure_extended_gemms(dev_obj, n_gemm, extended_capability, min_win_s)
         profile["format_rates"] = rates
@@ -1154,7 +1321,7 @@ def measure(
         if hier.get("B_cache_bps"):
             profile["l2_bw_gbs"] = round(float(hier["B_cache_bps"]) / 1e9, 2)
         if dev_type == "cuda":
-            fp32_cmp = measure_fp32_ieee_vs_tf32(dev=str(dev_obj), n=n32)
+            fp32_cmp = measure_fp32_ieee_vs_tf32(dev=str(dev_obj), n=f_fp32_probe_n)
             profile["F_tf32"] = fp32_cmp["F_tf32"]
             profile["tau_triton_py"] = measure_triton_wrapper_overhead(dev=str(dev_obj))
         else:
