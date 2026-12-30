@@ -5,8 +5,10 @@ from __future__ import annotations
 import copy
 import operator
 import random
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import Any, NoReturn, TypeVar
 
 import torch
 from torch import fx, nn
@@ -330,6 +332,53 @@ def _copy_state(model: _Module) -> _Module:
     return copy.deepcopy(model, memo)
 
 
+class _CaptureRegistry(dict):
+    """Keep FX get_attr/call_module targets stable, even for temporary rebindings."""
+
+    def __init__(self, registry: dict, path: str) -> None:
+        super().__init__(registry)
+        self.path = path
+
+    def _reject(self, name: Any = "*", *args: Any, **kwargs: Any) -> NoReturn:
+        key = name if isinstance(name, str) else "*"
+        raise fx.proxy.TraceError(f"Cannot rebind module state during FX capture: {self.path}{key}")
+
+    __setitem__ = __delitem__ = __ior__ = _reject
+    clear = pop = popitem = setdefault = update = _reject
+
+
+@contextmanager
+def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[None]:
+    # FX intercepts module reads, not assignments. Protect only the private
+    # snapshot; checking state_dict afterwards misses non-persistent buffers,
+    # None slots, equal-value replacements and writes which were undone.
+    registries = ("_buffers", "_parameters", "_modules")
+    saved = []
+    expected = []
+    try:
+        for path, mod in root.named_modules():
+            prefix = f"{path}." if path else ""
+            attrs = vars(mod)
+            for key in registries:
+                saved.append((attrs, key, attrs[key]))
+                attrs[key] = _CaptureRegistry(attrs[key], prefix)
+            expected.append((mod, prefix, attrs.copy()))
+        yield
+        # FX itself interns literal tensors as new attributes of the root.
+        constants = set(tracer.tensor_attrs.values())
+        for mod, prefix, before in expected:
+            after = vars(mod)
+            for key in before.keys() | after.keys():
+                if key in before and key in after and before[key] is after[key]:
+                    continue
+                if mod is root and key not in before and key in constants:
+                    continue
+                raise fx.proxy.TraceError(f"Uncaptured attribute change during FX capture: {prefix}{key}")
+    finally:
+        for attrs, key, original in saved:
+            attrs[key] = original
+
+
 class _BufferProxy(fx.Proxy):
     """Only snapshot geometry is concrete; buffer data and writes stay in FX."""
 
@@ -423,7 +472,8 @@ def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModul
     tracer.buffer_shapes = {k: t.shape for k, t in snapshot.named_buffers()}
     # Never retry with concrete buffers: that would execute mutations once
     # during tracing and silently omit them from all future invocations.
-    graph = tracer.trace(snapshot)
+    with _fixed_bindings(snapshot, tracer):
+        graph = tracer.trace(snapshot)
     for buffer in tracer.specialized:
         for user in buffer.users:
             name = getattr(user.target, "__name__", user.target)

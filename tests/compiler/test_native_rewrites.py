@@ -384,6 +384,107 @@ def test_buffer_shape_branch_keeps_per_call_updates(semantics: str) -> None:
     assert [restored(x).item() for _ in range(2)] == [3, 4]
 
 
+class _Rebind(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("count", torch.zeros(1))
+
+    def forward(self, x):
+        y = x + self.count
+        self.count = torch.ones(1)
+        return y
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_fx_rejects_buffer_rebinding_after_a_read(semantics: str) -> None:
+    x = torch.zeros(1)
+    eager = _Rebind()
+    assert [eager(x).item() for _ in range(2)] == [0, 1]
+    module = _Rebind()
+    original = module.count
+    with pytest.raises(fx.proxy.TraceError, match="count"):
+        optimize_fx_module(module, x, semantics=semantics)
+    assert module.count is original and not original.item()
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_fx_public_entry_points_do_not_lower_a_rebound_buffer(verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import discover_fx_rewrites
+
+    module = _Rebind()
+    x = torch.zeros(4, 8)
+    with pytest.raises(fx.proxy.TraceError, match="count"):
+        discover_fx_rewrites(module, x, "h100", verify_numeric=verify)
+    with pytest.raises(ValueError, match="count"):
+        lower_fx_module_to_triton(module, x, "h100", dtype="fp32", verify_cpu=verify)
+    assert not module.count.item() and not x.any()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["same_value", "remove", "register", "temporary", "parameter", "child", "counter", "mode"],
+)
+def test_fx_rejects_trace_time_changes_to_nested_bindings(change: str) -> None:
+    class Child(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.zeros(1), persistent=False)
+            self.register_buffer("reserved", None)
+            self.weight = nn.Parameter(torch.ones(1))
+            self.op = nn.Identity()
+            self.calls = 0
+
+        def forward(self, x):
+            y = self.op(x + self.buf) * self.weight + self.calls
+            if change == "same_value":
+                self.buf = torch.zeros(1)
+            elif change == "remove":
+                del self.buf
+            elif change == "register":
+                self.register_buffer("reserved", torch.ones(1))
+            elif change == "temporary":
+                old = self._buffers["buf"]
+                self.buf = torch.ones(1)
+                y = y + self.buf
+                self.buf = old
+            elif change == "parameter":
+                self.weight = nn.Parameter(torch.zeros(1))
+            elif change == "child":
+                self.op = nn.Sigmoid()
+            elif change == "counter":
+                self.calls += 1
+            elif change == "mode":
+                self.train()
+            return y
+
+    child = Child()
+    model = nn.Sequential(child)
+    buf, weight, op = child.buf, child.weight, child.op
+    with pytest.raises(fx.proxy.TraceError, match="FX capture"):
+        optimize_fx_module(model, torch.zeros(1))
+    assert child.buf is buf and child.weight is weight and child.op is op
+    assert child.reserved is None and child.calls == 0 and list(child.state_dict()) == ["weight"]
+
+
+def test_read_only_bindings_allow_literal_tensors_and_runtime_writes() -> None:
+    class Accumulate(_Rebind):
+        def forward(self, x):
+            y = x + self.count
+            self.count.copy_(torch.ones(1))
+            return y
+
+    model = Accumulate()
+    x = torch.zeros(1)
+    graph, _ = optimize_fx_module(model, x)
+    assert [graph(x).item() for _ in range(2)] == [0, 1]
+    assert graph.count.item() == 1 and not model.count.item()
+    # Capture guards must not lock the user model or the returned module.
+    graph.count = torch.full((1,), 2.)
+    model.count = torch.full((1,), 3.)
+    assert graph(x).item() == 2 and model(x).item() == 3
+
+
 def test_buffer_shape_specialization_keeps_alias_writes_and_legal_reuse() -> None:
     class Shaped(nn.Module):
         def __init__(self):

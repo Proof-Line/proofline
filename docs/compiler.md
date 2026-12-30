@@ -144,7 +144,15 @@ parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
 storage relationships within a snapshot. Branches on fixed buffer geometry
 (`shape`, `size`, `ndim`, `dim`, `numel`) can specialize. Keep this geometry
-fixed across calls. The tracer records random factories such as
+fixed across calls. In-place tensor updates such as `self.count.copy_(value)`
+can be represented as runtime operations. Replacing the binding
+(`self.count = value`) is different: it can break aliases and change what
+an earlier read observes. Capture rejects assignments to registered
+buffers, parameters and submodules, including non-persistent and nested
+state, and detected changes to ordinary module attribute bindings. It does
+not silently turn a replacement into a copy.
+
+The tracer records random factories such as
 `torch.rand(self.count.shape)` even with no symbolic operands: the draw and
 a subsequent buffer write must happen at runtime, including after FX
 deserialization. Unused draws also advance the stream. Unsupported concrete

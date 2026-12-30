@@ -351,7 +351,9 @@ modules and remove unused expressions. If the region reports writes,
 randomness, host observations or opaque calls, discovery keeps an untouched
 evaluation copy (`promoted=false`, `kept_original_reason=fx_effect_barrier`)
 and recurrence detection declines classification. This does not disable
-[effect-aware canonical rewrites](compiler.md) on such graphs. Numeric
+[effect-aware canonical rewrites](compiler.md) on such graphs. Unsupported
+state rebindings that would change the model during capture itself are
+rejected before these passes, with or without numeric verification. Numeric
 witnesses for eligible rewrites check output structure, aliases and values
 on isolated examples, not arbitrary inputs.
 
