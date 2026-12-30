@@ -16,6 +16,7 @@ def bench(tmp_path):
     path.write_text(
         emit_operator_bench_harness({}, [], warmup=1, iters=3, l2_flush_mb=0)
     )
+    assert "from proofline" not in path.read_text()
     return runpy.run_path(str(path))["benchmark_candidate"]
 
 
@@ -100,6 +101,84 @@ def test_pure_worker_rejects_hidden_rng_effects_on_timed_calls(bench, source, ro
     assert not row["parity_passed"] and "RNG" in row["failure"]
     assert not row["speedup_valid"] and row["measured_us"] is None
     assert random.getstate() == py_rng and torch.equal(torch.get_rng_state(), torch_rng)
+
+
+@pytest.mark.parametrize("sharing", ["root", "child", "storage"])
+def test_worker_declines_a_module_copy_that_keeps_callers_state(bench, sharing):
+    class Shared(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def __deepcopy__(self, memo):
+            if sharing != "storage":
+                return self
+            clone = type(self)()
+            clone.count = self.count.detach()
+            return clone
+
+        def forward(self, x):
+            self.count.add_(1)
+            return x
+
+    original = Shared()
+    candidate = torch.nn.Sequential(original) if sharing == "child" else original
+    row = bench(lambda x: x, candidate, (torch.ones(1),))
+    assert not original.count.item()
+    assert not row["parity_passed"] and "snapshot" in row["failure"]
+    assert row["measured_us"] is None and row["parity_checks"] == 0
+
+
+def test_worker_copies_parameter_views_without_breaking_aliases(bench):
+    class Tied(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.arange(4.))
+            self.register_buffer("first", self.weight.detach()[::2])
+
+        def forward(self, x):
+            assert self.weight.data_ptr() == self.first.data_ptr()
+            return x.sin()
+
+    def tied_args(x, y):
+        assert x.data_ptr() == y.data_ptr() and y.stride() == (2,)
+        return x.sin()
+
+    ref = Tied()
+    assert bench(ref, torch.sin, (torch.ones(4),))["parity_passed"]
+    assert bench(tied_args, tied_args, (ref.weight, ref.first))["parity_passed"]
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_worker_checks_bound_methods_and_direct_tensor_members(bench, bound):
+    class Dirty(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            if bound:
+                self.register_buffer("count", torch.zeros(1))
+            else:
+                self.count = torch.zeros(1)
+
+        def forward(self, x):
+            self.count.add_(1)
+            return x
+
+    original = Dirty()
+    row = bench(lambda x: x, original.forward if bound else original, (torch.ones(1),))
+    assert not row["parity_passed"] and row["measured_us"] is None
+    assert not original.count.item()
+
+
+def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
+    class Aliased(torch.Tensor):
+        def __deepcopy__(self, memo):
+            return self.detach()
+
+    x = torch.ones(2).as_subclass(Aliased)
+    row = bench(lambda a: a, lambda a: a.zero_(), (x,))
+    assert x.tolist() == [1., 1.]
+    assert not row["parity_passed"] and "snapshot" in row["failure"]
+    assert row["measured_us"] is None
 
 
 def test_view_aliases_module_state_and_precision(bench):

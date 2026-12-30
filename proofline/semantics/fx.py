@@ -10,6 +10,8 @@ from typing import Any
 import torch
 from torch import fx, nn
 
+from proofline._tensor_snapshot import _storage_key
+
 from . import Effect, Instruction, Region
 from .overload import OverloadEffects, overload_effects
 
@@ -273,14 +275,6 @@ def _state(gm: fx.GraphModule, node: fx.Node) -> Any:
             value = getattr(value, part)
         return value
     return node.meta.get("val")
-
-
-def _storage_key(tensor: torch.Tensor) -> Any:
-    try:
-        return tensor.untyped_storage()
-    except (RuntimeError, NotImplementedError):
-        # Sparse/wrapper tensors can be storage-less; preserve object ties.
-        return id(tensor)
 
 
 def capture_fx(gm: fx.GraphModule) -> Region:

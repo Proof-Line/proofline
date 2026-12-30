@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import operator
 import random
 from collections.abc import Iterator
@@ -19,11 +18,12 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
+from proofline._tensor_snapshot import _copy_module, _copy_operands, _state_tensors
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
 from proofline.semantics import Region, capture_fx
-from proofline.semantics.fx import _RANDOM_FUNCTIONS, _has_custom_call, _storage_key
+from proofline.semantics.fx import _RANDOM_FUNCTIONS, _has_custom_call
 from proofline.semantics.overload import overload_effects
 
 
@@ -321,42 +321,12 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
 _Module = TypeVar("_Module", bound=nn.Module)
 
 
-def _state_tensors(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
-    for path, mod in model.named_modules():
-        for bindings in (mod._parameters, mod._buffers, vars(mod)):
-            for name, value in bindings.items():
-                if isinstance(value, torch.Tensor):
-                    yield f"{path}.{name}" if path else name, value
-
-
-def _state_owners(model: nn.Module) -> set[Any]:
-    owners: set[Any] = set()
-    for mod in model.modules():
-        owners.update(map(id, (mod, vars(mod), mod._parameters, mod._buffers, mod._modules)))
-    for _, tensor in _state_tensors(model):
-        owners.add(_storage_key(tensor))
-    return owners
-
-
 def _copy_state(model: _Module) -> _Module:
     # FX traces the class forward directly. Root hooks disappear, whereas
     # child hooks can run on a probe with a closure shared by the caller.
     if any(_has_custom_call(mod) for mod in model.modules()):
         raise fx.proxy.TraceError("Cannot isolate FX capture of custom module calls or hooks")
-    # Parameter.__deepcopy__ clones values individually. Seed the module copy
-    # with detached tensor copies sharing one storage memo, including buffers
-    # that are views of a parameter. Keep subclass-specific copy protocols.
-    memo: dict[int, Any] = {}
-    for p in model.parameters():
-        if type(p) is nn.Parameter and p.layout == torch.strided:
-            value = copy.deepcopy(p.detach(), memo)
-            memo[id(p)] = nn.Parameter(value, requires_grad=p.requires_grad)
-    snapshot = copy.deepcopy(model, memo)
-    # A custom __deepcopy__ can silently share a child, registration table
-    # or detached view. Check before even changing the private copy's mode.
-    if not _state_owners(model).isdisjoint(_state_owners(snapshot)):
-        raise fx.proxy.TraceError("FX snapshot shares module or tensor state with its source")
-    return snapshot
+    return _copy_module(model, error=fx.proxy.TraceError)
 
 
 class _CaptureRegistry(dict):
@@ -554,7 +524,7 @@ def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:
     # Even eval-mode parameters can be written (e.g. embedding max_norm).
     # Transplant only metadata; the probe must not advance executable state.
     probe = _copy_state(gm)
-    ShapeProp(probe).propagate(*copy.deepcopy(inputs))
+    ShapeProp(probe).propagate(*_copy_operands(inputs))
     for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
         if "tensor_meta" in observed.meta:
             node.meta["tensor_meta"] = observed.meta["tensor_meta"]

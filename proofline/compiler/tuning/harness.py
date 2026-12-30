@@ -67,6 +67,16 @@ def upgrade_harness(state: Mapping[str, Any], identity: Mapping[str, Any]) -> st
 @lru_cache(maxsize=32)
 def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     body = files("proofline.compiler.tuning").joinpath("worker.py").read_text(encoding="utf-8")
+    # Keep one implementation of state isolation for FX and workers. The
+    # exported script must still run with just Torch and the standard library.
+    (dependency,) = (
+        n for n in ast.parse(body).body
+        if isinstance(n, ast.ImportFrom) and n.module == "proofline._tensor_snapshot"
+    )
+    snapshot = files("proofline").joinpath("_tensor_snapshot.py").read_text(encoding="utf-8")
+    lines = body.splitlines(keepends=True)
+    lines[dependency.lineno - 1 : dependency.end_lineno] = [snapshot]
+    body = "".join(lines)
     code = body + f'''
 
 def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_flush_mb={l2_mb},

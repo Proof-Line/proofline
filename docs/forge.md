@@ -557,14 +557,21 @@ together (preserving aliases), freezes outputs and checks input and module
 state on repeated calls, warmup **and each timed call**. Neither operator
 may advance the default Python, CPU Torch or selected CUDA generator, even
 if the draw does not change the output. Random input factories run outside
-the checked operator calls. Copies and checks
-are outside the timing interval. A failure or exception has no usable timing;
-keep the diagnostic rather than inventing a latency. Use `cases=[tail_args]`
+the checked operator calls. For modules and their bound methods, the
+worker inspects parameters, buffers, direct tensor members and training
+modes. FX and the exported worker share dense tensor copying rules: a
+snapshot that retains caller storage or a source submodule is rejected
+before execution. Copies and checks are outside the timing interval.
+A failure or exception has no usable timing; keep the diagnostic rather
+than inventing a latency. Use `cases=[tail_args]`
 for extra shapes and `input_factory=lambda seed: ...` for independent input
 tuples at seeds 0 and 1. Only the primary case is timed. These finite checks
 are not a proof or a sandbox: the worker must bind the requested implementation,
 provide a trusted reference and isolate external effects such as file I/O
-or mutable globals. It records the execution device separately from the target.
+or mutable globals. The worker records the execution device separately
+from the target. Previously exported scripts cannot retroactively check for
+RNG or alias effects. Start a fresh session with the current harness and
+remeasure if an older operator could have those effects.
 Use at least three timing pairs. Overrides may tighten but not loosen the
 session tolerances. Preserve the full worker row: its protocol version,
 specification, target precision, check count, median, speedup and interval

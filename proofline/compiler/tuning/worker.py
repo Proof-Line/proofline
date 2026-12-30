@@ -1,4 +1,4 @@
-"""Self-contained AutoOpt worker. Embedded verbatim; no Proofline imports."""
+"""Pure-operator worker. The exporter inlines its tensor snapshot helpers."""
 
 import copy
 import math
@@ -8,6 +8,8 @@ import time
 from contextlib import nullcontext
 
 import torch
+
+from proofline._tensor_snapshot import _copy_module, _copy_operands, _state_tensors
 
 
 def _bootstrap_ci95(samples):
@@ -41,23 +43,36 @@ def _unchanged(before, after):
     )
 
 
-def _state(fn):
-    if isinstance(fn, torch.nn.Module):
-        return (*fn.parameters(), *fn.buffers())
-    return ()
+def _owner(fn):
+    obj = fn if isinstance(fn, torch.nn.Module) else getattr(fn, "__self__", None)
+    return obj if isinstance(obj, torch.nn.Module) else None
 
 
-def _modes(fn):
-    return (
-        tuple(m.training for m in fn.modules())
-        if isinstance(fn, torch.nn.Module)
-        else ()
-    )
+def _copy_operator(fn):
+    owner = _owner(fn)
+    if owner is None:
+        return copy.deepcopy(fn)
+    snapshot = _copy_module(owner)
+    if owner is fn:
+        return snapshot
+    method = copy.deepcopy(fn, {id(owner): snapshot})
+    if _owner(method) is not snapshot:
+        raise ValueError("Cannot isolate bound module method")
+    return method
+
+
+def _state(module):
+    return tuple(x for _, x in _state_tensors(module)) if module is not None else ()
+
+
+def _modes(module):
+    return tuple(m.training for m in module.modules()) if module is not None else ()
 
 
 def _call(fn, inputs, device, timed, flush):
     # Copy all operands together: repeated arguments and views must still alias.
-    args = copy.deepcopy(inputs)
+    args = _copy_operands(inputs)
+    module = _owner(fn)
     operands = tuple(x for x in args if torch.is_tensor(x))
     if not operands or any(x.device != device for x in operands):
         raise ValueError("expected tensor inputs on one device")
@@ -66,8 +81,8 @@ def _call(fn, inputs, device, timed, flush):
         for x in args
     ):
         raise TypeError("only flat tensor and immutable scalar arguments are supported")
-    before = _snapshot(operands + _state(fn))
-    modes = _modes(fn)
+    before = _snapshot(operands + _state(module))
+    modes = _modes(module)
     # The outer fork restores the caller, but a draw inside this call would
     # still perturb the next operator and would not be a pure replacement.
     py_rng, cpu_rng = random.getstate(), torch.get_rng_state()
@@ -99,7 +114,7 @@ def _call(fn, inputs, device, timed, flush):
     ):
         raise ValueError("expected a finite tensor result on the input device")
     # Freeze even a view of a reusable output buffer before the other call.
-    clean = _unchanged(before, operands + _state(fn)) and modes == _modes(fn)
+    clean = _unchanged(before, operands + _state(module)) and modes == _modes(module)
     return out.detach().clone(), elapsed, clean
 
 
@@ -196,7 +211,7 @@ def _measure(
             torch.random.fork_rng(devices=[device.index] if cuda else []),
             torch.cuda.device(device) if cuda else nullcontext(),
         ):
-            functions = (copy.deepcopy(ref_fn), copy.deepcopy(cand_fn))
+            functions = (_copy_operator(ref_fn), _copy_operator(cand_fn))
             flush = (
                 torch.empty(l2_flush_mb * 262144, dtype=torch.int32, device=device)
                 if cuda and l2_flush_mb
