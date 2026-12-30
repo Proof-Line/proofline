@@ -451,7 +451,7 @@ def synthesize_sfu_approx(
 
 @dataclass(frozen=True, slots=True)
 class ApproxPlan:
-    """Certified bounded-domain scalar approximation plan (JSON-serializable)."""
+    """Finite-grid CPU validation of a bounded-domain approximation."""
 
     function: str
     family: str
@@ -485,7 +485,11 @@ class ApproxPlan:
     provenance: str = "CERTIFIED_GRID_LINF_FP32"
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        return {
+            **asdict(self),
+            "validation_scope": "cpu_fp32_grid",
+            "certified": False,
+        }
 
 
 def _as_plan(plan: ApproxPlan | Mapping[str, Any]) -> ApproxPlan:
@@ -580,6 +584,15 @@ def _cert_grid(lo: float, hi: float, n: int, knot: float | None = None) -> list[
     n_u = max(64, n // 2)
     n_c = max(64, n - n_u)
     pts: set[float] = {_f32(lo), _f32(hi)}
+    # Replay retained off-grid counterexamples (binary32 3f7ffff9 and be6fae03)
+    # and a small band of representable neighbours at each endpoint.
+    pts.update((float.fromhex("0x1.fffff2p-1"), float.fromhex("-0x1.df5c06p-3")))
+    for x, direction in ((lo, 1), (hi, -1)):
+        for _ in range(8):
+            x = _neighbor(x, direction)
+            if not lo <= x <= hi:
+                break
+            pts.add(x)
     if lo <= 0.0 <= hi:
         pts.add(0.0)
         pts.add(_neighbor(0.0, 1))
@@ -1545,6 +1558,9 @@ def _compare_scalar(
                 dep_depth=int(plan_dict["dep_depth"]),
             )
         )
+        rows[-1].update({k: plan_dict[k] for k in (
+            "cert_grid_n", "validation_scope", "certified", "domain", "worst_x"
+        )})
 
     ref_row = base_fast if base_fast is not None else base_libm
     for r in rows:
@@ -1806,7 +1822,7 @@ def emit_native_approx_expr(
 
     qual = "static inline float" if b == "metal" else "__device__ __forceinline__ float"
     return (
-        f"// Proofline 0-SFU/bounded scalar approx ({p.function}, {p.family}, "
+        f"// Proofline scalar approx ({p.function}, {p.family}, CPU FP32 grid n={p.cert_grid_n}, "
         f"max_abs_err={p.max_abs_err:.3e}, fma={p.fma_ops}, sfu={p.sfu_ops})\n"
         f"{qual} {fn_name}(float {var}) {{\n"
         f"    return {expr};\n"

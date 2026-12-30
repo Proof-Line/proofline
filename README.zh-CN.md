@@ -69,7 +69,7 @@
     <td width="33%" valign="top">
       <a href="docs/forge.md"><img src="docs/assets/readme/card-05-microkernel.svg" alt="跨厂商微核压榨与审计" width="100%"></a><br>
       <b>05 · 跨厂商微核压榨与审计</b><br>
-      按硬件代推导 fragment 归属与多级异步环，静态审计 <code>.cu/.hip/.metal/.py</code>，并生成经误差门禁认证的 0-SFU Estrin FMA 卸载（覆盖 NVIDIA/AMD/Apple/TPU/昇腾）。
+      按硬件代推导 fragment 归属与多级异步环，静态审计 <code>.cu/.hip/.metal/.py</code>，并在 CPU 网格上检验 Estrin FMA 候选。规划覆盖 TPU 和昇腾，代码生成面向 CUDA/HIP/Metal/Triton。
     </td>
     <td width="33%" valign="top">
       <a href="docs/evidence.md"><img src="docs/assets/readme/card-06-verify.svg" alt="PTX 审计、误差定位与配对实测" width="100%"></a><br>

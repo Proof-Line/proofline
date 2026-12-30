@@ -11,7 +11,7 @@ Huawei Ascend DaVinci, Habana Gaudi3, and CPU targets:
    VMEM/UB limits, register occupancy cliffs, bank-conflict XOR swizzles, and
    backward checkpoint HBM traffic.
 3. Per-tile four-unit cycle breakdown (MMA/Matrix vs SFU vs FMA vs HBM) with
-   certified 0-SFU Estrin FMA offload synthesis via ``proofline.discovery.sfu_approx``.
+   grid-tested 0-SFU Estrin FMA offload synthesis via ``proofline.discovery.sfu_approx``.
 4. Explicit Tool-vs-Agent responsibility boundary for co-design workflows
    (paired with ``proofline skill microkernel``).
 
@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any
@@ -790,15 +791,22 @@ def _cached_estrin_with_cert(
     )
 
 
-def _cached_estrin_approx(
-    fn_name: str,
-    domain: tuple[float, float],
-    tol: float,
-    max_degree: int = 7,
-) -> dict[str, Any] | None:
-    """Cached Estrin-only scalar approximation lookup (skips slow VarPro families)."""
-    estrin, _ = _cached_estrin_with_cert(fn_name, domain, tol, max_degree)
-    return estrin
+def _estrin_evidence(estrin: Mapping[str, Any], tol: float, degree_bound: dict[str, Any] | None) -> dict[str, Any]:
+    """Carry the validation scope with the estimate, without exposing cached objects."""
+    degree = int(estrin["degree_p"])
+    return {
+        **{k: estrin[k] for k in (
+            "function", "meets_eps", "cert_grid_n", "max_abs_err", "worst_x", "provenance",
+            "certified", "validation_scope", "dep_depth",
+        )},
+        "domain": list(estrin["domain"]),
+        "degree_p": degree,
+        "fma_count": int(estrin["fma_ops"]),
+        "sfu_count": int(estrin["sfu_ops"]),
+        "estrin_critical_path_cycles": estrin_critical_path_cycles(degree, 4.0),
+        "target_max_abs_err": float(tol),
+        "certified_min_degree": deepcopy(degree_bound),
+    }
 
 
 def _synthesize_offload_bundle(
@@ -826,21 +834,7 @@ def _synthesize_offload_bundle(
     )
     if not isinstance(estrin, dict):
         return None, "unavailable", None, None
-    degree_p = int(estrin.get("degree_p", 0))
-    estrin_crit_cycles = float(estrin_critical_path_cycles(degree_p, 4.0))
-    scalar_fit: dict[str, Any] = {
-        "function": spec.sfu_offload_function,
-        "domain": list(spec.sfu_offload_domain),
-        "degree_p": degree_p,
-        "fma_count": int(estrin["fma_ops"]),
-        "dep_depth": int(estrin["dep_depth"]),
-        "estrin_critical_path_cycles": estrin_crit_cycles,
-        "sfu_count": int(estrin["sfu_ops"]),
-        "max_abs_err": float(estrin["max_abs_err"]),
-        "target_max_abs_err": float(tol),
-        "meets_eps": bool(estrin.get("meets_eps", False)),
-        "certified_min_degree": cert_meta,
-    }
+    scalar_fit = _estrin_evidence(estrin, tol, cert_meta)
     if not scalar_fit["meets_eps"]:
         err = scalar_fit["max_abs_err"]
         note = (
@@ -851,7 +845,7 @@ def _synthesize_offload_bundle(
         return None, "rejected_tolerance", note, scalar_fit
     if prof.native_backend not in ("cuda", "hip", "metal", "triton"):
         note = (
-            f"Scalar Estrin fit for '{spec.sfu_offload_function}' meets tol={float(tol):.2e} "
+            f"Scalar Estrin fit for '{spec.sfu_offload_function}' meets sampled tol={float(tol):.2e} "
             f"(err={scalar_fit['max_abs_err']:.2e}), but no native code emitter exists for "
             f"backend '{prof.native_backend}'; keeping baseline SFU model."
         )
@@ -861,19 +855,9 @@ def _synthesize_offload_bundle(
     code = emit_native_approx_expr(estrin, backend=emit_backend, var="u", fn_name=fn_name)
     return (
         {
-            "function": spec.sfu_offload_function,
-            "domain": list(spec.sfu_offload_domain),
+            **scalar_fit,
             "backend": emit_backend,
             "fn_name": fn_name,
-            "certified": True,
-            "degree_p": degree_p,
-            "fma_count": int(estrin["fma_ops"]),
-            "dep_depth": int(estrin["dep_depth"]),
-            "estrin_critical_path_cycles": estrin_crit_cycles,
-            "certified_min_degree": cert_meta,
-            "sfu_count": int(estrin["sfu_ops"]),
-            "max_abs_err": float(estrin["max_abs_err"]),
-            "target_max_abs_err": float(tol),
             "sfu_saved_fwd_per_elem": spec.sfu_offload_saved_fwd,
             "sfu_saved_bwd_per_elem": spec.sfu_offload_saved_bwd,
             "sfu_reduction_fwd_pct": round(
@@ -884,8 +868,8 @@ def _synthesize_offload_bundle(
             ),
             "code": code,
         },
-        "certified",
-        None,
+        "grid_validated",
+        "Sampled CPU FP32 only; verify domain, rounding and parity on the target.",
         scalar_fit,
     )
 
@@ -915,7 +899,7 @@ def plan_microkernel_squeeze(
             f"Unknown microkernel family {family!r}; expected one of {MICROKERNEL_FAMILIES}"
         )
     spec = _FAMILIES[fam_key]
-    from proofline._utils import strict_bool, strict_int
+    from proofline._utils import strict_bool, strict_float, strict_int
 
     batch = strict_int(batch, "batch", min_val=1)
     num_heads = strict_int(num_heads, "num_heads", min_val=1)
@@ -924,6 +908,9 @@ def plan_microkernel_squeeze(
     head_dim = strict_int(head_dim, "head_dim", min_val=1)
     strict_bool(causal, "causal")
     strict_bool(training, "training")
+    strict_bool(emit_sfu_offload, "emit_sfu_offload")
+    if sfu_max_abs_err is not None:
+        sfu_max_abs_err = strict_float(sfu_max_abs_err, "sfu_max_abs_err", exclusive_min=0.0)
     top_k = strict_int(top_k, "top_k", min_val=1, max_val=32)
     if causal_alignment not in ("top_left", "bottom_right"):
         raise ValueError("causal_alignment must be 'top_left' or 'bottom_right'")
@@ -1510,6 +1497,7 @@ def microkernel_matrix(plans: list[dict[str, Any]]) -> dict[str, Any]:
                 "est_base_us": best["est_base_us"] if best else None,
                 "est_offload_us": best["est_with_sfu_offload_us"] if best else None,
                 "sfu_offload_speedup": best["sfu_offload_est_speedup"] if best else None,
+                "sfu_offload_status": pl["sfu_offload_status"],
                 **({"constraint_revision": pl["constraint_revision"]} if "region" in pl else {}),
                 "dtype_warnings": pl["dtype_warnings"],
             }
@@ -1532,6 +1520,7 @@ def format_microkernel_report(report: Mapping[str, Any]) -> str:
         lines = [
             f"[Microkernel Squeeze Matrix] family={report['family']} dtype={report['dtype']} "
             f"training={report['training']} (ANALYTICAL_ZERO_GPU)",
+            "Offload predictions use CPU FP32 grid checks, not all-input proofs or device timings.",
             f"{'Device':<22} {'Arch':<7} {'Backend':<7} {'Tile':<12} {'Stg':>3} {'Occ%':>5} "
             f"{'Dom':<12} {'Base(us)':>9} {'Offl(us)':>9}",
             "-" * 96,
@@ -1574,7 +1563,8 @@ def format_microkernel_report(report: Mapping[str, Any]) -> str:
     if isinstance(off, Mapping):
         lines.append(
             f"  SFU Offload: {off['function']} -> {off['fn_name']} ({off['backend']}, "
-            f"FMA={off['fma_count']}, SFU={off['sfu_count']}, max_err={off['max_abs_err']:.2e}, "
+            f"FMA={off['fma_count']}, SFU={off['sfu_count']}, CPU FP32 grid n={off.get('cert_grid_n', '?')}, "
+            f"sample max_err={off['max_abs_err']:.2e}, "
             f"fwd -{off['sfu_reduction_fwd_pct']}% / bwd -{off['sfu_reduction_bwd_pct']}% SFU)"
         )
     elif report.get("sfu_offload_note"):

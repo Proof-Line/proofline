@@ -46,6 +46,14 @@ It does not prune rounded programs from the sampled search.
 from estimates conditional on Decimal samples (`conditional_min_degree_lb`).
 Neither is an upper bound on a candidate's error.
 
+`grid_validated` and `meets_eps` mean that the **sample** maximum met the
+budget. `cert_grid_n` is the actual number of distinct FP32 inputs, including
+endpoint neighbours and retained counterexamples. Inspect `domain`, `worst_x`
+and `max_abs_err`. Even when a helper is emitted, `certified=false`:
+`CERTIFIED_GRID_LINF_FP32` is a legacy label for CPU grid replay only. Check
+the actual domain, backend rounding and end-to-end parity before adopting
+it. Only a separate upper-bound proof could establish an all-input claim.
+
 ## Cross-vendor micro-kernel contracts and source audits
 
 For hand-tuned or agent-authored CUDA, HIP, Metal, and accelerator kernels
@@ -76,7 +84,7 @@ with the same inline `ir` and `constraints` fields as `scaffold`.
 
 `microkernel` maps each target's Constraint IR to its matrix/fragment
 ownership contract, multi-stage ring-buffer sizing, 4-unit cycle breakdown
-(`mma` / `sfu` / `fma` / `hbm`), and certified 0-SFU Estrin FMA replacements
+(`mma` / `sfu` / `fma` / `hbm`), and grid-tested 0-SFU Estrin FMA candidates
 (`emit_native_approx_expr` for CUDA/HIP/Metal/Triton). `audit-kernel`
 statically flags ISA/wavefront traps (such as `wgmma`/`tcgen05` on `sm120` or
 32-lane masks on AMD CDNA wave64), single-buffered async staging, dense inner

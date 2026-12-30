@@ -196,6 +196,23 @@ def test_callable_name_does_not_select_a_theorem_or_cost_model():
     assert sfu.synthesize_scalar_approx("log2_1p", **kw)["certified_min_degree"]["lean_certificates"]
 
 
+@pytest.mark.parametrize(("fn", "domain", "tol", "x", "degree"), [
+    ("log2_1p", (0, 1), 4.1e-7, float.fromhex("0x1.fffff2p-1"), 7),
+    ("exp2", (-1, 0), 1e-7, float.fromhex("-0x1.df5c06p-3"), 6),
+])
+def test_retained_off_grid_counterexamples_are_checked(fn, domain, tol, x, degree):
+    report = sfu.synthesize_scalar_approx(
+        fn, domain=domain, max_abs_err=tol, max_degree=degree, families=("estrin_poly",)
+    )
+    p = report["best_gpu"]
+    assert x in sfu._cert_grid(*domain, 4096, p["knot"])
+    assert p["validation_scope"] == "cpu_fp32_grid" and not p["certified"]
+    err = abs(sfu.eval_approx_scalar(p, x) - sfu._FUNCTIONS[fn](x))
+    assert err <= p["max_abs_err"] and (not p["meets_eps"] or err <= tol)
+    if p["meets_eps"]:
+        assert p["knot"] is not None  # the original unsplit candidate fails
+
+
 def test_static_and_decimal_degree_evidence_are_separate():
     from proofline.scheduling.tight_bounds import certify_min_estrin_degree
 
