@@ -164,7 +164,15 @@ taskset -c 8-19 .venv/bin/python -m benchmarks.community.compare_training \
 See `build/community/compare/training/summary.md` and `report.json`.
 Use `--models stories` or `--models mlp` to select one workload,
 `--resume` to reuse completed workload and isolated setup observations,
-or `--summary-only` to render a saved run. The second command reads the
+or `--summary-only` to render a saved run. Reuse requires the original
+revision, benchmark and provenance helper digests, native binary, workload
+settings and environment (including affinity, workers and compiler threads).
+A per-run identifier also binds inputs, weights, published trees and routes
+to isolated samples. Old reports without this metadata are for inspection
+only. Use a new output directory rather than attributing old samples to a
+new run. These checks detect drift, not deliberate forgery.
+
+The second command reads the
 published Stories projects and writes `stories/derivatives.json`; with
 `--resume` it computes only missing probes at the requested seed.
 It uses the private generator initialization hook in PyTorch 2.11
