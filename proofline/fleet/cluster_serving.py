@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -16,7 +14,7 @@ from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.config import settings
-from proofline.fleet import profiles
+from proofline.fleet import profiles, serving_evidence
 from proofline.fleet.profiles import ClusterTopologySpec
 from proofline.fleet.resources import (
     _MIB,
@@ -153,11 +151,6 @@ class ServingStudy:
     resident_extra_bytes: float = 0.0
 
 
-def _revision(scope: str, payload: object) -> str:
-    data = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
-    return f"{scope}-v1:" + hashlib.sha256(data.encode()).hexdigest()
-
-
 def _histogram(
     buckets: list[tuple[float, float, float]],
 ) -> tuple[tuple[float, float, float], ...]:
@@ -235,6 +228,8 @@ def _placement(
             "mode": "colocated",
             "feasible": not row.limit,
             "group_gpus": row.group,
+            "tp": row.tp,
+            "ep": row.ep,
             "replicas": row.replicas,
         }
         if not row.limit:
@@ -318,6 +313,7 @@ def analyze_cluster_inference(
     gen_len_mean: int | None = None,
     gen_len_cv: float | None = None,
     request_mix: Sequence[Mapping[str, Any]] | None = None,
+    serving_context: Mapping[str, Any] | None = None,
     arrival_qps: float | None = None,
     arrival_cv: float | None = None,
     ttft_p99_slo_ms: float | None = None,
@@ -412,6 +408,7 @@ def analyze_cluster_inference(
     if arrival_qps is not None:
         _strict_float(arrival_qps, "arrival_qps", exclusive_min=0.0)
 
+    context = serving_evidence.run_context(serving_context, arrival_qps)
     buckets: list[tuple[float, float, float]] = []
     if request_mix is None:
         prompt: float = float(_strict_int(prompt_len_mean, "prompt_len_mean", min_val=1))
@@ -507,10 +504,31 @@ def analyze_cluster_inference(
             # Keep the diagnostic batch for deployments that cannot fit a request.
             depth_comparison = _depth_metrics(norm_depth, plan.diagnostic_depth)
 
-        return _sanitize_json(
+        report = _sanitize_json(
             {
                 "kind": "cluster_inference",
-                "traffic_revision": _revision("traffic", asdict(demand)),
+                "traffic_revision": serving_evidence.revision(
+                    "traffic", asdict(demand)
+                ),
+                "deployment_revision": serving_evidence.revision(
+                    "deployment",
+                    {
+                        "world_size": ws,
+                        "quant": asdict(qspec),
+                        "policy": asdict(policy),
+                        "kv_per_token": rank.kv_per_token,
+                        "pool_fraction": kv_util,
+                        "reserve_gib": vres,
+                        "skew": skew_v,
+                        "jitter": study.jitter,
+                        "prefix_hit": base_hit,
+                        "router": prefix_router,
+                        "transfer": kv_transfer_path,
+                        "layerwise": study.layerwise,
+                        "chunked": study.chunked,
+                    },
+                ),
+                "serving_context": context,
                 **bound.identity,
                 **(
                     {"fleet_hourly_usd": ws * bound.hourly_usd}
@@ -533,6 +551,7 @@ def analyze_cluster_inference(
                     "gen_len_cv": round(requests.generation_cv, 3),
                     "kv_per_req_mean_MiB": round(plan.kv_per_request / _MIB, 3),
                     "prefix_router": prefix_router,
+                    "chunked_prefill": study.chunked,
                     "base_prefix_hit_rate": base_hit,
                     "ttft_p99_slo_ms": ttft_slo,
                     "tpot_p99_slo_ms": tpot_slo,
@@ -545,3 +564,6 @@ def analyze_cluster_inference(
                 "provenance": "DERIVED_AND_ESTIMATED",
             }
         )
+        report["serving_identity"] = serving_evidence.expected_identity(report)
+        report["prediction_revision"] = serving_evidence.prediction_revision(report)
+        return report

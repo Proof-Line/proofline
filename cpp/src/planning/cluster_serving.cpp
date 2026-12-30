@@ -292,7 +292,7 @@ struct Scenario {
         const Pool pool{tp, ep, group};
         KvAdmission admission = memory.check(pool, pool);
         const Count limit = admission.max_batch;
-        Colocated best{group, replicas, limit ? Limit::none : Limit::memory};
+        Colocated best{group, replicas, tp, ep, limit ? Limit::none : Limit::memory};
         if (!limit) {
             best.admission = std::move(admission);
             return best;
@@ -328,7 +328,7 @@ struct Scenario {
             );
             if (!best.batch
                 || rank(score, p.overload_weight) > rank(best.throughput, p.overload_weight))
-                best = {group, replicas, Limit::none, c.batch, score, p99};
+                best = {group, replicas, tp, ep, Limit::none, c.batch, score, p99};
         }
         best.admission = std::move(admission);
         return best;

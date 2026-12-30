@@ -257,6 +257,8 @@ bind_cluster_serving(py::module_& m) {
         .def_readonly("admission", &Colocated::admission)
         .def_readonly("depth", &Colocated::depth)
         .def_readonly("group", &Colocated::group)
+        .def_readonly("tp", &Colocated::tp)
+        .def_readonly("ep", &Colocated::ep)
         .def_readonly("replicas", &Colocated::replicas)
         .def_property_readonly("limit", [](const Colocated& row) { return label(row.limit); })
         .def_readonly("batch", &Colocated::batch)

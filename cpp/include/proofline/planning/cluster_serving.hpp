@@ -99,7 +99,7 @@ struct KvAdmission {
 };
 
 struct Colocated {
-    Count group, replicas;
+    Count group, replicas, tp, ep;
     Limit limit;
     Count batch{};
     Throughput throughput{};
