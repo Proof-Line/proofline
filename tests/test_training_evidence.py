@@ -53,6 +53,26 @@ def test_reuse_requires_an_unchanged_environment_and_revision():
         evidence.validate_resume(old, current)
 
 
+def test_derivatives_require_run_model_route_inputs_and_offset_seed():
+    run = sample()
+    run["cpu"] = False
+    run["run_id"] = evidence.run_id(run)
+    case = run["cases"]["stories"]
+    case["case_id"] = evidence.case_id(run["run_id"], "stories", case)
+    point = {"case_id": case["case_id"], "route": "compile", "seed": 100010}
+    data = {"compile": point}
+    evidence.validate_probes(run, case, data)
+    for field, changed in (("case_id", None), ("route", "other"), ("seed", 100007)):
+        with pytest.raises(ValueError):
+            evidence.validate_probes(run, case, {"compile": {**point, field: changed}})
+    for published in ({}, {**case, "identity": {}}, sample()["cases"]["stories"]):
+        with pytest.raises(ValueError):
+            evidence.validate_probes(run, published, data)
+    cpu = sample()
+    with pytest.raises(ValueError):
+        evidence.validate_probes(cpu, cpu["cases"]["stories"], {})
+
+
 def test_cases_and_isolated_samples_are_not_portable_between_runs():
     run = sample()
     case = run["cases"]["stories"]
