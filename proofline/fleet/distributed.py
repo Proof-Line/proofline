@@ -934,12 +934,10 @@ def prove_distributed_step_z3(
 
     t_uncond_us = max(Fraction(1, 10**6), min(t_exact_us, max(comp_us, hbm_us))) if t_exact_us > 0 else Fraction(1, 10**6)
     t_alg_sched_us = max(t_uncond_us, t_exact_us)
-    t_meas_us = max(t_alg_sched_us, _exact_frac(report_t_us))
     ladder = BoundLadder(
         t_uncond=t_uncond_us,
         t_alg=t_alg_sched_us,
         t_sched=t_alg_sched_us,
-        t_meas=t_meas_us,
         unit="us",
         label=f"dist_{sched_key}_pp{pp}",
     )

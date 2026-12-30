@@ -467,6 +467,46 @@ def test_higham_precision_bw_and_launch_hiding_regressions() -> None:
 # ============================================================================
 
 
+def _check_model_ladder(cert):
+    from proofline.commands.flat_reports import _format_comparability_lines
+
+    ladder = cert["bound_ladder"]
+    assert ladder["measurement_status"] == "not_provided"
+    assert ladder["is_sound"] is None
+    assert ladder["measured"] is ladder["exact_rat"]["measured"] is None
+    assert ladder["efficiency_sched"] is ladder["efficiency_uncond"] is None
+    gaps = ladder["gaps"]
+    assert gaps["engineering_headroom"] is gaps["total_gap"] is None
+    assert gaps["schedule_tax"] >= 0 and gaps["algorithmic_tax"] >= 0
+    line = _format_comparability_lines(cert)[0]
+    assert "[Ladder:MODEL_ONLY]" in line and "meas=unavailable" in line and "eta=" not in line
+
+
+def test_partial_ladder_cannot_issue_four_tier_certificates() -> None:
+    from proofline.graph.certificates import emit_bound_ladder_cert
+
+    model = cmp_mod.BoundLadder(10, 12, 13)
+    _check_model_ladder({"bound_ladder": model.to_dict()})
+    assert model.at_tier("schedule_class") == 13
+    for operation in (
+        model.gap_decomposition,
+        model.efficiency,
+        lambda: model.as_interval("uncond"),
+        lambda: model.at_tier("measured"),
+        lambda: emit_bound_ladder_cert(model),
+    ):
+        with pytest.raises(ValueError, match="measurement"):
+            operation()
+    assert cmp_mod.BoundLadder(10, 9, 13).is_sound is False
+    for invalid in (True, -1, 0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="t_meas"):
+            cmp_mod.BoundLadder(10, 12, 13, invalid)
+    for t in (12, 13, 14):
+        checked = cmp_mod.BoundLadder(10, 12, 13, t).to_dict()
+        assert checked["measured"] == t and checked["is_sound"] is (t >= 13)
+        assert checked["efficiency_sched"] == 13 / t
+
+
 def test_bound_ladder_soundness_falsifier_and_comparability_contract() -> None:
     """BoundLadder monotonicity, soundness falsifier, TIER_MISMATCH, STRICT_DOMINANCE vs OVERLAP."""
     good = cmp_mod.BoundLadder(Fraction(100), Fraction(120), Fraction(150), Fraction(200), label="A")
@@ -635,6 +675,7 @@ def test_z3_concurrent_hbm_l2_simultaneous_overlap() -> None:
     )
     cert = prove_concurrent_makespan_z3([job], dev, mode="multiprocess")
     assert cert["proven"] is True
+    _check_model_ladder(cert)
     assert cert["hbm_l2_concurrent_ports"] is True
     assert cert["T_concurrent_floor_us"] == pytest.approx(100.0, rel=1e-5)
     assert cert["T_concurrent_floor_us"] < 150.0  # Must NOT sum 100 + 80 = 180 us!
@@ -677,6 +718,8 @@ def test_z3_cluster_training_non_circular_mutation() -> None:
     }
     res8 = prove_cluster_training_z3(base_report, min_goodput_mfu_pct=20.0, min_ettr=0.90)
     assert res8["z3_available"] is True
+    _check_model_ladder(res8)
+    assert res8["multi_obj_cert"]["scope"] == "model_only"
     assert res8["proven_physical_floor"] is True
     assert res8["T_pipeline_exact_ms"] == pytest.approx(55.0, rel=1e-9)
     assert res8["T_step_floor_ms"] == pytest.approx(55.0, rel=1e-9)
@@ -720,6 +763,7 @@ def test_z3_distributed_exact_zb_and_dualpipe_parity() -> None:
             None, None, None, None, report=synthetic_report, pipeline_schedule=sched  # type: ignore[arg-type]
         )
         assert cert["proven"] is True
+        _check_model_ladder(cert)
         assert cert["T_step_floor_us"] == pytest.approx(expected, rel=1e-9)
         assert cert["farkas_sensitivity"]["closed_form_parity"] is True
 
@@ -774,6 +818,7 @@ def test_z3_serving_moe_rtx5090_spill_and_trajectory() -> None:
         ds, rtx5090, prompt_len=1024, gen_len=4, batch_size=1, quant="w4a16",
         page_size_tokens=16, shared_prefix_tokens=512, spec_alpha=0.8, spec_draft_ratio=0.1,
     )
+    _check_model_ladder(traj)
     assert traj["proven"] is True
     assert traj["farkas_sensitivity"]["closed_form_parity"] is True
     assert traj["speculative_bound"] is not None

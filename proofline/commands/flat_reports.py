@@ -79,13 +79,20 @@ def _format_comparability_lines(cert: dict[str, Any]) -> list[str]:
 
     if isinstance(ladder, dict):
         u = str(ladder.get("unit", "us"))
-        status = "SOUND" if ladder.get("is_sound", True) else "FALSIFIED"
+        measured = ladder.get("measured")
+        efficiency = ladder.get("efficiency_sched")
+        status = "MODEL_ONLY" if measured is None else "UNCHECKED"
+        if ladder.get("is_sound") is False:
+            status = "FALSIFIED"
+        elif measured is not None and ladder.get("is_sound") is True:
+            status = "SOUND"
+        observation = "meas=unavailable" if measured is None else f"meas={measured:.3f}{u}"
+        if measured is not None and efficiency is not None:
+            observation += f" (eta={efficiency * 100.0:.1f}%)"
         lines.append(
             f"  [Ladder:{status}] uncond={ladder.get('uncond', 0.0):.3f}{u} "
-            f"<= alg={ladder.get('alg_family', 0.0):.3f}{u} "
-            f"<= sched={ladder.get('schedule_class', 0.0):.3f}{u} "
-            f"<= meas={ladder.get('measured', 0.0):.3f}{u} "
-            f"(eta={ladder.get('efficiency_sched', 0.0) * 100.0:.1f}%)"
+            f"alg={ladder.get('alg_family', 0.0):.3f}{u} "
+            f"sched={ladder.get('schedule_class', 0.0):.3f}{u} {observation}"
         )
     elif tier:
         lines.append(f"  [Tier] {tier}")

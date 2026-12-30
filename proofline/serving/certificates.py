@@ -490,7 +490,6 @@ def prove_llm_trajectory_z3(
         t_uncond=t_uncond_us,
         t_alg=t_e2e_ladder_us,
         t_sched=t_e2e_ladder_us,
-        t_meas=t_e2e_ladder_us,
         unit="us",
         label=f"llm_traj_{model.name}_{device.name}",
     )

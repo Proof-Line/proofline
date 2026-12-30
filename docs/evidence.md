@@ -5,6 +5,22 @@ counter values) from **choices** (which events count as device copies, how to
 classify bottlenecks, how much analysis work to spend). The same trace can be
 replayed under another policy without changing the trace or recompiling a kernel.
 
+## Model bounds are not measurements
+
+A `bound_ladder` can contain only analytical tiers. In a trajectory, distributed,
+cluster training or concurrent proof, `measured` (also in `exact_rat`), both
+efficiencies, total gap and engineering headroom are **null**. The analytical
+taxes are still available. With no measurement, `is_sound` is unknown (null)
+unless the analytical tiers already contradict each other. A model floor,
+a serial queue estimate or a straggler forecast is not an observation.
+Cluster training's multi-objective intervals compare model estimates only.
+
+Only supply `BoundLadder(..., t_meas=...)` for an independently timed, matching
+workload in the same units. `measurement_status="provided"` reports the
+caller's assertion, not authentication. Four-tier certificates, intervals
+and ratios require this value. A measurement below a bound falsifies it;
+it is never raised to the predicted floor.
+
 ## Replay a semantic prediction
 
 `proofline gap --from ir MODEL.json --constraints DEVICE.json` and the
