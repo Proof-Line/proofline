@@ -282,7 +282,12 @@ facts against the matching checkout.
   symbolic and resolved targets, argument facts and location. A shared
   function has one summary. At two sites with shapes `[8,16]` and
   `[256,16]`, the shared axis can be `x_axis0` while the edges retain both
-  actual sizes. There is no call-string dimension on program identity.
+  actual sizes. Linking propagates argument and return changes to a fixed
+  point, including dtype, device and layout when rank is unknown. Conflicting
+  known fields remain unspecified in the shared summary, regardless of call
+  order; mixed view layouts are treated as strided. Non-convergence raises
+  rather than publishing provisional facts. There is no call-string dimension
+  on program identity.
   Method symbols identify definitions. Field lookup follows the receiver:
   an inherited `Base.forward` selected through `Derived` uses the latter's
   members, including through a helper or a sequential slot. If several

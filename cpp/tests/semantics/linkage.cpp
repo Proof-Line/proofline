@@ -129,6 +129,40 @@ check_composition() {
         link_program({{}, {map, next, root}}, {"main", {{"value", {Shape{"B", "16"}}}}});
     assert(linked.functions.back().facts.at(2).type.shape == Shape({"B", "16"}));
     assert(linked.calls.back().inputs.at("x").shape == Shape({"B", "16"}));
+    for (const ValueType& type : std::vector<ValueType>{
+             {std::nullopt, "fp16", "cuda:2"},
+             {std::nullopt, "", "", "strided"},
+             {Shape{}, "fp16", "cuda:2"},
+         }) {
+        const auto chain = link_program({{}, {map, next, root}}, {"main", {{"value", type}}});
+        assert(chain.calls.back().inputs.at("x") == type);
+        assert(chain.functions[1].inputs.at("x") == type);
+        assert(chain.functions.back().facts.at(2).type == type);
+        assert(chain.program.functions.back().terms.back().type == type);
+    }
+}
+
+void
+check_conflicts() {
+    const Function map{.symbol = "f", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}};
+    for (const int different : {0, 1, 2}) {
+        Function root{
+            .symbol = "main",
+            .parameters = {"x", "y"},
+            .terms = {arg(0, "x"), arg(1, "y")}
+        };
+        for (int i = 0; i < 3; ++i) {
+            root.terms.push_back(
+                {.id = 2 + i, .op = "call", .inputs = {i == different ? 1 : 0}, .target = "f"}
+            );
+            root.outputs.push_back(2 + i);
+        }
+        const ValueType x{std::nullopt, "fp16", "cuda:2", "contiguous"};
+        const ValueType y{std::nullopt, "fp32", "cpu", "strided"};
+        const auto graph = link_program({{}, {map, root}}, {"main", {{"x", x}, {"y", y}}});
+        const auto& common = graph.functions.front().inputs.at("x");
+        assert(common.dtype.empty() && common.device.empty() && common.layout == "strided");
+    }
 }
 
 void
@@ -374,6 +408,7 @@ main() {
     Program program = project();
     check_calls(program);
     check_composition();
+    check_conflicts();
     check_indirect_selection();
     check_inherited_entry();
     check_workload();

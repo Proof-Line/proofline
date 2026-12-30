@@ -77,6 +77,34 @@ axis(const std::string& slot, std::size_t i) {
     return slot + "_axis" + std::to_string(i);
 }
 
+// Unknown is not a disagreement. Once two known callers conflict, a later
+// occurrence cannot restore either value within this join. Recompute each
+// join from the current edges, since a provisional input may be refined.
+struct CommonField {
+    std::optional<std::string_view> first;
+    bool conflict{};
+    bool strided{};
+
+    void
+    observe(const std::string& field, bool ranked, bool layout = false) {
+        if (!ranked && field.empty())
+            return;
+        if (!first)
+            first = field;
+        else if (*first != field) {
+            conflict = true;
+            strided |= layout && refinement::mixed_view_layouts(*first, field);
+        }
+    }
+
+    [[nodiscard]] std::string
+    result() const {
+        if (strided)
+            return "strided";
+        return conflict || !first ? std::string{} : std::string{*first};
+    }
+};
+
 // In f(f(x)), the outer call initially has no rank. Use the known rank to
 // form a symbolic transfer function for f; its extents stay unconstrained
 // until all call sites report them. A known rank conflict remains unknown.
@@ -90,31 +118,18 @@ common_types(const std::vector<const CallEdge*>& callers, InputTypes CallEdge::*
         auto& [name, type] = *it;
         const auto slot = state ? "state." + name : name;
         bool missing = false, unknown = !type.shape, conflict = false;
-        for (std::size_t i = 1; i < callers.size(); ++i) {
-            const auto& values = callers[i]->*group;
+        CommonField dtype, device, layout;
+        for (const auto* caller : callers) {
+            const auto& values = caller->*group;
             const auto arg = values.find(name);
             if (arg == values.end()) {
                 missing = true;
                 break;
             }
             const ValueType& incoming = arg->second;
-            // An unranked downstream occurrence can be waiting on this
-            // same function's output. Let the first known occurrence seed
-            // the summary instead of erasing its dtype and placement.
-            const auto merge = [&](std::string& existing, const std::string& other) {
-                if (!type.shape && existing.empty())
-                    existing = other;
-                else if (existing != other && (incoming.shape || !other.empty()))
-                    existing.clear();
-            };
-            merge(type.dtype, incoming.dtype);
-            merge(type.device, incoming.device);
-            // A shared helper receiving both x and x.T has no single stride
-            // map. Retain the possibility of a view for static dispatch.
-            if (refinement::mixed_view_layouts(type.layout, incoming.layout))
-                type.layout = "strided";
-            else
-                merge(type.layout, incoming.layout);
+            dtype.observe(incoming.dtype, incoming.shape.has_value());
+            device.observe(incoming.device, incoming.shape.has_value());
+            layout.observe(incoming.layout, incoming.shape.has_value(), true);
             if (!incoming.shape)
                 unknown = true;
             else if (!type.shape)
@@ -126,6 +141,9 @@ common_types(const std::vector<const CallEdge*>& callers, InputTypes CallEdge::*
                     if ((*type.shape)[k] != (*incoming.shape)[k])
                         (*type.shape)[k] = axis(slot, k);
         }
+        type.dtype = dtype.result();
+        type.device = device.result();
+        type.layout = layout.result();
         if (conflict || (state && unknown))
             type.shape.reset();
         else if (unknown && type.shape)
@@ -485,7 +503,6 @@ class Linker {
         return value;
     }
 
-    std::set<std::pair<std::size_t, std::string>> known_arguments_;
     // A definition has at most one exact receiver. Distinct subclasses can
     // share the same method; keep their constructor state on the call edges.
     std::unordered_map<std::string_view, std::string> receivers_;
@@ -964,8 +981,6 @@ class Linker {
         if (!edge.recursive && (!arguments.strides.empty() || strides_.contains(&edge))) {
             auto& known = strides_[&edge];
             if (arguments.strides != known) {
-                for (const auto& [key, _] : arguments.strides)
-                    known_arguments_.emplace(site, "stride." + key);
                 known = std::move(arguments.strides);
                 changes_[index].incoming = true;
             }
@@ -976,16 +991,11 @@ class Linker {
         if (!edge.recursive && (!arguments.scalars.empty() || scalars_.contains(&edge))) {
             auto& known = scalars_[&edge];
             if (arguments.scalars != known) {
-                for (const auto& [key, _] : arguments.scalars)
-                    known_arguments_.emplace(site, key);
                 known = std::move(arguments.scalars);
                 changes_[index].incoming = true;
             }
         }
         if (!edge.recursive) {
-            for (const auto& [key, type] : edge.inputs)
-                if (type.shape)
-                    known_arguments_.emplace(site, key);
             const auto live = exits_.find(index);
             const auto& outputs = live == exits_.end() ? fn.outputs : live->second.values;
             if (live != exits_.end() && live->second.result)
@@ -1266,16 +1276,21 @@ public:
         // then return facts up. Back edges are retained as recursive calls.
         changes_.resize(result_.functions.size());
         returned_.resize(result_.functions.size());
-        std::size_t seen;
+        // A return can change an already-known input (even without rank),
+        // or retract a provisional type. Drain the actual dirty frontier, not
+        // a counter of slots which have ever acquired a shape. Never publish
+        // an unstable summary if a transfer oscillates.
+        std::size_t remaining = 4 * (1 + result_.calls.size() + result_.functions.size());
         do {
+            if (remaining-- == 0)
+                throw std::runtime_error("Call-edge facts failed to converge during linkage");
             for (std::size_t i = result_.functions.size(); i-- > 0;)
                 evaluate(i, true);
-            seen = known_arguments_.size();
             for (std::size_t i = 0; i < result_.functions.size(); ++i)
                 evaluate(i, false);
-            // In b(a(x)), the upward walk may reveal a tensor rank or a
-            // scalar value for b. A site can discover each slot once.
-        } while (known_arguments_.size() != seen);
+        } while (std::ranges::any_of(changes_, [](const Changes& pending) {
+            return pending.incoming || !pending.values.empty();
+        }));
         for (auto& function : result_.program.functions) {
             const auto& table = result_.functions[indices_.at(function.symbol)].facts;
             for (auto& term : function.terms) {

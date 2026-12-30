@@ -51,6 +51,43 @@ class Casts(torch.nn.Module):
     assert results[-1]["layout"] == "contiguous"
 
 
+def test_unranked_fixed_point_is_independent_of_other_calls(tmp_path: Path) -> None:
+    source = tmp_path / "chain.py"
+    source.write_text(
+        """def a(x): return x
+def b(x): return x
+def c(x): return x
+def inside(z): return z
+def outside(z): return z
+def chain(x): return c(b(a(x)))
+def independent(x, z): return c(b(a(x))), outside(inside(z))
+def mixed(x, z): return c(b(a(x))), c(z)
+def first(x, z): return c(z), c(x), c(x)
+def middle(x, z): return c(x), c(z), c(x)
+def last(x, z): return c(x), c(x), c(z)
+"""
+    )
+    image = compile_files(source, library=True)
+    for entry in ("chain", "independent", "mixed", "first", "middle", "last"):
+        x = {"dtype": "fp16", "device": "cuda:2"}
+        z: Document = {"dtype": "fp32", "device": "cpu"}
+        if entry in ("mixed", "independent"):
+            z["shape"] = [4, 16]
+        inputs = {"x": x} if entry == "chain" else {"x": x, "z": z}
+        direct = compile_files(source, library=True, stage="link", entry=entry, inputs=inputs)
+        linked = from_ir(image, stage="link", entry=entry, inputs=inputs)["linkage"]
+        assert linked == direct["linkage"]
+        functions = {f["symbol"].split(".")[-1]: f for f in linked["functions"]}
+        common = functions["c"]["inputs"]["x"]
+        if entry in ("chain", "independent"):
+            assert common == {**x, "shape": None, "layout": ""}
+            edge = next(e for e in linked["calls"] if e["target"].endswith(".c"))
+            call = next(f for f in functions[entry]["facts"] if f["id"] == edge["site"])
+            assert call["type"] == edge["inputs"]["x"] == common
+        else:
+            assert not common["dtype"] and not common["device"]
+
+
 def test_unranked_tensor_still_has_partial_type(tmp_path: Path) -> None:
     (tmp_path / "unranked.py").write_text(
         """from torch import nn
