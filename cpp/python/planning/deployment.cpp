@@ -79,7 +79,8 @@ bind_deployment(py::module_& m) {
                 double,
                 double,
                 bool,
-                bool
+                bool,
+                Count
             >(),
             py::arg("tp_degrees"),
             py::arg("batch_growth"),
@@ -93,7 +94,8 @@ bind_deployment(py::module_& m) {
             py::arg("slow_collective_us"),
             py::arg("pd_min_speedup"),
             py::arg("chunked_prefill"),
-            py::arg("allow_pd_disagg")
+            py::arg("allow_pd_disagg"),
+            py::arg("max_concurrency") = Count{0}
         );
     py::class_<Offer>(m, "Offer")
         .def(

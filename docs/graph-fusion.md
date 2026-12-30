@@ -661,7 +661,7 @@ checks the selected tile boundary and the first column beyond it. For
 matrix product and final ReLU still cover the same output elements.
 
 On 2026-12-24 UTC, combining this change with the
-[updated Triton launch table](https://github.com/kongtou20070406/proofline/pull/9)
+[updated Triton launch table](https://github.com/Proof-Line/proofline/pull/9)
 selected B=64 for this input. We forced `triton.tile_recompute` and profiled
 the exported FP32 program on an RTX 3070 Ti Laptop with PyTorch 2.11.0+cu128,
 Triton 3.6.0 and TF32 disabled. At N=64, 65, 128 and 129, CUDA recorded one

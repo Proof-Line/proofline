@@ -57,6 +57,7 @@ class FitRequest:
     bindings: LinkFacts | None = None
     model_ref: str | None = None
     context_len: int | None = None
+    max_concurrency: int | None = None
 
     def __setstate__(self, state: list[Any]) -> None:
         # Frozen slots are pickled positionally. Older requests end at
@@ -111,7 +112,12 @@ class ServingPlan:
 def fit(request: FitRequest) -> ServingPlan:
     from proofline._native import deployment, launch_plan, serving_ir
     from proofline.presentation.launch import render_launch
-    from proofline.serving.deployment import Offer, Study, prepare_study
+    from proofline.serving.deployment import (
+        Offer,
+        Study,
+        parse_device_price_spec,
+        prepare_study,
+    )
     from proofline.serving.economics import report, sweep_report
     from proofline.serving.ir import serving_input
     from proofline.serving.launch import plan_launch
@@ -139,6 +145,7 @@ def fit(request: FitRequest) -> ServingPlan:
         ttft_slo_ms=request.ttft_slo_ms,
         tpot_slo_ms=request.tpot_slo_ms,
         prefix_cache_hit_rate=request.prefix_cache_hit_rate,
+        max_concurrency=request.max_concurrency,
     )
     primary_quant: LLMQuantSpec = LLMQuantSpec(
         fmt=request.quant,
@@ -154,7 +161,31 @@ def fit(request: FitRequest) -> ServingPlan:
         count: int = machine.count
         primary: Offer = study.quote(machine, primary_quant)
         formats: list[Offer] = study.quote_sweep(machine, request.sweep)
-    offers: list[Offer] = [study.offer(device, primary_quant) for device in compare]
+    offers: list[Offer] = []
+    for device in compare:
+        explicit_price: float | None = None
+        spec_target: str | GPU | FitTarget | ConstraintIR = device
+        if isinstance(device, str):
+            spec_target, explicit_price = parse_device_price_spec(device)
+        elif hasattr(device, "hourly_usd") and isinstance(
+            getattr(device, "hourly_usd", None), (int, float)
+        ):
+            # FitTarget carries its own optional tariff; leave explicit overrides intact.
+            explicit_price = getattr(device, "hourly_usd")
+        with study.machine(spec_target, hourly_usd=explicit_price) as cmp_machine:
+            if (
+                explicit_price is None
+                and request.hourly_usd is not None
+                and isinstance(device, str)
+                and cmp_machine.gpu.name == gpu.name
+            ):
+                offers.append(
+                    study.offer(
+                        spec_target, primary_quant, hourly_usd=request.hourly_usd
+                    )
+                )
+            else:
+                offers.append(study.quote(cmp_machine, primary_quant))
     result: deployment.Recommendation = study.request.fit(
         primary.request,
         [offer.request for offer in formats],

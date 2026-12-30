@@ -13,6 +13,7 @@ from functools import lru_cache
 from typing import Any
 
 from proofline._native import deployment, serving_ir
+from proofline._utils import strict_float, strict_int
 from proofline.config import Configuration, current_config, settings, use_config
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU, DeviceSelection
@@ -31,6 +32,23 @@ from proofline.serving.quantization import (
     _coerce_quant_spec,
     quantization_formats,
 )
+
+
+def parse_device_price_spec(spec: str) -> tuple[str, float | None]:
+    """Parse optional `[Nx]DEVICE=USD` suffix while preserving existing paths containing '='."""
+    from pathlib import Path
+
+    raw: str = spec.strip()
+    if "=" not in raw or Path(raw).is_file():
+        return raw, None
+    base, raw_price = raw.rsplit("=", 1)
+    if not base.strip():
+        raise ValueError(f"invalid device price spec {spec!r}")
+    try:
+        parsed: float = float(raw_price.strip())
+    except ValueError as exc:
+        raise ValueError(f"invalid device price in {spec!r}: {raw_price!r}") from exc
+    return base.strip(), strict_float(parsed, f"{spec} price", min_val=0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,9 +101,18 @@ class Study:
         num_gpus: int = 1,
         hourly_usd: float | None = None,
     ) -> Offer:
+        # Support optional `[Nx]DEVICE=USD` syntax in compare_gpus specs.
+        spec_target: GPU | str | FitTarget | ConstraintIR | None = gpu
+        price_override: float | None = hourly_usd
+        if isinstance(spec_target, str):
+            spec_target, parsed_price = parse_device_price_spec(spec_target)
+            if price_override is None and parsed_price is not None:
+                price_override = parsed_price
         # Historically an implicit one leaves a fleet selector intact.
         count: int | None = int(num_gpus) if int(num_gpus) > 1 else None
-        with self.machine(gpu, num_gpus=count, hourly_usd=hourly_usd) as machine:
+        with self.machine(
+            spec_target, num_gpus=count, hourly_usd=price_override
+        ) as machine:
             return self.quote(machine, quant)
 
     def quote(self, machine: BoundTarget, quant: LLMQuantSpec | str | None) -> Offer:
@@ -146,6 +173,7 @@ def prepare_study(
     chunked_prefill: bool | None = None,
     allow_pd_disagg: bool | None = None,
     vram_reserve_gib: float | None = None,
+    max_concurrency: int | None = None,
 ) -> Study:
     subject: SemanticInput | serving_ir.Model = serving_input(cfg)
     model: serving_ir.Model = prepared_model(subject)
@@ -174,6 +202,7 @@ def prepare_study(
         chunked_prefill,
         allow_pd_disagg,
         vram_reserve_gib,
+        max_concurrency,
     )
 
 
@@ -194,6 +223,7 @@ def _compile_study(
     chunked_prefill: bool | None,
     allow_pd_disagg: bool | None,
     vram_reserve_gib: float | None,
+    max_concurrency: int | None = None,
 ) -> Study:
     fit: Mapping[str, Any] = settings("fit")
     policy: ServingPolicy = serving_policy()
@@ -207,8 +237,6 @@ def _compile_study(
             raise ValueError("Supply either context_len or prefix_cache_hit_rate")
         new_tokens = prompt
         if model.kind == "tensor":
-            from proofline._utils import strict_int
-
             # Independent query and key lengths may occur in either order.
             # Tensor programs have no implicit KV storage.
             prompt = strict_int(context_len, "context_len", min_val=1)
@@ -243,6 +271,9 @@ def _compile_study(
         allow_pd_disagg=policy.allow_pd_disagg
         if allow_pd_disagg is None
         else allow_pd_disagg,
+        max_concurrency=0
+        if max_concurrency is None
+        else strict_int(max_concurrency, "max_concurrency", min_val=1),
     )
     request: deployment.Study | deployment.TensorStudy = model.study(
         policy.coefficients(gated=model.gated), scenario, limits, new_tokens

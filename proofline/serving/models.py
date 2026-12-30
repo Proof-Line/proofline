@@ -88,6 +88,8 @@ class LLMConfig:
     unquantized_lm_head: bool = False
     unquantized_embeddings: bool = False
     base_dtype: str | None = None
+    resident_aux_params: int = 0
+    non_expert_dtype: str | None = None
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Existing pickles predate the configurable rotary fallback and skip
@@ -99,6 +101,8 @@ class LLMConfig:
             ("unquantized_lm_head", False),
             ("unquantized_embeddings", False),
             ("base_dtype", None),
+            ("resident_aux_params", 0),
+            ("non_expert_dtype", None),
         ):
             if key not in state:
                 object.__setattr__(self, key, fallback)
@@ -564,6 +568,28 @@ _HF_DTYPE_ALIASES: Mapping[str, str] = {
     "float32": "fp32",
     "fp32": "fp32",
     "float": "fp32",
+    "fp8": "fp8",
+    "float8": "fp8",
+    "fp8_e4m3": "fp8",
+    "fp8_e4m3fn": "fp8",
+    "mxfp8": "mxfp8",
+    "fp4": "mxfp4",
+    "mxfp4": "mxfp4",
+    "nvfp4": "nvfp4",
+    "int8": "int8",
+    "int4": "int4",
+}
+
+_HF_DTYPE_WIDTH: Mapping[str, float] = {
+    "fp32": 4.0,
+    "bf16": 2.0,
+    "fp16": 2.0,
+    "fp8": 1.0,
+    "mxfp8": 1.03125,
+    "int8": 1.0,
+    "nvfp4": 0.5625,
+    "mxfp4": 0.53125,
+    "int4": 0.5,
 }
 
 
@@ -607,7 +633,102 @@ def _detect_hf_quant_metadata(
         )
         if has_linear_quantizer or any("embed" in entry for entry in ignored):
             meta["unquantized_embeddings"] = True
+        raw_method: Any = qcfg.get("quant_method")
+        raw_expert: Any = qcfg.get("expert_dtype")
+        if isinstance(raw_method, str) and isinstance(raw_expert, str):
+            norm_method: str | None = _HF_DTYPE_ALIASES.get(
+                raw_method.strip().lower().removeprefix("torch.")
+            )
+            norm_expert: str | None = _HF_DTYPE_ALIASES.get(
+                raw_expert.strip().lower().removeprefix("torch.")
+            )
+            if (
+                norm_method is not None
+                and norm_expert is not None
+                and _HF_DTYPE_WIDTH.get(norm_method, 0.0)
+                > _HF_DTYPE_WIDTH.get(norm_expert, 0.0)
+            ):
+                meta["non_expert_dtype"] = norm_method
     return meta
+
+
+def _detect_hf_aux_and_hybrid_kv(
+    section: Mapping[str, Any], attrs: dict[str, Any], source: str
+) -> None:
+    """Parse DeepSeek-V4.1 style Engram tables, DSpark/MTP drafters, and KV source layouts."""
+    n_layers: int = attrs["n_layers"]
+    width: int = attrs["d_model"]
+    matrices: int = mlp_matrix_count(str(attrs.get("mlp_type") or "swiglu"))
+
+    # 1. Engram n-gram embedding tables (e.g. DeepSeek-V4.1 engram_layer_ids + engram_num_embeddings)
+    engram_counts: Any = section.get("engram_num_embeddings")
+    engram_dim: Any = section.get("engram_head_dim")
+    if isinstance(engram_counts, (list, tuple)) and engram_counts and engram_dim is not None:
+        dim_val: int = _integer(engram_dim, f"{source}.engram_head_dim", 1)
+        total_rows: int = sum(
+            _integer(c, f"{source}.engram_num_embeddings[{idx}]", 0)
+            for idx, c in enumerate(engram_counts)
+        )
+        engram_params: int = total_rows * dim_val
+        if engram_params > 0:
+            attrs["ngram_params"] = max(int(attrs.get("ngram_params", 0)), engram_params)
+            attrs["resident_aux_params"] = int(attrs.get("resident_aux_params", 0)) + engram_params
+            engram_layers: Any = section.get("engram_layer_ids")
+            n_engram_layers: int = (
+                len(engram_layers)
+                if isinstance(engram_layers, (list, tuple)) and engram_layers
+                else len(engram_counts)
+            )
+            n_heads: Any = section.get("engram_n_heads") or section.get("engram_max_ngram_size")
+            rows_per_layer: int = (
+                _integer(n_heads, f"{source}.engram_n_heads", 1)
+                if n_heads is not None
+                else 4
+            )
+            attrs["ngram_lookup_rows_per_tok"] = max(1, n_engram_layers * rows_per_layer)
+
+    # 2. DSpark / MTP drafter layers (num_nextn_predict_layers + dspark_n_routed_experts)
+    n_mtp_raw: Any = section.get("num_nextn_predict_layers")
+    dspark_experts_raw: Any = section.get("dspark_n_routed_experts")
+    if n_mtp_raw is not None and dspark_experts_raw is not None and not attrs.get("mtp_params"):
+        n_mtp: int = _integer(n_mtp_raw, f"{source}.num_nextn_predict_layers", 0)
+        dspark_experts: int = _integer(dspark_experts_raw, f"{source}.dspark_n_routed_experts", 0)
+        if n_mtp > 0 and dspark_experts > 0:
+            d_exp: int = int(attrs.get("d_expert") or attrs["d_ff"])
+            n_shared: int = int(attrs.get("n_shared_experts", 0))
+            n_q: int = int(attrs["n_q_heads"])
+            n_kv: int = int(attrs.get("n_kv_heads") or n_q)
+            dh: int = int(attrs["d_head"])
+            dh_v: int = int(attrs.get("d_head_v") or dh)
+            attn_per_layer: int = width * (n_q + n_kv) * (dh + dh_v)
+            routed_per_layer: int = dspark_experts * matrices * width * d_exp
+            shared_per_layer: int = width * dspark_experts + n_shared * matrices * width * d_exp
+            attrs["mtp_params"] = n_mtp * (routed_per_layer + shared_per_layer + attn_per_layer)
+
+    # 3. Hybrid KV source layers (kv_source_layer_ids + sliding_window + optional index_topk)
+    kv_sources: Any = section.get("kv_source_layer_ids")
+    if (
+        isinstance(kv_sources, (list, tuple))
+        and kv_sources
+        and attrs.get("sliding_window")
+        and attrs.get("num_full_layers") is None
+        and attrs.get("num_sliding_layers") is None
+    ):
+        depth: int = n_layers // max(1, int(attrs.get("full_attention_interval", 1)))
+        unique_sources: set[int] = {
+            _integer(idx, f"{source}.kv_source_layer_ids", 0)
+            for idx in kv_sources
+        }
+        full_count: int = len([idx for idx in unique_sources if 0 <= idx < depth])
+        if 0 < full_count <= depth:
+            attrs["num_full_layers"] = full_count
+            attrs["num_sliding_layers"] = depth - full_count
+
+    index_topk_raw: Any = section.get("index_topk")
+    if index_topk_raw is not None and not attrs.get("sparse_attn_kv_budget"):
+        index_topk: int = _integer(index_topk_raw, f"{source}.index_topk", 0)
+        if index_topk > 0:
+            attrs["sparse_attn_kv_budget"] = index_topk
 
 
 def load_hf_config(
@@ -676,6 +797,7 @@ def load_hf_config(
     if attrs.get("kv_lora_rank") and latent_width:
         attrs["d_head"] = latent_width
     _attention_layout(attrs.pop("layer_types", None), fmt, attrs)
+    _detect_hf_aux_and_hybrid_kv(text if nested else raw, attrs, path)
     state_width: int = attrs.pop(
         "ssm_v_dim", max(fmt["min_ssm_value_width"], attrs.get("ssm_state_size", 0))
     )

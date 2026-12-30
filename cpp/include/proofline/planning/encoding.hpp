@@ -31,6 +31,7 @@ struct Encoding {
     bool explicit_cache{};
     std::string head_format{};
     std::string embed_format{};
+    std::string non_expert_format{};
 
     // Keep serving policy, replace the layout selected by the weight format.
     void bind_layout(const resources::ConstraintIR& target);

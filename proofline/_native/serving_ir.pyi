@@ -53,5 +53,6 @@ def decoder(
     base_dtype: str,
     head: bool,
     embeddings: bool,
+    non_expert_dtype: str = ...,
     /,
 ) -> dict[str, Any]: ...

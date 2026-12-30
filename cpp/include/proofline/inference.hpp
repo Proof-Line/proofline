@@ -27,6 +27,8 @@ struct FeedForward {
 struct Embedding {
     double vocabulary, vision_params, vision_work, lookup_rows;
     bool tied, full_logits;
+    double resident_aux_params{};
+    double resident_mtp_params{};
 };
 
 struct Architecture {
@@ -46,6 +48,7 @@ struct Precision {
     double unpack_cost;
     bool unpack_head;
     double embed_bytes{};
+    double non_expert_bytes{};
 };
 
 struct Coefficients {

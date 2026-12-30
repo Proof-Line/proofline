@@ -65,6 +65,7 @@ def _image(cfg: LLMConfig, reference: str, matrices: int) -> dict[str, Any]:
         cfg.base_dtype or "",
         cfg.unquantized_lm_head,
         cfg.unquantized_embeddings,
+        cfg.non_expert_dtype or "",
     )
     # The original activation label is provenance; its physical matrix
     # count is already fixed by decoder.ffn in the portable dialect.
@@ -85,6 +86,7 @@ def decoder_config(model: serving_ir.Model) -> LLMConfig:
     values: dict[str, Any] = model.decoder_fields
     values["mlp_type"] = f"matrices:{values.pop('mlp_matrices')}"
     values["base_dtype"] = values["base_dtype"] or None
+    values["non_expert_dtype"] = values.get("non_expert_dtype") or None
     return LLMConfig(**values)
 
 

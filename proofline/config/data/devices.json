@@ -554,6 +554,13 @@
     "supports_bf16": true,
     "supports_fp8": true
   },
+  "gb300": {
+    "extends": "b300",
+    "name": "GB300",
+    "host_bw_gbs": 450.0,
+    "interconnect_bw_gbs": 900.0,
+    "hourly_usd": 7.5
+  },
   "tpu_v5p": {
     "name": "TPU-v5p",
     "F": 459000000000000.0,

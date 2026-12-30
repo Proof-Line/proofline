@@ -72,7 +72,8 @@ Encoding::offer(
          head_format.empty() ? weight : profile.storage_bytes(head_format),
          software(profile) ? unpack_cost : 0.,
          head_format.empty(),
-         embed_format.empty() ? 0. : profile.storage_bytes(embed_format)},
+         embed_format.empty() ? 0. : profile.storage_bytes(embed_format),
+         non_expert_format.empty() ? 0. : profile.storage_bytes(non_expert_format)},
         devices,
         profile.usable_vram_bytes(reserve_gib),
         link / 1e9,
@@ -123,7 +124,16 @@ resolve_encoding(
         if (decoder->unquantized_embeddings && encoding.embed_format.empty())
             encoding.embed_format = base;
     }
-    for (std::string* name : {&encoding.head_format, &encoding.embed_format}) {
+    if (decoder && !decoder->non_expert_dtype.empty() && encoding.non_expert_format.empty()) {
+        const std::string non_exp = target.canonical_format(decoder->non_expert_dtype);
+        if (profile.rates().contains(non_exp)
+            && profile.storage_bytes(non_exp)
+                   > encoding.weight_bytes(profile.storage_bytes(encoding.format))) {
+            encoding.non_expert_format = non_exp;
+        }
+    }
+    for (std::string* name :
+         {&encoding.head_format, &encoding.embed_format, &encoding.non_expert_format}) {
         if (!name->empty()) {
             *name = target.canonical_format(*name);
             check_storage(*name);

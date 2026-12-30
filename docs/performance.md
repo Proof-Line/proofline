@@ -210,7 +210,7 @@ and small-product launch cap are outside this timed snapshot.
 
 ## First native engine vs. pre-native engine, 2026-12-22
 
-Reference: [29fd769](https://github.com/kongtou20070406/proofline/commit/29fd769f252712fedc06b84fee35fc59b2bdc60d).
+Reference: [29fd769](https://github.com/Proof-Line/proofline/commit/29fd769f252712fedc06b84fee35fc59b2bdc60d).
 Candidate: the first native engine at `6b2409a`, with the Release extension beside the Python source.
 Both ran in the same Linux x86-64 KVM guest (16 virtual CPUs, QEMU Virtual CPU
 2.5+, kernel 6.12.113), pinned to logical CPU 14, with CPython 3.13.5 and

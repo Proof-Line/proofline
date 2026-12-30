@@ -24,7 +24,7 @@ English · [简体中文](README.zh-CN.md)
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
-  <a href="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml"><img src="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Proof-Line/proofline/actions/workflows/ci.yml"><img src="https://github.com/Proof-Line/proofline/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-3.0.0-0f766e.svg" alt="v3.0.0"></a>
 </p>
 
@@ -97,7 +97,7 @@ All numbers below come from reproducible paired benchmarks in this repository or
 <a id="native-engine-and-editable-workloads"></a>
 ## Install & Quickstart
 
-Install a prebuilt wheel from [GitHub Releases](https://github.com/kongtou20070406/proofline/releases) or build from a checkout with Python 3.10+ and a C++23 compiler (for CPU-only PyTorch, install your preferred `torch` wheel first):
+Install a prebuilt wheel from [GitHub Releases](https://github.com/Proof-Line/proofline/releases) or build from a checkout with Python 3.10+ and a C++23 compiler (for CPU-only PyTorch, install your preferred `torch` wheel first):
 
 ```bash
 python -m pip install -e .                 # core C++23 engine + CLI + 21 MCP tools + 32 skills
@@ -182,5 +182,5 @@ Released under the [Apache License 2.0](LICENSE) (`Apache-2.0`; see [NOTICE](NOT
 
 ### Contributors
 
-- **[@UmocxZzZ](https://github.com/UmocxZzZ)** — Tesla V100 (`sm70`) presets, FP16 fallback fix, PCIe 3.0 / NVLink 2.0 presets, `2× V100-SXM2-16GB` calibration & `1CatRT` benchmarks ([#4](https://github.com/kongtou20070406/proofline/pull/4), [#5](https://github.com/kongtou20070406/proofline/issues/5), [#6](https://github.com/kongtou20070406/proofline/issues/6), [#7](https://github.com/kongtou20070406/proofline/issues/7)).
-- **[@konradha](https://github.com/konradha)** — Apple M3 ([#1](https://github.com/kongtou20070406/proofline/pull/1)), RTX PRO 6000 Blackwell Server Edition, B300, B200, and L40S calibration profiles.
+- **[@UmocxZzZ](https://github.com/UmocxZzZ)** — Tesla V100 (`sm70`) presets, FP16 fallback fix, PCIe 3.0 / NVLink 2.0 presets, `2× V100-SXM2-16GB` calibration & `1CatRT` benchmarks ([#4](https://github.com/Proof-Line/proofline/pull/4), [#5](https://github.com/Proof-Line/proofline/issues/5), [#6](https://github.com/Proof-Line/proofline/issues/6), [#7](https://github.com/Proof-Line/proofline/issues/7)).
+- **[@konradha](https://github.com/konradha)** — Apple M3 ([#1](https://github.com/Proof-Line/proofline/pull/1)), RTX PRO 6000 Blackwell Server Edition, B300, B200, and L40S calibration profiles.

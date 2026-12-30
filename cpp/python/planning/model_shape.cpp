@@ -50,7 +50,9 @@ bind_model_shape(py::module_& m) {
                 row.attr("num_sliding_layers").cast<std::optional<Size>>(),
                 row.attr("num_full_layers").cast<std::optional<Size>>(),
                 row.attr("mla_rope_default").cast<Size>(),
-
+                py::hasattr(row, "resident_aux_params")
+                    ? row.attr("resident_aux_params").cast<Size>()
+                    : Size{0},
             };
         }))
         .def("rope_width", &ModelShape::rope_width)

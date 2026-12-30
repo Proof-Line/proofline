@@ -35,6 +35,7 @@ class Policy:
         pd_min_speedup: float,
         chunked_prefill: bool,
         allow_pd_disagg: bool,
+        max_concurrency: int = 0,
     ) -> None: ...
 
 class Offer:
