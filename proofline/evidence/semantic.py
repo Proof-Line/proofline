@@ -150,24 +150,26 @@ class _Prediction:
 
 
 def live_input(
-    model: Any, inputs: Any, target: BoundTarget, dtype: Any
+    model: Any, inputs: Any, target: BoundTarget, dtype: Any, *, eval_mode: bool = True
 ) -> SemanticInput:
     """Capture one path for all static comparisons without running a profiler."""
     from proofline.graph.semantic import graph_input
 
     return graph_input(
-        model, inputs, gpu=target.gpu, dtype=dtype, input_requires_grad=False
+        model, inputs, gpu=target.gpu, dtype=dtype, input_requires_grad=False, eval_mode=eval_mode
     )
 
 
 def selector_input(
-    selector: str, input_spec: str, target: BoundTarget, dtype: str
+    selector: str, input_spec: str, target: BoundTarget, dtype: str, *, eval_mode: bool = True
 ) -> SemanticInput:
+    from proofline.graph.stage_checks import parse_dtype
     from proofline.host.models import _instantiate_model, parse_input_spec
 
-    _, model = _instantiate_model(selector, meta_init=True)
+    parse_dtype(dtype)
     inputs: Any = parse_input_spec(input_spec, default_dtype=dtype)
-    return live_input(model, inputs, target, dtype)
+    _, model = _instantiate_model(selector, meta_init=True)
+    return live_input(model, inputs, target, dtype, eval_mode=eval_mode)
 
 
 def _predict(
@@ -473,8 +475,25 @@ def analyze_gap(
         x is not None for x in (launch_id, launch_seq, report_segment)
     ):
         raise ValueError("Launch selectors require ncu_csv")
+    if side not in ("baseline", "candidate"):
+        raise ValueError("side must be baseline or candidate")
     if side != "baseline" and benchmark is None:
         raise ValueError("side requires a paired benchmark")
+    # Reject malformed requests before importing or invoking a live selector.
+    batch_size = strict_int(batch_size, "batch_size", min_val=1)
+    prompt_len = strict_int(prompt_len, "prompt_len", min_val=1)
+    if context_len is not None:
+        context_len = strict_int(context_len, "context_len", min_val=1)
+    gen_len = strict_int(gen_len, "gen_len", min_val=0)
+    if launch_seq is not None:
+        strict_int(launch_seq, "launch_seq", min_val=0)
+    if report_segment is not None:
+        strict_int(report_segment, "report_segment", min_val=0)
+    if benchmark is not None:
+        payload = read_json(Path(benchmark)) if isinstance(benchmark, (str, Path)) else benchmark
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a paired benchmark JSON object")
+        benchmark = payload
     formats: dict[str, str] = {
         key: value
         for key, value in (
@@ -522,7 +541,7 @@ def analyze_gap(
         else:
             if not isinstance(subject, str):
                 raise ValueError("Bind a semantic image using inputs, not input_spec")
-            source = selector_input(subject, input_spec, bound, dtype)
+            source = selector_input(subject, input_spec, bound, dtype, eval_mode=eval_mode)
         if (as_decoder or gen_len or quant is not None) and source.frontend not in (
             "gguf",
             "onnx",
@@ -531,14 +550,10 @@ def analyze_gap(
         identity: Report = bound.identity(source)
         workload: Report = {
             "dtype": _dtype_key(dtype),
-            "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-            "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-            "context_len": strict_int(
-                prompt_len if context_len is None else context_len,
-                "context_len",
-                min_val=1,
-            ),
-            "gen_len": strict_int(gen_len, "gen_len", min_val=0),
+            "batch_size": batch_size,
+            "prompt_len": prompt_len,
+            "context_len": prompt_len if context_len is None else context_len,
+            "gen_len": gen_len,
             "quant": quant,
             **formats,
         }
@@ -567,13 +582,8 @@ def analyze_gap(
                 trace, bound, identity, workload, prediction, n_steps_in_trace
             )
         elif benchmark is not None:
-            raw: Any = (
-                read_json(Path(benchmark))
-                if isinstance(benchmark, (str, Path))
-                else benchmark
-            )
             observation: Report = benchmark_observation(
-                raw,
+                benchmark,
                 source,
                 bound,
                 side=side,
