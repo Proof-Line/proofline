@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -119,6 +120,30 @@ def test_live_lowering_does_not_bind_a_factory_to_a_nonexistent_state_slot(verif
     assert "_tensor_constant" not in code and "torch.ones(" in code
     assert report["cpu_semantic_parity"]["verified"] is (True if verify else None)
     assert not model.count.item() and not x.any()
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_live_lowering_executes_device_qualified_factory_fallback(verify: bool, tmp_path: Path) -> None:
+    import ast
+    import runpy
+
+    class Workspace(nn.Module):
+        def forward(self, x):
+            return torch.zeros(1, device=torch.device("cpu")).add_(x)
+
+    original = Workspace()
+    x = torch.ones(1)
+    report = lower_fx_module_to_triton(original, x, "h100", dtype="fp32", verify_cpu=verify)
+    # This graph is all fallback. Run the actual launcher without the optional
+    # Triton imports; parsing it alone cannot catch an unbound device name.
+    tree = ast.parse(report["combined_code"])
+    (launcher,) = (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "run_fused_module")
+    path = tmp_path / "launcher.py"
+    path.write_text("from __future__ import annotations\nimport torch\n" + ast.unparse(launcher))
+    run = runpy.run_path(str(path))["run_fused_module"]
+    first = run(original, x)
+    second = run(original, x)
+    assert first.item() == second.item() == 1 and first.data_ptr() != second.data_ptr()
 
 
 def test_live_lowering_does_not_fall_back_to_the_original_on_copy_failure() -> None:

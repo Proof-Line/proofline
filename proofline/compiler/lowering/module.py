@@ -22,6 +22,9 @@ def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     def _fmt(obj: Any) -> str:
         if hasattr(obj, "all_input_nodes"):
             return var_map[obj]
+        if isinstance(obj, torch.device):
+            # repr(device) uses the bare name "device", not imported by the launcher.
+            return f"torch.device({str(obj)!r})"
         if isinstance(obj, tuple):
             if len(obj) == 1:
                 return f"({_fmt(obj[0])},)"
