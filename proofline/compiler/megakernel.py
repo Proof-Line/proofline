@@ -38,33 +38,15 @@ from proofline._native import boundaries
 from proofline.compiler.plans.ledger import Ledger, allocate_overlap
 from proofline.compiler.plans.operators import (
     _INDEPENDENT_ELEMENTWISE_TOKENS as _INDEPENDENT_ELEMENTWISE_TOKENS,
-)
-from proofline.compiler.plans.operators import (
     _LAYOUT_CHANGING_POINTWISE_TOKENS as _LAYOUT_CHANGING_POINTWISE_TOKENS,
-)
-from proofline.compiler.plans.operators import (
     _NON_AFFINE_REDUCTION_TOKENS as _NON_AFFINE_REDUCTION_TOKENS,
-)
-from proofline.compiler.plans.operators import (
     _edge_streaming_tile_ready_frac as _edge_streaming_tile_ready_frac,
-)
-from proofline.compiler.plans.operators import (
     _edge_streaming_tile_ready_frac_exact as _edge_streaming_tile_ready_frac_exact,
-)
-from proofline.compiler.plans.operators import (
     _is_shape_preserving_reduction as _is_shape_preserving_reduction,
-)
-from proofline.compiler.plans.operators import (
     _norm_family_matches as _norm_family_matches,
-)
-from proofline.compiler.plans.operators import _op_family as _op_family
-from proofline.compiler.plans.operators import (
+    _op_family as _op_family,
     _resolve_instancenorm_channel_axis as _resolve_instancenorm_channel_axis,
-)
-from proofline.compiler.plans.operators import (
     _resolve_reduction_axis as _resolve_reduction_axis,
-)
-from proofline.compiler.plans.operators import (
     _resolve_reduction_spec as _resolve_reduction_spec,
 )
 from proofline.compiler.plans.policy import Launch, current_policy
@@ -84,11 +66,9 @@ from proofline.compiler.plans.resources import (
 from proofline.compiler.plans.stages import (
     Stages,
     build_stages,
-)
-from proofline.compiler.plans.stages import (
     _estimate_stage_act_and_weight_bytes_exact as _estimate_stage_act_and_weight_bytes_exact,
+    _estimate_stage_ctas as _estimate_stage_ctas,
 )
-from proofline.compiler.plans.stages import _estimate_stage_ctas as _estimate_stage_ctas
 from proofline.compiler.plans.timeline import timeline
 from proofline.compiler.plans.topology import _validate_and_topo_sort_dag
 from proofline.config import effective_settings

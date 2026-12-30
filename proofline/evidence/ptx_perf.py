@@ -23,40 +23,18 @@ from typing import Any
 
 from proofline.evidence.inductor.decorators import (
     _ALLOWED_TRITON_CONFIG_CTORS as _ALLOWED_TRITON_CONFIG_CTORS,
-)
-from proofline.evidence.inductor.decorators import (
     _ALLOWED_TRITON_HEURISTICS_FUNCS as _ALLOWED_TRITON_HEURISTICS_FUNCS,
-)
-from proofline.evidence.inductor.decorators import (
     _ALLOWED_TRITON_HEURISTICS_PREFIXES as _ALLOWED_TRITON_HEURISTICS_PREFIXES,
-)
-from proofline.evidence.inductor.decorators import (
     _ALLOWED_TRITON_KERNEL_DECORATORS as _ALLOWED_TRITON_KERNEL_DECORATORS,
-)
-from proofline.evidence.inductor.decorators import (
     _BLOCK_PARAM_NAMES as _BLOCK_PARAM_NAMES,
-)
-from proofline.evidence.inductor.decorators import (
     _LANE_INDEX_NAMES as _LANE_INDEX_NAMES,
-)
-from proofline.evidence.inductor.decorators import _ast_dotted_name as _ast_dotted_name
-from proofline.evidence.inductor.decorators import _const_pos_int as _const_pos_int
-from proofline.evidence.inductor.decorators import (
+    _ast_dotted_name as _ast_dotted_name,
+    _const_pos_int as _const_pos_int,
     _extract_decorator_configs as _extract_decorator_configs,
-)
-from proofline.evidence.inductor.decorators import (
     _extract_dict_meta as _extract_dict_meta,
-)
-from proofline.evidence.inductor.decorators import (
     _extract_dict_meta_checked as _extract_dict_meta_checked,
-)
-from proofline.evidence.inductor.decorators import (
     _is_allowed_triton_decorator_name as _is_allowed_triton_decorator_name,
-)
-from proofline.evidence.inductor.decorators import (
     _is_triton_config_decorator as _is_triton_config_decorator,
-)
-from proofline.evidence.inductor.decorators import (
     _is_triton_kernel_decorator as _is_triton_kernel_decorator,
 )
 from proofline.evidence.inductor.inspection import (
@@ -64,83 +42,31 @@ from proofline.evidence.inductor.inspection import (
 )
 from proofline.evidence.inductor.reachability import (
     _EAGER_GENERATOR_CONSUMERS as _EAGER_GENERATOR_CONSUMERS,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_assigned_name_ids as _ast_assigned_name_ids,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_body_may_break as _ast_body_may_break,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_class_global_killed_names as _ast_class_global_killed_names,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_class_global_killed_split as _ast_class_global_killed_split,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_const_cmp_pair_truth as _ast_const_cmp_pair_truth,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_expr_walrus_names as _ast_expr_walrus_names,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_expr_walrus_split as _ast_expr_walrus_split,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_import_bound_names as _ast_import_bound_names,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_iter_is_definitely_empty as _ast_iter_is_definitely_empty,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_iter_is_definitely_nonempty as _ast_iter_is_definitely_nonempty,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_match_pattern_is_irrefutable as _ast_match_pattern_is_irrefutable,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_match_pattern_names as _ast_match_pattern_names,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_scope_range_flags as _ast_scope_range_flags,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_scope_shadowed_eager as _ast_scope_shadowed_eager,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_static_const_int as _ast_static_const_int,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_static_range_len as _ast_static_range_len,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_static_truth as _ast_static_truth,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_stmts_exit_info as _ast_stmts_exit_info,
-)
-from proofline.evidence.inductor.reachability import (
     _ast_stmts_may_break_and_fallthrough as _ast_stmts_may_break_and_fallthrough,
-)
-from proofline.evidence.inductor.reachability import (
     _collect_class_lexical_globals as _collect_class_lexical_globals,
-)
-from proofline.evidence.inductor.reachability import (
     _comp_reachable_children as _comp_reachable_children,
-)
-from proofline.evidence.inductor.reachability import (
     _expr_cannot_raise_simple as _expr_cannot_raise_simple,
-)
-from proofline.evidence.inductor.reachability import (
     _iter_reachable_ast_nodes as _iter_reachable_ast_nodes,
-)
-from proofline.evidence.inductor.reachability import (
     _iter_reachable_children as _iter_reachable_children,
-)
-from proofline.evidence.inductor.reachability import (
     _iter_reachable_expr_nodes as _iter_reachable_expr_nodes,
-)
-from proofline.evidence.inductor.reachability import (
     _with_body_returns_cleanly as _with_body_returns_cleanly,
 )
 from proofline.evidence.inductor.visitor import (
@@ -148,22 +74,18 @@ from proofline.evidence.inductor.visitor import (
 )
 from proofline.evidence.ptx.parser import parse_program
 from proofline.evidence.ptx.parser import parse_ptx_kernels as parse_ptx_kernels
-from proofline.evidence.ptx_dependencies import _NO_DST_PREFIXES as _NO_DST_PREFIXES
-from proofline.evidence.ptx_dependencies import _REG_TOK_RE as _REG_TOK_RE
 from proofline.evidence.ptx_dependencies import (
+    _NO_DST_PREFIXES as _NO_DST_PREFIXES,
+    _REG_TOK_RE as _REG_TOK_RE,
     _analyze_basic_block_deps as _analyze_basic_block_deps,
-)
-from proofline.evidence.ptx_dependencies import _extract_regs as _extract_regs
-from proofline.evidence.ptx_dependencies import (
+    _extract_regs as _extract_regs,
     _is_global_mem_op,
     _is_local_mem_op,
     _is_shared_mem_op,
     _mem_transfer_info,
     candidate_blocks,
     summarize_dependencies,
-)
-from proofline.evidence.ptx_dependencies import _lower_instruction as _lower_instruction
-from proofline.evidence.ptx_dependencies import (
+    _lower_instruction as _lower_instruction,
     _split_straight_line_basic_blocks as _split_straight_line_basic_blocks,
 )
 from proofline.evidence.ptx_policy import PTX_AUDIT, AuditPolicy

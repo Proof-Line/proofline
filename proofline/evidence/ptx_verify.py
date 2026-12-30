@@ -64,8 +64,6 @@ from proofline.evidence.ptx.triton_lowering import (
     _ast_call_name,
     _lower_triton_expr_to_fp_ops,
     _resolve_ptr_elem_dtype,
-)
-from proofline.evidence.ptx.triton_lowering import (
     _extract_triton_ast_unwrapped as _extract_triton_ast_unwrapped,
 )
 from proofline.evidence.ptx.triton_symbolic import _audit_triton_ast_symbolic

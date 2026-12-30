@@ -13,17 +13,13 @@ from proofline.evidence.artifacts.assembly_validation import (
     _resolve_sass_artifact_arch,
     _validate_preparsed_ptxas,
     _validate_preparsed_sass,
-)
-from proofline.evidence.artifacts.assembly_validation import (
     _validate_sass_kernel_dict as _validate_sass_kernel_dict,
 )
 from proofline.evidence.artifacts.cache_validation import (
     _derive_cache_variant_spill_status as _derive_cache_variant_spill_status,
-)
-from proofline.evidence.artifacts.cache_validation import (
     _resolve_cache_variant_arch as _resolve_cache_variant_arch,
+    _validate_preparsed_cache,
 )
-from proofline.evidence.artifacts.cache_validation import _validate_preparsed_cache
 from proofline.evidence.artifacts.consensus import (
     _combine_multi_launch_check as _combine_multi_launch_check,
 )
@@ -37,57 +33,35 @@ from proofline.evidence.artifacts.counter_checks import (
 )
 from proofline.evidence.artifacts.counter_validation import (
     _canonical_launch_id_key as _canonical_launch_id_key,
-)
-from proofline.evidence.artifacts.counter_validation import (
     _check_sum_identity as _check_sum_identity,
-)
-from proofline.evidence.artifacts.counter_validation import (
     _get_exact_ncu_frac as _get_exact_ncu_frac,
-)
-from proofline.evidence.artifacts.counter_validation import (
     _get_raw_ncu_metric as _get_raw_ncu_metric,
-)
-from proofline.evidence.artifacts.counter_validation import (
     _ncu_kernel_has_any_counter as _ncu_kernel_has_any_counter,
+    _validate_preparsed_ncu,
 )
-from proofline.evidence.artifacts.counter_validation import _validate_preparsed_ncu
 from proofline.evidence.artifacts.inductor import (
     inspect_inductor_cache,
 )
 from proofline.evidence.artifacts.load_checks import (
     check_loads,
 )
-from proofline.evidence.artifacts.metrics import _apply_ncu_slot as _apply_ncu_slot
 from proofline.evidence.artifacts.metrics import (
+    _apply_ncu_slot as _apply_ncu_slot,
     _classify_ncu_metric_name as _classify_ncu_metric_name,
-)
-from proofline.evidence.artifacts.metrics import (
     _convert_bytes_to_kib as _convert_bytes_to_kib,
-)
-from proofline.evidence.artifacts.metrics import (
     _convert_pct_metric as _convert_pct_metric,
-)
-from proofline.evidence.artifacts.metrics import (
     _convert_scaled_count as _convert_scaled_count,
-)
-from proofline.evidence.artifacts.metrics import (
     _convert_time_to_us as _convert_time_to_us,
-)
-from proofline.evidence.artifacts.metrics import (
     _finalize_ncu_kernel as _finalize_ncu_kernel,
-)
-from proofline.evidence.artifacts.metrics import (
     _mark_ncu_slot_invalid as _mark_ncu_slot_invalid,
+    _store_slot as _store_slot,
 )
-from proofline.evidence.artifacts.metrics import _store_slot as _store_slot
 from proofline.evidence.artifacts.ncu import (
     _has_malformed_csv_quotes as _has_malformed_csv_quotes,
-)
-from proofline.evidence.artifacts.ncu import _is_ncu_header_row as _is_ncu_header_row
-from proofline.evidence.artifacts.ncu import (
+    _is_ncu_header_row as _is_ncu_header_row,
     _strip_concatenated_csv_boms as _strip_concatenated_csv_boms,
+    parse_ncu_csv,
 )
-from proofline.evidence.artifacts.ncu import parse_ncu_csv
 from proofline.evidence.artifacts.policy import (
     Thresholds,
     active_thresholds,
@@ -98,62 +72,26 @@ from proofline.evidence.artifacts.sass import (
 )
 from proofline.evidence.artifacts.sass_grammar import (
     _brackets_balanced_and_nonempty as _brackets_balanced_and_nonempty,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _has_valid_addr_modifiers as _has_valid_addr_modifiers,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _has_valid_const_addr as _has_valid_const_addr,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _has_valid_mem_bracket_addr as _has_valid_mem_bracket_addr,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _is_plausible_sass_operands as _is_plausible_sass_operands,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _is_valid_bare_tma_desc as _is_valid_bare_tma_desc,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _is_valid_desc_mem_addr as _is_valid_desc_mem_addr,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _is_valid_generic_sass_op as _is_valid_generic_sass_op,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _is_valid_tma_desc as _is_valid_tma_desc,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _iter_sass_statements as _iter_sass_statements,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _sass_declared_width_bytes_for_bounds as _sass_declared_width_bytes_for_bounds,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _sass_ldgsts_width_bytes as _sass_ldgsts_width_bytes,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _sass_ldsm_reg_multiplicity as _sass_ldsm_reg_multiplicity,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _sass_valid_register_indices as _sass_valid_register_indices,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _sass_vec_width_bytes as _sass_vec_width_bytes,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _split_sass_operands as _split_sass_operands,
-)
-from proofline.evidence.artifacts.sass_grammar import (
     _strip_sass_multiline_comments as _strip_sass_multiline_comments,
 )
 from proofline.evidence.artifacts.selection import (
     _extract_cache_variant_hashes as _extract_cache_variant_hashes,
-)
-from proofline.evidence.artifacts.selection import (
     _launch_id_equals as _launch_id_equals,
-)
-from proofline.evidence.artifacts.selection import (
     _select_compiler_spill_variant,
     _select_ncu_launches,
     _select_sass_kernel,
@@ -161,14 +99,8 @@ from proofline.evidence.artifacts.selection import (
 )
 from proofline.evidence.artifacts.source_map import (
     _extract_comment_note as _extract_comment_note,
-)
-from proofline.evidence.artifacts.source_map import (
     _extract_inductor_source_map as _extract_inductor_source_map,
-)
-from proofline.evidence.artifacts.source_map import (
     _is_triton_def_ast as _is_triton_def_ast,
-)
-from proofline.evidence.artifacts.source_map import (
     _tokenize_comment_notes as _tokenize_comment_notes,
 )
 from proofline.evidence.artifacts.symbols import (
@@ -179,64 +111,34 @@ from proofline.evidence.artifacts.symbols import (
 )
 from proofline.evidence.artifacts.triton_metadata import (
     _artifact_stem as _artifact_stem,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _extract_nested_arch_values as _extract_nested_arch_values,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _format_variant_id as _format_variant_id,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _is_within_root as _is_within_root,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _normalize_ptxas_kernel_entry as _normalize_ptxas_kernel_entry,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _parse_json_no_dup_keys as _parse_json_no_dup_keys,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _parse_triton_meta_json as _parse_triton_meta_json,
-)
-from proofline.evidence.artifacts.triton_metadata import (
     _resolve_nonneg_int_aliases as _resolve_nonneg_int_aliases,
 )
 from proofline.evidence.artifacts.values import (
     _finite_float_or_none as _finite_float_or_none,
-)
-from proofline.evidence.artifacts.values import _fmt_frac_safe as _fmt_frac_safe
-from proofline.evidence.artifacts.values import (
+    _fmt_frac_safe as _fmt_frac_safe,
     _fmt_int_safe,
     _fmt_val_safe,
     _norm_arch_exact,
     _sanitize_json,
-)
-from proofline.evidence.artifacts.values import (
     _frac_to_finite_float as _frac_to_finite_float,
-)
-from proofline.evidence.artifacts.values import _load_text_source as _load_text_source
-from proofline.evidence.artifacts.values import (
+    _load_text_source as _load_text_source,
     _looks_like_file_path as _looks_like_file_path,
-)
-from proofline.evidence.artifacts.values import (
     _parse_number_strict as _parse_number_strict,
-)
-from proofline.evidence.artifacts.values import (
     _safe_sectors_per_req as _safe_sectors_per_req,
-)
-from proofline.evidence.artifacts.values import _strict_nonneg_int as _strict_nonneg_int
-from proofline.evidence.artifacts.values import (
+    _strict_nonneg_int as _strict_nonneg_int,
     _valid_nonneg_domain as _valid_nonneg_domain,
+    _valid_pct_domain as _valid_pct_domain,
+    _valid_regs_domain as _valid_regs_domain,
 )
-from proofline.evidence.artifacts.values import _valid_pct_domain as _valid_pct_domain
-from proofline.evidence.artifacts.values import _valid_regs_domain as _valid_regs_domain
 from proofline.evidence.artifacts.wall import (
     _classify_predicted_binding as _classify_predicted_binding,
-)
-from proofline.evidence.artifacts.wall import (
     _derive_ncu_dominant_stall as _derive_ncu_dominant_stall,
-)
-from proofline.evidence.artifacts.wall import (
     _derive_ncu_wall_from_counters as _derive_ncu_wall_from_counters,
 )
 from proofline.evidence.targets import artifact_device, pinned_catalog_device

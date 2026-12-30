@@ -24,8 +24,6 @@ from proofline.experiments.optimization.diagnosis import (
 )
 from proofline.experiments.optimization.frontier import (
     _pareto_nondominated_ids as _pareto_nondominated_ids,
-)
-from proofline.experiments.optimization.frontier import (
     _pareto_provably_dominated_ids as _pareto_provably_dominated_ids,
 )
 from proofline.experiments.optimization.history import (
@@ -35,11 +33,7 @@ from proofline.experiments.optimization.history import (
 )
 from proofline.experiments.optimization.memory import (
     _estimate_dag_peak_mem_mb as _estimate_dag_peak_mem_mb,
-)
-from proofline.experiments.optimization.memory import (
     _extract_peak_mem_mb as _extract_peak_mem_mb,
-)
-from proofline.experiments.optimization.memory import (
     _extract_primary_est_us as _extract_primary_est_us,
 )
 from proofline.experiments.optimization.policy import option
@@ -47,8 +41,6 @@ from proofline.experiments.optimization.projection import project_winner, read_i
 from proofline.experiments.optimization.ranking import rank_candidates
 from proofline.experiments.optimization.residuals import (
     OnlineResidualCalibrator as OnlineResidualCalibrator,
-)
-from proofline.experiments.optimization.residuals import (
     calibrate_for_autoloop as calibrate_for_autoloop,
 )
 from proofline.experiments.optimization.runtime import (
@@ -62,14 +54,10 @@ from proofline.experiments.optimization.runtime import (
     as_mapping,
     evidence_source,
     validate_dtype,
-)
-from proofline.experiments.optimization.runtime import (
     _normalize_bound_label as _normalize_bound_label,
 )
 from proofline.experiments.optimization.schedules import (
     _evaluate_schedule_candidate as _evaluate_schedule_candidate,
-)
-from proofline.experiments.optimization.schedules import (
     _extract_schedule_ws_mb as _extract_schedule_ws_mb,
 )
 from proofline.experiments.optimization.semantic import (

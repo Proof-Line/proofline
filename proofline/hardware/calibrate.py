@@ -19,8 +19,6 @@ from proofline.hardware.profiles import (
     decode_profile,
     decode_profile_extended,
     encode_memory_tiers,
-)
-from proofline.hardware.profiles import (
     _infer_apple_topology_defaults as _infer_apple_topology_defaults,
 )
 
