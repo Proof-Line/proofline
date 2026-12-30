@@ -9,12 +9,12 @@ from __future__ import annotations
 import math
 import random
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
 
-from proofline._utils import strict_int
+from proofline._utils import strict_bool, strict_int
 from proofline.host.ir import _revision
 
 Document = Mapping[str, Any]
@@ -242,3 +242,219 @@ def run_protocol(
         "draws": draws,
         **state.report(),
     }
+
+
+# Limits are per machine. Bounds on explored successors and on integer size
+# cover different failure modes (wide frontiers vs. long rational products).
+_DEFAULT_TRANSITIONS = 100_000
+_MAX_TRANSITIONS = 250_000
+_MAX_BITS = 2048
+
+
+class _Limit(Exception):
+    pass
+
+
+def _bounded(value: Fraction) -> Fraction:
+    if max(value.numerator.bit_length(), value.denominator.bit_length()) > _MAX_BITS:
+        raise _Limit("rational_limit")
+    return value
+
+
+def _sum(values: Iterable[Fraction]) -> Fraction:
+    total = Fraction(0)
+    for value in values:
+        total = _bounded(total + value)
+    return total
+
+
+@dataclass(slots=True)
+class _Path:
+    # A representative positive-mass path, not a copy of every history.
+    label: str
+    parent: _Path | None
+
+    def labels(self) -> list[str]:
+        path: _Path | None = self
+        labels = []
+        while path:
+            labels.append(path.label)
+            path = path.parent
+        return labels[::-1]
+
+
+Law = dict[Word, Fraction]
+
+
+def _explore(
+    machine: _Program, horizon: int, max_steps: int, max_transitions: int
+) -> tuple[dict[str, Any], Law]:
+    """Forward probability flow. Merge only identical full states at the same depth."""
+    report: dict[str, Any] = {
+        "program_revision": machine.revision,
+        "transitions": 0,
+        "peak_pending": 0,
+    }
+    law: Law = {}
+    visits: dict[str, Fraction] = {}
+    proposed = committed = discarded = direct = Fraction(0)
+    frontier: dict[_State, tuple[Fraction, _Path | None]] = {
+        machine.start: (Fraction(1), None)
+    }
+    try:
+        for depth in range(1, max_steps + 1):
+            report["steps"] = depth
+            following: dict[_State, tuple[Fraction, _Path | None]] = {}
+            for state, (mass, parent) in frontier.items():
+                path = _Path(state.pc, parent)
+                report["peak_pending"] = max(report["peak_pending"], len(state.pending))
+                cost = len(machine.draws[state.pc]) if state.pc in machine.draws else 1
+                if report["transitions"] + cost > max_transitions:
+                    raise _Limit("transition_limit")
+                report["transitions"] += cost
+                try:
+                    edges = machine.step(state, horizon)
+                except _Fault as exc:
+                    report.update(
+                        status="INVALID",
+                        reason=str(exc),
+                        trace=path.labels(),
+                        state=state.report(),
+                        state_mass=str(mass),
+                    )
+                    return report, {}
+                visits[state.pc] = _bounded(visits.get(state.pc, 0) + mass)
+                op = machine.blocks[state.pc]["op"]
+                if op == "propose":
+                    proposed = _bounded(proposed + mass)
+                elif op == "commit":
+                    committed = _bounded(committed + mass * state.approved)
+                elif op == "rollback":
+                    discarded = _bounded(discarded + mass * len(state.pending))
+                elif op == "emit":
+                    direct = _bounded(direct + mass)
+                if not edges:
+                    law[state.output] = _bounded(law.get(state.output, 0) + mass)
+                for probability, target in edges:
+                    next_mass = _bounded(mass * probability)
+                    if target in following:
+                        existing, witness = following[target]
+                        following[target] = (_bounded(existing + next_mass), witness)
+                    else:
+                        following[target] = (next_mass, path)
+            if not following:
+                break
+            frontier = following
+        else:
+            raise _Limit("step_limit")
+        if (
+            _sum(law.values()) != 1
+            or proposed != committed + discarded
+            or committed + direct != horizon
+        ):
+            raise ArithmeticError("probability or transaction conservation failed")
+    except _Limit as exc:
+        # Do not normalize the terminating subset, even when it has nearly all the mass.
+        report.update(status="INCONCLUSIVE", reason=str(exc))
+        return report, {}
+    report.update(
+        status="COMPLETE",
+        support=len(law),
+        expected_visits={label: str(count) for label, count in visits.items()},
+        expected_symbols={
+            "proposed": str(proposed),
+            "committed": str(committed),
+            "discarded": str(discarded),
+            "direct": str(direct),
+        },
+    )
+    return report, law
+
+
+def _compare(candidate: Law, reference: Law) -> tuple[Fraction, dict[str, Any] | None]:
+    # Marginals can agree even when conditionals (and hence the joint law) do not.
+    delta = {
+        word: _bounded(
+            candidate.get(word, Fraction(0)) - reference.get(word, Fraction(0))
+        )
+        for word in sorted(candidate.keys() | reference.keys())
+        if candidate.get(word) != reference.get(word)
+    }
+    if not delta:
+        return Fraction(0), None
+    tv = _bounded(_sum(abs(v) for v in delta.values()) / 2)
+    while delta:
+        prefix = min(delta)
+        parents: Law = {}
+        for word, diff in delta.items():
+            parents[word[:-1]] = _bounded(parents.get(word[:-1], 0) + diff)
+        delta = {word: v for word, v in parents.items() if v}
+
+    def mass(law: Law) -> str:
+        return str(_sum(p for word, p in law.items() if word[: len(prefix)] == prefix))
+
+    return tv, {
+        "prefix": list(prefix),
+        "candidate_mass": mass(candidate),
+        "reference_mass": mass(reference),
+    }
+
+
+def verify_protocol(
+    candidate: Document,
+    reference: Document,
+    *,
+    horizon: int,
+    max_steps: int = _DEFAULT_STEPS,
+    max_transitions: int = _DEFAULT_TRANSITIONS,
+    include_laws: bool = False,
+) -> dict[str, Any]:
+    """Check all positive-mass paths and compare exact full output laws at one horizon.
+
+    Both inputs are data-only programs. A MATCH is relative to the supplied
+    reference, never a proof for longer sequences, actual caches or FP kernels.
+    """
+    horizon, max_steps = _limits(horizon, max_steps)
+    max_transitions = strict_int(
+        max_transitions, "max_transitions", min_val=1, max_val=_MAX_TRANSITIONS
+    )
+    include_laws = strict_bool(include_laws, "include_laws")
+    programs = {"candidate": _Program(candidate), "reference": _Program(reference)}
+    report: dict[str, Any] = {
+        "kind": "finite_protocol_verification",
+        "scope": "exact_output_law_and_prefix_transactions",
+        "horizon": horizon,
+        "max_steps": max_steps,
+        "max_transitions": max_transitions,
+        "max_rational_bits": _MAX_BITS,
+        "status": "INCONCLUSIVE",
+        "equivalent": None,
+        "total_variation": None,
+        "counterexample": None,
+    }
+    laws: dict[str, Law] = {}
+    for side, program in programs.items():
+        summary, law = _explore(program, horizon, max_steps, max_transitions)
+        report[side] = summary
+        if law:
+            laws[side] = law
+            if include_laws:
+                summary["law"] = [
+                    {"output": list(word), "mass": str(p)}
+                    for word, p in sorted(law.items())
+                ]
+        elif summary["status"] == "INVALID":
+            report["status"] = "INVALID"
+    if len(laws) == 2:
+        try:
+            tv, witness = _compare(laws["candidate"], laws["reference"])
+        except _Limit as exc:
+            report["reason"] = str(exc)
+        else:
+            report.update(
+                status="MISMATCH" if tv else "MATCH",
+                equivalent=not tv,
+                total_variation=str(tv),
+                counterexample=witness,
+            )
+    return report

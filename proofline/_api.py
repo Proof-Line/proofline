@@ -54,7 +54,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "hardware.constraints": ("ConstraintIR", "compile_constraints", "load_constraints"),
     "hardware.calibrate": ("load_profile", "save_profile"),
     "evidence.timeline": ("attribute_from_profiler_trace",),
-    "discovery.protocol": ("run_protocol",),
+    "discovery.protocol": ("run_protocol", "verify_protocol"),
     "discovery.loop_ir": (
         "parse_index_expr",
         "find_hbm_bottleneck_tensors",
