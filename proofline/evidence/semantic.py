@@ -435,8 +435,11 @@ def analyze_gap(
     from proofline.config import effective_settings
     from proofline.hardware.constraints import ConstraintIR
 
+    policy = effective_settings("gap")
     if dtype is None:
-        dtype = effective_settings("gap")["dtype"]
+        dtype = policy["dtype"]
+    if target is None:
+        target = policy["gpu"]
     has_hardware: bool = any(
         x is not None for x in (ncu_csv, sass_dump, inductor_cache, ptxas_log)
     )

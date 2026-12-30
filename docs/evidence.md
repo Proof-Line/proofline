@@ -16,6 +16,13 @@ The stage estimate and canonical floor use that single invocation, including
 the sampled branch. For training-mode **forward** pairs use `gap --train`
 or MCP `eval_mode: false`: live capture and replay use that mode together.
 Saved images are not recaptured; the opposite mode remains a mismatch.
+CLI, MCP (including its advertised defaults) and `analyze_gap` resolve
+omitted GPU and precision via `defaults.gap`, inheriting unset fields from
+`defaults.analysis`. Explicit fields override these individually; supply
+either `gpu` or `constraints`, not both. The SDK engine keeps its pinned
+target. Without a model, a trace or hardware artifact provides standalone
+attribution, not a comparison against a prediction.
+
 Select one evidence source:
 
 | CLI | MCP | Compared quantity |
