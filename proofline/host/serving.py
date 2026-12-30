@@ -176,6 +176,7 @@ def fit(request: FitRequest) -> ServingPlan:
             if (
                 explicit_price is None
                 and request.hourly_usd is not None
+                and isinstance(device, str)
                 and cmp_machine.gpu.name == gpu.name
             ):
                 offers.append(
