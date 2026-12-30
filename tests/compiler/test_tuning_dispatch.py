@@ -273,7 +273,7 @@ def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path:
     item = dict(trial_key=key, measured_us=10, parity_passed=True)
     before = path.read_bytes()
     for bad in (
-        {"parity_status": "SKIPPED"}, {"parity_checks": 1}, {"failure": "exception"},
+        {"passed": False}, {"parity_status": "SKIPPED"}, {"parity_checks": 1}, {"failure": "exception"},
         {"speedup_valid": False}, {"parity": {"checked": False, "passed": None}},
         {"rtol": 0, "atol": 1e-5, "max_abs_diff": 1.0},
         {"measurement_device": "cpu", "measurement_device_name": "cpu", "measurement_dtype": "bf16"},
@@ -394,6 +394,7 @@ def test_worker_mixed_tolerance_is_elementwise_even_at_zero(tmp_path: Path) -> N
 def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> None:
     import torch
 
+    from proofline.compiler.tuning.session import _ledger_id
     from proofline.experiments.bench import benchmark_pair
 
     class Product(torch.nn.Module):
@@ -408,11 +409,11 @@ def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> N
     key = session.next_batch(1)[0]["trial_key"]
     cid = key["candidate_id"]
 
-    def pair(check):
+    def pair(check, **tolerances):
         return benchmark_pair(
             Product(), Product(), (torch.ones(8, 4), torch.ones(4, 8)),
             backend="cpu", dtype="fp32", warmup=3, iters=40, flush_l2=False,
-            check_parity=check, label_candidate=f"{cid}@{key['revision']}",
+            check_parity=check, label_candidate=f"{cid}@{key['revision']}", **tolerances,
         )
 
     before = path.read_bytes()
@@ -420,6 +421,11 @@ def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> N
     with pytest.raises(ValueError, match="Unverified"):
         session.record_trial(cid, unchecked["candidate_us"]["median_us_raw"],
                              parity_passed=True, bench_report={**unchecked, "trial_key": key})
+    for tolerance in ("rtol", "atol"):
+        relaxed = pair(True, **{tolerance: 1.0})
+        with pytest.raises(ValueError, match="pinned tolerance"):
+            session.record_trial(cid, relaxed["candidate_us"]["median_us_raw"],
+                                 parity_passed=True, bench_report={**relaxed, "trial_key": key})
     report = pair(True)
     measured = report["candidate_us"]["median_us_raw"]
     evidence = {**report, "trial_key": key}
@@ -436,12 +442,17 @@ def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> N
         session.record_trial(cid, measured, parity_passed=True, bench_report=evidence,
                              measured_ci95_us=[0, measured * 1e6])
     result = session.record_trial(cid, measured, parity_passed=True, bench_report=evidence)
+    assert result["trial"]["paired_tolerances"] == {k: report["parity"][k] for k in ("rtol", "atol")}
     lo, hi = result["trial"]["measured_ci95_us"]
     assert 0 < lo <= measured <= hi
     noisy = max(measured - lo, hi - measured) / measured > session.state["max_rel_noise"]
     assert result["noisy_skip"] == noisy
     assert result["promoted"] == (not noisy)
     assert OperatorOptSession.load(path).status()["best_candidate_id"] == (None if noisy else cid)
+    del session.state["trials"][0]["paired_tolerances"]
+    session.state["ledger_id"] = _ledger_id(session.state)
+    with pytest.raises(ValueError, match="Missing paired"):
+        session.export_dispatch_table()
 
 
 def test_confidence_is_evidence_not_display_metadata(tmp_path: Path) -> None:

@@ -42,7 +42,7 @@ def _evidence_section(report: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 def benchmark_blocked(report: Mapping[str, Any]) -> bool:
     """Negative or incomplete reported checks override a separate pass bit."""
     if any(report.get(k, True) is not True for k in (
-        "ok", "parity_passed", "parity_checked", "speedup_valid", "checked",
+        "ok", "parity_passed", "parity_checked", "speedup_valid", "checked", "passed",
     )):
         return True
     if report.get("parity_status", "PASSED") != "PASSED":

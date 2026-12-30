@@ -501,7 +501,10 @@ class OperatorOptSession:
                 Measurement.read(row, query=query, heldout_names=heldout_names)
                 for row in observations
             ]
-            check_parity_evidence(state, observations)
+            check_parity_evidence(state, (
+                {**row.details, "max_abs_diff": row.max_abs_diff, "parity_passed": row.parity_passed}
+                for row in rows
+            ))
             return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(

@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -114,16 +114,20 @@ def _check_errors(row: Mapping[str, Any], rtol: float, atol: float) -> None:
                 raise ValueError("max_norm_violation conflicts with max_rel_diff")
 
 
-def check_parity_evidence(state: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> None:
+def check_parity_evidence(state: Mapping[str, Any], rows: Iterable[Mapping[str, Any]]) -> None:
     """Apply the same session limits before observation and on ledger replay."""
     limits = None
     metrics = ("rtol", "atol", "max_rel_diff", "max_norm_violation", "parity", "worker_protocol")
     for row in rows:
-        if row.get("max_abs_diff") is None and not any(k in row for k in metrics):
+        paired = row.get("paired_tolerances")
+        if row["parity_passed"] and row.get("evidence_kind") == "paired_report":
+            if not isinstance(paired, Mapping) or paired.keys() != {"rtol", "atol"}:
+                raise ValueError("Missing paired report tolerances; remeasure in a new session")
+        if not paired and row.get("max_abs_diff") is None and not any(k in row for k in metrics):
             continue
         if limits is None:
             limits = worker_defaults(state)
-        for source in (row, row.get("parity")):
+        for source in (row, row.get("parity"), paired):
             if not isinstance(source, Mapping):
                 continue
             tolerances = {}
@@ -204,6 +208,7 @@ def _worker_evidence(
             raise ValueError("bench_report candidate label conflicts with the trial revision")
         if report["candidate_us"]["median_us_raw"] != measured:
             raise ValueError("bench_report candidate median conflicts with measured_us")
+        details["paired_tolerances"] = {k: report["parity"][k] for k in ("rtol", "atol")}
     return details
 
 
