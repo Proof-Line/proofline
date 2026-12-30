@@ -63,6 +63,36 @@ main() {
     assert(!restricted.rejected.empty());
     assert(restricted.rejected.front().reason == eq::Rejection::Unstable);
 
+    // Stability of a zero-cost view includes the worst reachable operation,
+    // not just the direct verdict of its root.
+    eq::TensorExpression viewed = chain;
+    viewed.values.push_back({{"transpose", {4}}, {16, 256}, false});
+    viewed.root = 5;
+    auto relaxed = budget;
+    relaxed.tolerance = .2;
+    const auto absorbed = eq::discover(viewed, policy, target, relaxed, true, 200);
+    assert(absorbed.candidate.stability.algorithm == "mla_weight_absorption");
+    assert(absorbed.candidate.stability.amplification == 10);
+    assert(absorbed.candidate.stability.stable);
+
+    // Individually both branches prefer A@(B@C); together the original DAG
+    // sharing A@B is cheaper. Local extraction must never regress a stable input.
+    policy.costs.emplace("add", eq::OperatorCost{"direct", {}, {}, one, one, one});
+    const eq::TensorExpression shared{
+        {{{"var", {}, "A"}, {384, 256}, false},
+         {{"var", {}, "B"}, {256, 256}, false},
+         {{"var", {}, "C"}, {256, 256}, false},
+         {{"var", {}, "D"}, {256, 256}, false},
+         {{"matmul", {0, 1}}, {384, 256}, false},
+         {{"matmul", {4, 2}}, {384, 256}, false},
+         {{"matmul", {4, 3}}, {384, 256}, false},
+         {{"add", {5, 6}}, {384, 256}, false}},
+        7
+    };
+    const auto guarded = eq::discover(shared, policy, target, budget, false, 200);
+    assert(guarded.candidate.wall_us <= guarded.baseline.wall_us);
+    assert(guarded.candidate.kernels == 4);
+
     const eq::Discovery capped = eq::discover(chain, policy, target, budget, true, 5);
     assert(capped.applications == 0 && capped.nodes == 5 && capped.classes == 5);
 
