@@ -157,6 +157,9 @@ together, even when the first access precedes a parameter lookup. Packing
 and folding must not freeze weights or running statistics that can change
 during execution. Host observations such as `data_ptr()` protect the
 observed storage (including views) from merging.
+Algebraic identities preserve layout requirements, including the validity of
+downstream views. Packing bases its copy decisions on consumers **after**
+substitution, so an eliminated identity cannot hide a stride observation.
 These conditions matter because [FX dead-code removal](https://docs.pytorch.org/docs/2.16/fx.html#torch.fx.Graph.eliminate_dead_code)
 relies on supplied effect knowledge.
 

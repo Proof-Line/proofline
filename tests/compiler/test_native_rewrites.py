@@ -90,6 +90,53 @@ def test_storage_identity_is_observable_before_host_fence(mode: str, view: bool)
     assert optimized(x) is False
 
 
+@pytest.mark.parametrize("semantics", ["exact", "algebraic", "numerical"])
+def test_layout_queries_and_view_preconditions_survive_identities(semantics: str) -> None:
+    class Slices(nn.Module):
+        def forward(self, x):
+            first = x[:, ::2] + 0
+            second = x[:, 1:4] + 0
+            return first.stride(1), first.is_contiguous(), second.view(-1).sum()
+
+    x = torch.arange(12.).view(2, 6)
+    graph, _ = optimize_fx_module(Slices(), x, semantics=semantics)
+    assert graph(x) == (1, True, 30)
+
+
+@pytest.mark.parametrize("depth", [0, 1, 3])
+@pytest.mark.parametrize("user", ["sum", "stride", "view", "view_output", "output", "host"])
+def test_packing_materializes_effective_users(depth: int, user: str) -> None:
+    class Projections(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.a = nn.Linear(4, 3)
+            self.b = nn.Linear(4, 5)
+
+        def forward(self, x):
+            a, b = self.a(x), self.b(x)
+            for _ in range(depth):
+                a = a + 0
+            if user == "stride":
+                return a.stride(0), b
+            if user == "view":
+                return a.view(-1).sum(), b
+            if user == "view_output":
+                return a.view(-1), b
+            if user == "output":
+                return a, b
+            if user == "host":
+                return a.data_ptr() == b.data_ptr(), b
+            return a.sum(), b
+
+    model = Projections()
+    x = torch.randn(2, 4)
+    graph, stats = optimize_fx_module(model, x)
+    if user not in ("host", "output", "view_output"):
+        assert stats["zero_identity_eliminated"] == depth
+        assert stats["fused_shared_input_linear_groups"] == 1
+    torch.testing.assert_close(graph(x), model(x), check_stride=True)
+
+
 def test_reuse_respects_input_roles_and_literal_signatures() -> None:
     class Expressions(nn.Module):
         def forward(self, x: Tensor, y: Tensor) -> Tensor:

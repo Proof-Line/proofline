@@ -55,6 +55,8 @@ struct Value {
     Constant constant{Constant::Unknown};
     bool consumed{};
     bool escapes{};
+    bool layout_sensitive{};
+    std::vector<Id> users;
 };
 
 // This scratch state belongs to a single solve; the original region and
@@ -97,6 +99,13 @@ public:
         for (const Operation& op : region.operations()) {
             Value& value = at(op.id);
             value.escapes = op.observable || protected_.contains(op.storage);
+            // A view may require a materialized layout even without a visible
+            // stride query. Shape and dtype alone do not make it executable.
+            for (const Id input : op.inputs) {
+                Value& source = at(input);
+                if (value.traits.kind == Kind::ObserveLayout || source.op.storage == op.storage)
+                    source.layout_sensitive = true;
+            }
         }
     }
 
@@ -197,9 +206,16 @@ private:
              out.traits.bias}
         );
         if (replacement == Identity::Left || replacement == Identity::Right) {
-            out.result = (replacement == Identity::Left ? left : right)->result;
+            const Value& source = *(replacement == Identity::Left ? left : right);
+            // Linear projections produce fresh dense results. If subsequently
+            // packed, their effective users below enforce that same layout.
+            if (out.layout_sensitive && source.traits.kind != Kind::Linear)
+                return false;
+            out.result = source.result;
             plan_.edits.push_back({Action::Substitute, {out.op.id}, {out.result}});
         } else if (replacement == Identity::Zero) {
+            if (out.layout_sensitive)
+                return false;
             out.constant = Constant::Zero;
             plan_.edits.push_back({Action::Zero, {out.op.id}, {first.op.id}});
         } else
@@ -238,11 +254,18 @@ private:
                 plan_.edits.push_back({Action::Reuse, {op.id}, {out.result}});
             }
         }
-        // Substitution can turn a once-private product into a shared value.
-        for (auto& [id, value] : values_) {
-            if (value.result == id)
-                for (Id input : value.inputs)
-                    ++at(input).uses;
+        // Build both multiplicities and consumers from the resolved graph.
+        // The immutable Region may still point at an eliminated add or reuse.
+        for (const Operation& op : region_.operations()) {
+            const Value& value = at(op.id);
+            if (value.result != op.id)
+                continue;
+            for (const Id input : value.inputs) {
+                Value& producer = at(input);
+                ++producer.uses;
+                if (producer.users.empty() || producer.users.back() != op.id)
+                    producer.users.push_back(op.id);
+            }
         }
     }
 
@@ -353,13 +376,16 @@ private:
             Edit edit{Action::Pack, ids, at(ids.front()).inputs};
             for (const Id id : ids) {
                 const Value& value = at(id);
-                const auto& users = value.op.users;
-                if (value.escapes || std::any_of(users.begin(), users.end(), [&](Id user) {
-                        const Value& use = at(user);
-                        return use.op.barrier
-                               || use.op.storage == value.op.storage
-                               || use.traits.kind == Kind::ObserveLayout;
-                    }))
+                const auto& users = value.users;
+                if (value.escapes
+                    || value.layout_sensitive
+                    || std::any_of(users.begin(), users.end(), [&](Id user) {
+                           const Value& use = at(user);
+                           return use.op.barrier
+                                  || use.op.storage == value.op.storage
+                                  || use.traits.kind == Kind::ObserveLayout
+                                  || use.op.storage != use.op.id;
+                       }))
                     edit.materialized_outputs.push_back(id);
             }
             plan_.edits.push_back(std::move(edit));

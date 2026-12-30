@@ -62,11 +62,39 @@ main() {
              {5, "consume", {3, 1}}},
             {5}
         );
-        const std::vector<Traits> identities{
-            {}, {}, {.kind = OperationKind::Add, .scalar = 0.}, {}, {}
-        };
+        const std::vector<Traits>
+            identities{{}, {}, {.kind = OperationKind::Add, .scalar = 0.}, {}, {}};
         assert(snapshot.at(5).input_versions.back() == (write ? 1 : 0));
         assert(plan_rewrites(snapshot, identities, policy).edits.empty() == write);
+    }
+    for (int depth : {0, 1, 3}) {
+        for (const bool observe : {false, true}) {
+            using Kind = OperationKind;
+            std::vector<proofline::semantics::Instruction> code{
+                {0, "x", {}},
+                {1, "a", {0}, Effect::Pure, {}, {}, "", {{2, 3}}, "fp32"},
+                {2, "b", {0}, Effect::Pure, {}, {}, "", {{2, 5}}, "fp32"}
+            };
+            std::vector<Traits> facts{
+                {},
+                {.kind = Kind::Linear, .in_features = 4, .out_features = 3},
+                {.kind = Kind::Linear, .in_features = 4, .out_features = 5}
+            };
+            int last = 1;
+            for (int i = 0; i < depth; ++i) {
+                code.push_back({i + 3, "add", {last}, Effect::Pure, {}, {}, "", {{2, 3}}, "fp32"});
+                facts.push_back({.kind = Kind::Add, .scalar = 0.});
+                last = i + 3;
+            }
+            code.push_back({99, "use", {last}});
+            facts.push_back({observe ? Kind::ObserveLayout : Kind::Other});
+            const auto plan = plan_rewrites(Region(code, {2, 99}), facts, policy);
+            assert(plan.edits.size() == static_cast<std::size_t>(depth + 1));
+            const Edit& pack = plan.edits.back();
+            assert(pack.action == Action::Pack);
+            assert(pack.materialized_outputs.size() == (observe ? 2 : 1));
+            assert(pack.materialized_outputs.back() == 2);
+        }
     }
     const RewritePlan optimized = plan_rewrites(chain, products, policy);
     assert(optimized.edits.size() == 1 && optimized.edits[0].action == Action::Reassociate);
