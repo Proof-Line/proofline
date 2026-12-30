@@ -4,6 +4,26 @@ All notable changes to Proofline are documented here.
 
 ## Unreleased
 
+### Reliability and migration
+
+- Operator AutoOpt records require explicit parity. Legacy observations remain
+  inspectable but must be remeasured before promotion. Dispatch and calibration
+  check identities, numerical evidence and timing uncertainty; see [Forge](docs/forge.md).
+- Preserve mutable module state, layout and storage observations through FX
+  rewrites. Source checkout and benchmark replay use the verified bytes; live
+  reconciliation captures the requested training mode.
+- Unobserved latency tiers, efficiencies and end-to-end overflow verdicts are
+  nullable. CPU grids and sampled parity are not all-input or on-device proofs.
+  See [evidence](docs/evidence.md) and [online reductions](docs/monoids.md).
+- Generation throughput now includes all prompts and retains raw rates. Prices,
+  device rankings and queue saturation points may change. Speculative reports
+  distinguish window limits, acceptance units and assumptions; see [serving](docs/serving.md).
+- Explicit request mixtures reserve peak KV per slot. Serving reconciliation
+  needs independent run identity and paired window coverage for confirmation;
+  unbound observations still provide numeric diagnostics. See [fleet](docs/fleet.md).
+- Training benchmark resume requires matching run, source and case identities.
+  Start a new output when upgrading from an unbound report.
+
 ### License
 
 - Relicensed Proofline to the **Apache License 2.0** (`Apache-2.0`; see `LICENSE` and `NOTICE`) with contributor authorization, and added DCO contribution guidance in `CONTRIBUTING.md`.
@@ -55,10 +75,11 @@ All notable changes to Proofline are documented here.
   auditor, and agent co-design skill**: `proofline forge microkernel`
   (`plan_microkernel_squeeze`, `compare_microkernel_targets`) derives
   Constraint-IR-grounded fragment ownership contracts, multi-stage async rings,
-  4-unit cycle budgets, and tolerance-certified 0-SFU Estrin FMA offloads
-  (`log2_1p`, `exp2`, `sigmoid`; CUDA/HIP/Metal/Triton via
-  `emit_native_approx_expr`) across NVIDIA (`sm70..sm120`), AMD
-  (`cdna3/cdna4`), Apple Metal, Intel Xe-HPC, TPU, Ascend, and Gaudi3;
+  and 4-unit cycle budgets across NVIDIA (`sm70..sm120`), AMD
+  (`cdna3/cdna4`), Apple Metal, Intel Xe-HPC, TPU, Ascend, and Gaudi3.
+  Estrin FMA offload candidates (`log2_1p`, `exp2`, `sigmoid`) use finite
+  CPU validation grids; `emit_native_approx_expr` targets CUDA/HIP/Metal/Triton
+  only, not every planning target;
   `proofline forge audit-kernel` (`audit_microkernel_source`) statically
   catches ISA/wavefront traps, single-buffered async staging, barrier density,
   FMA-blocking `_rn` intrinsics, and SFU congestion; `proofline skill microkernel`
@@ -108,7 +129,7 @@ All notable changes to Proofline are documented here.
 - Hardened `proofline forge microkernel`, `audit-kernel`, and autograd emitters before v3.0.0:
   switched `gemm` SMEM staging from full `K` to K-tile `BK` (and corrected
   `gemm`/`fused_reduction` HBM, CTA wave, and non-causal accounting), enforced
-  strict `meets_eps` certification, `--no-sfu-offload` zero-speedup parity,
+  strict grid-based `meets_eps` checks, `--no-sfu-offload` zero-speedup parity,
   out-of-domain safety (removing unbounded `[-10, 0]` `exp2` offload from
   `flash_attention`/`mamba2_ssd` and restricting `fused_reduction` SiLU offload
   to actual SiLU/SwiGLU ops), non-CUDA backend emitter guard, exact rectangular
