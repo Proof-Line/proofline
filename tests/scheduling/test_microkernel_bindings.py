@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from proofline import Engine, SemanticInput
+from proofline import Engine, SemanticInput, use_config
 from proofline.cli import main
 from proofline.commands.mcp.registry import dispatch
 from proofline.source import compile_files
@@ -32,9 +32,9 @@ def study(tmp_path: Path, capsys):
         for k in "qkv"
     }
     subject = SemanticInput(image, entry="Mask", inputs=inputs)
-    engine = Engine("h100")
 
     def run(action, options, flags, linked=True):
+        engine = Engine("h100")
         audit = action == "audit_kernel"
         family = "stick_breaking"
         cli = [
@@ -69,6 +69,18 @@ def study(tmp_path: Path, capsys):
         )
 
     return run
+
+
+@pytest.mark.parametrize("action", ["microkernel", "audit_kernel"])
+@pytest.mark.parametrize("policy", ["analysis", "forge"])
+def test_default_dtype_respects_policy_then_linked_site(study, action, policy):
+    with use_config({"defaults": {policy: {"dtype": "fp16"}}}):
+        for linked, expected in [(False, "fp16"), (True, "bf16")]:
+            for rows, dtype in (
+                (study(action, {}, [], linked), expected),
+                (study(action, {"dtype": "fp32"}, ["--dtype", "fp32"], linked), "fp32"),
+            ):
+                assert all(r.get("target_squeeze_plan", r)["dtype"] == dtype for r in rows)
 
 
 @pytest.mark.parametrize("linked", [False, True])
