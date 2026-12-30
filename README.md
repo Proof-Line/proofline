@@ -70,7 +70,7 @@ diagnose the bottleneck, and produce a verified PyTorch patch or kernel before r
     <td width="33%" valign="top">
       <a href="docs/forge.md"><img src="docs/assets/readme/card-05-microkernel.svg" alt="Cross-Vendor Micro-Kernel Squeeze" width="100%"></a><br>
       <b>05 · Cross-Vendor Micro-Kernel Squeeze</b><br>
-      Fragment ownership contracts, async rings, static <code>.cu/.hip/.metal/.py</code> audits, and certified 0-SFU Estrin FMA offload across NVIDIA <code>sm70..sm120</code>, AMD <code>cdna3/4</code>, Apple Metal, TPU &amp; Ascend.
+      Fragment ownership contracts, async rings, static <code>.cu/.hip/.metal/.py</code> audits, and CPU grid-tested Estrin FMA candidates. Cross-vendor planning includes TPU &amp; Ascend; native emitters target CUDA/HIP/Metal/Triton.
     </td>
     <td width="33%" valign="top">
       <a href="docs/evidence.md"><img src="docs/assets/readme/card-06-verify.svg" alt="PTX Audit, Error Locator and Paired Bench" width="100%"></a><br>
@@ -180,7 +180,7 @@ All 26 CLI subcommands (`proofline <verb>` or `python -m proofline <verb>`) and 
 | **Static & Live Source Compiler** | `source`, `compile`, `pareto` | Static Python AST → tensor SSA → editable project & `git apply` patch ([source-ir](docs/source-ir.md), [deployment](docs/source-deployment.md)), guarded Triton/CUDA autograd & checkpoint exports ([source-export](docs/source-export.md)), [Dual-IR replay](docs/dual-ir.md) |
 | **Workload & Fleet Sizing** | `check`, `fit`, `diff`, `plan`, `cluster` | PyTorch / HF `config.json` / `.safetensors` / `.gguf` / `.onnx`, MLA/MoE/VLM, LoRA/GRPO/Diffusion, 1k–10k GPU NVL72/Clos ETTR & PD-disaggregated serving, offline `--html` reports, [CPU CI gate](.github/actions/proofline-gate/action.yml) |
 | **Algorithmic & Fusion Discovery** | `discover`, `blueprint`, `optimize`, `schedule` | DAG-aware Tensor E-Graph, exact Shearer/HBL multi-level I/O bounds, semiring/Blelloch/SSD dual, joint fwd+bwd fusion & rematerialization, 32-bank SMEM CuTe XOR swizzle, [GEMM/Attention/MoE/Reduction schedules](docs/scheduling.md) |
-| **Kernel Forge & AutoOpt** | `forge`, `autoopt`, `autoloop` | 6 launch regimes, AST-verified Triton/CUDA scaffolds, FX lowering, cross-vendor `microkernel` squeeze + certified 0-SFU Estrin FMA offload, static `audit-kernel` ([forge guide](docs/forge.md)), LOO-calibrated optimization loops |
+| **Kernel Forge & AutoOpt** | `forge`, `autoopt`, `autoloop` | 6 launch regimes, AST-verified Triton/CUDA scaffolds, FX lowering, cross-vendor `microkernel` squeeze + grid-tested 0-SFU Estrin FMA offload, static `audit-kernel` ([forge guide](docs/forge.md)), LOO-calibrated optimization loops |
 | **Verification & Calibration** | `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | PTX/Triton HB barrier & Z3 `int32`/TMA audit, causal FP32 error localization, Chrome trace/NCU/SASS/Inductor reconciliation, L2-flushed paired 95% CI bench, 15s live hardware calibration |
 
 ## Hardware Presets & Model Scope

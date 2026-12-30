@@ -33,6 +33,12 @@ from proofline.scheduling.microkernel import (
 )
 
 
+@pytest.mark.parametrize("invalid", [False, True, float("nan"), float("inf"), 0, -1])
+def test_sfu_tolerance_must_be_a_positive_finite_number(invalid):
+    with pytest.raises(ValueError, match="sfu_max_abs_err"):
+        plan_microkernel_squeeze("h100", sfu_max_abs_err=invalid)
+
+
 def test_log2_1p_estrin_offload_and_native_emitters() -> None:
     synth = synthesize_scalar_approx("log2_1p", domain=(0.0, 1.0), max_abs_err=5e-5, max_degree=7)
     estrin = synth["best_by_family"]["estrin_poly"]
@@ -155,6 +161,10 @@ def test_audit_microkernel_source_catches_real_cuda_traps(tmp_path: Path) -> Non
     assert "SFU_INNER_LOOP_CONGESTION" in ids_5090
     sfu_finding = next(f for f in rep_5090["findings"] if f["id"] == "SFU_INNER_LOOP_CONGESTION")
     assert "proofline_estrin_log2_1p" in sfu_finding["generated_code"]
+    summary = sfu_finding["suggested_offload"]
+    assert summary["validation_scope"] == "cpu_fp32_grid" and summary["certified"] is False
+    assert summary["domain"] == [0.0, 1.0] and summary["cert_grid_n"] > 4096
+    assert "CPU FP32 grid" in format_microkernel_audit_report(rep_5090)
     assert "Microkernel Audit" in format_microkernel_audit_report(rep_5090)
 
     # Audit same CUDA warp=32 source against AMD CDNA3 (wavefront=64) -> error
@@ -470,7 +480,7 @@ def test_release_regression_guards(tmp_path: Path) -> None:
     assert fp32_gla["best_schedule"]["sfu_offload_est_speedup"] == 1.0
     assert fp32_gla["best_schedule"]["est_with_sfu_offload_us"] == fp32_gla["best_schedule"]["est_base_us"]
 
-    # Meanwhile log2_1p on [0, 1] certifies cleanly even at FP32 tol=1e-6
+    # log2_1p on [0, 1] passes the CPU FP32 validation grid at tol=1e-6.
     fp32_sb = plan_microkernel_squeeze(
         "h100",
         "stick_breaking",
@@ -481,7 +491,16 @@ def test_release_regression_guards(tmp_path: Path) -> None:
         emit_sfu_offload=True,
     )
     assert fp32_sb["sfu_offload"] is not None
-    assert fp32_sb["sfu_offload"]["certified"] is True
+    assert fp32_sb["sfu_offload"]["certified"] is False
+    assert fp32_sb["sfu_offload_status"] == "grid_validated"
+    assert "CPU FP32 grid" in format_microkernel_report(fp32_sb)
+    for field in ("sfu_offload", "sfu_scalar_fit"):
+        fit = fp32_sb[field]
+        assert fit["validation_scope"] == "cpu_fp32_grid" and fit["meets_eps"]
+        assert fit["cert_grid_n"] > 4096 and fit["provenance"] == "CERTIFIED_GRID_LINF_FP32"
+        assert fit["certified_min_degree"]["min_degree_lb"] == 7
+    fp32_sb["sfu_offload"]["certified_min_degree"]["lean_certificates"].clear()
+    assert plan_microkernel_squeeze("h100", dtype="fp32")["sfu_offload"]["certified_min_degree"]["lean_certificates"]
     assert fp32_sb["sfu_offload"]["max_abs_err"] <= 1e-6
 
     # 3. GEMM with large K=1024 stages BK slice (not full K) -> feasible across NVIDIA/AMD/Apple

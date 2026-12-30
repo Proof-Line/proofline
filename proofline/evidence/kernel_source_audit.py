@@ -9,7 +9,7 @@ before burning GPU benchmarking hours:
 2. Single-buffered SMEM/LDS staging under idle on-chip memory headroom.
 3. Dense inner-loop barrier counts (__syncthreads / s_barrier / threadgroup_barrier).
 4. FMA-blocking explicit rounding intrinsics (__fmul_rn / __fadd_rn) in BF16/FP16 paths.
-5. SFU congestion (ex2/lg2/rcp chains + small-u branches) paired with certified
+5. SFU congestion (ex2/lg2/rcp chains + small-u branches) paired with grid-tested
    drop-in 0-SFU Estrin FMA replacement code from ``proofline.discovery.sfu_approx``.
 6. Hardcoded tile constants (BM/BN/HD) compared against the target Constraint IR's
    derived squeeze plan from ``proofline.scheduling.microkernel``.
@@ -32,7 +32,8 @@ from proofline.hardware.devices import GPU
 from proofline.host.ir import physical
 from proofline.scheduling.microkernel import (
     MICROKERNEL_FAMILIES,
-    _cached_estrin_approx,
+    _cached_estrin_with_cert,
+    _estrin_evidence,
     plan_microkernel_squeeze,
 )
 
@@ -306,19 +307,13 @@ def audit_microkernel_source(
         offload_summary: dict[str, Any] | None = None
         if has_log2_1p_branch:
             tol = 5e-5 if d_str in ("bf16", "fp16") else 1e-6
-            estrin = _cached_estrin_approx("log2_1p", (0.0, 1.0), float(tol), 7)
+            estrin, degree_bound = _cached_estrin_with_cert("log2_1p", (0.0, 1.0), float(tol), 7)
             if isinstance(estrin, dict) and bool(estrin.get("meets_eps", False)):
                 emit_b = lang if lang in ("cuda", "hip", "metal", "triton") else "cuda"
                 offload_code = emit_native_approx_expr(
                     estrin, backend=emit_b, var="u_sp", fn_name="proofline_estrin_log2_1p"
                 )
-                offload_summary = {
-                    "function": "log2_1p",
-                    "certified": True,
-                    "fma_count": int(estrin["fma_ops"]),
-                    "sfu_count": int(estrin["sfu_ops"]),
-                    "max_abs_err": float(estrin["max_abs_err"]),
-                }
+                offload_summary = _estrin_evidence(estrin, tol, degree_bound)
         finding: dict[str, Any] = {
             "id": "SFU_INNER_LOOP_CONGESTION",
             "severity": "high" if cap.sfu_fp32_ratio <= 0.0625 else "medium",
@@ -332,8 +327,8 @@ def audit_microkernel_source(
                 "small-u Taylor branches also serialize warps when logits span mixed magnitudes."
             ),
             "fix": (
-                "Replace log2(1+u) + small-u branch with branch-free 0-SFU Estrin FMA polynomial "
-                "to offload 33% of SFU traffic onto idle FP32 FMA pipes."
+                "Evaluate 0-SFU Estrin for log2(1+u); CPU FP32 grid checks are not an all-input "
+                "or target guarantee. Check domain and device parity before replacing the branch."
                 if has_log2_1p_branch
                 else "Evaluate 0-SFU Estrin FMA replacement via `proofline forge microkernel` for smooth scalar chains."
             ),

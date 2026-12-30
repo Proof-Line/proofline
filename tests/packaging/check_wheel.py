@@ -298,7 +298,9 @@ def main() -> None:
             work, "forge", "microkernel", "stick_breaking", "--constraints", "env.json"
         )
         assert mk_cli["constraint_revision"] == environment["revision"]
-        assert mk_cli["sfu_offload"]["certified"] is True
+        assert mk_cli["sfu_offload"]["certified"] is False
+        assert mk_cli["sfu_offload_status"] == "grid_validated"
+        assert mk_cli["sfu_offload"]["validation_scope"] == "cpu_fp32_grid"
         sample_cu: Path = work / "sample.cu"
         sample_cu.write_text(
             "__global__ void k() { float z = __fmul_rn(1.0f, 2.0f); (void)z; }\n",

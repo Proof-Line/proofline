@@ -152,8 +152,9 @@ finding:
 - `SINGLE_BUFFERED_ASYNC_PIPELINE` -> move to 2-3 stage ring buffer.
 - `LOW_PREC_FMA_BLOCKED_BY_RN_INTRINSICS` -> hoist constants & restore `FFMA`
   on BF16/FP16 paths (keep strict `__fmul_rn` only on IEEE FP32 paths).
-- `SFU_INNER_LOOP_CONGESTION` -> paste the certified `proofline_estrin_*`
-  0-SFU FMA helper emitted in the audit JSON and remove divergent small-`u` branches.
+- `SFU_INNER_LOOP_CONGESTION` -> evaluate the grid-tested `proofline_estrin_*`
+  helper. Inspect domain, sample maximum and target rounding; check parity
+  before replacing any branch. CPU grid replay is not an all-input proof.
 - `HARDCODED_TILE_MISMATCH_VS_CONSTRAINT_IR` -> template `(BM, BN, HD, NUM_STAGES)`
   and dispatch per `Constraint IR` target.
 
