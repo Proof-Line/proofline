@@ -119,6 +119,27 @@ batch layout, cache policy and traffic/deployment revisions. The configured
 concurrency is a run label, not a queue-depth prediction. `prediction_revision`
 detects accidental edits to the saved forecast; it does not authenticate a log.
 
+For `cluster reconcile --prediction plan.json --serving-log log.json`, record
+the **actual** deployment and window in the log. Supply the fields named in
+`serving_identity` independently (do not copy the prediction as evidence),
+plus `evidence_kind: "observed"` for caller-attested observations. Use a JSON
+object with that `identity` header and a `requests` array, or repeat the
+fields on every JSONL/CSV record. Every request needs a distinct `request_id`,
+positive finite `ttft_ms` and `tpot_ms` for that same request. Mixed header
+and row labels must agree. Report synthetic inputs as `evidence_kind: "synthetic"`.
+
+`parsed_evidence.serving_log` reports the independent labels and valid/paired
+counts. Top-level revisions identify the forecast, **not** the log.
+`serving_window` checks identity separately from coverage. P99 comparison
+requires the entire planned window of at least 100 requests (a coverage
+policy, not a statistical confidence guarantee). Unbound, incomplete and
+synthetic serving inputs remain `UNVERIFIED` even when `numeric_status` agrees.
+Only an eligible confirmed window may suggest a TTFT scale; it is not applied
+automatically. `CONFIRMED` means numerical agreement within tolerance in the
+reported scope, not independent authentication, SLO compliance or a guarantee
+for another window. Other cluster traces retain numeric diagnostics, not
+permission to recalibrate from an unbound log.
+
 For tensor entries use `--batch-size` for B, `--seq-len` or `--prompt-len` for
 new tokens T, and `--context-len` for a separate context S (defaults to T).
 The corresponding Python and MCP keys are `batch_size`, `seq_len` or

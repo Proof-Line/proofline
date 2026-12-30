@@ -336,6 +336,13 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
         lines = [
             f"[Cluster Evidence Reconciliation] status={report['overall_status']} | dominant_gap={report['dominant_gap_bucket']} | cal_scale={report['suggested_calibration_scale']}",
         ]
+        window = report.get("serving_window")
+        if window:
+            log = report["parsed_evidence"]["serving_log"]
+            lines.append(
+                f"  Serving   : identity={window['identity_status']} | "
+                f"paired={log['n_paired']}/{log['num_requests']} | eligible={window['eligible']}"
+            )
         for chk in report.get("checks", []):
             lines.append(
                 f"  [{chk['status']:10s}] {chk['metric']}: pred={chk.get('predicted')} vs meas={chk.get('measured')} {chk.get('unit', '')}"
