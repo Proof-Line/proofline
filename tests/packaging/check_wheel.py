@@ -387,6 +387,36 @@ def main() -> None:
         ladder_b.as_interval(comparability.BoundTier.SCHEDULE_CLASS),
     )
     assert cert.verdict is comparability.DominanceVerdict.STRICT_DOMINANCE_AB
+
+    # Verify the five formal pillars work in torch-free, numpy-free, z3-free wheels.
+    from proofline.compiler import egraph_tv, inverse_design
+    from proofline.graph import certificates, error_pareto
+    from proofline.serving import queuing
+
+    tv_res = egraph_tv.TilingLayoutValidator().validate_analytical(
+        egraph_tv.TileMap(
+            grid_shape=(4, 4),
+            block_shape=(4, 4),
+            tile_shape=(4, 4),
+            output_shape=(16, 16),
+        )
+    )
+    assert tv_res.valid
+    assert error_pareto.higham_gamma(16, Fraction(1, 2048)) > 0
+    assert queuing.kingman_wait_s(0.5, 1.0, 1.0, 0.01) > 0
+    sched = inverse_design.solve_joint_fusion_schedule(
+        [
+            inverse_design.ScheduleNode("a", "a", 1e6, 1e4, 1e4, 1e4),
+            inverse_design.ScheduleNode("b", "b", 1e6, 1e4, 1e4, 1e4),
+        ],
+        [inverse_design.ScheduleEdge("a", "b", 1e4, True)],
+        h100,
+        use_z3=False,
+    )
+    assert sched.is_legal
+    pcc = certificates.emit_bound_ladder_cert(ladder_a)
+    assert certificates.verify_certificate(pcc).verified
+
     assert GPU_PRESETS["h100"] == h100
     assert not {"torch", "numpy", "z3"}.intersection(sys.modules)
     print(f"Verified proofline {package.version} using {extension}")

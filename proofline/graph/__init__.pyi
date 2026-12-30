@@ -7,6 +7,42 @@ from proofline.graph.autodiff_bounds import trace_torch_module as trace_torch_mo
 from proofline.graph.bounds import CompiledDAG as CompiledDAG
 from proofline.graph.bounds import compile_dag as compile_dag
 from proofline.graph.bounds import evaluate_dag_bounds as evaluate_dag_bounds
+from proofline.graph.certificates import SUPPORTED_CLAIM_KINDS as SUPPORTED_CLAIM_KINDS
+from proofline.graph.certificates import (
+    LeanVerificationResult as LeanVerificationResult,
+)
+from proofline.graph.certificates import (
+    ProofCarryingCertificate as ProofCarryingCertificate,
+)
+from proofline.graph.certificates import VerificationResult as VerificationResult
+from proofline.graph.certificates import (
+    compute_certificate_digest as compute_certificate_digest,
+)
+from proofline.graph.certificates import (
+    default_lean_checker_path as default_lean_checker_path,
+)
+from proofline.graph.certificates import (
+    emit_bound_ladder_cert as emit_bound_ladder_cert,
+)
+from proofline.graph.certificates import (
+    emit_error_budget_cert as emit_error_budget_cert,
+)
+from proofline.graph.certificates import emit_farkas_wall_cert as emit_farkas_wall_cert
+from proofline.graph.certificates import (
+    emit_pareto_separation_cert as emit_pareto_separation_cert,
+)
+from proofline.graph.certificates import (
+    emit_queuing_stability_cert as emit_queuing_stability_cert,
+)
+from proofline.graph.certificates import (
+    emit_schedule_gap_cert as emit_schedule_gap_cert,
+)
+from proofline.graph.certificates import find_lean_executable as find_lean_executable
+from proofline.graph.certificates import to_lean_witness_text as to_lean_witness_text
+from proofline.graph.certificates import verify_certificate as verify_certificate
+from proofline.graph.certificates import (
+    verify_certificate_lean as verify_certificate_lean,
+)
 from proofline.graph.comparability import BoundLadder as BoundLadder
 from proofline.graph.comparability import BoundTier as BoundTier
 from proofline.graph.comparability import DominanceVerdict as DominanceVerdict
@@ -44,6 +80,35 @@ from proofline.graph.custom_ops import (
     unregister_custom_module as unregister_custom_module,
 )
 from proofline.graph.custom_ops import unregister_custom_op as unregister_custom_op
+from proofline.graph.error_pareto import PRECISION_CATALOG as PRECISION_CATALOG
+from proofline.graph.error_pareto import AffineForm as AffineForm
+from proofline.graph.error_pareto import DynamicRangeCert as DynamicRangeCert
+from proofline.graph.error_pareto import ErrorBudgetWitness as ErrorBudgetWitness
+from proofline.graph.error_pareto import (
+    GraphErrorLatencyReport as GraphErrorLatencyReport,
+)
+from proofline.graph.error_pareto import IntervalEnvelope as IntervalEnvelope
+from proofline.graph.error_pareto import LayerAnalysis as LayerAnalysis
+from proofline.graph.error_pareto import LayerErrorSpec as LayerErrorSpec
+from proofline.graph.error_pareto import ParetoPoint as ParetoPoint
+from proofline.graph.error_pareto import PrecisionSolveResult as PrecisionSolveResult
+from proofline.graph.error_pareto import (
+    affine_dot_with_rounding as affine_dot_with_rounding,
+)
+from proofline.graph.error_pareto import (
+    affine_matmul_with_rounding as affine_matmul_with_rounding,
+)
+from proofline.graph.error_pareto import (
+    analyze_graph_error_and_latency as analyze_graph_error_and_latency,
+)
+from proofline.graph.error_pareto import (
+    compute_precision_pareto_frontier as compute_precision_pareto_frontier,
+)
+from proofline.graph.error_pareto import get_precision_spec as get_precision_spec
+from proofline.graph.error_pareto import higham_gamma as higham_gamma
+from proofline.graph.error_pareto import (
+    solve_min_latency_for_error_tol as solve_min_latency_for_error_tol,
+)
 from proofline.graph.formal_prover import (
     derive_symbolic_bounds as derive_symbolic_bounds,
 )

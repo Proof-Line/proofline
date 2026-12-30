@@ -11,6 +11,20 @@ from proofline.compiler.canonical import (
 )
 from proofline.compiler.canonical import optimize_fx_module as optimize_fx_module
 from proofline.compiler.canonical import trace_canonical_dag as trace_canonical_dag
+from proofline.compiler.egraph_tv import AnalyticalCost as AnalyticalCost
+from proofline.compiler.egraph_tv import BankConflictReport as BankConflictReport
+from proofline.compiler.egraph_tv import CounterexampleWitness as CounterexampleWitness
+from proofline.compiler.egraph_tv import ENode as ENode
+from proofline.compiler.egraph_tv import Expr as Expr
+from proofline.compiler.egraph_tv import ExtractionResult as ExtractionResult
+from proofline.compiler.egraph_tv import RewriteRule as RewriteRule
+from proofline.compiler.egraph_tv import SaturationReport as SaturationReport
+from proofline.compiler.egraph_tv import TensorSpec as TensorSpec
+from proofline.compiler.egraph_tv import TileMap as TileMap
+from proofline.compiler.egraph_tv import TilingLayoutValidator as TilingLayoutValidator
+from proofline.compiler.egraph_tv import ValidationResult as ValidationResult
+from proofline.compiler.egraph_tv import WarpFragmentMap as WarpFragmentMap
+from proofline.compiler.egraph_tv import cute_swizzle_index as cute_swizzle_index
 from proofline.compiler.fusion_blueprint import KernelContract as KernelContract
 from proofline.compiler.fusion_blueprint import (
     plan_fusion_blueprint as plan_fusion_blueprint,
@@ -30,6 +44,31 @@ from proofline.compiler.graph_rewrites import (
     enumerate_rewrite_candidates as enumerate_rewrite_candidates,
 )
 from proofline.compiler.graph_rewrites import plan_matrix_chain as plan_matrix_chain
+from proofline.compiler.inverse_design import (
+    ArchitectureCandidate as ArchitectureCandidate,
+)
+from proofline.compiler.inverse_design import (
+    ArchitectureSynthesisResult as ArchitectureSynthesisResult,
+)
+from proofline.compiler.inverse_design import HardwareSpec as HardwareSpec
+from proofline.compiler.inverse_design import JointScheduleResult as JointScheduleResult
+from proofline.compiler.inverse_design import (
+    PolyhedralLegalityReport as PolyhedralLegalityReport,
+)
+from proofline.compiler.inverse_design import ScheduleEdge as ScheduleEdge
+from proofline.compiler.inverse_design import ScheduleNode as ScheduleNode
+from proofline.compiler.inverse_design import (
+    resolve_hardware_spec as resolve_hardware_spec,
+)
+from proofline.compiler.inverse_design import (
+    solve_joint_fusion_schedule as solve_joint_fusion_schedule,
+)
+from proofline.compiler.inverse_design import (
+    synthesize_architecture as synthesize_architecture,
+)
+from proofline.compiler.inverse_design import (
+    verify_polyhedral_schedule as verify_polyhedral_schedule,
+)
 from proofline.compiler.kernel_forge import DEVICE_BACKENDS as DEVICE_BACKENDS
 from proofline.compiler.kernel_forge import HOST_LANGS as HOST_LANGS
 from proofline.compiler.kernel_forge import (
@@ -402,6 +441,42 @@ from proofline.graph.autodiff_bounds import trace_torch_module as trace_torch_mo
 from proofline.graph.bounds import CompiledDAG as CompiledDAG
 from proofline.graph.bounds import compile_dag as compile_dag
 from proofline.graph.bounds import evaluate_dag_bounds as evaluate_dag_bounds
+from proofline.graph.certificates import SUPPORTED_CLAIM_KINDS as SUPPORTED_CLAIM_KINDS
+from proofline.graph.certificates import (
+    LeanVerificationResult as LeanVerificationResult,
+)
+from proofline.graph.certificates import (
+    ProofCarryingCertificate as ProofCarryingCertificate,
+)
+from proofline.graph.certificates import VerificationResult as VerificationResult
+from proofline.graph.certificates import (
+    compute_certificate_digest as compute_certificate_digest,
+)
+from proofline.graph.certificates import (
+    default_lean_checker_path as default_lean_checker_path,
+)
+from proofline.graph.certificates import (
+    emit_bound_ladder_cert as emit_bound_ladder_cert,
+)
+from proofline.graph.certificates import (
+    emit_error_budget_cert as emit_error_budget_cert,
+)
+from proofline.graph.certificates import emit_farkas_wall_cert as emit_farkas_wall_cert
+from proofline.graph.certificates import (
+    emit_pareto_separation_cert as emit_pareto_separation_cert,
+)
+from proofline.graph.certificates import (
+    emit_queuing_stability_cert as emit_queuing_stability_cert,
+)
+from proofline.graph.certificates import (
+    emit_schedule_gap_cert as emit_schedule_gap_cert,
+)
+from proofline.graph.certificates import find_lean_executable as find_lean_executable
+from proofline.graph.certificates import to_lean_witness_text as to_lean_witness_text
+from proofline.graph.certificates import verify_certificate as verify_certificate
+from proofline.graph.certificates import (
+    verify_certificate_lean as verify_certificate_lean,
+)
 from proofline.graph.comparability import BoundLadder as BoundLadder
 from proofline.graph.comparability import BoundTier as BoundTier
 from proofline.graph.comparability import DominanceVerdict as DominanceVerdict
@@ -439,6 +514,35 @@ from proofline.graph.custom_ops import (
     unregister_custom_module as unregister_custom_module,
 )
 from proofline.graph.custom_ops import unregister_custom_op as unregister_custom_op
+from proofline.graph.error_pareto import PRECISION_CATALOG as PRECISION_CATALOG
+from proofline.graph.error_pareto import AffineForm as AffineForm
+from proofline.graph.error_pareto import DynamicRangeCert as DynamicRangeCert
+from proofline.graph.error_pareto import ErrorBudgetWitness as ErrorBudgetWitness
+from proofline.graph.error_pareto import (
+    GraphErrorLatencyReport as GraphErrorLatencyReport,
+)
+from proofline.graph.error_pareto import IntervalEnvelope as IntervalEnvelope
+from proofline.graph.error_pareto import LayerAnalysis as LayerAnalysis
+from proofline.graph.error_pareto import LayerErrorSpec as LayerErrorSpec
+from proofline.graph.error_pareto import ParetoPoint as ParetoPoint
+from proofline.graph.error_pareto import PrecisionSolveResult as PrecisionSolveResult
+from proofline.graph.error_pareto import (
+    affine_dot_with_rounding as affine_dot_with_rounding,
+)
+from proofline.graph.error_pareto import (
+    affine_matmul_with_rounding as affine_matmul_with_rounding,
+)
+from proofline.graph.error_pareto import (
+    analyze_graph_error_and_latency as analyze_graph_error_and_latency,
+)
+from proofline.graph.error_pareto import (
+    compute_precision_pareto_frontier as compute_precision_pareto_frontier,
+)
+from proofline.graph.error_pareto import get_precision_spec as get_precision_spec
+from proofline.graph.error_pareto import higham_gamma as higham_gamma
+from proofline.graph.error_pareto import (
+    solve_min_latency_for_error_tol as solve_min_latency_for_error_tol,
+)
 from proofline.graph.formal_prover import (
     derive_symbolic_bounds as derive_symbolic_bounds,
 )
@@ -654,6 +758,24 @@ from proofline.serving.llm_moe import scan_gguf_file as scan_gguf_file
 from proofline.serving.llm_moe import (
     trace_dynamic_module_bounds as trace_dynamic_module_bounds,
 )
+from proofline.serving.queuing import ArrivalEnvelope as ArrivalEnvelope
+from proofline.serving.queuing import DeploymentCandidate as DeploymentCandidate
+from proofline.serving.queuing import LatencyRateCurve as LatencyRateCurve
+from proofline.serving.queuing import TrafficProfile as TrafficProfile
+from proofline.serving.queuing import (
+    analyze_stochastic_serving as analyze_stochastic_serving,
+)
+from proofline.serving.queuing import (
+    compare_burst_deployments as compare_burst_deployments,
+)
+from proofline.serving.queuing import (
+    concat_latency_rate_curves as concat_latency_rate_curves,
+)
+from proofline.serving.queuing import erlang_c_probability as erlang_c_probability
+from proofline.serving.queuing import kingman_wait_s as kingman_wait_s
+from proofline.serving.queuing import pd_pipeline_snc_bounds as pd_pipeline_snc_bounds
+from proofline.serving.queuing import snc_bounds as snc_bounds
+from proofline.serving.queuing import to_pcc_queuing_kwargs as to_pcc_queuing_kwargs
 
 from . import compiler as compiler
 from . import config as config
