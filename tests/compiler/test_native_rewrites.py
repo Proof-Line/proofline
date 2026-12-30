@@ -676,6 +676,98 @@ def test_buffer_shape_specialization_rejects_self_resizing_state() -> None:
     assert model.count.shape == (2,) and not model.count.any()
 
 
+class _ShapeChain(nn.Module):
+    def __init__(self, how: str):
+        super().__init__()
+        self.register_buffer("count", torch.zeros(2, 3))
+        self.how = how
+        self.alias = nn.Identity()
+
+    def forward(self, x):
+        y = x + self.count.shape[0]
+        if self.how == "chain":
+            self.count.zero_().transpose_(0, 1)
+        elif self.how == "aten":
+            t = torch.ops.aten.zero_.default(self.count)
+            torch.ops.aten.transpose_.default(self=t, dim0=0, dim1=1)
+        elif self.how == "convert":
+            torch.as_tensor(self.count.zero_()).transpose_(0, 1)
+        elif self.how == "packet":
+            torch.ops.aten.zero_(self.count).transpose_(0, 1)
+        elif self.how == "contiguous":
+            self.count.contiguous().zero_().t_()
+        elif self.how == "identity":
+            self.alias(self.count).transpose_(0, 1)
+        elif self.how == "out":
+            torch.zeros((3, 2), out=self.count.fill_(1))
+        elif self.how == "clone":
+            self.count.zero_().clone().transpose_(0, 1)
+        else:
+            self.count.add_(1).mul_(2)
+        return y
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+@pytest.mark.parametrize("how", ["chain", "aten", "packet", "contiguous", "identity", "convert", "out"])
+def test_specialized_shape_rejects_metadata_writes_through_aliases(semantics: str, how: str) -> None:
+    x = torch.zeros(1)
+    eager = _ShapeChain(how)
+    # contiguous() returns a separate tensor after the first transpose.
+    expected = [2, 3, 3] if how in {"contiguous", "out"} else [2, 3, 2]
+    assert [eager(x).item() for _ in range(3)] == expected
+    model = _ShapeChain(how)
+    with pytest.raises(fx.proxy.TraceError, match="shape.*count"):
+        optimize_fx_module(model, x, semantics=semantics)
+    assert model.count.shape == (2, 3) and not model.count.any()
+
+
+@pytest.mark.parametrize("aten", [True, False])
+def test_specialized_shape_checks_each_output_destination(aten: bool) -> None:
+    class Reduce(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("values", torch.empty(0))
+            self.register_buffer("indices", torch.empty(0, dtype=torch.int64))
+
+        def forward(self, x):
+            y = x + self.values.numel()
+            if aten:
+                torch.ops.aten.max.dim_max(x, 1, max=self.values.zero_(), max_values=self.indices)
+            else:
+                torch.max(x, dim=1, out=(self.values.zero_(), self.indices))
+            return y
+
+    x = torch.zeros(2, 3)
+    eager = Reduce()
+    assert [eager(x)[0, 0].item() for _ in range(3)] == [0, 2, 2]
+    with pytest.raises(fx.proxy.TraceError, match="shape.*values"):
+        optimize_fx_module(Reduce(), x)
+
+
+@pytest.mark.parametrize("how", ["clone", "values"])
+def test_specialized_shape_allows_independent_metadata_and_value_writes(how: str) -> None:
+    x = torch.zeros(1)
+    eager = _ShapeChain(how)
+    graph, _ = optimize_fx_module(_ShapeChain(how), x)
+    for _ in range(3):
+        torch.testing.assert_close(graph(x), eager(x))
+        torch.testing.assert_close(graph.count, eager.count)
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_shape_chain_guard_precedes_discovery_and_forge_verification(verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import discover_fx_rewrites
+
+    x = torch.zeros(4, 8)
+    model = _ShapeChain("chain")
+    with pytest.raises(fx.proxy.TraceError, match="shape.*count"):
+        discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+    with pytest.raises(ValueError, match="shape.*count"):
+        lower_fx_module_to_triton(model, x, "h100", verify_cpu=verify)
+    assert model.count.shape == (2, 3) and not model.count.any()
+
+
 def test_data_dependent_buffer_branch_is_not_frozen_by_tracing() -> None:
     class Toggle(nn.Module):
         def __init__(self):

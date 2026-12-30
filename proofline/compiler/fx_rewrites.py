@@ -22,7 +22,7 @@ from proofline._tensor_snapshot import _copy_module, _copy_operands, _state_tens
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
-from proofline.semantics import Region, capture_fx
+from proofline.semantics import Effect, Region, capture_fx
 from proofline.semantics.fx import _RANDOM_FUNCTIONS, _has_custom_call
 from proofline.semantics.overload import overload_effects
 
@@ -497,6 +497,61 @@ class _BufferTracer(fx.Tracer):
         return _ValueProxy(node, self)
 
 
+_RESHAPES = frozenset({
+    "resize_", "resize_as_", "resize_as_sparse_", "sparse_resize_", "sparse_resize_and_clear_",
+    "_resize_output_", "set_", "as_strided_", "squeeze_", "unsqueeze_", "t_", "transpose_",
+    "swapdims_", "swapaxes_",
+})
+
+
+def _shape_destinations(node: fx.Node) -> Iterator[Any]:
+    """A method receiver, or an output that Torch may implicitly resize."""
+    if node.op not in ("call_function", "call_method"):
+        return
+    target = node.target
+    name = str(getattr(target, "__name__", target)).split(".")[0]
+    overload = isinstance(target, torch._ops.OpOverload)
+    if name in _RESHAPES or (overload and getattr(torch.Tag, "inplace_view", None) in target.tags):
+        yield node.args[0] if node.args else node.kwargs.get("self", node.kwargs.get("input"))
+    if "out" in node.kwargs:
+        yield node.kwargs["out"]
+    if overload:
+        # Multi-output overloads can have named destinations other than out.
+        for i, key in overload_effects(target).writes:
+            if key != "out" and getattr(target._schema.arguments[i], "is_out", False):
+                yield node.args[i] if i < len(node.args) else node.kwargs.get(key)
+
+
+def _check_specialized_shapes(gm: fx.GraphModule, specialized: set[fx.Node]) -> None:
+    if not specialized:
+        return
+    nodes = list(gm.graph.nodes)
+    destinations = [arg for node in nodes for arg in _shape_destinations(node)]
+    if not destinations:
+        return
+    # A write can be many calls away from get_attr: zero_ returns self,
+    # contiguous may return self, and an identity module need not allocate.
+    # Use the same may-alias roots as the native optimizer. An opaque return
+    # can also alias any of its inputs, even without a known return schema.
+    ops = capture_fx(gm).operations
+    roots = {node: op.storage for node, op in zip(nodes, ops, strict=True)}
+    protected = {roots[buffer]: buffer.target for buffer in specialized}
+    for op in ops:
+        if op.effect == Effect.OPAQUE:
+            for parent in op.parents:
+                source = ops[parent].storage
+                if source in protected:
+                    protected[op.storage] = protected[source]
+                    break
+
+    def check(dest: fx.Node) -> fx.Node:
+        if roots[dest] in protected:
+            raise fx.proxy.TraceError(f"Cannot specialize mutable buffer shape: {protected[roots[dest]]}")
+        return dest
+
+    fx.map_arg(destinations, check)
+
+
 def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModule:
     snapshot = _copy_state(model)
     if evaluate:
@@ -507,17 +562,9 @@ def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModul
     # during tracing and silently omit them from all future invocations.
     with _fixed_bindings(snapshot, tracer):
         graph = tracer.trace(snapshot)
-    for buffer in tracer.specialized:
-        for user in buffer.users:
-            name = getattr(user.target, "__name__", user.target)
-            if user.kwargs.get("out") is buffer or (
-                user.args and user.args[0] is buffer and str(name).split(".")[0] in {
-                    "resize_", "resize_as_", "set_", "as_strided_", "squeeze_", "unsqueeze_",
-                    "t_", "transpose_", "swapdims_", "swapaxes_",
-                }
-            ):
-                raise fx.proxy.TraceError(f"Cannot specialize mutable buffer shape: {buffer.target}")
-    return fx.GraphModule(snapshot, graph)
+    gm = fx.GraphModule(snapshot, graph)
+    _check_specialized_shapes(gm, tracer.specialized)
+    return gm
 
 
 def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:

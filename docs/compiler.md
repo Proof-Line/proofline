@@ -152,7 +152,12 @@ still treats such calls as opaque.
 
 Branches on fixed buffer geometry
 (`shape`, `size`, `ndim`, `dim`, `numel`) can specialize. Keep this geometry
-fixed across calls. In-place tensor updates such as `self.count.copy_(value)`
+fixed across calls. Capture checks the storage lineage of specialized
+buffers, including operations that may return their input. For example,
+`self.count.zero_().transpose_(0, 1)` can change the next call’s shape;
+this is rejected, as are potentially resizing `out=` destinations on the
+same storage. Transposing an independent clone does not change the buffer.
+In-place tensor updates such as `self.count.copy_(value)`
 can be represented as runtime operations. Replacing the binding
 (`self.count = value`) is different: it can break aliases and change what
 an earlier read observes. Capture rejects assignments to registered
