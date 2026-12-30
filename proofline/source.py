@@ -239,6 +239,19 @@ def _run(
     return _native.project(frontend, data, options)
 
 
+def _compile_snapshot(paths: Sequence[Path], root: Path) -> tuple[_Document, dict[Path, bytes]]:
+    """Expose the same immutable bytes used to build this fresh source image."""
+    snapshot: dict[Path, bytes] = {}
+
+    def capture(path: Path, data: bytes | None = None) -> tuple[str, ast.Module, str, bytes]:
+        parsed = _parse(path, data)
+        snapshot[Path(path)] = parsed[3]
+        return parsed
+
+    image = _run("python", paths, root=root, parser=capture)
+    return cast(_Document, image), snapshot
+
+
 def compile_files(
     paths: _Paths,
     *,

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import py_compile
 import sys
 from pathlib import Path
 from typing import Any
@@ -52,6 +54,28 @@ with Path(__file__).with_name("imports.log").open("a", encoding="utf-8") as log:
     assert len(aliases) == 2
     assert sys.modules["json"] is json
     assert all(alias not in sys.modules for alias in aliases)
+
+
+def test_same_second_same_size_edit_ignores_stale_bytecode(tmp_path: Path, capsys) -> None:
+    from proofline import Engine
+
+    source = tmp_path / "model.py"
+    old = "from torch import nn\nclass Net(nn.Module):\n    def forward(self, x): return x @ x\n"
+    source.write_text(old)
+    stamp = 1_700_000_000
+    os.utime(source, (stamp, stamp))
+    cache = Path(py_compile.compile(
+        str(source), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP,
+    ))
+    stale = cache.read_bytes()
+    source.write_text(old.replace("x @ x", "x + x"))
+    os.utime(source, (stamp, stamp))
+    selector = f"{source}:Net"
+    main(["check", selector, "--input", "16,16", "--dtype", "fp32", "--gpu", "h100", "--json"])
+    checked = json.loads(capsys.readouterr().out)
+    captured = Engine("h100", "fp32").capture(selector, "16,16").analyze()
+    assert checked["W_GFLOP"] == captured["W_GFLOP"] == 256 / 1e9
+    assert cache.read_bytes() == stale
 
 
 def test_failed_import_releases_its_module_name(tmp_path: Path) -> None:

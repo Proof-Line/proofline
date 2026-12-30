@@ -195,7 +195,7 @@ class SourceTree:
             self.adapted.add(dest.as_posix())
         return dest
 
-    def collect(self, entry: Path) -> None:
+    def collect(self, entry: Path, *, sealed: bool = False) -> None:
         """Read each dependency once, including package initializers and lazy imports."""
         self.pending.add(entry)
         self._parents(entry)
@@ -203,6 +203,8 @@ class SourceTree:
             path: Path = self.pending.pop()
             for helper in self.helpers.get(path, set()):
                 self._enqueue(helper)
+            if sealed and path not in self.overrides:
+                raise ValueError(f"Local dependency {path} missing from verified source image; recompile it")
             data: bytes = (
                 self.overrides[path]
                 if path in self.overrides
@@ -213,7 +215,7 @@ class SourceTree:
             self.files[path] = data
             self.files[path] = self._relocate(path, data)
         missing: set[Path] = set(self.overrides) - self.files.keys()
-        if missing:
+        if missing and not sealed:
             raise ValueError(
                 f"Unreachable extra source files: {sorted(map(str, missing))}"
             )
