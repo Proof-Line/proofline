@@ -393,6 +393,28 @@ serializing a new mathematical problem. The [deployment planner](source-deployme
 joins the replacement alternatives with original source ranges, so both a
 project copy and a patch can use the same edits. See the [static workflow](source-ir.md).
 
+## Shared request paths
+
+CLI and MCP translate syntax, paths and wire types. They should not each
+implement a second solver or decide which evidence counts. In particular:
+
+- [Forge](../proofline/host/kernels.py) projects the selected site onto each
+  device for both planning and source audits. The [scheduler](../proofline/scheduling/microkernel.py)
+  summarizes the resulting plans, not a second evaluation with new defaults.
+- [Gap](../proofline/evidence/semantic.py) selects one evidence mode before
+  live capture. A standalone artifact has no model prediction. A saved image
+  is data; running a selector requires an explicit input specification.
+- [Triton emission](../cpp/src/kernels/emit_triton.cpp) binds forward and
+  optional backward symbols with the same BF16 interpreter conversions and
+  lock. A standalone launcher and a lazy dispatch region differ in *when*
+  those names become available.
+
+Keep independent checks independent. For example, sharing a rational solver
+codec does not make decimal model coefficients interchangeable with exact
+binary floating-point values. Compatibility imports, dynamically registered
+verbs and source fragments embedded in exports can all have callers outside
+an ordinary Python call graph.
+
 ## Public APIs and lifetime
 
 Use the root Python API or a domain facade, for example
