@@ -184,7 +184,13 @@ triton_cast(const std::string& value, TritonCast cast, std::string_view output =
 [[nodiscard]] std::string
 launch_tile(std::span<const LaunchBucket> tiles, const std::string& extent);
 [[nodiscard]] std::string
-triton_definition(std::string code, LaunchMode mode, const std::string& key);
+triton_definition(
+    std::string code,
+    LaunchMode mode,
+    const std::string& key,
+    const std::string& forward,
+    const std::string& backward = {}
+);
 [[nodiscard]] std::string triton_graph_runtime();
 // A direct site has one implementation. Its grid still depends on the
 // live shape, and Triton specializes pointer types and alignment.
