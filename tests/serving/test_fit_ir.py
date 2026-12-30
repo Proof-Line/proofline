@@ -29,9 +29,9 @@ def _machine(name: str) -> ConstraintIR:
 @pytest.mark.parametrize(
     "model,gpu,count,quant,prompt,generated,hit,rate",
     [
-        ("llama3-8b", "h100", 1, "w4a16", 4096, 512, 0, 5475.5),
-        ("deepseek-v3", "b200", 8, "fp8", 4096, 512, 0.25, 152667.6),
-        ("qwen3.8-flash-next", "h200", 4, "w4a16", 2048, 1024, 0.75, 74330.6),
+        ("llama3-8b", "h100", 1, "w4a16", 4096, 512, 0, 2378.0),
+        ("deepseek-v3", "b200", 8, "fp8", 4096, 512, 0.25, 32948.0),
+        ("qwen3.8-flash-next", "h200", 4, "w4a16", 2048, 1024, 0.75, 59276.4),
         ("gemma3-27b", "h100", 2, "fp8", 4096, 0, 0.5, 152311.4),
     ],
 )
@@ -61,7 +61,7 @@ def test_reopen_catalog_workloads(
         **query,
     )
     objective: str = "best_output_tok_per_s" if generated else "best_input_tok_per_s"
-    assert detached.slo[objective] == rate
+    assert detached.slo[objective] == pytest.approx(rate, abs=0.05)
     assert detached.slo["batch_sweep"] == original.slo["batch_sweep"]
     assert (
         detached.slo["pd_disaggregated_best"] == original.slo["pd_disaggregated_best"]
@@ -89,8 +89,8 @@ def test_semantic_edit_changes_capacity_while_catalog_is_out_of_scope() -> None:
     assert before.slo["kv_per_seq_MiB"] == 576
     assert before.slo["max_kv_batch_per_replica"] == 111
     assert before.slo["colocated_best"]["batch_per_replica"] == 50
-    assert before.slo["best_output_tok_per_s"] == 5061.2
-    assert before.slo["best_usd_per_1m_output_tokens"] == 0.1537
+    assert before.slo["best_output_tok_per_s"] == pytest.approx(2310.3, abs=0.05)
+    assert before.slo["best_usd_per_1m_output_tokens"] == 0.3367
     terms: list[Record] = image["program"]["functions"][0]["terms"]
     mixer: Record = next(t for t in terms if t["op"] == "decoder.mixer")
     mixer["attributes"]["n_kv_heads"] = "4"
@@ -100,8 +100,8 @@ def test_semantic_edit_changes_capacity_while_catalog_is_out_of_scope() -> None:
     assert after.slo["vram_weights_GiB"] < before.slo["vram_weights_GiB"]
     repriced: ServingPlan = engine.fit(pinned, tpot_slo_ms=10, hourly_usd=1.4)
     assert repriced.slo["kv_per_seq_MiB"] == 576
-    assert repriced.slo["best_output_tok_per_s"] == 5061.2
-    assert repriced.slo["best_usd_per_1m_output_tokens"] == 0.0768
+    assert repriced.slo["best_output_tok_per_s"] == before.slo["best_output_tok_per_s"]
+    assert repriced.slo["best_usd_per_1m_output_tokens"] == 0.1683
 
 
 def test_comparison_respects_each_pinned_layout_and_tariff() -> None:
@@ -135,14 +135,13 @@ def test_comparison_respects_each_pinned_layout_and_tariff() -> None:
         assert (
             cheapest["best_output_tok_per_s"]
             == unknown["best_output_tok_per_s"]
-            == 5475.5
+            == pytest.approx(2378.0, abs=0.05)
         )
         assert unknown["fleet_hourly_usd"] == 0
         assert slower["vram_weights_GiB"] == 5.609
-        assert slower["best_output_tok_per_s"] == 671.2
-        assert result.slo["best_output_tok_per_s"] == (
-            671.2 if primary == slow else 5475.5
-        )
+        assert slower["best_output_tok_per_s"] == pytest.approx(580.5, abs=0.05)
+        selected = slower if primary == slow else cheapest
+        assert result.slo["best_output_tok_per_s"] == selected["best_output_tok_per_s"]
 
 
 def test_query_changes_split_or_tiered_placement() -> None:
@@ -160,7 +159,7 @@ def test_query_changes_split_or_tiered_placement() -> None:
     assert (pd["prefill_gpus"], pd["decode_gpus"], pd["output_tok_per_s"]) == (
         2,
         6,
-        6661.5,
+        pytest.approx(6661.5, abs=0.05),
     )
     image: Record = compile_serving_ir("deepseek-v3")
     for ram, pinned in ((512, True), (8, False)):

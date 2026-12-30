@@ -400,7 +400,7 @@ def test_llama3_70b_h100_crossover_low_traffic_vs_high_load_and_burst() -> None:
     assert by_label["2xH100 (TP=2)"]["tp_degree"] == 2
 
     rows = comp["grid_results"]
-    # Deterministic: 1xH100 (0.90) wins up to B <= 7 (lam=0.10, 0.50), 2xH100 wins at lam=1.00
+    # Deterministic: 1xH100 (0.90) wins at low load (lam=0.10, 0.50), 2xH100 wins at lam=1.00
     assert rows[0]["winner"] == "1xH100 (0.90)"
     assert rows[1]["winner"] == "1xH100 (0.90)"
     assert rows[1]["evaluations"]["1xH100 (0.90)"]["expected_kv_concurrency"] <= 7.0
@@ -428,7 +428,11 @@ def test_llama3_70b_h100_crossover_low_traffic_vs_high_load_and_burst() -> None:
     cross_burst = comp["crossover_by_cv"][2.5][0]
     assert cross_det["from_candidate"] == "1xH100 (0.90)"
     assert cross_det["to_candidate"] == "2xH100 (TP=2)"
-    assert cross_det["crossover_concurrency_b"] == pytest.approx(7.0, abs=1e-3)
+    # Paying for all prompts saturates service before the seven KV slots fill.
+    limited = by_label["1xH100 (0.90)"]
+    assert limited["service_capacity_rps"] == pytest.approx(limited["saturated_output_tok_per_s"] / 512)
+    assert cross_det["crossover_arrival_rate_rps"] == pytest.approx(limited["service_capacity_rps"])
+    assert cross_det["crossover_concurrency_b"] == pytest.approx(6.187, abs=1e-3)
     assert cross_burst["crossover_arrival_rate_rps"] < cross_pois["crossover_arrival_rate_rps"] < cross_det["crossover_arrival_rate_rps"]
     assert cross_pois["crossover_concurrency_b"] < 7.0
 

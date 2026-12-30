@@ -105,7 +105,20 @@ main() {
                     for (Count batch : {1, 17, 256}) {
                         compare(plan, batch);
                     }
-                    if (!steps) {
+                    if (steps) {
+                        const std::array<Count, 3> sizes{1, 17, 256};
+                        for (double chunk : {0., 1.}) {
+                            const Replica replica{2e-6, 1e-8, chunk, 4, 13};
+                            for (const BatchPoint& point : plan.sweep(replica, sizes)) {
+                                const double pre = plan.evaluate(point.batch).prefill_time;
+                                const double comm = 2e-6 + 13e-8 * point.batch;
+                                assert(close(point.batch_prefill_ms, (pre + comm) * 1e3));
+                                const double service =
+                                    pre + comm + point.pure_tpot_ms * steps * 1e-3;
+                                assert(close(point.throughput * service, 4. * point.batch * steps));
+                            }
+                        }
+                    } else {
                         const Replica replica{2e-6, 1e-8, 1, 4, 13};
                         const std::array<Count, 3> sizes{1, 17, 256};
                         for (const BatchPoint& point : plan.sweep(replica, sizes)) {

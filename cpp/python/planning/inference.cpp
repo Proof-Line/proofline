@@ -219,7 +219,8 @@ bind_inference(py::module_& m) {
         .def_readonly("ttft_ms", &BatchPoint::ttft_ms)
         .def_readonly("pure_tpot_ms", &BatchPoint::pure_tpot_ms)
         .def_readonly("tpot_ms", &BatchPoint::tpot_ms)
-        .def_readonly("throughput", &BatchPoint::throughput);
+        .def_readonly("throughput", &BatchPoint::throughput)
+        .def_readonly("batch_prefill_ms", &BatchPoint::batch_prefill_ms);
     py::class_<PhaseDemand>(m, "PhaseDemand")
         .def_readonly("estimate", &PhaseDemand::estimate)
         .def_readonly("prefill", &PhaseDemand::prefill)

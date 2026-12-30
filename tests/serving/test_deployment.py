@@ -110,9 +110,36 @@ def test_whole_fit_combines_primary_and_offer_comparison() -> None:
     result: ServingPlan = fit(req)
     assert result.economics is not None
     assert len(result.economics) == 3
-    assert result.economics[:2] == [result.economics[0]] * 2
-    assert result.economics[-1] == result.slo
+    assert result.economics[1:] == [result.economics[1]] * 2
+    assert result.economics[0] == result.slo
+    assert (
+        result.slo["best_usd_per_1m_output_tokens"]
+        < result.economics[1]["best_usd_per_1m_output_tokens"]
+    )
     # The same workload is exercised by cpp/tests/planning/catalog.cpp.
     assert result.slo["max_kv_batch_per_replica"] == 111
-    assert result.slo["best_output_tok_per_s"] == 5475.5
-    assert result.slo["best_usd_per_1m_output_tokens"] == 0.142
+    assert result.slo["best_output_tok_per_s"] == pytest.approx(2378.0, abs=0.05)
+    assert result.slo["best_usd_per_1m_output_tokens"] == 0.3271
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_full_service_includes_every_prefill_even_at_batch_one(chunked: bool) -> None:
+    # Near the tensor roof a rate rounded to 0.1 would exceed it.
+    gpu = GPU_PRESETS["b200"]
+    cfg = resolve_llm_config("llama3-70b")
+    args: dict[str, Any] = dict(prompt_len=512, gen_len=128, quant="fp8")
+    result = analyze_serving_slo(cfg, gpu, chunked_prefill=chunked, **args)
+    assert result["throughput_scope"] == "full_requests"
+    assert result["evidence_level"] == "analytical_model"
+    assert result["batch_sweep"][0]["batch_per_replica"] == 1
+    for row in [*result["batch_sweep"], result["colocated_best"]]:
+        batch = row["batch_per_replica"]
+        independent = analyze_llm_generation(cfg, gpu, batch_size=batch, **args)
+        service = independent["TTFT_ms"] + independent["T_decode_total_ms"]
+        assert row["batch_prefill_ms"] == pytest.approx(independent["TTFT_ms"])
+        assert row["batch_service_ms"] == pytest.approx(service)
+        assert row["output_tok_per_s"] == pytest.approx(batch * 128e3 / service)
+        assert row["total_tok_per_s"] == pytest.approx(row["output_tok_per_s"] * 5)
+        assert row["output_tok_per_s"] * 88_425_445_195_776 <= 128 * gpu.peak_flops(
+            "fp8"
+        ) * (1 + 1e-12)

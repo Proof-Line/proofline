@@ -94,6 +94,7 @@ struct Replica {
 struct BatchPoint {
     Count batch;
     double ttft_ms, pure_tpot_ms, tpot_ms, throughput;
+    double batch_prefill_ms{}; // all prompts for one complete batch, not isolated TTFT
 };
 
 struct Plan {

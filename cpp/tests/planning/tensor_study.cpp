@@ -100,5 +100,7 @@ main() {
             total_us += std::max({60., context * 10., context * context});
         const double expected = total_us / tokens / 1000.;
         assert(std::abs(result.colocated->latency.pure_tpot_ms / expected - 1.) < 1e-12);
+        const double rate = result.colocated->output.tokens_per_second;
+        assert(std::abs(rate * (total_us + 60.) / (tokens * 1e6) - 1.) < 1e-12);
     }
 }

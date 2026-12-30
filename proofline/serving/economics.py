@@ -57,9 +57,14 @@ def _batch(row: deployment.Batch, replicas: int, generated: int) -> dict[str, An
         "active_concurrency_fleet": point.batch * replicas,
         "TTFT_ms": _display(point.ttft_ms, 2),
         "TPOT_ms": _display(point.tpot_ms, 3),
+        "pure_decode_TPOT_ms": point.pure_tpot_ms,
+        "batch_prefill_ms": point.batch_prefill_ms,
+        "batch_service_ms": point.batch_prefill_ms + generated * point.pure_tpot_ms,
         "meets_slo": row.meets_slo,
-        "output_tok_per_s": _display(output.tokens_per_second, 1),
-        "total_tok_per_s": _display(total.tokens_per_second, 1),
+        "output_tok_per_s": output.tokens_per_second,
+        "total_tok_per_s": total.tokens_per_second
+        if generated
+        else _display(total.tokens_per_second, 1),
         "usd_per_1m_output_tokens": _display(output.usd_per_million, 4),
         "usd_per_1m_total_tokens": _display(total.usd_per_million, 4),
     }
@@ -84,7 +89,7 @@ def _split(split: deployment.Split | None) -> dict[str, Any] | None:
         "decode_batch_per_replica": point.batch,
         "TTFT_ms": _display(point.ttft_ms, 2),
         "TPOT_ms": _display(point.pure_tpot_ms, 3),
-        "output_tok_per_s": _display(split.output.tokens_per_second, 1),
+        "output_tok_per_s": split.output.tokens_per_second,
         "usd_per_1m_output_tokens": _display(split.output.usd_per_million, 4),
     }
 
@@ -102,8 +107,10 @@ def _summary(study: Study, offer: Offer, result: deployment.Outcome) -> dict[str
         "fits_vram": result.fits_vram,
         "meets_slo": result.meets_slo,
         "recommended_mode": result.mode.name,
+        "throughput_scope": "full_requests" if generated else "prefill_only",
+        "evidence_level": "analytical_model",
         "vram_weights_GiB": _display(result.weights_bytes / 1024**3, 3),
-        "best_output_tok_per_s": throughput if generated else 0.0,
+        "best_output_tok_per_s": rate.tokens_per_second if generated else 0.0,
         "best_usd_per_1m_output_tokens": price if generated else 0.0,
     }
     if isinstance(study.request, deployment.TensorStudy):

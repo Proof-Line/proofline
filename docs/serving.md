@@ -30,8 +30,8 @@ proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.
 For the packaged H100 profile, 3.739 GiB of weights and 576 MiB of KV
 per sequence admit a batch of 111. Under the 10 ms token deadline the
 selected colocated batch is **50**, with TTFT 123.05 ms, TPOT 9.879 ms,
-5,061.2 modeled output tokens/s and $0.1537 per million output tokens.
-At 50 ms the same inputs select batch 111 and 5,475.5 output tokens/s.
+2,310.3 modeled output tokens/s and $0.3367 per million output tokens.
+At 50 ms the same inputs select batch 111 and 2,378.0 output tokens/s.
 Inspect `colocated_best` as well as `batch_sweep`: refinement can select
 an intermediate batch absent from the coarse geometric grid.
 
@@ -252,7 +252,7 @@ int main() {
 The [native example](../cpp/tests/planning/catalog.cpp) and
 [Python counterpart](../tests/serving/test_deployment.py) use 4,096 prompt and
 512 output tokens. With the bundled H100 profile, both choose batch 111,
-5,475.5 modeled output tokens/s and $0.142 per million output tokens. These
+2,378.0 modeled output tokens/s and $0.3271 per million output tokens. These
 are cost-model results. Results for different operating assumptions should
 carry their corresponding profile and scenario.
 
@@ -409,6 +409,19 @@ tail of a request.
 ```bash
 proofline fit llama3-8b --gpu 4xh100 --gen-len 0 --compare-gpus h100,4xh100
 ```
+
+For generation, colocated `output_tok_per_s` is an **analytical full-request
+rate**, not a measurement or a pure-decode rate. With batch B per replica,
+R replicas and G decode steps, the serialized model charges
+`batch_service_ms = batch_prefill_ms + G × pure_decode_TPOT_ms` and returns
+`1000 × R × B × G / batch_service_ms`. Prefill covers all B prompts, including
+collectives and the effect of cached prefixes, even without chunking and at
+B=1. Machine-readable generation rates retain unrounded values. Prices use
+the same underlying rates. TTFT is an isolated prompt estimate (the probe
+batch for a constrained tensor program); TPOT includes a heuristic chunk
+interference term for the SLO. Neither estimates queueing or guarantees that
+all requests will experience these latencies under saturation. Splitting
+phases instead limits request rate by the slower pool.
 
 With zero generated tokens the work ends at prefill. The native sweep evaluates
 each entire input batch and charges its collective latency. The TTFT budget
