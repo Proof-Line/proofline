@@ -107,15 +107,26 @@ def _compare(expected, actual, rtol, atol, result):
     precision = torch.complex128 if expected.is_complex() else torch.float64
     ref, got = expected.to(precision), actual.to(precision)
     diff = (ref - got).abs()
-    if diff.numel():
-        result["max_abs_diff"] = max(result["max_abs_diff"], diff.max().item())
-        result["max_rel_diff"] = max(
-            result["max_rel_diff"], (diff / ref.abs().clamp(min=1e-8)).max().item()
-        )
-    if not torch.isfinite(diff).all().item() or not torch.allclose(
-        got, ref, rtol=rtol, atol=atol
+    if not diff.numel():
+        return
+    magnitude = ref.abs()
+    tolerance = atol + rtol * magnitude
+    result["max_abs_diff"] = max(result["max_abs_diff"], diff.max().item())
+    result["max_rel_diff"] = max(
+        result["max_rel_diff"], (diff / magnitude.clamp(min=1e-8)).max().item()
+    )
+    if (
+        not torch.isfinite(diff).all().item()
+        or not torch.isfinite(tolerance).all().item()
+        or (diff > tolerance).any().item()
     ):
         raise ValueError("output mismatch")
+    # Normalize before reducing: the largest absolute and relative errors
+    # need not come from the same element or even the same invocation.
+    normalized = diff / torch.where(diff == 0, 1.0, tolerance)
+    result["max_norm_violation"] = max(
+        result["max_norm_violation"], normalized.max().item()
+    )
 
 
 def _measure(
@@ -150,6 +161,7 @@ def _measure(
         measured_us=None,
         max_abs_diff=0.0,
         max_rel_diff=0.0,
+        max_norm_violation=0.0,
         parity_checks=0,
         rtol=rtol,
         atol=atol,
@@ -232,6 +244,7 @@ def _measure(
             )
     except Exception as exc:
         result["failure"] = f"{type(exc).__name__}: {exc}"
+        result["max_norm_violation"] = None
         for key in ("max_abs_diff", "max_rel_diff"):
             if not math.isfinite(result[key]):
                 result[key] = None

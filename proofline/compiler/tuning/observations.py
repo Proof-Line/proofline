@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -13,6 +14,7 @@ from proofline._native import tuning
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
 from proofline.compiler.tuning.features import _extract_physical_features
+from proofline.compiler.tuning.harness import worker_defaults
 from proofline.compiler.tuning.semantic import TuningQuery, identity
 
 
@@ -67,8 +69,72 @@ _WORKER_FIELDS = (
     "worker_protocol", "worker_spec", "worker_dtype", "timed_pairs",
     "measurement_device", "measurement_device_name", "measurement_dtype",
     "parity_status", "parity_checks", "parity_checked", "parity", "speedup_valid",
-    "ref_median_us", "speedup_vs_ref_x", "rtol", "atol", "max_rel_diff", "failure",
+    "ref_median_us", "speedup_vs_ref_x", "rtol", "atol", "max_rel_diff", "max_norm_violation", "failure",
 )
+
+
+def _check_errors(row: Mapping[str, Any], rtol: float, atol: float) -> None:
+    """Check necessary bounds, not elementwise equality of unrelated maxima."""
+    absolute, relative = row.get("max_abs_diff"), row.get("max_rel_diff")
+    norm = row.get("max_norm_violation")
+    if "worker_protocol" in row and (absolute is None or relative is None):
+        raise ValueError("Incomplete AutoOpt worker error evidence")
+    if absolute is not None:
+        absolute = strict_float(absolute, "max_abs_diff", min_val=0.0)
+    if "max_rel_diff" in row:
+        relative = strict_float(relative, "max_rel_diff", min_val=0.0)
+    if "max_norm_violation" in row:
+        norm = strict_float(norm, "max_norm_violation", min_val=0.0, max_val=1.0)
+
+    # As in worker._compare: E = |got - ref|, X = |ref|. For every
+    # element E <= N * (atol + rtol * X), N <= 1. Earlier protocol-2
+    # workers supplied no N; the pass bit still implies the latter bound.
+    limit = 1.0 if norm is None else norm
+    if absolute is not None:
+        if not rtol and absolute > atol:
+            raise ValueError("max_abs_diff exceeds the absolute-only parity tolerance")
+        if relative is not None and not absolute / sys.float_info.max <= relative <= absolute / 1e-8:
+            raise ValueError("max_rel_diff conflicts with max_abs_diff")
+        if norm is not None:
+            if (absolute == 0) != (norm == 0):
+                raise ValueError("max_norm_violation conflicts with max_abs_diff")
+            if atol and (norm > absolute / atol or (not rtol and norm != absolute / atol)):
+                raise ValueError("max_norm_violation conflicts with the absolute tolerance")
+    if relative is not None:
+        # Dividing by max(X, 1e-8) bounds even the error at X = 0.
+        # Allow binary64 rounding at an allclose boundary, not a fixed epsilon.
+        bound = limit * (rtol + atol / 1e-8)
+        if relative > bound and not math.isclose(relative, bound, rel_tol=1e-15):
+            raise ValueError("max_rel_diff exceeds the worker parity bound")
+        if norm is not None and rtol and atol:
+            # For X >= 1e-8, N <= max_rel_diff / rtol. Below the
+            # denominator floor use the absolute term instead.
+            upper = max(relative / rtol, relative * 1e-8 / atol)
+            if norm > upper and not math.isclose(norm, upper, rel_tol=1e-15):
+                raise ValueError("max_norm_violation conflicts with max_rel_diff")
+
+
+def check_parity_evidence(state: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]) -> None:
+    """Apply the same session limits before observation and on ledger replay."""
+    limits = None
+    metrics = ("rtol", "atol", "max_rel_diff", "max_norm_violation", "parity", "worker_protocol")
+    for row in rows:
+        if row.get("max_abs_diff") is None and not any(k in row for k in metrics):
+            continue
+        if limits is None:
+            limits = worker_defaults(state)
+        for source in (row, row.get("parity")):
+            if not isinstance(source, Mapping):
+                continue
+            tolerances = {}
+            for name in ("rtol", "atol"):
+                ceiling = strict_float(limits.get(name), name, min_val=0.0)
+                value = strict_float(source.get(name, row.get(name, ceiling)), name, min_val=0.0)
+                if value > ceiling:
+                    raise ValueError(f"Worker {name} exceeds the pinned tolerance")
+                tolerances[name] = value
+            if row["parity_passed"]:
+                _check_errors(source, **tolerances)
 
 
 def _worker_evidence(
@@ -110,9 +176,6 @@ def _worker_evidence(
         speedup = strict_float(row.get("speedup_vs_ref_x"), "speedup_vs_ref_x", exclusive_min=0.0)
         if not math.isclose(baseline / measured, speedup, rel_tol=1e-12):
             raise ValueError("Worker speedup conflicts with measured_us")
-    if (row.get("rtol") == 0 and "atol" in row and passed
-            and (row.get("max_abs_diff") or 0) > row["atol"]):
-        raise ValueError("max_abs_diff exceeds the absolute-only parity tolerance")
 
     device = query.target.gpu
     expected_device = "cpu" if device.vendor == "cpu" else device.name

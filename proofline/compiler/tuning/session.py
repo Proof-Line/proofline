@@ -21,7 +21,6 @@ from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
 )
-from proofline.compiler.tuning.harness import worker_defaults
 from proofline.compiler.tuning.mutations import Mutation, prepare_mutation
 from proofline.compiler.tuning.neighbors import (
     generate_merged_candidates,
@@ -33,6 +32,7 @@ from proofline.compiler.tuning.observations import (
     Snapshot,
     _digest,
     calibration_report,
+    check_parity_evidence,
     frontier_report,
     key_fields,
 )
@@ -163,6 +163,7 @@ def _check_ledger(state: Mapping[str, Any]) -> None:
             raise ValueError("AutoOpt decisions without a measurement ledger")
     elif state.get("ledger_id") != _ledger_id(state):
         raise ValueError("Stale AutoOpt measurement ledger or changed implementation")
+    check_parity_evidence(state, state["trials"])
 
 
 def _upgrade_legacy(state: dict[str, Any]) -> None:
@@ -500,12 +501,7 @@ class OperatorOptSession:
                 Measurement.read(row, query=query, heldout_names=heldout_names)
                 for row in observations
             ]
-            if any("rtol" in row.details or "atol" in row.details for row in rows):
-                limits = worker_defaults(state)
-                for row in rows:
-                    for name in ("rtol", "atol"):
-                        if name in row.details and (name not in limits or row.details[name] > limits[name]):
-                            raise ValueError(f"Worker {name} exceeds the pinned tolerance")
+            check_parity_evidence(state, observations)
             return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(

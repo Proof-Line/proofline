@@ -290,6 +290,107 @@ def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path:
     assert report["status"]["calibration"]["ratios"] == []
 
 
+def _worker_row(session: OperatorOptSession) -> dict[str, Any]:
+    trial = session.next_batch(1)[0]
+    return {
+        "trial_key": trial["trial_key"], "worker_protocol": 2, "worker_spec": session.state["spec"],
+        "worker_dtype": session.state["dtype"], "timed_pairs": 3, "parity_checks": 5,
+        "measurement_device": "cuda:0", "measurement_device_name": session.state["gpu_dict"]["name"],
+        "measurement_dtype": session.state["dtype"], "measured_us": 1.0, "measured_ci95_us": [1, 1],
+        "ref_median_us": 2.0, "speedup_vs_ref_x": 2.0, "speedup_valid": True,
+        "parity_status": "PASSED", "parity_passed": True, "rtol": 1e-4, "atol": 0,
+        "max_abs_diff": 1.0, "max_rel_diff": 1.0,
+    }
+
+
+def test_impossible_worker_errors_never_enter_the_ledger(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    bad = _worker_row(session)
+    before = path.read_bytes()
+    for change in (
+        {}, {"max_rel_diff": 1.1e-4}, {"max_abs_diff": None},
+        {"atol": 1e-10, "max_rel_diff": 0.02},  # exceeds rtol + atol / 1e-8
+        {"atol": 1e-3, "max_abs_diff": 0}, {"max_rel_diff": 0},
+        {"atol": 1e-3, "max_abs_diff": 1e-12, "max_rel_diff": 1.0},
+        {"max_abs_diff": 0, "max_rel_diff": 0, "max_norm_violation": 2},
+        {"max_rel_diff": 1e-4, "max_norm_violation": 0.1},
+        {"max_rel_diff": 1e-5, "atol": 1e-3, "max_norm_violation": 0.9},
+        {"max_rel_diff": 1e-5, "parity": {"checked": True, "passed": True, "max_rel_diff": 1}},
+    ):
+        with pytest.raises(ValueError):
+            session.observe([{**bad, **change}])
+        assert path.read_bytes() == before
+    with pytest.raises(ValueError, match="max_rel_diff"):
+        dispatch("proofline_autoopt", {"action": "observe", "state_path": str(path), "observations": [bad]})
+    rows = tmp_path / "observations.json"
+    rows.write_text(json.dumps([bad]))
+    with pytest.raises(ValueError, match="max_rel_diff"):
+        _cmd_autoopt(["observe", "--state", str(path), "--observations", str(rows), "--json"])
+    assert path.read_bytes() == before and session.status()["round"] == 0
+    assert session.state["calibration"]["ratios"] == []
+    assert session.export_dispatch_table()["fallback"] is None
+    with pytest.raises(ValueError, match="No parity-verified"):
+        OperatorOptSession.load(path).export_winner(tmp_path / "blocked.py")
+    # A large absolute error is consistent with a large reference. Do not
+    # require the maxima from different elements to pass both tests alone.
+    accepted = session.observe([{**bad, "max_rel_diff": 1e-4}])
+    assert accepted["receipts"][0]["promoted"]
+
+
+def test_old_consistent_fingerprint_cannot_restore_contradictory_parity(tmp_path: Path) -> None:
+    from proofline.compiler.tuning.session import _ledger_id
+
+    path = tmp_path / "session.json"
+    session = _create(path)
+    row = _worker_row(session)
+    session.observe([{**row, "max_rel_diff": 1e-5}])
+    session.state["trials"][0]["max_rel_diff"] = 1.0
+    session.state["ledger_id"] = _ledger_id(session.state)
+    path.write_text(json.dumps(session.state))
+    with pytest.raises(ValueError, match="max_rel_diff"):
+        OperatorOptSession.load(path)
+    with pytest.raises(ValueError, match="max_rel_diff"):
+        session.export_dispatch_table()
+    with pytest.raises(ValueError, match="max_rel_diff"):
+        session.export_winner(tmp_path / "blocked.py")
+
+
+def test_worker_mixed_tolerance_is_elementwise_even_at_zero(tmp_path: Path) -> None:
+    import torch
+
+    path = tmp_path / "run.json"
+    session = OperatorOptSession.create(
+        path, {"mode": "einsum", "equation": "ij,jk->ik", "dim_sizes": {"i": 1, "j": 2, "k": 2}},
+        "cpu_avx512", dtype="fp32",
+    )
+    harness = tmp_path / "measure.py"
+    harness.write_text(session.state["bench_harness_code"], encoding="utf-8")
+    bench = runpy.run_path(str(harness))["benchmark_candidate"]
+    args = torch.tensor([[10000., 0.]]), torch.eye(2)
+    key = session.next_batch(1)[0]["trial_key"]
+    delta = torch.tensor([[1., 2**-11]])
+
+    def approx(x, weight):
+        return x @ weight + delta
+
+    # The first element determines the absolute error, the second the
+    # clamped relative error. Neither maximum alone is a mixed tolerance test.
+    row = bench(torch.mm, approx, args, rtol=1e-4, atol=2**-10, trial_key=key, warmup=0, iters=3)
+    assert row["parity_passed"] and row["max_abs_diff"] == 1
+    assert row["max_rel_diff"] == pytest.approx(2**-11 / 1e-8)
+    assert row["max_norm_violation"] == pytest.approx(1 / (1 + 2**-10))
+    for norm in (0.1, 1.001, float("nan"), True):
+        with pytest.raises(ValueError):
+            session.observe([{**row, "max_norm_violation": norm}])
+    assert session.observe([row])["accepted"] == 1
+    assert OperatorOptSession.load(path).observe([row])["accepted"] == 0
+    failed = bench(torch.mm, approx, args, rtol=1e-4, atol=0, warmup=0, iters=3)
+    assert not failed["parity_passed"] and failed["measured_us"] is None
+    exact = bench(torch.mm, torch.mm, args, rtol=0, atol=0, warmup=0, iters=3)
+    assert exact["parity_passed"] and exact["max_norm_violation"] == 0
+
+
 def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> None:
     import torch
 

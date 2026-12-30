@@ -557,6 +557,18 @@ specification, target precision, check count, median, speedup and interval
 are cross-checked at submission. Do not submit a failed call with a null
 latency as a measurement.
 
+For floating outputs the worker checks each error against
+`atol + rtol * abs(reference)` before reporting its largest normalized
+violation (zero for an exact match, at most one on success). The relative
+diagnostic divides by `max(abs(reference), 1e-8)`. Its maximum need not
+come from the same element as the maximum absolute error. For example,
+with zero absolute tolerance the relative maximum cannot exceed `rtol`;
+with both tolerances it can. AutoOpt checks necessary bounds on submission
+and when replaying or exporting a ledger, including older protocol-2 rows
+without a normalized diagnostic. These summaries cannot reconstruct every
+element. If an old ledger contains impossible errors, start a fresh session
+and remeasure rather than editing its pass flags.
+
 A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`. The worker returns
