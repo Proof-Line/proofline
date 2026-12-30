@@ -538,6 +538,8 @@ def _microkernel(
     if action == "microkernel":
         fields += ("emit_sfu_offload", "sfu_max_abs_err", "top_k")
     geometry = {k: options[k] for k in fields if options.get(k) is not None}
+    if subject is None:
+        geometry.setdefault("dtype", effective_settings("forge")["dtype"])
     targets = options.get("compare_gpus")
     if targets is None:
         targets = options.get("compare_targets")
@@ -561,8 +563,6 @@ def _microkernel(
 
             if options.get("source") is None:
                 raise ValueError("audit_kernel requires 'source' (file path or inline kernel source)")
-            if subject is None:
-                params.setdefault("dtype", effective_settings("forge")["dtype"])
             report = audit_microkernel_source(
                 options["source"], device, family=requested, default_family=resolved,
                 filename=options.get("filename"), training=training, **params,
