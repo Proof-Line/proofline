@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import runpy
 import sys
 from pathlib import Path
@@ -25,6 +26,54 @@ def _create(path: Path) -> OperatorOptSession:
         max_rounds=2,
         target_efficiency=0.99,
     )
+
+
+@pytest.mark.parametrize("reopen", [False, True])
+def test_session_follows_its_open_path_not_cwd(tmp_path: Path, monkeypatch, reopen: bool) -> None:
+    first, other = tmp_path / "a", tmp_path / "b"
+    first.mkdir()
+    other.mkdir()
+    monkeypatch.chdir(first)
+    sibling = first / "run.json.tmp"
+    sibling.write_bytes(b"not a session")
+    session = _create(Path("run.json"))
+    if reopen:
+        link = first / "link.json"
+        link.symlink_to("run.json")
+        session = OperatorOptSession.load(link.name)
+    assert session.state_path == first / "run.json"
+    key = session.next_batch(1)[0]["trial_key"]
+    row = {"trial_key": key, "measured_us": 50.0, "parity_passed": True}
+    monkeypatch.chdir(other)
+    for name in ("run.json", "link.json"):
+        (other / name).write_bytes(b"untouched")
+    assert session.observe([row])["accepted"] == 1
+    assert session.observe([row])["accepted"] == 0
+    assert OperatorOptSession.load(first / "run.json").status()["round"] == 1
+    assert all(p.read_bytes() == b"untouched" for p in other.iterdir())
+    assert sibling.read_bytes() == b"not a session"
+    if reopen:
+        assert link.is_symlink()
+
+
+def test_session_replace_failure_leaves_both_snapshots_intact(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "run.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    before = path.read_bytes()
+
+    def fail(src, dst):
+        assert Path(src).parent == tmp_path and Path(dst) == path
+        assert json.loads(Path(src).read_bytes())["round"] == 1
+        raise OSError("replace failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", fail)
+        with pytest.raises(OSError, match="replace failed"):
+            session.observe([{"trial_key": key, "measured_us": 50, "parity_passed": True}])
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == before and session.status()["round"] == 0
+    assert session.record_trial(key["candidate_id"], 50, parity_passed=True)["promoted"]
 
 
 def test_record_requires_explicit_parity_in_all_transports(tmp_path: Path) -> None:

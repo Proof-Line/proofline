@@ -580,6 +580,10 @@ and export also check for changes to measured code or evidence. Fingerprints
 detect drift, not deliberate forgery. Use trusted workers and state files.
 
 Use one coordinator per state file and fan out its batch to workers.
+Creating or loading a session resolves its absolute path (following symlinks)
+once. Changing the working directory will not redirect later writes. Each
+checkpoint uses a unique temporary file beside the target and atomic replacement;
+this does not serialize competing writers.
 Proposals are repeatable reads rather than exclusive reservations. Commit
 observations in the intended order: promotion, patience and mutation IDs
 follow acceptance order. The original `propose` remains an exploratory

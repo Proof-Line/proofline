@@ -3,16 +3,14 @@
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
-import os
 import re
-import tempfile
 from collections.abc import Callable, Iterable, Mapping
 from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec, Protocol, TypeVar, runtime_checkable
 
+from proofline._utils import atomic_write_json
 from proofline._utils import strict_int as _strict_int_shared
 from proofline.config import use_config
 from proofline.hardware.constraints import ConstraintIR, host_configuration
@@ -89,24 +87,7 @@ def _sanitize_json(obj: Any) -> Any:
 
 
 def _atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    text = (
-        json.dumps(_sanitize_json(dict(payload)), indent=2, ensure_ascii=False, allow_nan=False)
-        + "\n"
-    )
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-            fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp_name, str(path))
-    except Exception:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
+    atomic_write_json(path, _sanitize_json(dict(payload)))
 
 
 _Args = ParamSpec("_Args")

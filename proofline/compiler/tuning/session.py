@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from proofline import __version__
 from proofline._compat import publish_records
 from proofline._native import tuning
+from proofline._utils import atomic_write_json
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
@@ -186,7 +186,7 @@ class OperatorOptSession:
     """JSON-persisted autonomous operator optimization session with online residual calibration & stopping oracle."""
 
     def __init__(self, state_path: str | Path, state: dict[str, Any]) -> None:
-        self.state_path = Path(state_path)
+        self.state_path = Path(state_path).resolve()
         self.state = state
 
     @classmethod
@@ -214,6 +214,7 @@ class OperatorOptSession:
         max_rel_noise: float = 0.10,
         use_merge: bool = False,
     ) -> OperatorOptSession:
+        state_path = Path(state_path).resolve()
         options: dict[str, Any] = effective_settings("autoopt")
         gpu = options["gpu"] if gpu is None else gpu
         target_efficiency = options["target_eff"] if target_efficiency is None else target_efficiency
@@ -267,7 +268,7 @@ class OperatorOptSession:
 
     @classmethod
     def load(cls, state_path: str | Path) -> OperatorOptSession:
-        p: Path = Path(state_path)
+        p: Path = Path(state_path).resolve()
         if not p.is_file():
             raise ValueError(f"AutoOpt session file not found: {str(p)!r}")
         data: dict[str, Any] = json.loads(p.read_text(encoding="utf-8"))
@@ -300,16 +301,7 @@ class OperatorOptSession:
 
     def _commit(self, state: dict[str, Any]) -> None:
         _check_ledger(state)
-        self.state_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp: Path = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
-        try:
-            tmp.write_text(
-                json.dumps(state, indent=2, ensure_ascii=False, allow_nan=False),
-                encoding="utf-8",
-            )
-            os.replace(tmp, self.state_path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        atomic_write_json(self.state_path, state)
         self.state.update(state)
 
     def save(self) -> None:

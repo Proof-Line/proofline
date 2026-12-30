@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import math
 import numbers
+import os
+import tempfile
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from proofline._native.constraints import ConstraintIR
@@ -104,6 +108,25 @@ def dict_or_empty(value: Any) -> dict[str, Any]:
 
 def list_or_empty(value: Any) -> list[Any]:
     return value if isinstance(value, list) else (list(value) if isinstance(value, tuple) else [])
+
+
+def atomic_write_json(path: Path, payload: Mapping[str, Any]) -> None:
+    """Commit one strict JSON snapshot. Never claim a predictable sibling name."""
+    text = json.dumps(dict(payload), indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", newline="\n", dir=path.parent,
+        prefix=f".{path.name}.", suffix=".tmp", delete=False,
+    )
+    try:
+        with stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(stream.name, path)
+    except BaseException:
+        Path(stream.name).unlink(missing_ok=True)
+        raise
 
 
 def sanitize_json(obj: Any) -> Any:
