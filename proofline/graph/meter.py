@@ -27,22 +27,20 @@ from proofline.graph.aten import _op_flops as _op_flops
 from proofline.graph.aten import _prod as _prod
 from proofline.graph.aten import _scatter_domain_info as _scatter_domain_info
 from proofline.graph.aten import _tensor_nbytes as _tensor_nbytes
-from proofline.graph.custom_ops import CustomModuleSpec as CustomModuleSpec
-from proofline.graph.custom_ops import CustomOpCost as CustomOpCost
-from proofline.graph.custom_ops import CustomOpSpec as CustomOpSpec
-from proofline.graph.custom_ops import bind_active_tracer as bind_active_tracer
-from proofline.graph.custom_ops import cast_module_for_meta as cast_module_for_meta
 from proofline.graph.custom_ops import (
+    CustomModuleSpec as CustomModuleSpec,
+    CustomOpCost as CustomOpCost,
+    CustomOpSpec as CustomOpSpec,
+    bind_active_tracer as bind_active_tracer,
+    cast_module_for_meta as cast_module_for_meta,
     get_active_tracer,
     get_dynamic_trace_policy,
     pause_active_tracer,
-)
-from proofline.graph.custom_ops import intercept_custom_ops as intercept_custom_ops
-from proofline.graph.custom_ops import is_tracer_paused as is_tracer_paused
-from proofline.graph.custom_ops import (
+    intercept_custom_ops as intercept_custom_ops,
+    is_tracer_paused as is_tracer_paused,
     materialize_meta_inputs as materialize_meta_inputs,
+    meta_trace_guards as meta_trace_guards,
 )
-from proofline.graph.custom_ops import meta_trace_guards as meta_trace_guards
 from proofline.graph.queries import _format_input_spec as _format_input_spec
 from proofline.graph.queries import analyze as analyze
 from proofline.graph.queries import compare_models as compare_models

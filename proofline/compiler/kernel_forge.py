@@ -38,15 +38,13 @@ from proofline.compiler.forge.common import (
     forge_target,
 )
 from proofline.compiler.forge.cuda import _render_cuda_cute_scaffold, gemm_backend
-from proofline.compiler.forge.launches import DEVICE_BACKENDS as DEVICE_BACKENDS
-from proofline.compiler.forge.launches import HOST_LANGS as HOST_LANGS
 from proofline.compiler.forge.launches import (
+    DEVICE_BACKENDS as DEVICE_BACKENDS,
+    HOST_LANGS as HOST_LANGS,
     compare_host_device_stacks as compare_host_device_stacks,
-)
-from proofline.compiler.forge.launches import (
     format_host_device_report as format_host_device_report,
+    plan_launch_strategy,
 )
-from proofline.compiler.forge.launches import plan_launch_strategy
 from proofline.compiler.forge.matmul import _gemm_configs, _render_gemm_triton
 from proofline.compiler.forge.reduction import _render_reduction_triton
 from proofline.compiler.forge.specialized import (

@@ -35,8 +35,6 @@ import torch.nn as nn
 from proofline.config import effective_settings
 from proofline.experiments.errors.activation import (
     _cast_activation_tree_to as _cast_activation_tree_to,
-)
-from proofline.experiments.errors.activation import (
     _tree_primary_dtype as _tree_primary_dtype,
 )
 from proofline.experiments.errors.arrays import _CAST_FAILED as _CAST_FAILED
@@ -67,15 +65,11 @@ from proofline.experiments.errors.policy import (
 )
 from proofline.experiments.errors.scalars import (
     _fmt_fraction_failing as _fmt_fraction_failing,
-)
-from proofline.experiments.errors.scalars import (
     _np_float_to_exact_fraction as _np_float_to_exact_fraction,
+    _safe_scalar_val as _safe_scalar_val,
 )
-from proofline.experiments.errors.scalars import _safe_scalar_val as _safe_scalar_val
 from proofline.experiments.errors.snapshot import (
     _OpaqueDetachedSnapshot as _OpaqueDetachedSnapshot,
-)
-from proofline.experiments.errors.snapshot import (
     _to_cpu_detached_tree as _to_cpu_detached_tree,
 )
 from proofline.experiments.errors.static import (
@@ -90,8 +84,6 @@ from proofline.experiments.errors.tf32 import (
 from proofline.experiments.errors.tf32 import _probe_tf32_causal_execution
 from proofline.experiments.errors.trees import (
     _aggregate_witnesses as _aggregate_witnesses,
-)
-from proofline.experiments.errors.trees import (
     _collect_tree_witnesses as _collect_tree_witnesses,
 )
 from proofline.experiments.errors.verdict import Verdict, classify, report
