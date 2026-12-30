@@ -38,7 +38,7 @@
 
 - **按需加载的内置 Skill（`proofline skill`）**：随包附带 33 篇按任务拆分的 Markdown 手册（`proofline skill --list`）。Agent 只需按需拉取当前任务页（如 `compile`、`verify`、`fit`、`paired`、`forge`、`microkernel`、`locate-error`），不把大段文档塞爆上下文。
 - **原生 MCP 服务（`proofline mcp`）**：通过 stdio 暴露 **22 个 JSON-RPC 工具**，与 CLI、Python SDK 共享同一套 C++23 引擎与双 IR 契约（[MCP 说明](docs/mcp.md)）。
-- **机器友好契约**：所有子命令均支持 `--json`、确定性版本指纹（`semantic_revision` / `binding_revision` / `constraint_revision`）以及零 GPU CI 退化门禁（`--fail-on-regression`）。
+- **机器友好契约**：请通过各命令的 `--help` 查看 JSON 支持情况，修订标识视查询而定。`diff`、`bench` 支持回归门禁，`mcp` 通过标准输入输出使用 JSON-RPC。
 
 ## 核心能力
 
@@ -47,7 +47,7 @@
     <td width="33%" valign="top">
       <a href="docs/source-deployment.md"><img src="docs/assets/readme/card-01-compiler.svg" alt="源码到补丁编译器" width="100%"></a><br>
       <b>01 · 源码直出可编辑补丁</b><br>
-      静态解析 Python AST → C++23 IR → 直接写出可编辑 <code>.py</code> 与 <code>git apply</code> 补丁；Cora 比 <code>torch.compile</code> 快 <b>6.8×</b>（峰值中间显存 <b>−97.8%</b>），编译期零 PyTorch 依赖。
+      静态解析 Python AST → C++23 IR → 直接写出可编辑 <code>.py</code> 与 <code>git apply</code> 补丁；Cora 比 <code>torch.compile</code> 快 <b>6.8×</b>（峰值中间显存 <b>−97.8%</b>），静态编译时不导入模型。
     </td>
     <td width="33%" valign="top">
       <a href="docs/dual-ir.md"><img src="docs/assets/readme/card-02-dual-ir.svg" alt="双 IR 一体化引擎" width="100%"></a><br>
@@ -112,11 +112,14 @@ proofline fit deepseek-v3 --gpu 8xb200 --quant fp8 --compare-gpus 8xh200,8xb200,
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
-  Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (MI355X $0.0670 · H200 $0.1190)
-  vLLM: vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --quantization fp8 --enable-expert-parallel
+  ...
 ```
 
-**2. 静态改写 Python 工程并输出 `git apply` 补丁（无需安装 PyTorch 或 GPU）：**
+以上为模型估算节选，不是真机基准。加 `--json` 可读取完整的 `launch_configs.vllm` 模板，使用前请替换为实际模型路径或 ID。
+
+**2. 静态改写 Python 工程并输出 `git apply` 补丁：**
+
+请在包含 `examples/` 的仓库根目录运行。标准安装依赖 PyTorch；静态源码编译不导入模型，也不需要 GPU。
 
 ```bash
 proofline source optimize examples/source_ir --entry Projection --input x=256,16:fp32 \
@@ -129,11 +132,25 @@ git apply --check --directory=examples build/opt.patch
 ```bash
 proofline forge microkernel stick_breaking \
   --compare-gpus a100,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured --dtype bf16
-proofline forge audit-kernel path/to/kernel.cu --gpu rtx5090_measured --dtype bf16
+mkdir -p build
+proofline forge scaffold gemm --backend cuda --gpu rtx5090_measured --dtype bf16 \
+  --m 256 --n 64 --k 1024 --out build/kernel.cu
+proofline forge audit-kernel build/kernel.cu --gpu rtx5090_measured --dtype bf16 \
+  --family gemm --batch 1 --heads 1 --q-len 256 --kv-len 64 --head-dim 1024
 proofline skill microkernel
 ```
 
+这里仅生成并静态审计 CUDA 源码，不执行它。
+
 **4. 用 Python SDK 复用同一组双 IR（`Semantic IR` + `Constraint IR`）：**
+
+先生成两个文件。这里是双输入的 `Projection(x, weight)`，不是第 2 步的单输入模型。
+
+```bash
+mkdir -p build
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline constraints --gpu h100 -o build/target.json
+```
 
 ```python
 from pathlib import Path
@@ -146,6 +163,7 @@ check = engine.check(model).payload()
 tile = engine.schedule(model, family="gemm", region=0)
 squeeze = engine.forge(model, action="microkernel", region=0)
 assert check["semantic_revision"] == tile["semantic_revision"] == squeeze["semantic_revision"]
+print(tile["region"]["dimensions"])
 ```
 
 ## 命令、Skill 与 MCP 路由表
