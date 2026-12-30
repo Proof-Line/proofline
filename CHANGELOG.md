@@ -2,6 +2,22 @@
 
 All notable changes to Proofline are documented here.
 
+## Unreleased
+
+### License
+
+- Relicensed Proofline to the **Apache License 2.0** (`Apache-2.0`; see `LICENSE` and `NOTICE`) with contributor authorization, and added DCO contribution guidance in `CONTRIBUTING.md`.
+
+### Added
+
+- **Five formal & theoretical pillars** (5 new Lean 4.37.1 files / 430 theorems, zero `sorry`, standard axioms only, zero top-level external Python deps):
+  - Tensor algebra E-graph equality saturation + static GPU tiling / CuTe XOR swizzle translation validation (`proofline/compiler/egraph_tv.py`, `proofs/AlgebraicEGraphAndTilingTV.lean`).
+  - Sound Higham/Affine-Arithmetic error-bound & precision-speedup Pareto frontier + Z3/BnB inverse solver (`proofline/graph/error_pareto.py`, `proofs/SoundErrorParetoBounds.lean`).
+  - Stochastic queuing (Kingman G/G/1, Erlang-C) & Deterministic Network Calculus P99 tail-latency serving bounds (`proofline/serving/queuing.py`, `proofs/StochasticQueuingBounds.lean`).
+  - Joint polyhedral/MILP fusion+rematerialization scheduling & hardware-aware architecture inverse design `Q^-1` (`proofline/compiler/inverse_design.py`, `proofs/InverseDesignAndPolyhedral.lean`).
+  - End-to-end `pcc-v1` Proof-Carrying Performance Certificates with standalone zero-trust Python & live Lean 4.37.1 verifier (`proofline/graph/certificates.py`, `proofs/ProofCarryingChecker.lean`).
+- Hardware presets for `a10` / `a10_measured` (#31) and `rtx5090dv2` / `rtx5090dv2_measured` (#32) with native C++ `format_rates` catalog inheritance and optional `nvidia-smi` telemetry.
+
 ## v3.0.0 — Unified Dual-IR Execution, Training Autograd & Cross-Vendor Micro-Kernel Co-Design
 
 ### Added & Unified

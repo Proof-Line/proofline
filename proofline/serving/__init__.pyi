@@ -48,3 +48,21 @@ from proofline.serving.llm_moe import scan_gguf_file as scan_gguf_file
 from proofline.serving.llm_moe import (
     trace_dynamic_module_bounds as trace_dynamic_module_bounds,
 )
+from proofline.serving.queuing import ArrivalEnvelope as ArrivalEnvelope
+from proofline.serving.queuing import DeploymentCandidate as DeploymentCandidate
+from proofline.serving.queuing import LatencyRateCurve as LatencyRateCurve
+from proofline.serving.queuing import TrafficProfile as TrafficProfile
+from proofline.serving.queuing import (
+    analyze_stochastic_serving as analyze_stochastic_serving,
+)
+from proofline.serving.queuing import (
+    compare_burst_deployments as compare_burst_deployments,
+)
+from proofline.serving.queuing import (
+    concat_latency_rate_curves as concat_latency_rate_curves,
+)
+from proofline.serving.queuing import erlang_c_probability as erlang_c_probability
+from proofline.serving.queuing import kingman_wait_s as kingman_wait_s
+from proofline.serving.queuing import pd_pipeline_snc_bounds as pd_pipeline_snc_bounds
+from proofline.serving.queuing import snc_bounds as snc_bounds
+from proofline.serving.queuing import to_pcc_queuing_kwargs as to_pcc_queuing_kwargs

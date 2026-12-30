@@ -11,6 +11,20 @@ from proofline.compiler.canonical import (
 )
 from proofline.compiler.canonical import optimize_fx_module as optimize_fx_module
 from proofline.compiler.canonical import trace_canonical_dag as trace_canonical_dag
+from proofline.compiler.egraph_tv import AnalyticalCost as AnalyticalCost
+from proofline.compiler.egraph_tv import BankConflictReport as BankConflictReport
+from proofline.compiler.egraph_tv import CounterexampleWitness as CounterexampleWitness
+from proofline.compiler.egraph_tv import ENode as ENode
+from proofline.compiler.egraph_tv import Expr as Expr
+from proofline.compiler.egraph_tv import ExtractionResult as ExtractionResult
+from proofline.compiler.egraph_tv import RewriteRule as RewriteRule
+from proofline.compiler.egraph_tv import SaturationReport as SaturationReport
+from proofline.compiler.egraph_tv import TensorSpec as TensorSpec
+from proofline.compiler.egraph_tv import TileMap as TileMap
+from proofline.compiler.egraph_tv import TilingLayoutValidator as TilingLayoutValidator
+from proofline.compiler.egraph_tv import ValidationResult as ValidationResult
+from proofline.compiler.egraph_tv import WarpFragmentMap as WarpFragmentMap
+from proofline.compiler.egraph_tv import cute_swizzle_index as cute_swizzle_index
 from proofline.compiler.fusion_blueprint import KernelContract as KernelContract
 from proofline.compiler.fusion_blueprint import (
     plan_fusion_blueprint as plan_fusion_blueprint,
@@ -30,6 +44,31 @@ from proofline.compiler.graph_rewrites import (
     enumerate_rewrite_candidates as enumerate_rewrite_candidates,
 )
 from proofline.compiler.graph_rewrites import plan_matrix_chain as plan_matrix_chain
+from proofline.compiler.inverse_design import (
+    ArchitectureCandidate as ArchitectureCandidate,
+)
+from proofline.compiler.inverse_design import (
+    ArchitectureSynthesisResult as ArchitectureSynthesisResult,
+)
+from proofline.compiler.inverse_design import HardwareSpec as HardwareSpec
+from proofline.compiler.inverse_design import JointScheduleResult as JointScheduleResult
+from proofline.compiler.inverse_design import (
+    PolyhedralLegalityReport as PolyhedralLegalityReport,
+)
+from proofline.compiler.inverse_design import ScheduleEdge as ScheduleEdge
+from proofline.compiler.inverse_design import ScheduleNode as ScheduleNode
+from proofline.compiler.inverse_design import (
+    resolve_hardware_spec as resolve_hardware_spec,
+)
+from proofline.compiler.inverse_design import (
+    solve_joint_fusion_schedule as solve_joint_fusion_schedule,
+)
+from proofline.compiler.inverse_design import (
+    synthesize_architecture as synthesize_architecture,
+)
+from proofline.compiler.inverse_design import (
+    verify_polyhedral_schedule as verify_polyhedral_schedule,
+)
 from proofline.compiler.kernel_forge import DEVICE_BACKENDS as DEVICE_BACKENDS
 from proofline.compiler.kernel_forge import HOST_LANGS as HOST_LANGS
 from proofline.compiler.kernel_forge import (
