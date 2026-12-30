@@ -71,11 +71,6 @@ def _opt_exact_nonneg(val: Any) -> Fraction | None:
     return Fraction(val)
 
 
-def _ceil_frac_int(fr: Fraction) -> int:
-    """Exact ceiling integer of a non-negative `Fraction`."""
-    return -((-fr.numerator) // fr.denominator) if fr > 0 else 0
-
-
 def _assert_all_finite_tree(obj: Any, path: str = "root") -> None:
     """Recursively verify strict JSON finiteness of every float in the output tree."""
     if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):

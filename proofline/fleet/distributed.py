@@ -793,7 +793,6 @@ def prove_distributed_step_z3(
         solve_makespan_lp_z3,
         to_fraction,
     )
-    from proofline.graph.l1_contracts import ceil_int, floor_int
 
     if report is None:
         report = analyze_distributed_module(

@@ -206,7 +206,6 @@ def prove_moe_routing_bounds_z3(
 
     # Exact `MakespanLP` + Farkas dual for the single-rank routing step time
     t_opt_us = to_fraction(rep["T_optimistic_lb_us"])
-    t_bal_us = to_fraction(rep["T_balanced_uniform_us"])
     wall8 = WallVector8(
         hbm=t_opt_us,
         comm=Fraction(0),

@@ -16,7 +16,6 @@ from proofline.hardware.memory_tier import MemoryTier
 from proofline.hardware.profiles import (
     CALIBRATION_RULES,
     decode_l2_calibration,
-    decode_memory_tiers,
     decode_profile,
     decode_profile_extended,
     encode_memory_tiers,
@@ -251,9 +250,8 @@ def fit_ktier_bandwidth_curve(
             if mx > 0.0:
                 tm = mx * (((t_c / mx) ** p_mem) + ((t_o / mx) ** p_mem)) ** (1.0 / p_mem)
                 wc = (t_c / tm) ** p_mem if t_c > 0.0 else 0.0
-                wo = (t_o / tm) ** p_mem if t_o > 0.0 else 0.0
             else:
-                tm = wc = wo = 0.0
+                tm = wc = 0.0
             pred = tau + tm
             r = math.log(pred) - math.log(t)
             loss += r * r

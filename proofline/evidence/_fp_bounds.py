@@ -241,19 +241,6 @@ def _fraction_is_exact_in_dtype(val: Fraction, dt: str, *, ftz_out: bool = False
     return num_odd.bit_length() <= sig_bits
 
 
-def _is_exact_in_dtype(val: float, dt: str, *, ftz_out: bool = False) -> bool:
-    """Return True iff `val` is exactly representable as a finite number in IEEE/custom format `dt`."""
-    if not math.isfinite(val):
-        return False
-    return _fraction_is_exact_in_dtype(Fraction(val), dt, ftz_out=ftz_out)
-
-
-def _accum_factor(n: int, u: float) -> tuple[float | None, bool]:
-    """Compatibility projection of the native directed binary coefficient."""
-    factor: float | None = roundoff.accumulation_factor(max(n, 0), u)
-    return factor, factor is None
-
-
 def _fp_input_err_envelope(st: _FPResult) -> float | None:
     if isinstance(st, _FPFailure):
         return None
@@ -923,15 +910,6 @@ def _evaluate_spec_tol_detail(
         spec_tol.get("rtol", spec_tol.get("tol", 0.0)),
         scale,
     )
-
-
-def _evaluate_spec_tol(
-    state: _FPResult,
-    spec_tol: dict[str, Any] | None,
-    input_bound: float,
-) -> tuple[bool | None, float | None]:
-    within_tol, margin, _ = _evaluate_spec_tol_detail(state, spec_tol, input_bound)
-    return within_tol, margin
 
 
 def _eval_named_fp_pattern(

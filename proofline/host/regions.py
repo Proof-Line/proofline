@@ -130,25 +130,6 @@ def decorate_sites(subject: SemanticInput, sites: list[Site]) -> list[Site]:
     return result
 
 
-def decoder_sites(
-    subject: SemanticInput,
-    *,
-    batch_size: int = 1,
-    prompt_len: int = 1,
-    context_len: int | None = None,
-    training: bool = False,
-) -> list[Site]:
-    if not subject.graph.is_decoder:
-        raise ValueError("Expected a decoder dialect image")
-    return all_sites(
-        subject,
-        batch_size=batch_size,
-        prompt_len=prompt_len,
-        context_len=context_len,
-        training=training,
-    )
-
-
 def _shape(site: Site, role: str, position: int) -> list[int]:
     # Ordered arguments preserve Python evaluation order. A keyword binding
     # must override the conventional positional slot.

@@ -21,7 +21,6 @@ from proofline.scheduling.spatial import describe_tiles
 
 Plane = tuple[int, int]
 Shape = tuple[int, ...]
-ExtentMap = dict[int, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,37 +135,6 @@ def spatial_model(
         policy.threads(cap.warp_size, cap.max_threads_per_cta),
         partition,
     )
-
-
-def _axes(nodes: list[OpNode], planes: list[list[int]]) -> tuple[ExtentMap, ExtentMap]:
-    mapping: dict[int, list[int]] = dict(
-        sorted((n.id, p) for n, p in zip(nodes, planes, strict=True))
-    )
-    return {i: p[0] for i, p in mapping.items()}, {i: p[1] for i, p in mapping.items()}
-
-
-def _dag_spatial_tile_extent(
-    group_nodes: list[OpNode],
-    roles: dict[int, tuple[str, int]],
-    out_h: int,
-    out_w: int,
-) -> tuple[int, int, int, float, ExtentMap, ExtentMap, ExtentMap, ExtentMap]:
-    h, w, radius, ratio, needs, strides = native.extent(
-        _facts(group_nodes, roles), (out_h, out_w), False
-    )
-    return h, w, radius, ratio, *_axes(group_nodes, needs), *_axes(group_nodes, strides)
-
-
-def _dag_spatial_tile_extent_backward(
-    group_nodes: list[OpNode],
-    roles: dict[int, tuple[str, int]],
-    dx_tile_h: int,
-    dx_tile_w: int,
-) -> tuple[int, int, int, float, ExtentMap, ExtentMap]:
-    h, w, radius, ratio, needs, _ = native.extent(
-        _facts(group_nodes, roles), (dx_tile_h, dx_tile_w), True
-    )
-    return h, w, radius, ratio, *_axes(group_nodes, needs)
 
 
 def _solve_2d_sram_tile(
