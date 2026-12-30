@@ -537,6 +537,13 @@ the larger distance to an endpoint is used for the noise gate. An explicit
 CLI `record` accepts `--measured-ci95-us LOW HIGH` or `--ci-half-width-us`.
 Overlapping challenger and incumbent intervals cannot establish an improvement.
 
+An attached `benchmark_pair` report is not a free-form pass flag. Run the
+intended implementation with `label_candidate=f"{candidate_id}@{revision}"`,
+include the same `trial_key` on the attached report, and use its raw candidate
+median. Replay must yield the `MEASURED` tier for the target device and dtype.
+Unchecked, contradictory, unbound or mismatched measurements cannot promote.
+CPU worker timings cannot be submitted as measurements of a GPU target.
+
 For a bounded family study, include `max_workspace_bytes` in the operator
 specification. The allowance follows the session through discovery,
 feedback, merges and retries. A child trial can tighten that allowance.

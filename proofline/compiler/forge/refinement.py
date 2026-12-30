@@ -39,6 +39,23 @@ def _evidence_section(report: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return section if isinstance(section, Mapping) else {}
 
 
+def benchmark_blocked(report: Mapping[str, Any]) -> bool:
+    """Negative or incomplete reported checks override a separate pass bit."""
+    if any(report.get(k, True) is not True for k in (
+        "ok", "parity_passed", "parity_checked", "speedup_valid", "checked",
+    )):
+        return True
+    if report.get("parity_status", "PASSED") != "PASSED":
+        return True
+    if str(report.get("verdict", "")).upper() in ("PARITY_FAILED", "FAILED", "SKIPPED"):
+        return True
+    if "parity" not in report:
+        return False
+    check = _evidence_section(report, "parity")
+    return (check.get("checked") is not True or check.get("passed") is not True
+            or check.get("status", "PASSED") != "PASSED")
+
+
 @dataclass(frozen=True, slots=True)
 class _Capture:
     facts: refinement.Evidence
@@ -97,13 +114,7 @@ def _capture(
     # Correctness / Parity gate (`bench_report` from `bench.py` or `error_report` from `locate_operator_error`)
     if isinstance(bench_report, Mapping):
         verdict_b: str = str(bench_report.get("verdict", "")).upper()
-        parity_blk: Mapping[str, Any] = _evidence_section(bench_report, "parity")
-        if (
-            verdict_b == "PARITY_FAILED"
-            or bench_report.get("parity_passed") is False
-            or parity_blk.get("passed") is False
-        ):
-            facts.benchmark_failed = True
+        facts.benchmark_failed = benchmark_blocked(bench_report)
         if measured_us is None:
             cand_blk: Mapping[str, Any] = _evidence_section(
                 bench_report, "candidate_us"
@@ -137,8 +148,11 @@ def _capture(
             "PASS",
             "MATCH",
         )
-        if err_passed is not True and (
-            err_passed is False or (rc and rc not in pass_causes)
+        if (
+            (err_passed is not True and not rc)
+            or ("passed" in error_report and err_passed is not True)
+            or (rc and rc not in pass_causes)
+            or err_sum.get("passed", True) is not True
         ):
             eff_rc = rc if (rc and rc not in pass_causes) else "UNKNOWN"
             facts.benchmark_failed = True
@@ -328,7 +342,7 @@ def _render_steps(
                     "priority": step.priority,
                     "category": "numerical_parity",
                     "provenance": "MEASURED",
-                    "trigger": "bench_report verdict=PARITY_FAILED",
+                    "trigger": "unchecked or failed benchmark parity",
                     "action": "Run `proofline locate-error` to isolate TF32 truncation vs overflow vs formula bug.",
                 }
             )

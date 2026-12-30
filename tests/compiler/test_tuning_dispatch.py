@@ -175,6 +175,76 @@ def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> No
         session.observe([{**item, "parity_passed": False}])
 
 
+def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    item = dict(trial_key=key, measured_us=10, parity_passed=True)
+    before = path.read_bytes()
+    for bad in (
+        {"parity_status": "SKIPPED"}, {"parity_checks": 1}, {"failure": "exception"},
+        {"speedup_valid": False}, {"parity": {"checked": False, "passed": None}},
+        {"rtol": 0, "atol": 1e-5, "max_abs_diff": 1.0},
+        {"measurement_device": "cpu", "measurement_device_name": "cpu", "measurement_dtype": "bf16"},
+        {"measurement_device": "cuda:0", "measurement_device_name": "H100", "measurement_dtype": "fp32"},
+        {"bench_report": {"ok": True}}, {"bench_report": {"parity": {"passed": False}}},
+        {"error_report": {"trial_key": {**key, "revision": "wrong"}}},
+        {"session_id": "wrong"}, {"revision": "wrong"},
+    ):
+        with pytest.raises(ValueError):
+            session.observe([{**item, **bad}])
+        assert before == path.read_bytes()
+    conflicting = {"passed": True, "summary": {"primary_root_cause": "NONDETERMINISM_OR_RACE"}}
+    report = session.observe([{**item, "error_report": conflicting}])
+    assert not report["receipts"][0]["promoted"]
+    assert report["status"]["calibration"]["ratios"] == []
+
+
+def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> None:
+    import torch
+
+    from proofline.experiments.bench import benchmark_pair
+
+    class Product(torch.nn.Module):
+        def forward(self, x, y):
+            return x @ y
+
+    path = tmp_path / "run.json"
+    session = OperatorOptSession.create(
+        path, {"mode": "einsum", "equation": "ij,jk->ik", "dim_sizes": {"i": 8, "j": 4, "k": 8}},
+        "cpu_avx512", dtype="fp32",
+    )
+    key = session.next_batch(1)[0]["trial_key"]
+    cid = key["candidate_id"]
+
+    def pair(check):
+        return benchmark_pair(
+            Product(), Product(), (torch.ones(8, 4), torch.ones(4, 8)),
+            backend="cpu", dtype="fp32", warmup=3, iters=40, flush_l2=False,
+            check_parity=check, label_candidate=f"{cid}@{key['revision']}",
+        )
+
+    before = path.read_bytes()
+    unchecked = pair(False)
+    with pytest.raises(ValueError, match="Unverified"):
+        session.record_trial(cid, unchecked["candidate_us"]["median_us_raw"],
+                             parity_passed=True, bench_report={**unchecked, "trial_key": key})
+    report = pair(True)
+    measured = report["candidate_us"]["median_us_raw"]
+    evidence = {**report, "trial_key": key}
+    for bad, time in (
+        (report, measured), ({**evidence, "speedup_valid": False}, measured),
+        ({**evidence, "label_candidate": "unrelated"}, measured),
+        ({**evidence, "trial_key": {**key, "session_id": "another"}}, measured),
+        (evidence, 2 * measured),
+    ):
+        with pytest.raises(ValueError):
+            session.record_trial(cid, time, parity_passed=True, bench_report=bad)
+    assert path.read_bytes() == before
+    result = session.record_trial(cid, measured, parity_passed=True, bench_report=evidence)
+    assert result["promoted"]
+
+
 def test_confidence_is_evidence_not_display_metadata(tmp_path: Path) -> None:
     path = tmp_path / "session.json"
     session = _create(path)
@@ -275,6 +345,8 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
     assert result["receipts"][0]["noisy_skip"] == noisy
     assert result["status"]["best_candidate_id"] == (None if noisy else trial["candidate_id"])
     assert session.observe([observation])["accepted"] == 0
+    with pytest.raises(ValueError, match="Conflicting"):
+        session.observe([{**observation, "parity_checks": observation["parity_checks"] + 1}])
 
 
 def test_wave_tail_cannot_restore_racing_atomic_split() -> None:

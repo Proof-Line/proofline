@@ -438,13 +438,9 @@ class OperatorOptSession:
                 for s in (state.get("heldout_shapes") or [])
                 if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
             )
-            for observation in observations:
-                if isinstance(observation, Mapping):
-                    for key, value in query.identity.items():
-                        if key in observation and observation[key] != value:
-                            raise ValueError(f"Observation {key} conflicts with the pinned operator")
             rows: list[Measurement] = [
-                Measurement.read(row, heldout_names=heldout_names) for row in observations
+                Measurement.read(row, query=query, heldout_names=heldout_names)
+                for row in observations
             ]
             return self._commit_batch(state, snapshot, rows, query)
 

@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from proofline._native import tuning
-from proofline._utils import strict_bool, strict_float
+from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
 from proofline.compiler.tuning.features import _extract_physical_features
-from proofline.compiler.tuning.semantic import identity
+from proofline.compiler.tuning.semantic import TuningQuery, identity
 
 
 def _digest(value: object) -> str:
@@ -40,8 +40,9 @@ def _key(row: Mapping[str, Any]) -> tuning.TrialKey:
         raise ValueError(
             "trial_key requires session_id, candidate_id and revision from the proposal"
         )
-    if row.get("candidate_id", key["candidate_id"]) != key["candidate_id"]:
-        raise ValueError("candidate_id conflicts with trial_key")
+    for name in ("session_id", "candidate_id", "revision"):
+        if name in row and row[name] != key[name]:
+            raise ValueError(f"{name} conflicts with trial_key")
     return tuning.TrialKey(key["session_id"], key["candidate_id"], key["revision"])
 
 
@@ -54,10 +55,78 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
     for key, val in raw.items():
         if not isinstance(key, str) or not key.strip():
             raise ValueError(f"{field_name} keys must be nonempty strings")
+        if key.strip() in out:
+            raise ValueError(f"Duplicate normalized {field_name} key: {key!r}")
         out[key.strip()] = strict_float(
             val, f"{field_name}[{key!r}]", min_val=0.0, exclusive_min=True
         )
     return out
+
+
+_WORKER_FIELDS = (
+    "measurement_device", "measurement_device_name", "measurement_dtype",
+    "parity_status", "parity_checks", "parity_checked", "parity", "speedup_valid",
+    "ref_median_us", "speedup_vs_ref_x", "rtol", "atol", "max_rel_diff", "failure",
+)
+
+
+def _worker_evidence(
+    row: Mapping[str, Any], query: TuningQuery, key: tuning.TrialKey, measured: float, passed: bool,
+) -> dict[str, Any]:
+    """Validate supplied evidence independently of the worker's pass assertion."""
+    from proofline.compiler.forge.refinement import benchmark_blocked
+    from proofline.hardware.formats import _dtype_key
+
+    details = {k: row[k] for k in _WORKER_FIELDS if k in row}
+    expected = {**query.identity, **key_fields(key)}
+    for source in (row, row.get("bench_report"), row.get("error_report")):
+        if not isinstance(source, Mapping):
+            continue
+        for name, value in expected.items():
+            if name in source and source[name] != value:
+                raise ValueError(f"Observation {name} conflicts with the pinned operator")
+        if source is not row and "trial_key" in source and key_fields(_key(source)) != key_fields(key):
+            raise ValueError("Conflicting trial_key in attached evidence")
+
+    if passed and (benchmark_blocked(row) or "failure" in row):
+        raise ValueError("parity_passed conflicts with unchecked or failed worker evidence")
+    for name in ("rtol", "atol", "max_rel_diff"):
+        if name in row:
+            strict_float(row[name], name, min_val=0.0)
+    if "parity_checks" in row:
+        strict_int(row["parity_checks"], "parity_checks", min_val=2)
+    if (row.get("rtol") == 0 and "atol" in row and passed
+            and (row.get("max_abs_diff") or 0) > row["atol"]):
+        raise ValueError("max_abs_diff exceeds the absolute-only parity tolerance")
+
+    device = query.target.gpu
+    expected_device = "cpu" if device.vendor == "cpu" else device.name
+    if any(k in row for k in ("measurement_device", "measurement_device_name", "measurement_dtype")):
+        from proofline.experiments.measurement.device import _gpu_devices_match
+
+        backend = str(row.get("measurement_device")).split(":")[0]
+        if (backend != ("cpu" if device.vendor == "cpu" else "cuda")
+                or not _gpu_devices_match(expected_device, row.get("measurement_device_name"))
+                or not row.get("measurement_dtype")
+                or _dtype_key(row["measurement_dtype"]) != _dtype_key(query.dtype)):
+            raise ValueError("Worker measurement device or dtype conflicts with the pinned operator")
+
+    report = row.get("bench_report")
+    if passed and isinstance(report, Mapping):
+        from proofline.experiments.measurement.validation import validate_bench_report
+
+        ok, tier, reason = validate_bench_report(
+            dict(report), expected_device=expected_device, expected_dtype=query.dtype
+        )
+        if not ok or tier != "MEASURED" or benchmark_blocked(report):
+            raise ValueError(f"Unverified or contradictory bench_report: {reason}")
+        if "trial_key" not in report:
+            raise ValueError("bench_report must carry the proposal trial_key")
+        if report["label_candidate"] != f"{key.candidate_id}@{key.revision}":
+            raise ValueError("bench_report candidate label conflicts with the trial revision")
+        if report["candidate_us"]["median_us_raw"] != measured:
+            raise ValueError("bench_report candidate median conflicts with measured_us")
+    return details
 
 
 def _confidence(row: Mapping[str, Any], measured: float) -> tuple[float, dict[str, Any]]:
@@ -95,6 +164,7 @@ class Measurement:
         cls,
         row: Mapping[str, Any],
         *,
+        query: TuningQuery,
         heldout_names: frozenset[str] = frozenset(),
     ) -> Measurement:
         if not isinstance(row, Mapping):
@@ -108,6 +178,7 @@ class Measurement:
         if diff is not None:
             diff = strict_float(diff, "max_abs_diff", min_val=0.0)
         ci_half_width, details = _confidence(row, measured)
+        details.update(_worker_evidence(row, query, key, measured, passed))
         raw_inst: dict[str, float] = _parse_timing_map(
             row.get("instance_us"), "instance_us"
         )
@@ -119,7 +190,8 @@ class Measurement:
         inst: dict[str, float] = {}
         for k, v in raw_inst.items():
             if k in heldout_names:
-                heldout.setdefault(k, v)
+                if heldout.setdefault(k, v) != v:
+                    raise ValueError(f"Conflicting held-out timing for {k!r}")
             else:
                 inst[k] = v
         evidence: dict[str, Any] = {}
