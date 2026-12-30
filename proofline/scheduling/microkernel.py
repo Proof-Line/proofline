@@ -924,6 +924,7 @@ def plan_microkernel_squeeze(
     head_dim = strict_int(head_dim, "head_dim", min_val=1)
     strict_bool(causal, "causal")
     strict_bool(training, "training")
+    top_k = strict_int(top_k, "top_k", min_val=1, max_val=32)
     if causal_alignment not in ("top_left", "bottom_right"):
         raise ValueError("causal_alignment must be 'top_left' or 'bottom_right'")
     d_str = str(dtype).strip().lower()
@@ -1406,7 +1407,7 @@ def plan_microkernel_squeeze(
         "n_feasible": len(candidates),
         "rejection_histogram": rejections,
         "best_schedule": best,
-        "top_candidates": candidates[: max(1, int(top_k))],
+        "top_candidates": candidates[:top_k],
         "pipeline_staging_comparison": pipeline_gain,
         "sfu_offload_status": offload_status,
         "sfu_offload_note": offload_note,
@@ -1459,6 +1460,7 @@ def compare_microkernel_targets(
     training: bool = True,
     emit_sfu_offload: bool = True,
     sfu_max_abs_err: float | None = None,
+    top_k: int = 3,
 ) -> dict[str, Any]:
     """Compare micro-kernel squeeze plans across multiple GPU vendors and generations."""
     plans: list[dict[str, Any]] = [
@@ -1477,7 +1479,7 @@ def compare_microkernel_targets(
             training=training,
             emit_sfu_offload=emit_sfu_offload,
             sfu_max_abs_err=sfu_max_abs_err,
-            top_k=3,
+            top_k=top_k,
         )
         for t in targets
     ]

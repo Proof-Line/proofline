@@ -554,7 +554,7 @@ def _microkernel(
             if resolved is None:
                 raise ValueError("microkernel requires a family or a Semantic IR (--ir)")
             if targets is not None:
-                params["top_k"] = 3
+                params.setdefault("top_k", 3)
             report = plan_microkernel_squeeze(device, resolved, training=training, **params)
         else:
             from proofline.evidence.kernel_source_audit import audit_microkernel_source

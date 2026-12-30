@@ -71,6 +71,33 @@ def study(tmp_path: Path, capsys):
     return run
 
 
+@pytest.mark.parametrize("linked", [False, True])
+@pytest.mark.parametrize("compare", [False, True])
+def test_top_k_applies_per_device(study, linked, compare) -> None:
+    devices = ["h100", "a100"]
+    for k in (None, 1, 4):
+        flags = ["--compare-gpus", ",".join(devices)] if compare else []
+        options = {"compare_gpus": devices} if compare else {}
+        if k is not None:
+            flags += ["--top-k", str(k)]
+            options["top_k"] = k
+        expected = k or (3 if compare else 5)
+        for result in study("microkernel", options, flags, linked):
+            plans = result["plans"] if compare else [result]
+            assert len(plans) == (2 if compare else 1)
+            assert all(len(p["top_candidates"]) == expected for p in plans)
+
+
+def test_public_comparison_limit() -> None:
+    from proofline.scheduling.microkernel import compare_microkernel_targets
+
+    result = compare_microkernel_targets(["a100", "h100"], top_k=1)
+    assert all(len(p["top_candidates"]) == 1 for p in result["plans"])
+    for k in (False, 0, 33):
+        with pytest.raises(ValueError, match="top_k"):
+            compare_microkernel_targets(["h100"], top_k=k)
+
+
 @pytest.mark.parametrize("action", ["microkernel", "audit_kernel"])
 def test_hypotheses_are_not_silent_edits_to_the_region(study, action) -> None:
     default, *others = study(action, {}, [])
