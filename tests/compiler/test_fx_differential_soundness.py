@@ -77,7 +77,7 @@ def test_identity_numpy_and_storage_not_merged(semantics: str) -> None:
             d = torch.cos(x)
             return (
                 a.untyped_storage().data_ptr() == b.untyped_storage().data_ptr(),
-                bool(c.numpy().ctypes.data == d.numpy().ctypes.data),
+                c.numpy().ctypes.data == d.numpy().ctypes.data,
             )
 
     x = torch.randn(3, 4)

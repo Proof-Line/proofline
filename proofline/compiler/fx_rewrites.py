@@ -83,18 +83,22 @@ _OBSERVE_IDENTITY_NAMES: frozenset[str] = frozenset(
 _CONTIGUOUS_OUTPUT_FUNCTIONS: frozenset[Any] = frozenset(
     {
         torch.zeros,
-        torch.zeros_like,
         torch.ones,
-        torch.ones_like,
         torch.empty,
-        torch.empty_like,
         torch.full,
-        torch.full_like,
         torch.cat,
         torch.stack,
         torch.arange,
         torch.linspace,
         torch.nn.functional.linear,
+    }
+)
+_PRESERVE_FORMAT_LIKE_FUNCTIONS: frozenset[Any] = frozenset(
+    {
+        torch.zeros_like,
+        torch.ones_like,
+        torch.empty_like,
+        torch.full_like,
     }
 )
 
@@ -122,6 +126,8 @@ def _is_contiguous_output(node: fx.Node, gm: fx.GraphModule, name: str) -> bool:
         if node.target in _CONTIGUOUS_OUTPUT_FUNCTIONS:
             fmt = node.kwargs.get("memory_format", torch.contiguous_format)
             return fmt == torch.contiguous_format
+        if node.target in _PRESERVE_FORMAT_LIKE_FUNCTIONS:
+            return node.kwargs.get("memory_format") == torch.contiguous_format
         if name == "clone":
             return node.kwargs.get("memory_format") == torch.contiguous_format
         if name == "contiguous":

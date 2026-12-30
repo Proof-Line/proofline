@@ -2,6 +2,7 @@
 #include "proofline/semantics/value_kind.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <stdexcept>
 
