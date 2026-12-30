@@ -367,6 +367,7 @@ class OperatorOptSession:
         bench_report: Mapping[str, Any] | None = None,
         instance_us: Mapping[str, float] | None = None,
         ci_half_width_us: float | None = None,
+        measured_ci95_us: Sequence[float] | None = None,
         heldout_us: Mapping[str, float] | None = None,
     ) -> dict[str, Any]:
         cid: str = str(candidate_id).strip()
@@ -389,6 +390,8 @@ class OperatorOptSession:
             "ci_half_width_us": ci_half_width_us,
             "heldout_us": heldout_us,
         }
+        if measured_ci95_us is not None:
+            row["measured_ci95_us"] = measured_ci95_us
         receipt: dict[str, Any] = self._observe([row], legacy_id=cid)["receipts"][0]
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
         return {
@@ -568,6 +571,7 @@ class OperatorOptSession:
         is_noisy: bool = bool(decision.noisy_skip)
         trial_entry: dict[str, Any] = {
             **identity(state),
+            **row.details,
             "round": decision.round,
             "candidate_id": cid,
             "trial_key": key_fields(row.key),

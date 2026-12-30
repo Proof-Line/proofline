@@ -175,6 +175,41 @@ def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> No
         session.observe([{**item, "parity_passed": False}])
 
 
+def test_confidence_is_evidence_not_display_metadata(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    item = dict(trial_key=key, measured_us=10, parity_passed=True, measured_ci95_us=[2, 18])
+    before = path.read_bytes()
+    for bad in ([1], [11, 12], [8, True], [-1, 12], [1, float("inf")], None):
+        with pytest.raises(ValueError, match="measured_ci95_us"):
+            session.observe([{**item, "measured_ci95_us": bad}])
+    with pytest.raises(ValueError, match="conflicts"):
+        session.observe([{**item, "ci_half_width_us": 0}])
+    assert before == path.read_bytes()
+    report = dispatch("proofline_autoopt", dict(action="observe", state_path=str(path), observations=[item]))
+    assert report["receipts"][0]["noisy_skip"]
+    resumed = OperatorOptSession.load(path)
+    assert resumed.state["trials"][0]["ci_half_width_us"] == 8
+    assert resumed.state["calibration"]["ratios"] == []
+    assert resumed.export_dispatch_table()["fallback"] is None
+    assert resumed.observe([item])["accepted"] == 0
+    with pytest.raises(ValueError, match="Conflicting"):
+        resumed.observe([{**item, "measured_ci95_us": [2, 17]}])  # same conservative width
+
+
+def test_record_and_observe_share_asymmetric_interval_policy(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    first, second = list(session.state["candidates"])[:2]
+    _cmd_autoopt(["record", "--state", str(path), "--candidate-id", first,
+                  "--measured-us", "100", "--parity-passed", "--measured-ci95-us", "97", "120", "--json"])
+    assert OperatorOptSession.load(path).state["trials"][0]["noisy_skip"]
+    out = dispatch("proofline_autoopt", dict(action="record", state_path=str(path),
+                   candidate_id=second, parity_passed=True, measured_us=100, measured_ci95_us=[99, 102]))
+    assert out["promoted"] and out["trial"]["ci_half_width_us"] == 2
+
+
 def test_dispatch_compares_both_sides_of_interval(tmp_path: Path) -> None:
     session = _create(tmp_path / "session.json")
     first, second = list(session.state["candidates"])[:2]
@@ -232,7 +267,13 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
     )
     assert observation["parity_passed"] and observation["measured_us"] > 0
     result: dict[str, Any] = session.observe([observation])
-    assert result["status"]["best_candidate_id"] == trial["candidate_id"]
+    # CPU clock jitter is not deterministic. The decision must follow the
+    # actual interval, not silently promote a noisy result.
+    lo, hi = observation["measured_ci95_us"]
+    median = observation["measured_us"]
+    noisy = max(median - lo, hi - median) / median > session.state["max_rel_noise"]
+    assert result["receipts"][0]["noisy_skip"] == noisy
+    assert result["status"]["best_candidate_id"] == (None if noisy else trial["candidate_id"])
     assert session.observe([observation])["accepted"] == 0
 
 

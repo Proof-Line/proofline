@@ -530,7 +530,12 @@ or mutable globals. It records the execution device separately from the target.
 
 A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
-`ncu_csv`, `bench_report` and `error_report`.
+`ncu_csv`, `bench_report` and `error_report`. The worker returns
+`measured_ci95_us=[low, high]`. The endpoints must bracket the median;
+the larger distance to an endpoint is used for the noise gate. An explicit
+`ci_half_width_us` must agree. Both endpoints participate in replay identity.
+CLI `record` accepts `--measured-ci95-us LOW HIGH` or `--ci-half-width-us`.
+Overlapping challenger and incumbent intervals cannot establish an improvement.
 
 For a bounded family study, include `max_workspace_bytes` in the operator
 specification. The allowance follows the session through discovery,

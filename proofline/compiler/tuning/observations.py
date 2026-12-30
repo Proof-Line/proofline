@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -59,6 +60,24 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
     return out
 
 
+def _confidence(row: Mapping[str, Any], measured: float) -> tuple[float, dict[str, Any]]:
+    """Reduce asymmetric median bounds conservatively, retaining the actual interval."""
+    supplied = row.get("ci_half_width_us")
+    width = strict_float(supplied, "ci_half_width_us", min_val=0.0) if supplied is not None else None
+    if "measured_ci95_us" not in row:
+        return width or 0.0, {}
+    raw = row["measured_ci95_us"]
+    if not isinstance(raw, (list, tuple)) or len(raw) != 2:
+        raise ValueError("measured_ci95_us requires two endpoints")
+    lo, hi = (strict_float(x, "measured_ci95_us", min_val=0.0) for x in raw)
+    if not lo <= measured <= hi:
+        raise ValueError("measured_ci95_us must bracket measured_us")
+    conservative = max(measured - lo, hi - measured)
+    if width is not None and not math.isclose(width, conservative, rel_tol=1e-12):
+        raise ValueError("ci_half_width_us conflicts with measured_ci95_us")
+    return conservative, {"measured_ci95_us": [lo, hi]}
+
+
 @dataclass(frozen=True, slots=True)
 class Measurement:
     key: tuning.TrialKey
@@ -69,6 +88,7 @@ class Measurement:
     instance_us: dict[str, float]
     ci_half_width_us: float
     heldout_us: dict[str, float]
+    details: dict[str, Any]
 
     @classmethod
     def read(
@@ -87,12 +107,7 @@ class Measurement:
         diff: Any = row.get("max_abs_diff")
         if diff is not None:
             diff = strict_float(diff, "max_abs_diff", min_val=0.0)
-        ci_raw: Any = row.get("ci_half_width_us")
-        ci_half_width: float = (
-            strict_float(ci_raw, "ci_half_width_us", min_val=0.0)
-            if ci_raw is not None
-            else 0.0
-        )
+        ci_half_width, details = _confidence(row, measured)
         raw_inst: dict[str, float] = _parse_timing_map(
             row.get("instance_us"), "instance_us"
         )
@@ -126,9 +141,12 @@ class Measurement:
             elif not isinstance(field, str):
                 raise ValueError(f"{name} must be a string")
             evidence[name] = field
-        return cls(key, measured, passed, diff, evidence, inst, ci_half_width, heldout)
+        return cls(key, measured, passed, diff, evidence, inst, ci_half_width, heldout, details)
 
     def identity(self) -> str:
+        if self.details:
+            return _digest((self.parity_passed, self.max_abs_diff, self.evidence, self.instance_us,
+                            self.ci_half_width_us, self.heldout_us, self.details))
         if not self.instance_us and self.ci_half_width_us == 0.0 and not self.heldout_us:
             return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
         return _digest(

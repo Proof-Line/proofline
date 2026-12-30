@@ -184,6 +184,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parity.add_argument("--parity-passed", dest="parity_passed", action="store_true")
     parity.add_argument("--parity-failed", dest="parity_passed", action="store_false")
     prc.add_argument("--max-abs-diff", type=float, default=None)
+    prc.add_argument("--ci-half-width-us", type=float)
+    prc.add_argument("--measured-ci95-us", type=float, nargs=2, metavar=("LOW", "HIGH"))
     prc.add_argument("--ptx", default=None)
     prc.add_argument("--ptxas-log", default=None)
     prc.add_argument("--sass", default=None)
@@ -332,6 +334,8 @@ def _cmd_autoopt(argv: list[str]) -> None:
             a.candidate_id,
             a.measured_us,
             parity_passed=a.parity_passed,
+            ci_half_width_us=a.ci_half_width_us,
+            measured_ci95_us=a.measured_ci95_us,
             max_abs_diff=a.max_abs_diff,
             ptx_source=a.ptx,
             ptxas_log=a.ptxas_log,
