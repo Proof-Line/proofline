@@ -23,7 +23,9 @@ proofline autoopt observe --state proj.json --observations results.json --json
 proofline autoopt status --state proj.json --json
 ```
 
-Preserve each full `trial_key`, `measured_us` and `parity_passed`. Exact
+Preserve the full worker row, including `trial_key`, `measured_us` and `parity_passed`.
+Never infer parity from a timing: `record` requires an explicit boolean (CLI
+`--parity-passed` or `--parity-failed`). Exact
 retries are idempotent; conflicting or stale records reject the batch.
 Review `accepted` and `status.stop_status` after observation. Request
 another batch only for `CONTINUE` with pending work. Check

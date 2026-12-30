@@ -27,6 +27,27 @@ def _create(path: Path) -> OperatorOptSession:
     )
 
 
+def test_record_requires_explicit_parity_in_all_transports(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    cid = next(iter(session.state["candidates"]))
+    before = path.read_bytes()
+    with pytest.raises(TypeError, match="parity_passed"):
+        session.record_trial(cid, 1.0)  # type: ignore[call-arg]
+    args = dict(action="record", candidate_id=cid, state_path=str(path), measured_us=1.0)
+    for extra in ({}, {"parity_passed": 1}, {"parity_passed": "true"}):
+        with pytest.raises(ValueError, match="parity_passed"):
+            dispatch("proofline_autoopt", {**args, **extra})
+    assert path.read_bytes() == before
+    _cmd_autoopt(["record", "--state", str(path), "--candidate-id", cid,
+                  "--measured-us", "1", "--parity-failed", "--json"])
+    resumed = OperatorOptSession.load(path)
+    assert resumed.status()["best_candidate_id"] is None
+    assert resumed.export_dispatch_table()["fallback"] is None
+    with pytest.raises(ValueError, match="No parity-verified"):
+        resumed.export_winner(tmp_path / "unsafe.py")
+
+
 def test_one_batch_survives_reload_across_transports(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -109,7 +130,7 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     path: Path = tmp_path / "session.json"
     session: OperatorOptSession = _create(path)
     cid: str = next(iter(session.state["candidates"]))
-    session.record_trial(cid, session.state["model_floor_us"] * 2.0)
+    session.record_trial(cid, session.state["model_floor_us"] * 2.0, parity_passed=True)
     state: dict[str, Any] = json.loads(path.read_text())
     del state["tuning_policy"], state["session_id"]
     del state["trials"][0]["trial_key"], state["trials"][0]["evidence_id"]

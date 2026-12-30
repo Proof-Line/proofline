@@ -357,7 +357,7 @@ class OperatorOptSession:
         candidate_id: str,
         measured_us: float,
         *,
-        parity_passed: bool = True,
+        parity_passed: bool,
         max_abs_diff: float | None = None,
         ptx_source: str | None = None,
         ptxas_log: str | None = None,

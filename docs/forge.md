@@ -558,7 +558,12 @@ observations in the intended order: promotion, patience and mutation IDs
 follow acceptance order. The original `propose` remains an exploratory
 preview. `next` also honors the stop condition and remaining budget.
 In-flight measurements can complete after the stopping decision.
-`record_trial` retains strict single-record behavior. `observe` acknowledges
+Single-record submission requires an explicit worker assertion: Python
+`record_trial(..., parity_passed=True|False)`, CLI `--parity-passed` or
+`--parity-failed`, MCP `parity_passed` (a JSON boolean). A latency alone
+is never a pass. The assertion is made by a trusted worker, not a formal
+proof or remote attestation. Prefer `observe` with the complete result;
+`record_trial` is single-use. `observe` acknowledges
 matching retries with their original round, including after reload. A
 conflicting measurement, different evidence or stale identity rejects
 the whole batch before the state file changes. Pre-keyed session files

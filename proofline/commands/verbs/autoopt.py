@@ -180,7 +180,9 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     prc.add_argument("--state", required=True)
     prc.add_argument("--candidate-id", required=True)
     prc.add_argument("--measured-us", type=float, required=True)
-    prc.add_argument("--parity-failed", action="store_true")
+    parity = prc.add_mutually_exclusive_group(required=True)
+    parity.add_argument("--parity-passed", dest="parity_passed", action="store_true")
+    parity.add_argument("--parity-failed", dest="parity_passed", action="store_false")
     prc.add_argument("--max-abs-diff", type=float, default=None)
     prc.add_argument("--ptx", default=None)
     prc.add_argument("--ptxas-log", default=None)
@@ -190,7 +192,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     ph: CommandParser = sub.add_parser(
         "harness",
-        help="Export the runnable paired benchmark & FP32 parity harness from a session",
+        help="Export the runnable paired benchmark and parity harness from a session",
     )
     ph.add_argument("--state", required=True)
     ph.add_argument("--out", default=None)
@@ -329,7 +331,7 @@ def _cmd_autoopt(argv: list[str]) -> None:
         rep = OperatorOptSession.load(a.state).record_trial(
             a.candidate_id,
             a.measured_us,
-            parity_passed=not a.parity_failed,
+            parity_passed=a.parity_passed,
             max_abs_diff=a.max_abs_diff,
             ptx_source=a.ptx,
             ptxas_log=a.ptxas_log,

@@ -235,7 +235,7 @@ def test_operator_opt_session_end_to_end_calibration_parity_mutation_and_stoppin
     with pytest.raises(ValueError):
         s_dr.record_trial(cands_dr[0], fl_dr * 2.5, parity_passed=True)
     with pytest.raises(ValueError):
-        s_dr.record_trial("nonexistent_cand", 10.0)
+        s_dr.record_trial("nonexistent_cand", 10.0, parity_passed=True)
     with pytest.raises(ValueError):
         OperatorOptSession.load(tmp_path / "missing.json")
 
@@ -297,7 +297,12 @@ def test_autoopt_cli_mcp_jsonschema_and_zero_numpy(tmp_path: Path) -> None:
     cid = next(c["candidate_id"] for c in pr["proposed_candidates"] if c.get("code"))
     floor_us = float(st_init["model_floor_us"])
 
-    rec = json.loads(_run_cli("autoopt", "record", "--state", str(state_json), "--candidate-id", cid, "--measured-us", f"{floor_us * 1.05:.4f}", "--json"))
+    record = ("autoopt", "record", "--state", str(state_json), "--candidate-id", cid,
+              "--measured-us", f"{floor_us * 1.05:.4f}", "--json")
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_cli(*record)
+    assert json.loads(state_json.read_text())["round"] == 0
+    rec = json.loads(_run_cli(*record, "--parity-passed"))
     assert rec["promoted"] is True and rec["stop_status"] == "STOP_NEAR_MODEL_FLOOR"
 
     _run_cli("autoopt", "harness", "--state", str(state_json), "--out", str(harness_py))

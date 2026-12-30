@@ -333,7 +333,7 @@ def test_detached_session_regenerates_trials_from_saved_joint_domain(tmp_path: P
         resumed: OperatorOptSession = OperatorOptSession.load(path)
         assert ConstraintIR.from_dict(resumed.state["constraint_ir"]) == target
         for cid in original_ids:
-            resumed.record_trial(cid,30)
+            resumed.record_trial(cid, 30, parity_passed=True)
         proposals = [r for r in resumed.next_batch(4) if r["backend"] == "triton"]
         assert proposals
         for trial in proposals:
