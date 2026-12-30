@@ -86,3 +86,11 @@ Run `proofline config validate` and check the effective values with
 
 - Both [`README.md`](README.md) and [`README.zh-CN.md`](README.zh-CN.md) are covered by [`tests/test_readme_links.py`](tests/test_readme_links.py): every relative link must resolve and both READMEs must mirror top-level section structure.
 - Core bounds changes must keep caller models unmutated (same device, same dtype, identical weights before and after `analyze()`).
+
+## License & Developer Certificate of Origin (DCO)
+
+All contributions to Proofline are licensed under the [Apache License 2.0](LICENSE)
+(see [NOTICE](NOTICE)). By submitting a pull request, you certify the origin of
+your contribution under the Developer Certificate of Origin (DCO 1.1) and agree
+to license your submission under `Apache-2.0` (`git commit -s` / `Signed-off-by`
+recommended).

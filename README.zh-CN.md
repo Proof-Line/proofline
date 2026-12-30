@@ -21,7 +21,7 @@
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-CC%20BY--NC%204.0-lightgrey.svg" alt="License: CC BY-NC 4.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-blue.svg" alt="License: Apache 2.0"></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/Python-3.10%2B-blue.svg" alt="Python 3.10+"></a>
   <a href="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml"><img src="https://github.com/kongtou20070406/proofline/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-3.0.0-0f766e.svg" alt="v3.0.0"></a>
@@ -177,7 +177,7 @@ assert check["semantic_revision"] == tile["semantic_revision"] == squeeze["seman
 ## 参与贡献与开源协议
 
 欢迎提交 Issue、PR、实机硬件标定档案与可复现基准，详见 [CONTRIBUTING.md](CONTRIBUTING.md)、[CHANGELOG.md](CHANGELOG.md) 与 [benchmarks/community/README.md](benchmarks/community/README.md)。
-本项目基于 [Creative Commons Attribution-NonCommercial 4.0 International（CC BY-NC 4.0）](LICENSE)（`CC-BY-NC-4.0`）协议发布。
+本项目基于 [Apache License 2.0](LICENSE)（`Apache-2.0`，署名声明见 [NOTICE](NOTICE)）开源协议发布。
 
 ### 贡献者
 
