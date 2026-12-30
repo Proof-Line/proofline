@@ -424,6 +424,8 @@ triton_streaming() {
     // Both JIT and warmed ABI use the same chunk-versus-row decision.
     assert(live.contains("stream: bool = width > block"));
     assert(live.contains("BLOCK=block, STREAM=stream,"));
+    assert(live.contains("remaining = width - base\n"));
+    assert(live.contains("count = tl.minimum(BLOCK, remaining).to(tl.float32)"));
     assert(live.contains("out, width, epsilon, span_1, n_1, block, stream)"));
     norm.dynamic_axes = 2;
     const auto suffix = triton_graph_launcher(
