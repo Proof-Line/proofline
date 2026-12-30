@@ -111,4 +111,8 @@ def test_advise_gguf_graph_hybrid_mixed_quant_and_spec_sweep(tmp_path: Path) -> 
     assert "horizontal_gguf_tensor_fusion" in cats
     assert "hybrid_ssm_persistent_fusion" in cats
     assert "speculative_draft_schedule_tuning" in cats
+    tuning = next(p for p in rep["prescriptions"] if p["category"] == "speculative_draft_schedule_tuning")
+    assert not tuning["lossless"] and "conditional acceptance" in tuning["action"]
+    fallback = tuning["details"]["k_sweep"][0]
+    assert fallback["spec_tokens"] == 0 and fallback["expected_mean_len"] == 1
     assert "unused_auxiliary_tensor_strip" in cats

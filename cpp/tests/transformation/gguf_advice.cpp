@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cassert>
 #include <cmath>
+#include <limits>
+#include <stdexcept>
 
 using namespace proofline::transformation::gguf;
 
@@ -34,11 +36,32 @@ main() {
     assert(a.pairs == 1 && a.siblings == 1 && a.skinny == 3);
     assert(a.blockers.size() == 1 && a.blockers[0].formats[0].first == "attn_q.weight");
     assert(a.verify_batch == 26 && a.nonlinear_share == .5);
-    assert(a.sweep.size() == 9 && a.sweep.back().tokens == 12);
-    assert(a.sweep[0].verify_batch == 4 && a.sweep[0].throughput > 0.);
+    assert(a.sweep.size() == 10 && a.sweep.back().tokens == 12);
+    assert(a.sweep[0].tokens == 0 && a.sweep[0].throughput == 2000.);
+    assert(a.sweep[1].verify_batch == 4 && a.sweep[1].throughput > 0.);
     assert(std::ranges::is_sorted(a.ranked, std::greater<>{}, &Recommendation::saved_us));
     const auto lookup = std::ranges::find(a.ranked, Change::Lookup, &Recommendation::change);
     assert(lookup != a.ranked.end() && std::abs(lookup->saved_us - 48.) < 1e-9);
+    s.draft->block_diffusion = true;
+    s.draft->accepted = 1.;
+    const auto none = advise(s, weights);
+    assert(none.alpha == 0. && none.best_tokens == 0 && none.sweep.front().throughput == 2000.);
+    s.draft->accepted = 13.;
+    const auto all = advise(s, weights);
+    assert(all.alpha == 1. && all.sweep.back().expected == 13.);
+    s.draft->accepted = 2.3056;
+    s.draft->tokens = 4;
+    assert(std::abs(advise(s, weights).alpha - .6) < 1e-12);
+    for (double invalid : {0.9, 5.1, std::numeric_limits<double>::quiet_NaN()}) {
+        s.draft->accepted = invalid;
+        bool rejected = false;
+        try {
+            (void)advise(s, weights);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
     s.generating = false;
     s.draft.reset();
     s.measured_ms.reset();
