@@ -35,6 +35,17 @@ rates, `--kernels` for a different launch count, or explicit per-kernel
 model in `semantic_chain` alongside the timing source. `--measured-us`
 remains a separate observation.
 
+## Which polynomial bounds apply?
+
+Only a registered built-in identifier, never a Python callable's display name,
+selects a theorem. `certified_min_degree` is a **lower** bound on the degree
+of one exact polynomial, conditional on the theorem's node enclosures.
+It neither certifies FP32 evaluation nor rules out a piecewise implementation.
+It does not prune rounded programs from the sampled search.
+`certify_min_estrin_degree` separates the static table (`min_degree_lb`)
+from estimates conditional on Decimal samples (`conditional_min_degree_lb`).
+Neither is an upper bound on a candidate's error.
+
 ## Cross-vendor micro-kernel contracts and source audits
 
 For hand-tuned or agent-authored CUDA, HIP, Metal, and accelerator kernels

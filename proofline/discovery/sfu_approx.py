@@ -34,16 +34,9 @@ import math
 import struct
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
-from fractions import Fraction
-from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
-from proofline.scheduling.tight_bounds import (
-    CERTIFIED_SFU_DEGREE_TABLE,
-    certify_min_estrin_degree,
-    estrin_critical_path_cycles,
-    exp2_shift_scaled_error_lb,
-)
+from proofline.scheduling.tight_bounds import _table_degree_bound, estrin_critical_path_cycles
 
 if TYPE_CHECKING:
     from proofline.host.ir import BoundTarget
@@ -822,65 +815,6 @@ def _odd_quotient(ref: Callable[[float], float], sym: str, x: float) -> float:
     return (ref(x) - 0.5 * x) / (x * x)
 
 
-@lru_cache(maxsize=256)
-def _cached_certified_min_degree(
-    name: str,
-    domain: tuple[float, float],
-    max_abs_err: float,
-    max_degree: int,
-) -> dict[str, Any] | None:
-    """Fast O(1) lookup of Lean-verified de la Vallee Poussin minimax degree lower bounds,
-    falling back to cached exact rational certification for supported unary functions.
-    """
-    if name not in ("log2_1p", "exp2", "sigmoid", "tanh"):
-        return None
-    lo_f, hi_f = Fraction(str(domain[0])), Fraction(str(domain[1]))
-    eps_f = Fraction(str(max_abs_err))
-    table_deg = 0
-    matched_certs: list[str] = []
-    for cert in CERTIFIED_SFU_DEGREE_TABLE.values():
-        if cert["function"] != name:
-            continue
-        c_lo, c_hi = Fraction(str(cert["domain"][0])), Fraction(str(cert["domain"][1]))
-        if lo_f <= c_lo and c_hi <= hi_f and cert["certified_error_lb"] > eps_f:
-            if cert["min_degree_lb"] > table_deg:
-                table_deg = int(cert["min_degree_lb"])
-            matched_certs.append(str(cert["lean_theorem"]))
-        elif name == "exp2" and c_lo == -1 and c_hi == 0:
-            k_hi = math.floor(hi_f)
-            if lo_f <= Fraction(k_hi - 1, 1) and Fraction(k_hi, 1) <= hi_f:
-                scaled_lb = exp2_shift_scaled_error_lb(cert["certified_error_lb"], k_hi)
-                if scaled_lb > eps_f:
-                    if cert["min_degree_lb"] > table_deg:
-                        table_deg = int(cert["min_degree_lb"])
-                    matched_certs.append(f"{cert['lean_theorem']}@shift({k_hi})")
-
-    search_cap = min(max_degree, 6)
-    min_deg = table_deg
-    if table_deg <= search_cap:
-        try:
-            res = certify_min_estrin_degree(name, domain, max_abs_err, max_degree=search_cap)
-            min_deg = max(min_deg, int(res["min_degree_lb"]))
-            for thm in res.get("lean_certificates", ()):
-                if thm not in matched_certs:
-                    matched_certs.append(str(thm))
-        except (ValueError, ZeroDivisionError):
-            pass
-
-    depth_lb = math.ceil(math.log2(min_deg + 1)) if min_deg > 0 else 0
-    return {
-        "function": name,
-        "domain": [float(domain[0]), float(domain[1])],
-        "target_eps": float(max_abs_err),
-        "min_degree_lb": int(min_deg),
-        "min_estrin_depth_lb": int(depth_lb),
-        "min_estrin_critical_path_cycles": float(estrin_critical_path_cycles(min_deg, 4.0))
-        if min_deg > 0
-        else 0.0,
-        "lean_certificates": matched_certs,
-    }
-
-
 def _synthesize_estrin_poly(
     name: str,
     ref: Callable[[float], float],
@@ -890,8 +824,6 @@ def _synthesize_estrin_poly(
     max_abs_err: float,
     max_degree: int,
     cert_grid_n: int,
-    *,
-    min_single_poly_degree: int = 2,
 ) -> ApproxPlan:
     lo, hi = domain
     folded = sym in ("odd", "half_plus_odd", "x_half_plus_odd")
@@ -938,12 +870,10 @@ def _synthesize_estrin_poly(
         return _certify_plan(plan, ref, max_abs_err, cert_grid_n)
 
     cap_single = min(max_degree, 9)
-    # Sound de la Vallee Poussin pruning: for unfolded single-piece polynomials (sym == "none"),
-    # no degree < min_single_poly_degree can meet max_abs_err; always evaluate at least cap_single
-    # so tight budgets still return the closest admissible miss.
-    start_degree = min(max(2, int(min_single_poly_degree)), cap_single) if sym == "none" else 2
-    best = candidate(start_degree, None)
-    for degree in range(start_degree + 1, cap_single + 1):
+    # A lower bound for one exact polynomial does not apply to a
+    # rounded FP32 program evaluated on finitely many sample points.
+    best = candidate(2, None)
+    for degree in range(3, cap_single + 1):
         if best.meets_eps:
             return best
         best = min(best, candidate(degree, None), key=lambda p: p.max_abs_err)
@@ -1293,24 +1223,20 @@ def synthesize_scalar_approx(
     if not families or isinstance(families, str) or any(f not in APPROX_FAMILIES for f in families):
         raise ValueError(f"expected a nonempty sequence of families from {APPROX_FAMILIES}")
     name, ref, dom, sym, clamp = _resolve_target(fn, domain)
-    cert_meta_raw = _cached_certified_min_degree(name, dom, float(max_abs_err), max_degree)
-    min_single_deg = int(cert_meta_raw["min_degree_lb"]) if cert_meta_raw is not None else 2
-    cap_single = min(max_degree, 9)
-    pruned_degrees = (
-        list(range(2, min(max(2, min_single_deg), cap_single)))
-        if (cert_meta_raw is not None and sym == "none")
-        else []
-    )
-    certified_min_degree: dict[str, Any] | None = (
-        {
-            **cert_meta_raw,
-            "applies_to_single_polynomial_only": True,
-            "symmetry_folded": sym != "none",
-            "pruned_single_poly_degrees": pruned_degrees,
-        }
-        if cert_meta_raw is not None
-        else None
-    )
+    # Callable names are display labels, never identities for a theorem.
+    builtin = name if isinstance(fn, str) else None
+    certified_min_degree = None
+    if builtin is not None:
+        bound = _table_degree_bound(builtin, dom, float(max_abs_err))
+        if bound["lean_certificates"]:
+            certified_min_degree = {
+                **bound,
+                "domain": list(dom),
+                "min_estrin_critical_path_cycles": estrin_critical_path_cycles(bound["min_degree_lb"], 4.0),
+                "applies_to_single_polynomial_only": True,
+                "symmetry_folded": sym != "none",
+                "pruned_single_poly_degrees": [],
+            }
     plans: list[ApproxPlan] = []
     best_by_family: dict[str, dict[str, Any]] = {}
 
@@ -1326,7 +1252,6 @@ def synthesize_scalar_approx(
                 max_abs_err,
                 max_degree,
                 cert_grid_n,
-                min_single_poly_degree=min_single_deg,
             )
         elif fam == "pade_1div":
             p = _synthesize_pade_1div(name, ref, dom, sym, clamp, max_abs_err, max_degree, cert_grid_n)
@@ -1357,6 +1282,7 @@ def synthesize_scalar_approx(
     recommended_npu = min(feasible, key=_npu_rank).to_dict() if feasible else None
     return {
         "kind": "scalar_approx_synthesis",
+        "builtin_id": builtin,
         "function": name,
         "domain": list(dom),
         "target_max_abs_err": float(max_abs_err),
@@ -1549,7 +1475,8 @@ def _compare_scalar(
     hbm_bytes = float(n_el * 2 * bytes_per_elem)
     t_mem_us = (hbm_bytes / bw) * 1e6
 
-    libm_fma, libm_sfu, fast_fma, fast_sfu = _BASELINE_COSTS.get(fn_name, (4, 2, 2, 1))
+    builtin = synth["builtin_id"]
+    libm_fma, libm_sfu, fast_fma, fast_sfu = _BASELINE_COSTS.get(builtin or "", (4, 2, 2, 1))
     sfu_fast_mult = max(1.0, float(getattr(dev, "sfu_approx_multiplier", 1.5)))
 
     def _row(
@@ -1661,6 +1588,8 @@ def _compare_scalar(
 
     return {
         "kind": "scalar_approx_accelerator_comparison",
+        "builtin_id": builtin,
+        "baseline_source": "builtin_model" if builtin in _BASELINE_COSTS else "generic_assumption",
         **target.identity(),
         "cost_model": "idealized_roofline",
         "function": fn_name,

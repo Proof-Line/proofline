@@ -174,6 +174,40 @@ def test_pade_checks_the_rounded_coordinate_not_just_the_nominal_interval(
         )
 
 
+def test_callable_name_does_not_select_a_theorem_or_cost_model():
+    def quadratic(x):
+        return x * x
+
+    kw = dict(domain=(0.0, 1.0), max_abs_err=1e-6, families=("estrin_poly",), max_degree=7)
+    builtin = sfu.synthesize_scalar_approx("log2_1p", **kw)
+    proof = builtin["certified_min_degree"]
+    assert builtin["builtin_id"] == "log2_1p"
+    assert proof["min_degree_lb"] == 7 and proof["lean_certificates"]
+    assert proof["pruned_single_poly_degrees"] == []
+    for name in ("quadratic", "log2_1p", "exp2", "sigmoid"):
+        quadratic.__name__ = name
+        custom = sfu.synthesize_scalar_approx(quadratic, **kw)
+        assert custom["function"] == name and custom["builtin_id"] is None
+        assert custom["certified_min_degree"] is None
+        assert custom["best_gpu"]["degree_p"] == 2
+        report = sfu.compare_scalar_approx_on_gpu(quadratic, "h100", **kw)
+        assert report["baseline_source"] == "generic_assumption"
+    proof["lean_certificates"].clear()
+    assert sfu.synthesize_scalar_approx("log2_1p", **kw)["certified_min_degree"]["lean_certificates"]
+
+
+def test_static_and_decimal_degree_evidence_are_separate():
+    from proofline.scheduling.tight_bounds import certify_min_estrin_degree
+
+    numerical = certify_min_estrin_degree("tanh", (-1, 1), 1e-4, max_degree=4)
+    assert not numerical["lean_certificates"]
+    assert numerical["min_degree_lb"] == 0 < numerical["conditional_min_degree_lb"]
+    assert "conditional" in numerical["per_degree_scope"]
+    shifted = certify_min_estrin_degree("exp2", (0, 1), 2e-6)
+    assert shifted["min_degree_lb"] == 5
+    assert any("@shift(1)" in t for t in shifted["lean_certificates"])
+
+
 def test_varpro_inner_projection_and_inadmissible_poles() -> None:
     us = [i / 32 for i in range(33)]
     ys = [1.25 - 3 / (u + 0.75) + 0.5 / (u + 3) for u in us]
