@@ -129,6 +129,14 @@ choose_draft(const Study& s, const Draft& d, Advice& out) {
     const double full = static_cast<double>(d.tokens) + 1.;
     if (!std::isfinite(d.accepted) || d.accepted < 1. || d.accepted > full)
         throw std::invalid_argument("GGUF mean output must be in [1, K+1]");
+    for (const auto& [k, mean] : d.window_outputs)
+        if (!k
+            || k == d.tokens
+            || k > s.policy.max_draft_length
+            || !std::isfinite(mean)
+            || mean < 1.
+            || mean > static_cast<double>(k) + 1.)
+            throw std::invalid_argument("Invalid GGUF acceptance for supplemental window");
     double lo = 0., hi = 1.;
     for (int i = 0; i < 56; ++i) {
         const double mid = (lo + hi) * .5;
@@ -143,7 +151,10 @@ choose_draft(const Study& s, const Draft& d, Advice& out) {
     const double share = w.routed_bytes / std::max(1., w.backbone_bytes + w.routed_bytes);
     const auto trial = [&](Count tokens) {
         const Count batch = columns(s.batch, tokens);
-        const double expected = accepted(out.alpha, tokens);
+        const auto supplied = d.window_outputs.find(tokens);
+        const double expected = tokens == d.tokens                   ? d.accepted
+                                : supplied != d.window_outputs.end() ? supplied->second
+                                                                     : accepted(out.alpha, tokens);
         double scale = 1. + p.dense_scale * tokens;
         if (w.experts && w.active_experts) {
             // Normalize to the ordinary one-token decode measured at this batch.

@@ -68,6 +68,8 @@ prepare(
             d["expected_accept_tokens"].cast<double>(),
             d["is_block_diffusion_draft"].cast<bool>()
         };
+        if (report.contains("window_outputs"))
+            draft->window_outputs = report["window_outputs"].cast<std::map<Count, double>>();
     }
     return {
         weights,
