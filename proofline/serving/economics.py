@@ -211,6 +211,7 @@ def analyze_serving_slo(
     chunked_prefill: bool | None = None,
     allow_pd_disagg: bool | None = None,
     vram_reserve_gib: float | None = None,
+    max_concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Rank fleet layouts using raw native timings against TTFT and TPOT targets."""
     study: Study = prepare_study(
@@ -224,6 +225,7 @@ def analyze_serving_slo(
         vram_reserve_gib=vram_reserve_gib,
         allow_pd_disagg=allow_pd_disagg,
         chunked_prefill=chunked_prefill,
+        max_concurrency=max_concurrency,
     )
     offer: Offer = study.offer(gpu, quant, num_gpus=num_gpus, hourly_usd=hourly_usd)
     return report(study, offer, study.request.assess(offer.request))
@@ -239,6 +241,8 @@ def compare_serving_economics(
     ttft_slo_ms: float | None = None,
     tpot_slo_ms: float | None = None,
     prefix_cache_hit_rate: float | None = None,
+    hourly_usd: float | None = None,
+    max_concurrency: int | None = None,
 ) -> list[dict[str, Any]]:
     """Compare SLO-constrained Goodput and `$/1M output tokens` across multiple GPU/cluster specs."""
     study: Study = prepare_study(
@@ -248,8 +252,11 @@ def compare_serving_economics(
         ttft_slo_ms=ttft_slo_ms,
         tpot_slo_ms=tpot_slo_ms,
         prefix_cache_hit_rate=prefix_cache_hit_rate,
+        max_concurrency=max_concurrency,
     )
-    offers: list[Offer] = [study.offer(device, quant) for device in device_specs]
+    offers: list[Offer] = [
+        study.offer(device, quant, hourly_usd=hourly_usd) for device in device_specs
+    ]
     ranked: list[deployment.Comparison] = study.request.compare(
         [offer.request for offer in offers]
     )

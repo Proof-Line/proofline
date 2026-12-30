@@ -48,6 +48,7 @@ struct ModelShape {
     std::optional<Size> num_sliding_layers{};
     std::optional<Size> num_full_layers{};
     Size mla_rope_default{};
+    Size resident_aux_params{};
 
     [[nodiscard]] Size rope_width() const;
     [[nodiscard]] Size kv_heads() const;

@@ -103,6 +103,8 @@ class Embedding:
         lookup_rows: float,
         tied: bool,
         full_logits: bool,
+        resident_aux_params: float = 0.0,
+        resident_mtp_params: float = 0.0,
     ) -> None: ...
 
 class Architecture:
@@ -156,6 +158,8 @@ class Precision:
     def head_bytes(self) -> float: ...
     @property
     def embed_bytes(self) -> float: ...
+    @property
+    def non_expert_bytes(self) -> float: ...
     def __init__(
         self,
         weight_bytes: float,

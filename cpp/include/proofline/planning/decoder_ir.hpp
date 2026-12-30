@@ -11,6 +11,7 @@ struct DecoderIR {
     ModelShape shape;
     std::string name, reference, base_dtype;
     bool unquantized_lm_head{}, unquantized_embeddings{};
+    std::string non_expert_dtype{};
 };
 
 [[nodiscard]] semantics::Program decoder_program(const DecoderIR&);

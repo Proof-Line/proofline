@@ -5,7 +5,7 @@ Thanks for helping improve Proofline!
 ## Local Development Setup
 
 ```bash
-git clone https://github.com/kongtou20070406/proofline.git
+git clone https://github.com/Proof-Line/proofline.git
 cd proofline
 python -m pip install "scikit-build-core>=0.11" "pybind11>=3" ninja
 python -m pip install --no-build-isolation -e ".[dev]"

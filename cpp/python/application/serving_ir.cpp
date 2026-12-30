@@ -63,6 +63,7 @@ decoder_fields(const Model& model) {
     return py::dict(
         "name"_a = decoder->name,
         "base_dtype"_a = decoder->base_dtype,
+        "non_expert_dtype"_a = decoder->non_expert_dtype,
         "unquantized_lm_head"_a = decoder->unquantized_lm_head,
         "unquantized_embeddings"_a = decoder->unquantized_embeddings,
         "n_layers"_a = shape.n_layers,
@@ -101,7 +102,8 @@ decoder_fields(const Model& model) {
         "mtp_params"_a = shape.mtp_params,
         "num_sliding_layers"_a = shape.num_sliding_layers,
         "num_full_layers"_a = shape.num_full_layers,
-        "mla_rope_default"_a = shape.mla_rope_default
+        "mla_rope_default"_a = shape.mla_rope_default,
+        "resident_aux_params"_a = shape.resident_aux_params
     );
 }
 
@@ -182,12 +184,21 @@ bind_serving_ir(py::module_& module) {
            const std::string& reference,
            const std::string& base_dtype,
            bool head,
-           bool embeddings) {
+           bool embeddings,
+           const std::string& non_expert_dtype) {
             application::source::Study study;
-            study.image.program =
-                planning::decoder_program({shape, name, reference, base_dtype, head, embeddings});
+            study.image.program = planning::decoder_program(
+                {shape, name, reference, base_dtype, head, embeddings, non_expert_dtype}
+            );
             return source::report(study, source::Options(py::dict("stage"_a = "compile")));
-        }
+        },
+        py::arg("shape"),
+        py::arg("name"),
+        py::arg("reference"),
+        py::arg("base_dtype"),
+        py::arg("head"),
+        py::arg("embeddings"),
+        py::arg("non_expert_dtype") = std::string{}
     );
 }
 } // namespace proofline::bindings

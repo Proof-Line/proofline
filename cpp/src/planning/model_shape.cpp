@@ -92,8 +92,14 @@ ModelShape::kv_elements_per_token_per_layer() const {
 ModelShape::Size
 ModelShape::full_attn_param_count() const {
     const Size value = value_head_dim();
-    if (!is_mla())
-        return product(d_model, product(sum(n_q_heads, kv_heads()), sum(head_dim(), value)));
+    if (!is_mla()) {
+        const Size q_width = product(n_q_heads, head_dim());
+        const Size query = q_lora_rank > 0 ? product(q_lora_rank, sum(d_model, q_width))
+                                           : product(d_model, q_width);
+        const Size kv = product(d_model, product(kv_heads(), sum(head_dim(), value)));
+        const Size output = product(d_model, product(n_q_heads, value));
+        return sum(sum(query, kv), output);
+    }
 
     const Size key = qk_nope_head_dim > 0 ? qk_nope_head_dim : head_dim();
     const Size query_width = product(n_q_heads, sum(key, rope_width()));
@@ -175,7 +181,9 @@ ModelShape::architecture() const {
         vision_flops_per_image,
         real(ngram_params > 0 ? ngram_lookup_rows_per_tok : 0),
         tie_word_embeddings,
-        prefill_full_logits
+        prefill_full_logits,
+        real(std::max<Size>(0, resident_aux_params)),
+        real(resident_aux_params > 0 ? std::max<Size>(0, mtp_params) : 0)
     };
     return inference::Architecture(mixer, ff, embedding);
 }

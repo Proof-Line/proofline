@@ -25,6 +25,7 @@ struct Policy {
     double prefix_hit_cap, kv_pool_util, min_link_gbs, fallback_link_gbs;
     double fast_link_gbs, fast_collective_us, slow_collective_us, pd_min_speedup;
     bool chunked_prefill, allow_pd_disagg;
+    Count max_concurrency{0};
 };
 
 // Machine and precision have already been resolved against one resource profile.

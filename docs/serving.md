@@ -410,7 +410,7 @@ sweep = "mixed"
 An unregistered precision raises a diagnostic instead of charging a guessed
 two bytes. Explicit KV types take precedence over a device's default fallback.
 The `unpack_cost` values are incremental modeling assumptions: the original
-four-bit coefficient comes from the [V100 report](https://github.com/kongtou20070406/proofline/issues/7).
+four-bit coefficient comes from the [V100 report](https://github.com/Proof-Line/proofline/issues/7).
 Only the exposed part contributes to prefill latency. The Z3 and Lean
 trajectory certificates use the analytical prefill floor before this estimate.
 

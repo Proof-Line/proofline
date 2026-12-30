@@ -879,6 +879,7 @@ class Engine:
         bindings: LinkFacts | None = None,
         model_ref: str | None = None,
         online: bool = False,
+        max_concurrency: int | None = None,
     ) -> ServingPlan:
         """Fit a semantic image, prepared model, LLMConfig or selector on this target.
 
@@ -935,6 +936,7 @@ class Engine:
                     bindings=bindings,
                     model_ref=model_ref,
                     online=online,
+                    max_concurrency=max_concurrency,
                 )
             )
 

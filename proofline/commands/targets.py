@@ -117,9 +117,12 @@ def validate_catalogs() -> None:
                 except ValueError as exc:
                     raise _setting_error(section, field, exc) from exc
         if section == "fit":
+            from proofline.serving.deployment import parse_device_price_spec
+
             for index, spec in enumerate(row["compare_gpus"] or ()):
                 try:
-                    validate_device_reference(spec)
+                    device_spec, _ = parse_device_price_spec(str(spec))
+                    validate_device_reference(device_spec)
                 except (ValueError, OSError) as exc:
                     origin: str = current_config().setting_source("fit", "compare_gpus")
                     raise ConfigError(

@@ -332,11 +332,26 @@ struct ReplicaWork {
         result.prefill_flops = tensor + scalar;
         result.prefill_bytes = traffic;
         result.kv_write = kv_write + kv_unit * attention_layers * r.generated;
+        const double vocab_elems = embedding.tied ? head : 2 * head;
         result.stored_params = mixer.layers * usage.stored_params
-                               + (embedding.tied ? head : 2 * head)
+                               + vocab_elems
                                + embedding.vision_params;
+        const double expert_params =
+            plan.architecture.ff.moe_layers * plan.architecture.routed_moe_params;
+        const double non_expert_delta =
+            (plan.precision.non_expert_bytes > plan.precision.weight_bytes)
+                ? std::max(0., result.stored_params - expert_params - vocab_elems)
+                      * (plan.precision.non_expert_bytes - plan.precision.weight_bytes)
+                : 0.;
+        const double aux_width = plan.precision.non_expert_bytes > 0.
+                                     ? plan.precision.non_expert_bytes
+                                     : plan.precision.weight_bytes;
+        const double aux_bytes = embedding.resident_aux_params * aux_width
+                                 + embedding.resident_mtp_params * plan.precision.weight_bytes;
         result.weights_bytes = result.stored_params * plan.precision.weight_bytes
-                               + vocabulary_delta(head, embedding.tied, plan.precision);
+                               + vocabulary_delta(head, embedding.tied, plan.precision)
+                               + non_expert_delta
+                               + aux_bytes;
     }
 };
 } // namespace

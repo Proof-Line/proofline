@@ -10,7 +10,7 @@ wheel built from the sdist in an isolated environment.
 
 Use the [checkout installation](../README.md#native-engine-and-editable-workloads)
 to try the current code, or select a matching wheel from
-[GitHub Releases](https://github.com/kongtou20070406/proofline/releases).
+[GitHub Releases](https://github.com/Proof-Line/proofline/releases).
 The [PyPI distribution named proofline](https://pypi.org/project/proofline/)
 belongs to a different project.
 

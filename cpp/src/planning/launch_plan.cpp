@@ -74,6 +74,8 @@ expert_tiers(
                                 * precision.weight_bytes
                             + inference::vocabulary_delta(head, arch.embedding.tied, precision);
     const Count recurrent = m.layers - m.global_layers - m.sliding_layers;
+    const double non_exp = precision.non_expert_bytes > 0. ? precision.non_expert_bytes
+                                                           : precision.weight_bytes;
     const ExpertStorage storage{
         m.layers,
         f.experts,
@@ -81,7 +83,7 @@ expert_tiers(
         m.width,
         backbone,
         f.moe_layers * arch.routed_moe_params * precision.weight_bytes,
-        shape.ngram_params * precision.weight_bytes,
+        shape.ngram_params * non_exp,
         shape.mtp_params * precision.weight_bytes,
         recurrent * m.state_elements,
         m.global_layers,

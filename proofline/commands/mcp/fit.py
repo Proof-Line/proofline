@@ -79,6 +79,10 @@ def description() -> dict[str, Any]:
                 "context_len": _i(
                     1, desc="Full context S; prompt_len then denotes T new tokens"
                 ),
+                "max_concurrency": _i(
+                    1,
+                    desc="Optional cap on concurrent requests across the fleet for bounded-concurrency $/1M rankings",
+                ),
                 "quant": _s(default=policy["quant"]),
                 "kv_dtype": _s(
                     "Optional explicit KV cache dtype override (e.g. fp16, bf16, fp8, int8)"
@@ -164,5 +168,8 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
         kv_dtype=kv_dtype,
         lm_head_dtype=lm_head_dtype,
         embed_dtype=embed_dtype,
+        max_concurrency=_req_strict_int(args, "max_concurrency", 1, min_val=1)
+        if "max_concurrency" in args
+        else None,
     )
     return fit(request).mcp_payload()

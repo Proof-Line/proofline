@@ -81,7 +81,8 @@ def _cmd_fit(argv: list[str]) -> None:
         help="USD per GPU-hour; detached device prices default to unknown",
     )
     p.add_argument(
-        "--compare-gpus", help="Comma-separated device/cluster specs, e.g. h100,8xh200"
+        "--compare-gpus",
+        help="Comma-separated [Nx]DEVICE[=USD] specs, e.g. 2xb300=9.75,4xb200",
     )
     p.add_argument(
         "--compare-constraints",
@@ -120,6 +121,12 @@ def _cmd_fit(argv: list[str]) -> None:
     )
     p.add_argument("--ttft-slo-ms", type=float, setting="ttft_slo_ms")
     p.add_argument("--tpot-slo-ms", type=float, setting="tpot_slo_ms")
+    p.add_argument(
+        "--max-concurrency",
+        type=int,
+        default=None,
+        help="Optional cap on concurrent requests across the fleet for bounded-concurrency $/1M rankings",
+    )
     prefix: argparse._MutuallyExclusiveGroup = p.add_mutually_exclusive_group()
     prefix.add_argument(
         "--prefix-hit", type=float, help="Expected prefix/Radix cache hit rate"
@@ -168,6 +175,7 @@ def _cmd_fit(argv: list[str]) -> None:
         kv_dtype=a.kv_dtype,
         lm_head_dtype=a.lm_head_dtype,
         embed_dtype=a.embed_dtype,
+        max_concurrency=a.max_concurrency,
     )
     try:
         result: ServingPlan = fit(request)

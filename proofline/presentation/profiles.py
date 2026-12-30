@@ -143,6 +143,6 @@ def format_profile_submission(profile_path: str | Path) -> dict[str, Any]:
         "device": gpu.name,
         "sanitized_profile": sanitized,
         "github_markdown": markdown,
-        "submit_url": "https://github.com/kongtou20070406/proofline/issues/new?title="
+        "submit_url": "https://github.com/Proof-Line/proofline/issues/new?title="
         + f"Hardware+profile:+{slug}",
     }

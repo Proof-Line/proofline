@@ -92,13 +92,15 @@ bind_inference(py::module_& m) {
         .def_readonly("shared", &FeedForward::shared);
     py::class_<Embedding>(m, "Embedding")
         .def(
-            py::init<double, double, double, double, bool, bool>(),
+            py::init<double, double, double, double, bool, bool, double, double>(),
             py::arg("vocabulary"),
             py::arg("vision_params"),
             py::arg("vision_work"),
             py::arg("lookup_rows"),
             py::arg("tied"),
-            py::arg("full_logits")
+            py::arg("full_logits"),
+            py::arg("resident_aux_params") = 0.0,
+            py::arg("resident_mtp_params") = 0.0
         );
     py::class_<Architecture>(m, "Architecture")
         .def(
@@ -139,20 +141,22 @@ bind_inference(py::module_& m) {
         .def_readonly("launch_seconds", &Machine::launch_seconds);
     py::class_<Precision>(m, "Precision")
         .def(
-            py::init<double, double, double, double, double, bool, double>(),
+            py::init<double, double, double, double, double, bool, double, double>(),
             py::arg("weight_bytes"),
             py::arg("activation_bytes"),
             py::arg("kv_bytes"),
             py::arg("head_bytes"),
             py::arg("unpack_cost"),
             py::arg("unpack_head"),
-            py::arg("embed_bytes") = 0.0
+            py::arg("embed_bytes") = 0.0,
+            py::arg("non_expert_bytes") = 0.0
         )
         .def_readonly("weight_bytes", &Precision::weight_bytes)
         .def_readonly("activation_bytes", &Precision::activation_bytes)
         .def_readonly("kv_bytes", &Precision::kv_bytes)
         .def_readonly("head_bytes", &Precision::head_bytes)
-        .def_readonly("embed_bytes", &Precision::embed_bytes);
+        .def_readonly("embed_bytes", &Precision::embed_bytes)
+        .def_readonly("non_expert_bytes", &Precision::non_expert_bytes);
     py::class_<Coefficients>(m, "Coefficients")
         .def(
             py::init<double, double, double, double, double, double, Count, Count>(),

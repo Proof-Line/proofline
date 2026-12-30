@@ -203,6 +203,8 @@ decode(const Function& fn) {
         || fn.outputs.front() != fn.terms.back().id)
         throw std::invalid_argument(fn.symbol + ": expected one decoder body returning logits");
     DecoderIR result{{}, metadata("name"), metadata("reference"), metadata("base_dtype")};
+    if (const auto it = fn.attributes.find("non_expert_dtype"); it != fn.attributes.end())
+        result.non_expert_dtype = it->second;
     for (std::size_t i = 0; i < std::size(graph); ++i) {
         const auto& [op, effect, operands, fields] = graph[i];
         const Term& t = fn.terms[i];
@@ -229,6 +231,8 @@ decode(const Function& fn) {
                 [&](auto member) { get(t, field.name, slot(result, member)); },
                 field.member
             );
+        if (i == 1 && t.attributes.contains("resident_aux_params"))
+            get(t, "resident_aux_params", result.shape.resident_aux_params);
     }
     const ModelShape& s = result.shape;
     if (s.top_k > s.n_routed_experts)
@@ -262,6 +266,8 @@ decoder_program(const DecoderIR& decoder) {
         {"reference", decoder.reference},
         {"base_dtype", decoder.base_dtype}
     };
+    if (!decoder.non_expert_dtype.empty())
+        fn.attributes["non_expert_dtype"] = decoder.non_expert_dtype;
     fn.blocks.push_back({0, 0, "entry"});
     fn.parameters.push_back("tokens");
     fn.terms.reserve(std::size(graph));
@@ -277,6 +283,8 @@ decoder_program(const DecoderIR& decoder) {
                 [&](auto member) { put(t.attributes, field.name, slot(decoder, member)); },
                 field.member
             );
+        if (t.op == "decoder.embedding" && decoder.shape.resident_aux_params > 0)
+            put(t.attributes, "resident_aux_params", decoder.shape.resident_aux_params);
     }
     fn.terms.front().attributes["name"] = fn.parameters.front();
     fn.terms.front().type = {semantics::Shape{"B", "T"}, "int64"};

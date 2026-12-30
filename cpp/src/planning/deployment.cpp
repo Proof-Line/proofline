@@ -320,6 +320,10 @@ evaluate_layout(
     if (slots >= double(std::numeric_limits<Count>::max()))
         throw std::overflow_error("KV batch capacity exceeds the supported count");
     layout.max_batch = static_cast<Count>(slots);
+    if (policy.max_concurrency > 0) {
+        const Count cap = std::max<Count>(1, policy.max_concurrency / std::max<Count>(1, layout.replicas));
+        layout.max_batch = std::min(layout.max_batch, cap);
+    }
     select_batches(layout, policy, budget, [&](std::span<const Count> batches) {
         return plan.sweep(fleet, batches);
     });
@@ -466,6 +470,10 @@ TensorStudy::assess(const Offer& offer) const {
                            + work.buffer_bytes(offer.precision.activation_bytes);
     layout.max_batch = capacity(offer, layout.weights_bytes);
     layout.fits_vram = layout.max_batch > 0;
+    if (layout.fits_vram && policy_.max_concurrency > 0) {
+        const Count cap = std::max<Count>(1, policy_.max_concurrency / std::max<Count>(1, layout.replicas));
+        layout.max_batch = std::min(layout.max_batch, cap);
+    }
     if (layout.fits_vram)
         select_batches(
             layout,
