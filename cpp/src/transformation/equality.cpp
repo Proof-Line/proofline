@@ -174,6 +174,13 @@ accumulate(Assessment& total, const Assessment& item) {
     total.work += item.work;
     total.traffic += item.traffic;
     total.kernels += item.kernels;
+    // Stability is a per-operation budget: retain the worst reachable
+    // verdict (and prioritize a violation over any passing estimate).
+    if (total.stability.algorithm.empty()
+        || (total.stability.stable && !item.stability.stable)
+        || (total.stability.stable == item.stability.stable
+            && total.stability.relative_error < item.stability.relative_error))
+        total.stability = item.stability;
 }
 
 // The input program is already topologically ordered, but may contain unused
@@ -191,13 +198,7 @@ baseline(const Pricing& pricing) {
             continue;
         seen[id] = true;
         const Term& term = graph[id].nodes.front();
-        const Assessment item = pricing.price(id, term);
-        if (total.stability.algorithm.empty()
-            || (total.stability.stable && !item.stability.stable)
-            || (total.stability.stable == item.stability.stable
-                && total.stability.relative_error < item.stability.relative_error))
-            total.stability = item.stability;
-        accumulate(total, item);
+        accumulate(total, pricing.price(id, term));
         stack.insert(stack.end(), term.inputs.begin(), term.inputs.end());
     }
     total.wall_us = pricing.wall(total);
@@ -259,8 +260,10 @@ public:
         if (!best_[root])
             return;
         const Choice& selection = *best_[root];
-        result.candidate = selection.total;
-        result.selected = materialize(selection);
+        if (!result.baseline.stability.stable || !improves(result.baseline, selection.total)) {
+            result.candidate = selection.total;
+            result.selected = materialize(selection);
+        }
         const auto& nodes = graph_[root].nodes;
         for (Id i = 0; i < nodes.size(); ++i) {
             if (i == selection.index)
@@ -269,7 +272,7 @@ public:
             if (other
                 && other->total.stability.stable
                 && other->total.wall_us
-                       > selection.total.wall_us * pricing_.policy.rewrites.slower_ratio)
+                       > result.candidate.wall_us * pricing_.policy.rewrites.slower_ratio)
                 result.rejected.push_back({nodes[i].op, Rejection::Slower, other->total});
         }
     }
