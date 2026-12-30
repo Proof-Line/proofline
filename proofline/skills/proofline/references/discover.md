@@ -24,6 +24,20 @@ For algebraic expressions use `expr` or `egraph`; choose `--train-mode`
 when weights change. For recurrences or streaming reductions inspect
 `semiring` or `monoid`. Reassociation changes floating-point rounding:
 check parity at the requested precision before adopting an alternative.
+Inspect `egraph_stats.joint_search`: complete extraction covers the
+generated graph only. Check saturation and node limits separately.
+
+## Check a probabilistic fallback
+
+Run `proofline discover protocol request.json --json` or use the
+`proofline_discover` MCP action `protocol`. Supply `horizon` and two programs,
+`reference` and `candidate`, each with `entry` and named `blocks`. Use `draw`
+with exact rational masses, `branch`, `propose`, `verify`, `commit`,
+`rollback`, `emit` and `halt`. Read the MCP schema for the fields.
+Require `equivalent=true`: identical acceptance rates need not give
+identical output distributions. Inspect the differing prefix for a
+mismatch, or the failing side's trace for an invalid transaction. A
+bounded match is not a latency result or validation of a real KV cache.
 
 ## Search inside a saved graph
 

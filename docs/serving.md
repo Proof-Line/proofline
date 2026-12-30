@@ -356,6 +356,8 @@ plus accepted drafts, with mean `1 + alpha + ... + alpha**gamma`. The
 stationary model divides `V + gamma*(D+c)` by this mean. Strict improvement
 is possible iff `alpha*V > D+c` without a window limit. This says nothing
 about a particular implementation preserving the target distribution.
+For a separate finite check of candidate control flow and output probabilities,
+see [probabilistic protocols](protocols.md).
 
 The rational `speculative_decoding_exact_bounds` defaults to an uncapped
 search; the native floating evaluator defaults to 64. `search_truncated`

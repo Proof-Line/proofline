@@ -210,6 +210,11 @@ while `defaults.discovery_api.verify_z3` governs Einsum cross-checks
 in its action's schema. For semiring discovery, requesting an output file
 with `--out` also requests scaffold generation.
 
+`proofline discover protocol request.json --json` compares two data-only
+programs at one horizon, without a GPU or `--ir`. The corresponding MCP
+action is `proofline_discover` with `action="protocol"`. Require
+`equivalent=true`, not just process success. See [protocols](protocols.md).
+
 ## Diagnostics and compatibility
 
 `check --json` includes the model, device, effective input specification and trace status for PyTorch modules. A partial trace

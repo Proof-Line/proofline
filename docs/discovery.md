@@ -5,7 +5,8 @@ PyTorch graphs to a shared set of cost and stability policies. The numerical
 engine consumes dimensions, hardware rates and compiled arithmetic. Neither GPU
 names nor a list of supported networks appears in the contraction kernel.
 Related systems: [precision planning](precision.md), [indexed reductions and
-checkpoint selection](monoids.md), [configuration precedence](configuration.md).
+checkpoint selection](monoids.md), [finite rollback protocols](protocols.md),
+[configuration precedence](configuration.md).
 
 ## Native transformation boundary (2026-12-22)
 
