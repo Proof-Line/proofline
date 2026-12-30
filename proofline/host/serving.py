@@ -4,23 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import TYPE_CHECKING, Any
 
-from proofline._compat import preserve_record_paths
+from proofline._compat import positional_setstate, preserve_record_paths
 from proofline.config import effective_settings
 from proofline.host.analysis import Report
-
-_RecordT = TypeVar("_RecordT")
-
-
-def _positional_setstate(cls: type[_RecordT]) -> type[_RecordT]:
-    """Install positional __setstate__ after dataclass(slots=True) (Python 3.10 overwrites it)."""
-
-    def __setstate__(self: Any, state: list[Any]) -> None:
-        type(self).__init__(self, *state)
-
-    setattr(cls, "__setstate__", __setstate__)
-    return cls
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -30,7 +18,7 @@ if TYPE_CHECKING:
     from proofline.serving.models import LLMConfig
 
 
-@_positional_setstate
+@positional_setstate
 @dataclass(frozen=True, slots=True)
 class FitRequest:
     target: ServingInput | SemanticInput
@@ -58,13 +46,8 @@ class FitRequest:
     model_ref: str | None = None
     context_len: int | None = None
 
-    def __setstate__(self, state: list[Any]) -> None:
-        # Frozen slots are pickled positionally. Older requests end at
-        # embed_dtype; the constructor supplies defaults for added fields.
-        type(self).__init__(self, *state)
 
-
-@_positional_setstate
+@positional_setstate
 @dataclass(frozen=True, slots=True)
 class ServingPlan:
     gpu: GPU
@@ -77,9 +60,6 @@ class ServingPlan:
     economics: list[Report] | None
     peak_tflops: float = 0.0
     bw_gbs: float = 0.0
-
-    def __setstate__(self, state: list[Any]) -> None:
-        type(self).__init__(self, *state)
 
     def cli_payload(self) -> Report:
         result: Report = {

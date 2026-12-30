@@ -6,22 +6,10 @@ from collections.abc import Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal
 
-from proofline._compat import preserve_record_paths
+from proofline._compat import positional_setstate, preserve_record_paths
 from proofline.host.targets import Target, resolve_target
-
-_AnalysisRecordT = TypeVar("_AnalysisRecordT")
-
-
-def _positional_setstate(cls: type[_AnalysisRecordT]) -> type[_AnalysisRecordT]:
-    """Install positional __setstate__ after dataclass(slots=True) (Python 3.10 overwrites it)."""
-
-    def __setstate__(self: Any, state: list[Any]) -> None:
-        type(self).__init__(self, *state)
-
-    setattr(cls, "__setstate__", __setstate__)
-    return cls
 
 if TYPE_CHECKING:
     from proofline.graph.ir import ComputeDAG
@@ -86,7 +74,7 @@ def _classify(spec: str) -> Kind:
     return "llm" if _is_llm_like(spec) else "torch"
 
 
-@_positional_setstate
+@positional_setstate
 @dataclass(frozen=True, slots=True)
 class CheckRequest:
     target: SemanticInput | Mapping[str, Any] | Path | str
@@ -118,10 +106,6 @@ class CheckRequest:
             lm_head_dtype=self.lm_head_dtype,
             embed_dtype=self.embed_dtype,
         )
-
-    def __setstate__(self, state: list[Any]) -> None:
-        # Requests saved before the optional source decoder view retain their defaults.
-        type(self).__init__(self, *state)
 
     def label(self, include_gpu: bool) -> str:
         from proofline.hardware.devices import DeviceSelection
