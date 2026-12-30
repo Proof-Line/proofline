@@ -915,9 +915,15 @@ def plan_microkernel_squeeze(
             f"Unknown microkernel family {family!r}; expected one of {MICROKERNEL_FAMILIES}"
         )
     spec = _FAMILIES[fam_key]
-    kv_l = int(q_len if kv_len is None else kv_len)
-    if min(int(batch), int(num_heads), int(q_len), kv_l, int(head_dim)) <= 0:
-        raise ValueError("batch, num_heads, q_len, kv_len, and head_dim must be positive")
+    from proofline._utils import strict_bool, strict_int
+
+    batch = strict_int(batch, "batch", min_val=1)
+    num_heads = strict_int(num_heads, "num_heads", min_val=1)
+    q_len = strict_int(q_len, "q_len", min_val=1)
+    kv_l = q_len if kv_len is None else strict_int(kv_len, "kv_len", min_val=1)
+    head_dim = strict_int(head_dim, "head_dim", min_val=1)
+    strict_bool(causal, "causal")
+    strict_bool(training, "training")
     if causal_alignment not in ("top_left", "bottom_right"):
         raise ValueError("causal_alignment must be 'top_left' or 'bottom_right'")
     d_str = str(dtype).strip().lower()

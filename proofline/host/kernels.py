@@ -493,24 +493,16 @@ def _project_microkernel_site(
                 head_dim=int(first[1]),
             )
 
-    explicit_dtype: str | None = options.get("dtype")
-    resolved_dtype: str = site_dtype(site, target, explicit_dtype, "forge")
-    derived["dtype"] = explicit_dtype or resolved_dtype
-    for key, val in options.items():
-        if val is not None:
-            derived[key] = val
-
-    workload_dtype: str = target.canonical_format(str(derived["dtype"]))
+    # Geometry is a planning hypothesis, not a mutation of the linked site.
+    # Normalize dtype before both pricing and signing the effective workload.
+    changes = {k: v for k, v in options.items() if k in derived and v != derived[k]}
+    derived.update(options)
+    derived["dtype"] = site_dtype(site, target, options.get("dtype"), "forge")
     identity: Site = {
         **subject.identity(target),
         "region": _descriptor(site),
-        "workload_dtype": workload_dtype,
-        "workload_revision": subject.workload_revision(
-            **workload,
-            dtype=workload_dtype,
-            region=site["id"],
-            family=resolved_family,
-        ),
+        "workload_dtype": derived["dtype"],
+        "geometry_overrides": changes,
     }
     return resolved_family, derived, identity
 
@@ -536,7 +528,9 @@ def _microkernel(
     )
     requested = family or options.get("microkernel_family")
     if "num_q_heads" in options:
-        options.setdefault("num_heads", options["num_q_heads"])
+        if "num_heads" in options and options["num_heads"] != options["num_q_heads"]:
+            raise ValueError("num_heads and num_q_heads disagree")
+        options["num_heads"] = options["num_q_heads"]
     fields: tuple[str, ...] = (
         "dtype", "batch", "num_heads", "q_len", "kv_len", "head_dim",
         "causal", "causal_alignment", "op_kind",
@@ -572,6 +566,14 @@ def _microkernel(
             report = audit_microkernel_source(
                 options["source"], device, family=requested, default_family=resolved,
                 filename=options.get("filename"), training=training, **params,
+            )
+        if subject is not None:
+            # Audits can infer a different kernel family from source. Bind the
+            # effective plan, not just B/T/S or the unmodified site descriptor.
+            plan = report if action == "microkernel" else report["target_squeeze_plan"]
+            identity["workload_revision"] = subject.workload_revision(
+                **workload, dtype=identity["workload_dtype"], region=identity["region"]["id"],
+                family=plan["family"], kernel_training=plan["training"], geometry=plan["workload"],
             )
         report.update(identity)
         return report

@@ -216,6 +216,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         for option in ("batch", "heads", "q-len", "kv-len", "head-dim"):
             parser.add_argument("--" + option, type=_parse_cli_pos_int)
         parser.add_argument("--causal", action=argparse.BooleanOptionalAction)
+        parser.add_argument("--op-kind", type=_parse_cli_nonempty_str, help="Reduction operation")
         parser.add_argument(
             "--causal-alignment", choices=("top_left", "bottom_right"),
             help="Causal mask corner alignment for rectangular Q != KV attention",
@@ -274,7 +275,7 @@ def _forge(a: argparse.Namespace, target: GPU | ConstraintIR) -> None:
             "family": a.family, "dtype": a.dtype, "phase": a.phase,
             "batch": a.batch, "num_q_heads": a.heads, "q_len": a.q_len,
             "kv_len": a.kv_len, "head_dim": a.head_dim, "causal": a.causal,
-            "causal_alignment": a.causal_alignment,
+            "causal_alignment": a.causal_alignment, "op_kind": a.op_kind,
         }
         if a.forge_action == "microkernel":
             from proofline.scheduling.microkernel import format_microkernel_report

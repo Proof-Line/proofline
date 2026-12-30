@@ -117,12 +117,15 @@ def cli_kernel_options(
     }
     if "op" in supplied:
         explicit.add("op_kind")
-    for key in ("causal", "gated_mlp", "causal_alignment"):
-        if (
-            getattr(args, "forge_action", None) == "scaffold"
-            or key == "causal_alignment"
-        ) and getattr(args, key, None) is not None:
-            explicit.add(key)
+    action = getattr(args, "forge_action", None)
+    if action in ("microkernel", "audit-kernel"):
+        # These geometry flags have no policy setting: None means omitted;
+        # False and values equal to standalone defaults are still explicit.
+        explicit.update(k for k, v in params.items() if k != "dtype" and v is not None)
+    else:
+        for key in ("causal", "gated_mlp", "causal_alignment"):
+            if (action == "scaffold" or key == "causal_alignment") and getattr(args, key, None) is not None:
+                explicit.add(key)
     return {
         **site_options(params, explicit),
         **({"training": True} if getattr(args, "training", False) else {}),
