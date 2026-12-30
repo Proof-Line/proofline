@@ -45,16 +45,21 @@ Stick-Breaking Attention, GLA, or Mamba-2 SSD), `forge microkernel` and
 
 ```sh
 proofline forge microkernel stick_breaking \
-  --ir model.json --entry Projection --region 0 --constraints target.json --training
+  --ir model.json --entry Projection --region 0 --constraints target.json --training \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256
 proofline forge microkernel stick_breaking \
   --compare-gpus a100,rtx4090,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured \
   --dtype bf16 --head-dim 64 --q-len 2048 --phase training
-proofline forge audit-kernel path/to/kernel.cu \
-  --ir model.json --region 0 --constraints target.json --training
+proofline forge scaffold gemm --backend cuda --out kernel.cu \
+  --ir model.json --entry Projection --region 0 --constraints target.json \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256
+proofline forge audit-kernel kernel.cu --family gemm \
+  --ir model.json --entry Projection --region 0 --constraints target.json --training \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256
 ```
 
 In Python, call `engine.forge(model, action="microkernel", family="stick_breaking", region=0)`
-or `engine.forge(model, action="audit_kernel", source="path/to/kernel.cu", region=0)`.
+or `engine.forge(model, action="audit_kernel", source="kernel.cu", region=0)`.
 In MCP, `proofline_forge` accepts `action="microkernel"` and `action="audit_kernel"`
 with the same inline `ir` and `constraints` fields as `scaffold`.
 

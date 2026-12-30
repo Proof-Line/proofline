@@ -39,7 +39,7 @@ diagnose the bottleneck, and produce a verified PyTorch patch or kernel before r
 
 - **Progressive disclosure via CLI (`proofline skill`)**: 32 focused Markdown playbooks ship inside the package (`proofline skill --list`). Agents pull only the exact workflow they need (`compile`, `fit`, `paired`, `forge`, `microkernel`, `locate-error`) without loading a giant manual into context.
 - **Native MCP server (`proofline mcp`)**: exposes **21 JSON-RPC tools** sharing the exact same C++23 engine and Dual-IR contracts as the CLI and Python SDK ([MCP guide](docs/mcp.md)).
-- **Machine-first output**: every command supports `--json`, deterministic revision hashes (`semantic_revision`, `binding_revision`, `constraint_revision`), and zero-GPU CI exit gates (`--fail-on-regression`).
+- **Machine-first output**: check each command’s `--help` for JSON support. Revision fields depend on the query. `diff` and `bench` support regression gates; `mcp` speaks JSON-RPC over stdio.
 
 ## Core Capabilities
 
@@ -48,7 +48,7 @@ diagnose the bottleneck, and produce a verified PyTorch patch or kernel before r
     <td width="33%" valign="top">
       <a href="docs/source-deployment.md"><img src="docs/assets/readme/card-01-compiler.svg" alt="Source-to-Patch Compiler" width="100%"></a><br>
       <b>01 · Source-to-Patch Compiler</b><br>
-      Static Python AST → C++23 IR → editable <code>.py</code> + <code>git apply</code> patch. <b>6.8× faster</b> than <code>torch.compile</code> on Cora (<b>−97.8%</b> peak scratch), zero PyTorch at compile time.
+      Static Python AST → C++23 IR → editable <code>.py</code> + <code>git apply</code> patch. <b>6.8× faster</b> than <code>torch.compile</code> on Cora (<b>−97.8%</b> peak scratch), no model import during static compilation.
     </td>
     <td width="33%" valign="top">
       <a href="docs/dual-ir.md"><img src="docs/assets/readme/card-02-dual-ir.svg" alt="Unified Dual-IR Engine" width="100%"></a><br>
@@ -113,11 +113,16 @@ proofline fit deepseek-v3 --gpu 8xb200 --quant fp8 --compare-gpus 8xh200,8xb200,
 ```text
 [Fit] DeepSeek-V3-671B on 8xB200 (FP8/KV-FP8, L0=4096, gen=512, SLO: TTFT<=1000ms, TPOT<=50ms)
   VRAM weights=624.94 GiB | KV/seq=154.41 MiB | TP=8 DP=1 | fits=True | mode=colocated
-  Goodput=152649.7 out tok/s | Cost=$0.0801/1M out tok (MI355X $0.0670 · H200 $0.1190)
-  vLLM: vllm serve deepseek-v3 --tensor-parallel-size 8 --max-model-len 4608 --quantization fp8 --enable-expert-parallel
+  ...
 ```
 
-**2. Optimize a Python project statically into an editable patch (no PyTorch or GPU needed):**
+Abridged model estimate, not a benchmark. Rerun with `--json` for the full
+`launch_configs.vllm` template. Supply a real model path or ID before use.
+
+**2. Optimize a Python project statically into an editable patch:**
+
+Run these examples from a checkout containing `examples/`. Standard installation
+requires PyTorch. Static source compilation does not import the model or need a GPU.
 
 ```bash
 proofline source optimize examples/source_ir --entry Projection --input x=256,16:fp32 \
@@ -130,11 +135,26 @@ git apply --check --directory=examples build/opt.patch
 ```bash
 proofline forge microkernel stick_breaking \
   --compare-gpus a100,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured --dtype bf16
-proofline forge audit-kernel path/to/kernel.cu --gpu rtx5090_measured --dtype bf16
+mkdir -p build
+proofline forge scaffold gemm --backend cuda --gpu rtx5090_measured --dtype bf16 \
+  --m 256 --n 64 --k 1024 --out build/kernel.cu
+proofline forge audit-kernel build/kernel.cu --gpu rtx5090_measured --dtype bf16 \
+  --family gemm --batch 1 --heads 1 --q-len 256 --kv-len 64 --head-dim 1024
 proofline skill microkernel
 ```
 
-**4. Compile a PyTorch module with guarded Triton/CUDA kernels or replay Dual-IR in Python:**
+This generates and statically audits CUDA source; it does not run it.
+
+**4. Replay Dual-IR in Python:**
+
+Generate both files. This example uses the two-input `Projection(x, weight)`,
+not the single-input model from step 2.
+
+```bash
+mkdir -p build
+proofline source compile examples/physical/model.py -o build/projection.json
+proofline constraints --gpu h100 -o build/target.json
+```
 
 ```python
 from pathlib import Path
@@ -147,6 +167,7 @@ check = engine.check(model).payload()
 tile = engine.schedule(model, family="gemm", region=0)
 squeeze = engine.forge(model, action="microkernel", region=0)
 assert check["semantic_revision"] == tile["semantic_revision"] == squeeze["semantic_revision"]
+print(tile["region"]["dimensions"])
 ```
 
 ## Command, Skill & MCP Index
