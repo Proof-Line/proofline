@@ -200,7 +200,8 @@ triton_rotary(
     source = triton_definition(
         std::move(source),
         direct ? LaunchMode::Direct : LaunchMode::Prepared,
-        "KEY"
+        "KEY",
+        "_kernel_KEY"
     );
     if (direct)
         source += "\n_bound_KEY: dict = {}\n";
@@ -263,24 +264,6 @@ struct RotaryGradTerm {
     bool negate{};
     std::size_t factor{};
 };
-
-std::string
-dedent_four(std::string_view lines) {
-    std::string result;
-    result.reserve(lines.size());
-    while (!lines.empty()) {
-        if (lines.starts_with("    "))
-            lines.remove_prefix(4);
-        const auto end = lines.find('\n');
-        if (end == lines.npos) {
-            result += lines;
-            break;
-        }
-        result += lines.substr(0, end + 1);
-        lines.remove_prefix(end + 1);
-    }
-    return result;
-}
 
 std::string
 triton_rotary_autograd(
@@ -422,15 +405,13 @@ triton_rotary_autograd(
                    + triton_cast("g" + idx, TritonCast::Store, "dr_ptr") + ", mask=mask)\n";
     }
 
-    kernels += "\n    if _triton_interpret:\n"
-               "        _fwd_rotary_KEY = _SimulatedGrid(_fwd_rotary_KEY)\n"
-               "        _bwd_rotary_KEY = _SimulatedGrid(_bwd_rotary_KEY)\n";
-
-    std::string source =
-        direct ? dedent_four(kernels)
-               : "@_triton_definitions.append\ndef _define_KEY() -> None:\n"
-                 "    global _fwd_rotary_KEY, _bwd_rotary_KEY\n"
-                     + kernels;
+    std::string source = triton_definition(
+        std::move(kernels),
+        direct ? LaunchMode::Direct : LaunchMode::Prepared,
+        "KEY",
+        "_fwd_rotary_KEY",
+        "_bwd_rotary_KEY"
+    );
 
     // 3. Forward-only fast path & autograd.Function wrapper
     const std::string layout_param = ranked ? "" : ", layout: tuple[_Layout, ...]";

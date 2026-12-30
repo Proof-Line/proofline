@@ -33,15 +33,6 @@ supports_autograd(const KernelProgram& program) noexcept {
 namespace emission {
 namespace {
 
-constexpr std::string_view legacy_autograd_imports = R"(import torch
-try:
-    import triton
-    import triton.language as tl
-except ImportError:
-    triton = None
-
-)";
-
 constexpr std::string_view legacy_span_helper = R"PY(
 def _span(x: torch.Tensor, value: torch.Tensor) -> int:
     if value.ndim > x.ndim:
@@ -61,61 +52,6 @@ def _span(x: torch.Tensor, value: torch.Tensor) -> int:
             varying = True
     return span
 )PY";
-
-constexpr std::string_view legacy_autograd_precision = R"PY(    import os
-    _runtime_knobs = getattr(getattr(triton, "knobs", None), "runtime", None)
-    _triton_interpret = tl.constexpr(
-        getattr(_runtime_knobs, "interpret", os.getenv("TRITON_INTERPRET") == "1")
-    )
-    if _triton_interpret:
-        from threading import RLock
-        _simulation_lock = vars(triton).setdefault("_proofline_simulation_lock", RLock())
-
-        class _SimulatedGrid:
-            def __init__(self, kernel):
-                self.kernel = kernel
-
-            def __getattr__(self, name):
-                return getattr(self.kernel, name)
-
-            def __getitem__(self, grid):
-                def invoke(*args, **kwargs):
-                    with _simulation_lock:
-                        return self.kernel[grid](*args, **kwargs)
-                return invoke
-
-        def _bf16_read(value):
-            bits = value.to(tl.uint16, bitcast=True).to(tl.uint32)
-            return (bits << 16).to(tl.float32, bitcast=True)
-
-        def _bf16_write(value):
-            bits = value.to(tl.uint32, bitcast=True)
-            high = (bits + 32767 + ((bits >> 16) & 1)) >> 16
-            high = tl.where(value != value, 0x7fc0, high)
-            return high.to(tl.uint16).to(tl.bfloat16, bitcast=True)
-
-        def _bf16_round(value):
-            return _bf16_read(_bf16_write(value))
-
-)PY";
-
-std::string
-dedent_four(std::string_view lines) {
-    std::string result;
-    result.reserve(lines.size());
-    while (!lines.empty()) {
-        if (lines.starts_with("    "))
-            lines.remove_prefix(4);
-        const auto end = lines.find('\n');
-        if (end == lines.npos) {
-            result += lines;
-            break;
-        }
-        result += lines.substr(0, end + 1);
-        lines.remove_prefix(end + 1);
-    }
-    return result;
-}
 
 std::string
 emit_tanh_into(
@@ -842,30 +778,6 @@ stream_backward(const KernelProgram& kernel, const AdjointPlan& plan, const std:
            + indent_triton(indent_triton(code));
 }
 
-std::string
-wrap_autograd_definitions(
-    std::string code,
-    LaunchMode mode,
-    const std::string& key,
-    bool has_bwd_kernel
-) {
-    code += "\n    if _triton_interpret:\n"
-            "        _fwd_kernel_" + key + " = _SimulatedGrid(_fwd_kernel_" + key + ")\n";
-    if (has_bwd_kernel)
-        code += "        _bwd_kernel_" + key + " = _SimulatedGrid(_bwd_kernel_" + key + ")\n";
-    if (mode == LaunchMode::Legacy)
-        return std::string(legacy_autograd_imports) + "if triton is not None:\n"
-               + std::string(legacy_autograd_precision) + code;
-    if (mode == LaunchMode::Prepared || mode == LaunchMode::Dispatched) {
-        std::string globals = "    global _fwd_kernel_" + key;
-        if (has_bwd_kernel)
-            globals += ", _bwd_kernel_" + key;
-        return "@_triton_definitions.append\ndef _define_" + key + "() -> None:\n" + globals
-               + "\n" + code;
-    }
-    return dedent_four(code);
-}
-
 } // namespace
 
 std::string
@@ -1230,8 +1142,15 @@ triton_autograd(
         kernels_code += select_row(body, resident_bwd, stream_bwd);
     }
 
-    std::string source =
-        wrap_autograd_definitions(std::move(kernels_code), mode, key, plan.kernel_bwd_needed);
+    std::string source = triton_definition(
+        std::move(kernels_code),
+        mode,
+        key,
+        "_fwd_kernel_" + key,
+        plan.kernel_bwd_needed ? "_bwd_kernel_" + key : ""
+    );
+    if (mode == LaunchMode::Legacy)
+        source.insert(0, "import torch\n");
     if (mode == LaunchMode::Legacy && has_broadcast)
         source += legacy_span_helper;
 
