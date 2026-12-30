@@ -9,7 +9,7 @@ from contextlib import nullcontext
 
 import torch
 
-from proofline._tensor_snapshot import _copy_module, _copy_operands, _state_tensors
+from proofline._tensor_snapshot import _copy_module, _copy_operands, _ModuleState
 
 
 def _bootstrap_ci95(samples):
@@ -36,10 +36,10 @@ def _snapshot(tensors):
     return [(x, _stamp(x), x.detach().clone()) for x in tensors]
 
 
-def _unchanged(before, after):
-    return len(before) == len(after) and all(
-        x is y and stamp == _stamp(y) and torch.equal(value, y)
-        for (x, stamp, value), y in zip(before, after)
+def _unchanged(before):
+    return all(
+        stamp == _stamp(x) and torch.equal(value, x)
+        for x, stamp, value in before
     )
 
 
@@ -61,14 +61,6 @@ def _copy_operator(fn):
     return method
 
 
-def _state(module):
-    return tuple(x for _, x in _state_tensors(module)) if module is not None else ()
-
-
-def _modes(module):
-    return tuple(m.training for m in module.modules()) if module is not None else ()
-
-
 def _call(fn, inputs, device, timed, flush):
     # Copy all operands together: repeated arguments and views must still alias.
     args = _copy_operands(inputs)
@@ -81,8 +73,9 @@ def _call(fn, inputs, device, timed, flush):
         for x in args
     ):
         raise TypeError("only flat tensor and immutable scalar arguments are supported")
-    before = _snapshot(operands + _state(module))
-    modes = _modes(module)
+    state = _ModuleState(module) if module is not None else None
+    tensors = tuple(t for _, t in state.tensors.values()) if state is not None else ()
+    before = _snapshot(operands + tensors)
     # The outer fork restores the caller, but a draw inside this call would
     # still perturb the next operator and would not be a pure replacement.
     py_rng, cpu_rng = random.getstate(), torch.get_rng_state()
@@ -114,7 +107,7 @@ def _call(fn, inputs, device, timed, flush):
     ):
         raise ValueError("expected a finite tensor result on the input device")
     # Freeze even a view of a reusable output buffer before the other call.
-    clean = _unchanged(before, operands + _state(module)) and modes == _modes(module)
+    clean = _unchanged(before) and (state is None or state.changed() is None)
     return out.detach().clone(), elapsed, clean
 
 

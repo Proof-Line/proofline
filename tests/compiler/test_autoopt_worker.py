@@ -169,6 +169,55 @@ def test_worker_checks_bound_methods_and_direct_tensor_members(bench, bound):
     assert not original.count.item()
 
 
+@pytest.mark.parametrize("kind", ["number", "child", "dict", "tensor", "alias"])
+@pytest.mark.parametrize("reference", [True, False])
+def test_worker_checks_nested_module_state_even_with_equal_outputs(bench, kind, reference):
+    class Count(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = {"calls": [0], "buf": [torch.zeros(1)]}
+            self.n = 0
+            self.child = torch.nn.Identity()
+
+        def __deepcopy__(self, memo):
+            private = type(self)()
+            if kind == "alias":
+                private.config["calls"] = self.config["calls"]
+            return private
+
+        def forward(self, x):
+            if kind == "number":
+                self.n += 1
+            elif kind == "child":
+                self.child = torch.nn.Identity()
+            elif kind == "tensor":
+                self.config["buf"][0].add_(0)
+            else:
+                self.config["calls"][0] += 1
+            return x.sin()
+
+    original = Count()
+    ref, cand = (original.forward, torch.sin) if reference else (torch.sin, original)
+    row = bench(ref, cand, (torch.ones(3),))
+    assert not row["parity_passed"] and not row["speedup_valid"]
+    assert row["measured_us"] is None and row["parity_checks"] == 0
+    assert ("snapshot" if kind == "alias" else "mutation") in row["failure"]
+    assert original.n == original.config["calls"][0] == original.config["buf"][0]._version == 0
+
+
+def test_worker_allows_read_only_nested_module_state(bench):
+    class Scale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = ({"factor": [torch.tensor(2.)]},)
+
+        def forward(self, x):
+            return x * self.scale[0]["factor"][0]
+
+    row = bench(lambda x: 2 * x, Scale(), (torch.ones(3),))
+    assert row["parity_passed"] and row["measured_us"] > 0
+
+
 def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
     class Aliased(torch.Tensor):
         def __deepcopy__(self, memo):

@@ -558,9 +558,11 @@ state on repeated calls, warmup **and each timed call**. Neither operator
 may advance the default Python, CPU Torch or selected CUDA generator, even
 if the draw does not change the output. Random input factories run outside
 the checked operator calls. For modules and their bound methods, the
-worker inspects parameters, buffers, direct tensor members and training
-modes. FX and the exported worker share dense tensor copying rules: a
-snapshot that retains caller storage or a source submodule is rejected
+worker checks tensor values and versions as well as training flags, Python
+attributes and nested state (including ordinary containers and slots). Even
+an increment inside a dictionary invalidates an otherwise identical output.
+FX and the exported worker share copying rules: a snapshot that retains
+caller storage, a mutable container or a source submodule is rejected
 before execution. Copies and checks are outside the timing interval.
 A failure or exception has no usable timing; keep the diagnostic rather
 than inventing a latency. Use `cases=[tail_args]`

@@ -232,10 +232,6 @@ class _ModuleState:
         return None
 
 
-def _state_tensors(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
-    yield from _ModuleState(model).tensors.values()
-
-
 def _parameter_memo(tensors: Iterable[Any]) -> dict[int, Any]:
     # Parameter.__deepcopy__ clones values individually. Seed a shared
     # storage memo for ordinary parameters and their buffer/input views.
