@@ -48,14 +48,16 @@ _WORKLOAD: dict[str, Any] = {
     "inductor_code": _ns("TorchInductor output_code.py or debug directory"),
 }
 
+_MODEL_ONLY = tuple(k for k in _WORKLOAD if k not in ("trace", "n_steps_in_trace"))
+
 
 def description() -> dict[str, Any]:
-    policy: dict[str, Any] = effective_settings("analysis")
+    policy: dict[str, Any] = effective_settings("gap")
     return {
         "description": (
             "Reconcile a semantic prediction with a profiler trace, paired benchmark, "
             "Inductor code, or hardware artifacts. Also accepts live PyTorch selectors "
-            "and standalone hardware evidence."
+            "and standalone trace or hardware evidence."
         ),
         "inputSchema": {
             "type": "object",
@@ -105,7 +107,7 @@ def description() -> dict[str, Any]:
                     "input_spec": ["target"],
                 },
                 "if": {"not": {"required": ["target"]}},
-                "then": {"not": {"anyOf": [{"required": [k]} for k in _WORKLOAD]}},
+                "then": {"not": {"anyOf": [{"required": [k]} for k in _MODEL_ONLY]}},
             },
             "additionalProperties": False,
         },
@@ -116,9 +118,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     if "target" in args and "ir" in args:
         raise ValueError("Supply the semantic image as target or ir, once")
     subject: SemanticInput | None = read(args, "ir" if "ir" in args else "target")
-    policy: dict[str, Any] = effective_settings(
-        "gap" if subject is not None else "analysis"
-    )
+    policy = effective_settings("gap")
     target = selector(args, policy["gpu"])
     dtype: str = _req_nonempty_str(args, "dtype", policy["dtype"])
     artifacts: dict[str, Any] = {
@@ -130,8 +130,8 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     input_spec = _opt_nonempty_str(args, "input_spec")
     if (model is None) != (input_spec is None):
         raise ValueError("target and input_spec must be provided together in proofline_reconcile")
-    if subject is None and model is None and any(k in args for k in _WORKLOAD):
-        raise ValueError("Supply hardware artifacts or an inline Semantic IR with evidence")
+    if subject is None and model is None and any(k in args for k in _MODEL_ONLY):
+        raise ValueError("Workload options require a model with evidence")
 
     options = {k: args[k] for k in (*_SELECTORS, *_WORKLOAD) if k in args}
     for key in ("trace", "benchmark"):

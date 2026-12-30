@@ -82,6 +82,92 @@ def test_forward_mode_is_bound_before_capture(models, name, training, capsys) ->
         assert mismatch["evidence_comparison"]["observed_us"] is None
 
 
+@pytest.mark.parametrize("override", [False, True])
+def test_gap_policy_controls_live_and_saved_replay(
+    models: Path, override: bool
+) -> None:
+    from proofline import compile_constraints
+    from proofline.commands.mcp.reconcile import description
+    from proofline.config import use_config
+    from proofline.evidence.semantic import analyze_gap
+
+    selector = f"{models}:Stable"
+    live = dict(target=selector, input_spec="16,16")
+    engine = Engine("a100", "fp32")
+    saved = engine.capture(selector, "16,16").semantic
+    report = dispatch(
+        "proofline_bench",
+        dict(
+            baseline=selector,
+            candidate=selector,
+            input_spec="16,16",
+            backend="cpu",
+            iters=12,
+            warmup=0,
+            gpu="a100",
+            dtype="fp32",
+        ),
+    )
+    gap = {"gpu": "a100", "dtype": "fp32"}
+    policy = (
+        {"analysis": {"gpu": "h100", "dtype": "bf16"}, "gap": gap}
+        if override
+        else {"analysis": gap}
+    )
+    target = compile_constraints("a100")
+    with use_config({"defaults": policy}):
+        schema = description()["inputSchema"]
+        assert {k: schema["properties"][k]["default"] for k in gap} == gap
+        for select in (live, {"ir": saved.document}, {"target": saved.document}):
+            for options in (
+                {},
+                {"gpu": "h100"},
+                {"dtype": "bf16"},
+                {"gpu": "h100", "dtype": "bf16"},
+                {"constraints": target.to_dict()},
+            ):
+                result = dispatch(
+                    "proofline_reconcile", {**select, **options, "benchmark": report}
+                )
+                machine = compile_constraints(options.get("gpu", "a100"))
+                assert result["constraint_revision"] == machine.revision()
+                assert result["workload"]["dtype"] == options.get("dtype", "fp32")
+                comparison = result["evidence_comparison"]
+                if "dtype" in options:
+                    assert comparison["status"] == "mismatched"
+                    assert comparison["observed_us"] is None
+                else:
+                    assert comparison["status"] == "cross_device"
+                    assert (
+                        comparison["observed_us"]
+                        == report["baseline_us"]["median_us_raw"]
+                    )
+        assert (
+            analyze_gap(saved, benchmark=report)["constraint_revision"]
+            == target.revision()
+        )
+        with pytest.raises(ValueError, match="not both"):
+            dispatch(
+                "proofline_reconcile",
+                dict(
+                    **live, benchmark=report, gpu="h100", constraints=target.to_dict()
+                ),
+            )
+
+
+def test_standalone_trace_has_the_same_mcp_and_python_contract() -> None:
+    from proofline.commands.mcp.reconcile import description
+    from proofline.evidence.semantic import analyze_gap
+
+    trace = {
+        "traceEvents": [{"ph": "X", "cat": "kernel", "name": "mm", "ts": 1, "dur": 3}]
+    }
+    args = {"trace": trace, "n_steps_in_trace": 1}
+    assert dispatch("proofline_reconcile", args) == analyze_gap(None, **args)
+    jsonschema = pytest.importorskip("jsonschema")
+    jsonschema.validate(args, description()["inputSchema"])
+
+
 def test_invalid_live_request_does_not_import_a_model(tmp_path: Path) -> None:
     source = tmp_path / "never.py"
     source.write_text("raise AssertionError('selector ran')\n")
