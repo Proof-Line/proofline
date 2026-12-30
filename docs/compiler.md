@@ -150,7 +150,10 @@ can be represented as runtime operations. Replacing the binding
 an earlier read observes. Capture rejects assignments to registered
 buffers, parameters and submodules, including non-persistent and nested
 state, and detected changes to ordinary module attribute bindings. It does
-not silently turn a replacement into a copy.
+not silently turn a replacement into a copy. Access parameters and buffers
+through their module attributes, not by computing on concrete tensors
+obtained from registry iteration. Capture rejects these untraced tensor
+operations and direct assignments to tensor properties such as `.data`.
 
 The tracer records random factories such as
 `torch.rand(self.count.shape)` even with no symbolic operands: the draw and

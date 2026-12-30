@@ -467,6 +467,46 @@ def test_fx_rejects_trace_time_changes_to_nested_bindings(change: str) -> None:
     assert child.reserved is None and child.calls == 0 and list(child.state_dict()) == ["weight"]
 
 
+@pytest.mark.parametrize(
+    "kind",
+    ["iteration", "detached", "direct", "replace_data", "proxy_data", "proxy_parameter", "raw_read", "literal"],
+)
+def test_fx_rejects_untraced_tensor_state_access(kind: str) -> None:
+    class Bypass(_Rebind):
+        def __init__(self):
+            super().__init__()
+            self.bias = nn.Parameter(torch.zeros(1))
+            self.literal = torch.zeros(1)
+
+        def forward(self, x):
+            y = x + self.count + self.bias
+            if kind == "iteration":
+                next(self.buffers()).add_(1)
+            elif kind == "detached":
+                self._buffers["count"].data.fill_(1)
+            elif kind == "direct":
+                torch.add(self._buffers["count"], 1, out=self._buffers["count"])
+            elif kind == "replace_data":
+                self._buffers["count"].data = torch.ones(1)
+            elif kind == "proxy_data":
+                self.count.data = torch.ones(1)
+            elif kind == "proxy_parameter":
+                self.bias.data = torch.ones(1)
+            elif kind == "raw_read":
+                y = y + next(self.buffers()).clone()
+                self.count.add_(1)
+            elif kind == "literal":
+                self.literal.add_(1)
+                y = y + self.literal
+            return y
+
+    model = Bypass()
+    x = torch.zeros(1)
+    with pytest.raises(fx.proxy.TraceError, match="FX capture"):
+        optimize_fx_module(model, x, semantics="exact")
+    assert not any(t.item() for t in (model.count, model.bias, model.literal, x))
+
+
 def test_read_only_bindings_allow_literal_tensors_and_runtime_writes() -> None:
     class Accumulate(_Rebind):
         def forward(self, x):

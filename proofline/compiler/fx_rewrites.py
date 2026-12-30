@@ -21,6 +21,7 @@ from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
+from proofline.graph.aten import _iter_tensors
 from proofline.semantics import Region, capture_fx
 from proofline.semantics.fx import _RANDOM_FUNCTIONS
 from proofline.semantics.overload import overload_effects
@@ -379,7 +380,16 @@ def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[None]:
             attrs[key] = original
 
 
-class _BufferProxy(fx.Proxy):
+class _ValueProxy(fx.Proxy):
+    def __setattr__(self, name: str, value: Any) -> None:
+        # Assigning to e.g. weight.data modifies the proxy, not the tensor;
+        # FX does not generate a runtime assignment.
+        if name in {"data", "grad", "_grad", "requires_grad"}:
+            raise fx.proxy.TraceError(f"Cannot assign tensor.{name} during FX capture")
+        super().__setattr__(name, value)
+
+
+class _BufferProxy(_ValueProxy):
     """Only snapshot geometry is concrete; buffer data and writes stay in FX."""
 
     def __init__(self, node: fx.Node, tracer: _BufferTracer, shape: torch.Size) -> None:
@@ -409,12 +419,17 @@ class _BufferProxy(fx.Proxy):
 class _RandomFactories(TorchFunctionMode):
     """Record even draws without any Proxy operands (e.g. rand(buffer.shape))."""
 
-    def __init__(self, tracer: fx.Tracer) -> None:
+    def __init__(self, tracer: fx.Tracer, state: dict[int, str]) -> None:
         super().__init__()
         self.tracer = tracer
+        self.state = state
 
     def __torch_function__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         kw = kwargs or {}
+        if args and id(args[0]) in self.state and getattr(func, "__name__", "") in {
+            "__set__", "__delete__", "requires_grad_",
+        }:
+            raise fx.proxy.TraceError("Cannot change concrete tensor attributes during FX capture")
         if func in _RANDOM_FUNCTIONS:
             if kw.get("generator") is not None:
                 raise fx.proxy.TraceError("Cannot capture a private random generator")
@@ -422,12 +437,26 @@ class _RandomFactories(TorchFunctionMode):
         return func(*args, **kw)
 
 
-class _RejectConcreteDraws(TorchDispatchMode):
-    """A seeded ATen kernel reaching dispatch during capture would run only once."""
+class _ConcreteEffects(TorchDispatchMode):
+    """Dispatched kernels would run just once, before the first invocation."""
+
+    def __init__(self, root: nn.Module) -> None:
+        super().__init__()
+        self.state: dict[int, str] = {}
+        for path, mod in root.named_modules():
+            for bindings in (mod._parameters, mod._buffers, vars(mod)):
+                for name, value in bindings.items():
+                    if isinstance(value, torch.Tensor):
+                        self.state[id(value)] = f"{path}.{name}" if path else name
 
     def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         if overload_effects(func).seeded:
             raise fx.proxy.TraceError(f"Cannot execute a concrete random operation during FX capture: {func}")
+        # Iterating buffers()/parameters() bypasses FX attribute proxies.
+        # Even a concrete *read* can freeze a value that changes next call.
+        for tensor in _iter_tensors((args, kwargs)):
+            if (name := self.state.get(id(tensor))) is not None:
+                raise fx.proxy.TraceError(f"Concrete access to {name} during FX capture: {func}")
         return func(*args, **(kwargs or {}))
 
 
@@ -444,7 +473,8 @@ class _BufferTracer(fx.Tracer):
         # Deserialization retraces generated Python, so apply the same policy there.
         cpu_state, py_state = torch.get_rng_state(), random.getstate()
         try:
-            with _RandomFactories(self), _RejectConcreteDraws():
+            effects = _ConcreteEffects(root)
+            with _RandomFactories(self, effects.state), effects:
                 graph = super().trace(root, concrete_args)
         finally:
             # Generator resets and Python random calls bypass tensor dispatch.
@@ -461,7 +491,7 @@ class _BufferTracer(fx.Tracer):
     def proxy(self, node: fx.Node) -> fx.Proxy:
         if node.op == "get_attr" and str(node.target) in self.buffer_shapes:
             return _BufferProxy(node, self, self.buffer_shapes[str(node.target)])
-        return super().proxy(node)
+        return _ValueProxy(node, self)
 
 
 def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModule:
