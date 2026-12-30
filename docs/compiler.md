@@ -163,6 +163,13 @@ through their module attributes, not by computing on concrete tensors
 obtained from registry iteration. Capture rejects these untraced tensor
 operations and direct assignments to tensor properties such as `.data`.
 
+A temporary tensor must not become a persistent buffer. The tracer records
+common factories such as `torch.zeros`, `torch.ones`, `torch.full`,
+`torch.arange` and `torch.tensor` as runtime allocations. If FX would instead
+create a private tensor slot not present on the model, capture fails:
+register persistent tensor state on the model explicitly. This also keeps
+live launchers from requesting trace-only state.
+
 The tracer records random factories such as
 `torch.rand(self.count.shape)` even with no symbolic operands: the draw and
 a subsequent buffer write must happen at runtime, including after FX

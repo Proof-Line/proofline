@@ -563,6 +563,47 @@ def test_live_fx_capture_does_not_drop_or_probe_custom_calls(kind: str) -> None:
     assert not calls
 
 
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+@pytest.mark.parametrize("factory", ["zeros", "ones", "full", "tensor", "arange"])
+def test_fresh_tensor_factories_are_not_persistent_state(semantics: str, factory: str) -> None:
+    class Work(nn.Module):
+        def forward(self, x):
+            if factory == "tensor":
+                tmp = torch.tensor([0.0])
+            elif factory == "arange":
+                tmp = torch.arange(1, dtype=torch.float32)
+            elif factory == "full":
+                tmp = torch.full((1,), 0.0)
+            elif factory == "ones":
+                tmp = torch.ones(1)
+            else:
+                tmp = torch.zeros(1)
+            tmp.add_(x)
+            return tmp
+
+    model = Work()
+    x = torch.ones(1)
+    graph, _ = optimize_fx_module(model, x, semantics=semantics)
+    first = graph(x)
+    second = graph(x)
+    assert first.data_ptr() != second.data_ptr()
+    assert first.item() == second.item() == model(x).item()
+    first.fill_(17)
+    assert graph(x).item() == model(x).item()
+
+
+def test_fx_rejects_implicit_tensor_attributes_not_owned_by_the_model() -> None:
+    external = torch.zeros(1)
+
+    class ClosedOver(nn.Module):
+        def forward(self, x):
+            return external.add_(x)
+
+    with pytest.raises(fx.proxy.TraceError, match="unbound tensor"):
+        optimize_fx_module(ClosedOver(), torch.ones(1))
+    assert not external.item()
+
+
 def test_read_only_bindings_allow_literal_tensors_and_runtime_writes() -> None:
     class Accumulate(_Rebind):
         def forward(self, x):

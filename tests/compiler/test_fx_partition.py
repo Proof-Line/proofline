@@ -100,6 +100,27 @@ def test_live_lowering_isolates_mutable_inputs_and_rng(verify: bool) -> None:
     assert report["cpu_semantic_parity"]["verified"] is (True if verify else None)
 
 
+@pytest.mark.parametrize("verify", [True, False])
+def test_live_lowering_does_not_bind_a_factory_to_a_nonexistent_state_slot(verify: bool) -> None:
+    class Accumulate(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            y = x + self.count
+            self.count.copy_(torch.ones(1))
+            return y
+
+    model = Accumulate()
+    x = torch.zeros(4, 8)
+    report = lower_fx_module_to_triton(model, x, "h100", dtype="fp32", verify_cpu=verify)
+    code = report["combined_code"]
+    assert "_tensor_constant" not in code and "torch.ones(" in code
+    assert report["cpu_semantic_parity"]["verified"] is (True if verify else None)
+    assert not model.count.item() and not x.any()
+
+
 def test_live_lowering_does_not_fall_back_to_the_original_on_copy_failure() -> None:
     class Uncopyable(nn.Module):
         def __init__(self):

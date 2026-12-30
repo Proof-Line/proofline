@@ -399,6 +399,12 @@ def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[None]:
                 if key in before and key in after and before[key] is after[key]:
                     continue
                 if mod is root and key not in before and key in constants:
+                    if isinstance(after[key], torch.Tensor):
+                        # This slot is trace-only. A write would persist across
+                        # calls, and a live launcher cannot look it up by path.
+                        raise fx.proxy.TraceError(
+                            f"FX capture found an unbound tensor ({key}); register it as a buffer"
+                        )
                     continue
                 raise fx.proxy.TraceError(f"Uncaptured attribute change during FX capture: {prefix}{key}")
     finally:
@@ -410,7 +416,7 @@ class _ValueProxy(fx.Proxy):
     def __setattr__(self, name: str, value: Any) -> None:
         # Assigning to e.g. weight.data modifies the proxy, not the tensor;
         # FX does not generate a runtime assignment.
-        if name in {"data", "grad", "_grad", "requires_grad"}:
+        if name in {"data", "grad", "_grad", "requires_grad", "_is_param", "_is_buffer"}:
             raise fx.proxy.TraceError(f"Cannot assign tensor.{name} during FX capture")
         super().__setattr__(name, value)
 
@@ -442,8 +448,14 @@ class _BufferProxy(_ValueProxy):
         return self.shape.numel()
 
 
-class _RandomFactories(TorchFunctionMode):
-    """Record even draws without any Proxy operands (e.g. rand(buffer.shape))."""
+_FACTORIES = _RANDOM_FUNCTIONS | {
+    torch.zeros, torch.ones, torch.full, torch.arange, torch.eye,
+    torch.linspace, torch.logspace, torch.tensor, torch.as_tensor,
+}
+
+
+class _TraceFactories(TorchFunctionMode):
+    """Fresh allocations and draws must run on each call, even with no Proxy operands."""
 
     def __init__(self, tracer: fx.Tracer, state: dict[int, str]) -> None:
         super().__init__()
@@ -456,7 +468,7 @@ class _RandomFactories(TorchFunctionMode):
             "__set__", "__delete__", "requires_grad_",
         }:
             raise fx.proxy.TraceError("Cannot change concrete tensor attributes during FX capture")
-        if func in _RANDOM_FUNCTIONS:
+        if func in _FACTORIES:
             if kw.get("generator") is not None:
                 raise fx.proxy.TraceError("Cannot capture a private random generator")
             return self.tracer.create_proxy("call_function", func, args, kw)
@@ -495,7 +507,7 @@ class _BufferTracer(fx.Tracer):
         cpu_state, py_state = torch.get_rng_state(), random.getstate()
         try:
             effects = _ConcreteEffects(root)
-            with _RandomFactories(self, effects.state), effects:
+            with _TraceFactories(self, effects.state), effects:
                 graph = super().trace(root, concrete_args)
         finally:
             # Generator resets and Python random calls bypass tensor dispatch.
