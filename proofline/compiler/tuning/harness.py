@@ -46,6 +46,19 @@ def emit_operator_bench_harness(
     return header + _worker(wu, it, l2_mb, rtol, atol)
 
 
+def upgrade_harness(state: Mapping[str, Any], identity: Mapping[str, Any]) -> str:
+    """Regenerate an old worker, retaining its literal defaults without executing it."""
+    options: dict[str, Any] = {}
+    for node in ast.parse(state.get("bench_harness_code", "")).body:
+        if isinstance(node, ast.FunctionDef) and node.name == "benchmark_candidate":
+            for arg, default in zip(node.args.kwonlyargs, node.args.kw_defaults, strict=True):
+                if arg.arg in ("rtol", "atol", "warmup", "iters", "l2_flush_mb") and isinstance(default, ast.Constant):
+                    options[arg.arg] = default.value
+    return emit_operator_bench_harness(
+        state["spec"], list(state["candidates"].values()), dtype=state["dtype"], identity=identity, **options
+    )
+
+
 @lru_cache(maxsize=32)
 def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     body = files("proofline.compiler.tuning").joinpath("worker.py").read_text(encoding="utf-8")

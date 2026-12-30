@@ -132,30 +132,68 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     cid: str = next(iter(session.state["candidates"]))
     session.record_trial(cid, session.state["model_floor_us"] * 2.0, parity_passed=True)
     state: dict[str, Any] = json.loads(path.read_text())
-    del state["tuning_policy"], state["session_id"]
+    del state["tuning_policy"], state["session_id"], state["evidence_version"], state["ledger_id"]
     del state["trials"][0]["trial_key"], state["trials"][0]["evidence_id"]
     path.write_text(json.dumps(state))
     with use_config(
         {"catalogs": {"tuning": {"default": {"factor_bounds": [0.2, 0.4]}}}}
     ):
         legacy: OperatorOptSession = OperatorOptSession.load(path)
-        keys: list[dict[str, Any]] = legacy.next_batch(16, explore_neighbors=False)
-    assert len(keys) == 1
-    resumed: OperatorOptSession = OperatorOptSession.load(path)
+        assert legacy.status()["n_unverified_trials"] == 1
+        assert legacy.status()["best_candidate_id"] is None
+        assert legacy.status()["calibration"]["ratios"] == []
+        assert legacy.export_dispatch_table()["fallback"] is None
+        with pytest.raises(ValueError, match="No parity-verified"):
+            legacy.export_winner(tmp_path / "unverified.py")
+        keys = legacy.next_batch(16, explore_neighbors=False)
+    assert len(keys) == 2
+    resumed = OperatorOptSession.load(path)
     assert keys == resumed.next_batch(16, explore_neighbors=False)
-    best_us: float = resumed.state["best_measured_us"]
-    result: dict[str, Any] = resumed.observe(
-        [
-            {
-                "trial_key": keys[0]["trial_key"],
-                "parity_passed": True,
-                "measured_us": best_us * 1.5,
-            }
-        ]
-    )
+    best_us = state["best_measured_us"]
+    result = resumed.observe([
+        {"trial_key": trial["trial_key"], "parity_passed": True, "measured_us": best_us * (1 + i * 0.5)}
+        for i, trial in enumerate(keys)
+    ])
     assert result["status"]["n_trials"] == 2
     assert result["status"]["best_measured_us"] == best_us
     assert max(result["status"]["calibration"]["factors"].values()) <= 0.4
+
+
+def test_replay_and_export_guard_the_measured_implementation(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    candidate = next(c for c in session.state["candidates"].values() if c.get("code"))
+    cid = candidate["candidate_id"]
+    trial = session.record_trial(cid, 80, parity_passed=True, instance_us={"test": 80})
+    assert trial["trial"]["evidence_kind"] == "worker_assertion"
+    original = path.read_text()
+    out = tmp_path / "winner.py"
+    OperatorOptSession.load(path).export_winner(out)
+    assert out.read_text() == candidate["code"]
+    for change in (
+        lambda s: s["candidates"][cid].update(code="# different"),
+        lambda s: s["trials"][0].update(parity_passed=False),
+        lambda s: s["trials"][0].update(measured_us=1),
+        lambda s: s["trials"][0].update(evidence_id="stale"),
+        lambda s: s.update(best_candidate_id="wrong"),
+        lambda s: s["pareto_frontier"]["per_instance"]["test"].update(candidate_id="wrong"),
+        lambda s: s["calibration"].update(scale_factor=0.1),
+    ):
+        state = json.loads(original)
+        change(state)
+        path.write_text(json.dumps(state))
+        with pytest.raises(ValueError, match="ledger"):
+            OperatorOptSession.load(path)
+        change(session.state)
+        with pytest.raises(ValueError, match="ledger"):
+            session.export_winner(out)
+        with pytest.raises(ValueError, match="ledger"):
+            session.export_dispatch_table()
+        with pytest.raises(ValueError, match="ledger"):
+            session.next_batch(1)
+        assert out.read_text() == candidate["code"]
+        path.write_text(original)
+        session = OperatorOptSession.load(path)
 
 
 def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> None:

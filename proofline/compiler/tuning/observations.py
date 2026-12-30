@@ -215,22 +215,19 @@ class Measurement:
             evidence[name] = field
         return cls(key, measured, passed, diff, evidence, inst, ci_half_width, heldout, details)
 
+    @property
+    def kind(self) -> str:
+        if "bench_report" in self.evidence:
+            return "paired_report"
+        if "parity_checks" in self.details:
+            return "worker_checks"
+        return "worker_assertion"
+
     def identity(self) -> str:
-        if self.details:
-            return _digest((self.parity_passed, self.max_abs_diff, self.evidence, self.instance_us,
-                            self.ci_half_width_us, self.heldout_us, self.details))
-        if not self.instance_us and self.ci_half_width_us == 0.0 and not self.heldout_us:
-            return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
-        return _digest(
-            (
-                self.parity_passed,
-                self.max_abs_diff,
-                self.evidence,
-                sorted(self.instance_us.items()),
-                self.ci_half_width_us,
-                sorted(self.heldout_us.items()),
-            )
-        )
+        return _digest((
+            key_fields(self.key), self.measured_us, self.parity_passed, self.max_abs_diff,
+            self.evidence, self.instance_us, self.ci_half_width_us, self.heldout_us, self.details,
+        ))
 
 
 class _Catalog:
@@ -320,11 +317,11 @@ class Snapshot(_Catalog):
         ]
         observations: list[tuning.Observation] = [
             tuning.Observation(
-                _key(row) if "trial_key" in row else self.keys[row["candidate_id"]],
+                _key(row),
                 float(row["measured_us"]),
-                row["parity_passed"],
-                bool(row.get("ptx_blocked", False)),
-                row.get("evidence_id", ""),
+                strict_bool(row["parity_passed"], "parity_passed"),
+                strict_bool(row["ptx_blocked"], "ptx_blocked"),
+                row["evidence_id"],
                 sorted(
                     (str(k), float(v))
                     for k, v in (row.get("instance_us") or {}).items()

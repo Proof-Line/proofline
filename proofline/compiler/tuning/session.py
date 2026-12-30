@@ -30,6 +30,7 @@ from proofline.compiler.tuning.observations import (
     Measurement,
     Pending,
     Snapshot,
+    _digest,
     calibration_report,
     frontier_report,
     key_fields,
@@ -101,6 +102,85 @@ def _trial_environment(state: Mapping[str, Any]) -> Iterator[TuningQuery]:
             yield TuningQuery.project(state["spec"], target, state["dtype"], attribution=identity(state))
 
 
+def _empty_progress() -> dict[str, Any]:
+    return {
+        "round": 0,
+        "rounds_without_improvement": 0,
+        "trials": [],
+        "best_candidate_id": None,
+        "best_measured_us": None,
+        "best_efficiency": 0.0,
+        "stop_status": "CONTINUE",
+        "calibration": {
+            "model_type": "uncalibrated",
+            "ratios": [],
+            "scale_factor": 1.0,
+            "factors": {k: 1.0 for k in ("a_compute", "a_memory", "a_l2", "a_launch")},
+            "loo_mape_pct": None,
+            "loo_mape_4factor_pct": None,
+            "loo_mape_scalar_pct": None,
+        },
+        "pareto_frontier": {
+            "per_instance": {}, "pareto_ids": [], "noisy_ids": [], "merge_pairs": [],
+        },
+    }
+
+
+def _decisions(session: tuning.TuningSession) -> dict[str, Any]:
+    p = session.progress
+    return {
+        "round": p.round,
+        "rounds_without_improvement": p.stagnant,
+        "best_candidate_id": p.winner,
+        "best_measured_us": p.best_us,
+        "best_efficiency": p.efficiency,
+        "stop_status": p.stop.name,
+        "calibration": calibration_report(session.calibration()),
+        "pareto_frontier": frontier_report(session.frontier(), session.merge_pairs()),
+    }
+
+
+def _ledger_id(state: Mapping[str, Any]) -> str:
+    # This detects accidental edits and stale derived caches, not a forged file.
+    # Pending proposals can be extended without rewriting measurement history.
+    return _digest((
+        {k: state.get(k) for k in (
+            "session_id", "spec", "trial_spec", "dtype", "gpu", "gpu_dict", "constraint_ir",
+            "tuning_policy", "max_rel_noise", "model_floor_us", "target_efficiency",
+            "max_rounds", "patience", "eval_shapes", "heldout_shapes", *_empty_progress(),
+        )},
+        identity(state),
+        {cid: row for cid, row in state["candidates"].items() if row.get("status") != "pending"},
+    ))
+
+
+def _check_ledger(state: Mapping[str, Any]) -> None:
+    if state.get("evidence_version") != 2:
+        raise ValueError("Unsupported AutoOpt evidence version")
+    if not state["trials"]:
+        if any(state.get(k) != v for k, v in _empty_progress().items()) or "ledger_id" in state:
+            raise ValueError("AutoOpt decisions without a measurement ledger")
+    elif state.get("ledger_id") != _ledger_id(state):
+        raise ValueError("Stale AutoOpt measurement ledger or changed implementation")
+
+
+def _upgrade_legacy(state: dict[str, Any]) -> None:
+    """Old positive rows may have come from implicit parity; require remeasurement."""
+    from proofline.compiler.tuning.harness import upgrade_harness
+
+    if state["trials"]:
+        state.setdefault("unverified_trials", []).extend(state["trials"])
+        for row in state["candidates"].values():
+            for field in ("measured_us", "parity_passed", "instance_us", "heldout_us", "noisy_skip"):
+                row.pop(field, None)
+            row["status"] = "pending"
+        # Do not replay a response from the pre-quarantine campaign.
+        state.pop("session_id", None)
+    state.pop("ledger_id", None)
+    state.update(_empty_progress(), evidence_version=2)
+    state["bench_harness_code"] = upgrade_harness(state, identity(state))
+
+
 class OperatorOptSession:
     """JSON-persisted autonomous operator optimization session with online residual calibration & stopping oracle."""
 
@@ -163,43 +243,18 @@ class OperatorOptSession:
             "target_efficiency": float(target_efficiency),
             "max_rounds": _strict_int(max_rounds, "max_rounds", min_val=1, max_val=200),
             "patience": _strict_int(patience, "patience", min_val=1, max_val=50),
-            "round": 0,
-            "rounds_without_improvement": 0,
-            "calibration": {
-                "model_type": "uncalibrated",
-                "ratios": [],
-                "scale_factor": 1.0,
-                "factors": {
-                    "a_compute": 1.0,
-                    "a_memory": 1.0,
-                    "a_l2": 1.0,
-                    "a_launch": 1.0,
-                },
-                "loo_mape_pct": None,
-                "loo_mape_4factor_pct": None,
-                "loo_mape_scalar_pct": None,
-            },
+            "evidence_version": 2,
+            **_empty_progress(),
             "accuracy_pareto_summary": plan["accuracy_pareto_summary"],
             "candidates": {
                 c["candidate_id"]: {**c, "status": "pending"} for c in plan["surviving_candidates"]
             },
             "seen_signatures": [c["config_signature"] for c in plan["surviving_candidates"]],
             "pruned_initial": plan["pruned_candidates"],
-            "trials": [],
-            "best_candidate_id": None,
-            "best_measured_us": None,
-            "best_efficiency": 0.0,
-            "stop_status": "CONTINUE",
             "max_rel_noise": float(max_rel_noise),
             "use_merge": bool(use_merge),
             "eval_shapes": [dict(s) for s in eval_shapes] if eval_shapes else [],
             "heldout_shapes": [dict(s) for s in heldout_shapes] if heldout_shapes else [],
-            "pareto_frontier": {
-                "per_instance": {},
-                "pareto_ids": [],
-                "noisy_ids": [],
-                "merge_pairs": [],
-            },
             "bench_harness_code": plan["bench_harness_code"],
             **({"unplaced_backends": plan["unplaced_backends"]} if plan.get("unplaced_backends") else {}),
         }
@@ -232,9 +287,18 @@ class OperatorOptSession:
         if "semantic_ir" in data or "semantic_revision" in data:
             with _trial_environment(data) as query:
                 validate_replay(data, query.target)
+        if "evidence_version" not in data:
+            _upgrade_legacy(data)
+        _check_ledger(data)
+        if data["trials"]:
+            with _trial_environment(data):
+                replay = _decisions(Snapshot(data).session)
+            if any(data.get(k) != v for k, v in replay.items()):
+                raise ValueError("AutoOpt decisions disagree with the measurement ledger")
         return cls(p, data)
 
     def _commit(self, state: dict[str, Any]) -> None:
+        _check_ledger(state)
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp: Path = self.state_path.with_suffix(self.state_path.suffix + ".tmp")
         try:
@@ -253,6 +317,7 @@ class OperatorOptSession:
     def _checkpoint(self) -> dict[str, Any]:
         # Pin the search ladders and calibration solver for a legacy session
         # on its first new proposal. Leave older snapshots readable as-is.
+        _check_ledger(self.state)
         state: dict[str, Any] = dict(self.state)
         if "session_id" not in state:
             state["session_id"] = uuid.uuid4().hex
@@ -508,19 +573,8 @@ class OperatorOptSession:
                         decision,
                         mutations[sample.key.candidate_id].report,
                     )
-            progress: tuning.Progress = snapshot.session.progress
-            state.update(
-                round=progress.round,
-                rounds_without_improvement=progress.stagnant,
-                best_candidate_id=progress.winner,
-                best_measured_us=progress.best_us,
-                best_efficiency=progress.efficiency,
-                stop_status=progress.stop.name,
-                calibration=calibration_report(snapshot.session.calibration()),
-                pareto_frontier=frontier_report(
-                    snapshot.session.frontier(), snapshot.session.merge_pairs()
-                ),
-            )
+            state.update(_decisions(snapshot.session))
+            state["ledger_id"] = _ledger_id(state)
             self._commit(state)
         return {
             "kind": "operator_autoopt_batch_result",
@@ -572,6 +626,7 @@ class OperatorOptSession:
             "candidate_id": cid,
             "trial_key": key_fields(row.key),
             "evidence_id": item.evidence_id,
+            "evidence_kind": row.kind,
             "predicted_wall_us": float(cand["predicted_wall_us"]),
             "measured_us": row.measured_us,
             "parity_passed": item.parity_passed,
@@ -642,6 +697,7 @@ class OperatorOptSession:
         trial_entry["spawned_candidate_id"] = spawned_id
 
     def status(self) -> dict[str, Any]:
+        _check_ledger(self.state)
         best_id: str | None = self.state.get("best_candidate_id")
         best_cand: dict[str, Any] | None = self.state["candidates"].get(best_id) if best_id else None
         external: list[str] = [
@@ -680,6 +736,7 @@ class OperatorOptSession:
                 1 for c in self.state["candidates"].values() if c.get("status") == "pending"
             ),
             "n_trials": len(self.state["trials"]),
+            "n_unverified_trials": len(self.state.get("unverified_trials", [])),
             "accuracy_pareto_summary": self.state.get("accuracy_pareto_summary"),
             "winning_config": best_cand.get("config") if best_cand else None,
             "winning_code_available": bool(best_cand and best_cand.get("code")),
@@ -691,6 +748,7 @@ class OperatorOptSession:
         self, *, min_specialization_gain: float = 0.02
     ) -> dict[str, Any]:
         """Export per-instance Pareto routes, specializing only when gain clears noise & margin."""
+        _check_ledger(self.state)
         frontier: Mapping[str, Any] = self.state.get("pareto_frontier") or {}
         per_inst: Mapping[str, Any] = frontier.get("per_instance") or {}
         cands: Mapping[str, Any] = self.state.get("candidates") or {}
@@ -769,6 +827,7 @@ class OperatorOptSession:
         }
 
     def export_winner(self, out_path: str | Path) -> dict[str, Any]:
+        _check_ledger(self.state)
         best_id: str | None = self.state.get("best_candidate_id")
         if not best_id:
             raise ValueError("No parity-verified winning candidate has been promoted yet")

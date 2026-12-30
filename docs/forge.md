@@ -564,6 +564,14 @@ if observations:
     print(result["accepted"], result["status"]["stop_status"])
 ```
 
+The ledger distinguishes `worker_assertion`, `worker_checks` and `paired_report`.
+Resuming an older session with implicit parity archives its prior observations
+as `unverified_trials` and requeues the candidates. The old winner, calibration
+and dispatch decisions are not carried forward. Re-export the worker and
+remeasure. Loading a current ledger replays the native decisions; proposal
+and export also check for changes to measured code or evidence. Fingerprints
+detect drift, not deliberate forgery. Use trusted workers and state files.
+
 Use one coordinator per state file and fan out its batch to workers.
 Proposals are repeatable reads rather than exclusive reservations. Commit
 observations in the intended order: promotion, patience and mutation IDs

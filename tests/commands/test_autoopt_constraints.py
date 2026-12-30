@@ -426,7 +426,10 @@ def test_dual_ir_plan_mutate_and_resume(tmp_path: Path, snapshot: Record) -> Non
         == 0
     )
     session.state["spec"]["n"] += 1
-    session.save()
+    with pytest.raises(ValueError, match="ledger"):
+        session.save()
+    # A mismatched image written by an external process must also fail on load.
+    (tmp_path / "run.json").write_text(json.dumps(session.state))
     with pytest.raises(ValueError, match="region"):
         OperatorOptSession.load(tmp_path / "run.json")
 
