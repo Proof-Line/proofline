@@ -22,29 +22,12 @@ from proofline.commands.verbs.arguments import (
     _parse_cli_pos_int,
     _parse_kv_dims,
 )
+from proofline.commands.verbs.arguments import _parse_cli_object as _object
 from proofline.config import effective_settings
-from proofline.host.documents import read_json
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
     from proofline.host.ir import SemanticInput
-
-
-def _object(value: str) -> dict[str, Any]:
-    """Consume a trial's config or a JSON report, inline or as a local artifact."""
-    data: object
-    try:
-        if value == "-":
-            data = json.load(sys.stdin)
-        elif value.lstrip().startswith(("{", "[")):
-            data = json.loads(value)
-        else:
-            data = read_json(Path(value))
-    except (OSError, ValueError) as exc:
-        raise argparse.ArgumentTypeError(str(exc)) from exc
-    if not isinstance(data, dict):
-        raise argparse.ArgumentTypeError("expected a JSON object")
-    return data
 
 
 def _parse_args(argv: list[str]) -> argparse.Namespace:

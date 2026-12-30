@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
+import sys
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from proofline.host.documents import read_json
 
 if TYPE_CHECKING:
     from torch import Tensor
+
+
+def _parse_cli_object(value: str) -> dict[str, Any]:
+    """Consume an inline JSON object, local file or stdin (-)."""
+    data: object
+    try:
+        if value == "-":
+            data = json.load(sys.stdin)
+        elif value.lstrip().startswith(("{", "[")):
+            data = json.loads(value)
+        else:
+            data = read_json(Path(value))
+    except (OSError, ValueError) as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if not isinstance(data, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+    return data
 
 
 def _parse_cli_backend_arg(val: str | None) -> str | None:

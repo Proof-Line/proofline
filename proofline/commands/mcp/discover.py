@@ -92,6 +92,58 @@ def _branch(
     )
 
 
+def _protocol_branch() -> dict[str, Any]:
+    from proofline.discovery import protocol
+
+    operands = {
+        "choices": {
+            "type": "object",
+            "description": "Destination labels to exact rational masses summing to one.",
+            "minProperties": 1,
+            "maxProperties": protocol._MAX_CHOICES,
+            "additionalProperties": {"anyOf": [_i(0, 1), _s(pattern=protocol._MASS)]},
+        },
+        "field": _s(enum=[*protocol._COUNTS, *protocol._SYMBOLS]),
+        "equals": {"anyOf": [_i(0, protocol._MAX_HORIZON), _ns(), {"type": "null"}]},
+        "count": _i(1, protocol._MAX_HORIZON),
+    }
+    instructions = [
+        {
+            "type": "object",
+            "required": ["op", *sorted(keys)],
+            "properties": {"op": {"const": op}, **{k: operands.get(k, _ns()) for k in sorted(keys)}},
+            "additionalProperties": False,
+        }
+        for op, keys in protocol._FIELDS.items()
+    ]
+    program = {
+        "type": "object",
+        "required": ["entry", "blocks"],
+        "properties": {
+            "entry": _ns(),
+            "blocks": {
+                "type": "object",
+                "minProperties": 1,
+                "maxProperties": protocol._MAX_BLOCKS,
+                "additionalProperties": {"oneOf": instructions},
+            },
+        },
+        "additionalProperties": False,
+    }
+    return _act_branch(
+        "protocol",
+        {
+            "candidate": program,
+            "reference": program,
+            "horizon": _i(0, protocol._MAX_HORIZON),
+            "max_steps": _i(1, protocol._MAX_STEPS, default=protocol._DEFAULT_STEPS),
+            "max_transitions": _i(1, protocol._MAX_TRANSITIONS, default=protocol._DEFAULT_TRANSITIONS),
+            "include_laws": _b(default=False),
+        },
+        req=["candidate", "reference", "horizon"],
+    )
+
+
 def description() -> dict[str, Any]:
     from proofline.discovery.monoid_policy import POLICIES, MonoidPolicy
     from proofline.discovery.policies import (
@@ -149,6 +201,7 @@ def description() -> dict[str, Any]:
     return {
         "description": (
             "Supply ir and optional region instead of literal inputs for egraph, expr, einsum, monoid or semiring. "
+            "For protocol, compare finite stochastic programs (entry and blocks) and check prefix transactions; no GPU. "
             "Theoretical algorithmic discovery & multi-level I/O bounds engine: "
             "discover online reduction laws from indexed expressions and optionally emit Triton ('monoid'), "
             "run Tensor E-Graph equality saturation with GPU cost + FP16/BF16 numerical stability gate ('egraph'), "
@@ -160,8 +213,9 @@ def description() -> dict[str, Any]:
             "type": "object",
             "required": ["action"],
             **EXCLUSIVE_TARGET,
-            "properties": {"action": _s(enum=list(_ACTIONS))},
+            "properties": {"action": _s(enum=[*_ACTIONS, "protocol"])},
             "allOf": [
+                _protocol_branch(),
                 _branch(
                     "monoid",
                     properties | {"verify_z3": _b(default=flags.verify_z3)},
@@ -412,6 +466,10 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.host.ir import physical
 
     action: str = _req_nonempty_str(args, "action")
+    if action == "protocol":
+        from proofline.discovery.protocol import verify_request
+
+        return verify_request({k: v for k, v in args.items() if k != "action"})
     target: str | ConstraintIR = selector(args, effective_settings("discover")["gpu"])
     subject: SemanticInput | None = read(args, "ir")
     if subject is not None:
