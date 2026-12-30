@@ -79,6 +79,29 @@ def test_seeded_and_tail_checks_are_isolated_from_timed_case(bench):
     assert not constant["parity_passed"]
 
 
+@pytest.mark.parametrize("source", ["python", "torch"])
+@pytest.mark.parametrize("role", ["reference", "candidate"])
+def test_pure_worker_rejects_hidden_rng_effects_on_timed_calls(bench, source, role):
+    calls = 0
+
+    def dirty(x):
+        nonlocal calls
+        calls += 1
+        if calls == 5:  # after both seeds, warmup and one timed pair
+            if source == "python":
+                random.random()
+            else:
+                torch.rand(1)
+        return x.sin()
+
+    ref, cand = (dirty, torch.sin) if role == "reference" else (torch.sin, dirty)
+    py_rng, torch_rng = random.getstate(), torch.get_rng_state()
+    row = bench(ref, cand, (torch.ones(3),))
+    assert not row["parity_passed"] and "RNG" in row["failure"]
+    assert not row["speedup_valid"] and row["measured_us"] is None
+    assert random.getstate() == py_rng and torch.equal(torch.get_rng_state(), torch_rng)
+
+
 def test_view_aliases_module_state_and_precision(bench):
     x = torch.arange(12, dtype=torch.float64)
 

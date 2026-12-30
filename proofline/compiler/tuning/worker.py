@@ -68,6 +68,10 @@ def _call(fn, inputs, device, timed, flush):
         raise TypeError("only flat tensor and immutable scalar arguments are supported")
     before = _snapshot(operands + _state(fn))
     modes = _modes(fn)
+    # The outer fork restores the caller, but a draw inside this call would
+    # still perturb the next operator and would not be a pure replacement.
+    py_rng, cpu_rng = random.getstate(), torch.get_rng_state()
+    gpu_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     if flush is not None:
         flush.zero_()
     if timed and device.type == "cuda":
@@ -82,6 +86,12 @@ def _call(fn, inputs, device, timed, flush):
         t0 = time.perf_counter_ns()
         out = fn(*args)
         elapsed = (time.perf_counter_ns() - t0) / 1000.0
+    if (
+        random.getstate() != py_rng
+        or not torch.equal(cpu_rng, torch.get_rng_state())
+        or (gpu_rng is not None and not torch.equal(gpu_rng, torch.cuda.get_rng_state(device)))
+    ):
+        raise ValueError("operator mutated default RNG state")
     if (
         not torch.is_tensor(out)
         or out.device != device
