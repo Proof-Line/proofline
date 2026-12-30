@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import random
+from collections import deque
 from io import BytesIO
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -382,6 +384,141 @@ def test_buffer_shape_branch_keeps_per_call_updates(semantics: str) -> None:
     restored = torch.load(saved, weights_only=False)
     assert restored.count.item() == 2
     assert [restored(x).item() for _ in range(2)] == [3, 4]
+
+
+class _DictCounter(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.state = {"count": 0}
+
+    def forward(self, x):
+        y = x + self.state["count"]
+        self.state["count"] += 1
+        return y
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_fx_rejects_mutations_inside_module_state(semantics: str) -> None:
+    eager = _DictCounter()
+    x = torch.zeros(1)
+    assert [eager(x).item() for _ in range(3)] == [0, 1, 2]
+    model = _DictCounter()
+    state = model.state
+    with pytest.raises(fx.proxy.TraceError, match="FX capture.*state"):
+        optimize_fx_module(model, x, semantics=semantics)
+    assert model.state is state and state == {"count": 0}
+
+
+@pytest.mark.parametrize("verify", [True, False])
+def test_container_capture_guard_precedes_numeric_witnesses(verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import (
+        detect_recurrence_semiring_in_module,
+        discover_fx_rewrites,
+    )
+
+    x = torch.zeros(4, 8)
+    model = _DictCounter()
+    with pytest.raises(fx.proxy.TraceError, match="state"):
+        discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+    with pytest.raises(fx.proxy.TraceError, match="state"):
+        detect_recurrence_semiring_in_module(model, x, "h100")
+    with pytest.raises(ValueError, match="state"):
+        lower_fx_module_to_triton(model, x, "h100", verify_cpu=verify)
+    assert model.state == {"count": 0} and not x.any()
+
+
+@pytest.mark.parametrize("kind", ["list", "set", "deque", "box", "slot", "tensor", "new", "reorder"])
+def test_nested_module_state_is_not_trace_time_scratch(kind: str) -> None:
+    class Slot:
+        __slots__ = ("n",)
+
+        def __init__(self):
+            self.n = 0
+
+    class Child(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.state = {"a": [0], "b": set(), "c": deque([0]), "d": SimpleNamespace(n=0),
+                          "e": Slot(), "f": torch.zeros(1)}
+            self.alias = ([self.state],)
+            self.alias[0].append(self.alias)
+
+        def forward(self, x):
+            d = self.alias[0][1][0][0]
+            if kind == "list":
+                d["a"][0] += 1
+            elif kind == "set":
+                d["b"].add(1)
+            elif kind == "deque":
+                d["c"].append(1)
+            elif kind == "box":
+                d["d"].n += 1
+            elif kind == "slot":
+                d["e"].n += 1
+            elif kind == "tensor":
+                d["f"].add_(1)
+            elif kind == "new":
+                d["g"] = x
+            elif kind == "reorder":
+                d["a"] = d.pop("a")
+            return x
+
+    child = Child()
+    with pytest.raises(fx.proxy.TraceError, match="FX capture"):
+        optimize_fx_module(nn.Sequential(child), torch.zeros(1))
+    d = child.state
+    assert list(d) == list("abcdef") and d["a"] == [0] and not d["b"] and list(d["c"]) == [0]
+    assert d["d"].n == d["e"].n == d["f"].item() == 0
+
+
+@pytest.mark.parametrize("shared", ["list", "object", "tensor"])
+def test_module_snapshot_declines_nested_source_aliases(shared: str) -> None:
+    class Shared(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.state = {"list": [0], "object": SimpleNamespace(n=0), "tensor": torch.zeros(1)}
+
+        def __deepcopy__(self, memo):
+            other = type(self)()
+            value = self.state[shared]
+            other.state[shared] = value.detach() if shared == "tensor" else value
+            return other
+
+        def forward(self, x):
+            self.state["list"][0] += 1
+            self.state["object"].n += 1
+            self.state["tensor"].add_(1)
+            return x
+
+    model = Shared()
+    with pytest.raises(fx.proxy.TraceError, match="snapshot"):
+        optimize_fx_module(model, torch.zeros(1))
+    assert model.state["list"] == [0] and model.state["object"].n == model.state["tensor"].item() == 0
+
+
+def test_read_only_nested_config_is_safe_without_invoking_object_equality() -> None:
+    class Options:
+        def __eq__(self, other):
+            raise AssertionError("do not compare arbitrary user state")
+
+        @property
+        def hidden(self):
+            raise AssertionError("do not invoke properties")
+
+    class Read(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = ([2, Options()],)
+            self.config[0].append(self.config)
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            self.count.add_(self.config[0][2][0][0])
+            return x + self.count
+
+    graph, _ = optimize_fx_module(Read(), torch.zeros(1))
+    assert [graph(torch.zeros(1)).item() for _ in range(3)] == [2, 4, 6]
 
 
 class _Rebind(nn.Module):

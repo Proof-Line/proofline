@@ -18,7 +18,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
-from proofline._tensor_snapshot import _copy_module, _copy_operands, _state_tensors
+from proofline._tensor_snapshot import _copy_module, _copy_operands, _ModuleState
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
@@ -345,41 +345,32 @@ class _CaptureRegistry(dict):
 
 
 @contextmanager
-def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[None]:
-    # FX intercepts module reads, not assignments. Protect only the private
-    # snapshot; checking state_dict afterwards misses non-persistent buffers,
-    # None slots, equal-value replacements and writes which were undone.
-    registries = ("_buffers", "_parameters", "_modules")
+def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[_ModuleState]:
+    # Intercept even temporary registered rebindings; separately check
+    # persistent changes anywhere inside the snapshot's Python state.
     saved = []
-    expected = []
     try:
         for path, mod in root.named_modules():
-            prefix = f"{path}." if path else ""
             attrs = vars(mod)
-            for key in registries:
+            for key in ("_buffers", "_parameters", "_modules"):
                 saved.append((attrs, key, attrs[key]))
-                attrs[key] = _CaptureRegistry(attrs[key], prefix)
-            expected.append((mod, prefix, attrs.copy()))
-        yield
-        # FX itself interns literal tensors as new attributes of the root.
-        constants = set(tracer.tensor_attrs.values())
-        for mod, prefix, before in expected:
-            after = vars(mod)
-            for key in before.keys() | after.keys():
-                if key in before and key in after and before[key] is after[key]:
-                    continue
-                if mod is root and key not in before and key in constants:
-                    if isinstance(after[key], torch.Tensor):
-                        # This slot is trace-only. A write would persist across
-                        # calls, and a live launcher cannot look it up by path.
-                        raise fx.proxy.TraceError(
-                            f"FX capture found an unbound tensor ({key}); register it as a buffer"
-                        )
-                    continue
-                raise fx.proxy.TraceError(f"Uncaptured attribute change during FX capture: {prefix}{key}")
+                attrs[key] = _CaptureRegistry(attrs[key], f"{path}." if path else "")
+        original = set(vars(root))
+        state = _ModuleState(root)
+        yield state
+        # Only FX's new non-tensor literal slots are permitted. A private
+        # tensor slot could persist across calls and is absent on live models.
+        added = (vars(root).keys() - original).intersection(tracer.tensor_attrs.values())
+        for key in added:
+            if isinstance(vars(root)[key], torch.Tensor):
+                raise fx.proxy.TraceError(
+                    f"FX capture found an unbound tensor ({key}); register it as a buffer"
+                )
+        if (path := state.changed(ignore_root=added)) is not None:
+            raise fx.proxy.TraceError(f"Uncaptured attribute change during FX capture: {path}")
     finally:
-        for attrs, key, original in saved:
-            attrs[key] = original
+        for attrs, key, original_table in saved:
+            attrs[key] = original_table
 
 
 class _ValueProxy(fx.Proxy):
@@ -448,9 +439,9 @@ class _TraceFactories(TorchFunctionMode):
 class _ConcreteEffects(TorchDispatchMode):
     """Dispatched kernels would run just once, before the first invocation."""
 
-    def __init__(self, root: nn.Module) -> None:
+    def __init__(self, state: _ModuleState) -> None:
         super().__init__()
-        self.state = {id(tensor): name for name, tensor in _state_tensors(root)}
+        self.state = {token: name for token, (name, _) in state.tensors.items()}
 
     def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         if overload_effects(func).seeded:
@@ -476,9 +467,10 @@ class _BufferTracer(fx.Tracer):
         # Deserialization retraces generated Python, so apply the same policy there.
         cpu_state, py_state = torch.get_rng_state(), random.getstate()
         try:
-            effects = _ConcreteEffects(root)
-            with _TraceFactories(self, effects.state), effects:
-                graph = super().trace(root, concrete_args)
+            with _fixed_bindings(root, self) as state:
+                effects = _ConcreteEffects(state)
+                with _TraceFactories(self, effects.state), effects:
+                    graph = super().trace(root, concrete_args)
         finally:
             # Generator resets and Python random calls bypass tensor dispatch.
             cpu_changed = not torch.equal(cpu_state, torch.get_rng_state())
@@ -560,8 +552,7 @@ def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModul
     tracer.buffer_shapes = {k: t.shape for k, t in snapshot.named_buffers()}
     # Never retry with concrete buffers: that would execute mutations once
     # during tracing and silently omit them from all future invocations.
-    with _fixed_bindings(snapshot, tracer):
-        graph = tracer.trace(snapshot)
+    graph = tracer.trace(snapshot)
     gm = fx.GraphModule(snapshot, graph)
     _check_specialized_shapes(gm, tracer.specialized)
     return gm

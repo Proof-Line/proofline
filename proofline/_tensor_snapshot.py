@@ -5,6 +5,7 @@ import copy
 import functools
 import types
 from collections.abc import Iterable, Iterator
+from enum import Enum
 from typing import Any, TypeVar
 
 import torch
@@ -159,21 +160,80 @@ def _storage_key(tensor: torch.Tensor) -> Any:
         return id(tensor)
 
 
+_SEQUENCES = (list, tuple, set, frozenset, collections.deque)
+_CONTAINERS = (dict, *_SEQUENCES, bytearray, collections.OrderedDict)
+_STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace)
+
+
+def _members(obj: Any) -> Iterator[tuple[str, Any]]:
+    """Ordered edges, including keys. Never ask user objects for equality or repr."""
+    if isinstance(obj, dict):
+        for key, value in _static_dict_items(obj):
+            yield "<key>", key
+            yield key if type(key) is str else "<value>", value
+    elif isinstance(obj, _SEQUENCES):
+        for idx, value in enumerate(_static_seq_iter(obj)):
+            yield str(idx), value
+    elif isinstance(obj, bytearray):
+        for byte in bytearray.__iter__(obj):
+            yield str(byte), None
+    if type(obj) not in _CONTAINERS:
+        for key, value in _iter_instance_attr_items(obj):
+            yield key if type(key) is str else "<attr>", value
+
+
+class _ModuleState:
+    """Retain immediate references at every reachable ordinary state object.
+
+    An outer dict can be unchanged while its child list changes. Visiting each
+    owner once handles both cycles and shared children. Retaining the references
+    also prevents object id reuse from hiding a replacement.
+    """
+
+    def __init__(self, root: nn.Module) -> None:
+        self.tensors: dict[int, tuple[str, torch.Tensor]] = {}
+        self.owners: set[Any] = set()
+        self.bindings: list[tuple[str, Any, tuple[tuple[str, Any], ...]]] = []
+        seen: set[int] = set()
+        todo: list[tuple[str, Any]] = [("", root)]
+        while todo:
+            path, obj = todo.pop()
+            if id(obj) in seen:
+                continue
+            seen.add(id(obj))
+            if isinstance(obj, torch.Tensor):
+                self.tensors[id(obj)] = path, obj
+                self.owners.add(_storage_key(obj))
+                continue
+            # Don't follow code, classes or FX's IR back into the interpreter.
+            if isinstance(obj, (type, Enum, torch.fx.Graph)):
+                continue
+            if not isinstance(obj, _STATE_TYPES) and not _has_inspectable_python_state(obj):
+                continue
+            members = tuple(_members(obj))
+            if type(obj) not in (tuple, frozenset, torch.Size):
+                self.owners.add(id(obj))
+                attrs = _static_instance_dict(obj)
+                if attrs is not None:
+                    self.owners.add(id(attrs))
+                self.bindings.append((path, obj, members))
+            todo.extend((f"{path}.{key}" if path else key, value) for key, value in members)
+
+    def changed(self, *, ignore_root: set[str] | None = None) -> str | None:
+        for path, obj, before in self.bindings:
+            after = tuple(_members(obj))
+            if not path and ignore_root:
+                after = tuple(pair for pair in after if pair[0] not in ignore_root)
+            for (name, old), (key, new) in zip(before, after, strict=False):
+                if name != key or old is not new:
+                    return f"{path}.{name}" if path else name
+            if len(before) != len(after):
+                return path or "<module>"
+        return None
+
+
 def _state_tensors(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
-    for path, mod in model.named_modules():
-        for bindings in (mod._parameters, mod._buffers, vars(mod)):
-            for name, value in bindings.items():
-                if isinstance(value, torch.Tensor):
-                    yield f"{path}.{name}" if path else name, value
-
-
-def _state_owners(model: nn.Module) -> set[Any]:
-    owners: set[Any] = set()
-    for mod in model.modules():
-        owners.update(map(id, (mod, vars(mod), mod._parameters, mod._buffers, mod._modules)))
-    for _, tensor in _state_tensors(model):
-        owners.add(_storage_key(tensor))
-    return owners
+    yield from _ModuleState(model).tensors.values()
 
 
 def _parameter_memo(tensors: Iterable[Any]) -> dict[int, Any]:
@@ -188,10 +248,11 @@ def _parameter_memo(tensors: Iterable[Any]) -> dict[int, Any]:
 
 
 def _copy_module(model: _Module, *, error: type[Exception] = ValueError) -> _Module:
-    snapshot = copy.deepcopy(model, _parameter_memo(model.parameters()))
-    # A custom __deepcopy__ can share a child, registry or detached view.
+    source = _ModuleState(model)
+    snapshot = copy.deepcopy(model, _parameter_memo(value for _, value in source.tensors.values()))
+    # Even a new top-level object may retain a child, container or tensor view.
     # Check before changing modes or making the first call.
-    if not _state_owners(model).isdisjoint(_state_owners(snapshot)):
+    if not source.owners.isdisjoint(_ModuleState(snapshot).owners):
         raise error("Module snapshot shares module or tensor state with its source")
     return snapshot
 

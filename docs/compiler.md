@@ -143,7 +143,7 @@ shape-specific evaluation snapshot. Its shape probe uses independent inputs,
 parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
 storage relationships within a snapshot. If a custom copy retains a source
-module, a registration table or shared dense state storage, capture fails
+module, a registration table, nested mutable state or dense tensor storage, capture fails
 before switching modes or running the probe. Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call
 wrappers: tracing the class forward can skip hooks, while shape propagation
@@ -162,8 +162,12 @@ can be represented as runtime operations. Replacing the binding
 (`self.count = value`) is different: it can break aliases and change what
 an earlier read observes. Capture rejects assignments to registered
 buffers, parameters and submodules, including non-persistent and nested
-state, and detected changes to ordinary module attribute bindings. It does
-not silently turn a replacement into a copy. Access parameters and buffers
+state. It checks ordinary Python attributes and slots, and follows nested
+dictionaries, sequences, sets and deques, including cycles and shared
+children. Read-only configuration is fine. A persistent change like
+`self.state["count"] += 1` would run only at trace time and is rejected
+even if the first output matches or numerical verification is disabled.
+Capture does not silently turn a replacement into a copy. Access parameters and buffers
 through their module attributes, not by computing on concrete tensors
 obtained from registry iteration. Capture rejects these untraced tensor
 operations and direct assignments to tensor properties such as `.data`.
