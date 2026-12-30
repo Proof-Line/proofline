@@ -175,7 +175,7 @@ print(tile["region"]["dimensions"])
 | **Agent 与配置底座** | `skill`, `config`, `constraints`, `solve`, `mcp` | 33 篇内置 Skill、TOML/JSON 覆盖配置（[config](docs/configuration.md)）、自定义成本程序（[program](docs/program.md)）、[约束 IR](docs/constraint-ir.md)、[22 个 MCP 工具](docs/mcp.md) |
 | **源码编译与补丁导出** | `source`, `compile`, `pareto` | 静态 Python AST → 张量 SSA → 可编辑工程与 `git apply` 补丁（[source-ir](docs/source-ir.md)、[deployment](docs/source-deployment.md)），带守卫的 Triton/CUDA Autograd 与重计算导出（[source-export](docs/source-export.md)），[双 IR 复用](docs/dual-ir.md) |
 | **单卡与万卡集群规划** | `check`, `fit`, `diff`, `plan`, `cluster` | PyTorch / HF `config.json` / `.safetensors` / `.gguf` / `.onnx`、MLA/MoE/VLM、LoRA/GRPO/扩散模型、1k–10k 卡 NVL72/Clos ETTR 与 PD 分离推理、离线 `--html` 报告、[免费 CPU CI 门禁](.github/actions/proofline-gate/action.yml) |
-| **算法发现与底层调度** | `discover`, `blueprint`, `optimize`, `schedule` | DAG 感知张量 E-Graph、精确 Shearer/HBL 多级 I/O 下界、半环/Blelloch/SSD 对偶、前反向联合融合与重计算、32-bank SMEM CuTe XOR Swizzle、[GEMM/Attention/MoE/归约调度](docs/scheduling.md) |
+| **算法发现与底层调度** | `discover`, `blueprint`, `optimize`, `schedule` | [E-Graph 有界联合搜索](docs/discovery.md)、[有限概率协议与回滚验证](docs/protocols.md)、精确 Shearer/HBL 多级 I/O 下界、半环/Blelloch/SSD 对偶、前反向联合融合与重计算、32-bank SMEM CuTe XOR Swizzle、[GEMM/Attention/MoE/归约调度](docs/scheduling.md) |
 | **微核锻造与自动闭环** | `forge`, `autoopt`, `autoloop` | 6 档启动开销计价、AST 校验 Triton/CUDA 骨架、FX 降级、跨厂商 `microkernel` 压榨 + 0-SFU Estrin FMA 卸载、静态 `audit-kernel`（[forge 文档](docs/forge.md)）、LOO 在线校准优化闭环 |
 | **验证、排错与实机标定** | `verify`, `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | 统一模型/FX/算子/`pcc-v1` 差分验证预言机（数值、反向梯度、stride、别名与多调用状态）、PTX/Triton HB 屏障与 Z3 `int32`/TMA 审计、因果 FP32 逐层误差定位、Chrome Trace/NCU/SASS/Inductor 对账、L2 刷新交替 95% CI 实测、15 秒实机硬件标定 |
 

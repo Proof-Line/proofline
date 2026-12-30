@@ -27,6 +27,12 @@ All notable changes to Proofline are documented here.
 
 ### Added
 
+- [Shared DAG extraction](docs/discovery.md) searches consistent assignments
+  under separate trial, visit and time budgets. Inspect coverage before
+  interpreting a result as exhaustive within the generated graph.
+- [Finite protocol checks](docs/protocols.md) compare complete output laws and
+  prefix transactions via Python, CLI and MCP. The examples distinguish a
+  biased redraw from proper repair, and sequential from joint verification.
 - **Five formal & theoretical pillars** (5 new Lean 4.37.1 files / 430 theorems, zero `sorry`, standard axioms only, zero top-level external Python deps):
   - Tensor algebra E-graph equality saturation + static GPU tiling / CuTe XOR swizzle translation validation (`proofline/compiler/egraph_tv.py`, `proofs/AlgebraicEGraphAndTilingTV.lean`).
   - Sound Higham/Affine-Arithmetic error-bound & precision-speedup Pareto frontier + Z3/BnB inverse solver (`proofline/graph/error_pareto.py`, `proofs/SoundErrorParetoBounds.lean`).
