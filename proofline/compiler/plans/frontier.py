@@ -7,13 +7,8 @@ from typing import Any
 from proofline._native import selection
 from proofline._native.selection import PlanKind
 from proofline._utils import opt_finite_nonneg
-from proofline.compiler.plans.constraints import _round_preserve_pos
-from proofline.compiler.plans.persistent import publish_persistent
+from proofline.compiler.plans.persistent import _display, publish_persistent
 from proofline.compiler.plans.schedules import Schedules, selected_launches
-
-
-def _display(value: float | None, digits: int = 3) -> float | None:
-    return _round_preserve_pos(value, digits) if value is not None else None
 
 
 # Plan IDs and effort names are part of the CLI, MCP and saved JSON contract.

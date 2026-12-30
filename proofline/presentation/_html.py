@@ -9,6 +9,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
+from proofline._utils import dict_or_empty, list_or_empty
 from proofline.presentation._numbers import _format_safe_int, _sanitize_html_json
 
 
@@ -88,12 +89,8 @@ def _first_present(payload: dict[str, Any], *keys: str) -> Any:
     return None
 
 
-def _as_dict(v: Any) -> dict[str, Any]:
-    return v if isinstance(v, dict) else {}
-
-
-def _as_list(v: Any) -> list[Any]:
-    return v if isinstance(v, list) else (list(v) if isinstance(v, tuple) else [])
+_as_dict = dict_or_empty
+_as_list = list_or_empty
 
 
 def _resolve_raw_metric_val(d: dict[str, Any], key: str) -> Any:
