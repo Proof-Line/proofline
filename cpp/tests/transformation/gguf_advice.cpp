@@ -46,6 +46,11 @@ main() {
     s.draft->accepted = 1.;
     const auto none = advise(s, weights);
     assert(none.alpha == 0. && none.best_tokens == 0 && none.sweep.front().throughput == 2000.);
+    s.draft->window_outputs.emplace(6, 7.);
+    const auto overrides = advise(s, weights);
+    assert(overrides.best_tokens == 6 && overrides.sweep[6].expected == 7.);
+    assert(overrides.sweep[4].expected == 1. && overrides.alpha == 0.);
+    s.draft->window_outputs.clear();
     s.draft->accepted = 13.;
     const auto all = advise(s, weights);
     assert(all.alpha == 1. && all.sweep.back().expected == 13.);

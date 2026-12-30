@@ -394,7 +394,11 @@ proves its own origin; inspect `speculative.acceptance.source`. Likewise,
 `measured_cycle_ms` is an unverified caller assertion, not a paired report.
 
 The advisor fits a constant conditional probability to this one window's
-mean and extrapolates it to other K, including K=0 as a fallback. Different
+mean and extrapolates it to missing K. To replace extrapolations, pass
+`acceptance_by_window=[{"spec_tokens": 2, "metric": "accepted_drafts_per_round", "value": [2, 2, 1]}]`
+to the advisor. Use distinct additional windows within the sweep. Each
+`window_model.k_sweep` row reports its input or `extrapolated=true`. K=0
+is the ordinary decoding fallback, not a fit. Different
 prefix survival distributions can give the same mean; this extrapolation is
 a modeling assumption. Verify the actual output distribution and measure
 each proposed window. Estimates are for full cycles, not the final short

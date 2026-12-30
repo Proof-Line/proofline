@@ -69,6 +69,25 @@ def test_invalid_means_cannot_become_full_acceptance(model, invalid):
         advise_gguf_graph(model, spec_tokens=4, mean_accept_len=invalid)
 
 
+def test_per_window_rounds_replace_only_that_extrapolation(model):
+    supplied = dict(spec_tokens=2, metric="accepted_drafts_per_round", value=[2, 2, 1])
+    opts = dict(spec_tokens=4, gen_len=6, mean_accept_len=1)
+    run = advise_gguf_graph(model, **opts, acceptance_by_window=[supplied])
+    rows = run["window_model"]["k_sweep"]
+    assert [r["spec_tokens"] for r in rows] == list(range(6))
+    assert [r["extrapolated"] for r in rows] == [False, True, False, True, False, True]
+    assert rows[1]["expected_mean_len"] == 1
+    assert rows[2]["expected_mean_len"] == pytest.approx(2.667)
+    assert rows[2]["acceptance"]["cycles"] == 3
+    for bad in (
+        [supplied, supplied],
+        [dict(supplied, spec_tokens=4)],
+        [dict(supplied, spec_tokens=6)],
+    ):
+        with pytest.raises(ValueError):
+            advise_gguf_graph(model, **opts, acceptance_by_window=bad)
+
+
 def test_units_and_window_must_be_unambiguous(model):
     entry = dict(spec_tokens=4, metric="accepted_drafts_per_round", value=[0, 4])
     for bad in (
