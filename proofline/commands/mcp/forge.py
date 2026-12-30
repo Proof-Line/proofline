@@ -112,7 +112,7 @@ def description() -> dict[str, Any]:
         "phase": _s(enum=["training", "inference"]),
         "emit_sfu_offload": _b(default=True),
         "sfu_max_abs_err": _n(gt=0.0),
-        "top_k": _i(1, 32, default=5),
+        "top_k": _i(1, 32, desc="Candidates per target; single default 5, comparison default 3"),
         "source_path": _ns("Path to CUDA/HIP/Metal/Triton kernel source file to audit"),
         "source_code": _ns("Inline CUDA/HIP/Metal/Triton kernel source code to audit"),
         "filename": _ns("Optional virtual filename hint for language detection"),
@@ -466,7 +466,7 @@ def _microkernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, 
         sfu_max_abs_err=_req_strict_float(args, "sfu_max_abs_err", 5e-5, min_val=0.0, exclusive_min=True)
         if "sfu_max_abs_err" in args
         else None,
-        top_k=_req_strict_int(args, "top_k", 5, min_val=1, max_val=32),
+        top_k=_req_strict_int(args, "top_k", 5, min_val=1, max_val=32) if "top_k" in args else None,
     )
 
 

@@ -199,7 +199,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p_mk.add_argument("--no-sfu-offload", action="store_true")
     p_mk.add_argument("--sfu-max-abs-err", type=_parse_cli_pos_float, default=None)
-    p_mk.add_argument("--top-k", type=_parse_cli_pos_int, default=5)
+    p_mk.add_argument(
+        "--top-k", type=_parse_cli_pos_int,
+        help="Retain up to 1–32 candidates per target (single: 5, comparison: 3)",
+    )
     p_mk.add_argument("--json", action="store_true")
 
     p_ak: CommandParser = sub.add_parser(
