@@ -197,8 +197,11 @@ def advise_packed(
                 category = "speculative_draft_schedule_tuning"
                 target = f"Draft window K={cur_k} -> K={advice.best_tokens} (step alpha={alpha_est:.2f}, empirical={has_empirical})"
                 action = (
-                    f"Tune `--spec-draft-n-max {advice.best_tokens}` (verify batch M={advice.best_batch}) "
-                    f"with confidence gate `--spec-draft-p-min 0.15..0.30` for an estimated {gain_ratio * 100:.1f}% higher token/s."
+                    f"Try K={advice.best_tokens} (verify batch M={advice.best_batch})"
+                    if advice.best_tokens else "Try disabling speculation"
+                ) + (
+                    f": modeled throughput gain {gain_ratio * 100:.1f}% assuming constant "
+                    "conditional acceptance across windows. Validate output distribution and time on target."
                 )
                 details = {
                     "has_empirical_acceptance": has_empirical,
@@ -232,7 +235,7 @@ def advise_packed(
             target=target,
             saved_us=round(item.saved_us, 1),
             share_of_headroom_pct=round(item.share_pct, 1),
-            lossless=True,
+            lossless=item.change != native.Change.DRAFT_LENGTH,
             action=action,
             details=details,
         )
