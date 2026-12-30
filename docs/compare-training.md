@@ -174,7 +174,11 @@ new run. These checks detect drift, not deliberate forgery.
 
 The second command reads the
 published Stories projects and writes `stories/derivatives.json`; with
-`--resume` it computes only missing probes at the requested seed.
+`--resume` it computes only missing probes. Use the same run arguments:
+the probe seed is the run seed plus 100,000. Probe reuse additionally checks
+the published source trees, input identity and route. Offline summaries
+omit unbound derivative files, including legacy attachments or GPU probes
+beside a CPU report.
 It uses the private generator initialization hook in PyTorch 2.11
 for diagnosis only. The separate `--cpu` journey
 uses full-size inputs and full-graph `aot_eager_decomp_partition` for

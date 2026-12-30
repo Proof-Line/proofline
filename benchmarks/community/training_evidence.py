@@ -58,3 +58,17 @@ def check_attachment(row: Record, case: Record, label: str) -> Record:
     if not case.get("case_id") or row.get("case_id") != case["case_id"] or row.get("route") != label:
         raise ValueError(f"Unbound or mismatched training evidence for {label}")
     return row
+
+
+def validate_probes(report: Record, published: Record, data: Record) -> None:
+    """The derivative check is GPU-only and uses a separate, fixed seed offset."""
+    validate_resume(report, report)
+    stories = report["cases"].get("stories")
+    if report["cpu"] or not stories or published.get("case_id") != stories["case_id"]:
+        raise ValueError("No matching published GPU Stories case")
+    if case_id(report["run_id"], "stories", published) != stories["case_id"]:
+        raise ValueError("Published Stories source or inputs changed")
+    for label, row in data.items():
+        check_attachment(row, stories, label)
+        if label not in stories["aliases"] or row.get("seed") != report["seed"] + 100_000:
+            raise ValueError(f"Mismatched derivative route or seed for {label}")

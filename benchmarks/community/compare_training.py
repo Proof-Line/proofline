@@ -574,22 +574,23 @@ def _direction(w: train.Workload, project: Path, label: str, seed: int) -> Recor
     }
 
 
-def _derivatives(args: argparse.Namespace) -> None:
+def _derivatives(args: argparse.Namespace, report: Record) -> None:
     folder: Path = args.output / "stories"
     case: Record = programs._read(folder / "published.json")
     path: Path = folder / "derivatives.json"
     data: Record = programs._read(path) if args.resume and path.is_file() else {}
-    pending: list[str] = [
-        name
-        for name in args.derivatives
-        if data.get(name, {}).get("seed") != args.seed + 100_000
-    ]
+    evidence.validate_probes(report, case, data)
+    for source in case["sources"].values():
+        if programs._tree(Path(source["project"])) != source["tree"]:
+            raise ValueError("Published Stories project changed")
+    pending = [name for name in args.derivatives if name not in data]
     if not pending:
         return
     with _cache_scope():
         with gpu_phase(timing=False):
             w: train.Workload = train._workload("stories", folder, args)
-            assert case["identity"] == _identity(w)
+            if case["identity"] != _identity(w):
+                raise ValueError("Stories probe inputs or weights changed")
             with torch.no_grad():
                 w.x.copy_(w.x.roll(1, 0))
                 w.target.copy_(w.target.roll(1, 0))
@@ -602,8 +603,9 @@ def _derivatives(args: argparse.Namespace) -> None:
             ):
                 torch.compiler.reset()
                 data[label] = _direction(w, project, label, args.seed + 100_000)
+                data[label].update(case_id=case["case_id"], route=label)
             print(label, data[label], flush=True)
-            programs._write(path, data)
+            atomic_write_json(path, data)
 
 
 def _wrapper_evidence(cache: Path) -> Record:
@@ -726,7 +728,16 @@ def _summary(report: Record, out: Path) -> None:
                 f"| {metrics['gradient']['count']} | {metrics['gradient']['relative_l2']:.3g} | {metrics['updated']['max_abs']:.3g} |"
             )
     probe_file: Path = out / "stories/derivatives.json"
+    probes: Record = {}
     if "stories" in report["cases"] and probe_file.is_file():
+        try:
+            data = programs._read(probe_file)
+            published = programs._read(probe_file.with_name("published.json"))
+            evidence.validate_probes(report, published, data)
+            probes = data
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            lines += ["", "Derivative attachment omitted: missing or mismatched provenance."]
+    if probes:
         lines += [
             "",
             "## Stories · are these gradients for the same dropout draw?",
@@ -740,7 +751,7 @@ def _summary(report: Record, out: Path) -> None:
             "| Route | Private generators | Repeat logit error · public / full reset | Backward | Difference | Relative error |",
             "|---|---:|---:|---:|---:|---:|",
         ]
-        for label, probe in programs._read(probe_file).items():
+        for label, probe in probes.items():
             point: Record = next(p for p in probe["points"] if p["eps"] == 0.001)
             lines.append(
                 f"| {label} | {probe['private_generators']} | {probe['public_reset_max_abs']:.3g} / {probe['full_reset_max_abs']:.3g} "
@@ -794,10 +805,8 @@ def main() -> None:
         return
     out.mkdir(exist_ok=True, parents=True)
     SCRATCH.mkdir(exist_ok=True, parents=True)
-    if args.derivatives:
-        _derivatives(args)
-        _summary(programs._read(path), out)
-        return
+    if args.derivatives and (args.cpu or not path.is_file()):
+        parser.error("--derivatives requires an existing GPU training run")
     with nullcontext() if args.cpu else gpu_phase(timing=False):
         env: Record = (
             {"gpu": "CPU", "torch": str(torch.__version__)}
@@ -832,11 +841,15 @@ def main() -> None:
         "rounds": args.rounds,
         "cases": {},
     }
-    if args.resume and path.is_file():
+    if (args.resume or args.derivatives) and path.is_file():
         prior: Record = programs._read(path)
         try:
             evidence.validate_resume(prior, report)
-        except ValueError as exc:
+            if args.derivatives:
+                _derivatives(args, prior)
+                _summary(prior, out)
+                return
+        except (ValueError, FileNotFoundError) as exc:
             parser.error(str(exc))
         prior.setdefault("resume_commands", []).append(report["command"])
         report = prior  # Keep the original observation environment and start time.
