@@ -3,7 +3,21 @@
 from __future__ import annotations
 
 import sys
-from typing import Any, get_type_hints
+from typing import Any, TypeVar, get_type_hints
+
+_RecordT = TypeVar("_RecordT")
+
+
+def positional_setstate(cls: type[_RecordT]) -> type[_RecordT]:
+    """Restore frozen slots via the constructor, filling fields absent from old pickles.
+
+    Install after @dataclass(slots=True): Python 3.10 replaces an in-class hook.
+    """
+    def __setstate__(self: Any, state: list[Any]) -> None:
+        type(self).__init__(self, *state)
+
+    setattr(cls, "__setstate__", __setstate__)
+    return cls
 
 
 def preserve_record_paths(module: str, *records: type[Any]) -> None:
