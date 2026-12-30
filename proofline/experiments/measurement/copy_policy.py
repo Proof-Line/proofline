@@ -9,13 +9,14 @@ import enum
 import operator
 import sys
 import types
-from decimal import Decimal
-from fractions import Fraction
 from typing import Any
 
-import torch
-import torch.nn as nn
+from torch import nn
 
+from proofline._tensor_snapshot import (
+    _EXACT_IMMUTABLE_SCALAR_TYPES,  # noqa: F401 - measurement compatibility export
+    _is_exact_immutable_scalar,
+)
 from proofline.experiments.measurement.inspection import (
     _static_dict_items,
 )
@@ -215,34 +216,6 @@ _BUILTIN_SAFE_COPY_HOOK_IMPLS: dict[str, tuple[Any, ...]] = {
     )
     for h in _COPY_PROTOCOL_HOOKS
 }
-
-
-_EXACT_IMMUTABLE_SCALAR_TYPES = frozenset(
-    {
-        type(None),
-        bool,
-        int,
-        float,
-        complex,
-        str,
-        bytes,
-        range,
-        type(Ellipsis),
-        type(NotImplemented),
-        Fraction,
-        Decimal,
-        torch.dtype,
-        torch.device,
-        torch.layout,
-        torch.memory_format,
-    }
-)
-
-
-def _is_exact_immutable_scalar(val: Any) -> bool:
-    """Exact-class scalar allowlist rejecting primitive subclasses like `StatefulInt(int)` via identity-only `is` checks."""
-    t = type(val)
-    return any(t is allowed for allowed in _EXACT_IMMUTABLE_SCALAR_TYPES)
 
 
 _SAFE_COPY_PROTOCOL_MODULES = (

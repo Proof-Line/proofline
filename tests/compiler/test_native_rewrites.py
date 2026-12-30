@@ -497,6 +497,41 @@ def test_module_snapshot_declines_nested_source_aliases(shared: str) -> None:
     assert model.state["list"] == [0] and model.state["object"].n == model.state["tensor"].item() == 0
 
 
+@pytest.mark.parametrize("kind", ["iterator", "count", "python", "array", "numpy"])
+def test_uninspectable_module_state_must_not_be_constant_folded(kind: str) -> None:
+    import itertools
+
+    import numpy as np
+
+    class Hidden(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.cache = [{
+                "iterator": iter([0, 1, 2]),
+                "count": itertools.count(),
+                "python": random.Random(27),
+                "array": np.array([0]),
+                "numpy": np.random.default_rng(39),
+            }[kind]]
+
+        def forward(self, x):
+            source = self.cache[0]
+            if kind in ("iterator", "count"):
+                return x + next(source)
+            if kind == "array":
+                source[0] += 1
+                return x + int(source[0])
+            return x + float(source.random())
+
+    x = torch.zeros(1)
+    original = Hidden()
+    control = Hidden()
+    with pytest.raises(fx.proxy.TraceError, match="opaque.*cache"):
+        optimize_fx_module(original, x)
+    for _ in range(3):
+        torch.testing.assert_close(original(x), control(x), rtol=0, atol=0)
+
+
 def test_read_only_nested_config_is_safe_without_invoking_object_equality() -> None:
     class Options:
         def __eq__(self, other):

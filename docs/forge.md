@@ -561,6 +561,9 @@ the checked operator calls. For modules and their bound methods, the
 worker checks tensor values and versions as well as training flags, Python
 attributes and nested state (including ordinary containers and slots). Even
 an increment inside a dictionary invalidates an otherwise identical output.
+Do not store iterators, private random generators or opaque mutable objects
+on the module; their internal updates cannot be checked and the worker
+rejects them before timing.
 FX and the exported worker share copying rules: a snapshot that retains
 caller storage, a mutable container or a source submodule is rejected
 before execution. Copies and checks are outside the timing interval.

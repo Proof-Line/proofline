@@ -357,7 +357,7 @@ def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[_ModuleState
                 saved.append((attrs, key, attrs[key]))
                 attrs[key] = _CaptureRegistry(attrs[key], f"{path}." if path else "")
         original = set(vars(root))
-        state = _ModuleState(root)
+        state = _ModuleState(root, error=fx.proxy.TraceError)
         yield state
         # Only FX's new non-tensor literal slots are permitted. A private
         # tensor slot could persist across calls and is absent on live models.

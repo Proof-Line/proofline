@@ -205,6 +205,30 @@ def test_worker_checks_nested_module_state_even_with_equal_outputs(bench, kind, 
     assert original.n == original.config["calls"][0] == original.config["buf"][0]._version == 0
 
 
+@pytest.mark.parametrize("kind", ["cursor", "python", "torch"])
+def test_worker_does_not_time_hidden_mutable_module_state(bench, kind):
+    import itertools
+
+    class Draw(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.state = {"cursor": itertools.count(), "python": random.Random(0),
+                          "torch": torch.Generator().manual_seed(7)}[kind]
+
+        def forward(self, x):
+            if kind == "cursor":
+                next(self.state)
+            elif kind == "python":
+                self.state.random()
+            else:
+                torch.rand(1, generator=self.state)
+            return x.sin()
+
+    row = bench(torch.sin, Draw(), (torch.zeros(3),))
+    assert not row["parity_passed"] and row["measured_us"] is None
+    assert row["parity_checks"] == 0 and "opaque" in row["failure"]
+
+
 def test_worker_allows_read_only_nested_module_state(bench):
     class Scale(torch.nn.Module):
         def __init__(self):

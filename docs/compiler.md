@@ -167,6 +167,10 @@ dictionaries, sequences, sets and deques, including cycles and shared
 children. Read-only configuration is fine. A persistent change like
 `self.state["count"] += 1` would run only at trace time and is rejected
 even if the first output matches or numerical verification is disabled.
+A private iterator, random generator or opaque mutable payload (for
+example, a NumPy array) stored on a module cannot be tracked this way.
+Capture rejects it before executing the model. Pass tensor state through
+registered buffers and keep external sampling outside the traced call.
 Capture does not silently turn a replacement into a copy. Access parameters and buffers
 through their module attributes, not by computing on concrete tensors
 obtained from registry iteration. Capture rejects these untraced tensor

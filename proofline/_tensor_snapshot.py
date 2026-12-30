@@ -3,9 +3,12 @@
 import collections
 import copy
 import functools
+import random
 import types
 from collections.abc import Iterable, Iterator
+from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
 from typing import Any, TypeVar
 
 import torch
@@ -160,6 +163,34 @@ def _storage_key(tensor: torch.Tensor) -> Any:
         return id(tensor)
 
 
+_EXACT_IMMUTABLE_SCALAR_TYPES = frozenset(
+    {
+        type(None),
+        bool,
+        int,
+        float,
+        complex,
+        str,
+        bytes,
+        range,
+        type(Ellipsis),
+        type(NotImplemented),
+        Fraction,
+        Decimal,
+        torch.dtype,
+        torch.device,
+        torch.layout,
+        torch.memory_format,
+    }
+)
+
+
+def _is_exact_immutable_scalar(val: Any) -> bool:
+    """Exact-class scalar allowlist rejecting primitive subclasses like `StatefulInt(int)` via identity-only `is` checks."""
+    t = type(val)
+    return any(t is allowed for allowed in _EXACT_IMMUTABLE_SCALAR_TYPES)
+
+
 _SEQUENCES = (list, tuple, set, frozenset, collections.deque)
 _CONTAINERS = (dict, *_SEQUENCES, bytearray, collections.OrderedDict)
 _STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace)
@@ -190,7 +221,7 @@ class _ModuleState:
     also prevents object id reuse from hiding a replacement.
     """
 
-    def __init__(self, root: nn.Module) -> None:
+    def __init__(self, root: nn.Module, *, error: type[Exception] = ValueError) -> None:
         self.tensors: dict[int, tuple[str, torch.Tensor]] = {}
         self.owners: set[Any] = set()
         self.bindings: list[tuple[str, Any, tuple[tuple[str, Any], ...]]] = []
@@ -206,10 +237,20 @@ class _ModuleState:
                 self.owners.add(_storage_key(obj))
                 continue
             # Don't follow code, classes or FX's IR back into the interpreter.
-            if isinstance(obj, (type, Enum, torch.fx.Graph)):
+            if _is_exact_immutable_scalar(obj) or isinstance(
+                obj, (type, Enum, types.FunctionType, types.BuiltinFunctionType, torch.fx.Graph)
+            ):
                 continue
-            if not isinstance(obj, _STATE_TYPES) and not _has_inspectable_python_state(obj):
+            if isinstance(obj, slice):
+                todo.extend((path, item) for item in (obj.start, obj.stop, obj.step))
                 continue
+            # A private cursor or RNG can advance without changing any of
+            # its Python fields. A successful deepcopy doesn't make that
+            # transition visible in an FX graph or a pure-operator check.
+            if isinstance(obj, (Iterator, random.Random, torch.Generator)) or not (
+                isinstance(obj, _STATE_TYPES) or _has_inspectable_python_state(obj)
+            ):
+                raise error(f"Cannot isolate opaque module state at {path}: {type(obj).__name__}")
             members = tuple(_members(obj))
             if type(obj) not in (tuple, frozenset, torch.Size):
                 self.owners.add(id(obj))
@@ -244,11 +285,11 @@ def _parameter_memo(tensors: Iterable[Any]) -> dict[int, Any]:
 
 
 def _copy_module(model: _Module, *, error: type[Exception] = ValueError) -> _Module:
-    source = _ModuleState(model)
+    source = _ModuleState(model, error=error)
     snapshot = copy.deepcopy(model, _parameter_memo(value for _, value in source.tensors.values()))
     # Even a new top-level object may retain a child, container or tensor view.
     # Check before changing modes or making the first call.
-    if not source.owners.isdisjoint(_ModuleState(snapshot).owners):
+    if not source.owners.isdisjoint(_ModuleState(snapshot, error=error).owners):
         raise error("Module snapshot shares module or tensor state with its source")
     return snapshot
 
