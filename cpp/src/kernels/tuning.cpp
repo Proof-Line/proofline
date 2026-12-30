@@ -261,6 +261,8 @@ TuningSession::observe(std::span<const Observation> batch) {
             throw std::invalid_argument(
                 "Unknown candidate or stale implementation revision: " + key.candidate_id
             );
+        if (item.evidence_id.empty())
+            throw std::invalid_argument("Missing evidence identity for " + key.candidate_id);
         if (!(std::isfinite(item.measured_us) && item.measured_us > 0))
             throw std::invalid_argument(
                 "Expected a finite positive measurement for " + key.candidate_id

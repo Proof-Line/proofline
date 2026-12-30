@@ -50,7 +50,7 @@ main() {
     const Batch next = resumed.next_batch(2);
     assert(next.trials.size() == 1 && next.trials.front().predicted_us == 22.4);
     const Observation d{next.trials.front().key, 10.3, true, false, "report-4"};
-    for (int kind = 0; kind < 4; ++kind) {
+    for (int kind = 0; kind < 5; ++kind) {
         Observation invalid = b;
         if (kind == 0)
             invalid.key.session_id = "other";
@@ -60,6 +60,8 @@ main() {
             invalid.evidence_id = "changed";
         if (kind == 3)
             invalid.measured_us = 15.;
+        if (kind == 4)
+            invalid.evidence_id.clear();
         try {
             resumed.observe(std::vector{d, invalid});
             assert(false);
