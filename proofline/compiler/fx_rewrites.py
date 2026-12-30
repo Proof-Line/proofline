@@ -23,7 +23,7 @@ from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_pol
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
 from proofline.semantics import Region, capture_fx
-from proofline.semantics.fx import _RANDOM_FUNCTIONS
+from proofline.semantics.fx import _RANDOM_FUNCTIONS, _storage_key
 from proofline.semantics.overload import overload_effects
 
 
@@ -321,6 +321,23 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
 _Module = TypeVar("_Module", bound=nn.Module)
 
 
+def _state_tensors(model: nn.Module) -> Iterator[tuple[str, torch.Tensor]]:
+    for path, mod in model.named_modules():
+        for bindings in (mod._parameters, mod._buffers, vars(mod)):
+            for name, value in bindings.items():
+                if isinstance(value, torch.Tensor):
+                    yield f"{path}.{name}" if path else name, value
+
+
+def _state_owners(model: nn.Module) -> set[Any]:
+    owners: set[Any] = set()
+    for mod in model.modules():
+        owners.update(map(id, (mod, vars(mod), mod._parameters, mod._buffers, mod._modules)))
+    for _, tensor in _state_tensors(model):
+        owners.add(_storage_key(tensor))
+    return owners
+
+
 def _copy_state(model: _Module) -> _Module:
     # Parameter.__deepcopy__ clones values individually. Seed the module copy
     # with detached tensor copies sharing one storage memo, including buffers
@@ -330,7 +347,12 @@ def _copy_state(model: _Module) -> _Module:
         if type(p) is nn.Parameter and p.layout == torch.strided:
             value = copy.deepcopy(p.detach(), memo)
             memo[id(p)] = nn.Parameter(value, requires_grad=p.requires_grad)
-    return copy.deepcopy(model, memo)
+    snapshot = copy.deepcopy(model, memo)
+    # A custom __deepcopy__ can silently share a child, registration table
+    # or detached view. Check before even changing the private copy's mode.
+    if not _state_owners(model).isdisjoint(_state_owners(snapshot)):
+        raise fx.proxy.TraceError("FX snapshot shares module or tensor state with its source")
+    return snapshot
 
 
 class _CaptureRegistry(dict):
@@ -442,12 +464,7 @@ class _ConcreteEffects(TorchDispatchMode):
 
     def __init__(self, root: nn.Module) -> None:
         super().__init__()
-        self.state: dict[int, str] = {}
-        for path, mod in root.named_modules():
-            for bindings in (mod._parameters, mod._buffers, vars(mod)):
-                for name, value in bindings.items():
-                    if isinstance(value, torch.Tensor):
-                        self.state[id(value)] = f"{path}.{name}" if path else name
+        self.state = {id(tensor): name for name, tensor in _state_tensors(root)}
 
     def __torch_dispatch__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         if overload_effects(func).seeded:

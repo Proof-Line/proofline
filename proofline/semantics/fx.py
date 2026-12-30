@@ -269,6 +269,14 @@ def _state(gm: fx.GraphModule, node: fx.Node) -> Any:
     return node.meta.get("val")
 
 
+def _storage_key(tensor: torch.Tensor) -> Any:
+    try:
+        return tensor.untyped_storage()
+    except (RuntimeError, NotImplementedError):
+        # Sparse/wrapper tensors can be storage-less; preserve object ties.
+        return id(tensor)
+
+
 def capture_fx(gm: fx.GraphModule) -> Region:
     """Snapshot an FX graph without running it or retaining Python objects.
 
@@ -281,12 +289,7 @@ def capture_fx(gm: fx.GraphModule) -> Region:
     storage_ids: dict[Any, int] = {}
 
     def storage_of(tensor: torch.Tensor) -> int:
-        try:
-            key = tensor.untyped_storage()
-        except (RuntimeError, NotImplementedError):
-            # Sparse/wrapper tensors can be storage-less; preserve object ties.
-            key = id(tensor)
-        return storage_ids.setdefault(key, len(storage_ids))
+        return storage_ids.setdefault(_storage_key(tensor), len(storage_ids))
 
     for node, index in ids.items():
         inputs: list[int] = []

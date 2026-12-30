@@ -507,6 +507,28 @@ def test_fx_rejects_untraced_tensor_state_access(kind: str) -> None:
     assert not any(t.item() for t in (model.count, model.bias, model.literal, x))
 
 
+@pytest.mark.parametrize("alias", ["root", "child", "storage"])
+def test_state_copy_must_not_retain_the_source(alias: str) -> None:
+    class Shared(_Rebind):
+        def __deepcopy__(self, memo):
+            if alias != "storage":
+                return self
+            clone = type(self)()
+            clone.count = self.count.detach()
+            return clone
+
+        def forward(self, x):
+            self.count.add_(1)
+            return x + self.count
+
+    owner = Shared()
+    model = nn.Sequential(owner) if alias == "child" else owner
+    original = owner.count
+    with pytest.raises(fx.proxy.TraceError, match="snapshot"):
+        optimize_fx_module(model, torch.zeros(1))
+    assert owner.training and owner.count is original and not original.item()
+
+
 def test_read_only_bindings_allow_literal_tensors_and_runtime_writes() -> None:
     class Accumulate(_Rebind):
         def forward(self, x):

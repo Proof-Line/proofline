@@ -142,7 +142,9 @@ tolerance evidence collected separately. An FX result is a detached,
 shape-specific evaluation snapshot. Its shape probe uses independent inputs,
 parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
-storage relationships within a snapshot. Branches on fixed buffer geometry
+storage relationships within a snapshot. If a custom copy retains a source
+module, a registration table or shared dense state storage, capture fails
+before switching modes or running the probe. Branches on fixed buffer geometry
 (`shape`, `size`, `ndim`, `dim`, `numel`) can specialize. Keep this geometry
 fixed across calls. In-place tensor updates such as `self.count.copy_(value)`
 can be represented as runtime operations. Replacing the binding
