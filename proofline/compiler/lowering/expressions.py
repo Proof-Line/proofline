@@ -15,6 +15,7 @@ def _emit_cuda_graph_runner(class_name: str = "FusedModuleGraphRunner") -> str:
         "        self.warmup = warmup\n"
         "        self._graphs = {}\n\n"
         "    def __call__(self, *inputs):\n"
+        "        import torch\n"
         "        if not inputs or not all(torch.is_tensor(t) and t.is_cuda for t in inputs):\n"
         "            return self.fn(*inputs)\n"
         "        key = tuple((tuple(t.shape), t.dtype, t.device) for t in inputs)\n"
