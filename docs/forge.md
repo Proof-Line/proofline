@@ -516,6 +516,18 @@ target, dtype, backend, configuration and source. Bind an implementation
 matching that candidate; the harness times callables supplied by the worker.
 Pass `trial_key=trial["trial_key"]` to `measure.benchmark_candidate` and write
 a JSON array of those returned objects to `results.json` (or use `-` for stdin).
+The standalone worker checks **pure** CPU or CUDA tensor operators with flat,
+copyable tensor/scalar inputs and one finite tensor result. It copies operands
+together (preserving aliases), freezes outputs and checks input and module
+state on repeated calls, warmup **and each timed call**. Copies and checks
+are outside the timing interval. A failure or exception has no usable timing;
+keep the diagnostic rather than inventing a latency. Use `cases=[tail_args]`
+for extra shapes and `input_factory=lambda seed: ...` for independent input
+tuples at seeds 0 and 1. Only the primary case is timed. These finite checks
+are not a proof or a sandbox: the worker must bind the requested implementation,
+provide a trusted reference and isolate external effects such as file I/O
+or mutable globals. It records the execution device separately from the target.
+
 A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.

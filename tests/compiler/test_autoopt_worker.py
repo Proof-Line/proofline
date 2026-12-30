@@ -1,0 +1,103 @@
+"""Exercise the exported worker itself, not an in-package approximation."""
+
+import json
+import random
+import runpy
+
+import pytest
+import torch
+
+from proofline.compiler.tuning.harness import emit_operator_bench_harness
+
+
+@pytest.fixture
+def bench(tmp_path):
+    path = tmp_path / "worker.py"
+    path.write_text(
+        emit_operator_bench_harness({}, [], warmup=1, iters=3, l2_flush_mb=0)
+    )
+    return runpy.run_path(str(path))["benchmark_candidate"]
+
+
+def test_inputs_and_output_views_do_not_cross_calls(bench):
+    x = torch.tensor([1.0, 2.0])
+    out = bench(lambda a: a, lambda a: a.zero_(), (x,))
+    assert not out["parity_passed"] and out["max_abs_diff"] == 2.0
+    assert x.tolist() == [1.0, 2.0]
+    # Numerically correct is insufficient if it writes through an alias.
+    out = bench(lambda a: a + 1, lambda a: a.add_(1), (x,))
+    assert not out["parity_passed"] and "mutation" in out["failure"]
+    out = bench(lambda a: a, lambda a: a.add_(0), (x,))
+    assert not out["parity_passed"] and x.tolist() == [1.0, 2.0]
+    buf = torch.empty_like(x)
+    out = bench(lambda a: buf.copy_(a), lambda a: buf.zero_(), (x,))
+    assert not out["parity_passed"] and out["max_abs_diff"] == 2.0
+
+
+@pytest.mark.parametrize("bad_call", [2, 3, 4, 6])
+@pytest.mark.parametrize("raises", [False, True])
+def test_checks_warmup_and_every_timed_call(bench, bad_call, raises):
+    calls = 0
+
+    def intermittent(x):
+        nonlocal calls
+        calls += 1
+        if calls == bad_call:
+            if raises:
+                raise RuntimeError("candidate failed")
+            return -x
+        return x
+
+    out = bench(lambda x: x, intermittent, (torch.ones(3),))
+    assert not out["parity_passed"] and not out["speedup_valid"]
+    assert out["measured_us"] is None and "failure" in out
+    json.dumps(out, allow_nan=False)
+
+
+def test_seeded_and_tail_checks_are_isolated_from_timed_case(bench):
+    x = torch.ones(8)
+    seeds = []
+
+    def factory(seed):
+        seeds.append(seed)
+        return (torch.randn(8),)
+
+    py_rng, torch_rng = random.getstate(), torch.get_rng_state()
+    out = bench(torch.sin, torch.sin, (x,), cases=[(x[:5],)], input_factory=factory)
+    assert out["parity_passed"] and out["parity_checks"] == 9 and seeds == [0, 1]
+    assert out["measurement_device"] == "cpu" and out["measured_us"] > 0
+    assert random.getstate() == py_rng and torch.equal(torch.get_rng_state(), torch_rng)
+    tail = bench(
+        torch.sin, lambda a: a.sin() if len(a) == 8 else a, (x,), cases=[(x[:5],)]
+    )
+    assert not tail["parity_passed"]
+    constant = bench(torch.sin, lambda a: x.sin(), (x,), input_factory=factory)
+    assert not constant["parity_passed"]
+
+
+def test_view_aliases_module_state_and_precision(bench):
+    x = torch.arange(12, dtype=torch.float64)
+
+    def check_views(a, b):
+        assert a.stride() == (2,) and a.data_ptr() == b.data_ptr()
+        return a
+
+    assert bench(check_views, check_views, (x[::2], x))["parity_passed"]
+    out = bench(lambda a: a, lambda a: a + 1e-10, (x,), atol=0, rtol=0)
+    assert not out["parity_passed"]
+
+    class Dirty(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, a):
+            self.count.add_(1)
+            return a
+
+    module = Dirty()
+    out = bench(lambda a: a, module, (x,))
+    assert not out["parity_passed"] and not module.count.item()
+    out = bench(lambda a: a, lambda a: a * float("inf"), (x,))
+    assert not out["parity_passed"]
+    json.dumps(out, allow_nan=False)
