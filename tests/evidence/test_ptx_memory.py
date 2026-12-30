@@ -153,6 +153,30 @@ def test_half_pack_sign_extension_and_disjoint_cross_warp_tile() -> None:
     assert _check(_HALF_INPUT.replace("%r8+256", "%r8"), launch)
 
 
+@pytest.mark.parametrize("addend", ["%r3, 512", "512, %r3"])
+def test_materialized_half_tile_displacement_preserves_lane_addresses(addend: str) -> None:
+    # Triton 3.8 SM80 materializes the next slab in a register instead of
+    # spelling it as a displacement on the store.
+    body = f"""
+        mov.u32 %r0, %tid.x;
+        shl.b32 %r1, %r0, 1;
+        and.b32 %r2, %r1, 126;
+        add.s32 %r3, smem, %r2;
+        add.s32 %r4, {addend};
+        st.shared.b16 [%r3], %rs1;
+        st.shared.b16 [%r4], %rs2;
+    """
+    assert not _check(body)
+    assert _check(body, ".reqntid 128")  # two threads per slot
+    assert _check(body.replace("512", "%external"))
+    conflict = _races(body.replace("[%r3]", "[%r3+514]"), ".reqntid 64")
+    assert len(conflict) == 1
+    assert conflict[0]["counterexample"]["tid_x"] == [0, 1]
+    # A carry from bit 6 reaches byte 128 at tid.x=32. Using XOR instead
+    # of addition here would incorrectly report two disjoint sets.
+    assert _check(body.replace("[%r3]", "[%r3+128]").replace("512", "64"))
+
+
 _HALF_OUTPUT: str = """
     mov.u32 %r0, %tid.x;
     and.b32 %r1, %r0, 96;

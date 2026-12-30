@@ -48,18 +48,27 @@ Transfer::binary_layout(const Value& a, const Value& b) const {
         return {};
     const auto& op = instruction.opcode;
     if (op == "add.s32" || op == "add.u32") {
-        const Value& base = word(a) ? b : a;
-        const Value& offset = word(a) ? a : b;
-        if (!base.lane_bits || !word(offset) || base.pointers.size() != 1)
+        const bool left = !a.pointers.empty();
+        const Value& base = left ? a : b;
+        const Value& offset = left ? b : a;
+        if (!base.lane_bits || base.pointers.size() != 1)
+            return {};
+        LaneBits field;
+        if (word(offset))
+            field = *offset.lane_bits;
+        else if (const auto delta = literal(*this, left ? 1 : 0))
+            // A tile displacement can be materialized in an address register.
+            field.bias = *delta;
+        else
             return {};
         // Reassociate (base + A) + B as base + (A XOR B) only when no
         // offset bit can produce a carry. The base itself stays symbolic.
         if (base.lane_bits->kind == Kind::Address) {
-            if (support(*base.lane_bits) & support(*offset.lane_bits))
+            if (support(*base.lane_bits) & support(field))
                 return {};
-        } else if (base.lane_bits->kind != Kind::Base || offset.lane_bits->kind != Kind::Swizzled)
+        } else if (base.lane_bits->kind != Kind::Base || field.kind != Kind::Swizzled)
             return {};
-        return combine_xor(*base.lane_bits, *offset.lane_bits, Kind::Address);
+        return combine_xor(*base.lane_bits, field, Kind::Address);
     }
     if (word(a) && word(b) && (op == "or.b32" || op == "xor.b32")) {
         // OR is XOR only on disjoint possible-one bits.
