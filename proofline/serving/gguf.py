@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import pathlib
 import struct
@@ -11,7 +12,7 @@ from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline._native import hardware, inference
-from proofline._utils import strict_int
+from proofline._utils import strict_float, strict_int
 from proofline.config import Catalog, current_config, settings
 from proofline.hardware.devices import GPU
 from proofline.host.ir import BoundTarget, SemanticInput, physical
@@ -594,6 +595,63 @@ def packed_draft(source: GGUFInput | None, gen_len: int | None) -> GGUFSnapshot 
     return packed_input(source) if source is not None and generated > 0 else None
 
 
+def _acceptance(
+    k: int, policy_ratio: float, legacy: float | None, supplied: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """Normalize one window to output tokens per cycle. Input does not attest execution."""
+    if supplied is not None and legacy is not None:
+        raise ValueError("Supply either acceptance or the legacy output mean, not both")
+    source = "POLICY_ASSUMED"
+    metric, raw = "accepted_over_drafted", policy_ratio
+    cycles = None
+    window = None
+    if legacy is not None:
+        source, metric, raw = "USER_ASSUMED", "emitted_tokens_per_cycle", legacy
+    if supplied is not None:
+        required = {"spec_tokens", "metric", "value"}
+        if not isinstance(supplied, Mapping) or not required <= supplied.keys() <= required | {"window"}:
+            raise ValueError("acceptance requires spec_tokens, metric, value and optional window")
+        if strict_int(supplied["spec_tokens"], "acceptance.spec_tokens", min_val=1) != k:
+            raise ValueError("acceptance spec_tokens does not match this window")
+        window = supplied.get("window")
+        if window is not None and (not isinstance(window, str) or not window.strip()):
+            raise ValueError("acceptance window must be a nonempty identifier")
+        source, metric, raw = "USER_ASSUMED", supplied["metric"], supplied["value"]
+    alpha = None
+    if metric == "emitted_tokens_per_cycle":
+        emitted = strict_float(raw, "emitted_tokens_per_cycle", min_val=1, max_val=k + 1)
+    elif metric == "accepted_draft_tokens_per_cycle":
+        emitted = 1 + strict_float(raw, metric, min_val=0, max_val=k)
+    elif metric == "accepted_over_drafted":
+        emitted = 1 + k * strict_float(raw, metric, min_val=0, max_val=1)
+    elif metric == "conditional_step_acceptance":
+        alpha = strict_float(raw, metric, min_val=0, max_val=1)
+        if alpha == 0 or alpha == 1:
+            emitted = 1 + k * alpha
+        else:
+            emitted = -math.expm1((k + 1) * math.log(alpha)) / (1 - alpha)
+    elif metric == "accepted_drafts_per_round":
+        if not isinstance(raw, (list, tuple)) or not raw:
+            raise ValueError("accepted_drafts_per_round requires nonempty per-cycle counts")
+        cycles = len(raw)
+        emitted = 1 + sum(strict_int(c, metric, min_val=0, max_val=k) for c in raw) / cycles
+        source = "USER_SUPPLIED_COUNTS"
+    else:
+        raise ValueError(f"Unknown acceptance metric {metric!r}")
+    return {
+        "source": source,
+        "metric": metric,
+        "spec_tokens": k,
+        "cycles": cycles,
+        "window": window,
+        "includes_base_token": True,
+        "emitted_tokens_per_cycle": emitted,
+        "accepted_draft_tokens_per_cycle": emitted - 1,
+        "accepted_over_drafted": (emitted - 1) / k,
+        "conditional_step_acceptance": alpha,
+    }
+
+
 def analyze_gguf_generation(
     gguf_path: GGUFInput,
     gpu: GPU | str | ConstraintIR | None = None,
@@ -606,12 +664,14 @@ def analyze_gguf_generation(
     draft_gguf_path: GGUFInput | None = None,
     spec_tokens: int = 0,
     expected_accept_tokens: float | None = None,
+    acceptance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Compute exact zero-RAM hardware Roofline lower bounds directly from `.gguf` model header(s).
+    """Compute zero-RAM hardware Roofline lower bounds directly from `.gguf` model header(s).
 
     Supports dense, MoE, and hybrid SSM/Gated-DeltaNet + GQA models (e.g. `qwen35`), exact GGML
     `q4_0`/`q8_0`/`f16` KV-cache block sizing, allocated context VRAM overflow checks, and optional
     speculative decoding (`draft_gguf_path` + `spec_tokens`, both block-diffusion `dflash` and AR drafts).
+    Legacy `expected_accept_tokens` is a total including one base token, not measured evidence.
     """
     with physical(gpu) as target:
         return packed_generation(
@@ -625,6 +685,7 @@ def analyze_gguf_generation(
             draft=packed_draft(draft_gguf_path, gen_len),
             spec_tokens=spec_tokens,
             expected_accept_tokens=expected_accept_tokens,
+            acceptance=acceptance,
         )
 
 
@@ -640,6 +701,7 @@ def packed_generation(
     draft: GGUFSnapshot | None = None,
     spec_tokens: int = 0,
     expected_accept_tokens: float | None = None,
+    acceptance: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Price a normalized tensor packing against one pinned physical environment."""
     convention: Mapping[str, Any] = settings("serving")
@@ -686,7 +748,14 @@ def packed_generation(
     )
     q_ssm_state_one_way: float = b_sz * state_elements * policy.ssm_state_bytes
     kv_unit_per_tok: float = n_full * b_sz * hkv * dh_kv_sum * b_kv
-    k_spec: int = max(0, int(spec_tokens)) if t_gen else 0
+    k_spec = strict_int(spec_tokens, "spec_tokens", min_val=0)
+    if not t_gen:
+        k_spec = 0
+    elif k_spec >= t_gen:
+        raise ValueError("spec_tokens + one base token must fit within gen_len")
+    if not k_spec and (expected_accept_tokens is not None or acceptance is not None):
+        raise ValueError("acceptance requires a nonempty speculative window")
+    normalized = _acceptance(k_spec, policy.spec_accept_ratio, expected_accept_tokens, acceptance) if k_spec else None
     native_model: inference.PackedModel = inference.PackedModel(
         always_b,
         routed_pool_b,
@@ -715,7 +784,7 @@ def packed_generation(
     )
 
     spec_summary: dict[str, Any] | None = None
-    if k_spec > 0:
+    if normalized is not None:
         v_batch: int = 1 + k_spec
         t_target_verify_s: float = result.verify_seconds
         if draft_info is not None:
@@ -738,19 +807,16 @@ def packed_generation(
             w_draft, q_draft, draft_stages, f_tc, bw, tau_g
         )
         t_cycle_s: float = t_target_verify_s + t_draft_s
-        exp_acc: float = (
-            float(expected_accept_tokens)
-            if expected_accept_tokens is not None
-            else (1.0 + policy.spec_accept_ratio * float(k_spec))
-        )
-        exp_acc = max(1.0, min(float(v_batch), exp_acc))
+        exp_acc = normalized["emitted_tokens_per_cycle"]
         spec_summary = {
             "spec_tokens": k_spec,
             "draft_name": draft_info["name"] if draft_info else "builtin_mtp",
             "is_block_diffusion_draft": bool(draft_info["is_block_diffusion_draft"])
             if draft_info
             else False,
-            "has_empirical_acceptance": expected_accept_tokens is not None,
+            "has_empirical_acceptance": False,
+            "acceptance": normalized,
+            "scope": "steady_state_full_cycle_model",
             "cycle_floor_ms": t_cycle_s * 1e3,
             "target_verify_floor_ms": t_target_verify_s * 1e3,
             "draft_propose_floor_ms": t_draft_s * 1e3,

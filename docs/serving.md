@@ -373,6 +373,33 @@ of a finite request. Shrink the window again as the remaining length falls.
 Neither protocol correctness, speedup nor the separate KV estimate is
 certified by the trajectory proof.
 
+### GGUF acceptance inputs
+
+For `analyze_gguf_generation` and `advise_gguf_graph`, set `spec_tokens=K`
+and optionally pass, for example:
+
+```python
+acceptance = {"spec_tokens": 4, "metric": "conditional_step_acceptance", "value": 0.6}
+```
+
+This yields **2.3056** output tokens per full cycle. The policy
+`spec_accept_ratio=0.6` instead means the fraction of drafted tokens accepted
+(`accepted_over_drafted`), yielding **3.4**. Other metrics are
+`accepted_draft_tokens_per_cycle` (0…K), `emitted_tokens_per_cycle` (1…K+1),
+or `accepted_drafts_per_round` (nonempty list of integers, 0…K). The optional
+`window` labels the sample. The legacy scalars `expected_accept_tokens` and
+`mean_accept_len` both mean **total output**, including the base token.
+Specify one representation only. Neither a scalar nor a supplied ledger
+proves its own origin; inspect `speculative.acceptance.source`. Likewise,
+`measured_cycle_ms` is an unverified caller assertion, not a paired report.
+
+The advisor fits a constant conditional probability to this one window's
+mean and extrapolates it to other K, including K=0 as a fallback. Different
+prefix survival distributions can give the same mean; this extrapolation is
+a modeling assumption. Verify the actual output distribution and measure
+each proposed window. Estimates are for full cycles, not the final short
+tail of a request.
+
 ## Prompt-only requests
 
 ```bash

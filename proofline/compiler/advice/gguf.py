@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from proofline._native import gguf_advice as native
 from proofline._native import routing
+from proofline._utils import strict_float
 from proofline.compiler.advice.prescriptions import GraphPrescription
 from proofline.compiler.plans.policy import GGUF, current_policy
 from proofline.config import settings
@@ -38,10 +39,12 @@ def advise_gguf_graph(
     draft_gguf_path: GGUFInput | None = None,
     spec_tokens: int = 0,
     mean_accept_len: float | None = None,
+    acceptance: Mapping[str, Any] | None = None,
     measured_cycle_ms: float | None = None,
 ) -> dict[str, Any]:
     """Inspect every layer/tensor of a `.gguf` model (+ optional speculative draft) and rank
     concrete computation-graph & speculative-dispatch optimizations by `saved_us` per pass/cycle.
+    Legacy `mean_accept_len` counts all emitted tokens, including the base token.
     """
     convention: Mapping[str, Any] = settings("serving")
     # The advisor historically uses the general generation horizon. Bind it
@@ -61,6 +64,7 @@ def advise_gguf_graph(
             draft=packed_draft(draft_gguf_path, gen_len),
             spec_tokens=spec_tokens,
             expected_accept_tokens=mean_accept_len,
+            acceptance=acceptance,
         )
         return advise_packed(
             packed,
@@ -68,7 +72,6 @@ def advise_gguf_graph(
             base_rep,
             batch,
             has_draft=draft_gguf_path is not None,
-            mean_accept_len=mean_accept_len,
             measured_cycle_ms=measured_cycle_ms,
         )
 
@@ -80,7 +83,6 @@ def advise_packed(
     batch: int,
     *,
     has_draft: bool = False,
-    mean_accept_len: float | None = None,
     measured_cycle_ms: float | None = None,
 ) -> dict[str, Any]:
     """Rank the same packed tensors and generation trajectory as the check."""
@@ -93,6 +95,8 @@ def advise_packed(
     gen_len = int(base_rep["gen_len"])
     spec_tokens = int(base_rep["speculative"]["spec_tokens"]) if base_rep["speculative"] else 0
 
+    if measured_cycle_ms is not None:
+        measured_cycle_ms = strict_float(measured_cycle_ms, "measured_cycle_ms", exclusive_min=0.0)
     study: native.Study = native.Study(
         base_rep, device, policy, batch, has_draft, measured_cycle_ms
     )
@@ -182,7 +186,6 @@ def advise_packed(
                 }
             case native.Change.DRAFT_LENGTH:
                 cur_k: int = spec_tokens
-                has_empirical: bool = mean_accept_len is not None
                 alpha_est: float = advice.alpha
                 gain_ratio: float = advice.gain
                 sweep_rows: list[dict[str, Any]] = [
@@ -195,7 +198,7 @@ def advise_packed(
                     for trial in advice.sweep
                 ]
                 category = "speculative_draft_schedule_tuning"
-                target = f"Draft window K={cur_k} -> K={advice.best_tokens} (step alpha={alpha_est:.2f}, empirical={has_empirical})"
+                target = f"Draft window K={cur_k} -> K={advice.best_tokens} (fitted step alpha={alpha_est:.2f})"
                 action = (
                     f"Try K={advice.best_tokens} (verify batch M={advice.best_batch})"
                     if advice.best_tokens else "Try disabling speculation"
@@ -204,7 +207,8 @@ def advise_packed(
                     "conditional acceptance across windows. Validate output distribution and time on target."
                 )
                 details = {
-                    "has_empirical_acceptance": has_empirical,
+                    "has_empirical_acceptance": False,
+                    "acceptance": base_rep["speculative"]["acceptance"],
                     "inferred_step_alpha": round(alpha_est, 3),
                     "best_k_in_sweep": advice.best_tokens,
                     "gain_pct": round(gain_ratio * 100.0, 2),
@@ -246,6 +250,15 @@ def advise_packed(
         "device": device.name,
         "roofline_floor_ms": round(advice.floor_ms, 3),
         "reference_current_ms": round(advice.reference_ms, 3),
+        "reference_source": "model_estimate" if measured_cycle_ms is None else "user_supplied_unverified",
+        "speculative": base_rep["speculative"],
+        "window_model": {
+            "source_k": spec_tokens,
+            "inferred_step_alpha": advice.alpha,
+            "extrapolation": "constant_conditional_prefix_acceptance",
+            "output_unit": "emitted_tokens_including_base",
+            "evidence": "model_only",
+        } if spec_tokens else None,
         "optimizable_headroom_ms": round(advice.headroom_ms, 3),
         "prescriptions": prescriptions,
     }
