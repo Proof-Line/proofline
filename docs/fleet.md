@@ -104,6 +104,21 @@ the capacity decision is mean-only. These are analytical KV checks, not a
 simulation of arrivals, allocator fragmentation, preemption or tail latency.
 The latency approximation still uses traffic moments and prompt quantiles.
 
+To bind an intended measurement before collecting data, supply an explicit
+`arrival_qps` and `serving_context` (CLI: `--arrival-qps 2 --serving-context`
+followed by one JSON object; same keys on MCP and Python):
+
+```json
+{"engine":"example","engine_version":"1.0","weights_revision":"weights-1",
+ "window_id":"trial-1","expected_requests":100,"concurrency":8}
+```
+
+This is a **planned** post-warmup window, not an observation. `serving_identity`
+lists the expected labels, image revisions, effective TP/EP, replica and
+batch layout, cache policy and traffic/deployment revisions. The configured
+concurrency is a run label, not a queue-depth prediction. `prediction_revision`
+detects accidental edits to the saved forecast; it does not authenticate a log.
+
 For tensor entries use `--batch-size` for B, `--seq-len` or `--prompt-len` for
 new tokens T, and `--context-len` for a separate context S (defaults to T).
 The corresponding Python and MCP keys are `batch_size`, `seq_len` or

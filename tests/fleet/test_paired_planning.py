@@ -375,6 +375,58 @@ def test_detached_request_mix_and_checkpoint_policy(
             },
         )
         assert cli == wire == engine.cluster(image, world_size=8, request_mix=mix)
+        context = {
+            "engine": "test",
+            "engine_version": "1.0",
+            "weights_revision": "weights-1",
+            "concurrency": 8,
+            "window_id": "run-1",
+            "expected_requests": 100,
+        }
+        main(
+            [
+                "cluster",
+                "serve",
+                *common,
+                "--arrival-qps",
+                "2",
+                "--serving-context",
+                json.dumps(context),
+            ]
+        )
+        bound = json.loads(capsys.readouterr().out)
+        options: Record = {
+            "world_size": 8,
+            "arrival_qps": 2,
+            "serving_context": context,
+        }
+        assert (
+            bound
+            == dispatch(
+                "proofline_cluster",
+                {
+                    "action": "serve",
+                    "model": model,
+                    "constraints": site.to_dict(),
+                    **options,
+                },
+            )
+            == engine.cluster(image, **options)
+        )
+        assert bound["serving_identity"].items() >= context.items()
+        assert bound["serving_identity"]["chunked_prefill"] is False
+        assert (
+            engine.cluster(image, **{**options, "world_size": 4})["deployment_revision"]
+            != bound["deployment_revision"]
+        )
+        with pytest.raises(ValueError, match="arrival_qps"):
+            engine.cluster(image, serving_context=context)
+        with pytest.raises(ValueError, match="expected_requests"):
+            engine.cluster(
+                image,
+                arrival_qps=2,
+                serving_context={**context, "expected_requests": True},
+            )
     main(
         [
             "cluster",

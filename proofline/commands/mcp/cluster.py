@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 
 
 def description() -> dict[str, Any]:
+    from proofline.fleet.serving_evidence import CONTEXT_COUNTS, CONTEXT_LABELS
+
     policy: dict[str, Any] = effective_settings("cluster")
     models: dict[str, Any] = fields("model")
     properties: dict[str, Any] = {
@@ -86,6 +88,12 @@ def description() -> dict[str, Any]:
         "gen_len": _i(1),
         "gen_len_cv": _n(0.0, 5.0),
         "request_mix": {"type": "array", "minItems": 1, "items": _OBJ},
+        "serving_context": {
+            "type": "object",
+            "properties": {**{k: _ns() for k in CONTEXT_LABELS}, **{k: _i(1) for k in CONTEXT_COUNTS}},
+            "required": list(CONTEXT_LABELS + CONTEXT_COUNTS),
+            "additionalProperties": False,
+        },
         "arrival_qps": _n(gt=0.0),
         "ttft_p99_slo_ms": _n(gt=0.0),
         "tpot_p99_slo_ms": _n(gt=0.0),
@@ -215,6 +223,7 @@ def description() -> dict[str, Any]:
                         "gen_len",
                         "gen_len_cv",
                         "request_mix",
+                        "serving_context",
                         "arrival_qps",
                         "ttft_p99_slo_ms",
                         "tpot_p99_slo_ms",
@@ -229,6 +238,7 @@ def description() -> dict[str, Any]:
                         "depth_batching_mode",
                     ],
                     req=["model"],
+                    extra={"dependentRequired": {"serving_context": ["arrival_qps"]}},
                 ),
                 _act_branch(
                     "reconcile",
@@ -434,6 +444,7 @@ def _serve(args: dict[str, Any]) -> dict[str, Any]:
         gen_len_mean=_req_strict_int(args, "gen_len", policy["gen_len"], min_val=1),
         gen_len_cv=_req_strict_float(args, "gen_len_cv", policy["gen_cv"], min_val=0.0, max_val=5.0),
         request_mix=req_mix,
+        serving_context=args.get("serving_context"),
         arrival_qps=_req_strict_float(args, "arrival_qps", 1.0, min_val=0.0, exclusive_min=True)
         if "arrival_qps" in args
         else None,
