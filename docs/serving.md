@@ -349,6 +349,30 @@ explicit function arguments and CLI flags override their respective request
 defaults. Both use the selected serving policy. A nested `use_config` creates a
 separate snapshot, including the cache of lowered machine and precision inputs.
 
+## Interpreting speculative windows
+
+For conditional prefix acceptance `alpha`, one round produces a base token
+plus accepted drafts, with mean `1 + alpha + ... + alpha**gamma`. The
+stationary model divides `V + gamma*(D+c)` by this mean. Strict improvement
+is possible iff `alpha*V > D+c` without a window limit. This says nothing
+about a particular implementation preserving the target distribution.
+
+The rational `speculative_decoding_exact_bounds` defaults to an uncapped
+search; the native floating evaluator defaults to 64. `search_truncated`
+means one more draft would **strictly** help, not merely that the selected
+window equals the limit. At `(alpha,V,D,c)=(0.99,10,0.1,0)` the uncapped
+answer is 113; a 64-token cap returns 64 with truncation.
+
+`prove_llm_trajectory_z3(..., spec_alpha=..., spec_draft_ratio=...)` marks
+`proven` for the **base latency model only**. Optional speculation uses the
+mean base decode floor (picoseconds), linear draft cost and constant verify
+cost. `steady_state_gamma` respects `spec_max_gamma` (default 32).
+`optimal_gamma` also requires a whole first round to fit in `gen_len`;
+it minimizes the stationary ratio on that restricted domain, not the cost
+of a finite request. Shrink the window again as the remaining length falls.
+Neither protocol correctness, speedup nor the separate KV estimate is
+certified by the trajectory proof.
+
 ## Prompt-only requests
 
 ```bash
