@@ -302,9 +302,11 @@ bubble(const Model& m, const Training& t, const Layout& l, Count micro_batches) 
         return floor_units > 0.0 ? std::max(0.0, 1.0 - active_units / floor_units) : 0.0;
     }
     case Pipeline::bidirectional: {
-        // Sound DualPipe floor (`dualpipe_pipeline_lb`, MoECollectiveTightBounds.lean:346):
-        // matches saturated 3/19 at PP=8, M=16 and replaces the heuristic
-        // `dual_short_factor` overestimate for M < 2*PP.
+        // Unsaturated DualPipe (M < 2*PP) retains the published short-schedule
+        // estimate; saturated DualPipe uses the Lean-4-proved `dualpipe_pipeline_lb`
+        // (`MoECollectiveTightBounds.lean:346`, exact 3/19 at PP=8, M=16).
+        if (micro_batches / 2 < l.pp)
+            return idle / (t.dual_short_factor * b + idle);
         const double active_units = 3.0 * b;
         const double floor_units =
             dualpipe_pipeline_lb(l.pp, micro_batches, 1.0, 1.0, 1.0, 0.0, false);
