@@ -139,7 +139,10 @@ default exact policy admits pure expression reuse; the legacy optimizer
 defaults to algebraic evaluation. Reassociation preserves real arithmetic
 and can change rounding. Numerical mode allows algebraic edits, with
 tolerance evidence collected separately. An FX result is a detached,
-shape-specific evaluation snapshot. Use the [source exporter](source-export.md)
+shape-specific evaluation snapshot. Its shape probe uses independent inputs,
+parameters and buffers: even evaluation-mode operations such as embedding
+renormalization can update weights. Ordinary dense tensor views retain their
+storage relationships within a snapshot. Use the [source exporter](source-export.md)
 for runtime specialization and a loadable replacement with live parameters.
 
 For native callers, `transformation::rewrites::plan_rewrites` operates on a

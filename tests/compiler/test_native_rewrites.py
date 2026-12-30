@@ -177,6 +177,54 @@ def test_frozen_heads_remain_frozen_after_packing() -> None:
     assert [out.requires_grad for out in graph(x)] == [False, False, True]
 
 
+@pytest.mark.parametrize("with_buffer", [False, True])
+def test_fx_probe_does_not_renormalize_parameters_before_first_call(with_buffer: bool) -> None:
+    class Renorm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.tensor([[3., 4.], [0., 0.]]))
+            if with_buffer:
+                self.register_buffer("extra", torch.zeros(()))
+
+        def forward(self, index):
+            saved = self.weight.clone()
+            nn.functional.embedding(index, self.weight, max_norm=1.)
+            return saved.sum() + (self.extra if with_buffer else 0.)
+
+    model = Renorm()
+    index = torch.tensor([0])
+    graph, _ = optimize_fx_module(model, index)
+    assert graph.weight.data_ptr() != model.weight.data_ptr()
+    torch.testing.assert_close(graph.weight, model.weight)
+    for expected in (7., 1.4):
+        assert graph(index).item() == pytest.approx(expected)
+    assert model.weight.sum().item() == 7.
+
+
+@pytest.mark.parametrize("as_buffer", [False, True])
+def test_evaluation_snapshot_preserves_tied_views(as_buffer: bool) -> None:
+    class Alias(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.table = nn.Parameter(torch.tensor([[3., 4.], [0., 0.]]))
+            view = self.table.detach()[:, 1]
+            if as_buffer:
+                self.register_buffer("alias", view)
+            else:
+                self.alias = nn.Parameter(view, requires_grad=False)
+
+        def forward(self, index):
+            nn.functional.embedding(index, self.table, max_norm=1.)
+            return self.alias.sum()
+
+    original = Alias()
+    index = torch.tensor([0])
+    graph, _ = optimize_fx_module(original, index)
+    assert graph.alias.stride() == (2,) and graph.alias.storage_offset() == 1
+    assert graph(index).item() == pytest.approx(.8)
+    assert original.alias[0].item() == 4.
+
+
 def test_fx_probe_preserves_buffer_state_and_rng_across_two_calls() -> None:
     class Accumulator(nn.Module):
         def __init__(self) -> None:

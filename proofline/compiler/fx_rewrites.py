@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import operator
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypeVar
 
 import torch
 from torch import fx, nn
@@ -310,8 +310,23 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
     return stats
 
 
+_Module = TypeVar("_Module", bound=nn.Module)
+
+
+def _copy_state(model: _Module) -> _Module:
+    # Parameter.__deepcopy__ clones values individually. Seed the module copy
+    # with detached tensor copies sharing one storage memo, including buffers
+    # that are views of a parameter. Keep subclass-specific copy protocols.
+    memo: dict[int, Any] = {}
+    for p in model.parameters():
+        if type(p) is nn.Parameter and p.layout == torch.strided:
+            value = copy.deepcopy(p.detach(), memo)
+            memo[id(p)] = nn.Parameter(value, requires_grad=p.requires_grad)
+    return copy.deepcopy(model, memo)
+
+
 def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
-    snapshot: nn.Module = copy.deepcopy(model).eval()
+    snapshot = _copy_state(model).eval()
     if next(snapshot.buffers(), None) is None:
         return fx.symbolic_trace(snapshot)
     # FX normally reads buffers as constants. Keep buffer operations in
@@ -323,17 +338,14 @@ def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
     except fx.proxy.TraceError:
         # A Python branch on a constant buffer shape can still be handled
         # by the legacy tracer. Restart with an untouched evaluation copy.
-        return fx.symbolic_trace(copy.deepcopy(model).eval())
+        return fx.symbolic_trace(_copy_state(model).eval())
     return fx.GraphModule(snapshot, graph)
 
 
 def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
-    # A shape probe must not count as a real model invocation. Keep the
-    # original graph's buffers pristine and share read-only parameters.
-    if next(gm.buffers(), None) is None:
-        ShapeProp(gm).propagate(*inputs)
-        return
-    probe: fx.GraphModule = copy.deepcopy(gm, {id(p): p for p in gm.parameters()})
+    # Even eval-mode parameters can be written (e.g. embedding max_norm).
+    # Transplant only metadata; the probe must not advance executable state.
+    probe = _copy_state(gm)
     ShapeProp(probe).propagate(*inputs)
     for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
         if "tensor_meta" in observed.meta:
@@ -369,7 +381,7 @@ def optimize_fx_module(
         ):
             inputs: tuple[torch.Tensor, ...]
             if supplied and all(torch.is_tensor(x) for x in supplied):
-                inputs = tuple(x.detach().clone() for x in supplied)
+                inputs = copy.deepcopy(tuple(x.detach() for x in supplied))
             else:
                 inputs = (torch.zeros(*example_input, dtype=torch.float32),)
             _propagate_shapes(gm, inputs)
