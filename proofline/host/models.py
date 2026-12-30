@@ -6,7 +6,7 @@ import ast
 import importlib
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -166,7 +166,9 @@ def load_source_file(target: str) -> ModuleType:
         suffix += 1
         name = f"_proofline_{stem}_{suffix}"
     try:
-        loader.exec_module(module)
+        # A timestamp .pyc can match a same-size edit within the same second.
+        code = compile(Path(path).read_bytes(), path, "exec", dont_inherit=True)
+        exec(code, vars(module))  # noqa: S102 - explicitly trusted file selector
     except (ImportError, SyntaxError, OSError, KeyError, SystemExit) as exc:
         raise ValueError(
             f"cannot load module from file {target!r}: {type(exc).__name__}: {exc}"
@@ -179,11 +181,16 @@ def load_source_file(target: str) -> ModuleType:
 
 
 def _load_target_parts(
-    target: str, sym_name: str, pos_args: tuple[Any, ...], kw_args: dict[str, Any]
+    target: str, sym_name: str, pos_args: tuple[Any, ...], kw_args: dict[str, Any],
+    *, snapshot: Mapping[Path, bytes] | None = None,
 ) -> object:
     """Load `'pkg.module:factory'`, `'path/to/file.py:factory'`, or `'file.py:Class(d=512)'` as a zero-arg callable."""
     m: ModuleType
-    if target.casefold().endswith(".py"):
+    if snapshot is not None:
+        from .project import ProjectModules
+
+        m = ProjectModules(Path(target), snapshot=snapshot).entry()
+    elif target.casefold().endswith(".py"):
         m = load_source_file(target)
     else:
         try:
@@ -222,12 +229,14 @@ def instantiate_factory(
         return factory(), False
 
 
-def _instantiate_model(spec: str, *, meta_init: bool = True) -> tuple[str, Any]:
+def _instantiate_model(
+    spec: str, *, meta_init: bool = True, snapshot: Mapping[Path, bytes] | None = None
+) -> tuple[str, Any]:
     from proofline.host.targets import resolve_target
 
     spec = resolve_target(spec, None).spec
     target, symbol, args, kwargs, display_name = _split_spec_and_call(spec)
-    factory: Any = _load_target_parts(target, symbol, args, kwargs)
+    factory: Any = _load_target_parts(target, symbol, args, kwargs, snapshot=snapshot)
     if not callable(factory):
         raise ValueError(f"model target {spec!r} is not callable")  # noqa: TRY004 - invalid selector
     try:

@@ -64,7 +64,10 @@ seeded synthetic parameters and inputs. Integer index inputs use zeros.
 This measures generated operations, not the original learned weights. Use
 `--project-root DIR` to execute a matching Python checkout instead. The loader
 recompiles its source files and verifies the saved definitions before invoking
-the factory. Use `--factory 'Projection(width=16)'` for constructor arguments,
+the factory. Execution uses the same source bytes, not timestamp-based bytecode.
+Compile all local dependencies, including package initializers. Imports outside
+the source project, explicit dynamic imports and files read by trusted user
+code are not part of the snapshot. Use `--factory 'Projection(width=16)'` for constructor arguments,
 `--candidate-root` and `--candidate-factory` for another checkout or constructor,
 and `--candidate-entry` for an alternate function. The `source` method executes
 the selected constructor; it can load weights if the constructor does so.
