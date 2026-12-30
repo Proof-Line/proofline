@@ -17,6 +17,7 @@ from proofline._native.evidence import union_duration as _interval_union_len
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline._utils import strict_float as _strict_float
 from proofline.config import settings
+from proofline.fleet import serving_evidence
 from proofline.hardware.devices import dtype_bytes
 
 
@@ -183,7 +184,7 @@ def parse_nccl_trace(source: Any) -> dict[str, Any]:
     return _sanitize_json(
         {
             "artifact": "nccl_kineto_trace",
-            "provenance": "MEASURED",
+            "provenance": "USER_SUPPLIED",
             "valid_gpu_events": valid_events,
             "trace_span_ms": round(span_us / 1e3, 3),
             "compute_union_ms": round(comp_us / 1e3, 3),
@@ -268,7 +269,7 @@ def parse_flight_recorder(source: Any) -> dict[str, Any]:
     return _sanitize_json(
         {
             "artifact": "pytorch_flight_recorder",
-            "provenance": "MEASURED",
+            "provenance": "USER_SUPPLIED",
             "total_entries": len(entries),
             "stalled_collectives_count": len(stalled),
             "stalled_collectives_sample": stalled[:10],
@@ -282,23 +283,31 @@ def parse_flight_recorder(source: Any) -> dict[str, Any]:
     )
 
 
-def _parse_records_json_or_csv(source: Any) -> list[dict[str, Any]]:
+def _parse_records_json_or_csv(
+    source: Any, *, header: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
     txt, obj = _load_text_or_obj(source)
     if obj is not None:
         if isinstance(obj, dict):
-            for key in ("records", "steps", "requests", "rows"):
-                if isinstance(obj.get(key), list):
-                    return [dict(r) for r in obj[key] if isinstance(r, Mapping)]
-            return [dict(obj)]
+            arrays = [k for k in ("records", "steps", "requests", "rows") if isinstance(obj.get(k), list)]
+            if not arrays:
+                return [dict(obj)]
+            if len(arrays) != 1:
+                raise ValueError("ambiguous telemetry arrays")
+            if header is not None:
+                header.update({k: v for k, v in obj.items() if k != arrays[0]})
+            obj = obj[arrays[0]]
         if isinstance(obj, list):
-            return [dict(r) for r in obj if isinstance(r, Mapping)]
+            if any(not isinstance(r, Mapping) for r in obj):
+                raise ValueError("each telemetry row must be an object")
+            return [dict(r) for r in obj]
         raise ValueError("structured log must be a JSON object, array, JSONL, or CSV")
     assert txt is not None
     stripped = txt.lstrip()
     if stripped.startswith(("{", "[")):
         try:
             parsed = json.loads(stripped)
-            return _parse_records_json_or_csv(parsed)
+            return _parse_records_json_or_csv(parsed, header=header)
         except json.JSONDecodeError:
             # Try JSONL
             rows: list[dict[str, Any]] = []
@@ -307,8 +316,9 @@ def _parse_records_json_or_csv(source: Any) -> list[dict[str, Any]]:
                 if not ln_s:
                     continue
                 item = json.loads(ln_s)
-                if isinstance(item, Mapping):
-                    rows.append(dict(item))
+                if not isinstance(item, Mapping):
+                    raise ValueError("each telemetry row must be an object")
+                rows.append(dict(item))
             if rows:
                 return rows
             raise ValueError("failed to parse JSON/JSONL telemetry log")
@@ -331,7 +341,7 @@ def _opt_num(row: Mapping[str, Any], *keys: str) -> float | None:
                 continue
             try:
                 f = float(val)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
             if math.isfinite(f):
                 return f
@@ -405,7 +415,7 @@ def parse_cluster_training_log(source: Any) -> dict[str, Any]:
     return _sanitize_json(
         {
             "artifact": "cluster_training_log",
-            "provenance": "MEASURED",
+            "provenance": "USER_SUPPLIED",
             "num_records": len(rows),
             "step_ms_mean": round(mean_step, 3) if mean_step is not None else None,
             "step_ms_p50": round(p50_step, 3) if p50_step is not None else None,
@@ -426,8 +436,18 @@ def parse_cluster_training_log(source: Any) -> dict[str, Any]:
 
 
 def parse_serving_latency_log(source: Any) -> dict[str, Any]:
-    """Parse production inference latency telemetry (JSON, JSONL, or CSV)."""
-    rows = _parse_records_json_or_csv(source)
+    """Summarize supplied latency rows; identity and joint coverage stay explicit."""
+    header: dict[str, Any] = {}
+    rows = _parse_records_json_or_csv(source, header=header)
+    paired = 0
+
+    def latency(row: Mapping[str, Any], name: str) -> float | None:
+        values = [_opt_num(row, key) for key in (name + "_ms", name.upper() + "_ms") if key in row]
+        if not values or len(set(values)) > 1:
+            return None
+        value = values[0]
+        return value if value is not None and value > 0 else None
+
     ttfts: list[float] = []
     tpots: list[float] = []
     kv_ms: list[float] = []
@@ -437,12 +457,13 @@ def parse_serving_latency_log(source: Any) -> dict[str, Any]:
     depth_hist: dict[int, int] = {}
 
     for r in rows:
-        v = _opt_num(r, "ttft_ms", "TTFT_ms")
-        if v is not None and v >= 0:
-            ttfts.append(v)
-        v = _opt_num(r, "tpot_ms", "TPOT_ms")
-        if v is not None and v >= 0:
-            tpots.append(v)
+        ttft, tpot = latency(r, "ttft"), latency(r, "tpot")
+        if ttft is not None:
+            ttfts.append(ttft)
+        if tpot is not None:
+            tpots.append(tpot)
+        if ttft is not None and tpot is not None:
+            paired += 1
         v = _opt_num(r, "kv_transfer_ms", "kv_xfer_ms")
         if v is not None and v >= 0:
             kv_ms.append(v)
@@ -451,9 +472,10 @@ def parse_serving_latency_log(source: Any) -> dict[str, Any]:
             q_ms.append(v)
         if "prefix_hit" in r and r["prefix_hit"] is not None and r["prefix_hit"] != "":
             raw_h = r["prefix_hit"]
-            hit_obs += 1
-            if raw_h is True or str(raw_h).strip().lower() in ("1", "true", "yes"):
-                hits += 1
+            truth = str(raw_h).strip().lower()
+            if truth in ("0", "false", "no", "1", "true", "yes"):
+                hit_obs += 1
+                hits += int(truth in ("1", "true", "yes"))
         ld = _opt_num(r, "loop_depth", "depth_steps")
         if ld is not None and ld >= 1:
             di = round(ld)
@@ -473,14 +495,21 @@ def parse_serving_latency_log(source: Any) -> dict[str, Any]:
     return _sanitize_json(
         {
             "artifact": "serving_latency_log",
-            "provenance": "MEASURED",
+            "provenance": "USER_SUPPLIED",
+            **serving_evidence.observed_identity(header, rows),
             "num_requests": len(rows),
+            "n_valid_ttft": len(ttfts),
+            "n_valid_tpot": len(tpots),
+            "n_paired": paired,
+            "paired_coverage": paired / len(rows) if rows else 0.0,
+            "n_queue_wait": len(q_ms),
+            "n_prefix_hit": hit_obs,
             "TTFT_p50_ms": round(_percentile(ttfts, 0.50), 2) if ttfts else None,
             "TTFT_p95_ms": round(_percentile(ttfts, 0.95), 2) if ttfts else None,
-            "TTFT_p99_ms": round(_percentile(ttfts, 0.99), 2) if ttfts else None,
+            "TTFT_p99_ms": _percentile(ttfts, 0.99) if ttfts else None,
             "TPOT_p50_ms": round(_percentile(tpots, 0.50), 3) if tpots else None,
             "TPOT_p95_ms": round(_percentile(tpots, 0.95), 3) if tpots else None,
-            "TPOT_p99_ms": round(_percentile(tpots, 0.99), 3) if tpots else None,
+            "TPOT_p99_ms": _percentile(tpots, 0.99) if tpots else None,
             "kv_transfer_p95_ms": round(_percentile(kv_ms, 0.95), 2) if kv_ms else None,
             "queue_wait_p99_ms": round(_percentile(q_ms, 0.99), 2) if q_ms else None,
             "measured_prefix_hit_rate": round(hits / float(hit_obs), 4) if hit_obs > 0 else None,
@@ -566,8 +595,9 @@ def reconcile_cluster_evidence(
                 "measured": round(meas_v, 4),
                 "unit": unit,
                 "delta_pct": round(err_pct, 2),
+                "numeric_ratio": meas_v / pred_v if pred_v > 0 else None,
                 "status": status,
-                "direction": "worse" if ((meas_v > pred_v) == higher_is_worse) else "better",
+                "direction": "equal" if meas_v == pred_v else "worse" if ((meas_v > pred_v) == higher_is_worse) else "better",
             }
         )
 
@@ -575,7 +605,7 @@ def reconcile_cluster_evidence(
     # or catalogs are gone. A ranked study's actionable prediction is its winner.
     identity: dict[str, Any] = {
         key: prediction[key]
-        for key in ("semantic_revision", "binding_revision", "constraint_revision", "system_revision", "semantic_kind")
+        for key in ("semantic_revision", "binding_revision", "constraint_revision", "system_revision", "semantic_kind", "traffic_revision", "deployment_revision", "prediction_revision")
         if prediction is not None and key in prediction
     }
     if prediction and prediction.get("kind") == "cluster_training_recommend":
@@ -718,42 +748,53 @@ def reconcile_cluster_evidence(
         ):
             buckets_ms["straggler_tail"] += tl["step_ms_p99"] - tl["step_ms_p50"]
 
-    # 4. Serving latency log reconciliation
+    # 4. Keep numeric diagnostics for legacy logs, but never infer a run
+    # identity from the forecast or combine partial samples into a matched P99.
+    window: dict[str, Any] | None = None
     if "serving_log" in parsed:
         sl = parsed["serving_log"]
-        sel = (prediction or {}).get("selected") if pred_kind == "cluster_inference" else prediction
+        window = serving_evidence.check_window(prediction, sl)
+        sel = (
+            (prediction or {}).get("selected")
+            if pred_kind == "cluster_inference"
+            else prediction
+        )
         if isinstance(sel, Mapping):
-            _add_check("serving_TTFT_p99_ms", sel.get("TTFT_p99_ms"), sl["TTFT_p99_ms"], "ms")
-            _add_check("serving_TPOT_p99_ms", sel.get("TPOT_p99_ms"), sl["TPOT_p99_ms"], "ms")
-            if sl["kv_transfer_p95_ms"] is not None:
-                pred_kv = (
-                    (sel.get("kv_transfer") or {}).get("exposed_ttft_ms")
-                    if isinstance(sel.get("kv_transfer"), Mapping)
-                    else None
-                )
-                _add_check("serving_kv_transfer_ms", pred_kv, sl["kv_transfer_p95_ms"], "ms")
-                buckets_ms["kv_transfer"] += max(
-                    0.0, sl["kv_transfer_p95_ms"] - float(pred_kv or 0.0)
-                )
-            if sl["queue_wait_p99_ms"] is not None:
-                pred_q = sel.get("queue_wait_p99_ms")
-                _add_check("serving_queue_wait_p99_ms", pred_q, sl["queue_wait_p99_ms"], "ms")
-                buckets_ms["queuing_hol"] += max(
-                    0.0, sl["queue_wait_p99_ms"] - float(pred_q or 0.0)
-                )
-                if pred_q is not None and sl["queue_wait_p99_ms"] > float(pred_q) * 1.5:
-                    actions.append(
-                        "Measured P99 queue wait exceeds model: enable KV-aware routing, chunked prefill, or expand prefill pool."
+            for metric in ("TTFT_p99_ms", "TPOT_p99_ms"):
+                _add_check("serving_" + metric, sel.get(metric), sl[metric], "ms")
+                if not window["eligible"]:
+                    checks[-1]["numeric_status"] = checks[-1]["status"]
+                    checks[-1]["status"] = "UNVERIFIED"
+            if window["eligible"]:
+                # A transfer P95 is not comparable to the modeled exposed TTFT component.
+                if sl["n_queue_wait"] == sl["num_requests"]:
+                    pred_q = sel.get("queue_wait_p99_ms")
+                    _add_check(
+                        "serving_queue_wait_p99_ms",
+                        pred_q,
+                        sl["queue_wait_p99_ms"],
+                        "ms",
                     )
-            if sl["measured_prefix_hit_rate"] is not None:
-                pred_h = sel.get("effective_prefix_hit_rate")
-                _add_check(
-                    "prefix_cache_hit_rate",
-                    pred_h,
-                    sl["measured_prefix_hit_rate"],
-                    "ratio",
-                    higher_is_worse=False,
-                )
+                    if pred_q is not None:
+                        buckets_ms["queuing_hol"] += max(
+                            0.0, sl["queue_wait_p99_ms"] - pred_q
+                        )
+                        if sl["queue_wait_p99_ms"] > pred_q * 1.5:
+                            actions.append(
+                                "P99 queue wait exceeds the model: inspect routing and prefill capacity."
+                            )
+                if sl["n_prefix_hit"] == sl["num_requests"]:
+                    _add_check(
+                        "prefix_cache_hit_rate",
+                        sel.get("effective_prefix_hit_rate"),
+                        sl["measured_prefix_hit_rate"],
+                        "ratio",
+                        higher_is_worse=False,
+                    )
+        if not window["eligible"]:
+            actions.append(
+                "Check serving identity and provide a complete, distinct paired request window before calibration."
+            )
 
     # Summarize status & dominant gap bucket
     statuses = [c["status"] for c in checks]
@@ -766,22 +807,32 @@ def reconcile_cluster_evidence(
         if "CONFIRMED" in statuses
         else "UNVERIFIED"
     )
+    if window is not None and not window["eligible"] and overall == "CONFIRMED":
+        overall = "UNVERIFIED"
     rounded_buckets = {k: round(v, 3) for k, v in buckets_ms.items()}
     total_gap = sum(rounded_buckets.values())
     dom_bucket = (
-        max(rounded_buckets, key=rounded_buckets.__getitem__) if total_gap > 0.0 else "none"
+        max(rounded_buckets, key=rounded_buckets.__getitem__)
+        if total_gap > 0.0
+        else "none"
     )
 
-    # Compute calibration multiplier if step or TTFT/TPOT paired prediction exists
+    # A numeric comparison is not permission to calibrate unbound evidence.
     cal_ratio: float | None = None
-    for c in checks:
-        if (
-            c["metric"] in ("training_step_p50_ms", "trace_step_span_ms", "serving_TTFT_p99_ms")
-            and c.get("predicted")
-            and c.get("measured")
-        ):
-            cal_ratio = round(float(c["measured"]) / float(c["predicted"]), 4)
-            break
+    if window and window["eligible"] and overall == "CONFIRMED":
+        for c in checks:
+            if c["metric"] == "serving_TTFT_p99_ms" and c.get("numeric_ratio"):
+                cal_ratio = round(c["numeric_ratio"], 4)
+                break
+    if not actions:
+        actions.append(
+            {
+                "CONFIRMED": "Comparable metrics agree within tolerance for the supplied data.",
+                "WARN": "Inspect the reported deviations before relying on the model.",
+                "REFUTED": "Investigate out-of-tolerance metrics before using the prediction.",
+                "UNVERIFIED": "Provide comparable observations and a matching prediction.",
+            }[overall]
+        )
 
     return _sanitize_json(
         {
@@ -793,11 +844,12 @@ def reconcile_cluster_evidence(
             "gap_attribution_ms": rounded_buckets,
             "dominant_gap_bucket": dom_bucket,
             "suggested_calibration_scale": cal_ratio,
-            "prescriptions": actions
-            or [
-                "Observed production telemetry aligns with Proofline cluster model within tolerance."
-            ],
+            "prescriptions": actions,
+            "serving_window": window,
+            "comparison_scope": "bound_serving_window"
+            if window and window["eligible"]
+            else "numeric_only",
             "parsed_evidence": parsed,
-            "provenance": "MEASURED_RECONCILED",
+            "provenance": "USER_SUPPLIED_RECONCILIATION",
         }
     )
