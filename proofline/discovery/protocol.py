@@ -29,6 +29,11 @@ _FIELDS = {
     "emit": {"value", "next"},
     "halt": set(),
 }
+_COUNTS = ("remaining", "pending_count")
+_SYMBOLS = ("last", "first_pending", "last_pending")
+_MASS = r"^[0-9]{1,18}(/[1-9][0-9]{0,17})?$"
+_MAX_BLOCKS = 4096
+_MAX_CHOICES = 64
 _MAX_HORIZON = 128
 _MAX_STEPS = 1024
 _DEFAULT_STEPS = 256
@@ -49,9 +54,7 @@ def _mapping(value: object, where: str) -> dict[str, Any]:
 
 
 def _probability(value: object) -> Fraction:
-    if type(value) not in (str, int, Fraction) or not re.fullmatch(
-        r"[0-9]{1,18}(?:/[1-9][0-9]{0,17})?", str(value)
-    ):
+    if type(value) not in (str, int, Fraction) or not re.fullmatch(_MASS, str(value)):
         raise ValueError(
             "probability must be an exact nonnegative integer or p/q (up to 18 digits per part)"
         )
@@ -85,8 +88,8 @@ class _Program:
             raise ValueError("program requires exactly entry and blocks")
         self.start = _State(_name(source["entry"]))
         self.blocks = _mapping(source["blocks"], "blocks")
-        if not 1 <= len(self.blocks) <= 4096:
-            raise ValueError("expected 1 to 4096 protocol blocks")
+        if not 1 <= len(self.blocks) <= _MAX_BLOCKS:
+            raise ValueError(f"expected 1 to {_MAX_BLOCKS} protocol blocks")
         self.draws: dict[str, tuple[tuple[str, Fraction], ...]] = {}
         targets = {self.start.pc}
         for label, raw in self.blocks.items():
@@ -99,8 +102,8 @@ class _Program:
                     targets.add(_name(block[field]))
             if op == "draw":
                 row = _mapping(block["choices"], "choices")
-                if not 1 <= len(row) <= 64:
-                    raise ValueError("draw requires 1 to 64 choices")
+                if not 1 <= len(row) <= _MAX_CHOICES:
+                    raise ValueError(f"draw requires 1 to {_MAX_CHOICES} choices")
                 choices = {name: _probability(row[name]) for name in sorted(row)}
                 if sum(choices.values()) != 1:
                     raise ValueError(f"draw probabilities at {label} must sum to one")
@@ -109,11 +112,11 @@ class _Program:
                 block["choices"] = {name: str(p) for name, p in choices.items()}
             elif op == "branch":
                 key, value = block["field"], block["equals"]
-                if key in ("remaining", "pending_count"):
+                if key in _COUNTS:
                     block["equals"] = strict_int(
                         value, "equals", min_val=0, max_val=_MAX_HORIZON
                     )
-                elif key in ("last", "first_pending", "last_pending"):
+                elif key in _SYMBOLS:
                     if value is not None:
                         _name(value)
                 else:
@@ -458,3 +461,11 @@ def verify_protocol(
                 counterexample=witness,
             )
     return report
+
+
+def verify_request(request: Document) -> dict[str, Any]:
+    """Decode CLI and MCP keyword objects against the same verification signature."""
+    try:
+        return verify_protocol(**request)
+    except TypeError as exc:
+        raise ValueError(f"invalid protocol request: {exc}") from exc

@@ -52,6 +52,20 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
     kind = str(report.get("kind", "discover"))
     lines: list[str] = []
 
+    if kind == "finite_protocol_verification":
+        lines.append(f"Proofline Discover [Protocol] | horizon={report['horizon']} | {report['status']}")
+        for side in ("candidate", "reference"):
+            data = report[side]
+            detail = data.get("reason") or f"{data['transitions']} transitions"
+            lines.append(f"  {side}: {data['status']} ({detail})")
+        if report["total_variation"] is not None:
+            lines.append(f"  Exact output TV: {report['total_variation']}")
+        if report["counterexample"]:
+            lines.append(f"  Differing prefix: {json.dumps(report['counterexample'])}")
+        if report.get("reason"):
+            lines.append(f"  {report['reason']}")
+        return "\n".join(lines)
+
     if kind == "egraph_algebraic_discovery":
         b = report["baseline"]
         d = report["discovered"]

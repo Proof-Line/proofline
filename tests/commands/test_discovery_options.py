@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 
 from proofline.cli import main
@@ -36,6 +39,43 @@ def test_precision_search_policy_is_reversible(capsys: pytest.CaptureFixture[str
     assert _request(capsys, *base, "--no-use-cuda-graph", "--no-sparse", "--no-low-rank") == inherited
     with pytest.raises(ValueError, match="boolean"):
         dispatch("proofline_pareto", args | {"use_cuda_graph": None})
+
+
+@pytest.mark.parametrize("limit, status", [(1, "INCONCLUSIVE"), (2, "MISMATCH")])
+def test_protocol_check_does_not_require_a_device(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, limit: int, status: str
+) -> None:
+    from proofline import verify_protocol
+
+    def output(symbol: str) -> dict[str, Any]:
+        return {"entry": "emit", "blocks": {
+            "emit": {"op": "emit", "value": symbol, "next": "done"}, "done": {"op": "halt"}
+        }}
+
+    req = {"candidate": output("b"), "reference": output("a"), "horizon": 1, "max_steps": limit}
+    report = verify_protocol(**req)
+    assert report["status"] == status and "device" not in report
+    text = json.dumps(req)
+    path = tmp_path / "check.json"
+    path.write_text(text)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    for arg in (text, str(path), "-"):
+        assert _request(capsys, "discover", "protocol", arg) == report
+    main(["discover", "protocol", str(path)])
+    assert status in capsys.readouterr().out
+    args = {"action": "protocol", **req}
+    schema = discover.description()["inputSchema"]
+    jsonschema.validate(args, schema)
+    assert dispatch("proofline_discover", args) == report
+    for invalid in ({"gpu": "h100"}, {"horizon": True}, {"max_steps": 0}, {"candidate": {}}, {"reference": None}):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(args | invalid, schema)
+        with pytest.raises(ValueError):
+            dispatch("proofline_discover", args | invalid)
+        with pytest.raises(SystemExit) as exit_info:
+            main(["discover", "protocol", json.dumps(req | invalid)])
+        assert exit_info.value.code == 2
 
 
 def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFixture[str]) -> None:
