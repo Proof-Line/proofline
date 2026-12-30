@@ -310,6 +310,11 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
             ),
             f"  Economics : {sel.get('output_tok_per_s', 0.0):,.1f} out tok/s | {serving_cost}",
         ]
+        if sel.get("unservable_request_fraction") is not None:
+            lines.append(
+                f"  Resident  : max KV/request={wl['max_request_kv_MiB']:.3f} MiB | "
+                f"unservable={sel['unservable_request_fraction']:.2%} (full context)"
+            )
         if sel.get("reason"):
             lines.append(f"  Capacity  : {sel['reason']}")
         if sel.get("mode") == "pd_disaggregated" and "kv_transfer" in sel:

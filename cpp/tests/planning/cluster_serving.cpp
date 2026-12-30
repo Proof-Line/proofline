@@ -61,6 +61,37 @@ main() {
     assert(!saturated.colocated && saturated.disaggregated->kv.saturated);
     assert(!saturated.disaggregated->throughput.meets_slo);
     r.world_size = 1;
+    r.mode = Mode::colocated;
+    r.demand.histogram = {{1, 4096, 512}, {1, 128, 8}};
+    r.pool_fraction = 1;
+    r.device.vram_bytes = r.backbone_bytes + 280 * 1048576.;
+    const Plan correlated = plan_cluster_serving(r);
+    const auto& rejected = *correlated.colocated->admission;
+    assert(rejected.mean_fits && rejected.unservable_fraction == .5);
+    assert(!rejected.fits[0] && rejected.fits[1]);
+    assert(correlated.colocated->limit == Limit::memory);
+    r.demand.histogram = {{1, 4096, 8}, {1, 128, 512}};
+    const Plan crossed = plan_cluster_serving(r);
+    assert(crossed.kv_per_request == correlated.kv_per_request);
+    assert(crossed.colocated->admission->unservable_fraction == 0);
+    assert(crossed.colocated->limit == Limit::none && crossed.colocated->batch == 1);
+    // Auxiliary resident weights from mixed-precision models consume the same
+    // memory as the backbone. At 256 MiB the 256.5 MiB request no longer fits.
+    r.resident_extra_bytes = 24 * 1048576.;
+    const Plan with_aux = plan_cluster_serving(r);
+    assert(with_aux.colocated->limit == Limit::memory);
+    assert(with_aux.colocated->admission->unservable_fraction == .5);
+    r.resident_extra_bytes = 0;
+    r.world_size = 3;
+    r.prefill_tp = 1;
+    r.decode_tp = 2;
+    r.mode = Mode::disaggregated;
+    r.device.vram_bytes = r.backbone_bytes + 255 * 1048576.;
+    const Plan blocked_prompt = plan_cluster_serving(r);
+    assert(blocked_prompt.disaggregated->admission->unservable_fraction == .5);
+    r.device.vram_bytes += 1048576.;
+    assert(plan_cluster_serving(r).disaggregated->limit == Limit::none);
+    r.world_size = 1;
     r.backbone_bytes = 1e12;
     r.mode = Mode::automatic;
     const Plan failed = plan_cluster_serving(r);

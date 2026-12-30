@@ -89,6 +89,21 @@ request mixture can be provided as `--request-mix '[{"weight":1,"prompt_len":128
 or the equivalent `request_mix` array. The SDK also accepts the public
 distribution names `prompt_len_mean` and `gen_len_mean`.
 
+`workload.request_mix` preserves the **joint** (prompt, generation) support,
+sorted and normalized with duplicate buckets combined. `traffic_revision` binds
+this distribution (or the supplied moments), arrival process, SLOs and depth
+assumptions. Each layout's `request_mix_fits` mask follows that same order.
+Admission charges full retained context, without prefix sharing, truncation,
+sliding windows or swapping. For split pools the prompt must fit at prefill
+and prompt + generation at decode. One request can shard across its TP ranks,
+not borrow capacity from other EP lanes. A failing positive-mass bucket makes
+the layout infeasible even if `mean_request_fits`; see
+`unservable_request_fraction`. The batch cap reserves the largest bucket for
+every slot. With means/CVs alone the tail and individual-fit fields are null;
+the capacity decision is mean-only. These are analytical KV checks, not a
+simulation of arrivals, allocator fragmentation, preemption or tail latency.
+The latency approximation still uses traffic moments and prompt quantiles.
+
 For tensor entries use `--batch-size` for B, `--seq-len` or `--prompt-len` for
 new tokens T, and `--context-len` for a separate context S (defaults to T).
 The corresponding Python and MCP keys are `batch_size`, `seq_len` or

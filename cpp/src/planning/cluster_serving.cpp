@@ -40,7 +40,11 @@ traffic(const Demand& d) {
     }
     double weight = 0, prompt = 0, generation = 0, pv = 0, gv = 0;
     for (const Bucket& b : d.histogram) {
-        if (!(b.weight > 0 && b.prompt >= 1 && b.generation >= 1))
+        if (!(b.weight > 0
+              && b.prompt >= 1
+              && b.generation >= 1
+              && std::isfinite(b.prompt + b.generation)
+              && std::isfinite(weight + b.weight)))
             throw std::invalid_argument("serving: invalid request mix bucket");
         weight += b.weight;
     }
@@ -76,31 +80,51 @@ traffic(const Demand& d) {
 
 struct Residency {
     const Request& r;
-    double usable, kv;
+    double usable, kv, peak, prompt;
 
-    Count
-    batch_limit(Count tp, Count ep) const {
-        const Count ranks = std::max(tp, ep);
-        const double weights = (r.backbone_bytes + r.resident_extra_bytes) / tp + r.expert_bytes / ranks;
-        const double remaining = std::max(0.0, usable - weights) * ranks;
-        if (remaining < kv)
-            return 0;
-        const double divisor = std::max(kv, 1.0);
-        // Match floor division of real byte counts including values next to an
-        // exact multiple (the rounded quotient alone can overstate capacity).
-        const double whole = (remaining - std::fmod(remaining, divisor)) / divisor;
+    double
+    budget(Pool pool) const {
+        const double weights =
+            (r.backbone_bytes + r.resident_extra_bytes) / pool.tp + r.expert_bytes / pool.size;
+        return (usable - weights) * pool.tp;
+    }
+
+    KvAdmission
+    check(Pool pre, Pool dec) const {
+        const double a = budget(pre), b = budget(dec);
+        KvAdmission result{a, b, a >= prompt && b >= kv};
+        double total = 0, rejected = 0;
+        for (const Bucket& bucket : r.demand.histogram) {
+            const bool fits = bucket.prompt * r.kv_per_token <= a
+                              && (bucket.prompt + bucket.generation) * r.kv_per_token <= b;
+            result.fits.push_back(fits);
+            total += bucket.weight;
+            if (!fits)
+                rejected += bucket.weight;
+        }
+        if (rejected > 0) {
+            result.unservable_fraction = rejected / total;
+            return result;
+        }
+        if (result.fits.empty() && !result.mean_fits)
+            return result;
+        // A full batch of the largest bucket must fit, even without prefix sharing.
+        const double divisor = std::max(peak, 1.0);
+        const double whole = (b - std::fmod(b, divisor)) / divisor;
         if (!std::isfinite(whole))
             throw std::invalid_argument("serving: non-finite batch capacity");
-        if (whole >= static_cast<double>(std::numeric_limits<Count>::max()))
-            return std::numeric_limits<Count>::max();
-        return std::max<Count>(1, static_cast<Count>(std::round(whole)));
+        const double capacity = std::max(1., std::round(whole)) * (dec.size / dec.tp);
+        result.max_batch = capacity >= static_cast<double>(std::numeric_limits<Count>::max())
+                               ? std::numeric_limits<Count>::max()
+                               : static_cast<Count>(capacity);
+        return result;
     }
 
     Count
     minimum_group() const {
         Count group = 1;
         while (group < r.world_size
-               && r.backbone_bytes + r.resident_extra_bytes + r.expert_bytes + kv * group
+               && r.backbone_bytes + r.resident_extra_bytes + r.expert_bytes + peak
                       > usable * group) {
             if (group > std::numeric_limits<Count>::max() / 2)
                 return r.world_size;
@@ -265,10 +289,14 @@ struct Scenario {
         const Count group = std::max(tp, ep);
         const Count lanes = group / tp;
         const Count replicas = r.world_size / group;
-        const Count limit = memory.batch_limit(tp, ep);
+        const Pool pool{tp, ep, group};
+        KvAdmission admission = memory.check(pool, pool);
+        const Count limit = admission.max_batch;
         Colocated best{group, replicas, limit ? Limit::none : Limit::memory};
-        if (!limit)
+        if (!limit) {
+            best.admission = std::move(admission);
             return best;
+        }
         const Prefix h = prefix(replicas * lanes);
         const fleet::Prefill pre = fleet::prefill(service, tp, ep, mix.prompts, h.hit, mean_depth);
         const double generation = std::max(mix.generation, 1.0);
@@ -302,6 +330,7 @@ struct Scenario {
                 || rank(score, p.overload_weight) > rank(best.throughput, p.overload_weight))
                 best = {group, replicas, Limit::none, c.batch, score, p99};
         }
+        best.admission = std::move(admission);
         return best;
     }
 
@@ -388,9 +417,13 @@ struct Scenario {
         const Pool& b = layout.decode;
         if (r.world_size - a.size < b.size)
             return {Limit::ranks};
-        const Count limit = memory.batch_limit(b.tp, b.ep);
-        if (!limit || !memory.batch_limit(a.tp, a.ep))
-            return {Limit::memory};
+        KvAdmission admission = memory.check(a, b);
+        const Count limit = admission.max_batch;
+        if (!limit) {
+            Disaggregated failed{Limit::memory};
+            failed.admission = std::move(admission);
+            return failed;
+        }
 
         const std::vector<Choice> batches = choices(b.tp, b.ep, limit, true);
         const auto score = [&](const Choice& c) {
@@ -432,6 +465,7 @@ struct Scenario {
             if (!best.batch || rank(trial.throughput, 0) > rank(best.throughput, 0))
                 best = trial;
         }
+        best.admission = std::move(admission);
         return best;
     }
 };
@@ -455,10 +489,18 @@ plan_cluster_serving(const serving::Request& r) {
           && p.kv_congestion_cap < 1))
         throw std::invalid_argument("serving: invalid search growth or congestion cap");
     const Traffic mix = traffic(d);
+    const double mean_kv = (mix.prompts.mean + mix.generation) * r.kv_per_token;
+    double peak = d.histogram.empty() ? mean_kv : 0;
+    for (const Bucket& bucket : d.histogram)
+        peak = std::max(peak, (bucket.prompt + bucket.generation) * r.kv_per_token);
+    if (!(r.kv_per_token >= 0 && std::isfinite(peak) && std::isfinite(mean_kv)))
+        throw std::invalid_argument("serving: invalid KV demand");
     const Residency memory{
         r,
         r.device.vram_bytes * r.pool_fraction,
-        (mix.prompts.mean + mix.generation) * r.kv_per_token
+        mean_kv,
+        peak,
+        mix.prompts.mean * r.kv_per_token
     };
     const fleet::Service service{
         r.model,
