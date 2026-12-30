@@ -20,7 +20,7 @@ from proofline.host.analysis import (
     _parse_single_gpu_spec,
     _suppress_faketensor_logs,
 )
-from proofline.host.ir import SemanticInput, physical
+from proofline.host.ir import SemanticInput
 from proofline.host.targets import Target, resolve_target
 
 
@@ -148,112 +148,34 @@ def _cmd_gap(argv: list[str]) -> None:
         if raw_val is not None and not str(raw_val).strip():
             raise ValueError(f"proofline gap {flag_nm} must be a non-empty value")
 
-    has_hw_artifacts: bool = any(
-        x is not None for x in (a.ncu_csv, a.sass, a.inductor_cache, a.ptxas_log)
+    has_evidence = any(
+        item is not None for item in (
+            a.from_trace, a.benchmark, a.inductor_code, a.ncu_csv, a.sass,
+            a.inductor_cache, a.ptxas_log,
+        )
     )
-    if a.target_kernel is not None and not has_hw_artifacts:
-        raise ValueError(
-            "proofline gap --target-kernel requires at least one hardware artifact "
-            "(--ncu-csv, --sass, --inductor-cache, or --ptxas-log)"
-        )
-    active_modes: list[str] = [
-        nm
-        for nm, flag in (
-            ("--scorecard", bool(a.scorecard)),
-            ("--inductor-code", a.inductor_code is not None),
-            (
-                "hardware_artifacts(--ncu-csv/--sass/--inductor-cache/--ptxas-log)",
-                has_hw_artifacts,
-            ),
-            ("--from-trace", a.from_trace is not None),
-            ("--benchmark", a.benchmark is not None),
-        )
-        if flag
-    ]
-    if len(active_modes) > 1:
-        raise ValueError(
-            f"proofline gap modes are mutually exclusive; got: {', '.join(active_modes)}"
-        )
-    if a.scorecard or not active_modes:
-        if a.target is not None or a.input is not None:
-            raise ValueError(
-                "proofline gap calibration scorecard does not accept <target> or --input; "
-                "pass --inductor-code or hardware artifacts (--ncu-csv/--sass/--inductor-cache/--ptxas-log) to analyze a model."
-            )
+    if a.scorecard and has_evidence:
+        raise ValueError("Calibration scorecard and gap evidence are mutually exclusive")
+    if not has_evidence:
+        if any(x is not None for x in (
+            a.target, a.input, a.steps, a.region, a.target_kernel, a.launch_id,
+            a.launch_seq, a.report_segment,
+        )):
+            raise ValueError("Calibration scorecard does not accept a model or evidence selectors")
         _scorecard(a.json)
         return
-    if a.steps is not None and not a.from_trace:
-        raise ValueError("--steps requires --from-trace")
-    if (
-        any(v is not None for v in (a.launch_id, a.launch_seq, a.report_segment))
-        and not a.ncu_csv
+    if subject is None and (a.target is None) != (a.input is None):
+        raise ValueError("proofline gap requires <target> and --input together")
+    from proofline.evidence.semantic import analyze_gap
+
+    with (
+        contextlib.redirect_stdout(sys.stderr) if a.json else contextlib.nullcontext(),
+        _suppress_faketensor_logs(),
     ):
-        raise ValueError("Launch selectors require --ncu-csv")
-    with physical(
-        a.constraints or _parse_single_gpu_spec(a.gpu, command="proofline gap")
-    ) as target:
-        from proofline.evidence.semantic import analyze_gap, selector_input
-
-        if subject is None and a.target:
-            if not a.input:
-                raise ValueError("proofline gap requires <target> and --input together")
-            with (
-                contextlib.redirect_stdout(sys.stderr)
-                if a.json
-                else contextlib.nullcontext(),
-                _suppress_faketensor_logs(),
-            ):
-                subject = selector_input(a.target, a.input, target, a.dtype)
-        if subject is None:
-            if a.input:
-                raise ValueError("proofline gap requires <target> and --input together")
-            if a.region is not None or a.train or a.benchmark or a.side != "baseline":
-                raise ValueError("Paired replay and region selection require a model")
-            if (
-                a.context_len is not None
-                or a.prompt_len != 1
-                or a.batch_size != 1
-                or a.gen_len
-                or a.quant
-                or a.kv_dtype
-                or a.lm_head_dtype
-                or a.embed_dtype
-                or a.as_decoder
-            ):
-                raise ValueError(
-                    "Symbolic workload and generation options require a model"
-                )
-            if a.from_trace:
-                from proofline.evidence.timeline import attribute_from_profiler_trace
-
-                raw = attribute_from_profiler_trace(
-                    a.from_trace, gpu=target.gpu, n_steps_in_trace=a.steps
-                )
-            elif has_hw_artifacts:
-                from proofline.evidence.hw_evidence import reconcile_hardware_evidence
-
-                raw = reconcile_hardware_evidence(
-                    device=target.gpu,
-                    ncu_csv=a.ncu_csv,
-                    sass_dump=a.sass,
-                    inductor_cache=a.inductor_cache,
-                    ptxas_log=a.ptxas_log,
-                    target_kernel_name=a.target_kernel,
-                    launch_id=a.launch_id,
-                    launch_seq=a.launch_seq,
-                    report_segment=a.report_segment,
-                )
-            else:
-                raise ValueError(
-                    "proofline gap --inductor-code requires <target> and --input"
-                )
-            if a.constraints:
-                raw["constraint_revision"] = target.revision
-            _print_gap(raw, a.json or a.from_trace is not None)
-            return
-        result: dict[str, Any] = analyze_gap(
-            subject,
-            target.gpu,
+        result = analyze_gap(
+            subject if subject is not None else a.target,
+            a.constraints or _parse_single_gpu_spec(a.gpu, command="proofline gap"),
+            input_spec=a.input if subject is None else None,
             dtype=a.dtype,
             batch_size=a.batch_size,
             prompt_len=a.prompt_len,
@@ -280,7 +202,7 @@ def _cmd_gap(argv: list[str]) -> None:
             launch_seq=a.launch_seq,
             report_segment=a.report_segment,
         )
-        _print_gap(result, a.json)
+    _print_gap(result, a.json or (a.target is None and a.from_trace is not None))
 
 
 def _scorecard(as_json: bool) -> None:
