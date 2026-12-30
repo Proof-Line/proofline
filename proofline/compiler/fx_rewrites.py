@@ -325,20 +325,67 @@ def _copy_state(model: _Module) -> _Module:
     return copy.deepcopy(model, memo)
 
 
+class _BufferProxy(fx.Proxy):
+    """Only snapshot geometry is concrete; buffer data and writes stay in FX."""
+
+    def __init__(self, node: fx.Node, tracer: _BufferTracer, shape: torch.Size) -> None:
+        super().__init__(node, tracer)
+        self._shape = shape
+        self._specialized = tracer.specialized
+
+    @property
+    def shape(self) -> torch.Size:
+        self._specialized.add(self.node)
+        return self._shape
+
+    def size(self, dim: int | None = None) -> torch.Size | int:
+        return self.shape if dim is None else self.shape[dim]
+
+    @property
+    def ndim(self) -> int:
+        return len(self.shape)
+
+    def dim(self) -> int:
+        return self.ndim
+
+    def numel(self) -> int:
+        return self.shape.numel()
+
+
+class _BufferTracer(fx.Tracer):
+    proxy_buffer_attributes = True
+
+    def __init__(self) -> None:
+        super().__init__()
+        # FX also instantiates this tracer when deserializing generated code.
+        self.buffer_shapes: dict[str, torch.Size] = {}
+        self.specialized: set[fx.Node] = set()
+
+    def proxy(self, node: fx.Node) -> fx.Proxy:
+        if node.op == "get_attr" and str(node.target) in self.buffer_shapes:
+            return _BufferProxy(node, self, self.buffer_shapes[str(node.target)])
+        return super().proxy(node)
+
+
 def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
     snapshot = _copy_state(model).eval()
     if next(snapshot.buffers(), None) is None:
         return fx.symbolic_trace(snapshot)
-    # FX normally reads buffers as constants. Keep buffer operations in
-    # the graph: rand_like(buffer) and buffer writes belong to each call.
-    tracer: fx.Tracer = fx.Tracer()
-    tracer.proxy_buffer_attributes = True
-    try:
-        graph: fx.Graph = tracer.trace(snapshot)
-    except fx.proxy.TraceError:
-        # A Python branch on a constant buffer shape can still be handled
-        # by the legacy tracer. Restart with an untouched evaluation copy.
-        return fx.symbolic_trace(_copy_state(model).eval())
+    tracer = _BufferTracer()
+    tracer.buffer_shapes = {k: t.shape for k, t in snapshot.named_buffers()}
+    # Never retry with concrete buffers: that would execute mutations once
+    # during tracing and silently omit them from all future invocations.
+    graph = tracer.trace(snapshot)
+    for buffer in tracer.specialized:
+        for user in buffer.users:
+            name = getattr(user.target, "__name__", user.target)
+            if user.kwargs.get("out") is buffer or (
+                user.args and user.args[0] is buffer and str(name).split(".")[0] in {
+                    "resize_", "resize_as_", "set_", "as_strided_", "squeeze_", "unsqueeze_",
+                    "t_", "transpose_", "swapdims_", "swapaxes_",
+                }
+            ):
+                raise fx.proxy.TraceError(f"Cannot specialize mutable buffer shape: {buffer.target}")
     return fx.GraphModule(snapshot, graph)
 
 

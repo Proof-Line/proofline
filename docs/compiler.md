@@ -142,7 +142,12 @@ tolerance evidence collected separately. An FX result is a detached,
 shape-specific evaluation snapshot. Its shape probe uses independent inputs,
 parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
-storage relationships within a snapshot. Use the [source exporter](source-export.md)
+storage relationships within a snapshot. Branches on fixed buffer geometry
+(`shape`, `size`, `ndim`, `dim`, `numel`) can specialize, but reads, random
+draws and writes involving the buffer tensor remain in the graph. Keep this
+geometry fixed across calls. Python branches on buffer **values** that FX
+cannot trace raise `TraceError` rather than freezing one execution. Use the
+[source exporter](source-export.md)
 for runtime specialization and a loadable replacement with live parameters.
 
 For native callers, `transformation::rewrites::plan_rewrites` operates on a

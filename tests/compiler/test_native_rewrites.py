@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from io import BytesIO
 from typing import Any
 
 import pytest
@@ -350,6 +351,109 @@ def test_evaluation_snapshot_preserves_tied_views(as_buffer: bool) -> None:
     assert graph.alias.stride() == (2,) and graph.alias.storage_offset() == 1
     assert graph(index).item() == pytest.approx(.8)
     assert original.alias[0].item() == 4.
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_buffer_shape_branch_keeps_per_call_updates(semantics: str) -> None:
+    class Counter(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(1))
+
+        def forward(self, x):
+            if self.count.shape[0] == 1:
+                self.count.add_(1)
+            return x + self.count
+
+    model = Counter()
+    x = torch.zeros(1)
+    graph, _ = optimize_fx_module(model, x, semantics=semantics)
+    assert model.count.item() == 0
+    expected = [model(x).item() for _ in range(2)]
+    assert expected == [1, 2]
+    assert [graph(x).item() for _ in range(2)] == expected
+    assert graph.count.item() == model.count.item() == 2
+
+    # FX reconstructs a saved graph by tracing its generated forward again.
+    saved = BytesIO()
+    torch.save(graph, saved)
+    saved.seek(0)
+    restored = torch.load(saved, weights_only=False)
+    assert restored.count.item() == 2
+    assert [restored(x).item() for _ in range(2)] == [3, 4]
+
+
+def test_buffer_shape_specialization_keeps_alias_writes_and_legal_reuse() -> None:
+    class Shaped(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("table", torch.zeros(2, 2))
+            self.register_buffer("column", self.table[:, 1])
+
+        def forward(self, x):
+            if self.table.size(1) == 2 and self.column.ndim == 1:
+                self.column.add_(1)
+            return x + self.table
+
+    x = torch.zeros(2, 2)
+    model = Shaped()
+    graph, _ = optimize_fx_module(model, x)
+    assert not graph.table.any() and not model.table.any()
+    for _ in range(2):
+        torch.testing.assert_close(graph(x), model(x))
+    assert graph.column.tolist() == [2, 2]
+
+    class ReadOnly(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("scale", torch.ones(1))
+
+        def forward(self, x):
+            if self.scale.numel() == 1:
+                return (x.sin() + x.sin()) * self.scale
+            return x
+
+    graph, stats = optimize_fx_module(ReadOnly(), x, semantics="exact")
+    assert stats["cse_eliminated"] == 1
+    graph.scale.fill_(2)
+    torch.testing.assert_close(graph(x + 1), 4 * torch.sin(x + 1))
+
+
+def test_buffer_shape_specialization_rejects_self_resizing_state() -> None:
+    class Shrink(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(2))
+
+        def forward(self, x):
+            if self.count.shape[0] == 2:
+                self.count.resize_(1)
+                self.count.add_(1)
+            return x + self.count
+
+    model = Shrink()
+    with pytest.raises(fx.proxy.TraceError, match="shape"):
+        optimize_fx_module(model, torch.zeros(1))
+    assert model.count.shape == (2,) and not model.count.any()
+
+
+def test_data_dependent_buffer_branch_is_not_frozen_by_tracing() -> None:
+    class Toggle(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("toggle", torch.zeros(1))
+
+        def forward(self, x):
+            if self.toggle.item() == 0:
+                self.toggle.add_(1)
+            else:
+                self.toggle.zero_()
+            return x + self.toggle
+
+    model = Toggle()
+    with pytest.raises(fx.proxy.TraceError):
+        optimize_fx_module(model, torch.zeros(1))
+    assert model.toggle.item() == 0
 
 
 def test_fx_probe_preserves_buffer_state_and_rng_across_two_calls() -> None:
