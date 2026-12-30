@@ -48,6 +48,26 @@ main() {
     const Region chain(input, {50});
     assert(plan_rewrites(chain, products, policy).edits.empty());
     policy.numerics = Numerics::Algebraic;
+    for (bool write : {false, true}) {
+        const Region snapshot(
+            {{1, "weight", {}, Effect::Pure, {}, {}, "", {{2, 2}}, "fp32"},
+             {2, "alias", {1}, Effect::Pure, 1, {}, "", {{2, 2}}, "fp32"},
+             {3, "add", {2}, Effect::Pure, {}, {}, "", {{2, 2}}, "fp32"},
+             {.id = 4,
+              .name = "renorm",
+              .inputs = {},
+              .effect = write ? Effect::State : Effect::Pure,
+              .writes = write ? std::vector<proofline::semantics::Id>{1}
+                              : std::vector<proofline::semantics::Id>{}},
+             {5, "consume", {3, 1}}},
+            {5}
+        );
+        const std::vector<Traits> identities{
+            {}, {}, {.kind = OperationKind::Add, .scalar = 0.}, {}, {}
+        };
+        assert(snapshot.at(5).input_versions.back() == (write ? 1 : 0));
+        assert(plan_rewrites(snapshot, identities, policy).edits.empty() == write);
+    }
     const RewritePlan optimized = plan_rewrites(chain, products, policy);
     assert(optimized.edits.size() == 1 && optimized.edits[0].action == Action::Reassociate);
     assert(optimized.edits[0].replacement_work == 262144);

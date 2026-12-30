@@ -74,6 +74,22 @@ def test_writes_through_views_and_unused_inplace_outputs(semantics: str) -> None
     torch.testing.assert_close(compiled(x.clone()), original(x.clone()))
 
 
+@pytest.mark.parametrize("mode", ["exact", "algebraic"])
+@pytest.mark.parametrize("view", [False, True])
+def test_storage_identity_is_observable_before_host_fence(mode: str, view: bool) -> None:
+    class Compare(nn.Module):
+        def forward(self, x):
+            left, right = x.sin(), x.sin()
+            if view:
+                left, right = left.view(-1), right.view(-1)
+            return left.data_ptr() == right.data_ptr()
+
+    x = torch.randn(4, 5)
+    optimized, stats = optimize_fx_module(Compare(), x, semantics=mode)
+    assert stats["cse_eliminated"] == 0
+    assert optimized(x) is False
+
+
 def test_reuse_respects_input_roles_and_literal_signatures() -> None:
     class Expressions(nn.Module):
         def forward(self, x: Tensor, y: Tensor) -> Tensor:

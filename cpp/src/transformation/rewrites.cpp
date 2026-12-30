@@ -83,8 +83,10 @@ public:
             if (op.barrier) {
                 ++epoch;
                 plan_.effects.push_back(op.id);
-                // An opaque callable can keep references or mutate inputs.
-                if (op.effect == semantics::Effect::Opaque
+                // A host observer may compare storage addresses produced earlier
+                // in the same epoch. Protect aliases, not just cross-fence CSE.
+                if (op.effect == semantics::Effect::Host
+                    || op.effect == semantics::Effect::Opaque
                     || op.effect == semantics::Effect::Write) {
                     for (const Id parent : op.parents)
                         protected_.insert(region.at(parent).storage);
@@ -175,7 +177,10 @@ private:
             return Constant::Unknown;
         };
         const auto match = [&](const Value* value) {
-            return value && !protected_.contains(value->op.storage) && same_type(out.op, value->op);
+            // A fresh result snapshots its source. An escaping or written
+            // alias can change before this result's last use, including a
+            // State destination that is not a data parent of the writer.
+            return value && !value->escapes && same_type(out.op, value->op);
         };
         const Identity replacement = simplify(
             {op,
