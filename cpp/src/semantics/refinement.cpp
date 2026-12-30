@@ -455,7 +455,7 @@ Flow::Flow(
             storage_[term.id] = root;
             aliases_[root].push_back(term.id);
         }
-        scoped_ |= term.effect == Effect::Write || term.op == "assert";
+        scoped_ |= term.effect == Effect::Write || term.effect == Effect::State || term.op == "assert";
     }
     scopes_.try_emplace(0);
 }
@@ -779,8 +779,8 @@ Flow::define(
             result.scalar = *answer == check->equal ? "True" : "False";
         value = RefinedType{.tensor = false, .none = false};
     }
-    if (term.effect == Effect::Write) {
-        if (term.alias)
+    if (term.effect == Effect::Write || term.effect == Effect::State) {
+        if (term.effect == Effect::Write && term.alias)
             invalidate(term, *term.alias);
         for (const auto id : term.writes)
             invalidate(term, id);

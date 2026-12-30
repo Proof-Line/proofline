@@ -39,7 +39,26 @@ class Traits:
         scalar: float | None = None,
         scalar_first: bool = False,
         alpha: float = 1.0,
+        observes_identity: bool = False,
+        observes_layout: bool = False,
+        contiguous_output: bool = False,
     ) -> None: ...
+
+class VerificationIssue:
+    @property
+    def edit_index(self) -> int: ...
+    @property
+    def operation(self) -> int: ...
+    @property
+    def invariant(self) -> str: ...
+    @property
+    def detail(self) -> str: ...
+
+class VerificationReport:
+    @property
+    def valid(self) -> bool: ...
+    @property
+    def issues(self) -> list[VerificationIssue]: ...
 
 class Edit:
     @property
@@ -68,3 +87,6 @@ class Plan:
     def effects(self) -> list[int]: ...
 
 def plan(region: Region, traits: Sequence[Traits], policy: Policy, /) -> Plan: ...
+def verify(
+    region: Region, traits: Sequence[Traits], policy: Policy, plan: Plan, /
+) -> VerificationReport: ...

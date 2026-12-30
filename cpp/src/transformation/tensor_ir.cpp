@@ -110,6 +110,13 @@ operands(const Term& term, Visit visit) {
 bool
 exposes_operands(const Term& term) {
     return term.effect != Effect::Pure
+           || term.op == "is"
+           || term.op == "is_not"
+           || term.op == "data_ptr"
+           || term.op == "numpy"
+           || term.op == "storage"
+           || term.op == "untyped_storage"
+           || term.op == "is_set_to"
            || term.op == "list"
            || term.op == "tuple"
            || term.op == "dict"

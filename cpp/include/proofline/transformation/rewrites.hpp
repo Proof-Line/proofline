@@ -38,6 +38,13 @@ struct Traits {
     std::optional<double> scalar;
     bool scalar_first{};
     double alpha{1.0};
+    // Closed-world semantic capabilities (conservative defaults):
+    // - observes_identity: inspects pointer/storage/object identity.
+    // - observes_layout: depends on tensor strides, contiguity or offset.
+    // - contiguous_output: guaranteed dense contiguous allocation output.
+    bool observes_identity{false};
+    bool observes_layout{false};
+    bool contiguous_output{false};
 };
 
 enum class Action { Substitute, Zero, Reuse, Reassociate, Pack, Fold };
@@ -65,6 +72,29 @@ struct RewritePlan {
     // mutation returns an unused tensor (FX alone cannot infer all effects).
     std::vector<semantics::Id> effects;
 };
+
+struct VerificationIssue {
+    std::size_t edit_index{};
+    semantics::Id operation{};
+    std::string invariant;
+    std::string detail;
+};
+
+struct VerificationReport {
+    bool valid{true};
+    std::vector<VerificationIssue> issues;
+};
+
+// Standalone post-pass Translation Validator (trusted kernel).
+// Independently reconstructs post-rewrite canonical equivalence classes and
+// verifies identity preservation, layout/contiguity preservation, packed-branch
+// materialization completeness, and barrier/effect preservation.
+[[nodiscard]] VerificationReport verify_rewrite_plan(
+    const semantics::Region& region,
+    std::span<const Traits> traits,
+    const RewritePolicy& policy,
+    const RewritePlan& plan
+);
 
 [[nodiscard]] RewritePlan plan_rewrites(
     const semantics::Region& region,

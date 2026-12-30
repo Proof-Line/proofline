@@ -661,7 +661,17 @@ gemm_io_exact(
     const double p = std::max(1.0, p_eff);
     const double q_comp = gemm_transfers(d, backward).external(retained(m_domain, p, warm_end));
     const double q_hk = gemm_hk_exact(d, m_domain, p, warm_end, backward);
-    return std::max(q_comp, q_hk);
+    // LoomisWhitneyGEMM.lean `gemm_cold_zero_loss_square_bound` &
+    // `gemm_parallel_cold_zero_deadzone`: for any cold-start materialized
+    // non-aliased GEMM, 4*bA*bB*bC*W^2 <= M*Q^2 with zero -2*M subtraction.
+    double q_cold_zero_loss = 0.;
+    if (!warm_end && !backward && !d.aliased_ab && d.output_materialized
+        && d.k > 0. && std::isfinite(m_domain) && m_domain > 0.
+        && d.b_a > 0. && d.b_b > 0. && d.b_c > 0.) {
+        const double w_mul = d.batch * d.m * d.n * d.k;
+        q_cold_zero_loss = 2.0 * std::sqrt((d.b_a * d.b_b * d.b_c) / m_domain) * w_mul;
+    }
+    return std::max({q_comp, q_hk, q_cold_zero_loss});
 }
 
 double
@@ -1129,8 +1139,10 @@ Plan::evaluate(const Machine& machine, Phase phase) const {
                     }
                 }
             }
-            const double q_tier = std::max(q_comp, q_hk);
-            const double t_comp = q_comp / iface.bandwidth_bps;
+            const double q_tier =
+                resources::align_up_line_bytes(iface.line_size_bytes, std::max(q_comp, q_hk));
+            const double t_comp =
+                resources::align_up_line_bytes(iface.line_size_bytes, q_comp) / iface.bandwidth_bps;
             const double t_tier = q_tier / iface.bandwidth_bps;
             out.tiers.push_back(
                 TierEstimate{

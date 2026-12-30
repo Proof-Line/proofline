@@ -135,6 +135,34 @@ collective(
     return cost;
 }
 
+Transfer
+multiport_allreduce_lb(
+    double message,
+    Count ranks,
+    Count ports,
+    double port_gbs,
+    double alpha_us
+) {
+    if (ports == 0 || !(port_gbs > 0.0) || !(alpha_us >= 0.0) || !(message >= 0.0))
+        throw std::invalid_argument("multiport_allreduce_lb requires positive ports/bandwidth");
+    if (ranks <= 1 || message <= 0.0)
+        return {};
+    // Exact integer ceil(log_{k+1}(P)) matching Lean 4 `ceilLog (k + 1) P`.
+    const Count base = ports + 1;
+    Count hops = 0;
+    Count reach = 1;
+    while (reach < ranks) {
+        ++hops;
+        if (reach > (ranks - 1) / base + 1)
+            break;
+        reach *= base;
+    }
+    const double bytes =
+        2.0 * static_cast<double>(ranks - 1) / static_cast<double>(ranks) * message;
+    const double agg_bytes_per_us = static_cast<double>(ports) * port_gbs * 1000.0;
+    return {static_cast<double>(hops) * alpha_us, bytes / agg_bytes_per_us, bytes};
+}
+
 std::vector<Count>
 divisors(Count n) {
     std::vector<Count> result;

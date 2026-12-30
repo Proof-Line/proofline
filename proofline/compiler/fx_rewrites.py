@@ -57,6 +57,108 @@ _FUNCTIONS: dict[Any, Kind] = {
     torch.mm: Kind.PRODUCT,
 }
 _METHODS: dict[str, Kind] = {"mm": Kind.PRODUCT, "matmul": Kind.PRODUCT}
+_OBSERVE_LAYOUT_NAMES: frozenset[str] = frozenset(
+    {
+        "stride",
+        "is_contiguous",
+        "storage_offset",
+        "view",
+        "view_as",
+        "view_as_complex",
+        "as_strided",
+    }
+)
+_OBSERVE_IDENTITY_NAMES: frozenset[str] = frozenset(
+    {
+        "data_ptr",
+        "numpy",
+        "storage",
+        "untyped_storage",
+        "_typed_storage",
+        "is_set_to",
+        "is_",
+        "is_not",
+    }
+)
+_CONTIGUOUS_OUTPUT_FUNCTIONS: frozenset[Any] = frozenset(
+    {
+        torch.zeros,
+        torch.zeros_like,
+        torch.ones,
+        torch.ones_like,
+        torch.empty,
+        torch.empty_like,
+        torch.full,
+        torch.full_like,
+        torch.cat,
+        torch.stack,
+        torch.arange,
+        torch.linspace,
+        torch.nn.functional.linear,
+    }
+)
+
+
+def _op_name(target: Any) -> str:
+    if isinstance(target, torch._ops.OpOverload):
+        return target._schema.name.removeprefix("aten::")
+    return str(getattr(target, "__name__", target))
+
+
+def _is_contiguous_output(node: fx.Node, gm: fx.GraphModule, name: str) -> bool:
+    if node.op == "call_module":
+        mod = gm.get_submodule(str(node.target))
+        return isinstance(mod, nn.Linear)
+    if node.op == "call_method":
+        if name == "contiguous":
+            fmt = node.kwargs.get("memory_format", torch.contiguous_format)
+            return fmt == torch.contiguous_format
+        if name == "clone":
+            return node.kwargs.get("memory_format") == torch.contiguous_format
+        if name in {"new_zeros", "new_ones", "new_empty", "new_full"}:
+            return True
+        return False
+    if node.op == "call_function":
+        if node.target in _CONTIGUOUS_OUTPUT_FUNCTIONS:
+            fmt = node.kwargs.get("memory_format", torch.contiguous_format)
+            return fmt == torch.contiguous_format
+        if name == "clone":
+            return node.kwargs.get("memory_format") == torch.contiguous_format
+        if name == "contiguous":
+            fmt = node.kwargs.get("memory_format", torch.contiguous_format)
+            return fmt == torch.contiguous_format
+    return False
+
+
+def _make_traits(
+    kind: Kind,
+    signature: int = 0,
+    placement: int = 0,
+    in_features: int = 0,
+    out_features: int = 0,
+    bias: bool = False,
+    scalar: float | None = None,
+    scalar_first: bool = False,
+    alpha: float = 1.0,
+    *,
+    observes_identity: bool = False,
+    observes_layout: bool = False,
+    contiguous_output: bool = False,
+) -> rewrites.Traits:
+    return rewrites.Traits(
+        kind,
+        signature,
+        placement,
+        in_features,
+        out_features,
+        bias,
+        scalar,
+        scalar_first,
+        alpha,
+        observes_identity,
+        observes_layout,
+        contiguous_output,
+    )
 
 
 def _skeleton(value: Any) -> Any:
@@ -82,10 +184,27 @@ def _facts(
     placements: dict[tuple[torch.device, torch.dtype, bool], int],
 ) -> rewrites.Traits:
     if node.op not in ("call_module", "call_function", "call_method"):
-        return rewrites.Traits(Kind.OTHER)
-    name: str = str(getattr(node.target, "__name__", node.target))
-    if node.op == "call_method" and name in {"stride", "is_contiguous", "storage_offset"}:
-        return rewrites.Traits(Kind.OBSERVE_LAYOUT)
+        return _make_traits(Kind.OTHER)
+    name: str = _op_name(node.target)
+    obs_identity: bool = name in _OBSERVE_IDENTITY_NAMES or node.target in (
+        operator.is_,
+        operator.is_not,
+    )
+    obs_layout: bool = name in _OBSERVE_LAYOUT_NAMES
+    contig_out: bool = _is_contiguous_output(node, gm, name)
+    if obs_layout and not obs_identity:
+        return _make_traits(
+            Kind.OBSERVE_LAYOUT,
+            observes_layout=True,
+            contiguous_output=contig_out,
+        )
+    if obs_identity:
+        return _make_traits(
+            Kind.OTHER,
+            observes_identity=True,
+            observes_layout=obs_layout,
+            contiguous_output=contig_out,
+        )
     signature: int = 0
     if name not in policy.impure:
         key: Any = (node.op, node.target, _skeleton(node.args), _skeleton(node.kwargs))
@@ -103,47 +222,64 @@ def _facts(
             placement: int = placements.setdefault(
                 (mod.weight.device, mod.weight.dtype, trainable), len(placements)
             )
-            return rewrites.Traits(
+            return _make_traits(
                 Kind.LINEAR,
                 signature,
                 placement,
                 mod.in_features,
                 mod.out_features,
                 mod.bias is not None,
+                contiguous_output=True,
             )
         if isinstance(mod, nn.modules.conv._ConvNd) and not mod.transposed:
-            return rewrites.Traits(Kind.CONVOLUTION, signature, out_features=mod.out_channels)
+            return _make_traits(
+                Kind.CONVOLUTION,
+                signature,
+                out_features=mod.out_channels,
+                contiguous_output=contig_out,
+            )
         if (
             isinstance(mod, nn.modules.batchnorm._BatchNorm)
             and not mod.training
             and mod.track_running_stats
         ):
-            return rewrites.Traits(Kind.BATCH_NORM, signature, in_features=mod.num_features)
+            return _make_traits(
+                Kind.BATCH_NORM,
+                signature,
+                in_features=mod.num_features,
+                contiguous_output=contig_out,
+            )
     kind: Kind = (
         _METHODS.get(name, Kind.OTHER)
         if node.op == "call_method"
         else _FUNCTIONS.get(node.target, Kind.OTHER)
     )
     if kind in (Kind.ZEROS, Kind.ONES):
-        return rewrites.Traits(kind, signature)
+        return _make_traits(kind, signature, contiguous_output=contig_out)
     if len(node.args) != 2 or node.kwargs.keys() - {"alpha"}:
-        return rewrites.Traits(Kind.OTHER, signature)
+        return _make_traits(Kind.OTHER, signature, contiguous_output=contig_out)
     alpha: Any = node.kwargs.get("alpha", 1.0)
     if not isinstance(alpha, (float, int)):
-        return rewrites.Traits(Kind.OTHER, signature)
+        return _make_traits(Kind.OTHER, signature, contiguous_output=contig_out)
     left, right = node.args
     scalar: Any = right if isinstance(left, fx.Node) else left
     if isinstance(scalar, (float, int)):
-        return rewrites.Traits(
+        return _make_traits(
             kind,
             signature,
             scalar=float(scalar),
             scalar_first=not isinstance(left, fx.Node),
             alpha=float(alpha),
+            contiguous_output=contig_out,
         )
     if isinstance(left, fx.Node) and isinstance(right, fx.Node):
-        return rewrites.Traits(kind, signature, alpha=float(alpha))
-    return rewrites.Traits(Kind.OTHER, signature)
+        return _make_traits(
+            kind,
+            signature,
+            alpha=float(alpha),
+            contiguous_output=contig_out,
+        )
+    return _make_traits(Kind.OTHER, signature, contiguous_output=contig_out)
 
 
 def _plan(gm: fx.GraphModule, policy: RewritePolicy, semantics: str) -> rewrites.Plan:
@@ -153,7 +289,16 @@ def _plan(gm: fx.GraphModule, policy: RewritePolicy, semantics: str) -> rewrites
     traits: list[rewrites.Traits] = [
         _facts(node, gm, policy, signatures, placements) for node in gm.graph.nodes
     ]
-    return rewrites.plan(region, traits, native_policy(policy, semantics))
+    native_pol = native_policy(policy, semantics)
+    plan: rewrites.Plan = rewrites.plan(region, traits, native_pol)
+    report = rewrites.verify(region, traits, native_pol, plan)
+    if not report.valid:
+        issue = report.issues[0]
+        raise RuntimeError(
+            f"Proofline rewrite translation validator rejected unsound plan "
+            f"({issue.invariant} on op {issue.operation}: {issue.detail})"
+        )
+    return plan
 
 
 def plan_fx_rewrites(
@@ -328,13 +473,28 @@ def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
 
 
 def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
-    # A shape probe must not count as a real model invocation. Keep the
-    # original graph's buffers pristine and share read-only parameters.
-    if next(gm.buffers(), None) is None:
-        ShapeProp(gm).propagate(*inputs)
-        return
-    probe: fx.GraphModule = copy.deepcopy(gm, {id(p): p for p in gm.parameters()})
+    # A shape probe must NEVER mutate any parameter or buffer of `gm`
+    # (for example, nn.Embedding(max_norm=...) renormalizes weight in place).
+    # Always run ShapeProp on a completely isolated deep copy and assert
+    # zero in-place state version drift on the live module.
+    state_before: dict[str, int] = {
+        f"param:{name}": param._version for name, param in gm.named_parameters()
+    }
+    state_before.update(
+        {f"buffer:{name}": buf._version for name, buf in gm.named_buffers()}
+    )
+    probe: fx.GraphModule = copy.deepcopy(gm)
     ShapeProp(probe).propagate(*inputs)
+    for name, param in gm.named_parameters():
+        if param._version != state_before[f"param:{name}"]:
+            raise RuntimeError(
+                f"Proofline shape probe violated zero-mutation invariant on parameter '{name}'"
+            )
+    for name, buf in gm.named_buffers():
+        if buf._version != state_before[f"buffer:{name}"]:
+            raise RuntimeError(
+                f"Proofline shape probe violated zero-mutation invariant on buffer '{name}'"
+            )
     for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
         if "tensor_meta" in observed.meta:
             node.meta["tensor_meta"] = observed.meta["tensor_meta"]

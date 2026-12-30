@@ -43,10 +43,18 @@ struct Arguments {
     InputTypes types;
     Attributes scalars;
     refinement::InputStrides strides;
+    std::set<std::string> pending;
 
     void
-    bind(const std::string& slot, const TensorFacts& value, const RefinedType* refined) {
+    bind(
+        const std::string& slot,
+        const TensorFacts& value,
+        const RefinedType* refined,
+        bool is_pending = false
+    ) {
         types.emplace(slot, value.type);
+        if (is_pending)
+            pending.insert(slot);
         if (value.scalar)
             scalars.emplace(slot, *value.scalar);
         if (refined && refined->dense_input_strides)
@@ -59,14 +67,21 @@ bind_arguments(
     const Function& function,
     const Term& call,
     std::span<const TensorFacts> operands,
-    const Refinements& projection
+    const Refinements& projection,
+    const std::unordered_set<Id>& pending_values
 ) {
     Arguments arguments;
     const auto slots = parameters(function);
     for (std::size_t i = 0; i < slots.size(); ++i)
-        if (const auto index = argument_slot(call, i, slots[i]))
-            arguments
-                .bind(slots[i], operands[*index], projection.at_use(call.id, call.inputs[*index]));
+        if (const auto index = argument_slot(call, i, slots[i])) {
+            const Id arg_id = call.inputs[*index];
+            arguments.bind(
+                slots[i],
+                operands[*index],
+                projection.at_use(call.id, arg_id),
+                pending_values.contains(arg_id)
+            );
+        }
     return arguments;
 }
 
@@ -77,66 +92,316 @@ axis(const std::string& slot, std::size_t i) {
     return slot + "_axis" + std::to_string(i);
 }
 
-// In f(f(x)), the outer call initially has no rank. Use the known rank to
-// form a symbolic transfer function for f; its extents stay unconstrained
-// until all call sites report them. A known rank conflict remains unknown.
-InputTypes
-common_types(const std::vector<const CallEdge*>& callers, InputTypes CallEdge::* group) {
-    InputTypes result = callers.front()->*group;
-    const bool state = group == &CallEdge::members;
-    if (callers.size() == 1)
-        return result;
-    for (auto it = result.begin(); it != result.end();) {
-        auto& [name, type] = *it;
-        const auto slot = state ? "state." + name : name;
-        bool missing = false, unknown = !type.shape, conflict = false;
-        for (std::size_t i = 1; i < callers.size(); ++i) {
-            const auto& values = callers[i]->*group;
-            const auto arg = values.find(name);
-            if (arg == values.end()) {
-                missing = true;
-                break;
-            }
-            const ValueType& incoming = arg->second;
-            // An unranked downstream occurrence can be waiting on this
-            // same function's output. Let the first known occurrence seed
-            // the summary instead of erasing its dtype and placement.
-            const auto merge = [&](std::string& existing, const std::string& other) {
-                if (!type.shape && existing.empty())
-                    existing = other;
-                else if (existing != other && (incoming.shape || !other.empty()))
-                    existing.clear();
-            };
-            merge(type.dtype, incoming.dtype);
-            merge(type.device, incoming.device);
-            // A shared helper receiving both x and x.T has no single stride
-            // map. Retain the possibility of a view for static dispatch.
-            if (refinement::mixed_view_layouts(type.layout, incoming.layout))
-                type.layout = "strided";
-            else
-                merge(type.layout, incoming.layout);
-            if (!incoming.shape)
-                unknown = true;
-            else if (!type.shape)
-                type.shape = incoming.shape;
-            else if (type.shape->size() != incoming.shape->size())
-                conflict = true;
-            else
-                for (std::size_t k = 0; k < type.shape->size(); ++k)
-                    if ((*type.shape)[k] != (*incoming.shape)[k])
-                        (*type.shape)[k] = axis(slot, k);
+bool
+has_type_fact(const ValueType& type) {
+    return type.shape.has_value()
+           || !type.dtype.empty()
+           || !type.device.empty()
+           || !type.layout.empty();
+}
+
+// Explicit finite-height join-semilattice for interprocedural type joining.
+// Strictly separates Bottom (unreached / pending call edge) from Top
+// (reached unknown or conflict), guaranteeing commutativity, associativity,
+// idempotence, and zero post-conflict resurrection across all call orders.
+struct DtypeLat {
+    enum class Kind { Bottom, Exact, Top };
+    Kind kind{Kind::Bottom};
+    std::string value;
+
+    static DtypeLat
+    bottom() {
+        return {};
+    }
+
+    static DtypeLat
+    from_reached(std::string_view raw) {
+        const auto norm = element_name(raw);
+        if (norm.empty())
+            return {Kind::Top, {}};
+        return {Kind::Exact, std::string(norm)};
+    }
+
+    void
+    join_with(const DtypeLat& other) {
+        if (other.kind == Kind::Bottom || kind == Kind::Top)
+            return;
+        if (kind == Kind::Bottom) {
+            *this = other;
+            return;
         }
-        if (conflict || (state && unknown))
-            type.shape.reset();
-        else if (unknown && type.shape)
-            for (std::size_t k = 0; k < type.shape->size(); ++k)
-                (*type.shape)[k] = axis(slot, k);
-        if (missing)
-            it = result.erase(it);
-        else
-            ++it;
+        if (other.kind == Kind::Top || value != other.value) {
+            kind = Kind::Top;
+            value.clear();
+        }
+    }
+
+    [[nodiscard]] std::string
+    materialize() const {
+        return kind == Kind::Exact ? value : std::string{};
+    }
+};
+
+struct DeviceLat {
+    enum class Kind { Bottom, Exact, Backend, Top };
+    Kind kind{Kind::Bottom};
+    std::string backend;
+    std::string exact;
+
+    static DeviceLat
+    bottom() {
+        return {};
+    }
+
+    static DeviceLat
+    from_reached(std::string_view raw) {
+        if (raw.empty())
+            return {Kind::Top, {}, {}};
+        const std::size_t colon = raw.find(':');
+        const std::string_view back = raw.substr(0, colon);
+        if (back.empty() || back == "unknown" || back == "?" || back == "*")
+            return {Kind::Top, {}, {}};
+        if (colon == std::string_view::npos)
+            return {Kind::Backend, std::string(back), {}};
+        const std::string_view ord = raw.substr(colon + 1);
+        if (ord.empty() || ord == "*" || ord == "?")
+            return {Kind::Backend, std::string(back), {}};
+        return {Kind::Exact, std::string(back), std::string(raw)};
+    }
+
+    void
+    join_with(const DeviceLat& other) {
+        if (other.kind == Kind::Bottom || kind == Kind::Top)
+            return;
+        if (kind == Kind::Bottom) {
+            *this = other;
+            return;
+        }
+        if (other.kind == Kind::Top || backend != other.backend) {
+            kind = Kind::Top;
+            backend.clear();
+            exact.clear();
+            return;
+        }
+        if (kind == Kind::Exact && other.kind == Kind::Exact && exact == other.exact)
+            return;
+        kind = Kind::Backend;
+        exact.clear();
+    }
+
+    [[nodiscard]] std::string
+    materialize() const {
+        if (kind == Kind::Exact)
+            return exact;
+        if (kind == Kind::Backend)
+            return backend;
+        return {};
+    }
+};
+
+struct LayoutLat {
+    enum class Kind { Bottom, Exact, Unknown, Strided };
+    Kind kind{Kind::Bottom};
+    std::string value;
+
+    static bool
+    may_stride(std::string_view layout) {
+        return layout.starts_with("channels_last");
+    }
+
+    static LayoutLat
+    bottom() {
+        return {};
+    }
+
+    static LayoutLat
+    from_reached(std::string_view raw) {
+        if (raw.empty())
+            return {Kind::Unknown, {}};
+        if (raw == "strided")
+            return {Kind::Strided, {}};
+        return {Kind::Exact, std::string(raw)};
+    }
+
+    void
+    join_with(const LayoutLat& other) {
+        if (other.kind == Kind::Bottom || kind == Kind::Strided)
+            return;
+        if (kind == Kind::Bottom) {
+            *this = other;
+            return;
+        }
+        if (other.kind == Kind::Strided) {
+            kind = Kind::Strided;
+            value.clear();
+            return;
+        }
+        if (kind == other.kind && value == other.value)
+            return;
+        if ((kind == Kind::Exact && may_stride(value))
+            || (other.kind == Kind::Exact && may_stride(other.value))) {
+            kind = Kind::Strided;
+            value.clear();
+            return;
+        }
+        kind = Kind::Unknown;
+        value.clear();
+    }
+
+    [[nodiscard]] std::string
+    materialize() const {
+        if (kind == Kind::Exact)
+            return value;
+        if (kind == Kind::Strided)
+            return "strided";
+        return {};
+    }
+};
+
+struct ShapeLat {
+    enum class Kind { Bottom, Ranked, Top };
+    Kind kind{Kind::Bottom};
+    // Empty optional entry represents Any (symbolic axis formal).
+    std::vector<std::optional<std::string>> dims;
+
+    static ShapeLat
+    bottom() {
+        return {};
+    }
+
+    static ShapeLat
+    from_reached(const std::optional<Shape>& shape) {
+        if (!shape)
+            return {Kind::Top, {}};
+        ShapeLat out{Kind::Ranked, {}};
+        out.dims.reserve(shape->size());
+        for (const auto& d : *shape)
+            out.dims.emplace_back(d);
+        return out;
+    }
+
+    void
+    join_with(const ShapeLat& other) {
+        if (other.kind == Kind::Bottom || kind == Kind::Top)
+            return;
+        if (kind == Kind::Bottom) {
+            *this = other;
+            return;
+        }
+        if (other.kind == Kind::Top || dims.size() != other.dims.size()) {
+            kind = Kind::Top;
+            dims.clear();
+            return;
+        }
+        for (std::size_t k = 0; k < dims.size(); ++k) {
+            if (!dims[k] || !other.dims[k] || *dims[k] != *other.dims[k])
+                dims[k].reset();
+        }
+    }
+
+    [[nodiscard]] std::optional<Shape>
+    materialize(const std::string& slot) const {
+        if (kind != Kind::Ranked)
+            return std::nullopt;
+        Shape out;
+        out.reserve(dims.size());
+        for (std::size_t k = 0; k < dims.size(); ++k)
+            out.push_back(dims[k] ? *dims[k] : axis(slot, k));
+        return out;
+    }
+};
+
+struct FactLat {
+    ShapeLat shape;
+    DtypeLat dtype;
+    DeviceLat device;
+    LayoutLat layout;
+
+    static FactLat
+    bottom() {
+        return {};
+    }
+
+    static FactLat
+    from_reached(const ValueType& type) {
+        return {
+            ShapeLat::from_reached(type.shape),
+            DtypeLat::from_reached(type.dtype),
+            DeviceLat::from_reached(type.device),
+            LayoutLat::from_reached(type.layout)
+        };
+    }
+
+    void
+    join_with(const FactLat& other) {
+        shape.join_with(other.shape);
+        dtype.join_with(other.dtype);
+        device.join_with(other.device);
+        layout.join_with(other.layout);
+    }
+
+    [[nodiscard]] ValueType
+    materialize(const std::string& slot) const {
+        return {
+            shape.materialize(slot),
+            dtype.materialize(),
+            device.materialize(),
+            layout.materialize()
+        };
+    }
+};
+
+// Order-independent join of caller facts via FactLattice. Unreached call edges
+// and pending (not-yet-evaluated callee) arguments map to Bottom, while reached
+// unknown/conflicting facts map to Top and never resurrect.
+template <typename ReachedFn, typename PendingFn>
+InputTypes
+common_types(
+    const std::vector<const CallEdge*>& callers,
+    InputTypes CallEdge::* group,
+    ReachedFn is_reached,
+    PendingFn is_pending
+) {
+    const bool state = group == &CallEdge::members;
+    std::vector<const CallEdge*> active;
+    active.reserve(callers.size());
+    for (const CallEdge* edge : callers) {
+        if (state || is_reached(edge))
+            active.push_back(edge);
+    }
+    if (active.empty())
+        return {};
+    // Order-independent key intersection across all active call edges.
+    std::set<std::string> keys;
+    for (const auto& [name, _] : active.front()->*group)
+        keys.insert(name);
+    for (std::size_t i = 1; i < active.size(); ++i) {
+        const auto& values = active[i]->*group;
+        std::erase_if(keys, [&](const std::string& name) { return !values.contains(name); });
+    }
+    InputTypes result;
+    for (const std::string& name : keys) {
+        const auto slot = state ? "state." + name : name;
+        FactLat acc = FactLat::bottom();
+        for (const CallEdge* edge : active) {
+            if (!state && is_pending(edge, name))
+                continue;
+            const auto& incoming = (edge->*group).at(name);
+            acc.join_with(FactLat::from_reached(incoming));
+        }
+        result.emplace(name, acc.materialize(slot));
     }
     return result;
+}
+
+InputTypes
+common_types(const std::vector<const CallEdge*>& callers, InputTypes CallEdge::* group) {
+    return common_types(
+        callers,
+        group,
+        [](const CallEdge*) { return true; },
+        [](const CallEdge*, const std::string&) { return false; }
+    );
 }
 
 void
@@ -245,7 +510,7 @@ transfer_return(
     auto elements = result.type.shape
                         ? std::nullopt
                         : workload::returned_elements(function, outputs, summary, source);
-    if (result.type.shape || result.dimensions || result.scalar || elements) {
+    if (has_type_fact(result.type) || result.dimensions || result.scalar || elements) {
         const auto bindings = edge_bindings(summary, edge);
         const auto specialize = [&](TensorFacts& item) {
             item.type = workload::specialize(std::move(item.type), bindings);
@@ -436,6 +701,10 @@ class Linker {
     };
 
     std::vector<Changes> changes_;
+    std::vector<bool> evaluated_;
+    std::vector<std::unordered_set<Id>> pending_values_;
+    std::unordered_set<const CallEdge*> reached_edges_;
+    std::unordered_map<const CallEdge*, std::set<std::string>> pending_args_;
     std::vector<workload::Aggregates> returned_;
     std::unordered_map<std::size_t, Exits> exits_;
     std::unordered_map<const CallEdge*, Attributes> scalars_;
@@ -485,7 +754,6 @@ class Linker {
         return value;
     }
 
-    std::set<std::pair<std::size_t, std::string>> known_arguments_;
     // A definition has at most one exact receiver. Distinct subclasses can
     // share the same method; keep their constructor state on the call edges.
     std::unordered_map<std::string_view, std::string> receivers_;
@@ -955,37 +1223,39 @@ class Linker {
         std::size_t site,
         Arguments arguments,
         TensorFacts& facts,
-        const RefinedType*& returned
+        const RefinedType*& returned,
+        bool& callee_pending
     ) {
         auto& edge = result_.calls[site];
         const auto index = indices_.at(edge.target);
         auto& target = result_.functions[index];
         const auto& fn = result_.program.functions[index];
-        if (!edge.recursive && (!arguments.strides.empty() || strides_.contains(&edge))) {
-            auto& known = strides_[&edge];
-            if (arguments.strides != known) {
-                for (const auto& [key, _] : arguments.strides)
-                    known_arguments_.emplace(site, "stride." + key);
-                known = std::move(arguments.strides);
-                changes_[index].incoming = true;
-            }
-        }
-        if (!edge.recursive && edge.inputs != arguments.types)
-            changes_[index].incoming = true;
-        edge.inputs = std::move(arguments.types);
-        if (!edge.recursive && (!arguments.scalars.empty() || scalars_.contains(&edge))) {
-            auto& known = scalars_[&edge];
-            if (arguments.scalars != known) {
-                for (const auto& [key, _] : arguments.scalars)
-                    known_arguments_.emplace(site, key);
-                known = std::move(arguments.scalars);
-                changes_[index].incoming = true;
-            }
-        }
         if (!edge.recursive) {
-            for (const auto& [key, type] : edge.inputs)
-                if (type.shape)
-                    known_arguments_.emplace(site, key);
+            if (reached_edges_.insert(&edge).second)
+                changes_[index].incoming = true;
+            auto& pending_set = pending_args_[&edge];
+            if (pending_set != arguments.pending) {
+                pending_set = std::move(arguments.pending);
+                changes_[index].incoming = true;
+            }
+            if (!arguments.strides.empty() || strides_.contains(&edge)) {
+                auto& known = strides_[&edge];
+                if (arguments.strides != known) {
+                    known = std::move(arguments.strides);
+                    changes_[index].incoming = true;
+                }
+            }
+            if (edge.inputs != arguments.types)
+                changes_[index].incoming = true;
+            edge.inputs = std::move(arguments.types);
+            if (!arguments.scalars.empty() || scalars_.contains(&edge)) {
+                auto& known = scalars_[&edge];
+                if (arguments.scalars != known) {
+                    known = std::move(arguments.scalars);
+                    changes_[index].incoming = true;
+                }
+            }
+            callee_pending = !evaluated_[index];
             const auto live = exits_.find(index);
             const auto& outputs = live == exits_.end() ? fn.outputs : live->second.values;
             if (live != exits_.end() && live->second.result)
@@ -1001,6 +1271,8 @@ class Linker {
                 facts
             );
         }
+        edge.inputs = std::move(arguments.types);
+        callee_pending = false;
         return false;
     }
 
@@ -1010,6 +1282,7 @@ class Linker {
         std::span<const ImplicitCall> pending;
         std::vector<ValueType>& types;
         std::optional<Id> aggregate;
+        bool callee_pending{};
     };
 
     TensorFacts
@@ -1030,14 +1303,21 @@ class Linker {
                                          current.inputs.front()
                                      )
                                    : nullptr;
+            const bool input_pending =
+                execution.types.empty()
+                    ? pending_values_[execution.caller].contains(current.inputs.front())
+                    : execution.callee_pending;
             Arguments args;
             if (!formals.empty())
-                args.bind(formals.front(), input, read);
+                args.bind(formals.front(), input, read, input_pending);
             const RefinedType* returned = nullptr;
-            if (apply(execution.caller, site, std::move(args), next, returned))
+            bool step_pending = false;
+            if (apply(execution.caller, site, std::move(args), next, returned, step_pending))
                 execution.aggregate = edge.site;
-        } else
+            execution.callee_pending = step_pending;
+        } else {
             next = infer_module(layer, input);
+        }
         execution.types.push_back(next.type);
         return next;
     }
@@ -1097,7 +1377,15 @@ class Linker {
         if (!full && changed.empty())
             return;
         if (full && !callers_[i].empty())
-            summary.inputs = common_types(callers_[i], &CallEdge::inputs);
+            summary.inputs = common_types(
+                callers_[i],
+                &CallEdge::inputs,
+                [&](const CallEdge* edge) { return reached_edges_.contains(edge); },
+                [&](const CallEdge* edge, const std::string& name) {
+                    const auto it = pending_args_.find(edge);
+                    return it != pending_args_.end() && it->second.contains(name);
+                }
+            );
         const auto& edges = edges_[function.symbol];
         const auto strides = argument_strides(i);
         refinement::Flow flow(function, summary.facts, summary.refinements, returned_[i], strides);
@@ -1128,8 +1416,8 @@ class Linker {
                 field = workload::resolve(modules_, owner(function), key, summary);
                 if (!field && summary.members.contains(key))
                     field = Member{.name = key, .type = summary.members.at(key)};
-                if (field && field->type.shape && !term.op.starts_with("call"))
-                    term.type = field->type;
+                if (field && has_type_fact(field->type) && !term.op.starts_with("call"))
+                    workload::overlay(term.type, field->type);
             }
             if (field && field->kind == "module") {
                 if (term.op == "call_method" && !term.attributes.contains("explicit")) {
@@ -1146,6 +1434,9 @@ class Linker {
             }
             auto facts = infer_tensor(term, operands, field ? &*field : nullptr);
             bool aggregate = false;
+            bool term_pending = std::ranges::any_of(term.inputs, [&](Id input) {
+                return pending_values_[i].contains(input);
+            });
             if (term.op == "call_module"
                 && field
                 && module_op(field->target) == "sequential"
@@ -1164,6 +1455,7 @@ class Linker {
                     summary.slots[term.id],
                     body
                 );
+                term_pending = body.callee_pending;
                 workload::overlay(facts.type, term.type);
                 if (body.aggregate && returned_[i].contains(*body.aggregate)) {
                     returned_[i].insert_or_assign(term.id, returned_[i].at(*body.aggregate));
@@ -1175,6 +1467,7 @@ class Linker {
                 facts.type = summary.inputs.at(name);
                 if (!facts.type.shape && !scalars_.empty())
                     facts.scalar = common_scalar(i, name);
+                term_pending = false;
             }
             const RefinedType* returned = nullptr;
             facts.type.dtype = element_name(facts.type.dtype);
@@ -1184,10 +1477,23 @@ class Linker {
                     term.target = edge.target;
                     const auto index = indices_.at(edge.target);
                     const auto& fn = result_.program.functions[index];
-                    auto arguments = bind_arguments(fn, term, operands, summary.refinements);
-                    aggregate = apply(i, site->second, std::move(arguments), facts, returned);
+                    auto arguments =
+                        bind_arguments(fn, term, operands, summary.refinements, pending_values_[i]);
+                    bool callee_pending = false;
+                    aggregate = apply(
+                        i, site->second, std::move(arguments), facts, returned, callee_pending
+                    );
+                    term_pending = callee_pending;
+                } else {
+                    term_pending = false;
                 }
             }
+            const bool was_pending = pending_values_[i].contains(term.id);
+            if (term_pending)
+                pending_values_[i].insert(term.id);
+            else
+                pending_values_[i].erase(term.id);
+            const bool pending_changed = was_pending != term_pending;
             const bool refined = flow.define(term, facts, field ? &*field : nullptr, returned);
             if (!full) {
                 const auto& prior = summary.facts.at(term.id);
@@ -1195,6 +1501,7 @@ class Linker {
                 // even when the aggregate itself has no tensor type.
                 if (refined
                     || aggregate
+                    || pending_changed
                     || term.op == "list"
                     || term.op == "tuple"
                     || term.op == "slice"
@@ -1208,6 +1515,7 @@ class Linker {
             }
             summary.facts.insert_or_assign(term.id, std::move(facts));
         }
+        evaluated_[i] = true;
         bool exits_changed = false;
         if (!function.outputs.empty() && !callers_[i].empty()) {
             auto live = reachable_outputs(function, summary);
@@ -1262,20 +1570,27 @@ public:
         receivers(request);
         for (std::size_t i = 0; i < result_.functions.size(); ++i)
             result_.functions[i].invariants = refinement::invariants(result_.program.functions[i]);
-        // Postorder puts dependencies first. Propagate argument shapes down,
-        // then return facts up. Back edges are retained as recursive calls.
+        // Postorder puts dependencies first. Propagate full-lattice facts
+        // (shape, dtype, device, layout, scalars, strides) down and return
+        // facts up until the monotone worklist reaches a fixed point.
         changes_.resize(result_.functions.size());
+        evaluated_.assign(result_.functions.size(), false);
+        pending_values_.resize(result_.functions.size());
         returned_.resize(result_.functions.size());
-        std::size_t seen;
-        do {
+        const auto has_pending_work = [&]() {
+            return std::ranges::any_of(changes_, [](const Changes& c) {
+                return c.incoming || !c.values.empty();
+            });
+        };
+        const std::size_t max_sweeps = std::max<std::size_t>(16, result_.functions.size() * 4 + 8);
+        for (std::size_t sweep = 0; sweep < max_sweeps; ++sweep) {
             for (std::size_t i = result_.functions.size(); i-- > 0;)
                 evaluate(i, true);
-            seen = known_arguments_.size();
             for (std::size_t i = 0; i < result_.functions.size(); ++i)
                 evaluate(i, false);
-            // In b(a(x)), the upward walk may reveal a tensor rank or a
-            // scalar value for b. A site can discover each slot once.
-        } while (known_arguments_.size() != seen);
+            if (!has_pending_work())
+                break;
+        }
         for (auto& function : result_.program.functions) {
             const auto& table = result_.functions[indices_.at(function.symbol)].facts;
             for (auto& term : function.terms) {

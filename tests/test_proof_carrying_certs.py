@@ -31,13 +31,17 @@ from proofline.graph.certificates import (
     SCHEMA_VERSION,
     SUPPORTED_CLAIM_KINDS,
     ProofCarryingCertificate,
+    certify_analysis_lower_bound,
     compute_certificate_digest,
     default_lean_checker_path,
     emit_bound_ladder_cert,
     emit_error_budget_cert,
     emit_farkas_wall_cert,
+    emit_gemm_hk_floor_cert,
+    emit_ktier_aligned_floor_cert,
     emit_pareto_separation_cert,
     emit_queuing_stability_cert,
+    emit_revolve_remat_floor_cert,
     emit_schedule_gap_cert,
     find_lean_executable,
     to_lean_witness_text,
@@ -120,6 +124,28 @@ def _sample_valid_certs() -> dict[str, ProofCarryingCertificate]:
             lb_s=Fraction(100, 1000),
             max_gap_frac=Fraction(1, 10),
             subject="triton_schedule_gap",
+        ),
+        "gemm_hk_floor": emit_gemm_hk_floor_cert(
+            m_mem_bytes=228 * 1024,
+            work_macs=4096 * 4096 * 4096,
+            b_a=2,
+            b_b=2,
+            b_c=2,
+            q_comp_bytes=3 * 4096 * 4096 * 2,
+            bandwidth_bps=3_350_000_000_000,
+            subject="h100_gemm_4096_fp16",
+        ),
+        "ktier_aligned_floor": emit_ktier_aligned_floor_cert(
+            q_raw_bytes=129,
+            line_bytes=128,
+            bandwidth_bps=12_000_000_000_000,
+            subject="l2_sector_128b_alignment",
+        ),
+        "revolve_remat_floor": emit_revolve_remat_floor_cert(
+            layers=80,
+            slots=8,
+            t_fwd_unit_s=Fraction(1, 1000),
+            subject="llama70b_revolve_80l_8s",
         ),
     }
 
@@ -652,6 +678,33 @@ def test_live_lean4_checker_rejects_tampered_certificates() -> None:
     assert res3.stdout.strip() == res3.verdict_line
     assert res3.agrees_with_python is True
 
+    # 3b. Tampered GEMM Hong-Kung square-law witness (overstated q_hk violating M*q_hk^2 <= 4*B*W^2)
+    bad_hk = copy.deepcopy(certs["gemm_hk_floor"].to_dict())
+    q_num, q_den = bad_hk["witness"]["q_hk_bytes"]
+    bad_hk["witness"]["q_hk_bytes"] = [q_num * 2, q_den]
+    bad_hk["payload"]["q_claim_bytes"] = [q_num * 2, q_den]
+    res_hk = verify_certificate_lean(_re_sign(bad_hk), lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+    assert res_hk.exit_code == 1
+    assert res_hk.verified is False
+    assert res_hk.agrees_with_python is True
+
+    # 3c. Tampered K-tier aligned ceiling (claim k_lines = 3 for 129 B / 128 B instead of 2)
+    bad_ktier = copy.deepcopy(certs["ktier_aligned_floor"].to_dict())
+    bad_ktier["witness"]["k_lines"] = 3
+    bad_ktier["payload"]["q_aligned_bytes"] = [384, 1]
+    res_kt = verify_certificate_lean(_re_sign(bad_ktier), lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+    assert res_kt.exit_code == 1
+    assert res_kt.verified is False
+    assert res_kt.agrees_with_python is True
+
+    # 3d. Tampered Revolve remat floor (overstated r_claim > R*(80, 8))
+    bad_rev = copy.deepcopy(certs["revolve_remat_floor"].to_dict())
+    bad_rev["payload"]["r_claim"] = bad_rev["payload"]["r_claim"] + 1
+    res_rev = verify_certificate_lean(_re_sign(bad_rev), lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+    assert res_rev.exit_code == 1
+    assert res_rev.verified is False
+    assert res_rev.agrees_with_python is True
+
     # 4. Tampered Queuing stability (lambda >= mu)
     bad_queue = copy.deepcopy(certs["queuing_stability"].to_dict())
     bad_queue["payload"]["arrival_rps"] = [130, 1]
@@ -742,3 +795,31 @@ def test_live_lean4_checker_verifies_tied_latency_pareto_and_token_snc() -> None
     assert res_q.verified is True
     assert res_q.stdout.strip() == "VERIFIED: queuing_stability"
     assert res_q.agrees_with_python is True
+
+
+def test_certify_analysis_lower_bound_bridge_and_rewrite_lean_hygiene() -> None:
+    cert, py_res, lean_res = certify_analysis_lower_bound(
+        "gemm_hk_floor",
+        verify_lean=LEAN_EXE is not None,
+        lean_exe=LEAN_EXE,
+        m_mem_bytes=228 * 1024,
+        work_macs=2048 * 2048 * 2048,
+        b_a=2,
+        b_b=2,
+        b_c=2,
+        q_comp_bytes=3 * 2048 * 2048 * 2,
+        bandwidth_bps=3_350_000_000_000,
+    )
+    assert cert.claim_kind == "gemm_hk_floor"
+    assert py_res.verified is True
+    if lean_res is not None:
+        assert lean_res.verified is True
+        assert lean_res.agrees_with_python is True
+
+    soundness_lean = REPO_ROOT / "proofs" / "RewriteAndLinkerSoundness.lean"
+    assert soundness_lean.is_file()
+    src = soundness_lean.read_text(encoding="utf-8")
+    no_block = re.sub(r"/-.*?-/", "", src, flags=re.DOTALL)
+    no_comments = re.sub(r"--.*", "", no_block)
+    for forbidden in ("sorry", "admit", "native_decide", "implemented_by", "unsafe"):
+        assert re.search(rf"\b{forbidden}\b", no_comments) is None, f"Forbidden token {forbidden}"

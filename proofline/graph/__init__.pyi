@@ -16,6 +16,9 @@ from proofline.graph.certificates import (
 )
 from proofline.graph.certificates import VerificationResult as VerificationResult
 from proofline.graph.certificates import (
+    certify_analysis_lower_bound as certify_analysis_lower_bound,
+)
+from proofline.graph.certificates import (
     compute_certificate_digest as compute_certificate_digest,
 )
 from proofline.graph.certificates import (
@@ -29,10 +32,19 @@ from proofline.graph.certificates import (
 )
 from proofline.graph.certificates import emit_farkas_wall_cert as emit_farkas_wall_cert
 from proofline.graph.certificates import (
+    emit_gemm_hk_floor_cert as emit_gemm_hk_floor_cert,
+)
+from proofline.graph.certificates import (
+    emit_ktier_aligned_floor_cert as emit_ktier_aligned_floor_cert,
+)
+from proofline.graph.certificates import (
     emit_pareto_separation_cert as emit_pareto_separation_cert,
 )
 from proofline.graph.certificates import (
     emit_queuing_stability_cert as emit_queuing_stability_cert,
+)
+from proofline.graph.certificates import (
+    emit_revolve_remat_floor_cert as emit_revolve_remat_floor_cert,
 )
 from proofline.graph.certificates import (
     emit_schedule_gap_cert as emit_schedule_gap_cert,

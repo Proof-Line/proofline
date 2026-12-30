@@ -300,9 +300,13 @@ evaluate(std::span<const Stage> stages, const Machine& machine, const Scenario& 
                 cold_max = std::max(cold_max, t_host);
                 warm_max = std::max(warm_max, t_host);
             } else if (iface.tier_class == resources::TierClass::MainMemory) {
-                const double warm_spill_b =
-                    std::max(0.0, result.working_set - iface.capacity_below_aggregate);
-                const double q_cold = std::max(scenario.traffic, warm_spill_b);
+                const double warm_spill_b = resources::align_up_line_bytes(
+                    iface.line_size_bytes,
+                    std::max(0.0, result.working_set - iface.capacity_below_aggregate)
+                );
+                const double q_cold = resources::align_up_line_bytes(
+                    iface.line_size_bytes, std::max(scenario.traffic, warm_spill_b)
+                );
                 const double t_cold = q_cold / iface.bandwidth_bps * 1e6;
                 const double t_warm = warm_spill_b / iface.bandwidth_bps * 1e6;
                 cold_max = std::max(cold_max, t_cold);
@@ -316,9 +320,13 @@ evaluate(std::span<const Stage> stages, const Machine& machine, const Scenario& 
                                           : std::min(scenario.traffic, result.working_set);
                 const double warm_spill_b =
                     std::max(0.0, result.working_set - iface.capacity_below_aggregate);
-                const double q_cold = std::max(q_base, warm_spill_b);
-                const double q_warm =
-                    iface.persists_below ? warm_spill_b : std::max(q_base, warm_spill_b);
+                const double q_cold = resources::align_up_line_bytes(
+                    iface.line_size_bytes, std::max(q_base, warm_spill_b)
+                );
+                const double q_warm = resources::align_up_line_bytes(
+                    iface.line_size_bytes,
+                    iface.persists_below ? warm_spill_b : std::max(q_base, warm_spill_b)
+                );
                 cold_max = std::max(cold_max, q_cold / iface.bandwidth_bps * 1e6);
                 warm_max = std::max(warm_max, q_warm / iface.bandwidth_bps * 1e6);
             }

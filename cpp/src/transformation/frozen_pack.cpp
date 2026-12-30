@@ -116,13 +116,21 @@ private:
             return Exposure::Observed;
         if (!user.writes.empty())
             return Exposure::Observed;
-        // A shape query tolerates row gaps. A stride observation or an
-        // explicitly addressed view can see the neighboring projection.
+        // A shape query tolerates row gaps. A stride observation, identity check,
+        // or an explicitly addressed view can see the neighboring projection.
         if (user.op == "stride"
             || user.op == "is_contiguous"
+            || user.op == "storage_offset"
             || user.op == "as_strided"
             || user.op == "view_as"
-            || user.op == "view_as_complex")
+            || user.op == "view_as_complex"
+            || user.op == "is"
+            || user.op == "is_not"
+            || user.op == "data_ptr"
+            || user.op == "numpy"
+            || user.op == "storage"
+            || user.op == "untyped_storage"
+            || user.op == "is_set_to")
             return Exposure::Observed;
         if (user.op == "view"
             && !user.attributes.contains("name")

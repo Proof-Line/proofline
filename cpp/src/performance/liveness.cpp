@@ -58,4 +58,27 @@ peak_live(std::span<const Allocation> nodes, graph::Boundary boundary) {
     peak.bytes += boundary.parameters;
     return peak;
 }
+
+double
+min_cut_liveness_lb(std::span<const Allocation> nodes, graph::Boundary boundary) {
+    require_bytes(boundary.inputs);
+    require_bytes(boundary.outputs);
+    require_bytes(boundary.parameters);
+    const topology::Order graph_order = topology::resolve(nodes);
+    const std::size_t n = nodes.size();
+    double lb = boundary.inputs + boundary.outputs;
+    for (std::size_t i = 0; i < n; ++i) {
+        require_bytes(nodes[i].bytes);
+        double step_live = nodes[i].bytes + (nodes[i].consumes_inputs ? boundary.inputs : 0.0);
+        // Deduplicate repeated parent edges (e.g. x * x) so each parent tensor is counted once.
+        std::vector<std::size_t> unique_parents = graph_order.parents[i];
+        std::ranges::sort(unique_parents);
+        unique_parents.erase(std::ranges::unique(unique_parents).begin(), unique_parents.end());
+        for (const std::size_t p : unique_parents) {
+            step_live += nodes[p].bytes;
+        }
+        lb = std::max(lb, step_live);
+    }
+    return lb + boundary.parameters;
+}
 } // namespace proofline::liveness

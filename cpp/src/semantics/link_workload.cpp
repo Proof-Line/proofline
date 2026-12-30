@@ -182,8 +182,10 @@ constructor(const Function& init, Receiver& state) {
             && !init.parameters.empty()
             && term.inputs.front() == init.terms.front().id
         ) {
-            if (term.block == 0 && operands.back().type.shape)
-                assigned[name] = operands.back().type;
+            const auto& rhs = operands.back().type;
+            if (term.block == 0
+                && (rhs.shape || !rhs.dtype.empty() || !rhs.device.empty() || !rhs.layout.empty()))
+                assigned[name] = rhs;
             else
                 assigned.erase(name);
         } else if (term.op == "member" || term.op == "buffer" || term.op == "parameter") {
@@ -311,7 +313,10 @@ receiver(
         init && !init->parameters.empty() ? init->parameters.front() + "." : "self.";
     for (const auto* declaration : fields) {
         const Member field = instantiate(*declaration, state.bindings, state.members);
-        if (field.type.shape)
+        if (field.type.shape
+            || !field.type.dtype.empty()
+            || !field.type.device.empty()
+            || !field.type.layout.empty())
             state.members[field.name] = field.type;
         if (field.kind == "field" && field.attributes.contains("value"))
             state.bindings.try_emplace(prefix + field.name, field.attributes.at("value"));
