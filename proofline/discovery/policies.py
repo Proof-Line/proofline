@@ -74,6 +74,9 @@ _INTEGRAL: dict[str, set[str]] = {
     "egraph": {
         "max_nodes",
         "max_expression_nodes",
+        "max_joint_trials",
+        "max_joint_visits",
+        "joint_timeout_ms",
         "max_iterations",
         "strassen_min_size",
         "strassen_leaf_size",
@@ -117,6 +120,7 @@ def _policy(name: str, row: Mapping[str, Any]) -> Mapping[str, Any]:
             "balance_rounds",
             "exact_operand_limit",
             "max_iterations",
+            "max_joint_trials",
         )
         value: int = strict_int(row[key], key, min_val=0 if allow_zero else 1)
         if key.startswith("tile_") and value & (value - 1):

@@ -97,6 +97,7 @@ enum class JointStop { Unique, Disabled, Exhausted, TrialLimit, VisitLimit, Dead
 struct JointStats {
     JointStop stop{JointStop::Unique};
     std::size_t trials{}, scored{}, visits{}, cycles{}, peak_depth{};
+    bool improved_local{};
 };
 
 struct SearchPolicy {
@@ -131,6 +132,9 @@ struct Discovery {
     std::vector<Rejected> rejected;
     std::size_t classes{}, nodes{}, applications{};
     JointStats joint{};
+    std::size_t rounds{};
+    bool node_limit_hit{}, fixed_point{};
+    bool retained_input{true};
 };
 
 // Saturate a private e-graph and extract a stable DAG using the supplied

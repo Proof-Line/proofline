@@ -266,6 +266,7 @@ public:
         if (!result.baseline.stability.stable || !improves(result.baseline, selection.total)) {
             result.candidate = selection.total;
             result.selected = materialize(selection);
+            result.retained_input = false;
         }
         const auto& nodes = graph_[root].nodes;
         for (Id i = 0; i < nodes.size(); ++i) {
@@ -428,8 +429,10 @@ private:
                 ++stats.scored;
                 trial.index = trial.dependencies.back().second;
                 trial.total.wall_us = pricing_.wall(trial.total);
-                if (!winner || improves(trial.total, winner->total))
+                if (!winner || improves(trial.total, winner->total)) {
                     winner = trial;
+                    stats.improved_local = true;
+                }
             }
             // Backtrack over the current DFS prefix. Reset every abandoned
             // choice, including branches that disappear after the next pivot.
@@ -522,6 +525,9 @@ discover(
     const detail::Statistics counts = graph.stats();
     result.classes = counts.classes;
     result.nodes = counts.nodes;
+    result.rounds = counts.rounds;
+    result.node_limit_hit = counts.node_limit_hit;
+    result.fixed_point = counts.fixed_point;
     Extraction(pricing).run(result);
     return result;
 }

@@ -85,6 +85,7 @@ check(
     const auto optimum = oracle(x, policy, target, budget);
     const auto result = solve();
     assert(result.joint.stop == eq::JointStop::Exhausted);
+    assert(result.joint.improved_local && !result.retained_input);
     assert(result.joint.scored == 9 && result.joint.trials == 9);
     assert(result.candidate.wall_us == optimum && optimum < result.baseline.wall_us);
     assert(result.candidate.kernels == 5 && result.selected.values.size() == 9);

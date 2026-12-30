@@ -34,6 +34,12 @@ compile_policy(py::dict rules, py::dict costs, py::dict models) {
         {},
         {}
     };
+    if (rules.contains("max_joint_trials"))
+        policy.joint.trials = rules["max_joint_trials"].cast<std::size_t>();
+    if (rules.contains("max_joint_visits"))
+        policy.joint.visits = rules["max_joint_visits"].cast<std::size_t>();
+    if (rules.contains("joint_timeout_ms"))
+        policy.joint.timeout_ms = rules["joint_timeout_ms"].cast<std::size_t>();
     for (const auto& [key, row] : costs) {
         std::vector<Formula> bindings;
         for (const py::handle binding : row.attr("bindings"))
@@ -55,6 +61,24 @@ compile_policy(py::dict rules, py::dict costs, py::dict models) {
     return policy;
 }
 
+const char*
+label(JointStop stop) {
+    switch (stop) {
+    case JointStop::Unique:
+        return "unique";
+    case JointStop::Disabled:
+        return "disabled";
+    case JointStop::Exhausted:
+        return "exhausted";
+    case JointStop::TrialLimit:
+        return "trial_limit";
+    case JointStop::VisitLimit:
+        return "visit_limit";
+    case JointStop::Deadline:
+        return "deadline";
+    }
+    throw std::logic_error("Unknown extraction termination");
+}
 } // namespace
 
 void
@@ -91,7 +115,20 @@ bind_equality(py::module_& m) {
             [](const Rejected& item) { return item.reason == Rejection::Unstable; }
         )
         .def_readonly("assessment", &Rejected::assessment);
+    py::class_<JointStats>(m, "JointStats")
+        .def_property_readonly("stop", [](const JointStats& s) { return label(s.stop); })
+        .def_readonly("trials", &JointStats::trials)
+        .def_readonly("scored", &JointStats::scored)
+        .def_readonly("visits", &JointStats::visits)
+        .def_readonly("cycles", &JointStats::cycles)
+        .def_readonly("peak_depth", &JointStats::peak_depth)
+        .def_readonly("improved_local", &JointStats::improved_local);
     py::class_<Discovery>(m, "Discovery")
+        .def_readonly("joint", &Discovery::joint)
+        .def_readonly("rounds", &Discovery::rounds)
+        .def_readonly("node_limit_hit", &Discovery::node_limit_hit)
+        .def_readonly("fixed_point", &Discovery::fixed_point)
+        .def_readonly("retained_input", &Discovery::retained_input)
         .def_readonly("candidate", &Discovery::candidate)
         .def_readonly("baseline", &Discovery::baseline)
         .def_readonly("rejected", &Discovery::rejected)
