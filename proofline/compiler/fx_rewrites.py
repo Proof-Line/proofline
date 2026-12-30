@@ -23,7 +23,7 @@ from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_pol
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
 from proofline.semantics import Region, capture_fx
-from proofline.semantics.fx import _RANDOM_FUNCTIONS, _storage_key
+from proofline.semantics.fx import _RANDOM_FUNCTIONS, _has_custom_call, _storage_key
 from proofline.semantics.overload import overload_effects
 
 
@@ -339,6 +339,10 @@ def _state_owners(model: nn.Module) -> set[Any]:
 
 
 def _copy_state(model: _Module) -> _Module:
+    # FX traces the class forward directly. Root hooks disappear, whereas
+    # child hooks can run on a probe with a closure shared by the caller.
+    if any(_has_custom_call(mod) for mod in model.modules()):
+        raise fx.proxy.TraceError("Cannot isolate FX capture of custom module calls or hooks")
     # Parameter.__deepcopy__ clones values individually. Seed the module copy
     # with detached tensor copies sharing one storage memo, including buffers
     # that are views of a parameter. Keep subclass-specific copy protocols.

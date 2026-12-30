@@ -98,9 +98,9 @@ _PURE_MODULES: frozenset[type[nn.Module]] = frozenset(
 )
 
 
-def _module(module: nn.Module, first: int | None) -> tuple[Effect, int | None]:
-    # Hooks can observe identity, change a result or mutate state.
-    if (
+def _has_custom_call(module: nn.Module) -> bool:
+    """Calls whose effects are not described by the class forward alone."""
+    return bool(
         module._forward_hooks
         or module._forward_pre_hooks
         or module._backward_hooks
@@ -110,7 +110,13 @@ def _module(module: nn.Module, first: int | None) -> tuple[Effect, int | None]:
         or nn.modules.module._global_forward_pre_hooks
         or nn.modules.module._global_backward_hooks
         or getattr(nn.modules.module, "_global_backward_pre_hooks", None)
-    ):
+        or type(module)._call_impl is not nn.Module._call_impl
+        or (not isinstance(module, fx.GraphModule) and type(module).__call__ is not nn.Module.__call__)
+    )
+
+
+def _module(module: nn.Module, first: int | None) -> tuple[Effect, int | None]:
+    if _has_custom_call(module):
         return Effect.OPAQUE, None
     kind: type[nn.Module] = type(module)
     if kind.__module__.startswith("torch.nn.modules."):

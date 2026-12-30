@@ -529,6 +529,40 @@ def test_state_copy_must_not_retain_the_source(alias: str) -> None:
     assert owner.training and owner.count is original and not original.item()
 
 
+@pytest.mark.parametrize("kind", ["pre", "post", "instance", "call", "leaf_hook"])
+def test_live_fx_capture_does_not_drop_or_probe_custom_calls(kind: str) -> None:
+    class Custom(nn.Module):
+        def forward(self, x):
+            return x
+
+        def __call__(self, x):
+            return super().__call__(x) + 1
+
+    calls = []
+
+    def hook(module, args, output=None):
+        calls.append(module)
+        return args[0] + 1
+
+    module = nn.Identity()
+    if kind == "call":
+        module = Custom()
+    elif kind == "instance":
+        module.forward = lambda x: x + 1
+    elif kind == "pre":
+        module.register_forward_pre_hook(hook)
+    else:
+        module.register_forward_hook(hook)
+        if kind == "leaf_hook":
+            module = nn.Sequential(module)
+    x = torch.zeros(1)
+    assert module(x).item() == 1
+    calls.clear()
+    with pytest.raises(fx.proxy.TraceError, match="call"):
+        optimize_fx_module(module, x)
+    assert not calls
+
+
 def test_read_only_bindings_allow_literal_tensors_and_runtime_writes() -> None:
     class Accumulate(_Rebind):
         def forward(self, x):

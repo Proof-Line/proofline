@@ -144,7 +144,13 @@ parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
 storage relationships within a snapshot. If a custom copy retains a source
 module, a registration table or shared dense state storage, capture fails
-before switching modes or running the probe. Branches on fixed buffer geometry
+before switching modes or running the probe. Live capture also declines
+modules with call hooks, instance-level forward overrides or custom call
+wrappers: tracing the class forward can skip hooks, while shape propagation
+can run hook closures on behalf of the caller. Inspecting an existing graph
+still treats such calls as opaque.
+
+Branches on fixed buffer geometry
 (`shape`, `size`, `ndim`, `dim`, `numel`) can specialize. Keep this geometry
 fixed across calls. In-place tensor updates such as `self.count.copy_(value)`
 can be represented as runtime operations. Replacing the binding
