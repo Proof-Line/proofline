@@ -570,7 +570,10 @@ caller storage, a mutable container or a source submodule is rejected
 before execution. Tensor object ties, storage aliases and layouts must
 also survive copying; separate wrappers over overlapping CPU or CUDA
 allocations are unsupported. Inputs (including extra cases and factory
-results) must not alias operator state. The check covers a method receiver
+results) must not alias operator state. As in FX capture, start with
+empty `.grad` slots on state, operands and their view bases. An operator
+that populates one fails the purity check, even if its output matches.
+The check covers a method receiver
 (such as a saved `list.pop` or `tensor.copy_`) or a partial application.
 Plain Python functions supplied directly as operators are trusted code;
 do not use their closures as private mutable state. Copies and checks

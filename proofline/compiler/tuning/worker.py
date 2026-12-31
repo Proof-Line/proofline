@@ -10,7 +10,12 @@ from contextlib import nullcontext
 
 import torch
 
-from proofline._tensor_snapshot import _copy_callable, _copy_operands, _ModuleState
+from proofline._tensor_snapshot import (
+    _copy_callable,
+    _copy_operands,
+    _ModuleState,
+    _tensor_or_base_has_grad,
+)
 
 
 def _bootstrap_ci95(samples):
@@ -30,6 +35,7 @@ def _stamp(tensor):
         tensor.dtype,
         tensor.device,
         tensor.requires_grad,
+        _tensor_or_base_has_grad(tensor),
         tensor.is_conj(),
         tensor.is_neg(),
     )

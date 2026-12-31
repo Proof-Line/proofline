@@ -332,6 +332,106 @@ def test_fx_probe_does_not_renormalize_parameters_before_first_call(with_buffer:
     assert model.weight.sum().item() == 7.
 
 
+class _GradBias(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = nn.Parameter(torch.eye(2))
+        self.b = nn.Parameter(torch.ones(2))
+        self.b.grad = torch.tensor([3., 4.])
+
+    def forward(self, x):
+        return nn.functional.linear(x, self.w, self.b.grad)
+
+
+@pytest.mark.parametrize(("entry", "verify"), [
+    ("exact", True), ("algebraic", True), ("recurrence", True),
+    ("discovery", True), ("discovery", False), ("forge", True), ("forge", False),
+])
+def test_live_capture_checks_source_gradients_before_copy(entry: str, verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import (
+        detect_recurrence_semiring_in_module,
+        discover_fx_rewrites,
+    )
+
+    model = _GradBias()
+    x = torch.zeros(1, 2)
+    grad = model.b.grad
+    assert model(x).tolist() == [[3., 4.]]
+    with pytest.raises(fx.proxy.TraceError, match="grad"):
+        if entry == "discovery":
+            discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+        elif entry == "recurrence":
+            detect_recurrence_semiring_in_module(model, x, "h100")
+        elif entry == "forge":
+            lower_fx_module_to_triton(model, x, "h100", verify_cpu=verify)
+        else:
+            optimize_fx_module(model, x, semantics=entry)
+    assert model.b.grad is grad and grad._version == 0 and grad.tolist() == [3., 4.]
+    assert not x.any() and model(x).tolist() == [[3., 4.]]
+
+
+@pytest.mark.parametrize("place", ["input", "base", "buffer", "nested", "parameter"])
+def test_attached_gradient_rejected_before_probing(place: str) -> None:
+    calls = []
+
+    class Plain(nn.Module):
+        def forward(self, x):
+            calls.append(1)
+            return x
+
+    model = Plain()
+    x = torch.ones(2)
+    t = torch.ones(2)
+    if place == "parameter":
+        t = nn.Parameter(t)
+        model.weight = t
+    elif place == "buffer":
+        model.register_buffer("unused", t)
+    elif place == "nested":
+        model.config = {"t": [t]}
+    else:
+        x = t if place == "input" else t[:]
+    t.grad = torch.zeros_like(t)
+    with pytest.raises(fx.proxy.TraceError, match="grad"):
+        optimize_fx_module(model, x)
+    assert not calls and t.grad is not None and not t.grad.any()
+
+
+@pytest.mark.parametrize("attr", ["grad", "_grad", "grad_fn", "is_leaf", "retains_grad", "_base"])
+def test_missing_gradient_is_not_a_symbolic_tensor(attr: str) -> None:
+    class Read(nn.Module):
+        def forward(self, x):
+            return x + 1 if getattr(x, attr) is expected else x - 1
+
+    x = torch.zeros(1, requires_grad=True)
+    expected = getattr(x, attr)
+    assert Read()(x).item() == 1
+    with pytest.raises(fx.proxy.TraceError, match=attr):
+        optimize_fx_module(Read(), x)
+
+
+def test_nonleaf_attached_gradient_checked_even_without_retain_grad() -> None:
+    import warnings
+
+    x = torch.zeros(1, requires_grad=True) + 2
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        graph, _ = optimize_fx_module(nn.Identity(), x)
+        assert graph(x) is x
+        x.grad = torch.ones_like(x)
+        with pytest.raises(fx.proxy.TraceError, match="grad"):
+            optimize_fx_module(nn.Identity(), x)
+
+
+def test_requires_grad_without_accumulated_gradient_is_supported() -> None:
+    model = nn.Sequential(nn.Linear(2, 2))
+    x = torch.ones(2, 2, requires_grad=True)
+    graph, _ = optimize_fx_module(model, x)
+    torch.testing.assert_close(graph(x), model(x))
+    assert graph.get_submodule("0").weight.requires_grad and x.grad is None
+
+
 class _AliasPair(nn.Module):
     def __init__(self, kind: str):
         super().__init__()

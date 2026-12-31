@@ -159,7 +159,15 @@ instead. Example inputs must not alias module state: the evaluation
 snapshot and its operands are independent copies. Repeated input
 arguments retain object identity. Discovery and Forge decline a CPU
 probe if device or FP32 conversion would split aliases or change view
-geometry. Live capture also declines
+geometry. Live capture accepts trainable parameters but rejects existing
+`.grad` on model tensors, inputs and their view bases **before** making
+snapshots. Otherwise both sides of a verification could lose the same
+gradient. Use a separate model with empty gradients for inference. FX
+also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`
+or `._base`: neither autograd history nor the identity of optional
+attributes is part of a detached inference snapshot.
+
+Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call
 wrappers: tracing the class forward can skip hooks, while shape propagation
 can run hook closures on behalf of the caller. Inspecting an existing graph

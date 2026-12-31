@@ -11,6 +11,7 @@ from typing import Any, Literal, TypeAlias
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _tensor_or_base_has_grad  # noqa: F401 - re-exported to measurement walkers
 from proofline.experiments.measurement.copy_policy import (
     _EXACT_STD_DICT_CONTAINERS,
     _EXACT_STD_SEQ_CONTAINERS,
@@ -465,18 +466,3 @@ def _device_matches_target(leaf_dev: str, target_dev: torch.device) -> bool:
     if target_dev.type == "mps":
         return leaf_dev == "mps" or leaf_dev.startswith("mps:")
     return leaf_dev == str(target_dev)
-
-
-def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
-    """Return True if `t` or any hidden `_base` tensor carries a non-None `.grad`."""
-    cur: Any = t
-    seen_ids: set[int] = set()
-    while cur is not None and torch.is_tensor(cur):
-        cid = id(cur)
-        if cid in seen_ids:
-            break
-        seen_ids.add(cid)
-        if cur.grad is not None:
-            return True
-        cur = cur._base
-    return False

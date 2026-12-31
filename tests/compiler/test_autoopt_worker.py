@@ -386,6 +386,34 @@ def test_worker_input_alias_cannot_disappear_across_snapshots(bench, binding, wh
     assert not x.any()
 
 
+@pytest.mark.parametrize("where", ["module", "operand", "base", "assign_module", "assign_operand"])
+def test_worker_refuses_gradient_state_even_for_equal_outputs(bench, where):
+    class Op(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(2))
+
+        def forward(self, x):
+            if where.startswith("assign"):
+                target = self.weight if where == "assign_module" else x
+                target.grad = torch.ones_like(target)
+            return x
+
+    model = Op()
+    base = torch.ones(2)
+    x = base[:] if where == "base" else base
+    if not where.startswith("assign"):
+        target = model.weight if where == "module" else base
+        target.grad = torch.full_like(target, 3.)
+    row = bench(torch.nn.Identity(), model, (x,))
+    assert not row["parity_passed"] and not row["speedup_valid"]
+    assert row["parity_checks"] == 0 and row["measured_us"] is None
+    if where.startswith("assign"):
+        assert base.grad is None and model.weight.grad is None
+    else:
+        assert target.grad.tolist() == [3., 3.]
+
+
 def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
     class Aliased(torch.Tensor):
         def __deepcopy__(self, memo):

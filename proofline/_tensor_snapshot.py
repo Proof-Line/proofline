@@ -5,6 +5,7 @@ import copy
 import functools
 import random
 import types
+import warnings
 from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from enum import Enum
@@ -219,6 +220,28 @@ def _members(obj: Any) -> Iterator[tuple[str, Any]]:
             yield key if type(key) is str else "<attr>", value
 
 
+def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
+    """Check before detach or deepcopy, which can drop accumulated gradients."""
+    cur: Any = t
+    seen: set[int] = set()
+    while torch.is_tensor(cur) and id(cur) not in seen:
+        seen.add(id(cur))
+        if cur.is_leaf or cur.retains_grad:
+            grad = cur.grad
+        else:
+            # A non-leaf can still have a manually assigned grad. Torch
+            # warns when inspecting this slot if it is empty.
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", r"The \.grad attribute of a Tensor that is not a leaf Tensor", UserWarning,
+                )
+                grad = cur.grad
+        if grad is not None:
+            return True
+        cur = cur._base
+    return False
+
+
 class _ModuleState:
     """Retain immediate references at every reachable ordinary state object.
 
@@ -237,6 +260,8 @@ class _ModuleState:
         while todo:
             path, obj = todo.pop()
             if isinstance(obj, torch.Tensor):
+                if id(obj) not in self.tensors and _tensor_or_base_has_grad(obj):
+                    raise error(f"Cannot snapshot accumulated .grad at {path}")
                 self.tensor_edges.append((path, obj))
                 self.tensors.setdefault(id(obj), (path, obj))
                 self.owners.add(_storage_key(obj))
@@ -287,8 +312,8 @@ class _ModuleState:
     def check_inputs(self, inputs: tuple[Any, ...], *, error: type[Exception] = ValueError) -> None:
         # The model and the input group are copied independently. That is
         # only sound when no caller allocation crosses the boundary.
-        if self.tensors and inputs:
-            arguments = {_storage_key(t) for _, t in _operand_tensors(inputs)}
+        if inputs:
+            arguments = {_storage_key(t) for _, t in _operand_tensors(inputs, error=error)}
             if not self.owners.isdisjoint(arguments):
                 raise error("Input tensor aliases module state")
             _check_overlap(self.owners | arguments, error)
@@ -397,13 +422,20 @@ def _copy_callable(
 
 def _copy_operands(inputs: tuple[Any, ...]) -> tuple[Any, ...]:
     """Copy flat operands as a group, keeping ties but not caller storage."""
+    tensors = list(_operand_tensors(inputs))
+    original = {_storage_key(t) for _, t in tensors}
     private = copy.deepcopy(inputs, _tensor_memo(inputs))
-    original = {_storage_key(t) for t in inputs if isinstance(t, torch.Tensor)}
     if any(isinstance(t, torch.Tensor) and _storage_key(t) in original for t in private):
         raise ValueError("Operand snapshot shares tensor state with its source")
-    _check_views(_operand_tensors(inputs), _operand_tensors(private))
+    _check_views(tensors, _operand_tensors(private))
     return private
 
 
-def _operand_tensors(args: tuple[Any, ...]) -> Iterator[tuple[str, torch.Tensor]]:
-    return ((str(i), t) for i, t in enumerate(args) if isinstance(t, torch.Tensor))
+def _operand_tensors(
+    args: tuple[Any, ...], *, error: type[Exception] = ValueError,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    for i, t in enumerate(args):
+        if isinstance(t, torch.Tensor):
+            if _tensor_or_base_has_grad(t):
+                raise error(f"Cannot snapshot accumulated .grad at input {i}")
+            yield str(i), t

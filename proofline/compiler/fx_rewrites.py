@@ -354,7 +354,8 @@ def _detach_inputs(
     # Repeated arguments must still be the same object, not just views
     # pointing to the same storage. Callers copy the group before use.
     memo: dict[int, torch.Tensor] = {}
-    for _, t in _operand_tensors(inputs):
+    tensors = list(_operand_tensors(inputs, error=fx.proxy.TraceError))
+    for _, t in tensors:
         if id(t) in memo:
             continue
         value = t.detach()
@@ -363,7 +364,7 @@ def _detach_inputs(
         memo[id(t)] = value.float() if fp32 and value.is_floating_point() else value
     result = tuple(memo.get(id(t), t) for t in inputs)
     _check_views(
-        _operand_tensors(inputs), _operand_tensors(result),
+        tensors, _operand_tensors(result, error=fx.proxy.TraceError),
         error=fx.proxy.TraceError, converted=True,
     )
     return result
@@ -415,9 +416,10 @@ def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[_ModuleState
 
 class _ValueProxy(fx.Proxy):
     def __getattr__(self, name: str) -> Any:
-        if name == "_version":
-            # Cloning state is itself a write; the counter isn't portable.
-            raise fx.proxy.TraceError("Cannot preserve tensor._version during FX capture")
+        if name in {"_version", "_base", "grad", "_grad", "grad_fn", "is_leaf", "retains_grad"}:
+            # Copies don't carry the autograd graph or version counter.
+            # A Proxy for an absent grad would also fail an 'is None' test.
+            raise fx.proxy.TraceError(f"Cannot preserve tensor.{name} during FX capture")
         # FX normally delays getattr until the result is used, in case it
         # becomes a method call. A property read cannot move past a write.
         if isinstance(getattr(torch.Tensor, name, None), (property, GetSetDescriptorType)):
