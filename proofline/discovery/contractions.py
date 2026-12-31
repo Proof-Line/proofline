@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import ast
-import math
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from typing import Any
 
 from proofline._native import discovery, projection_study
-from proofline._utils import strict_int as _strict_int
+from proofline._utils import strict_bool, strict_int as _strict_int
 from proofline.config import effective_settings
 from proofline.discovery.policies import ALGEBRA, api_flag, configured_atomic_dims
 from proofline.discovery.stability import (
@@ -20,15 +18,6 @@ from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.hardware.formats import NumericFormat, format_spec
 from proofline.host.ir import BoundTarget
-
-
-def _nearest_pow2_clamp(val: float, *, lo: int = 1, hi: int = 4096) -> int:
-    if not math.isfinite(val) or val <= lo:
-        return int(lo)
-    if val >= hi:
-        return int(hi)
-    p = 1 << max(0, int(round(math.log2(val))))
-    return max(int(lo), min(int(hi), int(p)))
 
 
 def _parse_einsum_equation(equation: str) -> tuple[list[str], str, list[str]]:
@@ -453,11 +442,13 @@ def solve_einsum_and_hbl_io(
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
     operand_bytes: Sequence[float] = (),
+    emit_code: bool = False,
 ) -> dict[str, Any]:
     """Jointly optimize generalized Einsum contraction tree & prove multi-level HBL I/O lower bounds.
 
     operand_bytes supplies one physical width per prepared input. Intermediate
     results use the activation width; an empty sequence uses uniform storage.
+    Set emit_code to lower the selected tree without another search.
 
     Compares:
       1. Naive left-to-right pairwise contraction.
@@ -465,6 +456,7 @@ def solve_einsum_and_hbl_io(
       3. Hardware-optimal contraction tree (minimizing joint Roofline + HBM + launch latency).
       4. Single-kernel fused HBL/Shearer lower bound (zero intermediate HBM materialization).
     """
+    emit_code = strict_bool(emit_code, "emit_code")
     hbl, lhs_ops, plans = _analyze_projection(
         equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=True, operand_bytes=operand_bytes
     )
@@ -479,7 +471,7 @@ def solve_einsum_and_hbl_io(
     fused_hbm = max(float(hbl["memory_levels"]["l2_to_hbm"]["q_hbl_lower_bound_bytes"]), 1.0)
     fusion_hbm_headroom = float(hw_opt["total_hbm_bytes"]) / fused_hbm
 
-    return {
+    report: dict[str, Any] = {
         "kind": "einsum_contraction_and_hbl",
         "constraint_revision": hbl["constraint_revision"],
         "equation": equation,
@@ -498,6 +490,20 @@ def solve_einsum_and_hbl_io(
         "hbl_multilevel_bound": hbl,
         "forge_tile_hint": hbl["forge_tile_hint"],
     }
+    if emit_code:
+        from proofline.compiler.forge.einsum import emit_einsum
+
+        report.update(
+            emit_einsum(
+                equation,
+                len(lhs_ops),
+                hw_opt["steps"],
+                hbl["forge_tile_hint"],
+                speedup=report["speedup_vs_lr_x"],
+                policy=ALGEBRA["hbl"],
+            )
+        )
+    return report
 
 
 def synthesize_einsum_kernel(
@@ -510,112 +516,14 @@ def synthesize_einsum_kernel(
     verify_z3: bool | None = None,
     operand_bytes: Sequence[float] = (),
 ) -> dict[str, Any]:
-    """Synthesize an AST-verified runnable optimal Einsum contraction runner + HBL-tiled Triton scaffold.
-
-    Emits:
-      1. `run_optimal_einsum(*operands)`: executable PyTorch optimal contraction tree matching
-         `torch.einsum(equation, *operands)` (realizing the solved hardware-optimal order).
-      2. `proofline_hbl_einsum_kernel`: `@triton.jit` fused kernel parameterized by the exact
-         Shearer/HBL dual SMEM tile sizes (`forge_tile_hint['smem_tiles']`) for the dominant step.
-    """
-    rep = solve_einsum_and_hbl_io(
-        equation, dim_sizes, gpu, dtype=dtype, atomic_dims=atomic_dims, verify_z3=verify_z3,
+    """Compatibility entry for the solved PyTorch runner and Triton scaffold."""
+    return solve_einsum_and_hbl_io(
+        equation,
+        dim_sizes,
+        gpu,
+        dtype=dtype,
+        atomic_dims=atomic_dims,
+        verify_z3=verify_z3,
         operand_bytes=operand_bytes,
+        emit_code=True,
     )
-    lhs_ops, rhs, _ = _parse_einsum_equation(equation)
-    hw_steps = rep["hardware_optimal_tree"]["steps"]
-    smem_tiles = rep["forge_tile_hint"]["smem_tiles"]
-    alpha_s = rep["forge_tile_hint"]["hbl_alpha"]
-
-    arg_names = ", ".join(f"t{i}" for i in range(len(lhs_ops)))
-    body_lines = []
-    for st in hw_steps:
-        pair = st["pair"]
-        ins = st["inputs"]
-        out_s = st["out"]
-        out_v = st["out_var"]
-        if len(pair) == 1:
-            body_lines.append(f"    {out_v} = torch.einsum({(pair[0] + '->' + out_s)!r}, {ins[0]})")
-        else:
-            body_lines.append(
-                f"    {out_v} = torch.einsum({(pair[0] + ',' + pair[1] + '->' + out_s)!r}, {ins[0]}, {ins[1]})"
-            )
-    if not body_lines:
-        body_lines.append(f"    out = torch.einsum({equation!r}, {arg_names})")
-
-    # Select dominant contraction step for HBL-tiled Triton kernel scaffold
-    dom_step = max(hw_steps, key=lambda s: float(s.get("flops", 0.0))) if hw_steps else None
-    dom_eq = f"{','.join(dom_step['pair'])}->{dom_step['out']}" if dom_step is not None else equation
-    tile_consts = sorted(smem_tiles.items())
-    # Derive 2D GEMM-like tile params (BM, BN, BK) from HBL dual tiles
-    policy: Mapping[str, Any] = ALGEBRA["hbl"]
-    tile_vals: list[int] = [int(value) for _, value in tile_consts]
-    bm: int = _nearest_pow2_clamp(tile_vals[0], lo=policy["tile_min"], hi=policy["tile_max"])
-    bn: int = (
-        _nearest_pow2_clamp(tile_vals[1], lo=policy["tile_min"], hi=policy["tile_max"])
-        if len(tile_vals) > 1
-        else bm
-    )
-    bk: int = _nearest_pow2_clamp(
-        tile_vals[2] if len(tile_vals) > 2 else policy["tile_k_default"],
-        lo=policy["tile_min"],
-        hi=policy["tile_k_max"],
-    )
-
-    code = (
-        f'"""Proofline Discover+Forge HBL-Optimal Einsum Module | eq={equation!r} | HBL alpha={alpha_s} | smem_tiles={smem_tiles}."""\n'
-        "import torch\n"
-        "try:\n"
-        "    import triton\n"
-        "    import triton.language as tl\n"
-        "except ImportError:\n"
-        "    triton = None\n"
-        "    tl = None\n\n"
-        f"HBL_SMEM_TILES = {smem_tiles!r}\n"
-        f"DOMINANT_CONTRACTION = {dom_eq!r}\n\n"
-        f"def run_optimal_einsum({arg_names}):\n"
-        f'    """Execute hardware-optimal contraction tree for {equation!r} ({rep["speedup_vs_lr_x"]}x vs left-to-right)."""\n'
-        + "\n".join(body_lines)
-        + "\n    return out\n\n"
-        "if triton is not None:\n"
-        "    @triton.jit\n"
-        "    def proofline_hbl_einsum_kernel(\n"
-        "        a_ptr, b_ptr, c_ptr, M, N, K,\n"
-        "        stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,\n"
-        "        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
-        "    ):\n"
-        f"        # HBL-certified SMEM tile ratios (alpha={alpha_s}): BM={bm}, BN={bn}, BK={bk}\n"
-        "        pid = tl.program_id(0)\n"
-        "        num_n = tl.cdiv(N, BLOCK_N)\n"
-        "        pid_m = pid // num_n\n"
-        "        pid_n = pid % num_n\n"
-        "        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)\n"
-        "        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n"
-        "        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)\n"
-        "        for k0 in range(0, K, BLOCK_K):\n"
-        "            offs_k = k0 + tl.arange(0, BLOCK_K)\n"
-        "            a = tl.load(a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak, mask=(offs_m[:, None] < M) & (offs_k[None, :] < K), other=0.0)\n"
-        "            b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn, mask=(offs_k[:, None] < K) & (offs_n[None, :] < N), other=0.0)\n"
-        "            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)\n"
-        "        tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn, acc.to(c_ptr.dtype.element_ty), mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))\n\n"
-        "def launch_hbl_dominant_contraction(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
-        "    if a.ndim != 2 or b.ndim != 2:\n"
-        "        raise ValueError(f'launch_hbl_dominant_contraction expects 2D matrices, got {tuple(a.shape)} and {tuple(b.shape)}')\n"
-        "    if triton is None or not a.is_cuda:\n"
-        "        return torch.matmul(a, b)\n"
-        "    M, K = a.shape\n"
-        "    _, N = b.shape\n"
-        "    c = torch.empty((M, N), device=a.device, dtype=a.dtype)\n"
-        f"    grid = (triton.cdiv(M, {bm}) * triton.cdiv(N, {bn}),)\n"
-        f"    proofline_hbl_einsum_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1), BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk})\n"
-        "    return c\n"
-    )
-    ast.parse(code)
-    return {
-        **rep,
-        "kind": "einsum_synthesized_kernel",
-        "dominant_contraction": dom_eq,
-        "hbl_triton_tiles": {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk},
-        "ast_syntax_valid": True,
-        "code": code,
-    }

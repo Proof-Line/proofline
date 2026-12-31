@@ -323,7 +323,6 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
         discover_egraph_rewrites,
         discover_fx_rewrites,
         solve_einsum_and_hbl_io,
-        synthesize_einsum_kernel,
     )
 
     if a.action == "monoid":
@@ -349,17 +348,18 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
         )
     elif a.action == "einsum":
         dim_map: dict[str, int] = _parse_kv_dims(str(a.dims), "dims")
-        atoms: list[str] | None = a.atomic_dims
+        rep = solve_einsum_and_hbl_io(
+            a.equation,
+            dim_map,
+            device,
+            dtype=a.dtype,
+            atomic_dims=a.atomic_dims,
+            verify_z3=a.verify_z3,
+            emit_code=bool(a.out),
+        )
         if a.out:
-            rep = synthesize_einsum_kernel(
-                a.equation, dim_map, device, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
-            )
             with open(a.out, "w", encoding="utf-8") as fh:
-                fh.write(str(rep["code"]))
-        else:
-            rep = solve_einsum_and_hbl_io(
-                a.equation, dim_map, device, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
-            )
+                fh.write(rep["code"])
     elif a.action == "expr":
         tensors_obj: Any = json.loads(str(a.tensors))
         if not isinstance(tensors_obj, dict):

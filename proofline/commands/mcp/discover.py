@@ -368,26 +368,18 @@ def _atomic_dims(args: dict[str, Any]) -> list[str] | None:
 
 
 def _einsum(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
-    from proofline.discovery.alg_discover import (
-        solve_einsum_and_hbl_io,
-        synthesize_einsum_kernel,
-    )
+    from proofline.discovery.contractions import solve_einsum_and_hbl_io
 
     policy: dict[str, Any] = effective_settings("discover")
     if "dim_sizes" not in args or not isinstance(args["dim_sizes"], dict):
         raise ValueError("proofline_discover(einsum) requires object 'dim_sizes'")
-    atoms_raw: list[str] | None = _atomic_dims(args)
-    fn_ein = (
-        synthesize_einsum_kernel
-        if _req_strict_bool(args, "emit_code", False)
-        else solve_einsum_and_hbl_io
-    )
-    return fn_ein(
+    return solve_einsum_and_hbl_io(
         _req_nonempty_str(args, "equation"),
         args["dim_sizes"],
         device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        atomic_dims=atoms_raw,
+        atomic_dims=_atomic_dims(args),
+        emit_code=_req_strict_bool(args, "emit_code", False),
         verify_z3=_opt_strict_bool(args, "verify_z3"),
     )
 

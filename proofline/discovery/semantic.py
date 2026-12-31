@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline._utils import strict_bool
 from proofline.config import effective_settings
 from proofline.discovery.target import Target, reduction_target, study_target
 from proofline.hardware.formats import NumericFormat, dtype_bytes, format_spec
@@ -93,10 +92,7 @@ def _search(
         if symbol
     }
     if action == "einsum":
-        from proofline.discovery.contractions import (
-            solve_einsum_and_hbl_io,
-            synthesize_einsum_kernel,
-        )
+        from proofline.discovery.contractions import solve_einsum_and_hbl_io
         from proofline.discovery.tensor_expression import TensorExpression
 
         contraction: Contraction = projection.contract()
@@ -105,10 +101,7 @@ def _search(
         widths: list[float] = [
             dtype_bytes(dtype) if terms[index][4] else activation for index in contraction.operands
         ]
-        solve = (
-            synthesize_einsum_kernel if strict_bool(emit_code, "emit_code") else solve_einsum_and_hbl_io
-        )
-        result: Report = solve(
+        result: Report = solve_einsum_and_hbl_io(
             contraction.equation,
             contraction.dimensions,
             device,
@@ -116,6 +109,7 @@ def _search(
             atomic_dims=atomic_dims,
             verify_z3=verify_z3,
             operand_bytes=widths,
+            emit_code=emit_code,
         )
         # The contraction ABI consumes materialized operands, including
         # transposed linear weights and any upstream non-product subgraphs.

@@ -102,6 +102,32 @@ def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFi
         assert cleared["hbl_multilevel_bound"]["atomic_dims"] == []
 
 
+def test_einsum_emits_the_same_solved_plan_on_all_surfaces(tmp_path, capsys) -> None:
+    from proofline import solve_einsum_and_hbl_io, synthesize_einsum_kernel
+
+    equation = "ij,jk,kl->il"
+    sizes = {"i": 7, "j": 13, "k": 9, "l": 2}
+    output = tmp_path / "runner.py"
+    spec = {"equation": equation, "dim_sizes": sizes, "gpu": "h100", "dtype": "fp32"}
+    with use_config({"defaults": {"discover": {"atomic_dims": "j"}}}):
+        original = solve_einsum_and_hbl_io(**spec)
+        lowered = solve_einsum_and_hbl_io(**spec, emit_code=True)
+        assert lowered == synthesize_einsum_kernel(**spec)
+        assert original["hardware_optimal_tree"] == lowered["hardware_optimal_tree"]
+        assert "code" not in original
+        with pytest.raises(ValueError, match="emit_code"):
+            solve_einsum_and_hbl_io(**spec, emit_code=1)
+        cli = _request(
+            capsys, "discover", "einsum", equation, "--dims", "i=7,j=13,k=9,l=2",
+            "--gpu", "h100", "--dtype", "fp32", "--out", str(output),
+        )
+        assert lowered == dispatch(
+            "proofline_discover", {"action": "einsum", "emit_code": True, **spec}
+        )
+        assert cli == json.loads(json.dumps(lowered))
+        assert output.read_text(encoding="utf-8") == lowered["code"]
+
+
 @pytest.mark.parametrize("trials, stop", [(0, "disabled"), (1, "trial_limit"), (512, "exhausted")])
 def test_joint_extraction_replays_across_interfaces(
     capsys: pytest.CaptureFixture[str], trials: int, stop: str
