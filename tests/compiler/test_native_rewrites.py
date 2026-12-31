@@ -517,6 +517,58 @@ def test_requires_grad_without_accumulated_gradient_is_supported() -> None:
     assert graph.get_submodule("0").weight.requires_grad and x.grad is None
 
 
+class _SnapshotConfig(nn.Module):
+    def __init__(self, kind: str) -> None:
+        super().__init__()
+        self.kind = kind
+        self.register_buffer("amount", torch.tensor([3.]))
+        self.config = {"scale": [3.]}
+        self.tied = self.config["scale"]
+
+    def __deepcopy__(self, memo):
+        other = type(self)(self.kind)
+        if self.kind == "weight":
+            other.amount.zero_()
+        elif self.kind == "flag":
+            other.amount.requires_grad_()
+        elif self.kind == "config":
+            other.tied[0] = 0.
+        elif self.kind == "tie":
+            other.tied = [3.]
+        return other
+
+    def forward(self, x):
+        if self.kind == "tie":
+            return x + int(self.tied is self.config["scale"])
+        if self.kind == "config":
+            return x + self.tied[0]
+        return x + self.amount
+
+
+@_LIVE_ENTRIES
+@pytest.mark.parametrize("kind", ["weight", "flag", "config", "tie"])
+def test_source_snapshot_cannot_reset_values_or_config(entry: str, verify: bool, kind: str) -> None:
+    model = _SnapshotConfig(kind)
+    x = torch.zeros(2)
+    expected = model(x)
+    with pytest.raises(fx.proxy.TraceError, match="snapshot"):
+        _capture_entry(model, x, entry, verify)
+    torch.testing.assert_close(model(x), expected)
+    assert not model.amount.requires_grad and not x.any()
+
+
+def test_source_snapshot_allows_faithful_copies_and_nan_payloads() -> None:
+    x = torch.zeros(2)
+    faithful = _SnapshotConfig("same")
+    graph, _ = optimize_fx_module(faithful, x)
+    torch.testing.assert_close(graph(x), faithful(x))
+    parent = nn.Linear(2, 1, bias=False)
+    with torch.no_grad():
+        parent.weight.copy_(torch.tensor([[float("nan"), -0.]]))
+    graph, _ = optimize_fx_module(parent, x)
+    assert torch.equal(parent.weight.view(torch.uint8), graph.weight.view(torch.uint8))
+
+
 class _AliasPair(nn.Module):
     def __init__(self, kind: str):
         super().__init__()

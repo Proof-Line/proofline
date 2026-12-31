@@ -152,7 +152,12 @@ temporary copy even for contiguous inputs. It is not general complex
 arithmetic support in Triton.
 Before switching modes or probing, capture checks both directions:
 a copy must not retain source state, and it must not split or merge
-tensor objects or storage groups. It also rejects distinct CPU or CUDA
+tensor objects or storage groups. Capture checks copies against the
+source, not just against another copy. It compares scalar configuration,
+Python object ties and the bytes of each dense CPU or CUDA storage before
+casting, so a copy that silently resets a weight cannot become its own
+reference. Copy hooks themselves must be trusted and side-effect free.
+Capture also rejects distinct CPU or CUDA
 storage wrappers with overlapping byte ranges (for example, two calls
 to `torch.frombuffer` on the same array). Use views of one base tensor
 instead. Example inputs must not alias module state: the evaluation

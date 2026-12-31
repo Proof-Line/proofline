@@ -568,7 +568,10 @@ rejects them before timing.
 FX and the exported worker share copying rules: a snapshot that retains
 caller storage, a mutable container or a source submodule is rejected
 before execution. Tensor object ties, storage aliases and layouts must
-also survive copying; separate wrappers over overlapping CPU or CUDA
+also survive copying. The worker compares copied CPU/CUDA storage bytes
+and module configuration with the source before using the copies, so a
+copy that resets weights cannot establish parity. This incurs extra reads
+outside the timed region. Separate wrappers over overlapping CPU or CUDA
 allocations are unsupported. Inputs (including extra cases and factory
 results) must not alias operator state. As in FX capture, start with
 empty `.grad` slots on state, operands and their view bases. An operator

@@ -414,6 +414,46 @@ def test_worker_refuses_gradient_state_even_for_equal_outputs(bench, where):
         assert target.grad.tolist() == [3., 3.]
 
 
+@pytest.mark.parametrize("where", ["weight", "config", "operand", "signed_zero"])
+def test_worker_does_not_validate_two_reset_snapshots(bench, where):
+    class Reset(torch.nn.Module):
+        def __init__(self, value):
+            super().__init__()
+            self.register_buffer("bias", torch.tensor([value]))
+            self.settings = [value]
+
+        def __deepcopy__(self, memo):
+            other = type(self)(0.)
+            if where == "config":
+                other.bias = self.bias.clone()
+            else:
+                other.settings = self.settings.copy()
+            return other
+
+        def forward(self, x):
+            if where == "config":
+                return x + self.settings[0]
+            if where == "signed_zero":
+                return x + self.bias.signbit()
+            return x + self.bias
+
+    class ResetInput(torch.Tensor):
+        def __deepcopy__(self, memo):
+            return torch.zeros_like(self)
+
+    if where == "operand":
+        x = torch.ones(1).as_subclass(ResetInput)
+        op = torch.neg
+    else:
+        x = torch.ones(1)
+        op = Reset(-0. if where == "signed_zero" else 1.)
+    assert not torch.equal(op(x), x)
+    row = bench(torch.nn.Identity(), op, (x,))
+    assert not row["parity_passed"] and "snapshot" in row["failure"]
+    assert row["measured_us"] is None and row["parity_checks"] == 0
+    assert x.item() == 1.
+
+
 def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
     class Aliased(torch.Tensor):
         def __deepcopy__(self, memo):

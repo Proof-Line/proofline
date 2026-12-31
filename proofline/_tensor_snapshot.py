@@ -255,7 +255,8 @@ class _ModuleState:
         self.tensor_edges: list[tuple[str, torch.Tensor]] = []
         self.owners: set[Any] = set()
         self.bindings: list[tuple[str, Any, tuple[tuple[str, Any], ...]]] = []
-        seen: set[int] = set()
+        self.structure: list[tuple[Any, ...]] = []
+        seen: dict[int, int] = {}
         todo: list[tuple[str, Any]] = [("", root)]
         while todo:
             path, obj = todo.pop()
@@ -266,9 +267,22 @@ class _ModuleState:
                 self.tensors.setdefault(id(obj), (path, obj))
                 self.owners.add(_storage_key(obj))
                 continue
-            if id(obj) in seen:
+            # Record the original structure without calling user equality
+            # or repr. A custom copy can reset a scalar, swap a submodule
+            # or split shared configuration without changing tensor layout.
+            if _is_exact_immutable_scalar(obj):
+                value = obj.hex() if type(obj) is float else obj
+                self.structure.append((path, type(obj), value))
                 continue
-            seen.add(id(obj))
+            if isinstance(obj, (type, Enum, types.FunctionType, types.BuiltinFunctionType)):
+                self.structure.append((path, id(obj)))
+            # GraphModule regenerates a fresh Python class for each copy.
+            kind = torch.fx.GraphModule if isinstance(obj, torch.fx.GraphModule) else type(obj)
+            count = len(seen)
+            index = seen.setdefault(id(obj), count)
+            self.structure.append((path, id(kind), index))
+            if index < count:
+                continue
             # deepcopy treats a built-in method as atomic, even when its
             # receiver is a mutable list or tensor. Follow the receiver on
             # both sides of the copy so the overlap check sees that edge.
@@ -288,7 +302,7 @@ class _ModuleState:
                 todo.append((f"{path}.__defaults__", obj.__defaults__))
                 todo.append((f"{path}.__kwdefaults__", obj.__kwdefaults__))
                 continue
-            if _is_exact_immutable_scalar(obj) or isinstance(obj, (type, Enum, torch.fx.Graph)):
+            if isinstance(obj, (type, Enum, torch.fx.Graph)):
                 continue
             if isinstance(obj, slice):
                 todo.extend((path, item) for item in (obj.start, obj.stop, obj.step))
@@ -341,7 +355,7 @@ def _check_views(
     """A copy or device/dtype conversion must preserve object and storage ties."""
     stores: set[Any] = set()
 
-    def signature(items: Iterable[tuple[str, torch.Tensor]]) -> list[tuple[Any, ...]]:
+    def signature(items: Iterable[tuple[str, torch.Tensor]]) -> tuple[list[tuple[Any, ...]], list[Any]]:
         objects: dict[int, int] = {}
         groups: dict[Any, int] = {}
         result = []
@@ -351,15 +365,27 @@ def _check_views(
             layout = (tuple(t.stride()), t.storage_offset()) if t.layout == torch.strided else ()
             result.append((
                 name, objects.setdefault(id(t), len(objects)), groups.setdefault(storage, len(groups)),
-                None if converted else (t.device, t.dtype), t.layout, tuple(t.shape), layout,
+                None if converted else (type(t), t.device, t.dtype, t.requires_grad), t.layout, tuple(t.shape), layout,
                 t.is_conj(), t.is_neg(),
             ))
-        return result
+        return result, list(groups)
 
-    if signature(original) != signature(private):
-        raise error("Tensor snapshot changed aliases or view layout")
-
+    before, sources = signature(original)
+    after, copies = signature(private)
+    if before != after:
+        raise error("Tensor snapshot changed aliases, flags or view layout")
     _check_overlap(stores, error)
+    if not converted:
+        # Check each dense allocation once, before any conversion. Byte
+        # equality preserves signed zero, NaN payloads and lazy view bits.
+        for src, dst in zip(sources, copies, strict=True):
+            if not isinstance(src, torch.UntypedStorage) or src.device.type not in ("cpu", "cuda"):
+                continue
+            if not isinstance(dst, torch.UntypedStorage) or not torch.equal(
+                torch.empty(0, dtype=torch.uint8, device=src.device).set_(src),
+                torch.empty(0, dtype=torch.uint8, device=dst.device).set_(dst),
+            ):
+                raise error("Tensor snapshot changed storage contents")
 
 
 def _check_overlap(stores: set[Any], error: type[Exception]) -> None:
@@ -417,6 +443,8 @@ def _copy_callable(
     if not source.owners.isdisjoint(private.owners):
         raise error("Module snapshot shares module or tensor state with its source")
     _check_views(source.tensor_edges, private.tensor_edges, error=error)
+    if source.structure != private.structure:
+        raise error("Module snapshot changed Python state or object ties")
     return snapshot
 
 
