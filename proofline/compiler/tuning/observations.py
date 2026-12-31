@@ -13,6 +13,33 @@ from proofline.compiler.tuning.calibration import MultiFactorCalibrator
 from proofline.compiler.tuning.features import _extract_physical_features
 from proofline.compiler.tuning.semantic import identity
 
+_TEXT_EVIDENCE = ("ptx_source", "ptxas_log", "sass_dump", "ncu_csv")
+_STRUCTURED_EVIDENCE = ("error_report", "bench_report", "schedule_hint")
+_FIELDS = frozenset({
+    "trial_key", "candidate_id", "measured_us", "parity_passed", "max_abs_diff",
+    "ci_half_width_us", "measured_ci95_us", "instance_us", "heldout_us",
+    "ref_median_us", "max_rel_diff", "speedup_vs_ref_x",
+    *_TEXT_EVIDENCE, *_STRUCTURED_EVIDENCE,
+})
+
+
+def _check_tolerances(
+    evidence: Mapping[str, Any], contract: Mapping[str, float]
+) -> None:
+    """A positive observation cannot relax an already issued requirement."""
+    error = evidence.get("error_report", {})
+    bench = evidence.get("bench_report", {})
+    for section in (error.get("tolerances"), bench.get("parity")):
+        if section is None:
+            continue
+        if not isinstance(section, Mapping):
+            raise ValueError("Expected a mapping of parity settings")
+        for name in ("atol", "rtol"):
+            if name not in section:
+                continue
+            if strict_float(section[name], name, min_val=0) > contract[name]:
+                raise ValueError(f"Reported {name} exceeds the pinned tolerance")
+
 
 def key_fields(key: tuning.TrialKey) -> dict[str, str]:
     return {
@@ -24,9 +51,9 @@ def key_fields(key: tuning.TrialKey) -> dict[str, str]:
 
 def _key(row: Mapping[str, Any]) -> tuning.TrialKey:
     key: Any = row.get("trial_key")
-    if not isinstance(key, Mapping) or any(
-        not isinstance(key.get(k), str) or not key[k]
-        for k in ("session_id", "candidate_id", "revision")
+    required = {"session_id", "candidate_id", "revision"}
+    if not isinstance(key, Mapping) or key.keys() != required or any(
+        not isinstance(value, str) or not value for value in key.values()
     ):
         raise ValueError(
             "trial_key requires session_id, candidate_id and revision from the proposal"
@@ -54,6 +81,8 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
 def _ci_half_width(row: Mapping[str, Any], measured: float) -> tuple[float, bool]:
     ci_raw: Any = row.get("ci_half_width_us")
     if ci_raw is not None:
+        if row.get("measured_ci95_us") is not None:
+            raise ValueError("Supply either ci_half_width_us or measured_ci95_us")
         return strict_float(ci_raw, "ci_half_width_us", min_val=0.0), False
     ci95_raw: Any = row.get("measured_ci95_us")
     if ci95_raw is None:
@@ -92,9 +121,19 @@ class Measurement:
         row: Mapping[str, Any],
         *,
         heldout_names: frozenset[str] = frozenset(),
+        attribution: Mapping[str, Any] | None = None,
+        contract: Mapping[str, float] | None = None,
     ) -> Measurement:
         if not isinstance(row, Mapping):
             raise TypeError("Expected a mapping per observation")
+        # A misspelled or unrecognized diagnostic must not silently disappear.
+        pinned = attribution or {}
+        for name in row:
+            if name in pinned:
+                if row[name] != pinned[name]:
+                    raise ValueError(f"Observation {name} conflicts with the pinned operator")
+            elif name not in _FIELDS:
+                raise ValueError(f"Unsupported observation field: {name!r}")
         key: tuning.TrialKey = _key(row)
         measured: float = strict_float(
             row.get("measured_us"), "measured_us", min_val=0.0, exclusive_min=True
@@ -125,24 +164,21 @@ class Measurement:
             else:
                 inst[k] = v
         evidence: dict[str, Any] = {}
-        for name in (
-            "ptx_source",
-            "ptxas_log",
-            "sass_dump",
-            "ncu_csv",
-            "error_report",
-            "bench_report",
-        ):
+        for name in (*_TEXT_EVIDENCE, *_STRUCTURED_EVIDENCE):
             field: Any = row.get(name)
             if field is None:
                 continue
-            if name in ("error_report", "bench_report"):
+            if name in _STRUCTURED_EVIDENCE:
                 if not isinstance(field, Mapping):
                     raise ValueError(f"{name} must be a mapping")
                 field = dict(field)
             elif not isinstance(field, str):
                 raise ValueError(f"{name} must be a string")
             evidence[name] = field
+        if passed and contract is not None:
+            _check_tolerances(evidence, contract)
+            if contract["rtol"] == 0 and diff is not None and diff > contract["atol"]:
+                raise ValueError("max_abs_diff exceeds the pinned absolute tolerance")
         return cls(
             key,
             measured,
@@ -205,6 +241,8 @@ class _Catalog:
             state.get("gpu_dict", state["gpu"]),
             state["dtype"],
         )
+        if "parity_contract" in state:
+            domain = (*domain, state["parity_contract"])
         if "semantic_revision" in state:
             domain = (*domain, identity(state))
             if "binding_revision" not in state:

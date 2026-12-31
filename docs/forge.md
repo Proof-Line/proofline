@@ -550,6 +550,13 @@ an explicit boolean `parity_passed`. On the CLI supply exactly one of
 time must now provide the actual check result. A reported pass is a worker
 claim, not proof that the implementation is safe to install.
 
+New sessions pin the resolved `parity_contract` in the proposal and the
+trial revision. A successful report cannot relax either tolerance. Use
+`error_report` for locator evidence, `bench_report` for a paired report,
+and `schedule_hint` for scheduling advice. Unknown observation fields are
+errors, not silently discarded metadata. Supply one interval representation:
+`measured_ci95_us` or `ci_half_width_us`.
+
 For an einsum trial, load the generated module and call the function named
 by `trial["config"]["entry_point"]`. A single module can contain a baseline,
 a selected tree and a matrix step. The key covers the entry as well as the

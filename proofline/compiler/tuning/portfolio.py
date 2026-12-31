@@ -848,5 +848,6 @@ def _portfolio(
         **({"unplaced_backends": unplaced} if unplaced else {}),
         "n_surviving": len(surviving),
         "n_pruned": len(pruned),
+        "parity_contract": {"rtol": harness_rtol, "atol": harness_atol},
         "bench_harness_code": harness,
     }
