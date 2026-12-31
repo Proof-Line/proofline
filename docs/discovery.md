@@ -241,8 +241,13 @@ the requested output. Their volume is independent of the order of earlier
 contractions. One pass over binary splits therefore suffices for two separate
 objectives: minimizing arithmetic and minimizing modeled latency. It charges
 unary reductions of private or repeated indices before the subset search.
-The evaluation order preserves axis order and stable tie breaking during
-reconstruction. The left fold remains a separate baseline.
+The latency search breaks exact time ties by modeled traffic, then FLOP,
+then traversal order. In the subset search these are whole-tree totals;
+in greedy search they describe only the next pair. For `ij,jk,kl->il` at
+9×11×13×5 in FP32, two eager launches can dominate both plans. The
+tie break avoids materializing the 25,740-byte outer product `ijkl` when
+`jl` needs only 220 bytes. This does not establish a runtime speedup.
+The left fold remains a separate baseline.
 
 The default exhaustive cutoff is ten inputs; change
 `catalogs.algebra.hbl.exact_operand_limit` to trade exponential search time

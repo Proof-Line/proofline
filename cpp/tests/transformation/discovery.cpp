@@ -24,6 +24,18 @@ main() {
     const auto paths = contract({"ij", "jk", "kl"}, "li", dims, device, true);
     require(paths[1].total.work < paths[0].total.work, "missed chained contraction");
     require(paths[1].steps.back().output == "li", "final axis permutation lost");
+    // A first-encounter tie at the launch floor used to materialize the
+    // four-axis outer product despite an equally fast, smaller two-step path.
+    const std::unordered_map<char, double> small{{'i', 9}, {'j', 11}, {'k', 13}, {'l', 5}};
+    const Machine eager{4, 1e14, 1e12, 1e-5};
+    for (const bool exact : {true, false}) {
+        const auto priced = contract({"ij", "jk", "kl"}, "il", small, eager, exact);
+        const auto& choice = priced[2];
+        require(choice.total.wall_us == priced[0].total.wall_us, "expected a dispatch tie");
+        require(choice.total.traffic == 1848, "unnecessary traffic at the launch floor");
+        require(choice.total.work == 2420, "unnecessary work at the launch floor");
+        require(choice.intermediate_bytes == 220, "unexpected intermediate");
+    }
     const auto diagonal = contract({"ii", "ij", "jk"}, "k", dims, device, true);
     require(diagonal[1].steps.front().cost.work == 3, "missing diagonal cost");
     const auto hyper = contract({"i", "i", "i"}, "", dims, device, false);

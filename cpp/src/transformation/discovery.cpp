@@ -9,6 +9,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace proofline::discovery {
@@ -54,7 +55,10 @@ operator+(Cost a, Cost b) {
 bool
 improves(const Cost& trial, const Cost& incumbent, Objective objective) {
     if (objective == Objective::Latency) {
-        return trial.wall_us < incumbent.wall_us;
+        // A launch floor often makes many trees indistinguishable by time.
+        // Keep traffic and work additive, just like the primary objective.
+        return std::tie(trial.wall_us, trial.traffic, trial.work)
+               < std::tie(incumbent.wall_us, incumbent.traffic, incumbent.work);
     }
     return trial.work < incumbent.work
            || (trial.work == incumbent.work && trial.wall_us < incumbent.wall_us);
@@ -153,12 +157,14 @@ class Contractions {
         if (!greedy)
             return best;
 
-        // Keep the first minimum, including the historical tie break for work.
-        const auto metric = *greedy == Objective::Work ? &Cost::work : &Cost::wall_us;
         for (std::size_t i = 0; i < active.size(); ++i) {
             for (std::size_t j = i + 1; j < active.size(); ++j) {
                 const auto trial = evaluate(i, j);
-                if (trial.cost.*metric < best.cost.*metric)
+                // Greedy work search retains its first minimum.
+                const bool better = *greedy == Objective::Work
+                                        ? trial.cost.work < best.cost.work
+                                        : improves(trial.cost, best.cost, *greedy);
+                if (better)
                     best = trial;
             }
         }
@@ -297,8 +303,8 @@ public:
                 continue;
             }
 
-            // Fix the lowest operand on the left. Descending submasks retain
-            // the Python path's deterministic first-encounter tie break.
+            // Fix the lowest operand on the left. Use descending submask
+            // order as the final tie break for identical objective tuples.
             const Subset first = set & (~set + 1);
             for (Subset left = (set - 1) & set; left != 0; left = (left - 1) & set) {
                 if ((left & first) == 0) {
