@@ -11,6 +11,8 @@ from typing import Any
 from proofline.compiler.forge.policy import harness_parameters
 from proofline.config import effective_settings
 
+WORKER_PROTOCOL = 3
+
 
 def emit_operator_bench_harness(
     spec: Mapping[str, Any],
@@ -85,7 +87,7 @@ def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_
     if rtol > {rtol} or atol > {atol}:
         raise ValueError("cannot relax the worker's pinned tolerances")
     row = _measure(ref_fn, cand_fn, inputs, warmup, iters, l2_flush_mb, rtol, atol, cases, input_factory)
-    row.update(worker_protocol=2, worker_spec=OPERATOR_SPEC, worker_dtype=TARGET_DTYPE, timed_pairs=iters)
+    row.update(worker_protocol={WORKER_PROTOCOL}, worker_spec=OPERATOR_SPEC, worker_dtype=TARGET_DTYPE, timed_pairs=iters)
     if trial_key is not None:
         row["trial_key"] = dict(trial_key)
     return {{**OPERATOR_IDENTITY, **row}}

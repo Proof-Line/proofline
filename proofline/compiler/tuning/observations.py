@@ -14,7 +14,7 @@ from proofline._native import tuning
 from proofline._utils import strict_bool, strict_float, strict_int
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
 from proofline.compiler.tuning.features import _extract_physical_features
-from proofline.compiler.tuning.harness import worker_defaults
+from proofline.compiler.tuning.harness import WORKER_PROTOCOL, worker_defaults
 from proofline.compiler.tuning.semantic import TuningQuery, identity
 
 
@@ -91,8 +91,8 @@ def _check_errors(row: Mapping[str, Any], rtol: float, atol: float) -> None:
         norm = strict_float(norm, "max_norm_violation", min_val=0.0, max_val=1.0)
 
     # As in worker._compare: E = |got - ref|, X = |ref|. For every
-    # element E <= N * (atol + rtol * X), N <= 1. Earlier protocol-2
-    # workers supplied no N; the pass bit still implies the latter bound.
+    # element E <= N * (atol + rtol * X), N <= 1. A lightweight
+    # assertion need not supply N; the pass bit still implies the latter bound.
     limit = 1.0 if norm is None else norm
     if absolute is not None:
         if not rtol and absolute > atol:
@@ -233,7 +233,7 @@ def _check_worker_header(state: Mapping[str, Any], row: Mapping[str, Any]) -> No
         raise ValueError("Attach structured parity checks in a complete bench_report")
     if not any(k in row for k in _PROTOCOL_FIELDS):
         return
-    if type(row.get("worker_protocol")) is not int or row["worker_protocol"] != 2:
+    if type(row.get("worker_protocol")) is not int or row["worker_protocol"] != WORKER_PROTOCOL:
         raise ValueError("Worker protocol mismatch; regenerate the harness")
     if _digest(row.get("worker_spec")) != _digest(state["spec"]):
         raise ValueError("Worker specification mismatch; regenerate the harness")
@@ -243,7 +243,7 @@ def _check_worker_header(state: Mapping[str, Any], row: Mapping[str, Any]) -> No
     strict_int(row.get("parity_checks"), "parity_checks", min_val=pairs + 2)
     if any(k not in row for k in (
         "measurement_device", "measured_ci95_us", "parity_status", "speedup_valid",
-        "rtol", "atol", "max_abs_diff", "max_rel_diff",
+        "rtol", "atol", "max_abs_diff", "max_rel_diff", "max_norm_violation",
     )):
         raise ValueError("Incomplete AutoOpt worker evidence")
     baseline = strict_float(row.get("ref_median_us"), "ref_median_us", exclusive_min=0.0)

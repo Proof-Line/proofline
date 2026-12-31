@@ -103,7 +103,7 @@ def _trial_environment(state: Mapping[str, Any]) -> Iterator[TuningQuery]:
             yield TuningQuery.project(state["spec"], target, state["dtype"], attribution=identity(state))
 
 
-_EVIDENCE_VERSION = 5
+_EVIDENCE_VERSION = 6
 
 
 def _empty_progress() -> dict[str, Any]:
@@ -180,8 +180,9 @@ def _upgrade_legacy(state: dict[str, Any]) -> None:
             for field in ("measured_us", "parity_passed", "instance_us", "heldout_us", "noisy_skip"):
                 row.pop(field, None)
             row["status"] = "pending"
-        # Do not replay a response from the pre-quarantine campaign.
-        state.pop("session_id", None)
+    # Even an empty ledger can have outstanding proposals whose checks
+    # used an obsolete worker. Re-key on the first new checkpoint.
+    state.pop("session_id", None)
     state.pop("ledger_id", None)
     state.update(_empty_progress(), evidence_version=_EVIDENCE_VERSION)
     state["bench_harness_code"] = upgrade_harness(state, identity(state))
@@ -296,7 +297,9 @@ class OperatorOptSession:
                 validate_replay(data, query.target)
         # A digest cannot recover omitted tolerances (v2), failing elements
         # or input effects (through v3), or displayed leaf values (through v4).
-        if "evidence_version" not in data or data["evidence_version"] in (2, 3, 4):
+        # Through v5 a checked result could come from two identical but
+        # unfaithful snapshots. The original operands are not in the ledger.
+        if "evidence_version" not in data or data["evidence_version"] in (2, 3, 4, 5):
             _upgrade_legacy(data)
         _check_ledger(data)
         if data["trials"]:

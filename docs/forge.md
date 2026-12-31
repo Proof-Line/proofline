@@ -676,7 +676,11 @@ Earlier ledgers did not preserve enough information to recheck every
 attachment: version 2 lacked diagnostic tolerances and version 3 could
 still mask failing elements or input writes behind a positive verdict.
 Version 4 did not check all scalar and integer output witnesses and
-kept only the diagnostic digest and tolerances. Resuming a pre-v5
+kept only the diagnostic digest and tolerances. Through version 5, the
+worker could compare two incorrect snapshots (for example, it could lose
+an inference flag or share an Enum member). Version 6 requires worker
+protocol 3 for worker checks, including the normalized error. It invalidates
+outstanding keys even if no results have arrived yet. Resuming a pre-v6
 session archives its prior observations
 as `unverified_trials` and requeues the candidates. The old winner, calibration
 and dispatch decisions are not carried forward. Re-export the worker and
