@@ -46,6 +46,8 @@ def test_private_sample_preserves_cpu_displacement_and_backing(bench, offset):
     result = bench(torch.mm, candidate, (x, w))
     assert result["parity_passed"] is (offset == 0)
     assert result["max_abs_diff"] == int(offset != 0)
+    if result["parity_passed"]:
+        assert "witnesses" not in result["execution"]["window"]
     assert x.eq(1).all() and x._version == version
 
 

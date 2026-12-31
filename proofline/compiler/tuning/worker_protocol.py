@@ -4,8 +4,10 @@ import math
 import random
 import statistics
 
-WORKER_PROTOCOL = 1
+WORKER_PROTOCOL = 2
 GENERATED = "generated_cpu_einsum"
+ERROR_METRICS = ("max_abs_diff", "max_rel_diff", "max_norm_violation")
+RELATIVE_FLOOR = 1e-12
 
 
 def _bootstrap_ci95(samples, seed=0, n_boot=400):

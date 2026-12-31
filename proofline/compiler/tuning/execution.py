@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import math
 import re
+import struct
 from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
@@ -13,7 +15,9 @@ from proofline._revision import json_digest
 from proofline._utils import strict_float, strict_int
 from proofline.compiler.forge.einsum import BASELINE_ENTRY, TREE_ENTRY
 from proofline.compiler.tuning.worker_protocol import (
+    ERROR_METRICS,
     GENERATED,
+    RELATIVE_FLOOR,
     WORKER_PROTOCOL,
     _check_window,
     timing_summary,
@@ -46,7 +50,7 @@ def program_binding(
     except ValueError:
         return None
     equation = spec["equation"].replace(" ", "")
-    operands, _, _ = _parse_einsum_equation(equation)
+    operands, output, _ = _parse_einsum_equation(equation)
     sizes = spec["dim_sizes"]
     return {
         "trial_key": key,
@@ -54,6 +58,7 @@ def program_binding(
         "source_sha256": hashlib.sha256(candidate["code"].encode()).hexdigest(),
         "equation": equation,
         "shapes": [[sizes[i] for i in word] for word in operands],
+        "output_shape": [sizes[i] for i in output],
         "dtype": dtype,
         "tolerances": state["parity_contract"],
     }
@@ -110,15 +115,68 @@ def _check_context(value: Any, expected: Record) -> Record:
     return context
 
 
-def _check_window_report(row: Mapping[str, Any], value: Any, context: Record) -> None:
+def _scalar(raw: Any, dtype: str) -> float:
+    """Check that the worker could have read this value from its output dtype."""
+    value = strict_float(raw, "witness value")
+    if dtype == "torch.float64":
+        return value
+    fmt = ">e" if dtype == "torch.float16" else ">f"
+    try:
+        encoded = struct.pack(fmt, value)
+    except OverflowError as exc:
+        raise ValueError("Out-of-range worker witness") from exc
+    # BF16 has the exponent of FP32 and its leading seven fraction bits.
+    if dtype == "torch.bfloat16" and encoded[-2:] != b"\0\0":
+        raise ValueError("Worker witness is not representable in BF16")
+    if struct.unpack(fmt, encoded)[0] != value:
+        raise ValueError("Worker witness is not representable in the issued dtype")
+    return value
+
+
+def _check_witnesses(window: Record, binding: Record) -> None:
+    """Check attainment and cross-bounds, not just three unrelated summaries."""
+    witnesses = _record(window["witnesses"], *ERROR_METRICS)
+    limits = binding["tolerances"]
+    last = math.prod(binding["output_shape"]) - 1
+    reference: dict[int, float] = {}
+    results: dict[tuple[int, int], float] = {}
+    for name, raw in witnesses.items():
+        pair = _record(raw, "check", "index", "reference", "candidate")
+        check = strict_int(pair["check"], "check", min_val=1, max_val=window["checks"])
+        index = strict_int(pair["index"], "index", min_val=0, max_val=last)
+        ref = _scalar(pair["reference"], binding["dtype"])
+        cand = _scalar(pair["candidate"], binding["dtype"])
+        if (
+            reference.setdefault(index, ref) != ref
+            or results.setdefault((check, index), cand) != cand
+        ):
+            raise ValueError("Worker witnesses disagree on the same output")
+        error = abs(cand - ref)
+        allowed = limits["atol"] + limits["rtol"] * abs(ref)
+        if not math.isfinite(allowed) or error > allowed:
+            raise ValueError("Worker witness exceeds the pinned tolerance")
+        metrics = {
+            "max_abs_diff": error,
+            "max_rel_diff": error / max(RELATIVE_FLOOR, abs(ref)),
+            "max_norm_violation": error / allowed if allowed else 0.0,
+        }
+        for metric, value in metrics.items():
+            if (metric == name or value > window[metric]) and not math.isclose(
+                value, window[metric], rel_tol=1e-15
+            ):
+                raise ValueError(f"Worker witness conflicts with {metric}")
+
+
+def _check_window_report(
+    row: Mapping[str, Any], value: Any, context: Record, binding: Record
+) -> None:
     window = _record(
         value,
         "checks",
         "reference_us",
         "candidate_us",
-        "max_abs_diff",
-        "max_rel_diff",
-        "max_norm_violation",
+        "witnesses",
+        *ERROR_METRICS,
     )
     strict_float(
         window["max_norm_violation"], "max_norm_violation", min_val=0, max_val=1
@@ -132,9 +190,13 @@ def _check_window_report(row: Mapping[str, Any], value: Any, context: Record) ->
             raise ValueError("Incomplete timing window")
         for t in times:
             strict_float(t, name, min_val=0, exclusive_min=True)
+    errors = {
+        name: strict_float(window[name], name, min_val=0)
+        for name in ("max_abs_diff", "max_rel_diff")
+    }
+    _check_witnesses(window, binding)
     summary = timing_summary(window["reference_us"], window["candidate_us"])
-    for name in ("max_abs_diff", "max_rel_diff"):
-        summary[name] = strict_float(window[name], name, min_val=0)
+    summary.update(errors)
     if json_digest(summary) != json_digest({k: row.get(k) for k in summary}):
         raise ValueError("Worker summary conflicts with the checked window")
 
@@ -158,7 +220,7 @@ def read_execution(row: Mapping[str, Any], expected: Record | None) -> Record | 
     ) != json_digest(expected):
         raise ValueError("Worker report does not match the issued program")
     context = _check_context(report["context"], expected)
-    _check_window_report(row, report["window"], context)
+    _check_window_report(row, report["window"], context, expected)
     return deepcopy(report)
 
 

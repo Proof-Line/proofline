@@ -154,6 +154,59 @@ def test_ambiguous_or_incompatible_worker_results_cannot_update_a_batch(tmp_path
     assert loaded.observe([second])["accepted"] == 1
 
 
+def test_worker_maxima_require_attaining_pairs_in_the_issued_domain(tmp_path: Path):
+    with pl.use_config({"defaults": {"autoopt": {"atol": 1e-4, "rtol": 1e-4}}}):
+        session, (trial, _), worker = _issue(tmp_path)
+    row = _measure(worker, trial)
+    before = session.state_path.read_bytes()
+    # Even mutually consistent summaries cannot establish a passing comparison.
+    forged = deepcopy(row)
+    window = forged["execution"]["window"]
+    for field in ("max_abs_diff", "max_rel_diff"):
+        forged[field] = window[field] = 100.0
+    window["max_norm_violation"] = 0.0
+    with pytest.raises(ValueError, match="witness"):
+        session.observe([forged])
+    for name, value in (
+        ("check", 6),
+        ("index", 45),
+        ("reference", 1.0 + 2**-40),
+        ("candidate", 1e10),
+    ):
+        forged = deepcopy(row)
+        forged["execution"]["window"]["witnesses"]["max_abs_diff"][name] = value
+        with pytest.raises(ValueError):
+            session.observe([forged])
+    assert session.state_path.read_bytes() == before
+    assert session.observe([row])["accepted"] == 1
+
+
+def test_three_error_extrema_can_have_different_witnesses():
+    from proofline.compiler.tuning.execution import _check_witnesses
+    from proofline.compiler.tuning.worker import _compare
+
+    tolerances = {"rtol": 0.01, "atol": 0.25}
+    binding = {"output_shape": [3], "dtype": "torch.float32", "tolerances": tolerances}
+    window = {"checks": 2, "witnesses": {}}
+    ref = torch.tensor([1024.0, 0.0, 1.0])
+    first = torch.tensor([1025.0, 0.03125, 1.0])
+    second = torch.tensor([1024.0, 0.0, 1.25])
+    for i, actual in enumerate((first, second), start=1):
+        reason, _, _ = _compare(ref, actual, **tolerances, window=window, check=i)
+        assert reason is None
+    witnesses = window["witnesses"]
+    assert witnesses["max_abs_diff"]["index"] == 0
+    assert witnesses["max_rel_diff"]["index"] == 1
+    assert witnesses["max_norm_violation"]["index"] == 2
+    assert witnesses["max_norm_violation"]["check"] == 2
+    _check_witnesses(window, binding)
+    # A pair attaining one metric cannot exceed any other claimed maximum.
+    window["max_abs_diff"] = 0.03125
+    witnesses["max_abs_diff"] = witnesses["max_rel_diff"]
+    with pytest.raises(ValueError, match="max_abs_diff"):
+        _check_witnesses(window, binding)
+
+
 def test_cpu_execution_does_not_measure_a_gpu_plan(tmp_path: Path):
     _, trials, worker = _issue(tmp_path, "h100")
     assert all(t["worker_entry"] is None for t in trials)

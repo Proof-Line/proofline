@@ -566,7 +566,14 @@ if completed:
 For CLI or MCP, submit the complete successful rows as a JSON array.
 Keep failures separately; they have no usable time. The coordinator checks
 the binding, call counts and raw timing pairs, recomputes medians, intervals
-and speedup, and retains the execution record. It will not pool different
+and speedup, and retains the execution record. For generated synthetic
+operands, worker protocol v2 also reports the call, flat output index and
+scalar pair attaining each of the three worst errors (absolute, relative,
+and relative to the allowed tolerance). They may be different coordinates.
+Replay checks their arithmetic against the issued dtype, output shape,
+tolerances and each other. These three witnesses do not independently
+verify every unreported output. External callable reports omit the values.
+The coordinator will not pool different
 inputs, timing windows, environments or manual reports. The profile is a
 prior: a worker reporting AVX2 under a plan priced for AVX512 provides
 **AVX2 CPU observations**, not measurements of an AVX512 machine.

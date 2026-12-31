@@ -20,7 +20,14 @@ from .worker_inputs import (
     _sample_inputs,
     _UnsupportedSample,
 )
-from .worker_protocol import GENERATED, WORKER_PROTOCOL, _check_window, timing_summary
+from .worker_protocol import (
+    ERROR_METRICS,
+    GENERATED,
+    RELATIVE_FLOOR,
+    WORKER_PROTOCOL,
+    _check_window,
+    timing_summary,
+)
 
 
 def _input_state(args):
@@ -107,33 +114,46 @@ def _invoke(fn, args, timed, flush):
     return _Call(out.clone(), (aliases, layout), changed, drew, elapsed)
 
 
-def _compare(ref, cand, rtol, atol):
-    """A single finite tensor. Use the reference magnitude, not the candidate's."""
+def _compare(ref, cand, rtol, atol, window, check):
+    """Check all values. Keep at most one attaining pair per window maximum."""
     if ref.shape != cand.shape or ref.dtype != cand.dtype:
-        return "Output shape or dtype mismatch", None, None, None
+        return "Output shape or dtype mismatch", None, None
     if not ref.numel():
-        return None, 0.0, 0.0, 0.0
+        return None, 0.0, 0.0
     if not (ref.is_floating_point() or ref.is_complex()):
         if torch.equal(ref, cand):
-            return None, 0.0, 0.0, 0.0
-        return "Exact output mismatch", None, None, None
+            return None, 0.0, 0.0
+        return "Exact output mismatch", None, None
     dtype = torch.complex128 if ref.is_complex() else torch.float64
     expected = ref.to(dtype)
     error = (cand.to(dtype) - expected).abs()
     scale = expected.abs()
-    relative = error / scale.clamp_min(1e-12)
-    if not all(torch.isfinite(x).all().item() for x in (error, scale, relative)):
-        return "Nonfinite output or error", None, None, None
+    relative = error / scale.clamp_min(RELATIVE_FLOOR)
     allowed = atol + rtol * scale
-    passed = bool((error <= allowed).all().item())
-    # In a passing exact comparison, every zero allowance has zero error.
+    if not all(
+        torch.isfinite(x).all().item() for x in (error, scale, relative, allowed)
+    ):
+        return "Nonfinite output, error or tolerance", None, None
+    if not (error <= allowed).all().item():
+        return "Output outside tolerance", error.max().item(), relative.max().item()
+
+    # Zero allowance implies zero error here. The three maxima need not be
+    # attained at the same output coordinate or on the same invocation.
     normalized = torch.where(allowed > 0, error / allowed, 0.0)
-    return (
-        None if passed else "Output outside tolerance",
-        error.max().item(),
-        relative.max().item(),
-        normalized.max().item(),
-    )
+    metrics = (error, relative, normalized)
+    for name, metric in zip(ERROR_METRICS, metrics, strict=True):
+        value = metric.max().item()
+        if check == 1 or value > window[name]:
+            window[name] = value
+            if "witnesses" in window:
+                index = metric.argmax().item()
+                window["witnesses"][name] = {
+                    "check": check,
+                    "index": index,
+                    "reference": ref.reshape(-1)[index].item(),
+                    "candidate": cand.reshape(-1)[index].item(),
+                }
+    return None, window["max_abs_diff"], window["max_rel_diff"]
 
 
 def _failure(reason, checks=0, absolute=None, relative=None):
@@ -147,12 +167,15 @@ def _failure(reason, checks=0, absolute=None, relative=None):
     }
 
 
-def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
+def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol, keep_witnesses):
     device = sides[0][1][0].device
     flush = None
     if device.type == "cuda" and l2_flush_mb:
         flush = torch.empty(l2_flush_mb * 1024**2, dtype=torch.uint8, device=device)
-    maxima = (0.0, 0.0, 0.0)
+    window = dict.fromkeys(ERROR_METRICS, 0.0)
+    if keep_witnesses:
+        # Only for the generated real-valued, synthetic contraction operands.
+        window["witnesses"] = {}
     times = ([], [])
     expected = None
     for index in range(1 + warmup + iters):
@@ -162,8 +185,8 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
         for side in order:
             pair[side] = _invoke(*sides[side], timed, flush)
         ref, cand = pair[0], pair[1]
-        error, absolute, relative, normalized = _compare(
-            ref.value, cand.value, rtol, atol
+        error, absolute, relative = _compare(
+            ref.value, cand.value, rtol, atol, window, index + 1
         )
         if ref.inputs_changed or cand.inputs_changed:
             error = "Read-only inputs changed"
@@ -180,11 +203,6 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
             return _failure(error, index + 1, absolute, relative)
         if expected is None:
             expected = ref
-        maxima = (
-            max(maxima[0], absolute),
-            max(maxima[1], relative),
-            max(maxima[2], normalized),
-        )
         if timed:
             times[0].append(ref.elapsed_us)
             times[1].append(cand.elapsed_us)
@@ -194,15 +212,13 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
     return {
         **timing_summary(*times),
         "parity_passed": True,
-        "max_abs_diff": maxima[0],
-        "max_rel_diff": maxima[1],
+        "max_abs_diff": window["max_abs_diff"],
+        "max_rel_diff": window["max_rel_diff"],
         "window": {
+            **window,
             "checks": index + 1,
             "reference_us": times[0],
             "candidate_us": times[1],
-            "max_norm_violation": maxima[2],
-            "max_abs_diff": maxima[0],
-            "max_rel_diff": maxima[1],
         },
     }
 
@@ -210,7 +226,17 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
 @torch.inference_mode(False)
 @torch.no_grad()
 def _benchmark_candidate(
-    ref_fn, cand_fn, inputs, *, warmup, iters, l2_flush_mb, rtol, atol, trial_key
+    ref_fn,
+    cand_fn,
+    inputs,
+    *,
+    warmup,
+    iters,
+    l2_flush_mb,
+    rtol,
+    atol,
+    trial_key,
+    keep_witnesses=False,
 ):
     """Compare pure trusted functions on two private operand samples."""
     _check_window(warmup, iters, l2_flush_mb, rtol, atol)
@@ -223,7 +249,9 @@ def _benchmark_candidate(
             torch.autocast(device.type, enabled=False),
             torch.random.fork_rng(devices=[device.index] if cuda else []),
         ):
-            result = _paired(sides, warmup, iters, l2_flush_mb, rtol, atol)
+            result = _paired(
+                sides, warmup, iters, l2_flush_mb, rtol, atol, keep_witnesses
+            )
     except _UnsupportedSample as exc:
         result = _failure(str(exc))
     if trial_key is not None:
@@ -269,6 +297,7 @@ def _benchmark_trial(programs, trial_key, *, seed, warmup, iters):
             iters=iters,
             l2_flush_mb=0,
             trial_key=trial_key,
+            keep_witnesses=True,
             **binding["tolerances"],
         )
     result["execution"] = {
