@@ -12,6 +12,8 @@ main() {
     evidence.compiled = {{true, 192}, {false, 150}};
     evidence.local_memory = true;
     evidence.long_scoreboard_pct = 40.;
+    const Plan fixed = review_correctness(evidence);
+    assert(fixed.goal == Goal::Measure && fixed.steps.empty() && !fixed.efficiency);
     const Plan plan = refine(evidence, launch, policy, {128, 192, 3, 1});
     assert(plan.goal == Goal::Apply && plan.persistent);
     assert(plan.steps.size() == 5 && plan.steps.front().action == Action::Launch);
@@ -32,6 +34,10 @@ main() {
     clean.diagnosed_error = true;
     clean.nondeterministic = true;
     clean.wave_efficiency = 0.4;
+    const Plan issues = review_correctness(clean);
+    assert(issues.goal == Goal::Correctness && issues.blocked_by_ptx);
+    assert(issues.steps.size() == 3 && issues.steps[1].source == 1);
+    assert(issues.steps.back().action == Action::Numerics && !issues.steps.back().after.split_k);
     const Plan blocked = refine(clean, same, policy);
     assert(blocked.goal == Goal::Correctness && blocked.blocked_by_ptx);
     assert(blocked.steps.size() == 3 && blocked.steps.back().action == Action::Numerics);

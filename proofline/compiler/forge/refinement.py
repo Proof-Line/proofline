@@ -250,16 +250,14 @@ def _render_steps(
     decision: refinement.Plan,
     capture: _Capture,
     cap: ArchCapability,
-    launch_plan: Mapping[str, Any],
-    cur_reg_info: Mapping[str, Any],
+    launch_plan: Mapping[str, Any] | None = None,
+    cur_reg_info: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Project priority-ordered native decisions onto the public Forge report."""
     mutations: list[dict[str, Any]] = []
     blockers: list[str] = []
     facts: refinement.Evidence = capture.facts
     eff_rc, culprit = capture.error_cause, capture.culprit
-    current_launch_mode: str = cur_reg_info["regime"]
-    best_reg: str = launch_plan["recommended_regime"]
     for step in decision.steps:
         if step.action == Action.PTX:
             f: Mapping[str, Any] = capture.findings[step.source]
@@ -333,6 +331,9 @@ def _render_steps(
                 }
             )
         elif step.action == Action.LAUNCH:
+            assert launch_plan is not None and cur_reg_info is not None
+            current_launch_mode: str = cur_reg_info["regime"]
+            best_reg: str = launch_plan["recommended_regime"]
             saved_launch_us: float = step.saved_us
             mutations.append(
                 {
@@ -460,6 +461,50 @@ def _render_steps(
                 }
             )
     return mutations, blockers
+
+
+def review_fixed(
+    target: ConstraintIR,
+    *,
+    measured_us: float | None,
+    ptx_source: str | None,
+    ptxas_log: str | None,
+    ncu_csv: Any,
+    sass_dump: Any,
+    error_report: Mapping[str, Any] | None,
+    bench_report: Mapping[str, Any] | None,
+    schedule_hint: Mapping[str, Any] | None,
+) -> tuple[refinement.Plan, dict[str, Any]]:
+    """Apply the same diagnostic gates without inventing a kernel launch or edit."""
+    if measured_us is not None:
+        _strict_float(measured_us, "measured_us", exclusive_min=0.0)
+    cap = get_arch_capability(target)
+    capture = _capture(
+        cap,
+        measured_us,
+        ptx_source,
+        ptxas_log,
+        ncu_csv,
+        sass_dump,
+        error_report,
+        bench_report,
+        schedule_hint,
+    )
+    decision = refinement.review_correctness(capture.facts)
+    diagnostics, blockers = _render_steps(decision, capture, cap)
+    return decision, _sanitize_json(
+        {
+            "kind": "fixed_implementation_review",
+            "constraint_revision": target.revision,
+            "verdict": decision.goal.name,
+            "should_stop": False,
+            "blockers": blockers,
+            "measured_us": capture.facts.measured_us,
+            "launch_plan": None,
+            "mutations": diagnostics,
+            "evidence_summary": capture.summary,
+        }
+    )
 
 
 def refine_kernel(

@@ -204,6 +204,55 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
     assert session.observe([observation])["accepted"] == 0
 
 
+def test_fixed_program_feedback_checks_parity_without_inventing_a_launch(
+    tmp_path: Path,
+) -> None:
+    from proofline import mutate_kernel_from_evidence
+
+    spec = {
+        "mode": "einsum",
+        "equation": "ab,bc->ac",
+        "dim_sizes": {"a": 3, "b": 5, "c": 7},
+    }
+    config = {"backend": "pytorch_eager", "launch_mode": "pytorch_eager"}
+    hint = {"wave_efficiency": 0.1}
+    review = mutate_kernel_from_evidence(
+        spec,
+        config,
+        "cpu_avx512",
+        measured_us=9.0,
+        schedule_hint=hint,
+    )
+    assert review["status"] == "fixed"
+    assert review["mutated_config"] == config
+    assert review["forge_iteration"]["launch_plan"] is None
+    assert review["applied_changes"] == [] and review["predicted_wall_us"] is None
+
+    session = OperatorOptSession.create(
+        tmp_path / "fixed.json", spec, "h100", dtype="fp32"
+    )
+    trial = next(
+        row
+        for row in session.next_batch(12)
+        if row["candidate_id"] == "einsum_optimal_tree_torch"
+    )
+    result = session.observe(
+        [
+            {
+                "trial_key": trial["trial_key"],
+                "measured_us": 9.0,
+                "parity_passed": True,
+                "error_report": {"passed": False},
+                "schedule_hint": hint,
+            }
+        ]
+    )
+    assert result["status"]["best_candidate_id"] is None
+    assert result["status"]["calibration"]["model_type"] == "uncalibrated"
+    assert result["receipts"][0]["spawned_candidate_id"] is None
+    assert session.state["trials"][0]["mutation_verdict"] == "FIX_CORRECTNESS_FIRST"
+
+
 def test_wave_tail_cannot_restore_racing_atomic_split() -> None:
     from proofline import mutate_kernel_from_evidence
 

@@ -82,6 +82,7 @@ bind_refinement(py::module_& m) {
         .def_readonly("persistent", &Plan::persistent);
     py::class_<LaunchReview>(m, "LaunchReview").def(py::init<double, double, double, bool, bool>());
     py::class_<Policy>(m, "Policy").def(py::init<double, double, double, int, std::vector<int>>());
+    m.def("review_correctness", &review_correctness);
     m.def("refine", &refine);
 }
 } // namespace proofline::bindings

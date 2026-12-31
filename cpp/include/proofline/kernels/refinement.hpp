@@ -93,6 +93,10 @@ struct Plan {
     bool persistent;
 };
 
+// Check a fixed implementation without assuming a tunable launch regime.
+// Absence of diagnostics calls for measurement, not a proof of equivalence.
+[[nodiscard]] Plan review_correctness(const Evidence& evidence);
+
 [[nodiscard]] Plan refine(
     const Evidence& evidence,
     const LaunchReview& launch,

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from proofline._native.refinement import Action, Plan
-from proofline.compiler.forge.refinement import refine_kernel
+from proofline.compiler.forge.refinement import refine_kernel, review_fixed
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _decompose_family_features,
@@ -201,6 +201,27 @@ def _row_feedback(
     return (proposed, changes) if changes and _allowed_row_team(proposed) else (cfg, [])
 
 
+def _mutation_report(
+    query: TuningQuery,
+    it: dict[str, Any],
+    cur_cfg: dict[str, Any],
+    mutated_cfg: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "kind": "operator_evidence_mutation",
+        "constraint_revision": query.target.revision,
+        "verdict": it["verdict"],
+        "should_stop": bool(it["should_stop"]),
+        "forge_iteration": it,
+        "previous_config": cur_cfg,
+        "mutated_config": mutated_cfg,
+        "config_signature": _config_signature(mutated_cfg),
+        "applied_changes": [],
+        "predicted_wall_us": None,
+        "code": None,
+    }
+
+
 def prepare_mutation(
     query: TuningQuery,
     current_config: Mapping[str, Any],
@@ -224,15 +245,32 @@ def prepare_mutation(
     )
     dev: GPU = query.target.gpu
     cur_cfg: dict[str, Any] = dict(current_config)
+    evidence: dict[str, Any] = {
+        "measured_us": measured_us,
+        "ptx_source": ptx_source,
+        "ptxas_log": ptxas_log,
+        "ncu_csv": ncu_csv,
+        "sass_dump": sass_dump,
+        "error_report": error_report,
+        "bench_report": bench_report,
+        "schedule_hint": schedule_hint,
+    }
+    # Only a family solver can lower edited coordinates back into a new body.
+    # A fresh config on unchanged code is not a new implementation to measure.
+    if query.mode != "family":
+        decision, it = review_fixed(query.target.constraints, **evidence)
+        report = _mutation_report(query, it, cur_cfg, copy.deepcopy(cur_cfg))
+        report["status"] = "fixed"
+        return Mutation(decision, report)
+
     forge: dict[str, Any] = effective_settings("forge")
     spec: Mapping[str, Any] = query.spec
     cur_launch: str = str(cur_cfg.get("launch_mode", forge["launch_mode"]))
-    mode: str = query.mode
     fam: str = query.operation.family
 
-    row_trial: bool = mode == "family" and fam == "reduction"
-    eager: bool = mode == "family" and cur_cfg.get("backend") == "pytorch_eager"
-    external: bool = mode == "family" and cur_cfg.get("backend") == "external"
+    row_trial: bool = fam == "reduction"
+    eager: bool = cur_cfg.get("backend") == "pytorch_eager"
+    external: bool = cur_cfg.get("backend") == "external"
     current: dict[str, Any] | None = None
     chain: int = int(
         spec.get("recurrent_steps", spec.get("num_kernels_in_chain", forge["kernels"]))
@@ -247,25 +285,16 @@ def prepare_mutation(
         chain = 2 if int((current or cur_cfg).get("split_row") or 1) > 1 else 1
     floor_us = options["floor_us"] if floor_us is None else floor_us
     decision, it = refine_kernel(
-        {**cur_cfg, "max_regs_per_thread": _register_budget(cur_cfg)}
-        if mode == "family"
-        else cur_cfg,
+        {**cur_cfg, "max_regs_per_thread": _register_budget(cur_cfg)},
         max(float(floor_us), 1e-4),
         dev,
-        measured_us=measured_us,
         current_launch_mode=cur_launch,
         num_kernels_in_chain=chain,
         static_shapes=bool(spec.get("static_shapes", True)),
         homogeneous_batch_launches=(fam == "moe"),
         can_fuse_megakernel=fam == "recurrent_megakernel" or (row_trial and chain == 1),
         target_efficiency=target_efficiency,
-        ptx_source=ptx_source,
-        ptxas_log=ptxas_log,
-        ncu_csv=ncu_csv,
-        sass_dump=sass_dump,
-        error_report=error_report,
-        bench_report=bench_report,
-        schedule_hint=schedule_hint,
+        **evidence,
     )
 
     mutated_cfg: dict[str, Any] = copy.deepcopy(cur_cfg)
@@ -320,7 +349,7 @@ def prepare_mutation(
                 f"increased async pipeline depth num_stages {step.before.stages or 2}->{step.after.stages}"
             )
         elif action == Action.SPLIT:
-            if mode == "family" and not _allows_split_k(fam, mutated_cfg, spec):
+            if not _allows_split_k(fam, mutated_cfg, spec):
                 continue
             mutated_cfg["split_k"] = step.after.split_k
             applied_changes.append(
@@ -347,19 +376,7 @@ def prepare_mutation(
                 "replaced slow libm exp/rsqrt with fast-math SFU / exp2 approximations"
             )
 
-    res: dict[str, Any] = {
-        "kind": "operator_evidence_mutation",
-        "constraint_revision": query.target.revision,
-        "verdict": it["verdict"],
-        "should_stop": bool(it["should_stop"]),
-        "forge_iteration": it,
-        "previous_config": cur_cfg,
-        "mutated_config": mutated_cfg,
-        "config_signature": _config_signature(mutated_cfg),
-        "applied_changes": [],
-        "predicted_wall_us": None,
-        "code": None,
-    }
+    res = _mutation_report(query, it, cur_cfg, mutated_cfg)
 
     if external:
         res.update(status="external", requires_external_implementation=True)
@@ -369,13 +386,13 @@ def prepare_mutation(
             res.update(status="unplaced", reason="The recorded row is outside the executable domain.")
         return Mutation(decision, res)
 
-    # Re-synthesize executable scaffold when mode=='family' and changes were made
+    # Re-synthesize the family scaffold before pricing an edited configuration.
     mutated_code: str | None = None
     mutated_pred_us: float = float(it["launch_plan"]["recommended_wall_us"])
     mutated_smem_kb: float | None = None
     mutated_regs: int | None = None
     mutated_feats: tuple[float, float, float, float] | None = None
-    if mode == "family" and applied_changes:
+    if applied_changes:
         eff_dt: str = str(mutated_cfg.get("dtype") or dtype)
         eff_backend: str = (
             str(mutated_cfg.get("backend", "triton"))
