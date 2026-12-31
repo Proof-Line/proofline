@@ -5,7 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from proofline._utils import strict_int
 from proofline.compiler.forge.einsum import BASELINE_ENTRY, MATRIX_ENTRY, TREE_ENTRY
@@ -28,6 +28,10 @@ class OptimizationResearch:
     ) -> None:
         offers = study.propose(axes, via=via)
         self._machine = study.engine.constraints
+        self._problem = study.problem
+        # A detached constraint image can carry no price. Do not turn its
+        # zero placeholder into a claim that execution is free.
+        self._hourly_usd = study.engine.device.hourly_usd or None
         self._limit = study.problem.budget.max_trials
         self._used = 0
         self._offers = {item.revision: item for item in offers}
@@ -44,6 +48,20 @@ class OptimizationResearch:
         if candidate_id not in self._offers:
             raise ValueError("Unknown candidate in this study")
         return self._offers[candidate_id]
+
+    def estimate(self, candidate_id: str) -> dict[str, Any]:
+        """Screen the existing schedule estimate against this problem's objective."""
+        from proofline.host.research_reports import estimate
+
+        return estimate(self.inspect(candidate_id), self._hourly_usd)
+
+    def compare(self, *, context_revision: str | None = None) -> dict[str, Any]:
+        """Rank the model shortlist or timings from one explicit CPU sample context."""
+        from proofline.host.research_reports import compare
+
+        return compare(
+            self._problem, tuple(self._offers.values()), self._hourly_usd, context_revision
+        )
 
     @property
     def trials_used(self) -> int:

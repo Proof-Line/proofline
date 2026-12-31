@@ -1,0 +1,132 @@
+"""Read costs from one research catalog. No measurement, solving or source loading."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any
+
+from proofline._revision import revision
+from proofline.optimization.candidate import OptimizationCandidate, ScopedEvidence
+from proofline.optimization.objectives import EntryCost, rank_entries
+from proofline.optimization.problem import OptimizationProblem
+
+Record = dict[str, Any]
+
+
+def _price(candidate: OptimizationCandidate) -> ScopedEvidence:
+    (price,) = (
+        item
+        for item in candidate.evidence
+        if item.stage == "schedule" and item.claim == "cost" and item.kind == "estimate"
+    )
+    return price
+
+
+def estimate(candidate: OptimizationCandidate, hourly_usd: float | None) -> Record:
+    """The solver's own work and resource estimates, not facts about a built kernel."""
+    evidence = _price(candidate)
+    facts = evidence.details.to_dict()
+    cost = EntryCost(
+        latency_us=facts["latency_us"],
+        workspace_bytes=facts["workspace_bytes"],
+        hourly_usd=hourly_usd,
+    )
+    report = cost.assess(candidate.problem)
+    if facts["estimate_scope"] == "geometry_only":
+        report["exclusions"].append("geometry_only")
+    return {
+        "candidate_id": candidate.revision,
+        "basis": "estimate",
+        "model": evidence.method,
+        "evidence_id": evidence.revision,
+        "scope": facts["estimate_scope"],
+        **report,
+        **{
+            k: facts[k]
+            for k in ("flops", "hbm_bytes", "peak_intermediate_bytes")
+            if k in facts
+        },
+    }
+
+
+def _checks(candidate: OptimizationCandidate) -> list[ScopedEvidence]:
+    return [
+        item
+        for item in candidate.evidence
+        if item.claim == "prepared_operands"
+        and item.stage == "implementation"
+        and item.kind in ("sample", "counterexample")
+    ]
+
+
+def _observed(candidate: OptimizationCandidate, context: str) -> Record:
+    from proofline.experiments.measurement.statistics import _summarize_samples
+
+    windows = [
+        item
+        for item in candidate.evidence
+        if item.kind == "measured_cpu"
+        and item.claim == "entry_latency"
+        and item.matches(candidate, context_revision=context)
+    ]
+    times = [t for window in windows for t in window.details.to_dict()["samples_us"]]
+    # The target price and workspace do not describe this CPU process.
+    cost = EntryCost(
+        latency_us=_summarize_samples(times)["median_us_raw"] if times else None,
+        worst_us=max(times) if times else None,
+    )
+    report = cost.assess(candidate.problem)
+    if not times:
+        report["exclusions"].append("no_timing_in_context")
+    return {
+        "candidate_id": candidate.revision,
+        "timing_ids": [item.revision for item in windows],
+        "timed_calls": len(times),
+        **report,
+    }
+
+
+def compare(
+    problem: OptimizationProblem,
+    candidates: Sequence[OptimizationCandidate],
+    hourly_usd: float | None,
+    context_revision: str | None,
+) -> Record:
+    """Either the target model or one exact CPU context, never a mixture."""
+    boundaries = {item.comparison_revision for item in candidates}
+    if len(boundaries) > 1 or any(item.problem != problem for item in candidates):
+        raise ValueError("Cannot compare different problems or work boundaries")
+    environment = None
+    rows = []
+    for candidate in candidates:
+        checks = _checks(candidate)
+        if context_revision is None:
+            row = estimate(candidate, hourly_usd)
+        else:
+            row = _observed(candidate, context_revision)
+            matches = [
+                item for item in checks if item.context_revision == context_revision
+            ]
+            if matches:
+                environment = matches[0].details.to_dict()["context"]["environment"]
+            if not any(item.kind == "sample" for item in matches):
+                row["exclusions"].append("no_passing_sample_in_context")
+        # Quarantine a known counterexample across seeds. Keep its scope
+        # visible: an error on CPU does not prove a target GPU would fail.
+        failures = [item.revision for item in checks if item.kind == "counterexample"]
+        if failures:
+            row["exclusions"].append("counterexample_on_record")
+            row["counterexample_ids"] = failures
+        rows.append(row)
+    if context_revision is not None and environment is None:
+        raise ValueError("Unknown CPU trial context in this study")
+    report = {
+        "basis": "estimate" if context_revision is None else "measured_cpu",
+        "problem_revision": problem.revision,
+        "comparison_revision": next(iter(boundaries), None),
+        "context_revision": context_revision,
+        "environment": environment,
+        "deployment_authorized": False,
+        **rank_entries(problem, rows),
+    }
+    return {"decision_id": revision("comparison-result", report), **report}

@@ -103,6 +103,16 @@ def test_real_floating_counterexample_to_an_algebraically_valid_tree(
     # Neither tree may claim success solely on the strength of the real identity.
     failures = [e for e in checks if e.kind == "counterexample"]
     assert failures
+    comparisons = (
+        run.compare(),
+        run.compare(context_revision=checks[0].context_revision),
+    )
+    for report in comparisons:
+        for row, check in zip(report["rows"], checks, strict=True):
+            if check.kind == "counterexample":
+                assert row["candidate_id"] not in report["ranked_ids"]
+                assert "counterexample_on_record" in row["exclusions"]
+                assert row["counterexample_ids"] == [check.revision]
     for p, e in zip(results, checks, strict=True):
         assert any(i.kind == "algebraic_proof" for i in p.evidence)
         assert e.matches(p, context_revision=e.context_revision)
@@ -152,6 +162,103 @@ def test_portable_samples_reproduce_the_research_input_digests(tmp_path: Path) -
     assert not any(
         context["environment"][key] for key in ("autocast", "grad", "inference_mode")
     )
+
+
+def test_model_comparison_preserves_ties_prices_and_unknown_workspace() -> None:
+    engine = pl.Engine("h100")
+    study = engine.study(_model(), region=0, objective="cost_usd")
+    run = study.research(via="einsum")
+    result = run.compare()
+    assert result["basis"] == "estimate" and not result["deployment_authorized"]
+    assert set(result["best_ids"]) == set(run.ids)
+    row = run.estimate(run.ids[0])
+    assert row["model"] == "contraction_roofline"
+    assert (
+        row["objective_value"] == row["latency_us"] / 3.6e9 * engine.device.hourly_usd
+    )
+    assert row["throughput_per_s"] == 1e6 / row["latency_us"]
+    assert row["flops"] == 2 * 129 * 17 * 67
+    assert row["workspace_bytes"] is None and row["peak_intermediate_bytes"] == 0
+    assert run.compare() == result
+
+    strict = engine.study(
+        _model(),
+        region=0,
+        limits=pl.OptimizationLimits(max_latency_us=0, max_workspace_bytes=0),
+    ).research(via="einsum")
+    assert not strict.compare()["ranked_ids"]
+    assert set(strict.estimate(strict.ids[0])["exclusions"]) == {
+        "latency_above_limit",
+        "workspace_unknown",
+    }
+    # A geometry-only CUDA estimate and unpriced library workspace cannot
+    # outrank the known workspace of the generated Triton program.
+    kernels = engine.study(_model(), region=0, objective="workspace_bytes").research()
+    (key,) = kernels.compare()["best_ids"]
+    assert kernels.inspect(key).backend == "triton"
+    assert kernels.estimate(key)["objective_value"] == 0
+    assert any(
+        "geometry_only" in row["exclusions"] for row in kernels.compare()["rows"]
+    )
+
+
+def test_compare_requires_one_exact_trial_context_and_never_borrows_a_price(
+    tmp_path: Path,
+):
+    study = pl.Engine("h100", "fp32").study(
+        _chain(tmp_path),
+        region=1,
+        objective="throughput_per_s",
+        semantics=pl.ObservationContract(atol=1e-4),
+    )
+    run = study.research(via="einsum")
+    a, b = run.ids
+    model = run.compare()
+    with pytest.raises(ValueError, match="Unknown CPU trial context"):
+        run.compare(context_revision="other")
+    first = run.execute(a, seed=27, warmup=1, iters=3).evidence[-1]
+    other = run.execute(b, seed=28, warmup=1, iters=3).evidence[-1]
+    assert first.context_revision != other.context_revision
+    result = run.compare(context_revision=first.context_revision)
+    assert result["best_ids"] == result["ranked_ids"] == [a]
+    assert result["basis"] == "measured_cpu"
+    assert result["environment"]["device"] == "cpu"
+    assert not result["deployment_authorized"]
+    winner, missing = result["rows"]
+    assert winner["latency_us"] == first.details.to_dict()["summary"]["median_us_raw"]
+    assert winner["worst_us"] == max(first.details.to_dict()["samples_us"])
+    assert winner["timed_calls"] == 3
+    assert winner["cost_usd"] is None and winner["hourly_usd"] is None
+    assert "no_timing_in_context" in missing["exclusions"]
+    assert missing["objective_value"] is None
+    run.execute(b, seed=27, warmup=1, iters=3)
+    both = run.compare(context_revision=first.context_revision)
+    assert result["decision_id"] != both["decision_id"]
+    assert set(both["ranked_ids"]) == {a, b}
+    assert max(r["objective_value"] for r in both["rows"]) == next(
+        r["objective_value"]
+        for r in both["rows"]
+        if r["candidate_id"] in both["best_ids"]
+    )
+    assert run.compare() == model
+
+
+def test_latency_limit_covers_the_worst_sample_not_only_the_median() -> None:
+    from proofline.optimization.objectives import EntryCost
+
+    problem = (
+        pl.Engine("h100")
+        .study(
+            _model(),
+            region=0,
+            limits=pl.OptimizationLimits(max_latency_us=5),
+        )
+        .problem
+    )
+    assert not EntryCost(latency_us=4, worst_us=5).assess(problem)["exclusions"]
+    assert EntryCost(latency_us=4, worst_us=6).assess(problem)["exclusions"] == [
+        "latency_above_limit"
+    ]
 
 
 def test_execution_consumes_trials_not_global_rng() -> None:

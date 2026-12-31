@@ -229,6 +229,36 @@ seed, input and reference digests, environment, tolerances and timing window.
 Two successful CPU windows are exploratory observations, not a paired
 speedup test, model calibration or evidence of target GPU performance.
 
+### Compare the model or one observed context
+
+```python
+print(run.estimate(run.ids[0]))              # one solver price, no repricing
+forecast = run.compare()                    # estimates, including exclusions
+contexts = {item.context_revision for key in run.ids
+            for item in run.inspect(key).evidence if item.kind == "measured_cpu"}
+for context in contexts:
+    observed = run.compare(context_revision=context)
+    print(forecast["best_ids"], observed["best_ids"])
+```
+
+`compare()` screens the existing shortlist; it does not redo candidate
+generation or claim optimality beyond that set. It preserves ties. Latency
+is per invocation, throughput is serial invocations per second (not service
+throughput), and cost is the model time at the target's hourly rate. An
+unknown workspace is not zero, even if a tree has no intermediate outputs.
+A geometry-only price is not a complete implementation price. Missing
+objective or required limit data leave a row visible but unranked.
+
+Supply an exact CPU trial context to compare measured entries instead.
+The median is over all timed calls in distinct retained windows of that
+context. A latency cap checks the **worst** of those calls. The sample
+does not establish a worst-case bound. Another seed, environment or window
+does not enter the comparison. A verification-only context has no measured
+ranking. CPU results never inherit a GPU price or estimated workspace.
+An implementation with a recorded counterexample is held out of both
+rankings for investigation; this is not a claim it failed on other devices.
+Neither ranking authorizes deployment.
+
 ### Can two operations run at the same time?
 
 ```python
