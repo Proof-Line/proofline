@@ -63,3 +63,16 @@ def test_seeded_op_keeps_random_effect() -> None:
     draw, total = dag.nodes
     assert draw.attrs["is_random"]
     assert "is_random" not in total.attrs
+
+
+def test_random_write_preserves_both_effects_on_the_observed_path() -> None:
+    from proofline.semantics import Effect, capture_dag
+
+    class Fill(torch.nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x.uniform_()
+
+    dag = dag_from_torch_module(Fill(), (4, 8))
+    (op,) = capture_dag(dag).operations
+    assert op.uses_rng and op.effect == Effect.WRITE and op.barrier
+    assert op.write_storages == [op.storage]

@@ -23,3 +23,5 @@ class Instruction(NamedTuple):
     writes: Sequence[int] = ()
     strides: Sequence[int] | None = None
     storage_offset: int | None = None
+    uses_rng: bool = False
+    host_sync: bool = False

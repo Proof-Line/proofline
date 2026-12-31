@@ -31,7 +31,9 @@ bind_region(py::module_& m) {
         std::string,
         std::vector<Id>,
         std::optional<std::vector<Id>>,
-        std::optional<Id>
+        std::optional<Id>,
+        bool,
+        bool
     >;
     py::class_<Operation>(m, "Operation")
         .def_readonly("id", &Operation::id)
@@ -45,6 +47,8 @@ bind_region(py::module_& m) {
         .def_readonly("observable", &Operation::observable)
         .def_readonly("barrier", &Operation::barrier)
         .def_readonly("effect", &Operation::effect)
+        .def_readonly("uses_rng", &Operation::uses_rng)
+        .def_readonly("host_sync", &Operation::host_sync)
         .def_readonly("storage", &Operation::storage)
         .def_readonly("version", &Operation::version)
         .def_readonly("shape", &Operation::shape)
@@ -63,9 +67,11 @@ bind_region(py::module_& m) {
                 instructions.reserve(rows.size());
                 for (const py::handle item : rows) {
                     py::sequence row = py::reinterpret_borrow<py::sequence>(item);
-                    // The previous wire record ended after the write targets.
+                    // Older instructions predate layout or secondary effects.
                     if (row.size() == 10)
                         row = py::tuple(row) + py::make_tuple(py::none(), py::none());
+                    if (row.size() == 12)
+                        row = py::tuple(row) + py::make_tuple(false, false);
                     instructions.push_back(std::make_from_tuple<Instruction>(py::cast<Row>(row)));
                 }
                 py::gil_scoped_release release;

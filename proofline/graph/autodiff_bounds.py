@@ -1136,7 +1136,7 @@ class _DAGTraceMeter(TorchDispatchMode):
             node_attrs["write_inputs"] = tuple(
                 index for index, t in enumerate(in_tensors) if id(t) in mutated
             )
-        elif effects.seeded:
+        if effects.seeded:
             node_attrs["is_random"] = True
         if short == "_local_scalar_dense":
             node_attrs["is_host_sync"] = True

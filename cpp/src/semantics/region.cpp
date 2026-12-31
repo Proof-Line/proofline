@@ -52,6 +52,14 @@ Region::Region(
         op.name = std::move(instruction.name);
         op.inputs = std::move(instruction.inputs);
         op.effect = instruction.effect;
+        op.uses_rng = instruction.uses_rng || op.effect == Effect::Random;
+        op.host_sync = instruction.host_sync || op.effect == Effect::Host;
+        if (op.effect == Effect::Pure) {
+            if (op.host_sync)
+                op.effect = Effect::Host;
+            else if (op.uses_rng)
+                op.effect = Effect::Random;
+        }
         op.barrier = op.effect != Effect::Pure;
         op.origin = std::move(instruction.origin);
         op.shape = std::move(instruction.shape);
@@ -217,8 +225,11 @@ prepare_region(Capture capture) {
     std::unordered_set<Id> consumed;
     const auto outside = [&](Id id) { return !active.contains(id); };
     for (Instruction& op : instructions) {
-        if (writes.contains(op.id))
+        if (writes.contains(op.id)) {
+            op.uses_rng |= op.effect == Effect::Random;
+            op.host_sync |= op.effect == Effect::Host;
             op.effect = Effect::Write;
+        }
         if (capture.slice)
             std::erase_if(op.inputs, outside);
         if (!capture.outputs)

@@ -69,6 +69,17 @@ def test_metadata_preserves_mutations_random_and_empty_output_contract() -> None
     assert multi.at(2).storage == 2
 
 
+def test_host_and_random_effects_survive_external_write_annotations() -> None:
+    node = _op(7)
+    node.attrs.update(is_random=True, is_host_sync=True)
+    graph = ComputeDAG("observed", [node], notes={"mutated_external_node_ids": [7]})
+    op = capture_dag(graph).at(7)
+    assert op.effect == Effect.WRITE and op.host_sync and op.uses_rng
+    barrier = Region([Instruction(42, "wait", (), host_sync=True)], [])
+    assert barrier.at(42).effect == Effect.HOST
+    assert barrier.live() == [42]
+
+
 def test_public_records_batch_preserves_shape_and_source() -> None:
     instructions: list[Instruction] = [
         Instruction(0, "input", (), shape=(), dtype="fp32"),

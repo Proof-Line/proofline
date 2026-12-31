@@ -46,6 +46,8 @@ struct CaptureFields {
                 outputs.emplace();
             outputs->push_back(op.id);
         }
+        op.uses_rng = facts.contains(random) && py::cast<bool>(facts[random]);
+        op.host_sync = facts.contains(host) && py::cast<bool>(facts[host]);
         if (facts.contains(write) && py::cast<bool>(facts[write])) {
             op.effect = Effect::Write;
             if (facts.contains(operands)) {
@@ -64,10 +66,6 @@ struct CaptureFields {
                         op.writes.push_back(target);
                 }
             }
-        } else if (facts.contains(random) && py::cast<bool>(facts[random])) {
-            op.effect = Effect::Random;
-        } else if (facts.contains(host) && py::cast<bool>(facts[host])) {
-            op.effect = Effect::Host;
         } else if (facts.contains(effectful) && py::cast<bool>(facts[effectful])) {
             op.effect = Effect::Opaque;
         }

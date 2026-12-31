@@ -78,6 +78,21 @@ def test_aten_out_alias_and_rng_schema() -> None:
     assert result.input_versions == [1]
 
 
+def test_aten_and_method_draws_can_also_write_through_an_alias() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.call_function(torch.ops.aten.uniform_.default, (x,))
+    graph.call_method("random_", (x,))
+    graph.call_method("add_", (x, 1))
+    graph.output(x)
+    region = capture_fx(fx.GraphModule(nn.Module(), graph))
+    _, uniform, random, add, result = region.operations
+    assert uniform.uses_rng and random.uses_rng and not add.uses_rng
+    for op in (uniform, random, add):
+        assert op.effect == Effect.WRITE and op.write_storages == [0]
+    assert result.input_versions == [3]
+
+
 def test_aten_tensor_list_versions_every_destination() -> None:
     graph: fx.Graph = fx.Graph()
     x: fx.Node = graph.placeholder("x")

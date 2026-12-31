@@ -120,6 +120,10 @@ together before releasing the operands.
   write-only destination is a dependency, not a read. `strides` and
   `storage_offset` are in elements; an unknown layout stays unknown. Two
   views of the same storage can have different shapes, strides and offsets.
+  An in-place random draw has **both** a destination and an RNG obligation:
+  read `uses_rng` and `host_sync` alongside the primary effect. These are
+  known or possible effects in the capture, not a proof of purity for an
+  arbitrary Python operation.
 - [Native rewrite planning](../cpp/src/transformation/tensor_ir.cpp) uses
   the existing Region and rewrite contracts. It materializes live
   instructions, redirects uses of duplicate values and rebuilds winning

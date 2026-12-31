@@ -35,6 +35,9 @@ struct Instruction {
     // In elements. Missing layout is not equivalent to dense or zero-offset.
     std::optional<std::vector<std::int64_t>> strides;
     std::optional<std::int64_t> storage_offset;
+    // These effects can coincide with a write or another primary effect.
+    bool uses_rng{};
+    bool host_sync{};
 };
 
 struct Operation {
@@ -60,6 +63,8 @@ struct Operation {
     std::vector<Id> write_storages;
     std::optional<std::vector<std::int64_t>> strides;
     std::optional<std::int64_t> storage_offset;
+    bool uses_rng{};
+    bool host_sync{};
 };
 
 // An immutable, host-independent snapshot. Operation order is the supplied
