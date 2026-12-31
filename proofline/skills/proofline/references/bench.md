@@ -32,6 +32,11 @@ need to load the same checkpoint. Use an idle target for accelerator runs.
 3. For a regression budget, add e.g. `--fail-on-regression 5` (percent).
    Preserve the full JSON, including raw samples and the environment.
 
+In Python, keep the original tensors for both `benchmark_pair` and
+`locate_operator_error`. If snapshotting is refused (e.g. AD tangents,
+hooks or copy-on-write storage), do not detach or clone to bypass the
+check. That would measure a different invocation.
+
 ## Measure an IR replay
 
 Use `proofline skill paired` to prepare the files. This control runs

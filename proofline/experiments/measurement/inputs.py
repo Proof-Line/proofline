@@ -32,6 +32,11 @@ from proofline.experiments.measurement.inspection import (
     _static_namedtuple_fields,
     _static_seq_iter,
 )
+from proofline.experiments.measurement.operands import (
+    _ordinary_dispatch,
+    require_snapshot_source,
+    require_snapshot_tensor,
+)
 from proofline.experiments.measurement.reachability import (
     _collect_all_reachable_ndarrays,
     _collect_all_reachable_tensors,
@@ -48,6 +53,14 @@ from proofline.experiments.measurement.type_inspection import (
     _instance_has_custom_copy_hooks,
     _is_clean_namedtuple_class,
 )
+
+
+def snapshot_sources(obj: Any) -> list[torch.Tensor]:
+    """Validate a target's state before testing for byte-range overlap."""
+    tensors = _collect_all_reachable_tensors(obj)
+    for tensor in tensors:
+        require_snapshot_source(tensor)
+    return tensors
 
 
 def _reapply_lazy_view_flags(v: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
@@ -188,6 +201,8 @@ def _validate_supported_input_graph(
 ) -> None:
     """Unified O(nodes) pre-flight input graph validator (deeply rejects cycles, unsupported container subclasses, nested callables/types/modules/generators/nn.Module inside custom leaves, custom instance attrs on tensors/hidden `_base`/containers, detached `_base` views, object-dtype NumPy arrays, tensor subclasses, opaque identity-eq leaves, overlapping distinct tensor/NumPy buffers, multi-root shared storages, and custom copy hooks BEFORE fingerprint/execution)."""
     is_top = _active is None
+    if is_top:
+        _ordinary_dispatch()
     active = _active if _active is not None else set()
     tensors = _tensors_out if _tensors_out is not None else []
     done = _done if _done is not None else set()
@@ -203,6 +218,7 @@ def _validate_supported_input_graph(
             )
         if val.layout != torch.strided:
             raise ValueError(f"Unsupported non-strided tensor layout {val.layout} in example_input.")
+        require_snapshot_tensor(val)
         if val.grad is not None:
             raise ValueError(
                 f"example_input {type(val).__qualname__} carries a non-None .grad tensor, "

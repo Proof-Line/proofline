@@ -52,6 +52,7 @@ from proofline.experiments.measurement.inspection import (
     _static_seq_iter,
 )
 from proofline.experiments.measurement.isolate import _prepare_isolated_target
+from proofline.experiments.measurement.operands import require_snapshot_source
 from proofline.experiments.measurement.reachability import (
     _collect_all_reachable_tensors,
 )
@@ -740,6 +741,7 @@ class _CallableClone:
                 f"Cannot safely isolate tensor of type {_safe_type_name(t)!r}: "
                 "custom tensor subclass, custom tensor attributes/slots, or non-None .grad"
             )
+        require_snapshot_source(t)
         self.keepalive.append(t)
         was_req = bool(t.requires_grad)
         dt_use = self.target_dt if t.is_floating_point() else t.dtype

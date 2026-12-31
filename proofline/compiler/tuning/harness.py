@@ -57,11 +57,11 @@ def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     body = (root / "worker.py").read_text(encoding="utf-8")
     # Inline local dependencies without depending on import formatting.
     lines = body.splitlines(keepends=True)
+    measurement = root.parents[1] / "experiments/measurement"
     sources = {
-        ".worker_inputs": root / "worker_inputs.py",
+        "proofline.experiments.measurement.operands": measurement / "operands.py",
+        "proofline.experiments.measurement.samples": measurement / "samples.py",
         ".worker_protocol": root / "worker_protocol.py",
-        "proofline.experiments.measurement.samples": root.parents[1]
-        / "experiments/measurement/samples.py",
     }
     for node in reversed(ast.parse(body).body):
         if not isinstance(node, ast.ImportFrom):

@@ -1,4 +1,7 @@
-"""The portable worker's sample ABI, not a general Python object copier."""
+"""Tensor snapshot prerequisites and the narrower portable worker ABI.
+
+Bundled as source in standalone trials; only Torch and stdlib are available.
+"""
 
 import torch
 
@@ -7,32 +10,70 @@ class _UnsupportedSample(ValueError):
     pass
 
 
-def _ordinary_tensor(tensor):
-    # Inspect dispatch state before any storage or pointer operation. In
-    # particular a pointer request can itself materialize copy-on-write data.
-    if type(tensor) is not torch.Tensor:
-        raise _UnsupportedSample("Expected plain tensor arguments")
-    if tensor.device.type not in ("cpu", "cuda"):
-        raise _UnsupportedSample("Expected CPU or CUDA data")
-    # Require the dispatch behavior of a new strided tensor on this device.
-    # Inference, lazy zeros and transform wrappers have different key sets.
+def require_snapshot_tensor(tensor):
+    """Check the dispatch and backing contract before reading any pointer.
+
+    Conjugate and negative views are reconstructible in the host protocols.
+    Other nonstandard dispatch (including inference and transform wrappers)
+    is not. Reading a pointer can itself materialize copy-on-write data.
+    """
+    if type(tensor) is not torch.Tensor and type(tensor) is not torch.nn.Parameter:
+        raise _UnsupportedSample("Cannot snapshot a custom tensor")
+    if (
+        tensor.device.type not in ("cpu", "cuda", "mps", "meta")
+        or tensor.layout != torch.strided
+        or tensor.is_quantized
+    ):
+        raise _UnsupportedSample("Cannot snapshot this tensor layout or device")
     keys = torch._C._dispatch_keys
-    plain = torch.empty(0, device=tensor.device)
-    if keys(tensor).raw_repr() != keys(plain).raw_repr():
-        raise _UnsupportedSample("Expected a plain strided tensor")
+    plain = torch.empty(0, device=tensor.device, dtype=tensor.dtype)
+    if tensor.is_conj():
+        plain = plain.conj()
+    if tensor.is_neg():
+        plain = torch._neg_view(plain)
+    if keys(tensor).raw_repr() != keys(plain).raw_repr() or torch.is_inference(tensor):
+        raise _UnsupportedSample("Cannot snapshot nonstandard tensor dispatch")
     is_cow = getattr(torch._C, "_is_cow_tensor", None)
     if is_cow is None or is_cow(tensor):
-        raise _UnsupportedSample("Cannot establish private materialized storage")
+        raise _UnsupportedSample("Cannot establish materialized storage for snapshot")
     if (
-        tensor.requires_grad
-        or tensor.grad is not None
+        not tensor.is_leaf
         or any(name is not None for name in getattr(tensor, "names", ()))
         or torch.autograd.forward_ad.unpack_dual(tensor).tangent is not None
         or tensor._backward_hooks is not None
         or getattr(tensor, "_post_accumulate_grad_hooks", None) is not None
+    ):
+        raise _UnsupportedSample(
+            "Cannot snapshot tensor names, AD history, tangents or hooks"
+        )
+    storage = tensor.untyped_storage()
+    if vars(storage) or (tensor.device.type == "cpu" and storage.is_shared()):
+        raise _UnsupportedSample("Cannot snapshot shared or customized storage")
+
+
+def require_snapshot_source(tensor):
+    """A hidden owner is visible to the program via a view's _base."""
+    require_snapshot_tensor(tensor)
+    if tensor._base is not None:
+        require_snapshot_tensor(tensor._base)
+
+
+def _ordinary_tensor(tensor):
+    if type(tensor) is not torch.Tensor:
+        raise _UnsupportedSample("Expected plain tensor arguments")
+    if tensor.device.type not in ("cpu", "cuda"):
+        raise _UnsupportedSample("Expected CPU or CUDA data")
+    require_snapshot_tensor(tensor)
+    if (
+        tensor.is_conj()
+        or tensor.is_neg()
+        or tensor.requires_grad
+        or tensor.grad is not None
         or vars(tensor)
     ):
-        raise _UnsupportedSample("Expected data without AD, inference or Python state")
+        raise _UnsupportedSample(
+            "Expected data without lazy flags, gradients or Python state"
+        )
 
 
 def _owner(tensor):
@@ -49,8 +90,6 @@ def _owner(tensor):
         or root._version not in (0, 1)
         or storage.nbytes() != root.numel() * root.element_size()
         or storage is not tensor.untyped_storage()
-        or vars(storage)
-        or (root.device.type == "cpu" and storage.is_shared())
     ):
         raise _UnsupportedSample("Expected a private dense owner and its strided views")
     return root

@@ -18,6 +18,7 @@ from proofline.experiments.measurement.contracts import (
 )
 from proofline.experiments.measurement.inputs import (
     _materialize_seeded_graph,
+    snapshot_sources,
 )
 from proofline.experiments.measurement.isolate import (
     _collect_live_tensor_identities,
@@ -211,7 +212,7 @@ def prepare_inputs(trial: Trial) -> Template | dict[str, Any]:
     if in_t_ids or in_st_ptrs or in_tensors_raw or in_ndarrays_raw or in_mut_ids:
         for side_lbl, mod_obj in (("baseline", trial.baseline), ("candidate", trial.candidate)):
             m_t_ids, m_st_ptrs = _collect_live_tensor_identities(mod_obj)
-            m_tensors_raw = _collect_all_reachable_tensors(mod_obj)
+            m_tensors_raw = snapshot_sources(mod_obj)
             m_ndarrays_raw = _collect_all_reachable_ndarrays(mod_obj)
             m_mut_ids: set[int] = set()
             _collect_orig_mutable_ids(mod_obj, m_mut_ids)

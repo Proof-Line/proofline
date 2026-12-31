@@ -13,7 +13,7 @@ from proofline.experiments.measurement.samples import (
     hash_u8_chunks,
 )
 
-from .worker_inputs import (
+from proofline.experiments.measurement.operands import (
     _ordinary_dispatch,
     _ordinary_tensor,
     _owner,

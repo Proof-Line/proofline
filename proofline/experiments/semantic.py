@@ -143,6 +143,10 @@ def execute_pair(
 ) -> dict[str, Any]:
     """Normalize once, then run the same isolated measurement on both call forms."""
 
+    import torch
+
+    from proofline.experiments.measurement.inputs import _validate_supported_input_graph
+
     # Exact types avoid consulting a caller-defined __class__ while binding.
     def bind(model: Any, label: str) -> RuntimeCall:
         return (
@@ -155,7 +159,12 @@ def execute_pair(
     ref: RuntimeCall = bind(baseline, label_baseline)
     trial: RuntimeCall = bind(candidate, label_candidate)
     scope = nullcontext() if target is None else physical(target)
-    with scope as device:
+    # This must precede both optional capture and byte-range overlap checks.
+    # Outer inference mode can otherwise hide a forward AD tangent.
+    with torch.inference_mode(False), scope as device:
+        _validate_supported_input_graph(ref.inputs)
+        if trial.inputs is not ref.inputs:
+            _validate_supported_input_graph(trial.inputs)
         if device is not None:
             if device.count != 1:
                 raise ValueError("A paired benchmark predicts one device at a time")
@@ -195,6 +204,7 @@ def _project_live(
         return call
     import torch
 
+    from proofline.experiments.measurement.inputs import snapshot_sources
     from proofline.host.frontends import capture_input
 
     if not isinstance(call.model, torch.nn.Module):
@@ -205,6 +215,7 @@ def _project_live(
                 "prediction_error": "A live callable has no module trace",
             },
         )
+    snapshot_sources(call.model)
     try:
         subject: SemanticInput = capture_input(
             call.model, call.inputs, dtype=dtype, gpu=device.gpu, eval_mode=eval_mode

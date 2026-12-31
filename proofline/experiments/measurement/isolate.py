@@ -38,6 +38,7 @@ from proofline.experiments.measurement.inputs import (
     _check_no_cycles_and_collect_storage_dtypes,
     _clone_tensor_preserve_storage,
     _collect_storage_view_counts,
+    snapshot_sources,
 )
 from proofline.experiments.measurement.inspection import (
     _NN_INTERNAL_DICT_KEYS,
@@ -437,7 +438,7 @@ def _prepare_isolated_target(
         if _has_custom_copy_protocol(obj):
             return None, "UNISOLATED_REFUSED_MUTATION"
         if _has_overlapping_distinct_storages(
-            _collect_all_reachable_tensors(obj),
+            snapshot_sources(obj),
             ndarrays_a=_collect_all_reachable_ndarrays(obj),
         ):
             return None, "UNISOLATED_CLONE_TOPOLOGY_BROKEN"
