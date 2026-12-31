@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal
 
 from proofline._native import discovery, projection_study
 from proofline._utils import strict_bool, strict_int as _strict_int
@@ -18,6 +18,8 @@ from proofline.hardware.arch_specs import get_arch_capability
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.hardware.formats import NumericFormat, format_spec
 from proofline.host.ir import BoundTarget
+
+Dispatch = Literal["graph", "eager"]
 
 
 def _parse_einsum_equation(equation: str) -> tuple[list[str], str, list[str]]:
@@ -96,13 +98,14 @@ def _analyze_projection(
     verify_z3: bool | None,
     *,
     joint: bool,
+    dispatch: Dispatch = "graph",
     operand_bytes: Sequence[float] = (),
 ) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
     """Resolve the target once and render the complete native study; Z3 is independent."""
     with study_target(gpu) as device:
         return _evaluate_projection(
             equation, dim_sizes, device, dtype, atomic_dims, verify_z3,
-            joint=joint, operand_bytes=operand_bytes,
+            joint=joint, dispatch=dispatch, operand_bytes=operand_bytes,
         )
 
 
@@ -115,6 +118,7 @@ def _evaluate_projection(
     verify_z3: bool | None,
     *,
     joint: bool,
+    dispatch: Dispatch,
     operand_bytes: Sequence[float],
 ) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
     policy: Mapping[str, Any] = ALGEBRA["hbl"]
@@ -152,7 +156,8 @@ def _evaluate_projection(
         max(dev.sram_bytes, smem),
     )
     f_eff: float = float(dev.peak_flops(dk))
-    machine: discovery.Machine = discovery.Machine(b_elem, f_eff, dev.BW, dev.tau_graph)
+    dispatch_seconds = dev.eager_tau if dispatch == "eager" else dev.tau_graph
+    machine: discovery.Machine = discovery.Machine(b_elem, f_eff, dev.BW, dispatch_seconds)
     study: projection_study.Study
     certificates: list[projection_study.Certificate]
     study, certificates = projection_study.analyze(
@@ -443,12 +448,15 @@ def solve_einsum_and_hbl_io(
     verify_z3: bool | None = None,
     operand_bytes: Sequence[float] = (),
     emit_code: bool = False,
+    dispatch: Dispatch = "graph",
 ) -> dict[str, Any]:
     """Jointly optimize generalized Einsum contraction tree & prove multi-level HBL I/O lower bounds.
 
     operand_bytes supplies one physical width per prepared input. Intermediate
     results use the activation width; an empty sequence uses uniform storage.
     Set emit_code to lower the selected tree without another search.
+    Use dispatch="eager" for ordinary calls instead of graph replay. The
+    launch cost participates in tree selection, not just the final report.
 
     Compares:
       1. Naive left-to-right pairwise contraction.
@@ -457,8 +465,11 @@ def solve_einsum_and_hbl_io(
       4. Single-kernel fused HBL/Shearer lower bound (zero intermediate HBM materialization).
     """
     emit_code = strict_bool(emit_code, "emit_code")
+    if dispatch not in ("graph", "eager"):
+        raise ValueError("dispatch must be 'graph' or 'eager'")
     hbl, lhs_ops, plans = _analyze_projection(
-        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=True, operand_bytes=operand_bytes
+        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3,
+        joint=True, dispatch=dispatch, operand_bytes=operand_bytes,
     )
     assert plans is not None
     lr: dict[str, Any]
@@ -475,6 +486,7 @@ def solve_einsum_and_hbl_io(
         "kind": "einsum_contraction_and_hbl",
         "constraint_revision": hbl["constraint_revision"],
         "equation": equation,
+        "dispatch": dispatch,
         "device": hbl["device"],
         "dtype": hbl["dtype"],
         "dim_sizes": hbl["dim_sizes"],

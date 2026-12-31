@@ -1,0 +1,166 @@
+"""Bind complete contraction implementations before native portfolio selection."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from typing import Any
+
+from proofline.compiler.forge.einsum import (
+    BASELINE_ENTRY,
+    MATRIX_DTYPES,
+    MATRIX_ENTRY,
+    MATRIX_STAGES,
+    MATRIX_WARPS,
+    TREE_ENTRY,
+)
+from proofline.compiler.tuning.search import _config_signature, _safe_stability_dtype
+from proofline.compiler.tuning.semantic import TuningQuery
+from proofline.discovery.contractions import solve_einsum_and_hbl_io
+from proofline.discovery.stability import check_algebraic_stability
+from proofline.hardware.devices import dtype_bytes
+
+Record = dict[str, Any]
+
+
+def _matrix_exclusions(query: TuningQuery, scope: str) -> list[str]:
+    reasons: list[str] = []
+    if scope != "full_contraction":
+        reasons.append(f"INCOMPLETE_CONTRACTION({scope})")
+    device = query.target.gpu
+    if device.vendor not in ("nvidia", "amd"):
+        reasons.append("REQUIRES_GPU")
+    elif query.target.constraints.limits.warp_size <= 0:
+        reasons.append("UNKNOWN_WARP_SIZE")
+    if query.dtype not in MATRIX_DTYPES:
+        reasons.append("REQUIRES_FP16_OR_BF16")
+    elif query.dtype == "bf16" and not device.supports_bf16:
+        reasons.append("TARGET_LACKS_BF16")
+    return reasons
+
+
+def _offer(
+    plan: Record,
+    name: str,
+    strategy: str,
+    entry: str,
+    *,
+    tree: str,
+    config: Record,
+) -> Record:
+    path = plan[tree]
+    precision = _safe_stability_dtype(plan["dtype"])
+    rule = "direct" if entry == BASELINE_ENTRY else "matmul_reassoc"
+    return {
+        "candidate_id": name,
+        "strategy": strategy,
+        "backend": config["backend"],
+        "launch_mode": config["launch_mode"],
+        "cost_basis": {
+            "model": "contraction_roofline",
+            "dispatch": plan["dispatch"],
+            "tree": tree,
+            "steps": path["steps"],
+            "flops": path["total_flops"],
+            "hbm_bytes": path["total_hbm_bytes"],
+            "peak_intermediate_bytes": path["peak_intermediate_bytes"],
+        },
+        "predicted_wall_us": path["total_wall_us"],
+        # Library calls do not declare their internal CTA resources.
+        "smem_kb": 0.0,
+        "regs_per_thread": 0,
+        "resource_basis": "library_managed",
+        "stability": check_algebraic_stability(rule, precision),
+        "ast_valid": plan["ast_syntax_valid"],
+        "static_audit": {"ast_syntax_valid": plan["ast_syntax_valid"]},
+        "config": {**config, "strategy": strategy, "entry_point": entry},
+        "code": plan["code"],
+    }
+
+
+def contraction_offers(query: TuningQuery) -> tuple[Record, list[Record], list[Record]]:
+    """Return the priced study, full offers and excluded templates."""
+    spec = query.operation.dimensions
+    equation = str(spec.get("equation", "")).strip()
+    sizes = spec.get("dim_sizes")
+    if not equation or not isinstance(sizes, Mapping):
+        raise ValueError("einsum mode requires 'equation' and 'dim_sizes'")
+    plan = solve_einsum_and_hbl_io(
+        equation,
+        sizes,
+        query.target,
+        dtype=query.dtype,
+        atomic_dims=spec.get("atomic_dims", ()),
+        verify_z3=spec.get("verify_z3", False),
+        emit_code=True,
+        dispatch="eager",
+    )
+    eager = {"backend": "pytorch_eager", "launch_mode": "pytorch_eager"}
+    offers = [
+        _offer(
+            plan,
+            "einsum_left_to_right_baseline",
+            "naive_left_to_right",
+            BASELINE_ENTRY,
+            tree="left_to_right_baseline",
+            config=eager,
+        ),
+        _offer(
+            plan,
+            "einsum_optimal_tree_torch",
+            "hw_optimal_contraction_tree",
+            TREE_ENTRY,
+            tree="hardware_optimal_tree",
+            config=eager,
+        ),
+    ]
+    name = "einsum_fused_hbl_triton"
+    strategy = "fused_hbl_tiled_triton"
+    tiles = plan["hbl_triton_tiles"]
+    config = {
+        "strategy": strategy,
+        "backend": "triton",
+        "launch_mode": "eager_triton_python",
+        "num_warps": MATRIX_WARPS,
+        "num_stages": MATRIX_STAGES,
+        "fp32_accum": True,
+        **tiles,
+    }
+    scope = plan["matrix_kernel_scope"]
+    reasons = _matrix_exclusions(query, scope)
+    if reasons:
+        # Keep the advisory tiles, never a price or a trial for a different job.
+        template = {
+            "candidate_id": name,
+            "strategy": strategy,
+            "backend": config["backend"],
+            "launch_mode": config["launch_mode"],
+            "matrix_kernel_scope": scope,
+            "dominant_contraction": plan["dominant_contraction"],
+            "predicted_wall_us": None,
+            "prune_reasons": reasons,
+            "config": config,
+            "config_signature": _config_signature(config),
+            "code": None,
+        }
+        return plan, offers, [template]
+
+    matrix = _offer(
+        plan,
+        name,
+        strategy,
+        MATRIX_ENTRY,
+        tree="hardware_optimal_tree",
+        config=config,
+    )
+    # The full tree is a single launch here. Its roofline is a model, not
+    # compiler resource evidence or a claim to reach the fused HBL bound.
+    m, n, k = tiles["BLOCK_M"], tiles["BLOCK_N"], tiles["BLOCK_K"]
+    threads = MATRIX_WARPS * query.target.constraints.limits.warp_size
+    matrix.update(
+        matrix_kernel_scope=scope,
+        smem_kb=(m + n) * k * MATRIX_STAGES * dtype_bytes(query.dtype) / 1024,
+        regs_per_thread=math.ceil(m * n / threads),
+        resource_basis="input_stages_and_fp32_accumulators_only",
+    )
+    return plan, [*offers, matrix], []

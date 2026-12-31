@@ -829,6 +829,7 @@ class OperatorOptSession:
             "exported": True,
             **identity(self.state),
             "candidate_id": best_id,
+            "entry_point": (best_cand.get("config") or {}).get("entry_point"),
             "path": str(p),
             "measured_us": best_cand.get("measured_us"),
         }

@@ -160,6 +160,7 @@ _CONFIG_SIG_KEYS: tuple[str, ...] = (
     "strategy",
     "backend",
     "launch_mode",
+    "entry_point",
     "max_regs_per_thread",
     "max_workspace_bytes",
     *SCHEDULE_COORDINATES,

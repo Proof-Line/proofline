@@ -544,6 +544,23 @@ A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 
+For an einsum trial, load the generated module and call the function named
+by `trial["config"]["entry_point"]`. A single module can contain a baseline,
+a selected tree and a matrix step. The key covers the entry as well as the
+source; changing only the entry invalidates the key. The eager tree model
+charges the target's eager dispatch cost per step. `cost_basis` lists those
+steps and their predicted work and traffic. This is not a measurement of
+the internal PyTorch kernels.
+
+Only a complete supported matrix launch can be a Triton trial. It requires
+inference mode and rejects inputs that would select PyTorch instead.
+For `ijk,jr,kr->ir`, for example, automatic tuning compares the two complete
+trees. The HBL estimate for hypothetical fusion remains a research hint.
+See [contraction boundaries](discovery.md) and the
+[executable offer tests](../tests/compiler/test_einsum_offers.py).
+Fixed programs still receive parity and PTX diagnostics, but a launch or
+tile suggestion cannot create a child without a solver to regenerate it.
+
 For a bounded family study, include `max_workspace_bytes` in the operator
 specification. The allowance follows the session through discovery,
 feedback, merges and retries. A child trial can tighten that allowance.

@@ -10,6 +10,8 @@ from typing import Any
 BASELINE_ENTRY = "run_left_to_right_einsum"
 TREE_ENTRY = "run_optimal_einsum"
 MATRIX_ENTRY = "run_hbl_matrix"
+MATRIX_WARPS = 4
+MATRIX_STAGES = 1
 MATRIX_DTYPES = {"fp16": "float16", "bf16": "bfloat16"}
 
 
@@ -158,6 +160,7 @@ def _launch_matrix(a, b):
         proofline_hbl_einsum_kernel[grid](
             a, b, c, M, N, K, *a.stride(), *b.stride(), *c.stride(),
             BLOCK_M={tiles["BLOCK_M"]}, BLOCK_N={tiles["BLOCK_N"]}, BLOCK_K={tiles["BLOCK_K"]},
+            num_warps={MATRIX_WARPS}, num_stages={MATRIX_STAGES},
         )
     return c
 """

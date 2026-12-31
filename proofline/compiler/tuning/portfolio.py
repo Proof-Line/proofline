@@ -41,7 +41,6 @@ from proofline.discovery.alg_discover import (
     check_algebraic_stability,
     discover_egraph_from_expr,
     discover_egraph_rewrites,
-    synthesize_einsum_kernel,
 )
 from proofline.hardware.arch_specs import (
     ArchCapability,
@@ -49,7 +48,7 @@ from proofline.hardware.arch_specs import (
     get_arch_capability,
 )
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, dtype_bytes
+from proofline.hardware.devices import GPU
 from proofline.host.operators import Operator, family_operator
 
 if TYPE_CHECKING:
@@ -597,69 +596,14 @@ def _portfolio(
         discovery = {"stage": "family_schedule_and_launch", "launch_plan": lp, "best_schedule": bs}
 
     elif mode == "einsum":
-        eq = str(spec_clean.get("equation", "")).strip()
-        dim_sizes = spec_clean.get("dim_sizes")
-        if not eq or not isinstance(dim_sizes, Mapping):
-            raise ValueError("einsum mode requires 'equation' and 'dim_sizes'")
-        atoms = spec_clean.get("atomic_dims", ())
-        syn = synthesize_einsum_kernel(eq, dim_sizes, query.target, dtype=dtype, atomic_dims=atoms, verify_z3=bool(spec_clean.get("verify_z3", False)))
-        discovery = syn
-        hbl = syn["hbl_multilevel_bound"]
-        hbl_hint = syn["forge_tile_hint"]
-        lr_us = float(syn["left_to_right_baseline"]["total_wall_us"])
-        hw_us = float(syn["hardware_optimal_tree"]["total_wall_us"])
-        fused_us = float(hbl["fused_roofline_floor_us"])
-        baseline_wall_us = lr_us
-        model_floor_us = min(hw_us, fused_us)
-        tiles = syn["hbl_triton_tiles"]
+        from proofline.compiler.tuning.einsum import contraction_offers
 
-        candidates_raw.append(
-            {
-                "candidate_id": "einsum_left_to_right_baseline",
-                "strategy": "naive_left_to_right",
-                "backend": "pytorch_eager",
-                "launch_mode": "eager_triton_python",
-                "predicted_wall_us": round(lr_us, 4),
-                "smem_kb": 0.0,
-                "regs_per_thread": 32,
-                "stability": check_algebraic_stability("direct", stab_dtype),
-                "ast_valid": True,
-                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                "config": {"strategy": "naive_left_to_right", "backend": "pytorch_eager", "launch_mode": "eager_triton_python"},
-                "code": None,
-            }
-        )
-        candidates_raw.append(
-            {
-                "candidate_id": "einsum_optimal_tree_torch",
-                "strategy": "hw_optimal_contraction_tree",
-                "backend": "pytorch_cuda_graph",
-                "launch_mode": "cuda_graph_capture",
-                "predicted_wall_us": round(hw_us, 4),
-                "smem_kb": 16.0,
-                "regs_per_thread": 64,
-                "stability": check_algebraic_stability("matmul_reassoc", stab_dtype),
-                "ast_valid": bool(syn["ast_syntax_valid"]),
-                "static_audit": {"ast_syntax_valid": bool(syn["ast_syntax_valid"]), "smem_within_cta_cap": True},
-                "config": {"strategy": "hw_optimal_contraction_tree", "backend": "pytorch_cuda_graph", "launch_mode": "cuda_graph_capture", **tiles},
-                "code": syn["code"],
-            }
-        )
-        candidates_raw.append(
-            {
-                "candidate_id": "einsum_fused_hbl_triton",
-                "strategy": "fused_hbl_tiled_triton",
-                "backend": "triton",
-                "launch_mode": "cuda_graph_capture",
-                "predicted_wall_us": round(fused_us, 4),
-                "smem_kb": round(float(tiles["BLOCK_M"] * tiles["BLOCK_K"] + tiles["BLOCK_K"] * tiles["BLOCK_N"]) * dtype_bytes(dtype) / 1024.0, 2),
-                "regs_per_thread": 96,
-                "stability": check_algebraic_stability("matmul_reassoc", stab_dtype),
-                "ast_valid": bool(syn["ast_syntax_valid"]),
-                "static_audit": {"ast_syntax_valid": bool(syn["ast_syntax_valid"]), "smem_within_cta_cap": True},
-                "config": {"strategy": "fused_hbl_tiled_triton", "backend": "triton", "launch_mode": "cuda_graph_capture", "num_warps": 4, "num_stages": 3, "swizzle_xor": True, "fp32_accum": True, **tiles},
-                "code": syn["code"],
-            }
+        discovery, candidates_raw, templates = contraction_offers(query)
+        hbl_hint = discovery["forge_tile_hint"]
+        baseline_wall_us = discovery["left_to_right_baseline"]["total_wall_us"]
+        model_floor_us = min(
+            discovery["hardware_optimal_tree"]["total_wall_us"],
+            discovery["hbl_multilevel_bound"]["fused_roofline_floor_us"],
         )
 
     elif mode == "egraph":

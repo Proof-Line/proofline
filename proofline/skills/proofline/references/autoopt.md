@@ -16,6 +16,9 @@ Treat `calibrated_pred_us` as a ranking estimate. Running `measure.py`
 alone prints harness metadata. On the target, bind each candidate's
 implementation and matching reference, then call
 `measure.benchmark_candidate(ref_fn, cand_fn, inputs, trial_key=trial["trial_key"])`.
+For einsum, use `trial["config"]["entry_point"]` in the generated module.
+Run matrix trials under `torch.inference_mode()` on the planned target.
+Do not substitute the fallback launcher or a partial contraction.
 Save the returned records as a JSON array in `results.json`.
 
 ```bash
