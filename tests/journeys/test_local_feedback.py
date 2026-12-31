@@ -266,6 +266,76 @@ def test_no_gain_keeps_identity_and_another_regime_gets_no_fit(
     assert all(row["latency_us"] == row["raw_us"] for row in result["rows"])
 
 
+def test_feedback_changes_the_next_trial_without_repricing_the_target(
+    tmp_path, controlled_clock, monkeypatch
+):
+    from proofline.hardware import measure_machine
+
+    def rates(device, *, n):
+        return {"backend": "cpu", "F_fp32": 1e12, "BW": 2e9, "tau_eager": 5e-6}
+
+    monkeypatch.setattr(measure_machine, "measure", rates)
+    run = _run(tmp_path)
+    a, b = run.ids
+    run.profile_cpu(gemm_n=128)
+    sibling = run.transform(a, joins=[(2, 1, "nk"), (3, 0)]).revision
+    outer = run.transform(a, joins=[(0, 2), (3, 1)]).revision
+    original = run.compare()
+    context = controlled_clock(run, a, [30] * 9)
+    controlled_clock(run, b, [32] * 9)
+    controlled_clock(run, outer, [45] * 9, seed=42)
+
+    # By raw price the sibling looks best: 10 us vs ~26 us. On this
+    # context its dispatch model now predicts 31 us. The other seed is
+    # neither a training point nor a reason to skip the unseen regime.
+    assert run.propose()["proposed"][0]["candidate_id"] == sibling
+    feedback = run.learn(context_revision=context)
+    plan = run.propose(context_revision=context)
+    assert plan["comparison_id"] == feedback["decision_id"]
+    assert plan["basis"] == "cpu_prediction"
+    assert plan["trial"] == {"seed": 27, "warmup": 0, "iters": 9}
+    assert plan["proposed"][0]["candidate_id"] == outer
+    assert plan["excluded"][sibling] == ["batch_full"]
+    assert run.trials_used == 4
+    with pytest.raises(ValueError, match="local CPU"):
+        run.propose(quotes={}, context_revision=context)
+    controlled_clock(run, outer, [24] * 9)
+    assert (
+        run.propose(context_revision=context)["proposed"][0]["candidate_id"] == sibling
+    )
+    assert run.compare() == original
+
+
+def test_local_trial_selection_rechecks_the_profile_and_timing_window(
+    tmp_path, controlled_clock, monkeypatch
+):
+    from proofline.experiments import contractions
+
+    run = _run(tmp_path)
+    original = run.profile_cpu(gemm_n=128)
+    a, _ = run.ids
+    check = run.verify(a).evidence[-1].context_revision
+    with pytest.raises(ValueError, match="timing window"):
+        run.propose(context_revision=check)
+    context = controlled_clock(run, a, [15] * 9)
+    assert run.propose(context_revision=context)["proposed"]
+    env = original["environment"]
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            contractions,
+            "cpu_environment",
+            lambda: {**env, "threads": env["threads"] + 1},
+        )
+        with pytest.raises(ValueError, match="environment"):
+            run.propose(context_revision=context)
+    old = run.learn(context_revision=context)
+    run.profile_cpu(gemm_n=256)
+    assert run.learn(context_revision=context) == old
+    with pytest.raises(ValueError, match="active profile"):
+        run.propose(context_revision=context)
+    assert run.trials_used == 4
+
+
 def test_a_counterexample_cannot_be_a_training_point(tmp_path, controlled_clock):
     run = _run(tmp_path, atol=0)
     run.profile_cpu(gemm_n=128)

@@ -132,6 +132,7 @@ class OptimizationResearch:
         self,
         limit: int = 1,
         *,
+        context_revision: str | None = None,
         quotes: Mapping[str, TrialQuote] | None = None,
         reserve: bool = False,
     ) -> dict[str, Any]:
@@ -144,9 +145,23 @@ class OptimizationResearch:
         strict_bool(reserve, "reserve")
         if reserve and quotes is None:
             raise ValueError("Only quoted target experiments can be reserved")
+        if context_revision is None:
+            comparison = self.compare()
+        else:
+            from proofline.experiments.contractions import require_cpu_environment
+
+            if quotes is not None:
+                raise ValueError("CPU predictions apply only to local CPU experiments")
+            comparison = self.learn(context_revision=context_revision)
+            if not comparison["trial"]["iters"]:
+                raise ValueError("Select a context with a timing window")
+            profile = self._profiles[comparison["profile_id"]]
+            if profile is not self._active_profile:
+                raise ValueError("The timing context needs the active profile")
+            require_cpu_environment(profile)
         report, remaining = plan_experiments(
             self._offers,
-            self.compare(),
+            comparison,
             self._remaining,
             limit,
             quotes=quotes,

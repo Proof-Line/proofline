@@ -75,6 +75,13 @@ def probe_cpu(gemm_n: int) -> FrozenFacts:
     return FrozenFacts({"profile_id": revision("cpu-profile", facts), **facts})
 
 
+def require_cpu_environment(profile: FrozenFacts) -> None:
+    """Do not queue historical measurements as experiments in a changed runtime."""
+    with _cpu_scope():
+        if cpu_environment() != profile.to_dict()["environment"]:
+            raise ValueError("CPU environment differs from the profiled context")
+
+
 def run_tree(
     module: ModuleType,
     candidate: OptimizationCandidate,

@@ -353,6 +353,23 @@ Neither leave-one-out improvement nor a forecast establishes a speedup.
 The original target model, CPU probe and timing evidence remain available
 independently.
 
+Use that same context to choose the next local experiment:
+
+```python
+next_trial = run.propose(context_revision=context)
+if next_trial["proposed"]:
+    key = next_trial["proposed"][0]["candidate_id"]
+    result = run.execute(key, **next_trial["trial"])
+    assert result.evidence[-1].context_revision == context
+```
+
+Here the shortlist is screened and ordered by local predictions. Only
+timings in this exact context remove entries from the queue. The plan
+carries the seed and window; check the returned context before comparing.
+An old profile can still explain the old data but cannot schedule new
+trials after a different probe or environment takes effect. CPU forecasts
+are never used to reserve a target job.
+
 ### Choose a next experiment under a budget
 
 ```python

@@ -56,15 +56,18 @@ def plan_experiments(
             if gpu and not quote.gpu_seconds:
                 raise ValueError("A target GPU trial requires a positive GPU time cap")
 
-    tested = (
-        {
+    if not local:
+        tested = reserved
+    elif comparison["context_revision"] is not None:
+        tested = {
+            row["candidate_id"] for row in comparison["rows"] if row.get("timing_ids")
+        }
+    else:
+        tested = {
             key
             for key, candidate in offers.items()
             if any(e.kind == "measured_cpu" for e in candidate.evidence)
         }
-        if local
-        else reserved
-    )
     covered = {question for key in tested for question in _questions(offers[key])}
     excluded = {
         row["candidate_id"]: row["exclusions"]
@@ -89,6 +92,9 @@ def plan_experiments(
     proposed, rejected, remaining = allocate(pool, allowance, limit)
     report = {
         "comparison_id": comparison["decision_id"],
+        "basis": comparison["basis"],
+        "context_revision": comparison["context_revision"],
+        "trial": comparison["trial"],
         "domain": "local_cpu" if local else "quoted_target",
         "proposed": proposed,
         "excluded": {**excluded, **rejected},
