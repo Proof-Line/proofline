@@ -557,6 +557,13 @@ and `schedule_hint` for scheduling advice. Unknown observation fields are
 errors, not silently discarded metadata. Supply one interval representation:
 `measured_ci95_us` or `ci_half_width_us`.
 
+When present, paired reports are replayed by the same validator that
+checks raw benchmark samples, and locator summaries are compared to their
+output witnesses. Partial failure hints still inform refinement. An
+unchecked or contradictory comparison or a PTX audit that did not clear
+the artifact cannot contribute to the winning time, fit or dispatch table.
+These checks establish internal consistency, not who made a measurement.
+
 For an einsum trial, load the generated module and call the function named
 by `trial["config"]["entry_point"]`. A single module can contain a baseline,
 a selected tree and a matrix step. The key covers the entry as well as the

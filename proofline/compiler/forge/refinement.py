@@ -81,7 +81,6 @@ def _capture(
         vr_sum: Mapping[str, Any] = _evidence_section(vr, "summary")
         n_high: int = int(vr_sum.get("n_high", vr.get("error_count", 0)) or 0)
         n_med: int = int(vr_sum.get("n_medium", vr.get("warning_count", 0)) or 0)
-        vr_status: str = str(vr.get("status", "")).lower()
         evidence_summary["ptx_verify"] = {
             "status": vr.get("status"),
             "n_high": n_high,
@@ -92,18 +91,15 @@ def _capture(
             for f in vr.get("findings", ())
             if str(f.get("severity", "")).lower() in ("high", "error", "critical")
         ]
-        facts.verifier_failed = vr_status == "fail"
+        facts.verifier_failed = vr.get("ok") is not True or vr.get("budget_exhausted") is True
         facts.ptx_errors = len(findings)
     # Correctness / Parity gate (`bench_report` from `bench.py` or `error_report` from `locate_operator_error`)
     if isinstance(bench_report, Mapping):
+        from proofline.experiments.measurement.validation import validate_bench_report
+
         verdict_b: str = str(bench_report.get("verdict", "")).upper()
-        parity_blk: Mapping[str, Any] = _evidence_section(bench_report, "parity")
-        if (
-            verdict_b == "PARITY_FAILED"
-            or bench_report.get("parity_passed") is False
-            or parity_blk.get("passed") is False
-        ):
-            facts.benchmark_failed = True
+        valid, _, reason = validate_bench_report(dict(bench_report))
+        facts.benchmark_failed = not valid or bench_report.get("parity_passed") is not True
         if measured_us is None:
             cand_blk: Mapping[str, Any] = _evidence_section(
                 bench_report, "candidate_us"
@@ -119,28 +115,22 @@ def _capture(
         sp_med: Any = paired_blk.get(
             "speedup_median_x", bench_report.get("speedup_median_x")
         )
-        evidence_summary["bench"] = {"verdict": verdict_b, "speedup_x": sp_med}
+        evidence_summary["bench"] = {
+            "verdict": verdict_b, "speedup_x": sp_med, "replay": reason,
+        }
 
     if isinstance(error_report, Mapping):
+        from proofline.experiments.errors.replay import PASS_CAUSES, consistent_pass
+
         err_sum: Mapping[str, Any] = _evidence_section(error_report, "summary")
-        err_passed: Any = error_report.get("passed")
         rc: str = str(
             err_sum.get("primary_root_cause")
             or error_report.get("root_cause")
             or error_report.get("root_cause_classification")
             or ""
         ).upper()
-        pass_causes: tuple[str, ...] = (
-            "NONE_PASSED",
-            "WITHIN_TOLERANCE",
-            "NONE",
-            "PASS",
-            "MATCH",
-        )
-        if err_passed is not True and (
-            err_passed is False or (rc and rc not in pass_causes)
-        ):
-            eff_rc = rc if (rc and rc not in pass_causes) else "UNKNOWN"
+        if not consistent_pass(error_report):
+            eff_rc = rc if (rc and rc not in PASS_CAUSES) else "UNKNOWN"
             facts.benchmark_failed = True
             facts.diagnosed_error = True
             facts.nondeterministic = "RACE" in eff_rc or "NONDETERMINISM" in eff_rc
@@ -281,7 +271,7 @@ def _render_steps(
             )
         elif step.action == Action.PARSE:
             blockers.append(
-                "PTX verification reported status=fail (parse error or unverified kernel)."
+                f"PTX verification did not clear the supplied artifact (status={capture.summary['ptx_verify']['status']})."
             )
             mutations.append(
                 {
