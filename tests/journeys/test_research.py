@@ -363,6 +363,77 @@ def test_execution_consumes_trials_not_global_rng() -> None:
     assert run.inspect(key) == changed
 
 
+def test_explanation_has_scoped_evidence_and_launch_sensitivity_not_source(tmp_path):
+    import json
+
+    run = (
+        pl.Engine("h100")
+        .study(_chain(tmp_path), region=1, semantics=pl.ObservationContract(atol=1e-4))
+        .research(via="einsum")
+    )
+    a, b = run.ids
+    first = run.explain(a)
+    assert first["assumptions"]["most_sensitive"] == ["dispatch"]
+    assert first["assumptions"]["extra_us_if_twice_as_slow"] == {
+        "compute": 0,
+        "bandwidth": 0,
+        "dispatch": 20,
+    }
+    assert first["implementation"] == "unknown" and first["next"] == "verify"
+    assert (
+        first["algorithm"] == "algebraic_proof" and not first["deployment_authorized"]
+    )
+    proof = run.evidence(first["evidence"]["algorithm"])
+    assert proof.matches(run.inspect(a)) and not proof.matches(run.inspect(b))
+    assert proof.details.to_dict()["scope"] == "real_sum_product"
+    with pytest.raises(ValueError, match="Unknown evidence"):
+        run.evidence(a)
+    assert first == run.explain(a)
+    probe = run.profile_cpu(gemm_n=128)
+    run.verify(a, seed=27)
+    checked = run.explain(a)
+    assert checked["candidate_id"] == first["candidate_id"] == a
+    assert checked["explanation_id"] != first["explanation_id"]
+    assert checked["implementation"] == "sample" and checked["next"] == "execute"
+    result = run.execute(a, seed=27, warmup=1, iters=31)
+    local = run.explain(a, profile_id=probe["profile_id"])
+    assert local["basis"] == "cpu_estimate"
+    assert (
+        local["latency_us"]
+        == run.estimate(a, profile_id=probe["profile_id"])["latency_us"]
+    )
+    assert local["evidence"]["timing"] == result.evidence[-1].revision
+    assert run.evidence(local["evidence"]["timing"]) == result.evidence[-1]
+    assert local["context_revision"] == result.evidence[-1].context_revision
+    assert local["next"] == "learn"
+    assert not any(
+        field in json.dumps(local) for field in ("torch.einsum", "samples_us", "sha256")
+    )
+    assert run.trials_used == 3
+
+
+@pytest.mark.parametrize(
+    ("m", "k", "binding"), [(2048, 2048, "compute"), (4096, 1, "bandwidth")]
+)
+def test_sensitivity_uses_the_actual_demand(m, k, binding):
+    subject = _model().bind(inputs=[f"x={m},{k}:fp32", f"weight={k},{m}:fp32"])
+    run = pl.Engine("h100", "fp32").study(subject, region=0).research(via="einsum")
+    report = run.explain(run.ids[0])
+    assert report["assumptions"]["most_sensitive"] == [binding]
+    stress = report["assumptions"]["extra_us_if_twice_as_slow"]
+    assert stress[binding] == pytest.approx(report["latency_us"], abs=0.00005)
+    assert not run.trials_used
+
+
+def test_no_contraction_sensitivity_for_partial_geometry():
+    run = pl.Engine("h100").study(_model(), region=0).research()
+    key = next(k for k in run.ids if run.estimate(k)["scope"] == "geometry_only")
+    report = run.explain(key)
+    assert report["assumptions"] is None and "geometry_only" in report["exclusions"]
+    assert report["implementation"] == "unknown"
+    assert not report["deployment_authorized"]
+
+
 def test_a_late_error_discards_the_whole_window(tmp_path: Path, monkeypatch) -> None:
     from proofline.host import research
 
@@ -398,6 +469,10 @@ def test_a_late_error_discards_the_whole_window(tmp_path: Path, monkeypatch) -> 
     assert torch.equal(state, torch.get_rng_state())
     witness = result.evidence[-1]
     assert witness.kind == "counterexample"
+    report = run.explain(key)
+    assert report["implementation"] == "counterexample"
+    assert report["next"] == "inspect_counterexample"
+    assert run.evidence(report["evidence"]["implementation"]) == witness
     details = witness.details.to_dict()
     assert details["last_comparison"]["passed"]
     assert details["calls_checked"] == 4

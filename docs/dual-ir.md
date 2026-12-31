@@ -319,6 +319,30 @@ profile. Changing the thread count, for example, leaves the trial
 unprofiled. A new probe starts another pricing context; previous records
 and target `estimate()` and `compare()` results stay intact.
 
+### Ask what to check first
+
+```python
+key = run.ids[0]
+card = run.explain(key)   # or add profile_id=probe["profile_id"] for the raw CPU model
+print(card["assumptions"], card["implementation"], card["next"])
+proof = run.evidence(card["evidence"]["algorithm"])
+print(proof.claim, proof.details.to_dict())
+```
+
+For a serial contraction the explanation halves throughput, halves
+bandwidth and doubles dispatch time, **one change at a time**. It reports
+the extra microseconds of modeled time with the tree held fixed. Exact
+ties are preserved. This checks sensitivity, not the probability that
+each assumption is wrong. An unsupported model returns no sensitivity
+rather than a guessed bottleneck.
+
+The card references evidence by ID instead of embedding code or raw
+samples. The algorithm check concerns the real sum identity. The
+implementation result concerns prepared CPU inputs; a counterexample
+takes precedence over a passing sample. Otherwise it shows the latest
+retained check for the requested profile, or any profile if unspecified.
+Use `inspect` for the full proposal and history.
+
 ### Use measurements to price the next tree
 
 ```python

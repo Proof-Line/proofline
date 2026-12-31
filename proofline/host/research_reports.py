@@ -91,6 +91,11 @@ def cpu_estimate(candidate: OptimizationCandidate, profile: FrozenFacts) -> Reco
         "basis": "cpu_estimate",
         "model": "eager_contraction_roofline",
         "demand_evidence_id": evidence.revision,
+        "rates": {
+            "flops_per_s": throughput,
+            "bytes_per_s": bandwidth,
+            "dispatch_s": launch,
+        },
         "steps": terms,
         **cost.assess(candidate.problem),
     }

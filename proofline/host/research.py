@@ -19,7 +19,11 @@ if TYPE_CHECKING:
 
     from proofline.host.study import OptimizationStudy, ProposalSource
     from proofline.host.workload import WorkloadAxes
-    from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
+    from proofline.optimization.candidate import (
+        FrozenFacts,
+        OptimizationCandidate,
+        ScopedEvidence,
+    )
 
 
 class OptimizationResearch:
@@ -56,6 +60,24 @@ class OptimizationResearch:
         if candidate_id not in self._offers:
             raise ValueError("Unknown candidate in this study")
         return self._offers[candidate_id]
+
+    def evidence(self, evidence_id: str) -> ScopedEvidence:
+        """Expand just one observation without returning generated source."""
+        for candidate in self._offers.values():
+            for item in candidate.evidence:
+                if item.revision == evidence_id:
+                    return item
+        raise ValueError("Unknown evidence in this study")
+
+    def explain(
+        self, candidate_id: str, *, profile_id: str | None = None
+    ) -> dict[str, Any]:
+        """Return one decision card and the most sensitive modeled assumptions."""
+        from proofline.host.research_explain import explain
+
+        candidate = self.inspect(candidate_id)
+        price = self.estimate(candidate_id, profile_id=profile_id)
+        return explain(candidate, self._machine, price, self._remaining.trials)
 
     def transform(
         self, candidate_id: str, *, joins: Sequence[Sequence[int | str]]
