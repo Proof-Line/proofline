@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+import random
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from typing import Any
 
 from proofline._utils import strict_float as _strict_float
@@ -15,7 +17,40 @@ from proofline.discovery.target import Target, study_target
 from proofline.hardware.devices import GPU
 
 
-def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...], bool]:
+@contextmanager
+def _isolated_rng() -> Iterator[None]:
+    import torch
+
+    state = random.getstate()
+    try:
+        with torch.random.fork_rng(devices=[]):
+            yield
+    finally:
+        random.setstate(state)
+
+
+def _pure_call(module: Any, args: tuple[Any, ...]) -> tuple[bool, Any]:
+    """A pure FX listing cannot account for a write that tracing missed."""
+    import torch
+
+    from proofline._tensor_snapshot import _CallState, _copy_operands
+    from proofline.compiler.fx_rewrites import _copy_state
+
+    with _isolated_rng(), torch.inference_mode(False), torch.no_grad():
+        private = _copy_state(module)
+        inputs = _copy_operands(args)
+        before = _CallState(private, inputs)
+        py, cpu = random.getstate(), torch.get_rng_state()
+        output = private(*inputs)
+        clean = (
+            py == random.getstate()
+            and torch.equal(cpu, torch.get_rng_state())
+            and before.unchanged()
+        )
+        return clean, output
+
+
+def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...], bool, Any]:
     """Capture on private FP32 CPU state; these discovery passes require a pure graph."""
     import torch
 
@@ -38,9 +73,12 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
     original = _cpu_state(model, raw, fp32=True).eval()
     graph = _trace_snapshot(original, inputs=args)
     pure = all(op.effect == Effect.PURE for op in capture_fx(graph).operations)
+    reference = None
+    if pure:
+        pure, reference = _pure_call(original, args)
     if pure:
         _propagate_shapes(graph, args)
-    return original, graph, args, pure
+    return original, graph, args, pure, reference
 
 
 def discover_fx_rewrites(
@@ -69,15 +107,13 @@ def discover_fx_rewrites(
          shared-input horizontal Linear fusion).
       5. Runs real CPU FP32 numerical parity witness comparing original vs rewritten `GraphModule`.
     """
-    import torch
-
     from proofline._tensor_snapshot import _copy_operands
     from proofline.compiler.fx_rewrites import _copy_state, optimize_fx_module
     from proofline.discovery.fx_passes import RewriteSession
     from proofline.graph.meter import analyze
     from proofline.graph.trace import require_complete_report
 
-    with study_target(gpu) as target, torch.random.fork_rng(devices=[]):
+    with study_target(gpu) as target, _isolated_rng():
         dev: GPU = target.gpu
         dk = _norm_dtype(dtype)
         verify_numeric = api_flag("verify_numeric", verify_numeric)
@@ -86,7 +122,7 @@ def discover_fx_rewrites(
         _strict_float(rtol, "rtol", min_val=0.0)
         _strict_float(atol, "atol", min_val=0.0)
 
-        orig_model, gm, ex_args, pure = _cpu_trace(model, example_input)
+        orig_model, gm, ex_args, pure, y_ref = _cpu_trace(model, example_input)
 
         def cost(module):
             inputs = _copy_operands(ex_args)
@@ -103,15 +139,15 @@ def discover_fx_rewrites(
             session.apply(policy["passes"])
             if len(ex_args) == 1 and policy["chain_canonical"]:
                 gm, canonical_stats = optimize_fx_module(gm, ex_args[0])
+            # The final program must also be pure, even when callers opt
+            # out of comparing values. Never probe the returned instance.
+            pure, y_opt = _pure_call(gm, ex_args)
         after_cost = cost(gm) if pure else before_cost
 
         parity: dict[str, Any] = {"checked": False}
         if pure and verify_numeric:
             from proofline.experiments.measurement.parity import _compare_output_trees
 
-            with torch.no_grad():
-                y_ref = _copy_state(orig_model)(*_copy_operands(ex_args))
-                y_opt = _copy_state(gm)(*_copy_operands(ex_args))
             witness = _compare_output_trees(
                 y_ref, y_opt, rtol=rtol, atol=atol, require_dtype_match=True
             )
@@ -200,13 +236,12 @@ def detect_recurrence_semiring_in_module(
         `layer_norm`, `rms_norm`, `clamp`, `exp`, `div`) -> certifies `associative=False`, pinpoints
         the exact blocking FX node(s), and routes honestly to `persistent_megakernel`.
     """
-    import torch
     from torch import fx, nn
 
-    with study_target(gpu) as target, torch.random.fork_rng(devices=[]):
+    with study_target(gpu) as target, _isolated_rng():
         dev: GPU = target.gpu
         dk = _norm_dtype(dtype)
-        _, gm, _, pure = _cpu_trace(model, example_input)
+        _, gm, _, pure, _ = _cpu_trace(model, example_input)
         if not pure:
             raise ValueError("Cannot classify a recurrence across FX effects or opaque operations")
         modules = dict(gm.named_modules())

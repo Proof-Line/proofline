@@ -136,6 +136,90 @@ def test_fx_discovery_never_freezes_a_buffer_update(verify: bool) -> None:
     assert not report["promoted"] and report["kept_original_reason"] == "fx_effect_barrier"
 
 
+@pytest.mark.parametrize("verify", [False, True])
+@pytest.mark.parametrize("effect", ["input", "version", "bytes", "layout", "buffer", "config", "python", "torch"])
+def test_discovery_checks_source_effects_outside_the_symbolic_path(effect: str, verify: bool) -> None:
+    import random
+
+    import torch
+    from torch import nn
+
+    from proofline import detect_recurrence_semiring_in_module
+
+    class Hidden(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(2, 2))
+            self.history = [{"step": 0}]
+
+        def forward(self, x):
+            y = x + self.count + self.history[0]["step"]
+            if torch.is_tensor(x):  # false for FX Proxy; first output is unchanged
+                if effect == "input":
+                    x.add_(1)
+                elif effect == "version":
+                    x.add_(0)
+                elif effect == "bytes":
+                    x.data.fill_(-0.)
+                elif effect == "layout":
+                    x.transpose_(0, 1)
+                elif effect == "buffer":
+                    self.count.add_(1)
+                elif effect == "config":
+                    self.history[0]["step"] += 1
+                elif effect == "python":
+                    random.random()
+                else:
+                    torch.rand(1)
+            return y
+
+    model = Hidden()
+    x = torch.zeros(2, 2)
+    py, rng = random.getstate(), torch.get_rng_state()
+    try:
+        kept, report = discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+        assert not report["promoted"] and report["kept_original_reason"] == "fx_effect_barrier"
+        assert report["numerical_parity"] == {"checked": False}
+        with pytest.raises(ValueError, match="effects"):
+            detect_recurrence_semiring_in_module(model, x, "h100")
+        assert random.getstate() == py and torch.equal(rng, torch.get_rng_state())
+        assert not x._version and not x.signbit().any() and x.stride() == (2, 1)
+        assert kept is not model and kept.count is not model.count
+        for i in range(3):
+            value = i if effect in ("buffer", "input", "config") else 0
+            assert kept(x).eq(value).all()
+        assert model.history == [{"step": 0}] and not model.count.any() and model.training
+    finally:
+        random.setstate(py)
+        torch.set_rng_state(rng)
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_discovery_checks_candidate_effects_after_the_last_pass(monkeypatch, verify: bool) -> None:
+    import torch
+    from torch import nn
+
+    from proofline.compiler import fx_rewrites
+
+    class Clean(nn.Module):
+        def forward(self, x):
+            return x.sin()
+
+    def broken_candidate(gm, sample):
+        # Emulate a final pass introducing an otherwise invisible write.
+        x = next(iter(gm.graph.nodes))
+        with gm.graph.inserting_after(x):
+            gm.graph.call_method("add_", (x, 0))
+        gm.recompile()
+        return gm, {}
+
+    monkeypatch.setattr(fx_rewrites, "optimize_fx_module", broken_candidate)
+    x = torch.ones(4, 8)
+    kept, report = discover_fx_rewrites(Clean(), x, "h100", verify_numeric=verify)
+    assert not report["promoted"] and report["kept_original_reason"] == "fx_effect_barrier"
+    assert torch.equal(kept(x), x.sin()) and x._version == 0
+
+
 def test_fx_discovery_probes_use_private_inputs_rng_and_structured_witnesses() -> None:
     import torch
     from torch import nn

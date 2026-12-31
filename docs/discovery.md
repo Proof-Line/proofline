@@ -350,7 +350,13 @@ algebraic passes require a pure FX region: they can bake weights into new
 modules and remove unused expressions. If the region reports writes,
 randomness, host observations or opaque calls, discovery keeps an untouched
 evaluation copy (`promoted=false`, `kept_original_reason=fx_effect_barrier`)
-and recurrence detection declines classification. This does not disable
+and recurrence detection declines classification. A pure-looking graph is
+not sufficient. On isolated CPU FP32 examples, the source must leave
+inputs, reachable module state and default Python and Torch RNGs unchanged.
+The final candidate must pass the same check. These checks run even with
+`verify_numeric=False`: a write can leave the first output identical.
+This is a check of the supplied example, not a guarantee for every path.
+This does not disable
 [effect-aware canonical rewrites](compiler.md) on such graphs. Unsupported
 state rebindings that would change the model during capture itself are
 rejected before these passes, with or without numeric verification. Numeric
