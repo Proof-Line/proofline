@@ -129,9 +129,22 @@ def _render_gemm_triton(
     ]
 
     # The output owner runs the whole ordered program. A Split-K partial
-    # only has a subset of K, so even a linear bias belongs after the sum.
+    # only has a subset of K, and full-row reductions (fp8_quant) span all N
+    # tiles, so both defer the reduction and subsequent ops to the assembled FP32 output.
     operations: list[str] = [str(op).strip().lower() for op in epilogue]
+    if split > 1:
+        kernel_ops: list[str] = []
+        host_ops: list[str] = list(operations)
+    elif "fp8_quant" in operations:
+        cut: int = operations.index("fp8_quant")
+        kernel_ops = operations[:cut]
+        host_ops = operations[cut:]
+    else:
+        kernel_ops = list(operations)
+        host_ops = []
+
     has_bias: bool = "bias" in operations
+    bias_in_kernel: bool = "bias" in kernel_ops
     shared_bias: str = " and bias.ndim == 1" if has_bias else ""
     bias_parameter: str = ", bias: torch.Tensor" if has_bias else ""
     bias_setup: str = ""
@@ -147,7 +160,7 @@ def _render_gemm_triton(
             "        bias = bias.squeeze(-2)\n"
             "    bias = bias.expand(*batch_shape, N).reshape(batch, N)\n"
         )
-        if split == 1:
+        if bias_in_kernel:
             bias_signature = "    bias_ptr, stride_bias_b, stride_bias_n,\n"
             bias_args = "bias, bias.stride(0), bias.stride(1), "
             ep_lines.extend(
@@ -167,12 +180,7 @@ def _render_gemm_triton(
         if fast_math_sfu
         else "0.5 * acc * (1.0 + tl.extra.cuda.libdevice.tanh(0.7978845608028654 * (acc + 0.044715 * acc * acc * acc)))"
     )
-    scale: str = (
-        "tl.extra.cuda.libdevice.fast_dividef(448.0, row_amax)"
-        if fast_math_sfu
-        else "(448.0 / row_amax)"
-    )
-    lowering: dict[str, tuple[str, str]] = {
+    lowering: dict[str, tuple[str | None, str]] = {
         "bias": ("acc = acc + bias[None, :]", "c = c + bias[:, None, :].float()"),
         "silu": (f"acc = acc * {sigmoid}", "c = torch.nn.functional.silu(c)"),
         "relu": ("acc = tl.maximum(acc, 0.0)", "c = torch.relu(c)"),
@@ -182,10 +190,7 @@ def _render_gemm_triton(
         ),
         "sigmoid": (f"acc = {sigmoid}", "c = torch.sigmoid(c)"),
         "fp8_quant": (
-            (
-                "row_amax = tl.maximum(tl.max(tl.where(offs_n[None, :] < N, tl.abs(acc), 0.0), axis=1, keep_dims=True), 1e-12)\n"
-                f"    acc = tl.clamp(acc * {scale}, -448.0, 448.0)"
-            ),
+            None,
             "c = (c * (448.0 / c.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12))).clamp(-448.0, 448.0)",
         ),
     }
@@ -206,7 +211,6 @@ def _render_gemm_triton(
         if swizzle_xor
         else "linear_no_swizzle"
     )
-    vec_hint = " # LDG.E.128 16B-aligned contiguous inner-dim" if vec_128b else ""
     ws_tag = f" | warp_spec={arch}" if warp_spec else ""
     q_tag = f" | quant={quant_mode}" if quant_mode else ""
     sfu_tag = " | fast_math_sfu=True" if fast_math_sfu else ""
@@ -217,14 +221,14 @@ def _render_gemm_triton(
         if include_wrapper
         else ""
     )
-    steps: list[str] = []
-    if split > 1:
-        # One FP32 plane per round-robin K partition. All planes are
-        # overwritten on each trial; no atomics or reset hook is necessary.
-        steps.extend("    " + lowering[op][1] for op in operations)
+    for op in kernel_ops:
+        kernel_expr = lowering[op][0]
+        assert kernel_expr is not None, f"Epilogue op {op!r} cannot lower inside a single CTA"
+        ep_lines.append("    " + kernel_expr)
+    steps: list[str] = ["    " + lowering[op][1] for op in host_ops]
+    if split > 1 or host_ops:
         steps.append("    return c.to(a.dtype).reshape(output_shape)")
     else:
-        ep_lines.extend("    " + lowering[op][0] for op in operations)
         steps.append("    return c.reshape(output_shape)")
 
     # Persistent and ordinary grids assign the same linear work indices.
@@ -239,6 +243,32 @@ def _render_gemm_triton(
             f"    for tile_id in range(start_pid, num_tiles, {sm_count}):"
         )
     ep_code: str = ("\n".join(ep_lines) + "\n") if ep_lines else ""
+    group_setup: str = "    num_pid_in_group = GROUP_M * num_pid_n\n" if swizzle_xor else ""
+    if swizzle_xor:
+        tile_coords: str = (
+            "    group_id = pid // num_pid_in_group\n"
+            "    first_pid_m = group_id * GROUP_M\n"
+            "    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)\n"
+            "    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)\n"
+            "    pid_n = (pid % num_pid_in_group) // group_size_m\n"
+        )
+    else:
+        tile_coords = (
+            "    pid_m = pid // num_pid_n\n"
+            "    pid_n = pid % num_pid_n\n"
+        )
+    if vec_128b:
+        offs_code: str = (
+            "    offs_m = tl.max_contiguous(tl.multiple_of(pid_m * BLOCK_M + tl.arange(0, BLOCK_M), BLOCK_M), BLOCK_M)\n"
+            "    offs_n = tl.max_contiguous(tl.multiple_of(pid_n * BLOCK_N + tl.arange(0, BLOCK_N), BLOCK_N), BLOCK_N)\n"
+            "    offs_k = tl.max_contiguous(tl.multiple_of(pid_k * BLOCK_K + tl.arange(0, BLOCK_K), BLOCK_K), BLOCK_K)\n"
+        )
+    else:
+        offs_code = (
+            "    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)\n"
+            "    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n"
+            "    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)\n"
+        )
     body: str = (
         "    pid = tile_id // SPLIT_K\n"
         "    pid_k = tile_id % SPLIT_K\n"
@@ -247,14 +277,8 @@ def _render_gemm_triton(
         "        pid = pid % (num_pid_m * num_pid_n)\n"
         "    else:\n"
         "        pid_b = 0\n"
-        "    group_id = pid // num_pid_in_group\n"
-        "    first_pid_m = group_id * GROUP_M\n"
-        "    group_size_m = min(num_pid_m - first_pid_m, GROUP_M)\n"
-        "    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)\n"
-        "    pid_n = (pid % num_pid_in_group) // group_size_m\n"
-        f"    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M){vec_hint}\n"
-        "    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n"
-        "    offs_k = pid_k * BLOCK_K + tl.arange(0, BLOCK_K)\n"
+        f"{tile_coords}"
+        f"{offs_code}"
         "    a_ptrs = a_ptr + pid_b * stride_ab + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak\n"
         "    b_ptrs = b_ptr + pid_b * stride_bb + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn\n"
         f"    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype={acc_tl_dtype})\n"
@@ -282,9 +306,10 @@ def _render_gemm_triton(
         "    )\n"
     )
     if split > 1:
-        launch = _split_reduction(launch, split, workspace_limit_bytes, bool(operations))
+        launch = _split_reduction(launch, split, workspace_limit_bytes, bool(host_ops))
     else:
-        launch = "    c = torch.empty((batch, M, N), device=a.device, dtype=a.dtype)\n" + launch
+        c_dtype: str = "torch.float32" if host_ops else "a.dtype"
+        launch = f"    c = torch.empty((batch, M, N), device=a.device, dtype={c_dtype})\n" + launch
     return (
         f'"""Proofline Forge {grid_kind}GEMM scaffold ({m}x{n}x{k}, {dtype} | arch={arch} | split_k={split} | swizzle={swizzle_comment} | fp32_accum={fp32_accum}{ws_tag}{q_tag}{sfu_tag})."""\n'
         "import math\n"
@@ -305,7 +330,7 @@ def _render_gemm_triton(
         "):\n"
         "    num_pid_m = tl.cdiv(M, BLOCK_M)\n"
         "    num_pid_n = tl.cdiv(N, BLOCK_N)\n"
-        "    num_pid_in_group = GROUP_M * num_pid_n\n"
+        f"{group_setup}"
         f"{assign}\n"
         + (indent(body, "    ") if persistent else body)
         + f"\ndef launch_proofline_gemm(a: torch.Tensor, b: torch.Tensor{bias_parameter}) -> torch.Tensor:\n"

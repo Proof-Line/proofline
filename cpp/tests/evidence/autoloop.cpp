@@ -27,6 +27,10 @@ main() {
     const Judgment faster_clock =
         adjudicate(best, {true, false, true, true, 80., 35., 2.3, Interval{2.11, 2.5}});
     assert(faster_clock.speedup == 2.3 && faster_clock.verdict == Verdict::Promote);
+    // Conflicting or invalid speedup metrics must never promote even with CI > 1.
+    const Judgment conflicting =
+        adjudicate(original, {true, true, true, true, 100., 50., 2., Interval{2., 2.}, false});
+    assert(conflicting.trusted() && conflicting.verdict == Verdict::Retain);
     const Baseline baseline{100., Demand{50., 100., 8.}, Bottleneck::Memory};
     const Screening policy{2, 1.02, .98, true, true};
     const std::vector<Estimate> candidates{

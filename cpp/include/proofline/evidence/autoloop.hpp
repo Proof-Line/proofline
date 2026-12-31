@@ -31,6 +31,7 @@ struct Measurement {
     Metric candidate_us;
     Metric speedup;
     std::optional<Interval> interval;
+    bool speedup_valid{true};
 };
 
 enum class Verdict { Invalid, MissingParity, ParityFailure, Unchecked, Promote, Retain };

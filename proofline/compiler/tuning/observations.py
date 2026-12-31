@@ -59,6 +59,28 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
     return out
 
 
+def _ci_half_width(row: Mapping[str, Any], measured: float) -> float:
+    ci_raw: Any = row.get("ci_half_width_us")
+    if ci_raw is not None:
+        return strict_float(ci_raw, "ci_half_width_us", min_val=0.0)
+    ci95_raw: Any = row.get("measured_ci95_us")
+    if ci95_raw is None:
+        return 0.0
+    if (
+        not isinstance(ci95_raw, Sequence)
+        or isinstance(ci95_raw, (str, bytes))
+        or len(ci95_raw) != 2
+    ):
+        raise ValueError("measured_ci95_us must be a 2-element [lo, hi] sequence")
+    lo: float = strict_float(ci95_raw[0], "measured_ci95_us[0]", min_val=0.0)
+    hi: float = strict_float(ci95_raw[1], "measured_ci95_us[1]", min_val=0.0)
+    if lo > hi:
+        raise ValueError(
+            f"measured_ci95_us lower bound {lo} exceeds upper bound {hi}"
+        )
+    return max(0.5 * (hi - lo), hi - measured)
+
+
 @dataclass(frozen=True, slots=True)
 class Measurement:
     key: tuning.TrialKey
@@ -69,6 +91,7 @@ class Measurement:
     instance_us: dict[str, float]
     ci_half_width_us: float
     heldout_us: dict[str, float]
+    ref_median_us: float | None = None
 
     @classmethod
     def read(
@@ -87,11 +110,12 @@ class Measurement:
         diff: Any = row.get("max_abs_diff")
         if diff is not None:
             diff = strict_float(diff, "max_abs_diff", min_val=0.0)
-        ci_raw: Any = row.get("ci_half_width_us")
-        ci_half_width: float = (
-            strict_float(ci_raw, "ci_half_width_us", min_val=0.0)
-            if ci_raw is not None
-            else 0.0
+        ci_half_width: float = _ci_half_width(row, measured)
+        ref_raw: Any = row.get("ref_median_us")
+        ref_median: float | None = (
+            strict_float(ref_raw, "ref_median_us", min_val=0.0, exclusive_min=True)
+            if ref_raw is not None
+            else None
         )
         raw_inst: dict[str, float] = _parse_timing_map(
             row.get("instance_us"), "instance_us"
@@ -126,21 +150,37 @@ class Measurement:
             elif not isinstance(field, str):
                 raise ValueError(f"{name} must be a string")
             evidence[name] = field
-        return cls(key, measured, passed, diff, evidence, inst, ci_half_width, heldout)
+        return cls(
+            key,
+            measured,
+            passed,
+            diff,
+            evidence,
+            inst,
+            ci_half_width,
+            heldout,
+            ref_median,
+        )
 
     def identity(self) -> str:
-        if not self.instance_us and self.ci_half_width_us == 0.0 and not self.heldout_us:
+        if (
+            not self.instance_us
+            and self.ci_half_width_us == 0.0
+            and not self.heldout_us
+            and self.ref_median_us is None
+        ):
             return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
-        return _digest(
-            (
-                self.parity_passed,
-                self.max_abs_diff,
-                self.evidence,
-                sorted(self.instance_us.items()),
-                self.ci_half_width_us,
-                sorted(self.heldout_us.items()),
-            )
+        payload: tuple[Any, ...] = (
+            self.parity_passed,
+            self.max_abs_diff,
+            self.evidence,
+            sorted(self.instance_us.items()),
+            self.ci_half_width_us,
+            sorted(self.heldout_us.items()),
         )
+        if self.ref_median_us is not None:
+            payload = (*payload, self.ref_median_us)
+        return _digest(payload)
 
 
 class _Catalog:

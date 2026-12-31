@@ -15,7 +15,7 @@ import random
 import statistics
 import sys
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -224,11 +224,17 @@ def _timed(model: nn.Module, inputs: Call, device: torch.device) -> tuple[Any, f
 
 
 def _trial(
-    model: nn.Module, inputs: Call, args: argparse.Namespace
+    model: nn.Module,
+    inputs: Call,
+    args: argparse.Namespace,
+    *,
+    after_step: Callable[[], None] | None = None,
 ) -> tuple[Report, float]:
     call: Call = copy.deepcopy(inputs)
     _seed(args.seed)
     output, first = _timed(model, call, args.device)
+    if after_step is not None:
+        after_step()
     parameters: dict[str, nn.Parameter] = dict(
         model.named_parameters(remove_duplicate=False)
     )
@@ -310,8 +316,8 @@ def _variant_counts(stats: Report) -> dict[tuple[str, str, str], int]:
                     continue
                 parts: list[str] = path.split(":")
                 variant: str = (
-                    f"{parts[0]}:{parts[2]}"
-                    if len(parts) == 3 and parts[1] in {"admit", "hot"}
+                    ":".join((*parts[:-2], parts[-1]))
+                    if len(parts) >= 3 and parts[-2] in {"admit", "hot"}
                     else path
                 )
                 key: tuple[str, str, str] = (module_name, site_name, variant)
@@ -376,12 +382,15 @@ def _validate_variants(
             before_counts: dict[tuple[str, str, str], int] = _variant_counts(
                 _dispatch_stats(checkouts[1])
             )
-            proposed, _ = _trial(models[1], inputs, args)
-            after_counts: dict[tuple[str, str, str], int] = _variant_counts(
-                _dispatch_stats(checkouts[1])
-            )
+            step_counts: dict[tuple[str, str, str], int] = before_counts
+
+            def _capture_step() -> None:
+                nonlocal step_counts
+                step_counts = _variant_counts(_dispatch_stats(checkouts[1]))
+
+            proposed, _ = _trial(models[1], inputs, args, after_step=_capture_step)
         executed: set[tuple[str, str, str]] = _variant_delta(
-            before_counts, after_counts
+            before_counts, step_counts
         )
         missing: set[tuple[str, str, str]] = pending - executed
         if missing:
@@ -427,6 +436,9 @@ def _measure(
                 models[side].zero_grad(set_to_none=True)
                 initial: int = torch.cuda.memory_allocated(args.device)
                 torch.cuda.reset_peak_memory_stats(args.device)
+            round_before: dict[tuple[str, str, str], int] = (
+                _variant_counts(_dispatch_stats(checkouts[1])) if side == 1 else {}
+            )
             with checkouts[side].active():
                 output, elapsed = _timed(models[side], call, args.device)
             del output
@@ -439,8 +451,11 @@ def _measure(
             if index >= args.warmup:
                 samples[side].append(elapsed)
             if side == 1:
-                current: set[tuple[str, str, str]] = set(
-                    _variant_counts(_dispatch_stats(checkouts[1]))
+                round_after: dict[tuple[str, str, str], int] = _variant_counts(
+                    _dispatch_stats(checkouts[1])
+                )
+                current: set[tuple[str, str, str]] = _variant_delta(
+                    round_before, round_after
                 )
                 unvalidated: set[tuple[str, str, str]] = current - checked
                 if unvalidated:
@@ -607,13 +622,18 @@ def _replay(
             before_counts: dict[tuple[str, str, str], int] = _variant_counts(
                 _dispatch_stats(checkouts[1])
             )
-            proposed, first_b = _trial(models[1], call, args)
-            after_counts: dict[tuple[str, str, str], int] = _variant_counts(
-                _dispatch_stats(checkouts[1])
+            step_counts: dict[tuple[str, str, str], int] = before_counts
+
+            def _capture_initial_step() -> None:
+                nonlocal step_counts
+                step_counts = _variant_counts(_dispatch_stats(checkouts[1]))
+
+            proposed, first_b = _trial(
+                models[1], call, args, after_step=_capture_initial_step
             )
         result["max_abs_error"] = _compare(baseline, proposed, atol, rtol)
         validated_variants: set[tuple[str, str, str]] = _variant_delta(
-            before_counts, after_counts
+            before_counts, step_counts
         )
         result["backward_executed"] = training and any(
             isinstance(x, Tensor) and x.requires_grad

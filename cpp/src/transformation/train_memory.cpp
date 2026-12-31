@@ -18,8 +18,20 @@ constexpr std::string_view runtime =
     R"PY(from torch.utils.checkpoint import checkpoint as @P@rematerialize
 
 
+def @P@has_replay_hazard(owner):
+    return any(
+        any(buf is not None for buf in module._buffers.values())
+        or vars(module).get('inplace')
+        for module in owner.modules()
+    )
+
+
 def @P@can_replay(owner):
     if not owner.training or not @P@torch.is_grad_enabled():
+        return False
+    if (getattr(@P@torch._C, '_len_torch_dispatch_stack', lambda: 0)()
+            or getattr(@P@torch.overrides, '_is_torch_function_mode_enabled', lambda: False)()
+            or getattr(@P@torch.autograd.forward_ad, '_current_level', -1) >= 0):
         return False
     registry = @P@torch.nn.modules.module
     if (registry._global_forward_hooks or registry._global_forward_pre_hooks
@@ -31,7 +43,7 @@ def @P@can_replay(owner):
 )PY";
 
 constexpr std::string_view explicit_runtime = R"PY(def @P@checkpoint(owner, fn, *args):
-    if @P@can_replay(owner):
+    if @P@can_replay(owner) and not @P@has_replay_hazard(owner):
         return @P@rematerialize(fn, *args, use_reentrant=False, preserve_rng_state=True)
     return fn(*args)
 )PY";
@@ -45,10 +57,17 @@ constexpr std::string_view container_runtime = R"PY(def @P@apply(steps, x):
 
 
 def @P@run(owner, stages, x, spans):
-    if not owner.training or not all(
+    can_run = owner.training and all(
         len(layers) == depth and @P@can_replay(layers)
         and (mode == 'loop' or type(layers) is @P@torch.nn.Sequential)
         for layers, depth, mode, _, _, _ in stages
+    )
+    steps = tuple((layer, args, kwargs) for layers, _, _, _, args, kwargs in stages
+                  for layer in layers) if can_run else ()
+    if not can_run or any(
+        @P@has_replay_hazard(layer)
+        for start, stop in spans
+        for layer, _, _ in steps[start:stop]
     ):
         for layers, _, mode, keyword, args, kwargs in stages:
             if mode == 'loop':
@@ -58,8 +77,6 @@ def @P@run(owner, stages, x, spans):
                 invoke = layers.forward if mode == 'forward' else layers
                 x = invoke(input=x) if keyword else invoke(x)
         return x
-    steps = tuple((layer, args, kwargs) for layers, _, _, _, args, kwargs in stages
-                  for layer in layers)
     cursor = 0
     for start, stop in spans:
         x = @P@apply(steps[cursor:start], x)

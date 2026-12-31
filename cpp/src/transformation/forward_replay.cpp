@@ -183,7 +183,10 @@ def make_replay(call, capture, *, single=False):
 
     def entry(owner, /, *args, **kwargs):
         if (torch.jit.is_tracing() or registry._global_forward_hooks
-                or registry._global_forward_pre_hooks):
+                or registry._global_forward_pre_hooks
+                or getattr(torch._C, '_len_torch_dispatch_stack', lambda: 0)()
+                or getattr(torch.overrides, '_is_torch_function_mode_enabled', lambda: False)()
+                or getattr(torch.autograd.forward_ad, '_current_level', -1) >= 0):
             return call(owner, *args, **kwargs)
         if len(args) == 1 and not kwargs and type(args[0]) is torch.Tensor:
             x = args[0]

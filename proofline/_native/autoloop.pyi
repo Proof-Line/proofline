@@ -26,6 +26,7 @@ class Measurement:
         candidate_us: float | None,
         speedup: float | None,
         interval: tuple[float, float] | None,
+        speedup_valid: bool = ...,
     ) -> None: ...
 
 class Verdict(Enum):
