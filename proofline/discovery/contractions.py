@@ -9,6 +9,7 @@ from typing import Any, Literal
 from proofline._native import discovery, projection_study
 from proofline._utils import strict_bool, strict_int as _strict_int
 from proofline.config import effective_settings
+from proofline.discovery.contraction_proof import verify_contraction_tree
 from proofline.discovery.policies import ALGEBRA, api_flag, configured_atomic_dims
 from proofline.discovery.stability import (
     _norm_dtype,
@@ -476,6 +477,11 @@ def solve_einsum_and_hbl_io(
     flop_opt: dict[str, Any]
     hw_opt: dict[str, Any]
     lr, flop_opt, hw_opt = (_path_report(lhs_ops, path) for path in plans)
+
+    # A legal tree is a prerequisite for lowering. Its algebraic certificate
+    # is independent of the optional Z3 check of the HBL cost bound.
+    for tree in (lr, flop_opt, hw_opt):
+        tree["algebraic_certificate"] = verify_contraction_tree(equation, tree["steps"])
 
     lr_wall = max(float(lr["total_wall_us"]), 1e-9)
     hw_wall = max(float(hw_opt["total_wall_us"]), 1e-9)

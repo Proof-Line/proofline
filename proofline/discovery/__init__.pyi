@@ -42,6 +42,9 @@ from proofline.discovery.alg_discover import solve_hbl_io_bound as solve_hbl_io_
 from proofline.discovery.alg_discover import (
     synthesize_einsum_kernel as synthesize_einsum_kernel,
 )
+from proofline.discovery.contraction_proof import (
+    verify_contraction_tree as verify_contraction_tree,
+)
 from proofline.discovery.loop_ir import canonicalize_cse as canonicalize_cse
 from proofline.discovery.loop_ir import eval_loop_ir_cpu as eval_loop_ir_cpu
 from proofline.discovery.loop_ir import (

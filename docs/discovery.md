@@ -347,6 +347,15 @@ producer becomes an input boundary rather than a guessed algebraic rewrite.
 Live FX discovery and recurrence tracing keep their model factories;
 all discovery actions accept a saved physical target.
 
+Each reported tree includes an `algebraic_certificate` that can be
+rechecked with `verify_contraction_tree(equation, tree["steps"])`. For
+`ab,bc,bd->acd`, contracting the first two factors must retain `b`:
+summing it now would give the last factor an independent index. The
+checker consumes live factors by name, checks operand order, then permits
+summing only indices no remaining factor or output uses. This follows
+from distributivity over finite sums of reals. It does not verify the
+HBL price, floating-point reassociation or a generated implementation.
+
 A generated einsum module distinguishes full computations from individual steps:
 
 - `run_left_to_right_einsum(*operands)` and `run_optimal_einsum(*operands)`

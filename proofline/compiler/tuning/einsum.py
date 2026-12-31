@@ -56,6 +56,7 @@ def _offer(
         "strategy": strategy,
         "backend": config["backend"],
         "launch_mode": config["launch_mode"],
+        "algebraic_certificate": path["algebraic_certificate"],
         "cost_basis": {
             "model": "contraction_roofline",
             "dispatch": plan["dispatch"],

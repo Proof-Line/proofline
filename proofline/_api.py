@@ -35,6 +35,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "compiler.semantic": ("compile_ir", "optimize_ir"),
     "discovery.precision_ir": ("pareto_ir",),
     "discovery.semantic": ("discover_ir",),
+    "discovery.contraction_proof": ("verify_contraction_tree",),
     "evidence.semantic": ("analyze_gap",),
     "experiments.semantic": ("benchmark_ir", "locate_error_ir"),
     "sdk": ("Engine", "CapturedProgram", "capture"),
