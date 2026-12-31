@@ -121,6 +121,7 @@ class OperatorOptSession:
         batch_size: int = 1,
         prompt_len: int = 1,
         context_len: int | None = None,
+        max_workspace_bytes: int | None = None,
         target_efficiency: float | None = None,
         max_rounds: int | None = None,
         patience: int | None = None,
@@ -140,7 +141,10 @@ class OperatorOptSession:
         patience = options["patience"] if patience is None else patience
         input_bound = options["input_bound"] if input_bound is None else input_bound
         outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
-        with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
+        with tuning_query(
+            spec, gpu, dtype, region, family, batch_size, prompt_len, context_len,
+            max_workspace_bytes=max_workspace_bytes,
+        ) as query:
             plan: dict[str, Any] = _portfolio(
                 query, target_efficiency=target_efficiency, max_rel_error=max_rel_error,
                 min_sqnr_db=min_sqnr_db, input_bound=input_bound, outlier_ratio=outlier_ratio,

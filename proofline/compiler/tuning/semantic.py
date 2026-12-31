@@ -5,11 +5,11 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline.compiler.tuning.search import operator_target, project_spec
+from proofline.compiler.tuning.search import _workspace_ceiling, operator_target, project_spec
 from proofline.config import effective_settings
 from proofline.hardware.devices import GPU
 from proofline.host.ir import BoundTarget
@@ -94,11 +94,19 @@ def tuning_query(
     batch_size: int,
     prompt_len: int,
     context_len: int | None,
+    *,
+    max_workspace_bytes: int | None = None,
 ) -> Iterator[TuningQuery]:
     with operator_target(gpu) as target:
-        yield bind_operator(
+        query = bind_operator(
             spec, target, dtype, region, family, batch_size, prompt_len, context_len
         )
+        if max_workspace_bytes is not None:
+            if query.mode != "family":
+                raise ValueError("A workspace limit requires a kernel family")
+            limit = _workspace_ceiling(query.controls, {"max_workspace_bytes": max_workspace_bytes})
+            query = replace(query, controls={**query.controls, "max_workspace_bytes": limit})
+        yield query
 
 
 def semantic_input(

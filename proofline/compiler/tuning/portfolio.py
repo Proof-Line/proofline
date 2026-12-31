@@ -264,6 +264,7 @@ def auto_optimize_operator(
     dtype: str | None = None,
     target_efficiency: float | None = None,
     max_candidates: int | None = None,
+    max_workspace_bytes: int | None = None,
     verify_numeric: bool = True,
     max_rel_error: float | None = None,
     min_sqnr_db: float | None = None,
@@ -285,7 +286,10 @@ def auto_optimize_operator(
       - `egraph`: `{'mode': 'egraph', 'preset': 'mla_decode', ...}` OR `{'mode': 'egraph', 'expr': '...', 'tensors': {...}}`
       - `semiring`: `{'mode': 'semiring', 'kind': 'mamba2', 'seq_len': 4096, 'hidden_dim': 2048, 'state_dim': 64}`
     """
-    with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
+    with tuning_query(
+        spec, gpu, dtype, region, family, batch_size, prompt_len, context_len,
+        max_workspace_bytes=max_workspace_bytes,
+    ) as query:
         return _portfolio(
             query, target_efficiency, max_candidates, verify_numeric,
             max_rel_error, min_sqnr_db, input_bound, outlier_ratio,
