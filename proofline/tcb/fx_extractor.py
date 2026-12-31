@@ -208,6 +208,17 @@ def _canonical_atom(val: Any) -> str | None:
     return None
 
 
+def _tensor_names(t: torch.Tensor) -> tuple[str | None, ...]:
+    """Return non-trivial dimension names if supported by this PyTorch build."""
+    try:
+        raw = getattr(t, "names", None)
+    except Exception:
+        return ()
+    if not raw or not any(n is not None for n in raw):
+        return ()
+    return tuple(raw)
+
+
 def _tensor_fingerprint(
     t: torch.Tensor | None,
     *,
@@ -236,7 +247,7 @@ def _tensor_fingerprint(
         f"dtype={t.dtype}",
         f"layout={t.layout}",
         f"device={t.device}",
-        f"names={t.names}",
+        f"names={_tensor_names(t)}",
         f"conj={t.is_conj()}",
         f"neg={t.is_neg()}",
         f"q={t.is_quantized}",
@@ -334,7 +345,7 @@ def _linear_slice_fingerprint(
             zero_bytes = bytes(weight.shape[0] * weight.element_size())
             zero_meta = (
                 f"shape={(weight.shape[0],)}|dtype={weight.dtype}|layout={weight.layout}|"
-                f"device={weight.device}|names={(None,)}|conj=False|neg=False|q=False"
+                f"device={weight.device}|names=()|conj=False|neg=False|q=False"
             )
             b_fp = hashlib.sha256(zero_meta.encode("utf-8") + b"|" + zero_bytes).hexdigest()[:24]
     else:
@@ -343,6 +354,7 @@ def _linear_slice_fingerprint(
             and bias.device.type != "meta"
             and bias.layout == torch.strided
             and not bias.is_quantized
+            and not _tensor_names(bias)
             and not getattr(bias, "_backward_hooks", None)
             and bool(torch.count_nonzero(bias.detach()).item() == 0)
         )
