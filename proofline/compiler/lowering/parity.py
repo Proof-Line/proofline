@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -91,6 +90,7 @@ def _verify_cpu_semantic_parity(
     """Execute the exact lowered group sequence in PyTorch FP32 on CPU vs original `model(sample_input)`."""
     import torch
 
+    from proofline._tensor_snapshot import _copy_operands
     from proofline.compiler.fx_rewrites import _copy_state
 
     # Neither execution may start from the other one's final state. In
@@ -98,7 +98,7 @@ def _verify_cpu_semantic_parity(
     reference = _copy_state(model_ref).cpu().float()
     lowered = _copy_state(reference)
     args = tuple(t.detach().cpu().float() if t.is_floating_point() else t.detach().cpu() for t in cpu_args)
-    expected_args, actual_args = copy.deepcopy(args), copy.deepcopy(args)
+    expected_args, actual_args = _copy_operands(args), _copy_operands(args)
 
     def tensors(module, inputs):
         return (*inputs, *module.parameters(), *module.buffers())

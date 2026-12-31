@@ -30,6 +30,8 @@ def _stamp(tensor):
         tensor.dtype,
         tensor.device,
         tensor.requires_grad,
+        tensor.is_conj(),
+        tensor.is_neg(),
     )
 
 

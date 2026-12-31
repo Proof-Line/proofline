@@ -129,6 +129,49 @@ def test_worker_declines_a_module_copy_that_keeps_callers_state(bench, sharing):
     assert row["measured_us"] is None and row["parity_checks"] == 0
 
 
+@pytest.mark.parametrize("parameter", [True, False])
+def test_worker_preserves_lazy_views_for_both_modules_and_inputs(bench, parameter):
+    class Tied(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("base", torch.tensor([0j, 1 + 3j, 0j, 2 + 4j]))
+            view = torch._neg_view(self.base[1::2].conj())
+            if parameter:
+                self.view = torch.nn.Parameter(view, requires_grad=False)
+            else:
+                self.register_buffer("view", view)
+
+        def forward(self, x):
+            return check(self.base, self.view) + x
+
+    def check(base, view):
+        assert view.is_conj() and view.is_neg()
+        assert view.untyped_storage() is base.untyped_storage()
+        assert view.stride() == (2,) and view.storage_offset() == 1
+        return view.imag
+
+    model = Tied()
+    x = torch.zeros(2)
+    assert bench(lambda t: t + model.base[1::2].imag, model, (x,))["parity_passed"]
+    assert bench(check, check, (model.base, model.view))["parity_passed"]
+    # Materializing either operand would incorrectly make this candidate pass.
+    row = bench(lambda a, b: b.imag, lambda a, b: b.imag + int(b.is_conj()), (model.base, model.view))
+    assert not row["parity_passed"] and row["measured_us"] is None
+    assert model.base.tolist() == [0j, 1 + 3j, 0j, 2 + 4j]
+
+
+@pytest.mark.parametrize("conjugate", [True, False])
+def test_worker_detects_lazy_view_flag_changes_at_zero(bench, conjugate):
+    def mutate(x):
+        x.data = x.conj() if conjugate else torch._neg_view(x)
+        return x
+
+    x = torch.zeros(3, dtype=torch.complex64)
+    result = bench(lambda t: t, mutate, (x,))
+    assert not result["parity_passed"] and "mutation" in result["failure"]
+    assert result["measured_us"] is None and not x.is_neg() and not x.is_conj()
+
+
 def test_worker_copies_parameter_views_without_breaking_aliases(bench):
     class Tied(torch.nn.Module):
         def __init__(self):

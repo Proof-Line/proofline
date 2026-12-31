@@ -332,6 +332,85 @@ def test_fx_probe_does_not_renormalize_parameters_before_first_call(with_buffer:
     assert model.weight.sum().item() == 7.
 
 
+class _Conjugate(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("a", torch.tensor([1 + 3j]))
+        self.register_buffer("b", self.a.conj())
+
+    def forward(self, x):
+        self.a.add_(1 + 1j)
+        return x + self.b.imag
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_conjugate_buffer_is_a_live_view_after_capture_and_reload(semantics: str) -> None:
+    x = torch.zeros(1)
+    model = _Conjugate()
+    g, _ = optimize_fx_module(model, x, semantics=semantics)
+    again, _ = optimize_fx_module(g, x, semantics=semantics)
+    saved = BytesIO()
+    torch.save(g, saved)
+    saved.seek(0)
+    for graph in (g, again, torch.load(saved, weights_only=False)):
+        assert graph.a.untyped_storage() is graph.b.untyped_storage()
+        assert graph.a.untyped_storage() is not model.a.untyped_storage()
+        assert graph.b.is_conj() and not graph.a.is_conj()
+        assert [graph(x).item() for _ in range(3)] == [-4., -5., -6.]
+        assert graph.a.item() == 4 + 6j and graph.b.item() == 4 - 6j
+    assert model.a.item() == 1 + 3j and model.b.item() == 1 - 3j
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_discovery_keeps_conjugate_aliases_on_the_effectful_fallback(verify: bool) -> None:
+    from proofline.discovery.fx import discover_fx_rewrites
+
+    model = _Conjugate()
+    x = torch.zeros(1)
+    kept, report = discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+    assert not report["promoted"]
+    assert [kept(x).item() for _ in range(3)] == [-4., -5., -6.]
+    assert kept.b.is_conj() and kept.b.untyped_storage() is kept.a.untyped_storage()
+    assert model.a.item() == 1 + 3j
+
+
+@pytest.mark.parametrize("parameter", [True, False])
+@pytest.mark.parametrize("kind", ["conj", "negative", "both", "imag"])
+def test_lazy_view_snapshot_preserves_layout_and_updates(parameter: bool, kind: str) -> None:
+    class Views(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("base", torch.tensor([1 + 3j, 2 + 4j, 3 + 5j, 4 + 6j]))
+            view = self.base[1::2]
+            if kind != "negative":
+                view = view.conj()
+            if kind == "imag":
+                view = view.imag
+            if kind in ("negative", "both"):
+                view = torch._neg_view(view)
+            if parameter:
+                self.view = nn.Parameter(view, requires_grad=False)
+            else:
+                self.register_buffer("view", view)
+
+        def forward(self, x):
+            self.base.add_(1 + 1j)
+            return self.view + x
+
+    x = torch.zeros(2)
+    original, control = Views(), Views()
+    graph, _ = optimize_fx_module(original, x)
+    assert graph.base.untyped_storage() is graph.view.untyped_storage()
+    assert graph.view.stride() == original.view.stride()
+    assert graph.view.storage_offset() == original.view.storage_offset()
+    assert graph.view.is_neg() == original.view.is_neg()
+    assert graph.view.is_conj() == original.view.is_conj()
+    assert isinstance(graph.view, nn.Parameter) is parameter
+    for _ in range(3):
+        torch.testing.assert_close(graph(x), control(x), atol=0., rtol=0.)
+    assert original.base[1].item() == 2 + 4j
+
+
 @pytest.mark.parametrize("as_buffer", [False, True])
 def test_evaluation_snapshot_preserves_tied_views(as_buffer: bool) -> None:
     class Alias(nn.Module):

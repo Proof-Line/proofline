@@ -553,7 +553,8 @@ Pass `trial_key=trial["trial_key"]` to `measure.benchmark_candidate` and write
 a JSON array of those returned objects to `results.json` (or use `-` for stdin).
 The standalone worker checks **pure** CPU or CUDA tensor operators with flat,
 copyable tensor/scalar inputs and one finite tensor result. It copies operands
-together (preserving aliases), freezes outputs and checks input and module
+together (preserving aliases and lazy conjugate/negative view flags),
+freezes outputs and checks input and module
 state on repeated calls, warmup **and each timed call**. Neither operator
 may advance the default Python, CPU Torch or selected CUDA generator, even
 if the draw does not change the output. Random input factories run outside

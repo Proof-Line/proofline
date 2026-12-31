@@ -165,6 +165,36 @@ def test_live_lowering_does_not_fall_back_to_the_original_on_copy_failure() -> N
     assert model.count.item() == 0
 
 
+def test_live_binding_preserves_lazy_input_aliases() -> None:
+    from proofline.compiler.fx_triton_codegen import LiveModule, bind_live
+    from proofline.scheduling.defaults import kernel_target
+
+    class Combine(nn.Module):
+        def forward(self, base, view):
+            return base + view
+
+    base = torch.ones(4, 8)
+    live = LiveModule(Combine(), (base, torch._neg_view(base)))
+    samples = bind_live(live, kernel_target("h100", caller="test"), "fp32").samples
+    assert samples[0].untyped_storage() is samples[1].untyped_storage()
+    assert samples[0].untyped_storage() is not base.untyped_storage()
+    assert samples[1].is_neg()
+
+
+def test_cpu_verifier_does_not_resolve_lazy_inputs_before_the_reference() -> None:
+    from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
+
+    class Reference(nn.Module):
+        def forward(self, x):
+            return -x if x.is_neg() else x
+
+    x = torch._neg_view(torch.ones(4))
+    graph = fx.symbolic_trace(nn.Identity())
+    result = _verify_cpu_semantic_parity(Reference(), graph, (x,), [])
+    assert not result["verified"] and result["max_abs_diff"] == 2.
+    assert x.is_neg() and (x == -1.).all()
+
+
 def test_cpu_verifier_detects_an_omitted_write_with_equal_outputs() -> None:
     from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
 

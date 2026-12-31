@@ -13,7 +13,6 @@ Zero-NumPy and lazy-`torch` safe: importing this module does not import `torch` 
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -225,6 +224,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     import torch
     from torch import nn
 
+    from proofline._tensor_snapshot import _copy_operands
     from proofline.compiler.fx_rewrites import (
         _copy_state,
         _propagate_shapes,
@@ -237,7 +237,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     if not isinstance(model, nn.Module):
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
-    cpu_args = copy.deepcopy(tuple(t.detach().cpu() for t in raw_args))
+    cpu_args = _copy_operands(tuple(t.detach().cpu() for t in raw_args))
 
     # Never substitute the live caller on a failed copy. Preserve the
     # requested training flags, including mixed-mode submodules.

@@ -142,7 +142,11 @@ tolerance evidence collected separately. An FX result is a detached,
 shape-specific evaluation snapshot. Its shape probe uses independent inputs,
 parameters and buffers: even evaluation-mode operations such as embedding
 renormalization can update weights. Ordinary dense tensor views retain their
-storage relationships within a snapshot. If a custom copy retains a source
+storage relationships within a snapshot, including conjugate and negative
+views. These are lazy value transformations: writing a complex buffer
+also changes the imaginary part read through its conjugate. Materializing
+the transformed value during copying would sever that link.
+If a custom copy retains a source
 module, a registration table, nested mutable state or dense tensor storage, capture fails
 before switching modes or running the probe. Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call

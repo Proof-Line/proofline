@@ -294,20 +294,37 @@ class _ModuleState:
         return None
 
 
-def _parameter_memo(tensors: Iterable[Any]) -> dict[int, Any]:
-    # Parameter.__deepcopy__ clones values individually. Seed a shared
-    # storage memo for ordinary parameters and their buffer/input views.
+def _toggle_views(value: torch.Tensor, template: torch.Tensor) -> torch.Tensor:
+    if template.is_conj():
+        value = value.conj()
+    if template.is_neg():
+        value = torch._neg_view(value)
+    return value
+
+
+def _tensor_memo(tensors: Iterable[Any]) -> dict[int, Any]:
+    # Parameter.__deepcopy__ clones each value separately. Tensor.__deepcopy__
+    # materializes conjugate/negative bits *after* copying storage. Instead
+    # copy the physical view into the common memo, then restore the bits.
     memo: dict[int, Any] = {}
-    for p in tensors:
-        if type(p) is nn.Parameter and p.layout == torch.strided and id(p) not in memo:
-            value = copy.deepcopy(p.detach(), memo)
-            memo[id(p)] = nn.Parameter(value, requires_grad=p.requires_grad)
+    for t in tensors:
+        if type(t) not in (torch.Tensor, nn.Parameter) or t.layout != torch.strided or id(t) in memo:
+            continue
+        if type(t) is not nn.Parameter and not (t.is_conj() or t.is_neg()):
+            continue
+        physical = _toggle_views(t.detach(), t)
+        value = _toggle_views(copy.deepcopy(physical, memo), t)
+        if type(t) is nn.Parameter:
+            value = nn.Parameter(value, requires_grad=t.requires_grad)
+        else:
+            value.requires_grad_(t.requires_grad)
+        memo[id(t)] = value
     return memo
 
 
 def _copy_callable(model: _Callable, *, error: type[Exception] = ValueError) -> _Callable:
     source = _ModuleState(model, error=error)
-    snapshot = copy.deepcopy(model, _parameter_memo(value for _, value in source.tensors.values()))
+    snapshot = copy.deepcopy(model, _tensor_memo(value for _, value in source.tensors.values()))
     # Even a new top-level object may retain a child, container or tensor view.
     # Check before changing modes or making the first call.
     if not source.owners.isdisjoint(_ModuleState(snapshot, error=error).owners):
@@ -317,7 +334,7 @@ def _copy_callable(model: _Callable, *, error: type[Exception] = ValueError) -> 
 
 def _copy_operands(inputs: tuple[Any, ...]) -> tuple[Any, ...]:
     """Copy flat operands as a group, keeping ties but not caller storage."""
-    private = copy.deepcopy(inputs, _parameter_memo(inputs))
+    private = copy.deepcopy(inputs, _tensor_memo(inputs))
     original = {_storage_key(t) for t in inputs if isinstance(t, torch.Tensor)}
     if any(isinstance(t, torch.Tensor) and _storage_key(t) in original for t in private):
         raise ValueError("Operand snapshot shares tensor state with its source")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Mapping
 from typing import Any
 
@@ -74,6 +73,7 @@ def discover_fx_rewrites(
     """
     import torch
 
+    from proofline._tensor_snapshot import _copy_operands
     from proofline.compiler.fx_rewrites import _copy_state, optimize_fx_module
     from proofline.discovery.fx_passes import RewriteSession
     from proofline.graph.meter import analyze
@@ -89,10 +89,10 @@ def discover_fx_rewrites(
         _strict_float(atol, "atol", min_val=0.0)
 
         orig_model, gm, ex_args, pure = _cpu_trace(model, example_input)
-        in_for_analyze = ex_args if len(ex_args) > 1 else ex_args[0]
 
         def cost(module):
-            result = analyze(_copy_state(module), copy.deepcopy(in_for_analyze), dev, quiet=True, dtype=dk)
+            inputs = _copy_operands(ex_args)
+            result = analyze(_copy_state(module), inputs if len(inputs) > 1 else inputs[0], dev, quiet=True, dtype=dk)
             require_complete_report(result)
             return result
 
@@ -112,8 +112,8 @@ def discover_fx_rewrites(
             from proofline.experiments.measurement.parity import _compare_output_trees
 
             with torch.no_grad():
-                y_ref = _copy_state(orig_model)(*copy.deepcopy(ex_args))
-                y_opt = _copy_state(gm)(*copy.deepcopy(ex_args))
+                y_ref = _copy_state(orig_model)(*_copy_operands(ex_args))
+                y_opt = _copy_state(gm)(*_copy_operands(ex_args))
             witness = _compare_output_trees(
                 y_ref, y_opt, rtol=rtol, atol=atol, require_dtype_match=True
             )
