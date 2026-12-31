@@ -145,49 +145,20 @@ def _truth(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true"}
 
 
+def _product(site: Site) -> tuple[int, int, dict[str, int]] | None:
+    from proofline._native.semantic_graph import project_product
+
+    return project_product(site["op"], site["inputs"], site["output_shape"])
+
+
 def product_operands(site: Site) -> tuple[Site, Site]:
-    """Resolve named operands once for both geometry and storage layout."""
-    op: str = site["op"]
-    offset: int = int(op in ("addmm", "baddbmm"))
-    lhs, rhs = {
-        "linear": ("input", "weight"),
-        "baddbmm": ("batch1", "batch2"),
-        "addmm": ("mat1", "mat2"),
-        "bmm": ("input", "mat2"),
-        "mm": ("input", "mat2"),
-        "mv": ("input", "vec"),
-        "dot": ("input", "tensor"),
-    }.get(op, ("input", "other"))
-    ports: list[Site] = site["inputs"]
-    by_role: dict[str, Site] = {port["role"]: port for port in ports}
-    return by_role.get(lhs, ports[offset]), by_role.get(rhs, ports[offset + 1])
-
-
-def _product(site: Site) -> Site | None:
-    op: str = site["op"]
-    out: list[int] = site["output_shape"]
-    if op not in ("linear", "mm", "bmm", "matmul", "addmm", "baddbmm", "mv", "dot"):
-        return None
-    if len(site["inputs"]) < 2 + int(op in ("addmm", "baddbmm")):
-        return None
-    a, b = product_operands(site)
-    left: list[int] = a["shape"]
-    right: list[int] = b["shape"]
-    if not left or not right:
-        return None
-    columns: int = out[-1] if op == "linear" else right[-1] if len(right) >= 2 else 1
-    if len(right) <= 2 and a.get("flatten_rows", True):
-        # A shared RHS is one matrix for the entire left token grid. Keep
-        # this projection in step with the native semantic GemmDesc.
-        return {"m": math.prod(left[:-1]), "n": columns, "k": left[-1], "batch": 1}
-    # Rank-one matmul promotes then removes the synthetic matrix axes.
-    axes: int = int(len(left) > 1) + int(len(right) > 1)
-    return {
-        "m": left[-2] if len(left) > 1 else 1,
-        "n": columns,
-        "k": left[-1],
-        "batch": math.prod(out[: len(out) - axes]),
-    }
+    """Read operands in the same order used by the native graph cost model."""
+    projection = _product(site)
+    if projection is None:
+        raise ValueError(f"{site['name']}: expected a matrix product")
+    left, right, _ = projection
+    ports = site["inputs"]
+    return ports[left], ports[right]
 
 
 def _attention(site: Site) -> Site | None:
@@ -318,7 +289,8 @@ def _moe(site: Site) -> Site | None:
 def region_dimensions(site: Site, family: str) -> Site | None:
     """Bind the physical solver's typed operand names for one operation."""
     if family in ("gemm", "fused_mlp"):
-        return _product(site)
+        product = _product(site)
+        return None if product is None else product[2]
     if family in ("attention", "sdpa"):
         return _attention(site)
     if family == "moe":

@@ -14,6 +14,39 @@ using namespace pybind11::literals;
 using namespace performance;
 using namespace application::semantic_graph;
 
+// Editable site dictionaries also occur in archived analyses. Resolve
+// against their current port order rather than caching indices in the wire.
+py::object
+project_product(const std::string& op, const std::vector<py::dict>& inputs, const Extents& output) {
+    TensorSite site;
+    site.op = op;
+    site.inputs.reserve(inputs.size());
+    for (const auto& input : inputs) {
+        auto& port = site.inputs.emplace_back();
+        if (input.contains("role"))
+            port.role = input["role"].cast<std::string>();
+    }
+    const auto ports = product_ports(site);
+    if (!ports)
+        return py::none();
+    const auto& left = inputs[ports->left];
+    const auto& right = inputs[ports->right];
+    const auto shape = product_shape(
+        op,
+        left["shape"].cast<Extents>(),
+        right["shape"].cast<Extents>(),
+        output,
+        !left.contains("flatten_rows") || left["flatten_rows"].cast<bool>()
+    );
+    if (!shape)
+        return py::none();
+    return py::make_tuple(
+        ports->left,
+        ports->right,
+        py::dict("m"_a = shape->m, "n"_a = shape->n, "k"_a = shape->k, "batch"_a = shape->batch)
+    );
+}
+
 py::dict
 work(const TensorWork& w) {
     return py::dict(
@@ -238,6 +271,7 @@ evaluate(const Program& model, const Dimensions& dimensions) {
 
 void
 bind_semantic_graph(py::module_& module) {
+    module.def("project_product", &project_product);
     module.def(
         "element_bytes",
         [](const std::string& kind,

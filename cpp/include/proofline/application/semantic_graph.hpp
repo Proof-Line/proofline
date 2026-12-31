@@ -4,6 +4,8 @@
 #include <proofline/performance/tensor_work.hpp>
 #include <proofline/resources/constraints.hpp>
 
+#include <span>
+
 namespace proofline::application::semantic_graph {
 
 // Source scalars such as token IDs keep their concrete widths even when
@@ -14,6 +16,25 @@ element_bytes(const performance::TensorValue&, double weight_bytes, double activ
 // A shared RHS admits a single GEMM only if the leading LHS axes can
 // address consecutive rows. Materializing operations begin a new view chain.
 [[nodiscard]] bool flatten_rows(const performance::TensorValue&);
+
+// Named and positional operands must agree between cost queries, schedule
+// solvers and kernel ABIs. The shape describes one invocation before visits.
+struct ProductPorts {
+    std::size_t left, right;
+};
+
+struct ProductShape {
+    std::uint64_t m, n, k, batch;
+};
+
+[[nodiscard]] std::optional<ProductPorts> product_ports(const performance::TensorSite&);
+[[nodiscard]] std::optional<ProductShape> product_shape(
+    std::string_view op,
+    std::span<const std::uint64_t> left,
+    std::span<const std::uint64_t> right,
+    std::span<const std::uint64_t> output,
+    bool flatten_left
+);
 
 struct Graph {
     performance::TensorInvocation invocation;

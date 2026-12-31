@@ -1,6 +1,10 @@
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+def project_product(
+    op: str, inputs: Sequence[dict[str, Any]], output: Sequence[int], /
+) -> tuple[int, int, dict[str, int]] | None: ...
+
 def element_bytes(
     kind: str, role: str, dtype: str, weight: float, activation: float, /
 ) -> float: ...

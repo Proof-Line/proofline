@@ -394,17 +394,6 @@ constexpr OptionAlias option_aliases[]{
     {"training", "dropout_train"}
 };
 
-bool
-matches(Name formal, Name supplied) {
-    if (formal == supplied
-        || (formal == "input" && supplied == "self")
-        || (formal == "other" && supplied == "mat2"))
-        return true;
-    return std::ranges::any_of(option_aliases, [&](const OptionAlias& pair) {
-        return formal == pair.key && supplied == pair.spelling;
-    });
-}
-
 struct Keywords {
     Name tail;
     std::size_t count{};
@@ -430,7 +419,7 @@ struct Keywords {
     has(Name key) const {
         auto rest = *this;
         while (rest.count)
-            if (matches(key, rest.pop()))
+            if (matches_parameter(key, rest.pop()))
                 return true;
         return false;
     }
@@ -449,6 +438,17 @@ lookup(const Attributes& attrs, Name key) {
 }
 
 } // namespace
+
+bool
+matches_parameter(Name formal, Name supplied) {
+    if (formal == supplied
+        || (formal == "input" && supplied == "self")
+        || (formal == "other" && supplied == "mat2"))
+        return true;
+    return std::ranges::any_of(option_aliases, [&](const OptionAlias& pair) {
+        return formal == pair.key && supplied == pair.spelling;
+    });
+}
 
 OperatorClass
 classify_operator(Name op) {
@@ -693,9 +693,10 @@ assign_operand_roles(Term& term, std::span<const std::string> roles) {
     std::string keywords;
     for (std::size_t i = 0; i < roles.size(); ++i) {
         const Name name = roles[i];
-        if (keywords.empty() && matches(formals[i], name))
+        if (keywords.empty() && matches_parameter(formals[i], name))
             continue;
-        const auto it = std::ranges::find_if(formals, [&](Name key) { return matches(key, name); });
+        const auto it =
+            std::ranges::find_if(formals, [&](Name key) { return matches_parameter(key, name); });
         if (it == formals.end())
             return;
         if (!keywords.empty())
@@ -816,13 +817,16 @@ argument_slot(const Term& call, std::size_t position, Name formal) {
 
 std::optional<std::size_t>
 option_slot(std::size_t size, const Attributes& attrs, std::size_t position, Name key) {
-    return occurrence(size, attrs, position, [key](Name name) { return matches(key, name); });
+    return occurrence(size, attrs, position, [key](Name name) {
+        return matches_parameter(key, name);
+    });
 }
 
 std::optional<std::size_t>
 option_slot(const Term& term, Name key) {
     const auto names = parameter_names(term);
-    const auto it = std::ranges::find_if(names, [&](Name formal) { return matches(formal, key); });
+    const auto it =
+        std::ranges::find_if(names, [&](Name formal) { return matches_parameter(formal, key); });
     const auto pos =
         it == names.end() ? term.inputs.size() : static_cast<std::size_t>(it - names.begin());
     return option_slot(term.inputs.size(), term.attributes, pos, it == names.end() ? key : *it);
@@ -860,8 +864,9 @@ bind_operands(const Term& term, std::span<Id> output, ParameterNames formals) {
         std::size_t dest = i;
         if (i >= positional || occurrence.data() != formals.data()) {
             const Name key = i >= positional ? keys.pop() : occurrence[i];
-            const auto it =
-                std::ranges::find_if(formals, [&](Name formal) { return matches(formal, key); });
+            const auto it = std::ranges::find_if(formals, [&](Name formal) {
+                return matches_parameter(formal, key);
+            });
             if (it == formals.end())
                 return false;
             dest = static_cast<std::size_t>(it - formals.begin());
