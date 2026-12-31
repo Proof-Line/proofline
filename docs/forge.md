@@ -692,8 +692,11 @@ requesting a batch avoids recomputing leave-one-out fits for prior trials.
 [Refinement](../cpp/include/proofline/kernels/refinement.hpp) orders PTX,
 numerical, launch and microarchitecture findings and emits explicit schedule
 moves. The adapter maps those decisions to source and report messages.
-Parity failures from diagnostics override an optimistic worker flag;
-failed trials never win. See the [native replay](../cpp/tests/kernels/tuning.cpp)
+Parity failures from diagnostics override an optimistic worker flag.
+Forge and AutoOpt check the reported precision comparisons, output witnesses,
+determinism and all supplied root-cause labels. A positive summary cannot
+hide a failed check. Such a trial can guide a correctness repair but never
+enters calibration or wins. See the [native replay](../cpp/tests/kernels/tuning.cpp)
 and [transport and checkpoint scenarios](../tests/compiler/test_tuning_dispatch.py).
 
 ## Kernel applicability and launch geometry

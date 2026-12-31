@@ -56,6 +56,55 @@ def benchmark_blocked(report: Mapping[str, Any]) -> bool:
             or check.get("status", "PASSED") != "PASSED")
 
 
+def _failed_witness(witness: object) -> bool:
+    if not isinstance(witness, Mapping) or witness.get("passed") is not True or benchmark_blocked(witness):
+        return True
+    violation = _reading(witness.get("max_norm_violation", 0))
+    return violation is None or not 0 <= violation <= 1
+
+
+def diagnostic_failure(report: Mapping[str, Any]) -> str | None:
+    """Resolve legacy labels and the actual comparisons from locate_operator_error.
+
+    A successful header is not a substitute for a failed replay or leaf.
+    Intermediate layer differences, unlike output comparisons, can cancel.
+    """
+    summary = report.get("summary", {})
+    if not isinstance(summary, Mapping):
+        return "UNKNOWN"
+    causes = (
+        summary.get("primary_root_cause"), report.get("root_cause"), report.get("root_cause_classification"),
+    )
+    for cause in causes:
+        if cause and str(cause).upper() not in ("NONE_PASSED", "WITHIN_TOLERANCE", "NONE", "PASS", "MATCH"):
+            return str(cause).upper()
+    if (
+        (report.get("passed") is not True and not any(causes))
+        or benchmark_blocked(report)
+        or benchmark_blocked(summary)
+        or report.get("failure")
+        or any(summary.get(k, True) is not True for k in (
+            "deterministic", "baseline_deterministic", "baseline_low_deterministic",
+            "cand_fp32_deterministic", "fp32_promotion_passed",
+        ))
+        or any(summary.get(k, False) is not False for k in (
+            "candidate_stateful_across_calls", "baseline_stateful_across_calls", "shared_nonfinite_detected",
+        ))
+        or any(_failed_witness(summary[k]) for k in ("vs_fp32_ref", "vs_same_dtype") if k in summary)
+    ):
+        return "UNKNOWN"
+    for prefix in ("", "same_dtype_"):
+        worst = report.get(prefix + "worst_output_witness")
+        leaves = report.get(prefix + "output_leaf_witnesses", ())
+        if (
+            (worst is not None and _failed_witness(worst))
+            or not isinstance(leaves, (list, tuple))
+            or any(_failed_witness(leaf) for leaf in leaves)
+        ):
+            return "UNKNOWN"
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class _Capture:
     facts: refinement.Evidence
@@ -134,28 +183,8 @@ def _capture(
 
     if isinstance(error_report, Mapping):
         err_sum: Mapping[str, Any] = _evidence_section(error_report, "summary")
-        err_passed: Any = error_report.get("passed")
-        rc: str = str(
-            err_sum.get("primary_root_cause")
-            or error_report.get("root_cause")
-            or error_report.get("root_cause_classification")
-            or ""
-        ).upper()
-        pass_causes: tuple[str, ...] = (
-            "NONE_PASSED",
-            "WITHIN_TOLERANCE",
-            "NONE",
-            "PASS",
-            "MATCH",
-        )
-        if (
-            benchmark_blocked(error_report)
-            or (err_passed is not True and not rc)
-            or ("passed" in error_report and err_passed is not True)
-            or (rc and rc not in pass_causes)
-            or err_sum.get("passed", True) is not True
-        ):
-            eff_rc = rc if (rc and rc not in pass_causes) else "UNKNOWN"
+        if (failure := diagnostic_failure(error_report)) is not None:
+            eff_rc = failure
             facts.benchmark_failed = True
             facts.diagnosed_error = True
             facts.nondeterministic = "RACE" in eff_rc or "NONDETERMINISM" in eff_rc

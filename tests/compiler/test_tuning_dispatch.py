@@ -290,6 +290,47 @@ def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path:
     assert report["status"]["calibration"]["ratios"] == []
 
 
+@pytest.mark.parametrize("contradiction", [
+    {"root_cause": "SEMANTIC_OR_FORMULA_BUG"},
+    {"root_cause_classification": "NONDETERMINISM_OR_RACE"},
+    {"summary": {"vs_fp32_ref": {"passed": False}}},
+    {"summary": {"vs_same_dtype": {"passed": False}}},
+    {"summary": {"vs_same_dtype": {}}},
+    {"summary": {"vs_fp32_ref": {"passed": True, "max_norm_violation": 1.5}}},
+    {"summary": {"fp32_promotion_passed": False}},
+    {"summary": {"deterministic": False}},
+    {"summary": {"baseline_low_deterministic": None}},
+    {"summary": {"parity_checked": False}},
+    {"summary": {"candidate_stateful_across_calls": True}},
+    {"summary": {"shared_nonfinite_detected": True}},
+    {"output_leaf_witnesses": [{"passed": True}, {"passed": False}]},
+    {"same_dtype_worst_output_witness": {"passed": False}},
+])
+def test_diagnostic_checks_cannot_be_hidden_by_a_positive_header(tmp_path: Path, contradiction) -> None:
+    from proofline.kernel_forge import forge_iterate
+
+    report = {"passed": True, **contradiction}
+    report["summary"] = {"primary_root_cause": "NONE_PASSED", **report.get("summary", {})}
+    feedback = forge_iterate(10.0, "h100", measured_us=10.0, error_report=report)
+    assert feedback["verdict"] == "FIX_CORRECTNESS_FIRST"
+    if "root_cause" in report:
+        assert any(report["root_cause"] in b for b in feedback["blockers"])
+
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    row = {"trial_key": key, "measured_us": 1.0, "parity_passed": True, "error_report": report}
+    result = session.observe([row])
+    assert not result["receipts"][0]["promoted"]
+    assert not session.state["trials"][0]["parity_passed"]
+    assert not session.state["calibration"]["ratios"]
+    restored = OperatorOptSession.load(path)
+    assert restored.observe([row])["accepted"] == 0
+    assert restored.export_dispatch_table()["fallback"] is None
+    with pytest.raises(ValueError, match="No parity-verified"):
+        restored.export_winner(tmp_path / "blocked.py")
+
+
 def _worker_row(session: OperatorOptSession) -> dict[str, Any]:
     trial = session.next_batch(1)[0]
     return {
