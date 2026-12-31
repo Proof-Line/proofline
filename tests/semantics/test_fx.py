@@ -77,6 +77,22 @@ def test_aten_tensor_list_versions_every_destination() -> None:
     assert result.input_versions == [1, 1]
 
 
+def test_dropout_conditional_aliases_keep_rng_and_write_facts() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.call_function(torch.dropout, (x, 0.3), {"train": False})
+    graph.call_function(torch.ops.aten.dropout.default, (x, 0., True))
+    dropout = graph.call_function(torch.ops.aten.dropout.default, (x, 0.3, True))
+    graph.call_method("zero_", (dropout,))
+    graph.output(x)
+    source, disabled, zero_p, active, write, output = capture_fx(fx.GraphModule(nn.Module(), graph)).operations
+    assert disabled.effect == zero_p.effect == Effect.PURE
+    # Enabled dropout can still return its input when it is empty.
+    assert active.effect == Effect.RANDOM
+    assert disabled.storage == zero_p.storage == source.storage == active.storage == write.storage
+    assert output.input_versions == [1]
+
+
 def test_modules_record_runtime_effects_without_calling_hooks() -> None:
     model: nn.Sequential = nn.Sequential(
         nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout()

@@ -544,13 +544,14 @@ def _check_specialized_shapes(gm: fx.GraphModule, specialized: set[fx.Node]) -> 
         return
     # A write can be many calls away from get_attr: zero_ returns self,
     # contiguous may return self, and an identity module need not allocate.
-    # Use the same may-alias roots as the native optimizer. An opaque return
-    # can also alias any of its inputs, even without a known return schema.
+    # Use the same may-alias roots as the native optimizer. Opaque
+    # returns and aggregate writes (e.g. a list from _foreach_zero_)
+    # can expose individual inputs without a single known return alias.
     ops = capture_fx(gm).operations
     roots = {node: op.storage for node, op in zip(nodes, ops, strict=True)}
     protected = {roots[buffer]: buffer.target for buffer in specialized}
     for op in ops:
-        if op.effect == Effect.OPAQUE:
+        if op.effect == Effect.OPAQUE or (op.effect == Effect.WRITE and op.storage == op.id):
             for parent in op.parents:
                 source = ops[parent].storage
                 if source in protected:

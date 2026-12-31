@@ -53,7 +53,7 @@ _RANDOM: frozenset[str] = _names(
 # including calls whose shapes and other operands are all concrete.
 _RANDOM_FUNCTIONS = frozenset(getattr(torch, name) for name in _RANDOM if hasattr(torch, name))
 _DROPOUT: frozenset[str] = _names(
-    "dropout dropout1d dropout2d dropout3d alpha_dropout feature_alpha_dropout"
+    "dropout dropout1d dropout2d dropout3d alpha_dropout feature_dropout feature_alpha_dropout native_dropout"
 )
 _PURE_OPERATORS: frozenset[Any] = frozenset(
     (
@@ -126,7 +126,7 @@ def _module(module: nn.Module, first: int | None) -> tuple[Effect, int | None]:
             if not module.training or module.p == 0:
                 return Effect.PURE, first
             if not module.inplace:
-                return Effect.RANDOM, None
+                return Effect.RANDOM, first  # empty tensors can be returned unchanged
         if getattr(module, "inplace", False):
             return Effect.WRITE, first
         if kind in (nn.Embedding, nn.EmbeddingBag):
@@ -204,11 +204,11 @@ def _call(
                 _argument(node, arg, i, None) for i, arg in schema.writes
             ]
             return _writes(writes, ids, destinations)
-        if schema.seeded:
+        name = schema.name.removeprefix("aten::")
+        if schema.seeded and name not in _DROPOUT:
             return Effect.RANDOM, None
         if not schema.name.startswith("aten::"):
             return Effect.OPAQUE, None
-        name = schema.name.removeprefix("aten::")
     elif getattr(target, "__module__", "") in (
         "torch",
         "torch._C._nn",
@@ -257,12 +257,15 @@ def _call(
     ):
         return Effect.HOST, None
     if name in _DROPOUT:
-        if (
-            _argument(node, "training", 2, True) is False
-            or _argument(node, "p", 1, 0.5) == 0
+        # Functional uses training=, direct Torch and ATen use train=.
+        # The native tuple also has a mask; keep its RNG barrier. An
+        # enabled dropout can return the input itself when it is empty.
+        enabled = _argument(node, "training", 2, node.kwargs.get("train", True))
+        if name != "native_dropout" and (
+            enabled is False or _argument(node, "p", 1, 0.5) == 0
         ):
             return Effect.PURE, first
-        return Effect.RANDOM, None
+        return Effect.RANDOM, first
     if name in _RANDOM:
         return Effect.RANDOM, None
     return Effect.OPAQUE, None

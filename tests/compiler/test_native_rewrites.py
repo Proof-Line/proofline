@@ -959,6 +959,8 @@ class _ShapeChain(nn.Module):
             torch.zeros((3, 2), out=self.count.fill_(1))
         elif self.how == "clone":
             self.count.zero_().clone().transpose_(0, 1)
+        elif self.how == "copy":
+            self.count.zero_().clone().copy_(self.count).transpose_(0, 1)
         else:
             self.count.add_(1).mul_(2)
         return y
@@ -976,6 +978,36 @@ def test_specialized_shape_rejects_metadata_writes_through_aliases(semantics: st
     with pytest.raises(fx.proxy.TraceError, match="shape.*count"):
         optimize_fx_module(model, x, semantics=semantics)
     assert model.count.shape == (2, 3) and not model.count.any()
+
+
+@pytest.mark.parametrize("case", ["train_kw", "aten", "foreach", "empty", "empty_native"])
+def test_specialized_shape_tracks_conditional_and_aggregate_aliases(case: str) -> None:
+    class Conditional(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(0 if case.startswith("empty") else 2, 3))
+
+        def forward(self, x):
+            y = x + self.count.size(0)
+            if case == "train_kw":
+                t = torch.dropout(self.count, 0.4, train=False)
+            elif case == "aten":
+                t = torch.ops.aten.dropout.default(self.count, 0.4, False)
+            elif case == "foreach":
+                t = torch._foreach_zero_([self.count])[0]
+            elif case == "empty_native":
+                t = torch.ops.aten.native_dropout.default(self.count, 0.4, True)[0]
+            else:
+                t = nn.functional.dropout(self.count, p=0.4, training=True)
+            t.transpose_(0, 1)
+            return y
+
+    x = torch.zeros(1)
+    eager = Conditional()
+    n = eager.count.size(0)
+    assert [eager(x).item() for _ in range(3)] == [n, 3, n]
+    with pytest.raises(fx.proxy.TraceError, match="shape.*count"):
+        optimize_fx_module(Conditional(), x)
 
 
 @pytest.mark.parametrize("aten", [True, False])
@@ -1001,7 +1033,7 @@ def test_specialized_shape_checks_each_output_destination(aten: bool) -> None:
         optimize_fx_module(Reduce(), x)
 
 
-@pytest.mark.parametrize("how", ["clone", "values"])
+@pytest.mark.parametrize("how", ["clone", "copy", "values"])
 def test_specialized_shape_allows_independent_metadata_and_value_writes(how: str) -> None:
     x = torch.zeros(1)
     eager = _ShapeChain(how)
