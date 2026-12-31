@@ -9,6 +9,7 @@ from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
+from itertools import pairwise
 from typing import Any, TypeVar
 
 import torch
@@ -228,19 +229,21 @@ class _ModuleState:
 
     def __init__(self, root: Any, *, error: type[Exception] = ValueError) -> None:
         self.tensors: dict[int, tuple[str, torch.Tensor]] = {}
+        self.tensor_edges: list[tuple[str, torch.Tensor]] = []
         self.owners: set[Any] = set()
         self.bindings: list[tuple[str, Any, tuple[tuple[str, Any], ...]]] = []
         seen: set[int] = set()
         todo: list[tuple[str, Any]] = [("", root)]
         while todo:
             path, obj = todo.pop()
+            if isinstance(obj, torch.Tensor):
+                self.tensor_edges.append((path, obj))
+                self.tensors.setdefault(id(obj), (path, obj))
+                self.owners.add(_storage_key(obj))
+                continue
             if id(obj) in seen:
                 continue
             seen.add(id(obj))
-            if isinstance(obj, torch.Tensor):
-                self.tensors[id(obj)] = path, obj
-                self.owners.add(_storage_key(obj))
-                continue
             # deepcopy treats a built-in method as atomic, even when its
             # receiver is a mutable list or tensor. Follow the receiver on
             # both sides of the copy so the overlap check sees that edge.
@@ -294,6 +297,45 @@ class _ModuleState:
         return None
 
 
+def _check_views(
+    original: Iterable[tuple[str, torch.Tensor]],
+    private: Iterable[tuple[str, torch.Tensor]],
+    *,
+    error: type[Exception] = ValueError,
+) -> None:
+    """A disjoint copy must also preserve object ties and backing allocations."""
+    stores: set[Any] = set()
+
+    def signature(items: Iterable[tuple[str, torch.Tensor]]) -> list[tuple[Any, ...]]:
+        objects: dict[int, int] = {}
+        groups: dict[Any, int] = {}
+        result = []
+        for name, t in items:
+            storage = _storage_key(t)
+            stores.add(storage)
+            layout = (tuple(t.stride()), t.storage_offset()) if t.layout == torch.strided else ()
+            result.append((
+                name, objects.setdefault(id(t), len(objects)), groups.setdefault(storage, len(groups)),
+                t.device, t.dtype, t.layout, tuple(t.shape), layout, t.is_conj(), t.is_neg(),
+            ))
+        return result
+
+    if signature(original) != signature(private):
+        raise error("Tensor snapshot changed aliases or view layout")
+
+    # Separate frombuffer/from_numpy wrappers may cover the same bytes.
+    # deepcopy keys by storage identity and cannot reproduce this overlap.
+    ranges = []
+    for store in stores:
+        if isinstance(store, torch.UntypedStorage) and store.device.type in ("cpu", "cuda") and store.nbytes():
+            start = store.data_ptr()
+            ranges.append((str(store.device), start, start + store.nbytes()))
+    ranges.sort()
+    for (device, _, end), (other, start, _) in pairwise(ranges):
+        if device == other and start < end:
+            raise error("Tensor snapshot has overlapping storage allocations")
+
+
 def _toggle_views(value: torch.Tensor, template: torch.Tensor) -> torch.Tensor:
     if template.is_conj():
         value = value.conj()
@@ -327,8 +369,10 @@ def _copy_callable(model: _Callable, *, error: type[Exception] = ValueError) -> 
     snapshot = copy.deepcopy(model, _tensor_memo(value for _, value in source.tensors.values()))
     # Even a new top-level object may retain a child, container or tensor view.
     # Check before changing modes or making the first call.
-    if not source.owners.isdisjoint(_ModuleState(snapshot, error=error).owners):
+    private = _ModuleState(snapshot, error=error)
+    if not source.owners.isdisjoint(private.owners):
         raise error("Module snapshot shares module or tensor state with its source")
+    _check_views(source.tensor_edges, private.tensor_edges, error=error)
     return snapshot
 
 
@@ -338,4 +382,9 @@ def _copy_operands(inputs: tuple[Any, ...]) -> tuple[Any, ...]:
     original = {_storage_key(t) for t in inputs if isinstance(t, torch.Tensor)}
     if any(isinstance(t, torch.Tensor) and _storage_key(t) in original for t in private):
         raise ValueError("Operand snapshot shares tensor state with its source")
+    _check_views(_operand_tensors(inputs), _operand_tensors(private))
     return private
+
+
+def _operand_tensors(args: tuple[Any, ...]) -> Iterator[tuple[str, torch.Tensor]]:
+    return ((str(i), t) for i, t in enumerate(args) if isinstance(t, torch.Tensor))

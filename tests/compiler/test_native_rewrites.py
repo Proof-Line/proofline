@@ -332,6 +332,46 @@ def test_fx_probe_does_not_renormalize_parameters_before_first_call(with_buffer:
     assert model.weight.sum().item() == 7.
 
 
+class _AliasPair(nn.Module):
+    def __init__(self, kind: str):
+        super().__init__()
+        self.kind = kind
+        if kind == "overlap":
+            # Independent Storage objects whose byte ranges intersect.
+            raw = bytearray(20)
+            a = torch.frombuffer(raw, dtype=torch.float32, count=4)
+            b = torch.frombuffer(raw, dtype=torch.float32, count=4, offset=4)
+        else:
+            a = torch.zeros(4)
+            b = a.clone() if kind == "merge" else a[:]
+        self.register_buffer("a", a)
+        self.register_buffer("b", b)
+
+    def forward(self, x):
+        self.a.add_(1.)
+        return x + self.b[0]
+
+
+class _BrokenCopy(_AliasPair):
+    def __deepcopy__(self, memo):
+        obj = type(self)(self.kind)
+        obj.b = obj.a[:] if self.kind == "merge" else obj.b.clone()
+        return obj
+
+
+@pytest.mark.parametrize("kind", ["split", "merge", "overlap"])
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_module_snapshot_validates_storage_topology(kind: str, semantics: str) -> None:
+    typ = _AliasPair if kind == "overlap" else _BrokenCopy
+    model = typ(kind)
+    eager = typ(kind)
+    x = torch.zeros(1)
+    assert [eager(x).item() for _ in range(3)] == ([0, 0, 0] if kind == "merge" else [1, 2, 3])
+    with pytest.raises(fx.proxy.TraceError, match="alias|overlap"):
+        optimize_fx_module(model, x, semantics=semantics)
+    assert not model.a.any() and not model.b.any()
+
+
 class _Conjugate(nn.Module):
     def __init__(self):
         super().__init__()

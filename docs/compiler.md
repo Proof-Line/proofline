@@ -150,9 +150,12 @@ By contrast, generated Triton launchers must resolve lazy signs on their
 read-only operands just before passing raw pointers. This can require a
 temporary copy even for contiguous inputs. It is not general complex
 arithmetic support in Triton.
-If a custom copy retains a source
-module, a registration table, nested mutable state or dense tensor storage, capture fails
-before switching modes or running the probe. Live capture also declines
+Before switching modes or probing, capture checks both directions:
+a copy must not retain source state, and it must not split or merge
+tensor objects or storage groups. It also rejects distinct CPU or CUDA
+storage wrappers with overlapping byte ranges (for example, two calls
+to `torch.frombuffer` on the same array). Use views of one base tensor
+instead. Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call
 wrappers: tracing the class forward can skip hooks, while shape propagation
 can run hook closures on behalf of the caller. Inspecting an existing graph

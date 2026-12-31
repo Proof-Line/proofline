@@ -321,6 +321,49 @@ def test_worker_allows_read_only_nested_module_state(bench):
     assert row["parity_passed"] and row["measured_us"] > 0
 
 
+@pytest.mark.parametrize("source", ["module", "operands", "reconstructed"])
+def test_worker_rejects_snapshot_storage_topology_drift(bench, source):
+    raw = bytearray(20)
+    a = torch.frombuffer(raw, dtype=torch.float32, count=4)
+    b = torch.frombuffer(raw, dtype=torch.float32, count=4, offset=4)
+
+    class FalseCopy(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", torch.ones(4))
+            self.register_buffer("b", self.a[:])
+
+        def __deepcopy__(self, memo):
+            other = type(self)()
+            other.b = other.b.clone()
+            return other
+
+        def forward(self, x):
+            return x + int(self.a.data_ptr() == self.b.data_ptr())
+
+    class Borrow(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("a", a)
+
+        def __deepcopy__(self, memo):
+            other = type(self)()
+            other.a = b
+            return other
+
+        def forward(self, x):
+            self.a.add_(1.)
+            return x
+
+    if source == "operands":
+        row = bench(torch.add, torch.add, (a, b))
+    else:
+        row = bench(torch.nn.Identity(), FalseCopy() if source == "module" else Borrow(), (torch.ones(4),))
+    assert not a.any() and not b.any()
+    assert not row["parity_passed"] and row["measured_us"] is None
+    assert "alias" in row["failure"] or "overlap" in row["failure"]
+
+
 def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
     class Aliased(torch.Tensor):
         def __deepcopy__(self, memo):
