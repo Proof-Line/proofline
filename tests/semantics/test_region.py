@@ -81,6 +81,24 @@ def test_public_records_batch_preserves_shape_and_source() -> None:
     assert region.at(1).origin == "module.forward:1"
 
 
+def test_write_targets_are_dependencies_not_implicit_reads() -> None:
+    region = Region(
+        [
+            Instruction(8, "table", ()),
+            Instruction(1, "slice", (), alias=8),
+            Instruction(2, "rng", (), Effect.RANDOM),
+            Instruction(5, "update", (2,), Effect.STATE, writes=(1, 8)),
+            Instruction(7, "read", (8, 1, 5)),
+        ],
+        [7],
+    )
+    assert region.live() == [8, 1, 2, 5, 7]
+    assert region.at(5).write_storages == [8]
+    assert region.at(5).inputs == [2]
+    assert region.at(7).input_versions == [1, 1, 0]
+    assert region.dependencies(region.live()) == [[], [8], [8, 1], [2, 1, 8], [8, 1, 5]]
+
+
 def test_symbolic_shapes_do_not_concretize_during_capture() -> None:
     class Unknown:
         def __int__(self) -> int:

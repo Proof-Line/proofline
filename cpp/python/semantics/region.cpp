@@ -36,6 +36,7 @@ bind_region(py::module_& m) {
         .def_readonly("name", &Operation::name)
         .def_readonly("inputs", &Operation::inputs)
         .def_readonly("input_versions", &Operation::input_versions)
+        .def_readonly("write_storages", &Operation::write_storages)
         .def_readonly("parents", &Operation::parents)
         .def_readonly("users", &Operation::users)
         .def_readonly("uses", &Operation::uses)
@@ -67,6 +68,14 @@ bind_region(py::module_& m) {
         )
         .def("at", &Region::at, py::return_value_policy::reference_internal)
         .def("live", &Region::live, py::call_guard<py::gil_scoped_release>())
+        .def(
+            "dependencies",
+            [](const Region& region, const std::vector<Id>& active) {
+                return region.dependencies(active);
+            },
+            py::arg("active"),
+            py::call_guard<py::gil_scoped_release>()
+        )
         .def_property_readonly(
             "operations",
             [](const Region& region) {
