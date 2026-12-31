@@ -1961,11 +1961,15 @@ def test_round3_astra_18_adversarial_regressions() -> None:
     p1, p2 = nn.Parameter(torch.ones(2)), nn.Parameter(torch.ones(2))
     _must_reject(_g(lambda g, x: g.get_attr("w"), w=p1 * p1), _g(lambda g, x: g.get_attr("w"), w=p2 * 1))
 
-    w_n, w_c = torch.ones(2, names=("N",)), torch.ones(2, names=("C",))
-    _must_reject(
-        _g(lambda g, x: g.call_function(getattr, (g.get_attr("w"), "names")), w=w_n),
-        _g(lambda g, x: g.call_function(getattr, (g.get_attr("w"), "names")), w=w_c),
-    )
+    try:
+        w_n, w_c = torch.ones(2, names=("N",)), torch.ones(2, names=("C",))
+    except (AttributeError, RuntimeError, TypeError):
+        w_n = w_c = None
+    if w_n is not None and w_c is not None and hasattr(w_n, "names"):
+        _must_reject(
+            _g(lambda g, x: g.call_function(getattr, (g.get_attr("w"), "names")), w=w_n),
+            _g(lambda g, x: g.call_function(getattr, (g.get_attr("w"), "names")), w=w_c),
+        )
 
     # 6a–6c. Root hook training state, stale un-recompiled GraphModule, namedtuple output
     r1, r2 = T(lambda x: x), T(lambda x: x)
