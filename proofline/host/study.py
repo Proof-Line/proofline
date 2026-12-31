@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from proofline.config import use_config
 from proofline.host.ir import SemanticInput
@@ -144,10 +144,16 @@ class OptimizationStudy:
         return plan_execution(capture_dag(graph), waves)
 
     def discover(
-        self, axes: WorkloadAxes | None = None, *, action: str = "egraph"
+        self,
+        axes: WorkloadAxes | None = None,
+        *,
+        action: str = "egraph",
+        **options: Any,
     ) -> dict[str, Any]:
         case = self.case(axes)
-        result = self.engine.discover(self.program, action=action, **case.options())
+        result = self.engine.discover(
+            self.program, action=action, **case.options(), **options
+        )
         return self._report(case, result)
 
     def schedule(self, axes: WorkloadAxes | None = None) -> dict[str, Any]:
@@ -172,21 +178,39 @@ class OptimizationStudy:
         return self._report(case, result)
 
     def propose(
-        self, axes: WorkloadAxes | None = None
+        self,
+        axes: WorkloadAxes | None = None,
+        *,
+        via: Literal["kernel", "einsum"] = "kernel",
     ) -> tuple[OptimizationCandidate, ...]:
-        """Return the ranked standalone implementations with scoped evidence."""
-        from proofline.host.proposals import kernel_offers
+        """Rank one work boundary: the root kernel or its prepared contraction."""
+        from proofline.host.proposals import contraction_candidates, kernel_offers
 
-        return kernel_offers(self.problem, self.autoopt(axes))
+        if via == "kernel":
+            return kernel_offers(self.problem, self.autoopt(axes))
+        if via == "einsum":
+            limit = self._candidate_limit()
+            report = self.discover(
+                axes, action="einsum", emit_code=True, dispatch="eager"
+            )
+            with use_config(self.engine.config):
+                return contraction_candidates(
+                    self.problem, report, self.engine.constraints, limit
+                )
+        raise ValueError(f"Unknown proposal source: {via!r}")
 
-    def autoopt(self, axes: WorkloadAxes | None = None) -> dict[str, Any]:
-        """Respect both the study budget and the local portfolio limit."""
-        case = self.case(axes)
+    def _candidate_limit(self) -> int:
         limit = self.engine.config.effective_settings("autoopt")["max_candidates"]
         if self.problem.budget.max_candidates is not None:
             limit = min(limit, self.problem.budget.max_candidates)
         if limit == 0:
             raise ValueError("Candidate budget exhausted")
+        return limit
+
+    def autoopt(self, axes: WorkloadAxes | None = None) -> dict[str, Any]:
+        """Respect both the study budget and the local portfolio limit."""
+        case = self.case(axes)
+        limit = self._candidate_limit()
         result = self.engine.autoopt(
             self.program,
             **case.options(),

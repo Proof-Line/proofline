@@ -19,22 +19,23 @@ from proofline.compiler.tuning.semantic import TuningQuery
 from proofline.discovery.contractions import solve_einsum_and_hbl_io
 from proofline.discovery.stability import check_algebraic_stability
 from proofline.hardware.devices import dtype_bytes
+from proofline.host.ir import BoundTarget
 
 Record = dict[str, Any]
 
 
-def _matrix_exclusions(query: TuningQuery, scope: str) -> list[str]:
+def _matrix_exclusions(target: BoundTarget, scope: str, dtype: str) -> list[str]:
     reasons: list[str] = []
     if scope != "full_contraction":
         reasons.append(f"INCOMPLETE_CONTRACTION({scope})")
-    device = query.target.gpu
+    device = target.gpu
     if device.vendor not in ("nvidia", "amd"):
         reasons.append("REQUIRES_GPU")
-    elif query.target.constraints.limits.warp_size <= 0:
+    elif target.constraints.limits.warp_size <= 0:
         reasons.append("UNKNOWN_WARP_SIZE")
-    if query.dtype not in MATRIX_DTYPES:
+    if dtype not in MATRIX_DTYPES:
         reasons.append("REQUIRES_FP16_OR_BF16")
-    elif query.dtype == "bf16" and not device.supports_bf16:
+    elif dtype == "bf16" and not device.supports_bf16:
         reasons.append("TARGET_LACKS_BF16")
     return reasons
 
@@ -96,6 +97,23 @@ def contraction_offers(query: TuningQuery) -> tuple[Record, list[Record], list[R
         emit_code=True,
         dispatch="eager",
     )
+    offers, templates = solved_offers(plan, query.target)
+    return plan, offers, templates
+
+
+def solved_offers(
+    plan: Record, target: BoundTarget
+) -> tuple[list[Record], list[Record]]:
+    """Consume the same solved tree for linked and standalone contraction offers."""
+    if target.revision != plan["constraint_revision"] or plan["dispatch"] != "eager":
+        raise ValueError("Expected a contraction priced for eager calls on this target")
+    dtype = plan["dtype"]
+    layout = target.constraints.layouts[dtype]
+    if layout["packed"] or layout["trace_dtype"] != dtype:
+        raise ValueError(
+            f"No direct einsum implementation for {dtype}; "
+            "use contraction discovery to inspect the mathematical plan"
+        )
     eager = {"backend": "pytorch_eager", "launch_mode": "pytorch_eager"}
     offers = [
         _offer(
@@ -128,7 +146,7 @@ def contraction_offers(query: TuningQuery) -> tuple[Record, list[Record], list[R
         **tiles,
     }
     scope = plan["matrix_kernel_scope"]
-    reasons = _matrix_exclusions(query, scope)
+    reasons = _matrix_exclusions(target, scope, dtype)
     if reasons:
         # Keep the advisory tiles, never a price or a trial for a different job.
         template = {
@@ -144,7 +162,7 @@ def contraction_offers(query: TuningQuery) -> tuple[Record, list[Record], list[R
             "config_signature": _config_signature(config),
             "code": None,
         }
-        return plan, offers, [template]
+        return offers, [template]
 
     matrix = _offer(
         plan,
@@ -157,11 +175,11 @@ def contraction_offers(query: TuningQuery) -> tuple[Record, list[Record], list[R
     # The full tree is a single launch here. Its roofline is a model, not
     # compiler resource evidence or a claim to reach the fused HBL bound.
     m, n, k = tiles["BLOCK_M"], tiles["BLOCK_N"], tiles["BLOCK_K"]
-    threads = MATRIX_WARPS * query.target.constraints.limits.warp_size
+    threads = MATRIX_WARPS * target.constraints.limits.warp_size
     matrix.update(
         matrix_kernel_scope=scope,
-        smem_kb=(m + n) * k * MATRIX_STAGES * dtype_bytes(query.dtype) / 1024,
+        smem_kb=(m + n) * k * MATRIX_STAGES * dtype_bytes(dtype) / 1024,
         regs_per_thread=math.ceil(m * n / threads),
         resource_basis="input_stages_and_fp32_accumulators_only",
     )
-    return plan, [*offers, matrix], []
+    return [*offers, matrix], []

@@ -128,6 +128,24 @@ def _select_portfolio(
     return selected, pruned
 
 
+def rank_offers(
+    candidates: list[dict[str, Any]], dev: GPU, limit: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Complete the cost features and apply one native selection to a fresh catalog."""
+    for row in candidates:
+        if _extract_physical_features(row) is None:
+            _attach_physical_features(
+                row,
+                *_decompose_generic_features(
+                    float(row["predicted_wall_us"]),
+                    dev,
+                    str(row.get("launch_mode", "cuda_graph_capture")),
+                ),
+            )
+        row["config_signature"] = _config_signature(row.get("config") or {})
+    return _select_portfolio(candidates, dev, limit)
+
+
 def _select_neighbors(
     candidates: list[dict[str, Any]], dev: GPU, max_candidates: int
 ) -> list[dict[str, Any]]:
@@ -791,20 +809,7 @@ def _portfolio(
                     }
                 )
 
-    for c in candidates_raw:
-        # Ensure every candidate carries decomposed physical features (t_compute_us, t_memory_us, t_l2_us, t_launch_us)
-        if _extract_physical_features(c) is None:
-            _attach_physical_features(
-                c,
-                *_decompose_generic_features(
-                    float(c["predicted_wall_us"]),
-                    dev,
-                    str(c.get("launch_mode", "cuda_graph_capture")),
-                ),
-            )
-        c["config_signature"] = _config_signature(c.get("config") or {})
-
-    surviving, pruned = _select_portfolio(candidates_raw, dev, max_cands)
+    surviving, pruned = rank_offers(candidates_raw, dev, max_cands)
     pruned.extend(templates)
 
     wire_spec: dict[str, Any] = query.spec

@@ -60,6 +60,19 @@ def test_partial_work_never_competes_with_a_whole_tree(equation: str) -> None:
     assert template["code"] is None
 
 
+def test_packed_projection_is_not_a_dense_torch_implementation() -> None:
+    spec = _spec("mk,kn->mn")
+    report = pl.solve_einsum_and_hbl_io(
+        spec["equation"],
+        spec["dim_sizes"],
+        "h100",
+        dtype="w4a16",
+    )
+    assert report["hardware_optimal_tree"]["algebraic_certificate"]
+    with pytest.raises(ValueError, match="No direct einsum implementation"):
+        pl.auto_optimize_operator(spec, "h100", dtype="w4a16")
+
+
 def test_dispatch_cost_is_per_step_and_explicit() -> None:
     from proofline.hardware.devices import parse_device_spec
 

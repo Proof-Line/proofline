@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
 from proofline.optimization.problem import OptimizationProblem
+
+if TYPE_CHECKING:
+    from proofline.hardware.constraints import ConstraintIR
 
 Record = Mapping[str, Any]
 
@@ -130,3 +133,63 @@ def kernel_offers(
         )
         for row in report["surviving_candidates"]
     )
+
+
+def contraction_candidates(
+    problem: OptimizationProblem,
+    report: dict[str, Any],
+    machine: ConstraintIR,
+    limit: int,
+) -> tuple[OptimizationCandidate, ...]:
+    """The emitted ABI starts at prepared operands and ends before bias."""
+    from proofline.compiler.tuning.einsum import solved_offers
+    from proofline.compiler.tuning.portfolio import rank_offers
+    from proofline.host.ir import physical
+
+    with physical(machine) as target:
+        offers, _ = solved_offers(report, target)
+        selected, _ = rank_offers(offers, target.gpu, limit)
+
+    boundary = FrozenFacts(
+        {
+            "kind": "prepared_contraction",
+            "equation": report["equation"],
+            "dimensions": report["dim_sizes"],
+            "operands": report["operands"],
+            "sites": report["site_ids"],
+            "external_sites": report["boundary_site_ids"],
+            "external_bias": report["bias_epilogue"],
+        }
+    )
+    candidates = []
+    for row in selected:
+        certificate = row["algebraic_certificate"]
+        # Prices are observations about this derivation, not part of its identity.
+        steps = [
+            {key: step[key] for key in ("inputs", "pair", "out", "out_var")}
+            for step in row["cost_basis"]["steps"]
+        ]
+        conditions = ("prepared_operands",)
+        if row["backend"] == "triton":
+            conditions += ("cuda_or_hip", "contiguous", "inference_mode", "no_autocast")
+        candidate = bind_offer(
+            problem,
+            report["workload_revision"],
+            boundary,
+            row,
+            precision=report["dtype"],
+            derivation=FrozenFacts(
+                {"tree_revision": certificate["tree_revision"], "steps": steps}
+            ),
+            conditions=conditions,
+        )
+        candidates.append(
+            candidate.record(
+                "algorithm",
+                "real_sum_product",
+                "algebraic_proof",
+                certificate["method"],
+                certificate,
+            )
+        )
+    return tuple(candidates)

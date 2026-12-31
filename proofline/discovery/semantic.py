@@ -16,6 +16,7 @@ from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline._native.semantic_search import Contraction, Projection
+    from proofline.discovery.contractions import Dispatch
 
 Report = dict[str, Any]
 
@@ -81,6 +82,7 @@ def _search(
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
     emit_code: bool = False,
+    dispatch: Dispatch = "graph",
 ) -> Report:
     from proofline.discovery.egraph import evaluate_expression
 
@@ -110,6 +112,7 @@ def _search(
             verify_z3=verify_z3,
             operand_bytes=widths,
             emit_code=emit_code,
+            dispatch=dispatch,
         )
         # The contraction ABI consumes materialized operands, including
         # transposed linear weights and any upstream non-product subgraphs.
@@ -223,7 +226,7 @@ def discover_ir(
         options
     ):
         raise ValueError("Expression search options apply to egraph and expr only")
-    if action in ("egraph", "expr") and {"atomic_dims", "verify_z3", "emit_code"}.intersection(options):
+    if action in ("egraph", "expr") and {"atomic_dims", "verify_z3", "emit_code", "dispatch"}.intersection(options):
         raise ValueError("Contraction options apply to einsum only")
     axes: Report = WorkloadAxes(batch_size, prompt_len, context_len).options()
     with study_target(target) as device:

@@ -161,6 +161,22 @@ recording a build, sample or measurement. `evidence.matches(choice,
 context_revision=...)` checks identity, not the truth of the report.
 See [invalidation examples](../tests/journeys/test_candidate_evidence.py).
 
+### Is a contraction comparable to its root kernel?
+
+`study.propose(prefill, via="einsum")` runs linked contraction search with
+eager dispatch costs. The backend emits the selected tree and baseline.
+The same resource checks and ranking used in AutoOpt admit complete offers.
+Each carries the checked [finite sum identity](discovery.md) separately
+from the predicted costs and Python syntax check. The identity need not
+change across machines; the prediction does.
+
+For `F.linear(x @ w, v, b)`, the root linear kernel consumes the **result**
+of `x @ w` and includes bias. The prepared contraction consumes `x, w, v.T`
+and **excludes** bias. Both refer to the same site but have distinct
+comparison revisions. `candidate.boundary.to_dict()` lists exactly which
+operands the generated contraction takes. A packed storage model can still
+be analyzed without a corresponding dense PyTorch implementation.
+
 ### Can two operations run at the same time?
 
 ```python
