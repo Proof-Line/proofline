@@ -28,6 +28,34 @@ main() {
     require(diagonal[1].steps.front().cost.work == 3, "missing diagonal cost");
     const auto hyper = contract({"i", "i", "i"}, "", dims, device, false);
     require(hyper[2].total.work == 9, "shared index reduced too early");
+    const auto replay = [&](const std::vector<Join>& joins) {
+        return price_joins({"ij", "jk", "kl"}, "li", dims, device, {}, joins);
+    };
+    const auto swapped = replay({{2, 1, "lj"}, {3, 0, "li"}});
+    require(swapped.steps[0].lhs == 2 && swapped.steps[0].rhs == 1, "lost operand order");
+    require(swapped.steps[0].output == "lj", "lost intermediate layout");
+    require(swapped.total.work == paths[1].total.work, "explicit work differs from DP");
+    require(swapped.total.traffic == paths[1].total.traffic, "explicit traffic differs from DP");
+    const auto direct = replay({{0, 1, {}}, {3, 2, {}}});
+    require(direct.total.wall_us == paths[0].total.wall_us, "explicit price differs from fold");
+    for (const std::vector<Join>& invalid : std::vector<std::vector<Join>>{
+             {{1, 2, {}}},
+             {{0, 0, {}}, {3, 2, {}}},
+             {{3, 2, {}}, {0, 1, {}}},
+             {{0, 1, {}}, {0, 2, {}}},
+             {{0, 1, "ii"}, {3, 2, {}}},
+             {{0, 1, "i"}, {3, 2, {}}},
+             {{0, 1, {}}, {3, 2, "il"}},
+         }) {
+        try {
+            replay(invalid);
+            require(false, "malformed contraction order accepted");
+        } catch (const std::invalid_argument&) {}
+    }
+    const auto retained =
+        price_joins({"i", "i", "i"}, "", dims, device, {4, 2, 1}, {{0, 2, "i"}, {1, 3, ""}});
+    require(retained.total.work == hyper[2].total.work, "lost multiply-referenced index");
+    require(retained.total.traffic == 3 * (4 + 2 + 1 + 2 * 2) + 2, "mixed element widths");
     const auto tiles = balance_tiles({5, 1}, {5, 5}, {{0, 1}}, {6}, 3, 8, 1e-6);
     require(tiles[0] == 3 && tiles[1] == 3, "asymmetric tile split");
 }

@@ -74,6 +74,23 @@ bind_discovery(py::module_& m) {
         py::arg("exact"),
         py::call_guard<py::gil_scoped_release>()
     );
+    py::class_<Join>(m, "Join").def(
+        py::init<std::size_t, std::size_t, std::optional<std::string>>(),
+        py::arg("lhs"),
+        py::arg("rhs"),
+        py::arg("output") = std::nullopt
+    );
+    m.def(
+        "price_joins",
+        &price_joins,
+        py::arg("operands"),
+        py::arg("output"),
+        py::arg("dimensions"),
+        py::arg("machine"),
+        py::arg("operand_bytes"),
+        py::arg("joins"),
+        py::call_guard<py::gil_scoped_release>()
+    );
     m.def(
         "balance_tiles",
         &balance_tiles,

@@ -23,6 +23,19 @@ struct Tensor {
     std::string order;
 };
 
+struct Operand {
+    Tensor tensor;
+    std::size_t id;
+};
+
+std::size_t
+position(const std::vector<Operand>& live, std::size_t id) {
+    const auto it = std::ranges::find(live, id, &Operand::id);
+    if (it == live.end())
+        throw std::invalid_argument("Contraction input is not live");
+    return static_cast<std::size_t>(it - live.begin());
+}
+
 struct State {
     Cost cost;
     Subset left{};
@@ -101,6 +114,55 @@ class Contractions {
     pair(const Tensor& a, const Tensor& b, const Tensor& out) const {
         const Axes axes = a.axes | b.axes;
         return cost(elements(axes) * (axes == out.axes ? 1 : 2), a.bytes + b.bytes + out.bytes);
+    }
+
+    struct Selection {
+        std::size_t lhs, rhs;
+        Tensor result;
+        Cost cost;
+    };
+
+    Selection
+    select_pair(
+        const std::vector<Operand>& active,
+        std::optional<Objective> greedy,
+        const Join* join
+    ) const {
+        // An axis referenced three or more times always survives a binary
+        // contraction. With two references, it can disappear only if both
+        // belong to this pair and it is not an output axis.
+        Axes seen = 0, twice = 0, always = target.axes;
+        for (const Operand& operand : active) {
+            always |= twice & operand.tensor.axes;
+            twice |= seen & operand.tensor.axes;
+            seen |= operand.tensor.axes;
+        }
+        const auto evaluate = [&](std::size_t i, std::size_t j) {
+            const Tensor& a = active[i].tensor;
+            const Tensor& b = active[j].tensor;
+            const Axes axes = (a.axes | b.axes) & (always | (twice & (a.axes ^ b.axes)));
+            const Tensor out{axes, elements(axes) * machine.element_bytes, {}};
+            return Selection{i, j, out, pair(a, b, out)};
+        };
+        if (join) {
+            if (join->lhs == join->rhs)
+                throw std::invalid_argument("A join requires two distinct live inputs");
+            return evaluate(position(active, join->lhs), position(active, join->rhs));
+        }
+        Selection best = evaluate(0, 1);
+        if (!greedy)
+            return best;
+
+        // Keep the first minimum, including the historical tie break for work.
+        const auto metric = *greedy == Objective::Work ? &Cost::work : &Cost::wall_us;
+        for (std::size_t i = 0; i < active.size(); ++i) {
+            for (std::size_t j = i + 1; j < active.size(); ++j) {
+                const auto trial = evaluate(i, j);
+                if (trial.cost.*metric < best.cost.*metric)
+                    best = trial;
+            }
+        }
+        return best;
     }
 
     void
@@ -263,7 +325,12 @@ public:
     }
 
     Path
-    fold(std::optional<Objective> greedy) const {
+    fold(
+        std::optional<Objective> greedy,
+        std::optional<std::span<const Join>> prescribed = std::nullopt
+    ) const {
+        if (prescribed && prescribed->size() != inputs.size() - 1)
+            throw std::invalid_argument("Expected a complete binary contraction order");
         Path path;
         if (inputs.size() == 1) {
             path.total = cost(elements(inputs[0].axes), inputs[0].bytes + target.bytes);
@@ -271,51 +338,26 @@ public:
             return path;
         }
 
-        struct Operand {
-            Tensor tensor;
-            std::size_t id;
-        };
-
         std::vector<Operand> active;
         for (const Tensor& tensor : inputs) {
             active.push_back({tensor, active.size()});
         }
         while (active.size() > 1) {
-            // An axis referenced three or more times always survives a binary
-            // contraction. An axis referenced twice survives iff only one of
-            // those occurrences belongs to the pair.
-            Axes seen = 0, twice = 0, always = target.axes;
-            for (const Operand& operand : active) {
-                always |= twice & operand.tensor.axes;
-                twice |= seen & operand.tensor.axes;
-                seen |= operand.tensor.axes;
-            }
-            std::size_t lhs = 0, rhs = 1;
-            Tensor result{};
-            Cost best{};
-            const std::size_t candidates = greedy ? active.size() : 2;
-            for (std::size_t i = 0; i < candidates; ++i) {
-                for (std::size_t j = i + 1; j < candidates; ++j) {
-                    const Tensor& a = active[i].tensor;
-                    const Tensor& b = active[j].tensor;
-                    const Axes axes = (a.axes | b.axes) & (always | (twice & (a.axes ^ b.axes)));
-                    const Tensor out{axes, elements(axes) * machine.element_bytes, {}};
-                    const Cost local = pair(a, b, out);
-                    const bool better = greedy == Objective::Work ? local.work < best.work
-                                                                  : local.wall_us < best.wall_us;
-                    if ((i == 0 && j == 1) || better) {
-                        lhs = i;
-                        rhs = j;
-                        result = out;
-                        best = local;
-                    }
-                }
-            }
+            const Join* join = prescribed ? &(*prescribed)[path.steps.size()] : nullptr;
+            auto [lhs, rhs, result, best] = select_pair(active, greedy, join);
             const Operand& a = active[lhs];
             const Operand& b = active[rhs];
             const bool last = active.size() == 2;
             result.order = last && !greedy ? target.order
                                            : project(result.axes, a.tensor.order + b.tensor.order);
+            if (join && join->output) {
+                const auto& requested = *join->output;
+                if (requested.size() != result.order.size()
+                    || project(result.axes, requested) != requested
+                    || (last && requested != target.order))
+                    throw std::invalid_argument("Invalid contraction output order");
+                result.order = requested;
+            }
             path.total = path.total + best;
             record(
                 path,
@@ -324,9 +366,9 @@ public:
                 last ? 0 : result.bytes
             );
             const std::size_t id = inputs.size() + path.steps.size() - 1;
-            active.erase(active.begin() + rhs);
-            if (greedy) {
-                active.erase(active.begin() + lhs);
+            active.erase(active.begin() + std::max(lhs, rhs));
+            if (greedy || join) {
+                active.erase(active.begin() + std::min(lhs, rhs));
                 active.push_back({std::move(result), id});
             } else {
                 active[0] = {std::move(result), id};
@@ -370,6 +412,19 @@ contract_with_widths(
         return {std::move(baseline), std::move(arithmetic), std::move(latency)};
     }
     return {std::move(baseline), problem.fold(Objective::Work), problem.fold(Objective::Latency)};
+}
+
+Path
+price_joins(
+    const std::vector<std::string>& operands,
+    const std::string& output,
+    const std::unordered_map<char, double>& dimensions,
+    Machine machine,
+    const std::vector<double>& operand_bytes,
+    const std::vector<Join>& joins
+) {
+    const Contractions problem(operands, output, dimensions, machine, operand_bytes);
+    return problem.fold(std::nullopt, std::span<const Join>(joins));
 }
 
 std::vector<double>

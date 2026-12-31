@@ -58,6 +58,23 @@ std::array<Path, 3> contract_with_widths(
     std::span<const double> operand_bytes
 );
 
+// A complete binary plan over the same stable IDs. Optional output orders
+// may permute live intermediate axes, never introduce or discard an axis.
+struct Join {
+    std::size_t lhs;
+    std::size_t rhs;
+    std::optional<std::string> output;
+};
+
+Path price_joins(
+    const std::vector<std::string>& operands,
+    const std::string& output,
+    const std::unordered_map<char, double>& dimensions,
+    Machine machine,
+    const std::vector<double>& operand_bytes,
+    const std::vector<Join>& joins
+);
+
 // Balance an optimal log-tile vector while respecting projected memory budgets.
 std::vector<double> balance_tiles(
     std::vector<double> tiles,
