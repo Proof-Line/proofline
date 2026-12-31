@@ -41,6 +41,7 @@ from proofline.experiments.measurement.storage import (
     _has_overlapping_distinct_storages,
     _meta_storage_identity_key,
     _storage_identity_key,
+    _tensor_or_base_has_grad,
 )
 from proofline.experiments.measurement.type_inspection import (
     _collect_orig_mutable_ids,
@@ -205,7 +206,7 @@ def _validate_supported_input_graph(
             raise ValueError("Cannot snapshot an inference tensor in example_input.")
         if val.layout != torch.strided:
             raise ValueError(f"Unsupported non-strided tensor layout {val.layout} in example_input.")
-        if val.grad is not None:
+        if _tensor_or_base_has_grad(val):
             raise ValueError(
                 f"example_input {type(val).__qualname__} carries a non-None .grad tensor, "
                 "which isolated cloning and torch.no_grad execution cannot preserve."

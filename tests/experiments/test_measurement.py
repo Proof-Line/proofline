@@ -26,6 +26,31 @@ from proofline.experiments.measurement.statistics import _regression_interval
 from proofline.experiments.policy import MeasurementPolicy, measurements, tolerances
 
 
+@pytest.mark.parametrize("diagnostic", [True, False])
+@pytest.mark.parametrize("read", ["_version", "is_leaf"])
+def test_paired_snapshot_metadata_cannot_verify_a_different_branch(read: str, diagnostic: bool) -> None:
+    from proofline.experiments.error_locator import locate_operator_error
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            return x + 1 if (x._version == 0 if self.version else not x.is_leaf) else x + 2
+
+    class Wrong(torch.nn.Module):
+        def forward(self, x):
+            return x + 2
+
+    ref = Conditional()
+    ref.version = read == "_version"
+    x = torch.zeros(1, requires_grad=True) + 0
+    assert ref(x).eq(1).all() and Wrong()(x).eq(2).all()
+    with pytest.raises(ValueError, match=read):
+        if diagnostic:
+            locate_operator_error(ref, Wrong(), x, backend="cpu", dtype="fp32")
+        else:
+            benchmark_pair(ref, Wrong(), x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+    assert x._version == 0 and not x.is_leaf
+
+
 @pytest.mark.parametrize("place", ["input", "buffer"])
 @pytest.mark.parametrize("diagnostic", [True, False])
 def test_paired_evidence_cannot_normalize_inference_tensors(place: str, diagnostic: bool) -> None:

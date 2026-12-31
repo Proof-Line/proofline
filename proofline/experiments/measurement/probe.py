@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _SnapshotReads
 from proofline._utils import sanitize_json as _sanitize_json
 from proofline.experiments.measurement.contracts import (
     _FP32_REFERENCE_SCOPE,
@@ -166,7 +167,8 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
                 trial.device.target, trial.device.index, seed=trial.seed, tracker=trial.rng_tracker
             ),
         ):
-            out_base_raw = base_par(*pos_b_par, **kw_b_par)
+            with _SnapshotReads(detached=False):
+                out_base_raw = base_par(*pos_b_par, **kw_b_par)
             trial.device.synchronize()
             out_devs_b = _collect_tensor_devices(out_base_raw)
             if any(not _device_matches_target(d, trial.device.target) for d in out_devs_b):
@@ -184,7 +186,8 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
                 trial.device.target, trial.device.index, seed=trial.seed, tracker=trial.rng_tracker
             ),
         ):
-            out_cand_raw = cand_par(*pos_c_par, **kw_c_par)
+            with _SnapshotReads(detached=False):
+                out_cand_raw = cand_par(*pos_c_par, **kw_c_par)
             trial.device.synchronize()
             out_devs_c = _collect_tensor_devices(out_cand_raw)
             if any(not _device_matches_target(d, trial.device.target) for d in out_devs_c):
@@ -305,7 +308,8 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
                     if not prec_state.get("verified", False):
                         prec_unverified = True
                     else:
-                        out_fp32_raw = base_fp32(*pos_fp32, **kw_fp32)
+                        with _SnapshotReads(detached=False):
+                            out_fp32_raw = base_fp32(*pos_fp32, **kw_fp32)
                         trial.device.synchronize()
                         fp32_mut_init = _input_mutated(snap_fp32, (pos_fp32, kw_fp32))
                         post_in_f32 = _capture_input_origin_map((pos_fp32, kw_fp32)) if fp32_mut_init else None

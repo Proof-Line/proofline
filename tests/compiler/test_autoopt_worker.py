@@ -445,6 +445,28 @@ def test_worker_refuses_shared_enum_state(bench, reference, binding):
     assert not x.any() and x._version == 0
 
 
+@pytest.mark.parametrize("read", ["_version", "_base", "_is_view"])
+@pytest.mark.parametrize("operand", [True, False])
+def test_worker_checks_snapshot_metadata_reads_before_timing(bench, read, operand):
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            value = getattr(x if operand else self.cell, read)
+            special = value() if read == "_is_view" else value == 0 if read == "_version" else value is not None
+            return x + 1 if special else x + 2
+
+    model = Conditional()
+    base = torch.zeros(4)
+    view = base[1:3]
+    if not operand:
+        model.register_buffer("cell", view)
+    x = view if operand else torch.zeros(2)
+    assert model(x).eq(1).all()
+    row = bench(model, lambda x: x + 2, (x,))
+    assert not row["parity_passed"] and read in row["failure"]
+    assert row["measured_us"] is None and not row["parity_checks"]
+    assert view._version == 0 and view._base is base and not base.any()
+
+
 @pytest.mark.parametrize("place", ["input", "cases", "factory", "state", "output"])
 @pytest.mark.parametrize("reference", [True, False])
 def test_worker_refuses_inference_tensors(bench, place, reference):

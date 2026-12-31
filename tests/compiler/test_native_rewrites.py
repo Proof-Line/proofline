@@ -907,6 +907,33 @@ def test_missing_gradient_is_not_a_symbolic_tensor(attr: str) -> None:
 
 
 @_LIVE_ENTRIES
+@pytest.mark.parametrize("read", ["_version", "_base", "_is_view", "is_leaf", "grad_fn"])
+def test_eager_only_snapshot_metadata_reads_are_not_proof(entry: str, verify: bool, read: str) -> None:
+    class Conditional(nn.Module):
+        def forward(self, x):
+            if torch.is_tensor(x):  # no metadata read on an FX Proxy
+                value = getattr(x, read)
+                if read == "_version":
+                    special = value == 0
+                elif read == "_is_view":
+                    special = value()
+                elif read == "is_leaf":
+                    special = not value
+                else:
+                    special = value is not None
+                if special:
+                    return x + 1
+            return x + 2
+
+    base = torch.zeros(1, 4, requires_grad=True)
+    x = base[:, 1:3]
+    assert Conditional()(x).eq(1).all()
+    with pytest.raises((fx.proxy.TraceError, ValueError), match=read):
+        _capture_entry(Conditional(), x, entry, verify)
+    assert x._version == 0 and x._base is base and x.grad_fn is not None and not x.any()
+
+
+@_LIVE_ENTRIES
 def test_detach_does_not_disguise_parameter_inputs(entry: str, verify: bool) -> None:
     class ByType(nn.Module):
         def forward(self, x):

@@ -15,6 +15,7 @@ from proofline._tensor_snapshot import (
     _copy_callable,
     _copy_operands,
     _ModuleState,
+    _SnapshotReads,
 )
 
 
@@ -68,7 +69,11 @@ def _call(fn, inputs, device, timed, flush):
     gpu_rng = torch.cuda.get_rng_state(device) if device.type == "cuda" else None
     if flush is not None:
         flush.zero_()
-    if timed and device.type == "cuda":
+    if not timed:
+        with _SnapshotReads():
+            out = fn(*args)
+        elapsed = 0.0
+    elif device.type == "cuda":
         start = torch.cuda.Event(enable_timing=True)
         end = torch.cuda.Event(enable_timing=True)
         start.record()

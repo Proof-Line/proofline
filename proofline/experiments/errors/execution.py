@@ -13,6 +13,7 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _SnapshotReads
 from proofline.experiments.errors.capture import (
     _call_model_with_example,
     _run_hooked_capture,
@@ -150,7 +151,9 @@ class Replay:
             inputs: tuple[Any, Any] = self.fresh_inputs(dtype)
             with _strict_fp32_precision(self.device) if strict else contextlib.nullcontext():
                 with torch.no_grad():
-                    output: Any = _to_cpu_detached_tree(_call_model_with_example(model, inputs))
+                    with _SnapshotReads(detached=False):
+                        raw = _call_model_with_example(model, inputs)
+                    output: Any = _to_cpu_detached_tree(raw)
                 _sync_device(self.device)
                 return output
 

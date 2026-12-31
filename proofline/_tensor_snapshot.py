@@ -270,6 +270,33 @@ def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
     return False
 
 
+_SNAPSHOT_HISTORY = frozenset({"_version", "is_leaf", "grad_fn", "retains_grad"})
+_DETACHED_READS = _SNAPSHOT_HISTORY | {"_base", "_is_view"}
+
+
+class _SnapshotReads(torch.overrides.TorchFunctionMode):
+    """Reject observations that could differ on both copies of a probe.
+
+    A path guarded by torch.is_tensor(x) won't consult an FX proxy.
+    Intercept actual eager reads during validation, never in timed regions.
+    The paired runner reconstructs view bases; detached FX/worker copies
+    preserve storage aliasing but not the autograd view chain.
+    """
+
+    def __init__(self, error: type[Exception] = ValueError, *, detached: bool = True) -> None:
+        super().__init__()
+        self.error = error
+        self.unsupported = _DETACHED_READS if detached else _SNAPSHOT_HISTORY
+
+    def __torch_function__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
+        name = getattr(func, "__name__", "")
+        if name == "__get__":
+            name = getattr(func.__self__, "__name__", "")
+        if name in self.unsupported:
+            raise self.error(f"Cannot preserve tensor.{name} during snapshot validation")
+        return func(*args, **(kwargs or {}))
+
+
 class _ModuleState:
     """Retain immediate references at every reachable ordinary state object.
 

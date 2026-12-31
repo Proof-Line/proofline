@@ -23,8 +23,10 @@ from proofline._tensor_snapshot import (
     _check_views,
     _copy_callable,
     _copy_operands,
+    _DETACHED_READS,
     _ModuleState,
     _operand_tensors,
+    _SnapshotReads,
     _tensor_attributes,
     _tensor_or_base_has_grad,
 )
@@ -432,7 +434,7 @@ def _fixed_bindings(root: nn.Module, tracer: fx.Tracer) -> Iterator[_ModuleState
 
 class _ValueProxy(fx.Proxy):
     def __getattr__(self, name: str) -> Any:
-        if name in {"_version", "_base", "grad", "_grad", "grad_fn", "is_leaf", "retains_grad"}:
+        if name in _DETACHED_READS or name in {"grad", "_grad"}:
             # Copies don't carry the autograd graph or version counter.
             # A Proxy for an absent grad would also fail an 'is None' test.
             raise fx.proxy.TraceError(f"Cannot preserve tensor.{name} during FX capture")
@@ -766,7 +768,8 @@ def _check_capture(
             # Execute the generated forward on the same *set of bindings*:
             # GraphModule itself omits unused attributes, including state
             # that a missed write can leave entirely absent from the graph.
-            output = type(gm).forward(private, *args) if traced else private(*args)
+            with _SnapshotReads(fx.proxy.TraceError):
+                output = type(gm).forward(private, *args) if traced else private(*args)
             if (path := state.changed()) is not None:
                 raise fx.proxy.TraceError(f"Uncaptured Python state effects at {path}")
             effects = [

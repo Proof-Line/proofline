@@ -186,9 +186,11 @@ state and inputs. Inference tensors have no version counter, and copying
 them as ordinary tensors can reverse a `torch.is_inference` branch. Live
 capture refuses them before tracing. `torch.no_grad()` does not give
 ordinary tensors this restriction. FX
-also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`
-or `._base`: neither autograd history nor the identity of optional
-attributes is part of a detached inference snapshot. Probes retain the
+also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`,
+`._version`, `._is_view()` or `._base`: neither autograd history nor the
+initial version counter is part of a detached inference snapshot.
+The eager probe checks history and view reads even when a Python branch
+like `torch.is_tensor(x)` bypasses the tracing proxy. Probes retain the
 `requires_grad` flag, Parameter type and Buffer registration without
 retaining autograd history. Do not branch on
 symbolic metadata with Python identity tests such as

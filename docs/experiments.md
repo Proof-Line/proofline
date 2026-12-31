@@ -21,6 +21,10 @@ never adds a predictive forward pass to a stateful callable.
 For both measurements and diagnostics, provide ordinary inputs and module
 state, not tensors created in inference mode. A private clone could lose
 the inference flag and change both implementations before comparison.
+Initial validation also rejects reliance on a tensor's absolute version
+counter or autograd history, which the private copies do not reproduce.
+This read check does not instrument timed calls. The paired copier can
+still reconstruct input view bases and compare write effects.
 
 For a live selector, pass `--constraints` or `--gpu` to also model a target.
 Python callers can use `target=machine` on either live API. The prediction

@@ -590,7 +590,9 @@ The check covers a method receiver
 (such as a saved `list.pop` or `tensor.copy_`) or a partial application.
 Plain Python functions supplied directly as operators are trusted code;
 do not use their closures as private mutable state. Copies and checks
-are outside the timing interval.
+are outside the timing interval. Untimed validation also rejects reads of
+a tensor's original version, autograd history or view ancestry. Storage
+aliases can be preserved even when this metadata cannot.
 A failure or exception has no usable timing; keep the diagnostic rather
 than inventing a latency. Use `cases=[tail_args]`
 for extra shapes and `input_factory=lambda seed: ...` for independent input
