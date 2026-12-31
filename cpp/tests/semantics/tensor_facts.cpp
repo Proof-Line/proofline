@@ -199,4 +199,14 @@ main() {
     const auto matched = infer_tensor(observed, {&x, 1});
     assert(matched.type == observed.type);
     assert((matched.constraints == std::vector<std::string>{"8 == B", "32 == S"}));
+
+    // Regression: symbolic expand(3, 4) on (N, 4) allows N == 1 or N == 3 (expandable(N, 3)),
+    // while concrete non-unit (2, 4).expand(3, 4) and (N, 4).expand(1, 4) stay strict equalities.
+    const auto sym_exp = evaluate("expand", {tensor({"N", "4"}), scalar("3"), scalar("4")});
+    assert(sym_exp.type.shape == Shape({"3", "4"}));
+    assert((sym_exp.constraints == std::vector<std::string>{"expandable(N, 3)"}));
+    const auto unit_exp = evaluate("expand", {tensor({"N", "4"}), scalar("1"), scalar("4")});
+    assert((unit_exp.constraints == std::vector<std::string>{"N == 1"}));
+    const auto bad_exp = evaluate("expand", {tensor({"2", "4"}), scalar("3"), scalar("4")});
+    assert((bad_exp.constraints == std::vector<std::string>{"2 == 3"}));
 }

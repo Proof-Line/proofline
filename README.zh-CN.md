@@ -36,8 +36,8 @@
 再输出经过校验的 PyTorch 源码补丁或优化 kernel，确认无误后再上 GPU 实测。
 ```
 
-- **按需加载的内置 Skill（`proofline skill`）**：随包附带 32 篇按任务拆分的 Markdown 手册（`proofline skill --list`）。Agent 只需按需拉取当前任务页（如 `compile`、`fit`、`paired`、`forge`、`microkernel`、`locate-error`），不把大段文档塞爆上下文。
-- **原生 MCP 服务（`proofline mcp`）**：通过 stdio 暴露 **21 个 JSON-RPC 工具**，与 CLI、Python SDK 共享同一套 C++23 引擎与双 IR 契约（[MCP 说明](docs/mcp.md)）。
+- **按需加载的内置 Skill（`proofline skill`）**：随包附带 33 篇按任务拆分的 Markdown 手册（`proofline skill --list`）。Agent 只需按需拉取当前任务页（如 `compile`、`verify`、`fit`、`paired`、`forge`、`microkernel`、`locate-error`），不把大段文档塞爆上下文。
+- **原生 MCP 服务（`proofline mcp`）**：通过 stdio 暴露 **22 个 JSON-RPC 工具**，与 CLI、Python SDK 共享同一套 C++23 引擎与双 IR 契约（[MCP 说明](docs/mcp.md)）。
 - **机器友好契约**：所有子命令均支持 `--json`、确定性版本指纹（`semantic_revision` / `binding_revision` / `constraint_revision`）以及零 GPU CI 退化门禁（`--fail-on-regression`）。
 
 ## 核心能力
@@ -154,12 +154,12 @@ assert check["semantic_revision"] == tile["semantic_revision"] == squeeze["seman
 
 | 任务流 | CLI 子命令 | 核心能力与文档入口 |
 | --- | --- | --- |
-| **Agent 与配置底座** | `skill`, `config`, `constraints`, `solve`, `mcp` | 32 篇内置 Skill、TOML/JSON 覆盖配置（[config](docs/configuration.md)）、自定义成本程序（[program](docs/program.md)）、[约束 IR](docs/constraint-ir.md)、[21 个 MCP 工具](docs/mcp.md) |
+| **Agent 与配置底座** | `skill`, `config`, `constraints`, `solve`, `mcp` | 33 篇内置 Skill、TOML/JSON 覆盖配置（[config](docs/configuration.md)）、自定义成本程序（[program](docs/program.md)）、[约束 IR](docs/constraint-ir.md)、[22 个 MCP 工具](docs/mcp.md) |
 | **源码编译与补丁导出** | `source`, `compile`, `pareto` | 静态 Python AST → 张量 SSA → 可编辑工程与 `git apply` 补丁（[source-ir](docs/source-ir.md)、[deployment](docs/source-deployment.md)），带守卫的 Triton/CUDA Autograd 与重计算导出（[source-export](docs/source-export.md)），[双 IR 复用](docs/dual-ir.md) |
 | **单卡与万卡集群规划** | `check`, `fit`, `diff`, `plan`, `cluster` | PyTorch / HF `config.json` / `.safetensors` / `.gguf` / `.onnx`、MLA/MoE/VLM、LoRA/GRPO/扩散模型、1k–10k 卡 NVL72/Clos ETTR 与 PD 分离推理、离线 `--html` 报告、[免费 CPU CI 门禁](.github/actions/proofline-gate/action.yml) |
 | **算法发现与底层调度** | `discover`, `blueprint`, `optimize`, `schedule` | DAG 感知张量 E-Graph、精确 Shearer/HBL 多级 I/O 下界、半环/Blelloch/SSD 对偶、前反向联合融合与重计算、32-bank SMEM CuTe XOR Swizzle、[GEMM/Attention/MoE/归约调度](docs/scheduling.md) |
 | **微核锻造与自动闭环** | `forge`, `autoopt`, `autoloop` | 6 档启动开销计价、AST 校验 Triton/CUDA 骨架、FX 降级、跨厂商 `microkernel` 压榨 + 0-SFU Estrin FMA 卸载、静态 `audit-kernel`（[forge 文档](docs/forge.md)）、LOO 在线校准优化闭环 |
-| **验证、排错与实机标定** | `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | PTX/Triton HB 屏障与 Z3 `int32`/TMA 审计、因果 FP32 逐层误差定位、Chrome Trace/NCU/SASS/Inductor 对账、L2 刷新交替 95% CI 实测、15 秒实机硬件标定 |
+| **验证、排错与实机标定** | `verify`, `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | 统一模型/FX/算子/`pcc-v1` 差分验证预言机（数值、反向梯度、stride、别名与多调用状态）、PTX/Triton HB 屏障与 Z3 `int32`/TMA 审计、因果 FP32 逐层误差定位、Chrome Trace/NCU/SASS/Inductor 对账、L2 刷新交替 95% CI 实测、15 秒实机硬件标定 |
 
 ## 内置硬件预设与模型边界
 

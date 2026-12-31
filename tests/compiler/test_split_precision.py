@@ -53,6 +53,7 @@ def test_fp32_partial_and_merge_replay_the_same_score_envelope() -> None:
         input_bound=sigma,
         approx_exp=partial["approx_exp"],
         score_scale=0.125,
+        value_dtype="bf16",
     )
     output: dict[str, Any] = partial["outputs"]["O_part"]
     for key in ("atol", "rtol", "lo", "hi", "max_total_error"):

@@ -27,6 +27,7 @@ _VERBS: tuple[str, ...] = (
     "bench",
     "autoloop",
     "locate-error",
+    "verify",
     "verify-ptx",
     "calibrate",
     "lint-triton",

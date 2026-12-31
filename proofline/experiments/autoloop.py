@@ -1168,10 +1168,59 @@ class OptimizationSession(SessionStore):
             "baseline": bench_rep.get("baseline"), "candidate": bench_rep.get("candidate"),
             "phase_scope": "fwd", "seed": seed,
         }
-        # Step 4: Automatic error localization when parity gate fails
+        # Step 4: Dynamic multi-call state & backward verification gate + automatic error localization
         err_loc_sum: dict[str, Any] | None = None
         par_rep: Mapping[str, object] = as_mapping(bench_rep.get("parity"))
-        if bench_rep.get("ok") and par_rep.get("checked") is True and par_rep.get("passed") is False:
+        if (
+            bench_rep.get("ok")
+            and check_parity
+            and par_rep.get("checked") is True
+            and par_rep.get("passed") is True
+            and isinstance(reference, RuntimeCall)
+            and isinstance(implementation, RuntimeCall)
+        ):
+            try:
+                from torch import nn as _torch_nn
+
+                from proofline.compiler.op_contract_probe import verify_model_equivalence
+
+                if not (
+                    isinstance(reference.model, _torch_nn.Module)
+                    and isinstance(implementation.model, _torch_nn.Module)
+                ):
+                    raise TypeError("non-module runtime call")
+                is_train_mode = not bool(cfg["eval_mode"])
+                dyn_rep = verify_model_equivalence(
+                    reference.model,
+                    implementation.model,
+                    reference.inputs,
+                    num_calls=2,
+                    rtol=float(rtol if rtol is not None else 1e-3),
+                    atol=float(atol if atol is not None else 1e-3),
+                    check_strides=False,
+                    check_data_ptr_independence=False,
+                    check_state_parity=True,
+                    check_backward=is_train_mode,
+                    stress_layouts=False,
+                    eval_mode=not is_train_mode,
+                    localize_on_fail=False,
+                )
+                dyn_diag = dyn_rep.to_agent_dict()
+                bench_rep["dynamic_verification"] = dyn_diag
+                if not dyn_rep.passed:
+                    par_mut = dict(par_rep)
+                    par_mut["passed"] = False
+                    par_mut["reason"] = f"{dyn_rep.verdict}: {dyn_rep.suggested_action}"
+                    par_mut["dynamic_verification"] = dyn_diag
+                    bench_rep["parity"] = par_mut
+                    par_rep = par_mut
+                    err_loc_sum = {
+                        "summary": dyn_diag,
+                        "recommendations": [dyn_rep.suggested_action],
+                    }
+            except Exception:
+                pass
+        if bench_rep.get("ok") and par_rep.get("checked") is True and par_rep.get("passed") is False and err_loc_sum is None:
             try:
                 el = locate_error_ir(reference, implementation, **runtime_options, ptx_source=ptx_source)
                 err_loc_sum = {

@@ -358,9 +358,14 @@ EGraph::match(Id id, const Term& term, const RewritePolicy& policy) {
                 if (rms) {
                     propose({"matmul", {unit, weight}, {}, "norm_gamma_absorb"});
                 } else {
+                    Shape bias_shape;
+                    if (b.size() > 2)
+                        bias_shape.assign(b.begin(), b.end() - 2);
+                    bias_shape.push_back(1);
+                    bias_shape.push_back(b.back());
                     const Id bias = intern(
                         {"matmul", {norm.inputs[2], rhs}, {}, "layernorm_affine_absorb"},
-                        {1, b.back()},
+                        bias_shape,
                         true
                     );
                     if (unit == missing || weight == missing || bias == missing)

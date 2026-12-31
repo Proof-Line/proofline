@@ -190,6 +190,8 @@ private:
         // dimensions. Keep nested predicates outside the tape vocabulary.
         if (name == "broadcastable" && depth_ == 1)
             return (a == b) || (a == 1) || (b == 1);
+        if (name == "expandable" && depth_ == 1)
+            return (a == b) || (a == 1);
         if (name == "broadcast") {
             // Zero and one broadcast to zero. Test the smaller subtree so
             // left-folded broadcasts don't double the tape at every level.

@@ -341,16 +341,9 @@ def evaluate_expression(
     if verify_numeric and preset and current_config().source_for("egraphs", preset).startswith("package:"):
         witness = _run_pure_python_schwartz_zippel(preset)
     elif verify_numeric and tensors:
+        witness = check_extraction(original, selected, tensors)
         if any(len(spec["shape"]) > 2 for spec in tensors.values()):
-            # Native projection admits a common batch prefix or an unbatched
-            # operand. Every allowed rewrite acts independently on each slice.
-            sample: dict[str, dict[str, Any]] = {
-                name: {**spec, "shape": spec["shape"][-2:]} for name, spec in tensors.items()
-            }
-            witness = check_extraction(original, selected, sample)
-            witness["sample"] = "one batch slice"
-        else:
-            witness = check_extraction(original, selected, tensors)
+            witness["sample"] = "full batched prefix"
     expr: str = original.render(False) if source_text is None else source_text
     if surrogate:
         witness["arithmetic_dtype"] = arithmetic

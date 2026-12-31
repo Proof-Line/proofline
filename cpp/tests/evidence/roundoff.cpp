@@ -66,4 +66,30 @@ main() {
         assert(result.trace.back().name == "cvt_out_bf16");
         assert(result.trace[result.trace.size() - 2].name == "atomic_add_x2");
     }
+
+    // Regression 1: FlashAttention PV cast p.to(v.dtype) must propagate FP16 narrowing error.
+    // Counterexample: n_kv=2, d_head=16, |x|<=1, scale=1 -> actual FP16 PV replay error 9.173e-5.
+    const Study fa_fp16 = estimate({Pattern::FlashAttention, fp16, fp32, 2, 1., false, 1, 16, 1.});
+    assert(fa_fp16.output.envelope());
+    assert(fa_fp16.output.envelope()->error() > 9.1731272e-5);
+    assert(assess(fa_fp16.output, AllClose{2e-5, 5e-4}).verdict == Verdict::Unproved);
+    bool saw_pv_cast = false;
+    for (const Step& st : fa_fp16.trace)
+        if (st.name == "cvt_pv_fp16")
+            saw_pv_cast = true;
+    assert(saw_pv_cast);
+
+    // Regression 2: Unscaled QK^T overflow before * scale must never certify finite.
+    const Study qk_ovf =
+        estimate({Pattern::FlashAttention, fp32, fp32, 2, std::ldexp(1., 62), false, 1, 32, std::ldexp(1., -125)});
+    assert(qk_ovf.output.failure() && qk_ovf.output.failure()->may_overflow);
+    const Study qk_ok =
+        estimate({Pattern::FlashAttention, fp32, fp32, 2, std::ldexp(1., 60), false, 1, 32, std::ldexp(1., -125)});
+    assert(qk_ok.output.envelope() && std::abs(qk_ok.trace.front().result.envelope()->hi - 1.) < 1e-12);
+
+    // Regression 3: Distinct custom formats sharing a name must still apply narrowing & overflow checks.
+    const Format custom_acc{"same_name", 24, -126, fp32.maximum};
+    const Format custom_out{"same_name", 11, -14, 65504.};
+    const Study same_name_ovf = estimate({Pattern::Reduction, custom_out, custom_acc, 1, 70000.});
+    assert(same_name_ovf.output.failure() && same_name_ovf.output.failure()->may_overflow);
 }

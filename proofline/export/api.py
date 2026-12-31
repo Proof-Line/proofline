@@ -96,8 +96,19 @@ class SourcePlan:
         )
         return result
 
-    def compile(self) -> nn.Module:
-        """Bind the plan to live weights, or instantiate a selector on the host."""
+    def compile(
+        self,
+        *,
+        verify: bool = False,
+        check_backward: bool = False,
+        stress_layouts: bool = True,
+    ) -> nn.Module:
+        """Bind the plan to live weights, or instantiate a selector on the host.
+
+        Set `verify=True` to run `verify_model_equivalence` automatically against the
+        original model (multi-call state + optional backward gradients + stress layouts)
+        before returning the compiled module.
+        """
         from .live import materialize
 
         unit: Captured = self._unit
@@ -105,7 +116,7 @@ class SourcePlan:
         model: nn.Module = unit.model
         if unit.instantiate is not None:
             model = unit.instantiate().train(plan.manifest["mode"] == "training")
-        return materialize(
+        compiled = materialize(
             model,
             plan.entry.original,
             plan.entry.source,
@@ -116,6 +127,27 @@ class SourcePlan:
                 for path, file in plan.dependencies.items()
             },
         )
+        if verify:
+            from proofline.compiler.op_contract_probe import verify_model_equivalence
+
+            rep = verify_model_equivalence(
+                model,
+                compiled,
+                unit.call.inputs,
+                num_calls=2,
+                check_strides=False,
+                check_data_ptr_independence=False,
+                check_state_parity=True,
+                check_backward=check_backward or (plan.manifest["mode"] == "training"),
+                stress_layouts=stress_layouts,
+                eval_mode=(plan.manifest["mode"] != "training"),
+            )
+            if not rep.passed:
+                raise RuntimeError(
+                    f"Proofline compiled module failed dynamic verification ({rep.verdict}): "
+                    f"{rep.suggested_action}"
+                )
+        return compiled
 
     def export(
         self, output: Path | str | None = None, *, patch: Path | str | None = None
@@ -288,6 +320,8 @@ def compile(
     objective: str | None = None,
     memory_budget_mb: float | None = None,
     source_ir: Image | None = None,
+    verify: bool = False,
+    check_backward: bool = False,
 ) -> nn.Module:
     """Apply the same regional rewrites to a live, source-backed PyTorch model.
 
@@ -311,4 +345,4 @@ def compile(
         objective=objective,
         memory_budget_mb=memory_budget_mb,
         source_ir=source_ir,
-    ).compile()
+    ).compile(verify=verify, check_backward=check_backward)

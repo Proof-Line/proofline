@@ -22,6 +22,7 @@ two runtime properties against the installed PyTorch version on CPU:
 from __future__ import annotations
 
 import copy
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -29,13 +30,6 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
-
-from proofline.compiler.fx_rewrites import (
-    _CONTIGUOUS_OUTPUT_FUNCTIONS,
-    _PRESERVE_FORMAT_LIKE_FUNCTIONS,
-    optimize_fx_module,
-)
-from proofline.semantics.fx import _PURE, _VIEWS
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,17 +79,62 @@ class OpContractReport:
 
 @dataclass(frozen=True, slots=True)
 class FxEquivalenceFailure:
-    """One differential discrepancy between original and Proofline-optimized FX execution."""
+    """One differential discrepancy between reference and candidate execution."""
 
     call_index: int
     check: str
     detail: str
+    layout: str = "original"
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "call_index": self.call_index,
+            "layout": self.layout,
             "check": self.check,
             "detail": self.detail,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ModelEquivalenceReport:
+    """Compact differential equivalence report for arbitrary PyTorch reference vs candidate."""
+
+    passed: bool
+    verdict: str
+    num_calls: int
+    checked_calls: int
+    matched_exception_calls: int
+    layouts_tested: tuple[str, ...]
+    max_fwd_abs_diff: float | None
+    max_grad_abs_diff: float | None
+    nonfinite_detected: bool
+    first_diverging_op: str | None
+    suggested_action: str
+    failures: tuple[FxEquivalenceFailure, ...] = ()
+
+    def to_agent_dict(self) -> dict[str, Any]:
+        """Return a token-efficient, strict-JSON failure/pass contract for AI coding agents."""
+        first = self.failures[0].to_dict() if self.failures else None
+        return {
+            "passed": self.passed,
+            "verdict": self.verdict,
+            "checked_calls": self.checked_calls,
+            "matched_exception_calls": self.matched_exception_calls,
+            "layouts_tested": list(self.layouts_tested),
+            "max_fwd_abs_diff": self.max_fwd_abs_diff,
+            "max_grad_abs_diff": self.max_grad_abs_diff,
+            "nonfinite_detected": self.nonfinite_detected,
+            "first_diverging_op": self.first_diverging_op,
+            "first_failure": first,
+            "failure_count": len(self.failures),
+            "suggested_action": self.suggested_action,
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            **self.to_agent_dict(),
+            "num_calls": self.num_calls,
+            "failures": [f.to_dict() for f in self.failures],
         }
 
 
@@ -111,15 +150,46 @@ class FxEquivalenceReport:
     failures: tuple[FxEquivalenceFailure, ...] = ()
     matched_exception_calls: int = 0
     compile_exception_matched: bool = False
+    verdict: str = "PASS"
+    max_fwd_abs_diff: float | None = None
+    max_grad_abs_diff: float | None = None
+    layouts_tested: tuple[str, ...] = ("original",)
+    first_diverging_op: str | None = None
+    suggested_action: str = "Equivalent across all checked calls, layouts, and state invariants."
+
+    def to_agent_dict(self) -> dict[str, Any]:
+        first = self.failures[0].to_dict() if self.failures else None
+        return {
+            "passed": self.passed,
+            "verdict": self.verdict,
+            "semantics": self.semantics,
+            "checked_calls": self.checked_calls,
+            "matched_exception_calls": self.matched_exception_calls,
+            "compile_exception_matched": self.compile_exception_matched,
+            "layouts_tested": list(self.layouts_tested),
+            "max_fwd_abs_diff": self.max_fwd_abs_diff,
+            "max_grad_abs_diff": self.max_grad_abs_diff,
+            "first_diverging_op": self.first_diverging_op,
+            "first_failure": first,
+            "failure_count": len(self.failures),
+            "suggested_action": self.suggested_action,
+            "stats": dict(self.stats),
+        }
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "passed": self.passed,
+            "verdict": self.verdict,
             "semantics": self.semantics,
             "num_calls": self.num_calls,
             "checked_calls": self.checked_calls,
             "matched_exception_calls": self.matched_exception_calls,
             "compile_exception_matched": self.compile_exception_matched,
+            "layouts_tested": list(self.layouts_tested),
+            "max_fwd_abs_diff": self.max_fwd_abs_diff,
+            "max_grad_abs_diff": self.max_grad_abs_diff,
+            "first_diverging_op": self.first_diverging_op,
+            "suggested_action": self.suggested_action,
             "stats": dict(self.stats),
             "failures": [f.to_dict() for f in self.failures],
         }
@@ -497,6 +567,12 @@ def probe_torch_op_contracts(
     `_PURE`, and `_VIEWS` across contiguous, gapped-slice, transposed, broadcast-expanded,
     storage-offset, and empty tensors.
     """
+    from proofline.compiler.fx_rewrites import (
+        _CONTIGUOUS_OUTPUT_FUNCTIONS,
+        _PRESERVE_FORMAT_LIKE_FUNCTIONS,
+    )
+    from proofline.semantics.fx import _PURE, _VIEWS
+
     fixtures = _make_layout_fixtures(seed=seed)
     violations: list[OpContractViolation] = []
     skipped: list[str] = []
@@ -794,36 +870,58 @@ def _flatten_tensors(obj: Any, path: str = "out") -> list[tuple[str, Tensor]]:
     return []
 
 
+def _safe_max_abs_diff(expected: Tensor, actual: Tensor) -> tuple[float | None, bool]:
+    """Compute finite max abs diff and detect non-finite mismatches without raising."""
+    if expected.numel() == 0 or expected.shape != actual.shape:
+        return 0.0, False
+    try:
+        e_f = expected.detach().to(torch.float64)
+        a_f = actual.detach().to(torch.float64)
+        e_fin = torch.isfinite(e_f)
+        a_fin = torch.isfinite(a_f)
+        nonfinite = bool((~e_fin).any().item() or (~a_fin).any().item())
+        both_fin = e_fin & a_fin
+        if not bool(both_fin.any().item()):
+            return (0.0 if not nonfinite else None), nonfinite
+        diff = float((e_f[both_fin] - a_f[both_fin]).abs().max().item())
+        return (diff if math.isfinite(diff) else None), nonfinite
+    except Exception:
+        return None, False
+
+
 def _compare_outputs(
     expected: Any,
     actual: Any,
     *,
     call_index: int,
+    layout: str = "original",
     path: str,
     rtol: float,
     atol: float,
     check_strides: bool,
     failures: list[FxEquivalenceFailure],
+    diff_tracker: list[float],
+    nonfinite_flag: list[bool],
 ) -> None:
     if isinstance(expected, Tensor):
         if not isinstance(actual, Tensor):
             failures.append(
                 FxEquivalenceFailure(
-                    call_index, "output_type", f"{path}: expected Tensor, got {type(actual).__name__}"
+                    call_index, "output_type", f"{path}: expected Tensor, got {type(actual).__name__}", layout
                 )
             )
             return
         if expected.dtype != actual.dtype:
             failures.append(
                 FxEquivalenceFailure(
-                    call_index, "dtype", f"{path}: expected dtype {expected.dtype}, got {actual.dtype}"
+                    call_index, "dtype", f"{path}: expected dtype {expected.dtype}, got {actual.dtype}", layout
                 )
             )
             return
         if expected.shape != actual.shape:
             failures.append(
                 FxEquivalenceFailure(
-                    call_index, "shape", f"{path}: expected shape {tuple(expected.shape)}, got {tuple(actual.shape)}"
+                    call_index, "shape", f"{path}: expected shape {tuple(expected.shape)}, got {tuple(actual.shape)}", layout
                 )
             )
             return
@@ -835,6 +933,7 @@ def _compare_outputs(
                         "contiguity",
                         f"{path}: expected is_contiguous={expected.is_contiguous()}, "
                         f"got {actual.is_contiguous()} (strides {expected.stride()} vs {actual.stride()})",
+                        layout,
                     )
                 )
             elif expected.stride() != actual.stride():
@@ -843,13 +942,19 @@ def _compare_outputs(
                         call_index,
                         "stride",
                         f"{path}: expected stride {expected.stride()}, got {actual.stride()}",
+                        layout,
                     )
                 )
+        mdiff, has_nf = _safe_max_abs_diff(expected, actual)
+        if mdiff is not None:
+            diff_tracker.append(mdiff)
+        if has_nf:
+            nonfinite_flag[0] = True
         try:
             torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol, equal_nan=True)
         except AssertionError as exc:
             failures.append(
-                FxEquivalenceFailure(call_index, "value", f"{path}: {str(exc).splitlines()[0]}")
+                FxEquivalenceFailure(call_index, "value", f"{path}: {str(exc).splitlines()[0]}", layout)
             )
         return
 
@@ -861,6 +966,7 @@ def _compare_outputs(
                     "container",
                     f"{path}: expected {type(expected).__name__} len={len(expected)}, "
                     f"got {type(actual).__name__} len={len(actual) if hasattr(actual, '__len__') else 'N/A'}",
+                    layout,
                 )
             )
             return
@@ -869,18 +975,21 @@ def _compare_outputs(
                 e_item,
                 a_item,
                 call_index=call_index,
+                layout=layout,
                 path=f"{path}[{i}]",
                 rtol=rtol,
                 atol=atol,
                 check_strides=check_strides,
                 failures=failures,
+                diff_tracker=diff_tracker,
+                nonfinite_flag=nonfinite_flag,
             )
         return
 
     if isinstance(expected, Mapping):
         if not isinstance(actual, Mapping) or set(expected.keys()) != set(actual.keys()):
             failures.append(
-                FxEquivalenceFailure(call_index, "mapping_keys", f"{path}: mapping keys mismatch")
+                FxEquivalenceFailure(call_index, "mapping_keys", f"{path}: mapping keys mismatch", layout)
             )
             return
         for k in expected:
@@ -888,18 +997,23 @@ def _compare_outputs(
                 expected[k],
                 actual[k],
                 call_index=call_index,
+                layout=layout,
                 path=f"{path}[{k!r}]",
                 rtol=rtol,
                 atol=atol,
                 check_strides=check_strides,
                 failures=failures,
+                diff_tracker=diff_tracker,
+                nonfinite_flag=nonfinite_flag,
             )
         return
 
     if isinstance(expected, float) and isinstance(actual, float):
+        if math.isfinite(expected) and math.isfinite(actual):
+            diff_tracker.append(abs(expected - actual))
         if abs(expected - actual) > atol + rtol * abs(expected):
             failures.append(
-                FxEquivalenceFailure(call_index, "scalar_float", f"{path}: {expected!r} vs {actual!r}")
+                FxEquivalenceFailure(call_index, "scalar_float", f"{path}: {expected!r} vs {actual!r}", layout)
             )
         return
 
@@ -910,17 +1024,624 @@ def _compare_outputs(
                 "scalar",
                 f"{path}: expected {expected!r} ({type(expected).__name__}), "
                 f"got {actual!r} ({type(actual).__name__})",
+                layout,
             )
         )
 
 
-def _snapshot_state(module: nn.Module) -> dict[str, tuple[Tensor, int]]:
+def _snapshot_state(module: Any) -> dict[str, tuple[Tensor, int]]:
+    if not isinstance(module, nn.Module):
+        return {}
     snap: dict[str, tuple[Tensor, int]] = {}
     for name, p in module.named_parameters():
         snap[f"param:{name}"] = (p.detach().clone(), int(p._version))
     for name, b in module.named_buffers():
         snap[f"buffer:{name}"] = (b.detach().clone(), int(b._version))
     return snap
+
+
+def _make_noncontig_offset_view(t: Tensor) -> Tensor:
+    """Return a value-identical view with storage_offset >= 1 and non-contiguous stride."""
+    if t.numel() == 0 or t.dim() == 0:
+        return t.detach().clone().requires_grad_(t.requires_grad)
+    padded_shape = tuple(int(s) + (1 if i == t.dim() - 1 else 0) for i, s in enumerate(t.shape))
+    total_padded = 1
+    for d in padded_shape:
+        total_padded *= d
+    backing = torch.empty(total_padded + 1, dtype=t.dtype, device=t.device)
+    view_pad = backing[1:].view(*padded_shape)
+    slices = tuple(slice(0, int(s)) for s in t.shape)
+    view = view_pad[slices]
+    with torch.no_grad():
+        view.copy_(t.detach())
+    return view.detach().requires_grad_(t.requires_grad)
+
+
+def _derive_stress_inputs(supplied: tuple[Any, ...]) -> list[tuple[str, tuple[Any, ...]]]:
+    """Derive deterministic layout-stress input suites preserving logical values and object ties."""
+    cases: list[tuple[str, tuple[Any, ...]]] = [("original", supplied)]
+    flat = _flatten_tensors(supplied, path="in")
+    if not flat:
+        return cases
+
+    # 1) Non-contiguous + storage_offset >= 1 view (preserves identical object references)
+    memo_nc: dict[int, Any] = {}
+
+    def _to_nc(x: Any) -> Any:
+        if isinstance(x, Tensor):
+            if id(x) not in memo_nc:
+                memo_nc[id(x)] = _make_noncontig_offset_view(x)
+            return memo_nc[id(x)]
+        if isinstance(x, tuple):
+            return tuple(_to_nc(v) for v in x)
+        if isinstance(x, list):
+            return [_to_nc(v) for v in x]
+        if isinstance(x, dict):
+            return {k: _to_nc(v) for k, v in x.items()}
+        return copy.deepcopy(x)
+
+    if any(t.dim() >= 1 and t.numel() > 0 for _, t in flat):
+        cases.append(("noncontig_offset", tuple(_to_nc(v) for v in supplied)))
+
+    # 2) 4D channels_last stress layout when any 4D tensor has spatial/channel extent > 1
+    has_4d = any(
+        t.dim() == 4 and t.numel() > 0 and int(t.shape[1]) > 1 and int(t.shape[2]) * int(t.shape[3]) > 1
+        for _, t in flat
+    )
+    if has_4d:
+        memo_cl: dict[int, Any] = {}
+
+        def _to_cl(x: Any) -> Any:
+            if isinstance(x, Tensor):
+                if id(x) not in memo_cl:
+                    if x.dim() == 4 and x.numel() > 0:
+                        memo_cl[id(x)] = (
+                            x.detach()
+                            .to(memory_format=torch.channels_last)
+                            .requires_grad_(x.requires_grad)
+                        )
+                    else:
+                        memo_cl[id(x)] = x.detach().clone().requires_grad_(x.requires_grad)
+                return memo_cl[id(x)]
+            if isinstance(x, tuple):
+                return tuple(_to_cl(v) for v in x)
+            if isinstance(x, list):
+                return [_to_cl(v) for v in x]
+            if isinstance(x, dict):
+                return {k: _to_cl(v) for k, v in x.items()}
+            return copy.deepcopy(x)
+
+        cases.append(("channels_last", tuple(_to_cl(v) for v in supplied)))
+
+    return cases
+
+
+def _enable_float_input_grads(obj: Any) -> list[tuple[str, Tensor]]:
+    """Mark every floating-point leaf tensor in cloned inputs `requires_grad_(True)`."""
+    leaves: list[tuple[str, Tensor]] = []
+    seen: set[int] = set()
+    for path, t in _flatten_tensors(obj, path="in"):
+        if id(t) in seen:
+            continue
+        seen.add(id(t))
+        if t.is_floating_point():
+            t.requires_grad_(True)
+            leaves.append((path, t))
+    return leaves
+
+
+def _weighted_scalar_loss(out: Any) -> Tensor | None:
+    """Build a deterministic non-uniform scalar projection so swapped outputs cannot cancel."""
+    terms: list[Tensor] = []
+    for _, t in _flatten_tensors(out, path="out"):
+        if t.is_floating_point() and t.requires_grad and t.numel() > 0:
+            probe = torch.linspace(
+                0.5, 1.5, t.numel(), device=t.device, dtype=t.dtype
+            ).reshape(t.shape)
+            terms.append((t * probe).sum())
+    if not terms:
+        return None
+    acc = terms[0]
+    for item in terms[1:]:
+        acc = acc + item
+    return acc
+
+
+def _classify_failures(
+    failures: Sequence[FxEquivalenceFailure],
+    first_diverging_op: str | None = None,
+) -> tuple[str, str]:
+    """Map concrete failure checks to a single actionable verdict and 1-line next step."""
+    if not failures:
+        return "PASS", "Equivalent across all checked calls, layouts, gradients, and state invariants."
+    first = failures[0]
+    chk = first.check
+    if chk in ("grad_value", "grad_missing", "grad_unexpected", "grad_shape", "grad_dtype", "backward_exception"):
+        return (
+            "GRAD_DRIFT",
+            f"Backward gradient mismatch ({first.detail}); inspect custom autograd/checkpoint/detach boundaries.",
+        )
+    if chk in ("contiguity", "stride"):
+        return (
+            "STRIDE_OR_LAYOUT_DRIFT",
+            f"Output layout/stride diverged on '{first.layout}' ({first.detail}); preserve memory_format or materialize contiguous copy before layout-sensitive ops.",
+        )
+    if chk in (
+        "data_ptr_aliasing",
+        "storage_aliasing",
+        "input_output_storage_aliasing",
+        "input_output_data_ptr_aliasing",
+    ):
+        return (
+            "ALIASING_DRIFT",
+            f"Storage aliasing parity failed ({first.detail}); disable CSE/in-place reuse on tensors whose storage identity is observable.",
+        )
+    if chk in (
+        "state_version_delta",
+        "state_value_drift",
+        "initial_state_drift",
+        "caller_state_version",
+        "caller_state_value",
+    ):
+        return (
+            "STATE_DRIFT",
+            f"Parameter/buffer state drifted across calls ({first.detail}); avoid baking or mutating shared weights/buffers during compilation or tracing.",
+        )
+    if chk == "all_calls_raised":
+        return (
+            "ALL_CALLS_RAISED",
+            f"Both models raised on every call with 0 successful forwards ({first.detail}); fix the input spec/shapes or pass allow_all_exceptions=True if testing exception-only parity.",
+        )
+    if chk in ("unexpected_exception", "missing_exception", "exception_type_mismatch", "optimize_raised"):
+        return (
+            "EXCEPTION_MISMATCH",
+            f"Exception behavior diverged on '{first.layout}' ({first.detail}); inspect view/shape guards or fall back to semantics='exact'.",
+        )
+    if chk in ("output_type", "dtype", "shape", "container", "mapping_keys", "scalar"):
+        return (
+            "STRUCTURAL_MISMATCH",
+            f"Output structure/dtype/shape changed ({first.detail}); align candidate return contract with reference.",
+        )
+    op_hint = f" around `{first_diverging_op}`" if first_diverging_op else ""
+    return (
+        "VALUE_DRIFT",
+        f"Numerical drift on '{first.layout}'{op_hint} ({first.detail}); run locate-error or relax/disable algebraic reassociation/fusion.",
+    )
+
+
+def _try_localize_first_op(
+    reference: Any,
+    candidate: Any,
+    supplied: tuple[Any, ...],
+    *,
+    rtol: float,
+    atol: float,
+    eval_mode: bool,
+) -> str | None:
+    """Best-effort hook into Proofline's error locator to pinpoint the first diverging layer."""
+    if not (isinstance(reference, nn.Module) and isinstance(candidate, nn.Module)):
+        return None
+    try:
+        from proofline.experiments.error_locator import locate_numerical_error
+
+        inp = supplied[0] if len(supplied) == 1 else supplied
+        rep = locate_numerical_error(
+            reference,
+            candidate,
+            inp,
+            eval_mode=eval_mode,
+            rtol=rtol,
+            atol=atol,
+        )
+        ll = rep.get("layer_localization")
+        if isinstance(ll, Mapping):
+            first_layer = ll.get("first_divergence_layer")
+            if isinstance(first_layer, Mapping) and first_layer.get("path"):
+                return str(first_layer["path"])
+        sm = rep.get("summary")
+        if isinstance(sm, Mapping):
+            culprit = sm.get("primary_culprit_op")
+            if isinstance(culprit, Mapping) and culprit.get("path"):
+                return str(culprit["path"])
+    except Exception:
+        return None
+    return None
+
+
+def verify_model_equivalence(
+    reference: Callable[..., Any],
+    candidate: Callable[..., Any],
+    example_inputs: Any,
+    *,
+    num_calls: int = 2,
+    rtol: float = 1e-4,
+    atol: float = 1e-4,
+    check_strides: bool = True,
+    check_data_ptr_independence: bool = True,
+    check_state_parity: bool = True,
+    check_backward: bool = False,
+    stress_layouts: bool = False,
+    eval_mode: bool = True,
+    localize_on_fail: bool = False,
+    allow_all_exceptions: bool = False,
+) -> ModelEquivalenceReport:
+    """Differentially verify ANY candidate PyTorch module/callable against a reference.
+
+    Designed as a zero-GPU, deterministic oracle for coding agents and compiler passes:
+      1. Preserves input object identity `(z, z)`, shared storage views, strides, and `storage_offset`.
+      2. Optionally sweeps layout stress variants (`noncontig_offset`, 4D `channels_last`).
+      3. Runs `num_calls` consecutive calls to detect multi-call parameter/buffer `_version` drift.
+      4. Optionally runs deterministic non-uniform backward pass verifying input & parameter gradients.
+      5. Checks output-to-output and output-to-input aliasing matrices, strides, and exception types.
+      6. Produces a compact, JSON-safe `agent_diagnosis` with optional `first_diverging_op` localization.
+    """
+    if num_calls < 1:
+        raise ValueError(f"num_calls must be >= 1, got {num_calls}")
+
+    supplied: tuple[Any, ...] = (
+        tuple(example_inputs) if isinstance(example_inputs, (tuple, list)) else (example_inputs,)
+    )
+    layout_suites = _derive_stress_inputs(supplied) if stress_layouts else [("original", supplied)]
+    failures: list[FxEquivalenceFailure] = []
+    fwd_diffs: list[float] = []
+    grad_diffs: list[float] = []
+    nonfinite_flag = [False]
+    checked_calls = 0
+    matched_exception_calls = 0
+    first_matched_exc: tuple[str, Exception] | None = None
+
+    for layout_name, layout_inputs in layout_suites:
+        ref = copy.deepcopy(reference)
+        cand = copy.deepcopy(candidate)
+        if isinstance(ref, nn.Module):
+            ref.train(not eval_mode)
+        if isinstance(cand, nn.Module):
+            cand.train(not eval_mode)
+
+        before_ref_state = _snapshot_state(ref)
+        before_cand_state = _snapshot_state(cand)
+        shared_state_keys = sorted(set(before_ref_state.keys()) & set(before_cand_state.keys()))
+
+        if check_state_parity and layout_name == "original":
+            for key in shared_state_keys:
+                r_val, _ = before_ref_state[key]
+                c_val, _ = before_cand_state[key]
+                if r_val.shape == c_val.shape and r_val.dtype == c_val.dtype:
+                    try:
+                        torch.testing.assert_close(c_val, r_val, rtol=rtol, atol=atol, equal_nan=True)
+                    except AssertionError:
+                        failures.append(
+                            FxEquivalenceFailure(
+                                -1, "initial_state_drift", f"candidate {key} drifted before first call", layout_name
+                            )
+                        )
+
+        for call_idx in range(num_calls):
+            ref_inputs = _clone_arg(layout_inputs)
+            cand_inputs = _clone_arg(layout_inputs)
+            ref_in_leaves = _enable_float_input_grads(ref_inputs) if check_backward else []
+            cand_in_leaves = _enable_float_input_grads(cand_inputs) if check_backward else []
+            if check_backward:
+                if isinstance(ref, nn.Module):
+                    ref.zero_grad(set_to_none=True)
+                if isinstance(cand, nn.Module):
+                    cand.zero_grad(set_to_none=True)
+
+            ref_state_pre = _snapshot_state(ref)
+            cand_state_pre = _snapshot_state(cand)
+
+            ref_err: Exception | None = None
+            cand_err: Exception | None = None
+            ref_out: Any = None
+            cand_out: Any = None
+
+            ctx_ref = torch.enable_grad() if check_backward else torch.no_grad()
+            with ctx_ref:
+                try:
+                    ref_out = ref(*ref_inputs)
+                except Exception as exc:
+                    ref_err = exc
+            ctx_cand = torch.enable_grad() if check_backward else torch.no_grad()
+            with ctx_cand:
+                try:
+                    cand_out = cand(*cand_inputs)
+                except Exception as exc:
+                    cand_err = exc
+
+            if ref_err is not None or cand_err is not None:
+                if ref_err is None:
+                    failures.append(
+                        FxEquivalenceFailure(
+                            call_idx,
+                            "unexpected_exception",
+                            f"reference succeeded, candidate raised {type(cand_err).__name__}: {cand_err}",
+                            layout_name,
+                        )
+                    )
+                elif cand_err is None:
+                    failures.append(
+                        FxEquivalenceFailure(
+                            call_idx,
+                            "missing_exception",
+                            f"reference raised {type(ref_err).__name__}: {ref_err}, candidate succeeded",
+                            layout_name,
+                        )
+                    )
+                elif type(ref_err) is not type(cand_err):
+                    failures.append(
+                        FxEquivalenceFailure(
+                            call_idx,
+                            "exception_type_mismatch",
+                            f"reference raised {type(ref_err).__name__}, candidate raised {type(cand_err).__name__}",
+                            layout_name,
+                        )
+                    )
+                else:
+                    matched_exception_calls += 1
+                    if first_matched_exc is None:
+                        first_matched_exc = (layout_name, ref_err)
+                continue
+
+            checked_calls += 1
+
+            _compare_outputs(
+                ref_out,
+                cand_out,
+                call_index=call_idx,
+                layout=layout_name,
+                path="out",
+                rtol=rtol,
+                atol=atol,
+                check_strides=check_strides,
+                failures=failures,
+                diff_tracker=fwd_diffs,
+                nonfinite_flag=nonfinite_flag,
+            )
+
+            if check_data_ptr_independence:
+                ref_tensors = _flatten_tensors(ref_out)
+                cand_tensors = _flatten_tensors(cand_out)
+                ref_in_tensors = _flatten_tensors(ref_inputs, path="in")
+                cand_in_tensors = _flatten_tensors(cand_inputs, path="in")
+                if len(ref_tensors) == len(cand_tensors):
+                    n_t = len(ref_tensors)
+                    for i in range(n_t):
+                        ri_path, ri = ref_tensors[i]
+                        _, ci = cand_tensors[i]
+                        if ri.numel() == 0:
+                            continue
+                        for j in range(i + 1, n_t):
+                            rj_path, rj = ref_tensors[j]
+                            _, cj = cand_tensors[j]
+                            if rj.numel() == 0:
+                                continue
+                            ref_same_ptr = ri.data_ptr() == rj.data_ptr()
+                            cand_same_ptr = ci.data_ptr() == cj.data_ptr()
+                            if ref_same_ptr != cand_same_ptr:
+                                failures.append(
+                                    FxEquivalenceFailure(
+                                        call_idx,
+                                        "data_ptr_aliasing",
+                                        f"aliasing mismatch between {ri_path} and {rj_path}: "
+                                        f"ref={ref_same_ptr}, cand={cand_same_ptr}",
+                                        layout_name,
+                                    )
+                                )
+                            ref_same_st = _same_storage_region(ri, rj)
+                            cand_same_st = _same_storage_region(ci, cj)
+                            if ref_same_st != cand_same_st:
+                                failures.append(
+                                    FxEquivalenceFailure(
+                                        call_idx,
+                                        "storage_aliasing",
+                                        f"storage aliasing mismatch between {ri_path} and {rj_path}: "
+                                        f"ref={ref_same_st}, cand={cand_same_st}",
+                                        layout_name,
+                                    )
+                                )
+                        if len(ref_in_tensors) == len(cand_in_tensors):
+                            for (rin_path, rin), (_, cin) in zip(ref_in_tensors, cand_in_tensors, strict=True):
+                                if rin.numel() == 0:
+                                    continue
+                                ref_oi_st = _same_storage_region(ri, rin)
+                                cand_oi_st = _same_storage_region(ci, cin)
+                                if ref_oi_st != cand_oi_st:
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "input_output_storage_aliasing",
+                                            f"input/output storage aliasing mismatch between {ri_path} and {rin_path}: "
+                                            f"ref={ref_oi_st}, cand={cand_oi_st}",
+                                            layout_name,
+                                        )
+                                    )
+                                ref_oi_ptr = ri.data_ptr() == rin.data_ptr()
+                                cand_oi_ptr = ci.data_ptr() == cin.data_ptr()
+                                if ref_oi_ptr != cand_oi_ptr:
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "input_output_data_ptr_aliasing",
+                                            f"input/output data_ptr aliasing mismatch between {ri_path} and {rin_path}: "
+                                            f"ref={ref_oi_ptr}, cand={cand_oi_ptr}",
+                                            layout_name,
+                                        )
+                                    )
+
+            if check_backward:
+                ref_loss = _weighted_scalar_loss(ref_out)
+                cand_loss = _weighted_scalar_loss(cand_out)
+                if (ref_loss is None) != (cand_loss is None):
+                    failures.append(
+                        FxEquivalenceFailure(
+                            call_idx,
+                            "grad_missing",
+                            f"differentiable output mismatch: ref_has_grad={ref_loss is not None}, "
+                            f"cand_has_grad={cand_loss is not None}",
+                            layout_name,
+                        )
+                    )
+                elif ref_loss is not None and cand_loss is not None:
+                    ref_bwd_err: Exception | None = None
+                    cand_bwd_err: Exception | None = None
+                    try:
+                        ref_loss.backward()
+                    except Exception as exc:
+                        ref_bwd_err = exc
+                    try:
+                        cand_loss.backward()
+                    except Exception as exc:
+                        cand_bwd_err = exc
+                    if ref_bwd_err is not None or cand_bwd_err is not None:
+                        if type(ref_bwd_err) is not type(cand_bwd_err):
+                            failures.append(
+                                FxEquivalenceFailure(
+                                    call_idx,
+                                    "backward_exception",
+                                    f"backward exception mismatch: ref={type(ref_bwd_err).__name__ if ref_bwd_err else None}, "
+                                    f"cand={type(cand_bwd_err).__name__ if cand_bwd_err else None}",
+                                    layout_name,
+                                )
+                            )
+                    else:
+                        # 1) Input gradients
+                        for (ip, rt), (_, ct) in zip(ref_in_leaves, cand_in_leaves, strict=True):
+                            rg, cg = rt.grad, ct.grad
+                            if rg is None and cg is None:
+                                continue
+                            if rg is None and cg is not None:
+                                failures.append(
+                                    FxEquivalenceFailure(
+                                        call_idx, "grad_unexpected", f"{ip}.grad: unexpected gradient on candidate", layout_name
+                                    )
+                                )
+                                continue
+                            if rg is not None and cg is None:
+                                failures.append(
+                                    FxEquivalenceFailure(
+                                        call_idx, "grad_missing", f"{ip}.grad: missing gradient on candidate", layout_name
+                                    )
+                                )
+                                continue
+                            assert rg is not None and cg is not None
+                            gdiff, gnf = _safe_max_abs_diff(rg, cg)
+                            if gdiff is not None:
+                                grad_diffs.append(gdiff)
+                            if gnf:
+                                nonfinite_flag[0] = True
+                            try:
+                                torch.testing.assert_close(cg, rg, rtol=rtol, atol=atol, equal_nan=True)
+                            except AssertionError as exc:
+                                failures.append(
+                                    FxEquivalenceFailure(
+                                        call_idx, "grad_value", f"{ip}.grad: {str(exc).splitlines()[0]}", layout_name
+                                    )
+                                )
+                        # 2) Shared named parameter gradients
+                        if isinstance(ref, nn.Module) and isinstance(cand, nn.Module):
+                            ref_params = dict(ref.named_parameters())
+                            cand_params = dict(cand.named_parameters())
+                            for pname in sorted(set(ref_params.keys()) & set(cand_params.keys())):
+                                rg = ref_params[pname].grad
+                                cg = cand_params[pname].grad
+                                if rg is None and cg is None:
+                                    continue
+                                if (rg is None) != (cg is None):
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "grad_missing" if cg is None else "grad_unexpected",
+                                            f"param:{pname}.grad presence mismatch (ref={rg is not None}, cand={cg is not None})",
+                                            layout_name,
+                                        )
+                                    )
+                                    continue
+                                assert rg is not None and cg is not None
+                                if rg.shape == cg.shape and rg.dtype == cg.dtype:
+                                    gdiff, gnf = _safe_max_abs_diff(rg, cg)
+                                    if gdiff is not None:
+                                        grad_diffs.append(gdiff)
+                                    if gnf:
+                                        nonfinite_flag[0] = True
+                                    try:
+                                        torch.testing.assert_close(cg, rg, rtol=rtol, atol=atol, equal_nan=True)
+                                    except AssertionError as exc:
+                                        failures.append(
+                                            FxEquivalenceFailure(
+                                                call_idx,
+                                                "grad_value",
+                                                f"param:{pname}.grad: {str(exc).splitlines()[0]}",
+                                                layout_name,
+                                            )
+                                        )
+
+            if check_state_parity:
+                ref_state_post = _snapshot_state(ref)
+                cand_state_post = _snapshot_state(cand)
+                for key in shared_state_keys:
+                    r_pre_v = ref_state_pre[key][1]
+                    c_pre_v = cand_state_pre[key][1]
+                    r_post_val, r_post_v = ref_state_post[key]
+                    c_post_val, c_post_v = cand_state_post[key]
+                    if (r_post_v - r_pre_v) != (c_post_v - c_pre_v):
+                        failures.append(
+                            FxEquivalenceFailure(
+                                call_idx,
+                                "state_version_delta",
+                                f"{key} _version delta mismatch: ref=+{r_post_v - r_pre_v}, "
+                                f"cand=+{c_post_v - c_pre_v}",
+                                layout_name,
+                            )
+                        )
+                    if r_post_val.shape == c_post_val.shape and r_post_val.dtype == c_post_val.dtype:
+                        try:
+                            torch.testing.assert_close(
+                                c_post_val, r_post_val, rtol=rtol, atol=atol, equal_nan=True
+                            )
+                        except AssertionError:
+                            failures.append(
+                                FxEquivalenceFailure(
+                                    call_idx,
+                                    "state_value_drift",
+                                    f"{key} values diverged after call {call_idx}",
+                                    layout_name,
+                                )
+                            )
+
+    if not failures and checked_calls == 0 and matched_exception_calls > 0 and not allow_all_exceptions:
+        lay, exc_obj = first_matched_exc if first_matched_exc is not None else ("original", RuntimeError("unknown"))
+        failures.append(
+            FxEquivalenceFailure(
+                0,
+                "all_calls_raised",
+                f"both models raised {type(exc_obj).__name__}: {exc_obj} on all {matched_exception_calls} calls",
+                lay,
+            )
+        )
+
+    first_div_op: str | None = None
+    if failures and localize_on_fail and any(f.check == "value" for f in failures):
+        first_div_op = _try_localize_first_op(
+            reference, candidate, supplied, rtol=rtol, atol=atol, eval_mode=eval_mode
+        )
+    verdict, suggested_action = _classify_failures(failures, first_diverging_op=first_div_op)
+    max_fwd = max(fwd_diffs) if fwd_diffs else None
+    max_grad = max(grad_diffs) if grad_diffs else None
+
+    return ModelEquivalenceReport(
+        passed=len(failures) == 0,
+        verdict=verdict,
+        num_calls=num_calls,
+        checked_calls=checked_calls,
+        matched_exception_calls=matched_exception_calls,
+        layouts_tested=tuple(name for name, _ in layout_suites),
+        max_fwd_abs_diff=max_fwd,
+        max_grad_abs_diff=max_grad,
+        nonfinite_detected=nonfinite_flag[0],
+        first_diverging_op=first_div_op,
+        suggested_action=suggested_action,
+        failures=tuple(failures),
+    )
 
 
 def verify_fx_equivalence(
@@ -935,17 +1656,13 @@ def verify_fx_equivalence(
     check_strides: bool = True,
     check_data_ptr_independence: bool = True,
     check_state_parity: bool = True,
+    check_backward: bool = False,
+    stress_layouts: bool = False,
+    localize_on_fail: bool = False,
 ) -> FxEquivalenceReport:
-    """Differentially verify `optimize_fx_module(model, example_inputs)` across `num_calls` runs.
+    """Differentially verify `optimize_fx_module(model, example_inputs)` across `num_calls` runs."""
+    from proofline.compiler.fx_rewrites import optimize_fx_module
 
-    Checks:
-      1. Zero mutation of the caller's original `model` during tracing / shape propagation.
-      2. Exception-type equivalence (if reference raises, optimized must raise the same type;
-         if reference succeeds, optimized must succeed).
-      3. Output tensor values, dtypes, shapes, contiguity, and strides.
-      4. Pairwise `data_ptr` / storage aliasing matrix parity across all returned tensors.
-      5. Parameter and buffer values and `_version` delta parity across all shared state.
-    """
     if num_calls < 1:
         raise ValueError(f"num_calls must be >= 1, got {num_calls}")
 
@@ -956,7 +1673,6 @@ def verify_fx_equivalence(
 
     ref = copy.deepcopy(model).eval()
     before_model_state = _snapshot_state(model)
-    before_ref_state = _snapshot_state(ref)
 
     opt_exc: Exception | None = None
     stats: dict[str, int] = {}
@@ -989,7 +1705,6 @@ def verify_fx_equivalence(
             )
 
     if opt_exc is not None or opt is None:
-        # Check whether reference itself raises the same exception on call 0 (e.g. invalid view during ShapeProp).
         ref_exc: Exception | None = None
         try:
             ref(*_clone_arg(supplied))
@@ -1014,6 +1729,7 @@ def verify_fx_equivalence(
             )
         else:
             compile_exc_matched = True
+        verdict, action = _classify_failures(failures)
         return FxEquivalenceReport(
             passed=len(failures) == 0,
             semantics=semantics,
@@ -1023,205 +1739,53 @@ def verify_fx_equivalence(
             compile_exception_matched=compile_exc_matched,
             stats=stats,
             failures=tuple(failures),
+            verdict=verdict,
+            suggested_action=action,
         )
 
-    before_opt_state = _snapshot_state(opt)
-    shared_state_keys = sorted(set(before_ref_state.keys()) & set(before_opt_state.keys()))
-
-    # Initial shared state must match before call 0 (detects ShapeProp mutation on `opt`).
-    if check_state_parity:
-        for key in shared_state_keys:
-            r_val, _ = before_ref_state[key]
-            o_val, _ = before_opt_state[key]
-            if r_val.shape == o_val.shape and r_val.dtype == o_val.dtype:
-                try:
-                    torch.testing.assert_close(o_val, r_val, rtol=rtol, atol=atol, equal_nan=True)
-                except AssertionError:
-                    failures.append(
-                        FxEquivalenceFailure(
-                            -1, "initial_state_drift", f"optimized {key} drifted before first call"
-                        )
-                    )
-
-    checked_calls = 0
-    matched_exception_calls = 0
-    for call_idx in range(num_calls):
-        ref_inputs = _clone_arg(supplied)
-        opt_inputs = _clone_arg(supplied)
-        ref_state_pre = _snapshot_state(ref)
-        opt_state_pre = _snapshot_state(opt)
-
-        ref_err: Exception | None = None
-        opt_err: Exception | None = None
-        ref_out: Any = None
-        opt_out: Any = None
-
-        try:
-            ref_out = ref(*ref_inputs)
-        except Exception as exc:
-            ref_err = exc
-        try:
-            opt_out = opt(*opt_inputs)
-        except Exception as exc:
-            opt_err = exc
-
-        if ref_err is not None or opt_err is not None:
-            if ref_err is None:
-                failures.append(
-                    FxEquivalenceFailure(
-                        call_idx,
-                        "unexpected_exception",
-                        f"reference succeeded, optimized raised {type(opt_err).__name__}: {opt_err}",
-                    )
-                )
-            elif opt_err is None:
-                failures.append(
-                    FxEquivalenceFailure(
-                        call_idx,
-                        "missing_exception",
-                        f"reference raised {type(ref_err).__name__}: {ref_err}, optimized succeeded",
-                    )
-                )
-            elif type(ref_err) is not type(opt_err):
-                failures.append(
-                    FxEquivalenceFailure(
-                        call_idx,
-                        "exception_type_mismatch",
-                        f"reference raised {type(ref_err).__name__}, optimized raised {type(opt_err).__name__}",
-                    )
-                )
-            else:
-                matched_exception_calls += 1
-            continue
-
-        checked_calls += 1
-
-        _compare_outputs(
-            ref_out,
-            opt_out,
-            call_index=call_idx,
-            path="out",
-            rtol=rtol,
-            atol=atol,
-            check_strides=check_strides,
-            failures=failures,
-        )
-
-        if check_data_ptr_independence:
-            ref_tensors = _flatten_tensors(ref_out)
-            opt_tensors = _flatten_tensors(opt_out)
-            ref_in_tensors = _flatten_tensors(ref_inputs, path="in")
-            opt_in_tensors = _flatten_tensors(opt_inputs, path="in")
-            if len(ref_tensors) == len(opt_tensors):
-                n_t = len(ref_tensors)
-                for i in range(n_t):
-                    ri_path, ri = ref_tensors[i]
-                    _, oi = opt_tensors[i]
-                    if ri.numel() == 0:
-                        continue
-                    # 1) Output-to-output aliasing: check BOTH data_ptr AND underlying storage
-                    #    (catches distinct-offset views of the same buffer) plus storage_offset.
-                    for j in range(i + 1, n_t):
-                        rj_path, rj = ref_tensors[j]
-                        _, oj = opt_tensors[j]
-                        if rj.numel() == 0:
-                            continue
-                        ref_same_ptr = ri.data_ptr() == rj.data_ptr()
-                        opt_same_ptr = oi.data_ptr() == oj.data_ptr()
-                        if ref_same_ptr != opt_same_ptr:
-                            failures.append(
-                                FxEquivalenceFailure(
-                                    call_idx,
-                                    "data_ptr_aliasing",
-                                    f"aliasing mismatch between {ri_path} and {rj_path}: "
-                                    f"ref={ref_same_ptr}, opt={opt_same_ptr}",
-                                )
-                            )
-                        ref_same_st = _same_storage_region(ri, rj)
-                        opt_same_st = _same_storage_region(oi, oj)
-                        if ref_same_st != opt_same_st:
-                            failures.append(
-                                FxEquivalenceFailure(
-                                    call_idx,
-                                    "storage_aliasing",
-                                    f"storage aliasing mismatch between {ri_path} and {rj_path}: "
-                                    f"ref={ref_same_st}, opt={opt_same_st}",
-                                )
-                            )
-                    # 2) Output-to-input aliasing (catches views aliasing input storage/offset).
-                    if len(ref_in_tensors) == len(opt_in_tensors):
-                        for (rin_path, rin), (_, oin) in zip(ref_in_tensors, opt_in_tensors, strict=True):
-                            if rin.numel() == 0:
-                                continue
-                            ref_oi_st = _same_storage_region(ri, rin)
-                            opt_oi_st = _same_storage_region(oi, oin)
-                            if ref_oi_st != opt_oi_st:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx,
-                                        "input_output_storage_aliasing",
-                                        f"input/output storage aliasing mismatch between {ri_path} and {rin_path}: "
-                                        f"ref={ref_oi_st}, opt={opt_oi_st}",
-                                    )
-                                )
-                            ref_oi_ptr = ri.data_ptr() == rin.data_ptr()
-                            opt_oi_ptr = oi.data_ptr() == oin.data_ptr()
-                            if ref_oi_ptr != opt_oi_ptr:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx,
-                                        "input_output_data_ptr_aliasing",
-                                        f"input/output data_ptr aliasing mismatch between {ri_path} and {rin_path}: "
-                                        f"ref={ref_oi_ptr}, opt={opt_oi_ptr}",
-                                    )
-                                )
-
-        if check_state_parity:
-            ref_state_post = _snapshot_state(ref)
-            opt_state_post = _snapshot_state(opt)
-            for key in shared_state_keys:
-                r_pre_v = ref_state_pre[key][1]
-                o_pre_v = opt_state_pre[key][1]
-                r_post_val, r_post_v = ref_state_post[key]
-                o_post_val, o_post_v = opt_state_post[key]
-                if (r_post_v - r_pre_v) != (o_post_v - o_pre_v):
-                    failures.append(
-                        FxEquivalenceFailure(
-                            call_idx,
-                            "state_version_delta",
-                            f"{key} _version delta mismatch: ref=+{r_post_v - r_pre_v}, "
-                            f"opt=+{o_post_v - o_pre_v}",
-                        )
-                    )
-                if r_post_val.shape == o_post_val.shape and r_post_val.dtype == o_post_val.dtype:
-                    try:
-                        torch.testing.assert_close(
-                            o_post_val, r_post_val, rtol=rtol, atol=atol, equal_nan=True
-                        )
-                    except AssertionError:
-                        failures.append(
-                            FxEquivalenceFailure(
-                                call_idx, "state_value_drift", f"{key} values diverged after call {call_idx}"
-                            )
-                        )
-
+    mrep = verify_model_equivalence(
+        ref,
+        opt,
+        supplied,
+        num_calls=num_calls,
+        rtol=rtol,
+        atol=atol,
+        check_strides=check_strides,
+        check_data_ptr_independence=check_data_ptr_independence,
+        check_state_parity=check_state_parity,
+        check_backward=check_backward,
+        stress_layouts=stress_layouts,
+        eval_mode=True,
+        localize_on_fail=localize_on_fail,
+        allow_all_exceptions=True,
+    )
+    all_failures = tuple(failures) + mrep.failures
+    verdict, action = _classify_failures(all_failures, first_diverging_op=mrep.first_diverging_op)
     return FxEquivalenceReport(
-        passed=len(failures) == 0,
+        passed=len(all_failures) == 0,
         semantics=semantics,
         num_calls=num_calls,
-        checked_calls=checked_calls,
-        matched_exception_calls=matched_exception_calls,
+        checked_calls=mrep.checked_calls,
+        matched_exception_calls=mrep.matched_exception_calls,
         compile_exception_matched=False,
         stats=stats,
-        failures=tuple(failures),
+        failures=all_failures,
+        verdict=verdict,
+        max_fwd_abs_diff=mrep.max_fwd_abs_diff,
+        max_grad_abs_diff=mrep.max_grad_abs_diff,
+        layouts_tested=mrep.layouts_tested,
+        first_diverging_op=mrep.first_diverging_op,
+        suggested_action=action,
     )
 
 
 __all__ = [
     "FxEquivalenceFailure",
     "FxEquivalenceReport",
+    "ModelEquivalenceReport",
     "OpContractReport",
     "OpContractViolation",
     "probe_torch_op_contracts",
     "verify_fx_equivalence",
+    "verify_model_equivalence",
 ]

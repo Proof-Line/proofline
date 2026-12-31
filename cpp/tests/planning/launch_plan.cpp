@@ -45,16 +45,18 @@ main() {
     // same input/output tables, including an independently widened embedding.
     for (const bool tied : {false, true}) {
         shape.tie_word_embeddings = tied;
-        const proofline::inference::Precision precision{.5, 2, 2, 2, 0, false, 4};
-        const auto mixed = expert_tiers(shape, precision, tiers.tiers, {2, 2, 2, 1}, 128, 0);
-        const proofline::inference::Plan plan{
-            shape.architecture(),
-            {1e12, 1e11, 1e10, 0},
-            precision,
-            {1, 1, 1, 1, 1, 2, 1, 1},
-            {128, 0, 0, 0, proofline::inference::Routing::Balanced}
-        };
-        assert(mixed.model.backbone + mixed.model.expert_pool == plan.evaluate(1).weights_bytes);
+        for (const double non_exp_bytes : {0., 2.}) {
+            const proofline::inference::Precision precision{.5, 2, 2, 2, non_exp_bytes, false, 4};
+            const auto mixed = expert_tiers(shape, precision, tiers.tiers, {2, 2, 2, 1}, 128, 0);
+            const proofline::inference::Plan plan{
+                shape.architecture(),
+                {1e12, 1e11, 1e10, 0},
+                precision,
+                {1, 1, 1, 1, 1, 2, 1, 1},
+                {128, 0, 0, 0, proofline::inference::Routing::Balanced}
+            };
+            assert(mixed.model.backbone + mixed.model.expert_pool == plan.evaluate(1).weights_bytes);
+        }
     }
     // File metadata carries storage, including mixed quantization overheads.
     const ExpertStorage packed{10, 128, 2, 512, 1e7, 2e8, 1024, 512, 2048, 6, 2, 128, 0, 384};
@@ -70,4 +72,16 @@ main() {
     const LaunchPlan replay =
         plan_launch(moe, policy, {1, 1, 0, 0, false, false, 20e9, OffloadAssessment{true, 4}});
     assert(replay.pinned && !replay.offload && replay.gpu_layers == 10);
+
+    // Regression: auto DP must divide by TP * PP, and explicit TP*PP*DP > devices must not fit.
+    const LaunchTarget pp1{8, 80, 1024, 256, false, 2, 1, 0, 0};
+    const LaunchTarget pp2{8, 80, 1024, 256, false, 2, 2, 0, 0};
+    const LaunchTarget oversub{8, 80, 1024, 256, false, 2, 2, 4, 0};
+    const LaunchSizing base_sz{2, 4, 32, 8, true, false, 8e9};
+    const LaunchPlan p1 = plan_launch(pp1, policy, base_sz);
+    assert(p1.tp == 2 && p1.pp == 1 && p1.dp == 4 && p1.fits);
+    const LaunchPlan p2 = plan_launch(pp2, policy, base_sz);
+    assert(p2.tp == 2 && p2.pp == 2 && p2.dp == 2 && p2.fits);
+    const LaunchPlan p3 = plan_launch(oversub, policy, base_sz);
+    assert(p3.tp == 2 && p3.pp == 2 && p3.dp == 4 && !p3.fits);
 }

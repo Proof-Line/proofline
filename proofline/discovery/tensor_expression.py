@@ -269,6 +269,8 @@ def _format_egraph_expr(
     ]
     tag: str = "[const-fold]" if fold and m.is_const else ""
     if n.op == "matmul":
+        if len(m.shape) > 2 and len(metadata[n.children[0]].shape) == 1:
+            return f"({ch[0]}[None, :] @ {ch[1]}){tag}"
         return f"({ch[0]} @ {ch[1]}){tag}"
     if n.op == "strassen_matmul":
         return f"Strassen({ch[0]}, {ch[1]})"

@@ -29,6 +29,7 @@ _MODULES: tuple[str, ...] = (
     "bench",
     "autoloop",
     "locate_error",
+    "verify",
     "cluster",
     "forge",
     "discover",

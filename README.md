@@ -37,8 +37,8 @@ Install Proofline, run `proofline skill`, and use it to profile my workload on C
 diagnose the bottleneck, and produce a verified PyTorch patch or kernel before running on GPU.
 ```
 
-- **Progressive disclosure via CLI (`proofline skill`)**: 32 focused Markdown playbooks ship inside the package (`proofline skill --list`). Agents pull only the exact workflow they need (`compile`, `fit`, `paired`, `forge`, `microkernel`, `locate-error`) without loading a giant manual into context.
-- **Native MCP server (`proofline mcp`)**: exposes **21 JSON-RPC tools** sharing the exact same C++23 engine and Dual-IR contracts as the CLI and Python SDK ([MCP guide](docs/mcp.md)).
+- **Progressive disclosure via CLI (`proofline skill`)**: 33 focused Markdown playbooks ship inside the package (`proofline skill --list`). Agents pull only the exact workflow they need (`compile`, `verify`, `fit`, `paired`, `forge`, `microkernel`, `locate-error`) without loading a giant manual into context.
+- **Native MCP server (`proofline mcp`)**: exposes **22 JSON-RPC tools** sharing the exact same C++23 engine and Dual-IR contracts as the CLI and Python SDK ([MCP guide](docs/mcp.md)).
 - **Machine-first output**: every command supports `--json`, deterministic revision hashes (`semantic_revision`, `binding_revision`, `constraint_revision`), and zero-GPU CI exit gates (`--fail-on-regression`).
 
 ## Core Capabilities
@@ -155,12 +155,12 @@ All 26 CLI subcommands (`proofline <verb>` or `python -m proofline <verb>`) and 
 
 | Workflow | CLI Commands | Key Capabilities & Guides |
 | --- | --- | --- |
-| **Agent & Config** | `skill`, `config`, `constraints`, `solve`, `mcp` | 32 bundled task skills, TOML/JSON overlays ([config](docs/configuration.md)), custom cost programs ([program](docs/program.md)), [Constraint IR](docs/constraint-ir.md), [21 MCP tools](docs/mcp.md) |
+| **Agent & Config** | `skill`, `config`, `constraints`, `solve`, `mcp` | 33 bundled task skills, TOML/JSON overlays ([config](docs/configuration.md)), custom cost programs ([program](docs/program.md)), [Constraint IR](docs/constraint-ir.md), [22 MCP tools](docs/mcp.md) |
 | **Static & Live Source Compiler** | `source`, `compile`, `pareto` | Static Python AST → tensor SSA → editable project & `git apply` patch ([source-ir](docs/source-ir.md), [deployment](docs/source-deployment.md)), guarded Triton/CUDA autograd & checkpoint exports ([source-export](docs/source-export.md)), [Dual-IR replay](docs/dual-ir.md) |
 | **Workload & Fleet Sizing** | `check`, `fit`, `diff`, `plan`, `cluster` | PyTorch / HF `config.json` / `.safetensors` / `.gguf` / `.onnx`, MLA/MoE/VLM, LoRA/GRPO/Diffusion, 1k–10k GPU NVL72/Clos ETTR & PD-disaggregated serving, offline `--html` reports, [CPU CI gate](.github/actions/proofline-gate/action.yml) |
 | **Algorithmic & Fusion Discovery** | `discover`, `blueprint`, `optimize`, `schedule` | DAG-aware Tensor E-Graph, exact Shearer/HBL multi-level I/O bounds, semiring/Blelloch/SSD dual, joint fwd+bwd fusion & rematerialization, 32-bank SMEM CuTe XOR swizzle, [GEMM/Attention/MoE/Reduction schedules](docs/scheduling.md) |
 | **Kernel Forge & AutoOpt** | `forge`, `autoopt`, `autoloop` | 6 launch regimes, AST-verified Triton/CUDA scaffolds, FX lowering, cross-vendor `microkernel` squeeze + certified 0-SFU Estrin FMA offload, static `audit-kernel` ([forge guide](docs/forge.md)), LOO-calibrated optimization loops |
-| **Verification & Calibration** | `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | PTX/Triton HB barrier & Z3 `int32`/TMA audit, causal FP32 error localization, Chrome trace/NCU/SASS/Inductor reconciliation, L2-flushed paired 95% CI bench, 15s live hardware calibration |
+| **Verification & Calibration** | `verify`, `verify-ptx`, `lint-triton`, `locate-error`, `gap`, `bench`, `calibrate` | Unified model/FX/ops/`pcc-v1` equivalence oracle (values, backward grads, strides, aliasing, multi-call state), PTX/Triton HB barrier & Z3 `int32`/TMA audit, causal FP32 error localization, Chrome trace/NCU/SASS/Inductor reconciliation, L2-flushed paired 95% CI bench, 15s live hardware calibration |
 
 ## Hardware Presets & Model Scope
 

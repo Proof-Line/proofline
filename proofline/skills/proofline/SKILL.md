@@ -25,13 +25,19 @@ for the installed flags.
 | Size a deployment, training run or fleet | [fit](references/fit.md), [plan](references/plan.md), [cluster](references/cluster.md) |
 | Choose an algorithm, precision or kernel | [discover](references/discover.md), [pareto](references/pareto.md), [schedule](references/schedule.md), [forge](references/forge.md) |
 | Co-design extreme vendor/gen-specific micro-kernels (CUDA/HIP/Metal/TPU) | [microkernel](references/microkernel.md) |
-| Co-design extreme vendor/gen-specific micro-kernels (CUDA/HIP/Metal/TPU) | [microkernel](references/microkernel.md) |
 | Tune one operator or iterate on a model | [autoopt](references/autoopt.md), [autoloop](references/autoloop.md) |
+| Verify candidate models, FX rewrites, op contracts or `pcc-v1` certs | [verify](references/verify.md) |
 | Measure a change, explain a trace or calibrate | [bench](references/bench.md), [gap](references/gap.md), [calibrate](references/calibrate.md) |
 | Investigate kernel code or numerical drift | [lint-triton](references/lint-triton.md), [verify-ptx](references/verify-ptx.md), [locate-error](references/locate-error.md) |
 | Model custom resources or integrate a host | [solve](references/solve.md), [python](references/python.md), [mcp](references/mcp.md) |
 
-Use the user's workload and constraints. A local first check:
+Recommended four-step agent loop:
+1. `check` / `fit` — compute the 8-wall physical floor and decide whether optimization headroom exists.
+2. `optimize` / `compile` (or edit the model/kernel directly).
+3. `verify` — gate forward values, backward gradients, strides, aliasing, and multi-call state on CPU before burning GPU time.
+4. `bench` / `gap` — measure paired latency on hardware and stop once efficiency `η = T* / T_meas` saturates.
+
+A local first check:
 
 ```sh
 proofline check 'torch.nn:Linear(128,64)' --input 32,128 --gpu h100 --dtype fp32 --json

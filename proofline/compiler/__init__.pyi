@@ -108,6 +108,9 @@ from proofline.compiler.op_contract_probe import (
 from proofline.compiler.op_contract_probe import (
     FxEquivalenceReport as FxEquivalenceReport,
 )
+from proofline.compiler.op_contract_probe import (
+    ModelEquivalenceReport as ModelEquivalenceReport,
+)
 from proofline.compiler.op_contract_probe import OpContractReport as OpContractReport
 from proofline.compiler.op_contract_probe import (
     OpContractViolation as OpContractViolation,
@@ -117,6 +120,9 @@ from proofline.compiler.op_contract_probe import (
 )
 from proofline.compiler.op_contract_probe import (
     verify_fx_equivalence as verify_fx_equivalence,
+)
+from proofline.compiler.op_contract_probe import (
+    verify_model_equivalence as verify_model_equivalence,
 )
 from proofline.compiler.optimizer import (
     format_optimization_plan as format_optimization_plan,

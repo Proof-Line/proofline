@@ -31,4 +31,20 @@ main() {
         application::cluster::project(moe, target, d::builtin_encoding(target, "bf16"));
     assert(loose.model.total_params == shard.model.total_params);
     assert(loose.expert_bytes == 4 * shard.expert_bytes);
+
+    // Regression: resident vision_params must be included in total_params and backbone_bytes.
+    auto vlm_shape = d::builtin_model("llama3-8b");
+    const auto base_bf16 = application::cluster::project(
+        application::serving::Model(planning::decoder_program({vlm_shape, "base"})),
+        target,
+        d::builtin_encoding(target, "bf16")
+    );
+    vlm_shape.vision_params = 100'000'000;
+    const auto vlm_bf16 = application::cluster::project(
+        application::serving::Model(planning::decoder_program({vlm_shape, "vlm"})),
+        target,
+        d::builtin_encoding(target, "bf16")
+    );
+    assert(vlm_bf16.model.total_params - base_bf16.model.total_params == 100'000'000.);
+    assert(vlm_bf16.backbone_bytes - base_bf16.backbone_bytes == 200'000'000.);
 }

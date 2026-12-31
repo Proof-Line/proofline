@@ -66,12 +66,16 @@ expert_tiers(
     const inference::Mixer& m = arch.mixer;
     const inference::FeedForward& f = arch.ff;
     const double head = m.width * arch.embedding.vocabulary;
-    const double backbone = (m.layers * arch.mixer_params
-                             + f.moe_layers * arch.shared_moe_params
-                             + (m.layers - f.moe_layers) * arch.dense_mlp_params
-                             + head * (arch.embedding.tied ? 1 : 2)
-                             + arch.embedding.vision_params)
-                                * precision.weight_bytes
+    const double vocab_elems = head * (arch.embedding.tied ? 1 : 2);
+    const double non_expert_width = precision.non_expert_bytes > precision.weight_bytes
+                                        ? precision.non_expert_bytes
+                                        : precision.weight_bytes;
+    const double non_expert_backbone = m.layers * arch.mixer_params
+                                       + f.moe_layers * arch.shared_moe_params
+                                       + (m.layers - f.moe_layers) * arch.dense_mlp_params
+                                       + arch.embedding.vision_params;
+    const double backbone = non_expert_backbone * non_expert_width
+                            + vocab_elems * precision.weight_bytes
                             + inference::vocabulary_delta(head, arch.embedding.tied, precision);
     const Count recurrent = m.layers - m.global_layers - m.sliding_layers;
     const double non_exp = precision.non_expert_bytes > 0. ? precision.non_expert_bytes
@@ -121,9 +125,16 @@ plan_launch(
     const Count tp = target.tp ? target.tp : std::max<Count>(1, sizing.degree);
     const Count pp = std::max<Count>(1, target.pp);
     const Count ep = std::max<Count>(1, target.ep);
-    const Count replicas =
-        sizing.replicas ? sizing.replicas : std::max<Count>(1, target.devices / tp);
+    const Count stage_devices = tp <= target.devices / pp ? tp * pp : 0;
+    const bool custom_stage = (target.tp && target.tp != sizing.degree) || pp > 1;
+    const Count replicas = (!custom_stage && sizing.replicas)
+                               ? sizing.replicas
+                               : (stage_devices ? std::max<Count>(1, target.devices / stage_devices)
+                                                : 1);
     const Count dp = target.dp ? target.dp : replicas;
+    const bool topology_fits =
+        tp <= target.devices && pp <= target.devices / tp && dp <= (target.devices / tp) / pp;
+    const bool fits = sizing.fits_vram && topology_fits;
     const Count fallback = std::max<Count>(1, std::min(policy.max_fallback_seqs, sizing.max_batch));
     const Count batch = sizing.batch ? sizing.batch : fallback;
     std::optional<OffloadAssessment> assessment = sizing.prior;
@@ -159,7 +170,7 @@ plan_launch(
         std::min(batch, policy.max_parallel),
         layers,
         std::max(tp, ep),
-        sizing.fits_vram,
+        fits,
         pinned,
         placement
     };

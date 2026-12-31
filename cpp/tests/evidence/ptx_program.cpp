@@ -40,6 +40,23 @@ main() {
     code[1] = {PollKind::Copy, "ready", "ready", true};
     code[2].predicate = "ready";
     assert(poll.wait_spins(code) == std::vector<bool>{false});
+
+    // Regression: overwriting a wait predicate with an unrelated predicate (Copy or Other)
+    // must kill wait-readiness instead of retaining stale readiness by name.
+    const SiteProgram overwrite({{0, 1}, {}}, {0, 3});
+    const std::vector<PollSite> clobbered_copy{
+        {PollKind::Wait, "p"},
+        {PollKind::Copy, "p", "unrelated", false},
+        {PollKind::Branch, "", "p", true, 0}
+    };
+    assert(overwrite.wait_spins(clobbered_copy) == std::vector<bool>{false});
+    const std::vector<PollSite> clobbered_other{
+        {PollKind::Wait, "p"},
+        {PollKind::Other, "p"},
+        {PollKind::Branch, "", "p", true, 0}
+    };
+    assert(overwrite.wait_spins(clobbered_other) == std::vector<bool>{false});
+
     try {
         const SiteProgram malformed({{1}, {}}, {2, 3});
         return 1;

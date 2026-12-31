@@ -296,6 +296,7 @@ def conv_hbl_desc(
     g_weight: bool = ...,
     active_spatial_pairs: float = ...,
     active_kernel_vol: float = ...,
+    active_spatial_in: float = ...,
 ) -> HblContractionDesc: ...
 def hbl_f_seg_exact(desc: HblContractionDesc, L: float) -> float: ...
 def hbl_hk_exact(

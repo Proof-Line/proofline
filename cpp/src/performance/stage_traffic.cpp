@@ -68,12 +68,13 @@ struct Access {
         if (parameter && source.range) {
             exact.include({source.range->first, std::min(source.range->second, source.capacity)});
             bytes = std::max(bytes, exact.bytes());
+        } else if (parameter && source.view) {
+            ByteCount& entry = signatures[*source.view];
+            const ByteCount delta = amount > entry ? amount - entry : 0;
+            entry = std::max(entry, amount);
+            bytes += std::min(source.capacity - bytes, delta);
         } else {
             bytes += std::min(source.capacity - bytes, amount);
-            if (parameter && source.view) {
-                ByteCount& entry = signatures[*source.view];
-                entry = std::max(entry, amount);
-            }
         }
     }
 

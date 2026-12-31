@@ -584,6 +584,15 @@ main() {
         const HblContractionDesc pad31_auto =
             conv_hbl_desc(1., 64., 64., 1., 961., 1., 4., 4., 4., 1.);
         check(hbl_hk_exact(pad31_auto, 256., 1., false, false) <= 33024.0);
+
+        // (4) Stride-2 1x1 FP32 Conv2d (1, 32, 16, 16) -> (1, 32, 8, 8): only 64 input spatial
+        //     locations are read -> 8 KiB X + 4 KiB W + 8 KiB Y = 20 KiB feasible traffic (never 44 KiB).
+        const HblContractionDesc s2_auto =
+            conv_hbl_desc(1., 32., 32., 64., 1., 1., 4., 4., 4., 256., false, false, false, 64., 1.);
+        check(std::abs(hbl_io_exact(s2_auto, 16384., 1., false, false) - 20480.0) < 1e-6);
+        const HblContractionDesc s2_exact =
+            conv_hbl_desc(1., 32., 32., 64., 1., 1., 4., 4., 4., 256., false, false, false, 64., 1., 64.);
+        check(std::abs(hbl_io_exact(s2_exact, 16384., 1., false, false) - 20480.0) < 1e-6);
     }
 
     malformed({{0, {}, {1}}, {1, {}, {0}}});

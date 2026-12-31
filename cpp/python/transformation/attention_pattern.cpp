@@ -87,8 +87,11 @@ py::dict
 report(const Pattern& m) {
     py::dict d;
     const Id nq = m.query[m.query.size() - 2], dv = m.value.back();
-    Shape out = m.query;
-    out.back() = dv;
+    Shape out = m.output;
+    if (out.empty()) {
+        out = m.query;
+        out.back() = dv;
+    }
     d["op_ids"] = m.members;
     d["anchor_id"] = m.anchor;
     d["batch"] = m.batch;

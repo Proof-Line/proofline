@@ -93,11 +93,20 @@ TensorStudy::batch_domain() const {
     for (const std::string& predicate : program_.predicates("B")) {
         std::string_view rhs(predicate);
         const bool broadcast = rhs.starts_with("broadcastable(");
+        const bool expand_src = rhs.starts_with("expandable(B, ") && rhs.ends_with(')');
+        const bool expand_dst = rhs.starts_with("expandable(") && rhs.ends_with(", B)");
+        const bool allow_unit = broadcast || expand_src;
         if (rhs.starts_with("broadcastable(B, ") && rhs.ends_with(')')) {
             rhs.remove_prefix(std::string_view("broadcastable(B, ").size());
             rhs.remove_suffix(1);
         } else if (broadcast && rhs.ends_with(", B)")) {
             rhs.remove_prefix(std::string_view("broadcastable(").size());
+            rhs.remove_suffix(4);
+        } else if (expand_src) {
+            rhs.remove_prefix(std::string_view("expandable(B, ").size());
+            rhs.remove_suffix(1);
+        } else if (expand_dst) {
+            rhs.remove_prefix(std::string_view("expandable(").size());
             rhs.remove_suffix(4);
         } else if (rhs.starts_with("B == "))
             rhs.remove_prefix(5);
@@ -117,15 +126,15 @@ TensorStudy::batch_domain() const {
                 inputs.push_back(double(name == "T" ? t : s));
             }
             const double n = bound->evaluate(inputs);
-            if (broadcast && n == 1.)
+            if ((broadcast || expand_dst) && n == 1.)
                 return;
             if (!(n >= 0. && n < double(std::numeric_limits<Count>::max()) && std::trunc(n) == n))
                 throw std::invalid_argument("Invalid tensor extent in " + predicate);
-            const auto allowed = [&](Count b) { return b == Count(n) || (broadcast && b == 1); };
+            const auto allowed = [&](Count b) { return b == Count(n) || (allow_unit && b == 1); };
             if (domain.empty()) {
-                if (broadcast)
+                if (allow_unit)
                     domain.push_back(1);
-                if (n > 0.)
+                if (n > 0. && (!allow_unit || Count(n) != 1))
                     domain.push_back(Count(n));
             } else {
                 std::erase_if(domain, [&](Count b) { return !allowed(b); });

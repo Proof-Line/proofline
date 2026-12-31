@@ -67,4 +67,33 @@ main() {
     assert(
         alternatives.size() == 2 && alternatives[0].kv_heads == 4 && alternatives[1].kv_heads == 8
     );
+
+    // Regression: broadcasted Q=(1,2,4), K^T=(3,4,5), P=(3,2,5), V=(3,5,7) must report
+    // broadcasted score bytes (3*2*5*4 = 120 B) and output shape (3,2,7), not (1,2,7).
+    const std::vector<proofline::semantics::Instruction> bcast_ops{
+        {1, "query", {}},
+        {2, "key", {}},
+        {3, "value", {}},
+        {4, "matmul", {1, 2}},
+        {5, "_softmax", {4}},
+        {6, "matmul", {5, 3}},
+    };
+    const proofline::semantics::Region bcast_reg(bcast_ops, {6});
+    std::unordered_map<Id, Facts> bf;
+    Ids bactive;
+    for (const auto& op : bcast_ops) {
+        bactive.push_back(op.id);
+        bf[op.id].traffic = 2048;
+    }
+    bf[4].gemm = true;
+    bf[4].operands = {{1, {1, 2, 4}}, {2, {3, 4, 5}}};
+    bf[5].last_dim = true;
+    bf[5].operands = {{4, {3, 2, 5}}};
+    bf[6].gemm = true;
+    bf[6].operands = {{5, {3, 2, 5}}, {3, {3, 5, 7}}};
+    const auto bmatches = recognize(bcast_reg, bf, bactive, 4.);
+    assert(bmatches.size() == 1);
+    assert(bmatches.front().score_bytes == 120.);
+    assert(bmatches.front().heads == 3);
+    assert((bmatches.front().output == Shape{3, 2, 7}));
 }

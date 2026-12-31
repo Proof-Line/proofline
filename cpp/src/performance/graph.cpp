@@ -1001,7 +1001,8 @@ conv_hbl_desc(
     bool g_input,
     bool g_weight,
     double active_spatial_pairs,
-    double active_kernel_vol
+    double active_kernel_vol,
+    double active_spatial_in
 ) noexcept {
     HblContractionDesc desc{};
     if (batch <= 0. || c_in <= 0. || c_out <= 0. || spatial_out <= 0. || kernel_vol <= 0.) {
@@ -1036,14 +1037,27 @@ conv_hbl_desc(
         transposed
             ? (batch * eff_pairs * c_in * c_out_g)
             : (batch * eff_pairs * c_out * c_in_g);
-    const double x_bytes = batch * c_in * sp_in * bx;
-    const double w_bytes = g * c_out_g * c_in_g * kernel_vol * bw;
+    // Compulsory reads count ONLY distinct active input spatial positions and active
+    // kernel taps (e.g. stride-2 1x1 conv skips 3/4 of input pixels; padded-out taps never fire).
+    // Without explicit active_spatial_in, each input position participates in at most eff_k_vol
+    // active pairs (fixed-tap coordinate map is injective for stride >= 1), giving the provable
+    // conservative lower bound ceil(eff_pairs / eff_k_vol) <= active_spatial_in <= sp_in.
+    const double min_sp_in =
+        eff_pairs > 0. ? std::min(sp_in, std::ceil(eff_pairs / eff_k_vol)) : 0.;
+    const double eff_sp_in =
+        active_spatial_in > 0.
+            ? std::min({active_spatial_in, sp_in, eff_pairs})
+            : min_sp_in;
+    const double x_read_bytes = batch * c_in * eff_sp_in * bx;
+    const double x_full_bytes = batch * c_in * sp_in * bx;
+    const double w_read_bytes = g * c_out_g * c_in_g * eff_k_vol * bw;
+    const double w_full_bytes = g * c_out_g * c_in_g * kernel_vol * bw;
     const double y_bytes = batch * c_out * spatial_out * by;
     desc.work = macs;
     desc.alpha = 1.5;
     desc.c_cover = std::sqrt(eff_k_vol) / (3.0 * std::sqrt(3.0));
     desc.b_eff = std::sqrt(bx * bw * by);
-    desc.compulsory_reads = x_bytes + w_bytes;
+    desc.compulsory_reads = x_read_bytes + w_read_bytes;
     desc.compulsory_writes = y_bytes;
     desc.output_materialized = true;
     desc.g_input = g_input;
@@ -1051,8 +1065,9 @@ conv_hbl_desc(
     const double bwd_mult = (g_input ? 1.0 : 0.0) + (g_weight ? 1.0 : 0.0);
     desc.backward_work = bwd_mult * macs;
     desc.backward_reads =
-        (bwd_mult > 0. ? y_bytes : 0.) + (g_input ? w_bytes : 0.) + (g_weight ? x_bytes : 0.);
-    desc.backward_writes = (g_input ? x_bytes : 0.) + (g_weight ? w_bytes : 0.);
+        (bwd_mult > 0. ? y_bytes : 0.) + (g_input ? w_read_bytes : 0.)
+        + (g_weight ? x_read_bytes : 0.);
+    desc.backward_writes = (g_input ? x_full_bytes : 0.) + (g_weight ? w_full_bytes : 0.);
     return desc;
 }
 
