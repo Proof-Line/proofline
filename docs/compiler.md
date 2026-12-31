@@ -146,6 +146,10 @@ storage relationships within a snapshot, including conjugate and negative
 views. These are lazy value transformations: writing a complex buffer
 also changes the imaginary part read through its conjugate. Materializing
 the transformed value during copying would sever that link.
+By contrast, generated Triton launchers must resolve lazy signs on their
+read-only operands just before passing raw pointers. This can require a
+temporary copy even for contiguous inputs. It is not general complex
+arithmetic support in Triton.
 If a custom copy retains a source
 module, a registration table, nested mutable state or dense tensor storage, capture fails
 before switching modes or running the probe. Live capture also declines

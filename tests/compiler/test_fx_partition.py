@@ -165,6 +165,44 @@ def test_live_lowering_does_not_fall_back_to_the_original_on_copy_failure() -> N
     assert model.count.item() == 0
 
 
+@pytest.mark.parametrize("family", ["pointwise_dag", "gemm_epilogue", "rowwise_reduction"])
+def test_fused_launcher_resolves_lazy_signs_before_passing_pointers(family: str, tmp_path: Path) -> None:
+    import ast
+    import runpy
+    from types import SimpleNamespace
+
+    x = torch.ones(32, 32)
+    model, shapes = {
+        "pointwise_dag": (nn.ReLU(), [(32, 32)]),
+        "gemm_epilogue": (nn.Sequential(nn.Linear(32, 32)), [(32, 32), (32, 32), (32,)]),
+        "rowwise_reduction": (nn.Sequential(nn.LayerNorm(32)), [(32, 32), (32,), (32,)]),
+    }[family]
+    code = lower_fx_module_to_triton(model, x, "h100", dtype="fp32")["combined_code"]
+    name = f"k0_fused_{family}"
+    tree = ast.parse(code)
+    (launch,) = (n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == f"launch_{name}")
+    # Exercise the emitted Python up to the kernel boundary without a GPU.
+    # The kernel sees bytes at pointers, not the Tensor's lazy sign bit.
+    seen = []
+
+    class Inspect:
+        def __getitem__(self, grid):
+            def check(*args, **kwargs):
+                seen.extend(args[:len(shapes)])
+            return check
+
+    path = tmp_path / "launcher.py"
+    path.write_text("import torch\n" + ast.unparse(launch))
+    env = {f"{name}_kernel": Inspect(), "triton": SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b)}
+    run = runpy.run_path(str(path), init_globals=env)[launch.name]
+    inputs = [torch._neg_view(torch.full(shape, float(i + 1))) for i, shape in enumerate(shapes)]
+    run(*inputs)
+    assert len(seen) == len(inputs)
+    for tensor, original in zip(seen, inputs, strict=True):
+        assert not tensor.is_neg() and original.is_neg()
+        torch.testing.assert_close(tensor.reshape(original.shape), original)
+
+
 def test_live_binding_preserves_lazy_input_aliases() -> None:
     from proofline.compiler.fx_triton_codegen import LiveModule, bind_live
     from proofline.scheduling.defaults import kernel_target

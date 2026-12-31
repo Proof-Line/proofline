@@ -6,6 +6,16 @@ from collections.abc import Mapping
 from typing import Any
 
 
+def _tensor_launch_args(names: list[str]) -> tuple[list[str], list[str]]:
+    """Emit a signature and materialize logical values only at the pointer boundary."""
+    # Triton reads the underlying bytes. A contiguous view (e.g. the
+    # imaginary component of a conjugate scalar) can still carry a sign bit.
+    return (
+        [f"{name}: torch.Tensor" for name in names],
+        [f"    {name} = {name}.resolve_conj().resolve_neg()" for name in names],
+    )
+
+
 def _emit_cuda_graph_runner(class_name: str = "FusedModuleGraphRunner") -> str:
     return (
         f"class {class_name}:\n"

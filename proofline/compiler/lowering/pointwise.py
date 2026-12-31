@@ -6,7 +6,10 @@ from collections.abc import Mapping
 from typing import Any
 
 from proofline.compiler.forge.common import _register_option
-from proofline.compiler.lowering.expressions import _triton_pointwise_expr
+from proofline.compiler.lowering.expressions import (
+    _tensor_launch_args,
+    _triton_pointwise_expr,
+)
 from proofline.compiler.lowering.types import _safe_ident
 from proofline.hardware.constraints import ConstraintIR
 
@@ -30,7 +33,7 @@ def _emit_pointwise_dag_kernel(
 
     in_var_map: dict[Any, str] = {}
     sig_in_ptrs: list[str] = []
-    l_in_args: list[str] = []
+    inputs: list[str] = []
     load_lines: list[str] = []
 
     for i, (inp, bcast) in enumerate(ext_inputs):
@@ -38,7 +41,7 @@ def _emit_pointwise_dag_kernel(
         vname = f"v_{pname}"
         in_var_map[inp] = vname
         sig_in_ptrs.append(f"{pname}_ptr")
-        l_in_args.append(f"{pname}: torch.Tensor")
+        inputs.append(pname)
         if bcast == "same":
             load_lines.append(f"    {vname} = tl.load({pname}_ptr + offs, mask=mask, other=0.0).to(tl.float32)")
         elif bcast == "last_dim":
@@ -96,7 +99,7 @@ def _emit_pointwise_dag_kernel(
     # Launcher
     same_ref = next((f"in{i}" for i, (_, b) in enumerate(ext_inputs) if b == "same"), None)
     meta_ref = same_ref if same_ref is not None else ("in0" if ext_inputs else None)
-    l_body: list[str] = []
+    l_in_args, l_body = _tensor_launch_args(inputs)
     call_in: list[str] = []
     for i, (_, _) in enumerate(ext_inputs):
         l_body.append(f"    in{i}_c = in{i}.reshape(-1).contiguous()")

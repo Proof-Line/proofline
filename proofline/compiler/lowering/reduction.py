@@ -6,7 +6,10 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.forge.common import _register_option
-from proofline.compiler.lowering.expressions import _triton_pointwise_expr
+from proofline.compiler.lowering.expressions import (
+    _tensor_launch_args,
+    _triton_pointwise_expr,
+)
 from proofline.hardware.constraints import ConstraintIR
 
 
@@ -248,19 +251,20 @@ def _emit_rowwise_reduction_kernel(
     )
 
     # Launcher
-    l_args = ["x: torch.Tensor"]
+    inputs = ["x"]
     if has_res:
-        l_args.append("residual: torch.Tensor")
+        inputs.append("residual")
     if has_w:
-        l_args.append("weight: torch.Tensor")
+        inputs.append("weight")
     if has_b:
-        l_args.append("bias: torch.Tensor")
-    for _, _, pname in ext_tensors:
-        l_args.append(f"{pname}: torch.Tensor")
+        inputs.append("bias")
+    inputs.extend(pname for _, _, pname in ext_tensors)
+    l_args, resolve = _tensor_launch_args(inputs)
     if red_kind != "softmax":
         l_args.append(f"eps: float = {eps_val!r}")
 
     l_body = [
+        *resolve,
         "    orig_shape = x.shape",
         "    N = orig_shape[-1]",
         "    x_2d = x.reshape(-1, N).contiguous()",

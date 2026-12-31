@@ -16,6 +16,7 @@ from proofline.compiler.forge.common import _register_option
 from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.compiler.lowering.expressions import (
     _emit_cuda_graph_runner,
+    _tensor_launch_args,
     _triton_pointwise_expr,
 )
 from proofline.compiler.lowering.patterns import _node_tensor_meta
@@ -259,11 +260,11 @@ def _emit_gemm_epilogue_kernel(
     runner_cls = f"{kernel_id.title().replace('_', '')}GraphRunner"
 
     # Launcher signature
-    l_args = ["a: torch.Tensor", "b: torch.Tensor"]
+    inputs = ["a", "b"]
     if has_bias:
-        l_args.append("bias: torch.Tensor")
-    for _, _, pname in ext_tensors:
-        l_args.append(f"{pname}: torch.Tensor")
+        inputs.append("bias")
+    inputs.extend(pname for _, _, pname in ext_tensors)
+    l_args, resolve = _tensor_launch_args(inputs)
     if fp8_ep:
         l_args.append("return_fp8: bool = False")
 
@@ -276,6 +277,7 @@ def _emit_gemm_epilogue_kernel(
         "        if _defer:",
         "            return None",
         f"        raise ValueError('Expected matching GEMM input tensors: {accepted}')",
+        *resolve,
         "    orig_batch = a.shape[:-1]",
         "    K = a.shape[-1]",
         "    a_2d = a.reshape(-1, K).contiguous()",
