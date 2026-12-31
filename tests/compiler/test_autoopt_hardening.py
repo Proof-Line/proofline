@@ -84,7 +84,7 @@ def test_harness_clones_inputs_and_rejects_inplace_mutation(tmp_path: Path) -> N
         [{"candidate_id": "cand_0"}],
         dtype="fp32",
         warmup=1,
-        iters=2,
+        iters=3,
         l2_flush_mb=0,
     )
     script: Path = tmp_path / "harness.py"
@@ -442,6 +442,7 @@ def _make_autoloop_bench_builder(tmp_path: Path, *, patience_no_gain: int = 2) -
     )
     from proofline.experiments.measurement.statistics import (
         PairedStatistics,
+        _summarize_samples,
         infer_pairs,
     )
 
@@ -451,7 +452,7 @@ def _make_autoloop_bench_builder(tmp_path: Path, *, patience_no_gain: int = 2) -
         tmp_path / "loop.json",
         baseline_model=model,
         example_input=sample,
-        gpu="cpu_avx512",
+        gpu="cpu_epyc_9654",
         dtype="fp32",
         patience_no_gain=patience_no_gain,
     )
@@ -459,6 +460,7 @@ def _make_autoloop_bench_builder(tmp_path: Path, *, patience_no_gain: int = 2) -
         model,
         model,
         sample,
+        dtype="fp32",
         backend="cpu",
         warmup=0,
         iters=40,
@@ -478,25 +480,8 @@ def _make_autoloop_bench_builder(tmp_path: Path, *, patience_no_gain: int = 2) -
             "baseline": list(base_samples),
             "candidate": list(cand_samples),
         }
-        for key, arr in (("baseline_us", base_samples), ("candidate_us", cand_samples)):
-            s = sorted(arr)
-            n = len(s)
-            med = 0.5 * (s[n // 2 - 1] + s[n // 2]) if n % 2 == 0 else s[n // 2]
-            mean = sum(s) / n
-            var = sum((x - mean) ** 2 for x in s) / (n - 1)
-            rep[key].update(
-                {
-                    "n": n,
-                    "min_us": round(s[0], 4),
-                    "median_us": round(med, 4),
-                    "median_us_raw": med,
-                    "mean_us": round(mean, 4),
-                    "mean_us_raw": mean,
-                    "std_us": round(var**0.5, 4),
-                    "p95_us": round(s[min(n - 1, int(0.95 * (n - 1)))], 4),
-                    "worst_us": round(s[-1], 4),
-                }
-            )
+        rep["baseline_us"] = _summarize_samples(base_samples)
+        rep["candidate_us"] = _summarize_samples(cand_samples)
         stats: PairedStatistics = infer_pairs(
             base_samples,
             cand_samples,
