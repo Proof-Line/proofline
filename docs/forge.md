@@ -688,9 +688,11 @@ still mask failing elements or input writes behind a positive verdict.
 Version 4 did not check all scalar and integer output witnesses and
 kept only the diagnostic digest and tolerances. Through version 5, the
 worker could compare two incorrect snapshots (for example, it could lose
-an inference flag or share an Enum member). Version 6 requires worker
-protocol 3 for worker checks, including the normalized error. It invalidates
-outstanding keys even if no results have arrived yet. Resuming a pre-v6
+an inference flag or share an Enum member). Version 6 could still lose
+shared-memory or external storage properties and retain a class-owned
+helper. Version 7 requires worker protocol 4 for worker checks, including
+the normalized error. It invalidates outstanding keys even if no results
+have arrived yet. Resuming a pre-v7
 session archives its prior observations
 as `unverified_trials` and requeues the candidates. The old winner, calibration
 and dispatch decisions are not carried forward. Re-export the worker and

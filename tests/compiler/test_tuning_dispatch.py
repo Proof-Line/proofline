@@ -521,7 +521,7 @@ def test_error_report_cannot_relax_pinned_tolerances(tmp_path: Path) -> None:
         restored.export_winner(tmp_path / "blocked.py")
 
 
-@pytest.mark.parametrize("version", [2, 3, 4, 5])
+@pytest.mark.parametrize("version", [2, 3, 4, 5, 6])
 def test_previous_ledger_without_diagnostic_provenance_is_quarantined(tmp_path: Path, version: int) -> None:
     path = tmp_path / "session.json"
     session = _create(path)
@@ -578,18 +578,19 @@ def test_detached_checks_are_not_worker_assertions(tmp_path: Path, fragment) -> 
         session.export_winner(tmp_path / "blocked.py")
 
 
-def test_legacy_worker_cannot_finish_a_pending_batch(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("version", "protocol"), [(5, 2), (6, 3)])
+def test_legacy_worker_cannot_finish_a_pending_batch(tmp_path: Path, version: int, protocol: int) -> None:
     path = tmp_path / "session.json"
     session = _create(path)
     key = session.next_batch(1)[0]["trial_key"]
     state = json.loads(path.read_text())
-    state["evidence_version"] = 5
-    state["bench_harness_code"] = state["bench_harness_code"].replace("worker_protocol=3", "worker_protocol=2")
+    state["evidence_version"] = version
+    state["bench_harness_code"] = state["bench_harness_code"].replace("worker_protocol=4", f"worker_protocol={protocol}")
     path.write_text(json.dumps(state))
     resumed = OperatorOptSession.load(path)
     new_key = resumed.next_batch(1)[0]["trial_key"]
     assert key["session_id"] != new_key["session_id"]
-    assert "worker_protocol=3" in resumed.state["bench_harness_code"]
+    assert "worker_protocol=4" in resumed.state["bench_harness_code"]
     before = path.read_bytes()
     with pytest.raises(ValueError, match="another tuning session"):
         resumed.observe([{"trial_key": key, "measured_us": 1., "parity_passed": True}])
@@ -597,7 +598,8 @@ def test_legacy_worker_cannot_finish_a_pending_batch(tmp_path: Path) -> None:
     assert OperatorOptSession.load(path).next_batch(1)[0]["trial_key"] == new_key
 
 
-def test_old_worker_checks_are_not_current_even_with_a_current_key(tmp_path: Path) -> None:
+@pytest.mark.parametrize("protocol", [2, 3])
+def test_old_worker_checks_are_not_current_even_with_a_current_key(tmp_path: Path, protocol: int) -> None:
     from proofline.compiler.tuning.session import _ledger_id
 
     path = tmp_path / "session.json"
@@ -605,10 +607,10 @@ def test_old_worker_checks_are_not_current_even_with_a_current_key(tmp_path: Pat
     row = {**_worker_row(session), "max_rel_diff": 1e-4, "max_norm_violation": 1.}
     before = path.read_bytes()
     with pytest.raises(ValueError, match="protocol"):
-        session.observe([{**row, "worker_protocol": 2}])
+        session.observe([{**row, "worker_protocol": protocol}])
     assert path.read_bytes() == before
     assert session.observe([row])["receipts"][0]["promoted"]
-    session.state["trials"][0]["worker_protocol"] = 2
+    session.state["trials"][0]["worker_protocol"] = protocol
     session.state["ledger_id"] = _ledger_id(session.state)
     path.write_text(json.dumps(session.state))
     with pytest.raises(ValueError, match="protocol"):
@@ -620,7 +622,7 @@ def test_old_worker_checks_are_not_current_even_with_a_current_key(tmp_path: Pat
 def _worker_row(session: OperatorOptSession) -> dict[str, Any]:
     trial = session.next_batch(1)[0]
     return {
-        "trial_key": trial["trial_key"], "worker_protocol": 3, "worker_spec": session.state["spec"],
+        "trial_key": trial["trial_key"], "worker_protocol": 4, "worker_spec": session.state["spec"],
         "worker_dtype": session.state["dtype"], "timed_pairs": 3, "parity_checks": 5,
         "measurement_device": "cuda:0", "measurement_device_name": session.state["gpu_dict"]["name"],
         "measurement_dtype": session.state["dtype"], "measured_us": 1.0, "measured_ci95_us": [1, 1],
@@ -913,7 +915,7 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
     ):
         with pytest.raises(ValueError):
             session.observe([{**observation, **change}])
-    assert observation["worker_protocol"] == 3
+    assert observation["worker_protocol"] == 4
     for required in ("measured_ci95_us", "max_norm_violation"):
         with pytest.raises(ValueError, match="Incomplete"):
             session.observe([{k: v for k, v in observation.items() if k != required}])

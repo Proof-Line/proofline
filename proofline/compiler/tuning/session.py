@@ -103,7 +103,7 @@ def _trial_environment(state: Mapping[str, Any]) -> Iterator[TuningQuery]:
             yield TuningQuery.project(state["spec"], target, state["dtype"], attribution=identity(state))
 
 
-_EVIDENCE_VERSION = 6
+_EVIDENCE_VERSION = 7
 
 
 def _empty_progress() -> dict[str, Any]:
@@ -297,9 +297,10 @@ class OperatorOptSession:
                 validate_replay(data, query.target)
         # A digest cannot recover omitted tolerances (v2), failing elements
         # or input effects (through v3), or displayed leaf values (through v4).
-        # Through v5 a checked result could come from two identical but
-        # unfaithful snapshots. The original operands are not in the ledger.
-        if "evidence_version" not in data or data["evidence_version"] in (2, 3, 4, 5):
+        # Through v6 two copies could lose the same property (e.g. v5
+        # inference, v6 shared memory) or both alter class-owned state.
+        # The original operands are not in the ledger.
+        if "evidence_version" not in data or data["evidence_version"] in (2, 3, 4, 5, 6):
             _upgrade_legacy(data)
         _check_ledger(data)
         if data["trials"]:
