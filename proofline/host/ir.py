@@ -474,6 +474,28 @@ class SemanticInput:
             **flags,
         )
 
+    def site_revision(
+        self,
+        region: int,
+        dtype: str,
+        *,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        context_len: int | None = None,
+        training: bool = False,
+    ) -> str:
+        """One resolved site and storage format, not a whole graph or a launch plan."""
+        from proofline._utils import strict_int
+
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise ValueError("A site revision requires a resolved dtype")
+        axes = WorkloadAxes(batch_size, prompt_len, context_len)
+        return self.workload_revision(
+            region=strict_int(region, "region", min_val=0),
+            dtype=dtype,
+            **axes.options(training=training),
+        )
+
     def bind(
         self,
         *,

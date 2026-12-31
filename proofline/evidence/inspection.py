@@ -240,12 +240,9 @@ def inspection(
                 ir.profile.storage_bytes(precision),
             )
             site = select_site(decorate_sites(subject, projected["sites"]), region)
-            revision = subject.workload_revision(
-                batch_size=batch_size,
-                prompt_len=prompt_len,
-                context_len=context_len,
-                dtype=precision,
-                region=site["id"],
+            revision = subject.site_revision(
+                site["id"], precision,
+                batch_size=batch_size, prompt_len=prompt_len, context_len=context_len,
             )
         operand: str = (
             arithmetic or ALIASES.get(precision) or ir.layouts[precision]["trace_dtype"]

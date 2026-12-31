@@ -176,11 +176,7 @@ def bind_operator(
         subject=subject,
         attribution={
             **subject.identity(target.constraints),
-            "workload_revision": subject.workload_revision(
-                **workload,
-                dtype=canonical,
-                region=site["id"],
-            ),
+            "workload_revision": subject.site_revision(site["id"], canonical, **workload),
             "workload_dtype": canonical,
             "region_id": site["id"],
             "region": site["name"],

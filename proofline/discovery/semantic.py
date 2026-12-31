@@ -286,8 +286,6 @@ def discover_ir(
             region=chosen["name"],
             site_id=chosen["id"],
             visits=chosen["visits"],
-            workload_revision=semantic.workload_revision(
-                **axes, region=chosen["id"], dtype=result["dtype"]
-            ),
+            workload_revision=semantic.site_revision(chosen["id"], result["dtype"], **axes),
         )
         return result

@@ -145,7 +145,6 @@ def _kernels(
     # solving each distinct shape once and writing identical code only once.
     schedules: dict[str, Record] = {}
     files: dict[str, str] = {}
-    flags: dict[str, bool] = {"training": True} if training else {}
     canonical: str = target.constraints.canonical_format(dtype)
     for site in kernel_regions(subject, **workload.resolved(), training=training):
         # A bias, attention mask or non-unit scale changes the launch ABI even
@@ -190,11 +189,8 @@ def _kernels(
             )
             if field in site
         }
-        occurrence["workload_revision"] = subject.workload_revision(
-            **workload.resolved(),
-            dtype=canonical,
-            region=site["id"],
-            **flags,
+        occurrence["workload_revision"] = subject.site_revision(
+            site["id"], canonical, training=training, **workload.resolved()
         )
         schedules[key]["sites"].append(occurrence)
     manifest: Record = {

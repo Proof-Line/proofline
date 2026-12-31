@@ -220,9 +220,7 @@ def schedule_ir(
                 **bound.identity(subject),
                 "region": _descriptor(site),
                 "workload_dtype": workload_dtype,
-                "workload_revision": subject.workload_revision(
-                    **workload, dtype=workload_dtype, region=site["id"]
-                ),
+                "workload_revision": subject.site_revision(site["id"], workload_dtype, **workload),
             }
         result: Site = solve_schedule(
             operator.family, device=bound.constraints, kwargs=params, use_z3=use_z3
@@ -620,10 +618,8 @@ def forge_ir(
             operator: Operator = _operator(subject, family, region, workload, options)
             result: Site = _scaffold(operator, bound.constraints, options, subject)
             if operator.site is not None and subject is not None:
-                result["workload_revision"] = subject.workload_revision(
-                    **workload,
-                    region=operator.site["id"],
-                    dtype=result["workload_dtype"],
+                result["workload_revision"] = subject.site_revision(
+                    operator.site["id"], result["workload_dtype"], **workload
                 )
             return result
         if action in ("launch", "iterate"):
