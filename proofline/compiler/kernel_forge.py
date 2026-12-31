@@ -529,8 +529,13 @@ def scaffold_operator(
     )
     if config_overrides:
         audit["smem_within_cta_cap"] = None
+    # A named CUDA template is not a callable device body.
+    entry_point: str | None = audit.get("entry_point")
+    if backend == "cuda" and not report["cuda"]["requires_device_body"]:
+        entry_point = report["cuda"]["symbol"]
     report.update(
         code=code,
+        entry_point=entry_point,
         static_audit=audit,
         falsification_checklist=[
             "Run FP32 numerical parity check (`proofline locate-error` if parity fails) before benchmarking speed.",

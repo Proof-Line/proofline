@@ -22,6 +22,19 @@ from proofline.scheduling.moe import solve_moe_grouped_gemm_schedule
 from proofline.scheduling.schedule_solver import solve_gemm_schedule
 
 
+def test_named_cuda_skeleton_is_not_a_launchable_symbol() -> None:
+    template = synthesize_kernel_scaffold(
+        "reduction",
+        "h100",
+        backend="cuda",
+        op_kind="softmax",
+        num_rows=32,
+        hidden_dim=128,
+    )
+    assert template["cuda"]["symbol"] and template["cuda"]["requires_device_body"]
+    assert template["entry_point"] is None
+
+
 def test_query_budget_compiler_grant_and_pressure_survive_feedback(
     tmp_path: Path,
 ) -> None:
@@ -54,6 +67,13 @@ def test_query_budget_compiler_grant_and_pressure_survive_feedback(
                 == direct["schedule_summary"]["est_regs_per_thread"]
             )
             assert row["code"] == direct["code"]
+            expected = (
+                "launch_proofline_gemm"
+                if row["backend"] == "triton"
+                else "proofline_gemm_kernel"
+            )
+            assert row["config"]["entry_point"] == direct["entry_point"] == expected
+            assert expected in row["code"]
     assert seed["regs_per_thread"] < seed["maxnreg"] == 64
     with use_config({"defaults": {"forge": {"max_regs": 40}}}):
         resumed: OperatorOptSession = OperatorOptSession.load(path)
@@ -77,6 +97,7 @@ def test_query_budget_compiler_grant_and_pressure_survive_feedback(
         assert (
             child["config"]["max_regs_per_thread"] == child["requested_max_regs"] == 67
         )
+        assert child["config"]["entry_point"] == seed["config"]["entry_point"]
         assert child["maxnreg"] == 64 and "maxnreg=64" in child["code"]
         assert child["regs_per_thread"] < child["maxnreg"]
         assert child["config"]["allow_tf32"] is False

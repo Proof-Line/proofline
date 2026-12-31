@@ -177,6 +177,7 @@ def _family_offer(
         "backend": backend,
         "launch_mode": launch,
         "max_regs_per_thread": budget,
+        "entry_point": scaffold["entry_point"],
         **schedule_coordinates(schedule),
         "fp32_accum": True,
     }
@@ -513,6 +514,7 @@ def _portfolio(
                 p_launch = str(lp_p["recommended_regime"])
                 rec_ov["launch_mode"] = p_launch
                 rec_ov["max_regs_per_thread"] = budget
+                rec_ov["entry_point"] = sc_p["entry_point"]
                 rec_ov.update(schedule_coordinates(bs_p))
                 p_wall = float(rec["t_total_us"])
                 model_floor_us = min(model_floor_us, p_wall)

@@ -125,6 +125,7 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(
         row for row in session.next_batch(12) if row["backend"] == "triton"
     )
     cfg: Record = parent["config"]
+    assert cfg["entry_point"] == "launch_proofline_reduction"
     assert cfg["split_row"] > 1
     spill: str = (
         "ptxas info : Compiling entry function 'row' for 'sm_90'\n"
@@ -140,6 +141,7 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(
         ptxas_log=spill,
     )
     assert edited["forge_iteration"]["launch_plan"]["kernel_exec_floor_us"] == 8.0
+    assert edited["mutated_config"]["entry_point"] == cfg["entry_point"]
     assert "num_stages" not in edited["mutated_config"]
     assert edited["maxnreg"] < 168 and f"maxnreg={edited['maxnreg']}" in edited["code"]
     repair: Record = mutate_kernel_from_evidence(

@@ -368,6 +368,7 @@ def _materialize_candidate(
             return None
         cfg = _row_config(cfg, bs)
         cfg["launch_mode"] = lp["recommended_regime"]
+    cfg["entry_point"] = sc["entry_point"]
     pred_wall, smem_kb, regs, feats = _estimate_neighbor_metrics(
         fam,
         spec,
@@ -504,11 +505,10 @@ def generate_merged_candidates(
             )
             if entry is None:
                 continue
-            if fam == "reduction":
-                sig = entry["config_signature"]
-                psig = _physical_config_signature(entry["config"])
-                if sig in seen_sigs or psig in seen_phys:
-                    continue
+            sig = entry["config_signature"]
+            psig = _physical_config_signature(entry["config"])
+            if sig in seen_sigs or psig in seen_phys:
+                continue
             valid_merges.append(entry)
             seen_sigs.add(sig)
             seen_phys.add(psig)
@@ -608,11 +608,10 @@ def generate_neighbors(
             )
             if nb_entry is None:
                 continue
-            if fam == "reduction":
-                sig = nb_entry["config_signature"]
-                psig = _physical_config_signature(nb_entry["config"])
-                if sig in seen_sigs or psig in seen_phys:
-                    continue
+            sig = nb_entry["config_signature"]
+            psig = _physical_config_signature(nb_entry["config"])
+            if sig in seen_sigs or psig in seen_phys:
+                continue
             valid_neighbors.append(nb_entry)
             seen_sigs.add(sig)
             seen_phys.add(psig)

@@ -67,4 +67,10 @@ def _audit_generated_triton_source(code: str, *, smem_kb: float | None, smem_cap
     if tree is not None:
         fn_names = [n.name for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
         checks["defined_functions"] = fn_names[:12]
+        launchers = [
+            node.name for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("launch_")
+        ]
+        if len(launchers) == 1:
+            checks["entry_point"] = launchers[0]
     return checks

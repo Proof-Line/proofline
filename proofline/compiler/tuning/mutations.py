@@ -433,10 +433,9 @@ def prepare_mutation(
         if row_trial:
             mutated_cfg = _row_config(mutated_cfg, bs_m)
             mutated_cfg["launch_mode"] = lp_m["recommended_regime"]
-            res.update(
-                mutated_config=mutated_cfg, config_signature=_config_signature(mutated_cfg),
-                launch_plan=lp_m, schedule_summary=bs_m,
-            )
+            res.update(launch_plan=lp_m, schedule_summary=bs_m)
+        mutated_cfg["entry_point"] = sc_m["entry_point"]
+        res.update(mutated_config=mutated_cfg, config_signature=_config_signature(mutated_cfg))
         mutated_pred_us = float(lp_m["recommended_wall_us"])
         mutated_smem_kb = bs_m["shared_bytes"] / 1024
         mutated_regs = int(bs_m["est_regs_per_thread"])
