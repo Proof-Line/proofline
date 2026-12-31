@@ -361,7 +361,10 @@ def _detach_inputs(
         value = t.detach()
         if cpu:
             value = value.cpu()
-        memo[id(t)] = value.float() if fp32 and value.is_floating_point() else value
+        if fp32 and value.is_floating_point():
+            value = value.float()
+        # Detach the autograd history, not the observable leaf flag.
+        memo[id(t)] = value.requires_grad_(t.requires_grad)
     result = tuple(memo.get(id(t), t) for t in inputs)
     _check_views(
         tensors, _operand_tensors(result, error=fx.proxy.TraceError),
@@ -545,6 +548,7 @@ class _BufferTracer(fx.Tracer):
                 random.setstate(py_state)
         if cpu_changed or py_changed:
             raise fx.proxy.TraceError("Uncaptured random state change during FX tracing")
+        _check_metadata_reads(graph)
         return graph
 
     def proxy(self, node: fx.Node) -> fx.Proxy:
@@ -558,6 +562,25 @@ class _BufferTracer(fx.Tracer):
             self.arguments.append(value)
             return self.arguments[self.ties[index]]
         return value
+
+
+def _check_metadata_reads(graph: fx.Graph) -> None:
+    # Python can consume a Proxy without emitting a node. In particular
+    # 'x.dtype is torch.float32' silently evaluates to False. Do not let
+    # DCE erase the only evidence of that read. Normal symbolic uses
+    # (e.g. a dtype passed to a factory) have a consumer and stay legal.
+    for node in graph.nodes:
+        if node.users or node.op not in {"call_function", "call_method"}:
+            continue
+        if node.target is getattr:
+            name = node.args[1]
+        else:
+            name = getattr(node.target, "__name__", node.target)
+        if isinstance(name, str) and (name.startswith("is_") or name in {
+            "requires_grad", "dtype", "device", "layout", "shape", "ndim",
+            "dim", "size", "stride", "numel", "storage_offset",
+        }):
+            raise fx.proxy.TraceError(f"Unconsumed tensor metadata during FX capture: {name}")
 
 
 _RESHAPES = frozenset({

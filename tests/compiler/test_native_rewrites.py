@@ -433,6 +433,54 @@ def test_distinct_input_objects_are_not_repeated_inputs(mode: str) -> None:
         assert graph(x, y).eq(-1).all()
 
 
+@_LIVE_ENTRIES
+@pytest.mark.parametrize("read", ["requires_grad", "dtype", "is_cuda", "method"])
+def test_unconsumed_metadata_must_not_freeze_identity_checks(entry: str, verify: bool, read: str) -> None:
+    class Observe(nn.Module):
+        def forward(self, x):
+            if read == "requires_grad":
+                return x + int(x.requires_grad is True)
+            if read == "dtype":
+                return x + int(x.dtype is torch.float32)
+            if read == "method":
+                return x + int(x.is_floating_point() is True)
+            return x + int(x.is_cuda is False)
+
+    x = torch.zeros(1, 2, requires_grad=True)
+    model = Observe()
+    assert model(x).eq(1.).all()
+    with pytest.raises(ValueError if entry == "forge" else fx.proxy.TraceError, match="metadata"):
+        _capture_entry(model, x, entry, verify)
+    assert x.requires_grad and x.grad is None and not x.any()
+
+
+@pytest.mark.parametrize("fp32", [False, True])
+def test_input_flag_survives_detached_probes(fp32: bool) -> None:
+    from proofline.compiler.fx_rewrites import _detach_inputs
+
+    x = torch.ones(2, dtype=torch.float64, requires_grad=True) * 3
+    a, b = _detach_inputs((x, x), cpu=True, fp32=fp32)
+    assert a is b and a is not x and a.is_leaf and a.requires_grad
+    assert a.dtype == (torch.float32 if fp32 else torch.float64)
+    assert x.requires_grad and x.grad_fn is not None
+
+
+def test_verifier_uses_source_input_flag_not_detach_default() -> None:
+    from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
+
+    class Flag(nn.Module):
+        def forward(self, x):
+            return x + x.requires_grad
+
+    sample = torch.ones(2, 2, requires_grad=True)
+    identity = fx.symbolic_trace(nn.Identity())
+    result = _verify_cpu_semantic_parity(Flag(), identity, (sample,), [])
+    assert not result["verified"] and result["max_abs_diff"] == 1.
+    graph, _ = optimize_fx_module(Flag(), sample)
+    assert torch.equal(graph(sample), Flag()(sample))
+    assert torch.equal(graph(sample.detach()), Flag()(sample.detach()))
+
+
 class _GradBias(nn.Module):
     def __init__(self):
         super().__init__()

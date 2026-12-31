@@ -178,7 +178,13 @@ snapshots. Otherwise both sides of a verification could lose the same
 gradient. Use a separate model with empty gradients for inference. FX
 also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`
 or `._base`: neither autograd history nor the identity of optional
-attributes is part of a detached inference snapshot. Keep custom Python
+attributes is part of a detached inference snapshot. Probes retain the
+`requires_grad` flag without retaining autograd history. Do not branch on
+symbolic metadata with Python identity tests such as
+`x.dtype is torch.float32`. They bypass FX. Capture rejects metadata
+reads with no recorded consumer, even if the read was just redundant.
+This is not a general detector of Python control flow.
+Keep custom Python
 attributes on the module, not the tensor. Tensor snapshots allow standard
 `nn.Buffer` registration flags but refuse arbitrary attached state.
 

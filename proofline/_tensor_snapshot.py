@@ -391,8 +391,8 @@ def _check_views(
             layout = (tuple(t.stride()), t.storage_offset()) if t.layout == torch.strided else ()
             result.append((
                 name, objects.setdefault(id(t), len(objects)), groups.setdefault(storage, len(groups)),
-                None if converted else (type(t), t.device, t.dtype, t.requires_grad, _tensor_attributes(t, error)),
-                t.layout, tuple(t.shape), layout,
+                None if converted else (type(t), t.device, t.dtype, _tensor_attributes(t, error)),
+                t.requires_grad, t.layout, tuple(t.shape), layout,
                 t.is_conj(), t.is_neg(),
             ))
         return result, list(groups)
