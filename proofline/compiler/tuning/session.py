@@ -458,9 +458,22 @@ class OperatorOptSession:
             cid: str = row.key.candidate_id
             passed: bool = row.parity_passed
             blocked: bool
+            evidence_id: str = row.identity()
+            ci_hw: float = row.ci_half_width_us
             if cid in snapshot.recorded:
-                blocked = bool(snapshot.recorded[cid].get("ptx_blocked"))
-                passed = snapshot.recorded[cid]["parity_passed"]
+                prior: Mapping[str, Any] = snapshot.recorded[cid]
+                blocked = bool(prior.get("ptx_blocked"))
+                passed = prior["parity_passed"]
+                # Preserve exact retry idempotency for sessions persisted before
+                # measured_ci95_us and ref_median_us were digested into evidence_id.
+                if (
+                    "ref_median_us" not in prior
+                    and (not row.ci_from_interval or "ci_half_width_us" not in prior)
+                    and prior.get("evidence_id") == row.legacy_identity()
+                ):
+                    evidence_id = row.legacy_identity()
+                    if row.ci_from_interval:
+                        ci_hw = 0.0
             elif cid in snapshot.keys:
                 if cid not in mutations:
                     evidence: dict[str, Any] = dict(row.evidence)
@@ -489,9 +502,9 @@ class OperatorOptSession:
                     row.measured_us,
                     passed,
                     blocked,
-                    row.identity(),
+                    evidence_id,
                     sorted(row.instance_us.items()),
-                    row.ci_half_width_us,
+                    ci_hw,
                     float(row.max_abs_diff or 0.0),
                 )
             )

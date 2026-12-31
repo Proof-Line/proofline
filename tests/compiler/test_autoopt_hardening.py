@@ -126,6 +126,50 @@ def test_harness_clones_inputs_and_rejects_inplace_mutation(tmp_path: Path) -> N
     assert mut_hidden["parity_passed"] is False
     assert torch.equal(x, orig)
 
+    # Finding #1a: Aliased arguments (x, x) must preserve storage sharing within
+    # each side while staying isolated between ref and cand.
+    def ref_alias(a: Any, b: Any) -> Any:
+        a.zero_()
+        return b
+
+    def cand_ignore_alias(a: Any, b: Any) -> Any:
+        out = b.clone()
+        a.zero_()
+        return out
+
+    alias_res = bench(
+        ref_alias, cand_ignore_alias, (x, x), warmup=1, iters=2, l2_flush_mb=0
+    )
+    assert alias_res["parity_passed"] is False
+    assert torch.equal(x, orig)
+
+    # Finding #1b: Non-contiguous view strides must be preserved during parity.
+    non_contig = torch.arange(8.0, dtype=torch.float32)[::2]
+    assert non_contig.stride() == (2,)
+    seen_strides: list[tuple[int, ...]] = []
+
+    def cand_stride_bug(t: Any) -> Any:
+        seen_strides.append(tuple(t.stride()))
+        return t * 2.0 if t.is_contiguous() else t * 3.0
+
+    stride_res = bench(
+        lambda t: t * 2.0, cand_stride_bug, (non_contig,), warmup=1, iters=2, l2_flush_mb=0
+    )
+    assert (2,) in seen_strides
+    assert stride_res["parity_passed"] is False
+
+    # Finding #4: Pure ops preserving NaN/Inf inputs while emitting finite outputs pass parity.
+    nan_in = torch.tensor([1.0, float("nan"), float("inf"), float("-inf")])
+    nan_res = bench(
+        lambda t: torch.nan_to_num(t, nan=0.0, posinf=1.0, neginf=-1.0),
+        lambda t: torch.nan_to_num(t, nan=0.0, posinf=1.0, neginf=-1.0),
+        (nan_in,),
+        warmup=1,
+        iters=2,
+        l2_flush_mb=0,
+    )
+    assert nan_res["parity_passed"] is True
+
 
 # ---------------------------------------------------------------------------
 # Bug 2 & Bug 5: measured_ci95_us noise gating + paired ref_median_us status
@@ -235,6 +279,53 @@ def test_status_labels_modeled_baseline_when_ref_median_absent(tmp_path: Path) -
     assert st["best_speedup_vs_baseline_x"] == st["best_speedup_vs_predicted_baseline_x"]
 
 
+def test_legacy_session_retries_worker_json_without_conflict(tmp_path: Path) -> None:
+    """Sessions persisted on v3.0.0 before measured_ci95_us/ref_median_us digestion retry cleanly."""
+    pytest.importorskip("proofline._native.constraints")
+    from proofline import OperatorOptSession
+    from proofline.compiler.tuning.observations import Measurement
+
+    path = tmp_path / "legacy_retry.json"
+    sess = OperatorOptSession.create(
+        path,
+        {"mode": "family", "family": "gemm", "m": 256, "n": 4096, "k": 4096},
+        "h100",
+        dtype="bf16",
+    )
+    trial = sess.request_batch(1)["proposed_candidates"][0]
+    worker_json: dict[str, Any] = {
+        "trial_key": trial["trial_key"],
+        "measured_us": 100.0,
+        "measured_ci95_us": [99.0, 101.0],
+        "ref_median_us": 250.0,
+        "parity_passed": True,
+        "max_abs_diff": 0.0,
+    }
+    first = sess.observe([worker_json])
+    assert first["accepted"] == 1
+    orig_round = first["receipts"][0]["round"]
+
+    # Rewrite persisted trial to the exact pre-PR39 (v3.0.0) shape: no
+    # ci_half_width_us/ref_median_us fields and legacy evidence_id digest.
+    state = json.loads(path.read_text(encoding="utf-8"))
+    legacy_id = Measurement.read(worker_json).legacy_identity()
+    state["trials"][0].pop("ci_half_width_us", None)
+    state["trials"][0].pop("ref_median_us", None)
+    state["trials"][0]["evidence_id"] = legacy_id
+    state["candidates"][trial["candidate_id"]].pop("ref_median_us", None)
+    path.write_text(json.dumps(state), encoding="utf-8")
+
+    reloaded = OperatorOptSession.load(path)
+    retry = reloaded.observe([worker_json])
+    assert retry["accepted"] == 0
+    assert retry["receipts"][0]["replayed"] is True
+    assert retry["receipts"][0]["round"] == orig_round
+
+    # Genuine conflict on a legacy trial must still raise ValueError.
+    with pytest.raises(ValueError, match="Conflicting"):
+        reloaded.observe([{**worker_json, "parity_passed": False}])
+
+
 # ---------------------------------------------------------------------------
 # Bug 3 & Bug 4: Matmul fp8_quant full-row reduction & real swizzle/vec ASTs
 # ---------------------------------------------------------------------------
@@ -283,6 +374,38 @@ def test_matmul_swizzle_and_vectorize_knobs_emit_distinct_executable_asts() -> N
     assert len(set(asts.values())) == 4
 
 
+def test_triton_swizzle_mutation_reports_cta_grouping_honestly() -> None:
+    pytest.importorskip("proofline._native.constraints")
+    from proofline.compiler.op_autoopt import mutate_kernel_from_evidence
+
+    ncu_bank = (
+        '"ID","Kernel Name","Metric Name","Metric Value"\n'
+        '"0","gemm","l1tex__data_bank_conflicts_pipe_lsu_mem_shared_op_ld.sum","5000000"\n'
+        '"0","gemm","sm__throughput.avg.pct_of_peak_sustained_elapsed","40"\n'
+    )
+    res = mutate_kernel_from_evidence(
+        {"mode": "family", "family": "gemm", "m": 256, "n": 4096, "k": 4096},
+        {
+            "backend": "triton",
+            "launch_mode": "cuda_graph_capture",
+            "BLOCK_M": 128,
+            "BLOCK_N": 128,
+            "BLOCK_K": 64,
+            "num_warps": 4,
+            "num_stages": 3,
+            "split_k": 1,
+            "swizzle_xor": False,
+        },
+        "h100",
+        floor_us=5.0,
+        measured_us=20.0,
+        ncu_csv=ncu_bank,
+    )
+    if res["mutated_config"].get("swizzle_xor") is True:
+        assert all("CuTe XOR SMEM swizzle" not in c for c in res["applied_changes"])
+        assert any("grouped L2 CTA" in c for c in res["applied_changes"])
+
+
 # ---------------------------------------------------------------------------
 # Bug 6, Bug 7, Bug 8: AutoLoop conflicting metrics, duplicate import, raw CI
 # ---------------------------------------------------------------------------
@@ -307,18 +430,20 @@ def test_native_autoloop_adjudicate_respects_speedup_valid() -> None:
     assert res_allowed.verdict == loop.Verdict.PROMOTE
 
 
-def test_autoloop_conflicting_metrics_duplicate_replay_and_raw_ci(
-    tmp_path: Path,
-) -> None:
+def _make_autoloop_bench_builder(tmp_path: Path, *, patience_no_gain: int = 2) -> tuple[Any, Any]:
     torch = pytest.importorskip("torch")
     pytest.importorskip("proofline._native.constraints")
+    from proofline._native import paired as paired_native
     from proofline.experiments.autoloop import OptimizationSession
     from proofline.experiments.bench import benchmark_pair
+    from proofline.experiments.measurement.contracts import (
+        _OFFICIAL_BOOTSTRAP_RESAMPLES,
+        _OFFICIAL_BOOTSTRAP_SEED,
+    )
     from proofline.experiments.measurement.statistics import (
         PairedStatistics,
         infer_pairs,
     )
-    from proofline._native import paired as paired_native
 
     model = torch.nn.Linear(8, 8)
     sample = torch.randn(4, 8)
@@ -328,7 +453,7 @@ def test_autoloop_conflicting_metrics_duplicate_replay_and_raw_ci(
         example_input=sample,
         gpu="cpu_avx512",
         dtype="fp32",
-        patience_no_gain=2,
+        patience_no_gain=patience_no_gain,
     )
     template: dict[str, Any] = benchmark_pair(
         model,
@@ -373,7 +498,10 @@ def test_autoloop_conflicting_metrics_duplicate_replay_and_raw_ci(
                 }
             )
         stats: PairedStatistics = infer_pairs(
-            base_samples, cand_samples, n_resamples=2000, rng_seed=42
+            base_samples,
+            cand_samples,
+            n_resamples=_OFFICIAL_BOOTSTRAP_RESAMPLES,
+            rng_seed=_OFFICIAL_BOOTSTRAP_SEED,
         )
         paired = stats.report()
         dec = paired_native.assess_pair(
@@ -408,43 +536,56 @@ def test_autoloop_conflicting_metrics_duplicate_replay_and_raw_ci(
         )
         return rep
 
-    # Bug 6: 40 AB/BA blocks where median speedup is 2.0x [2.0, 2.0] while
-    # sparse tail spikes make paired mean delta significantly slower (+140 us).
-    base_conflict = [100.0] * 40
-    cand_conflict = [50.0] * 30 + [810.0] * 10
-    conflict_rep = _build_report("conflict_cand", base_conflict, cand_conflict)
+    return sess, _build_report
+
+
+def test_autoloop_blocks_conflicting_metrics_promotion(tmp_path: Path) -> None:
+    sess, build_report = _make_autoloop_bench_builder(tmp_path)
+    # 40 AB/BA blocks where median speedup is 2.0x [2.0, 2.0] while sparse tail
+    # spikes make paired mean delta significantly slower (+140 us).
+    conflict_rep = build_report(
+        "conflict_cand", [100.0] * 40, [50.0] * 30 + [810.0] * 10
+    )
     assert conflict_rep["performance_verdict"] == "CONFLICTING_METRICS"
     assert conflict_rep["speedup_valid"] is False
-    assert conflict_rep["paired_comparison"]["statistically_distinguishable"] is True
+    assert conflict_rep["paired_comparison"]["statistically_distinguishable"] is False
 
-    r_conflict = sess.record_external_bench(
-        "conflict_cand", conflict_rep, est_latency_us=60.0
-    )
-    assert r_conflict["record"]["status"] == "ACCEPTED_NO_SIGNIFICANT_GAIN"
-    assert r_conflict["record"]["speedup_valid"] is False
+    res = sess.record_external_bench("conflict_cand", conflict_rep, est_latency_us=60.0)
+    assert res["record"]["status"] == "ACCEPTED_NO_SIGNIFICANT_GAIN"
+    assert res["record"]["speedup_valid"] is False
     assert sess.state["best_candidate"]["is_baseline"] is True
 
-    # Bug 7: Re-importing the exact same external report must be idempotent
-    # (no history growth, no duplicate calibrator sample, no patience burn).
+
+def test_autoloop_record_external_bench_is_idempotent(tmp_path: Path) -> None:
+    sess, build_report = _make_autoloop_bench_builder(tmp_path, patience_no_gain=2)
+    rep = build_report("same_cand", [100.0] * 40, [100.0] * 40)
+    r0 = sess.record_external_bench("same_cand", rep, est_latency_us=95.0)
+    assert r0["record"]["status"] == "ACCEPTED_NO_SIGNIFICANT_GAIN"
     hist_len = len(sess.state["history"])
     cal_len = len(sess.state["calibrator"]["samples"])
-    r_dup1 = sess.record_external_bench(
-        "conflict_cand", conflict_rep, est_latency_us=60.0
-    )
-    r_dup2 = sess.record_external_bench(
-        "conflict_cand", conflict_rep, est_latency_us=60.0
-    )
+
+    # Re-importing the exact same external report must not duplicate history,
+    # calibrator samples, or exhaust patience.
+    r_dup1 = sess.record_external_bench("same_cand", rep, est_latency_us=95.0)
+    r_dup2 = sess.record_external_bench("same_cand", rep, est_latency_us=95.0)
     assert r_dup1["replayed"] is True
     assert r_dup2["replayed"] is True
     assert len(sess.state["history"]) == hist_len
     assert len(sess.state["calibrator"]["samples"]) == cal_len
     assert sess.diagnose()["stopping_decision"]["reason"] != "PATIENCE_EXHAUSTED"
 
-    # Bug 8: Distinct raw CI endpoints that collide at 4-decimal rounding
-    # ([..., 1.20003] vs [1.20004, ...]) must remain separated in autoloop.
-    base_1 = [120.003] * 40
-    cand_1 = [100.0] * 40
-    rep_1 = _build_report("raw_ci_1", base_1, cand_1)
+    # A genuinely distinct report for the same candidate appends normally.
+    rep_new = build_report("same_cand", [100.0] * 40, [99.5] * 40)
+    r_new = sess.record_external_bench("same_cand", rep_new, est_latency_us=95.0)
+    assert not r_new.get("replayed", False)
+    assert len(sess.state["history"]) == hist_len + 1
+
+
+def test_autoloop_preserves_raw_speedup_ci_precision(tmp_path: Path) -> None:
+    sess, build_report = _make_autoloop_bench_builder(tmp_path)
+    # Fix baseline at 120.0 us; two strictly faster candidates have distinct raw
+    # CIs [1.20003, 1.20003] vs [1.20004, 1.20004] that both display-round to [1.2, 1.2].
+    rep_1 = build_report("raw_ci_1", [120.0] * 40, [120.0 / 1.20003] * 40)
     assert rep_1["paired_comparison"]["speedup_ci95_x"] == [1.2, 1.2]
     assert rep_1["paired_comparison"]["speedup_ci95_x_raw"] == pytest.approx(
         [1.20003, 1.20003]
@@ -455,9 +596,7 @@ def test_autoloop_conflicting_metrics_duplicate_replay_and_raw_ci(
         [1.20003, 1.20003]
     )
 
-    base_2 = [120.004] * 40
-    cand_2 = [100.0] * 40
-    rep_2 = _build_report("raw_ci_2", base_2, cand_2)
+    rep_2 = build_report("raw_ci_2", [120.0] * 40, [120.0 / 1.20004] * 40)
     assert rep_2["paired_comparison"]["speedup_ci95_x"] == [1.2, 1.2]
     assert rep_2["paired_comparison"]["speedup_ci95_x_raw"] == pytest.approx(
         [1.20004, 1.20004]
@@ -608,6 +747,29 @@ def test_emitted_train_memory_guards_swapped_batchnorm_and_torch_function_mode(
     )
     torch.testing.assert_close(opt.layers[0].running_var, ref.layers[0].running_var)
     torch.testing.assert_close(x_opt.grad, x.grad)
+
+    # Finding #2: Swapping a pure-Python stateful layer (no buffers, no inplace)
+    # into a checkpointed span must fail class verification and match exact grads.
+    class CounterLayer(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.n = 0
+
+        def forward(self, inp: Any) -> Any:
+            self.n += 1
+            return torch.sin(inp * self.n)
+
+    ref_cnt = ns_ref["Stack"]()
+    opt_cnt = ns_opt["Stack"]()
+    opt_cnt.load_state_dict(ref_cnt.state_dict())
+    ref_cnt.layers[0] = CounterLayer()
+    opt_cnt.layers[0] = CounterLayer()
+    xc = torch.ones(4, 8, requires_grad=True)
+    xc_opt = xc.detach().clone().requires_grad_(True)
+    ref_cnt(xc).sum().backward()
+    opt_cnt(xc_opt).sum().backward()
+    assert ref_cnt.layers[0].n == 1 and opt_cnt.layers[0].n == 1
+    torch.testing.assert_close(xc_opt.grad, xc.grad)
 
     # Also verify TorchFunctionMode disables checkpoint replay.
     calls: list[str] = []

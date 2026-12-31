@@ -59,13 +59,13 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
     return out
 
 
-def _ci_half_width(row: Mapping[str, Any], measured: float) -> float:
+def _ci_half_width(row: Mapping[str, Any], measured: float) -> tuple[float, bool]:
     ci_raw: Any = row.get("ci_half_width_us")
     if ci_raw is not None:
-        return strict_float(ci_raw, "ci_half_width_us", min_val=0.0)
+        return strict_float(ci_raw, "ci_half_width_us", min_val=0.0), False
     ci95_raw: Any = row.get("measured_ci95_us")
     if ci95_raw is None:
-        return 0.0
+        return 0.0, False
     if (
         not isinstance(ci95_raw, Sequence)
         or isinstance(ci95_raw, (str, bytes))
@@ -78,7 +78,7 @@ def _ci_half_width(row: Mapping[str, Any], measured: float) -> float:
         raise ValueError(
             f"measured_ci95_us lower bound {lo} exceeds upper bound {hi}"
         )
-    return max(0.5 * (hi - lo), hi - measured)
+    return max(0.5 * (hi - lo), hi - measured), True
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +92,7 @@ class Measurement:
     ci_half_width_us: float
     heldout_us: dict[str, float]
     ref_median_us: float | None = None
+    ci_from_interval: bool = False
 
     @classmethod
     def read(
@@ -110,7 +111,7 @@ class Measurement:
         diff: Any = row.get("max_abs_diff")
         if diff is not None:
             diff = strict_float(diff, "max_abs_diff", min_val=0.0)
-        ci_half_width: float = _ci_half_width(row, measured)
+        ci_half_width, ci_from_interval = _ci_half_width(row, measured)
         ref_raw: Any = row.get("ref_median_us")
         ref_median: float | None = (
             strict_float(ref_raw, "ref_median_us", min_val=0.0, exclusive_min=True)
@@ -160,6 +161,23 @@ class Measurement:
             ci_half_width,
             heldout,
             ref_median,
+            ci_from_interval,
+        )
+
+    def legacy_identity(self) -> str:
+        """Identity produced before measured_ci95_us and ref_median_us were digested."""
+        ci_hw: float = 0.0 if self.ci_from_interval else self.ci_half_width_us
+        if not self.instance_us and ci_hw == 0.0 and not self.heldout_us:
+            return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
+        return _digest(
+            (
+                self.parity_passed,
+                self.max_abs_diff,
+                self.evidence,
+                sorted(self.instance_us.items()),
+                ci_hw,
+                sorted(self.heldout_us.items()),
+            )
         )
 
     def identity(self) -> str:

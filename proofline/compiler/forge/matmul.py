@@ -207,9 +207,9 @@ def _render_gemm_triton(
     elif allow_tf32 is True:
         dot_prec = ", input_precision='tf32'"
     swizzle_comment = (
-        str(bs.get("smem_swizzle", "CuTe XOR swizzle"))
+        "grouped_l2_cta_swizzle"
         if swizzle_xor
-        else "linear_no_swizzle"
+        else "linear_row_major"
     )
     ws_tag = f" | warp_spec={arch}" if warp_spec else ""
     q_tag = f" | quant={quant_mode}" if quant_mode else ""
