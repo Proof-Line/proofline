@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import ast
-import math
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -14,7 +12,7 @@ from proofline.config import effective_settings
 from proofline.discovery.target import Target, reduction_target, study_target
 from proofline.hardware.formats import NumericFormat, dtype_bytes, format_spec
 from proofline.host.ir import BoundTarget, SemanticInput
-from proofline.host.regions import Site, all_sites, select_site
+from proofline.host.regions import Site, all_sites, reduction_shape, select_site
 from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
@@ -161,36 +159,15 @@ _REDUCTIONS: dict[str, str] = {
 }
 
 
-def _reduction_shape(site: Site) -> tuple[int, int]:
-    """Rows and reduction width of a single invocation, before visit scaling."""
-    from proofline.host.regions import region_dimensions
-
-    kind: str = _REDUCTIONS[site["op"]]
-    if kind == "attention":
-        dims: Site | None = region_dimensions(site, "attention")
-        if dims is None:
-            raise ValueError(f"{site['name']}: unknown attention shape")
-        return dims["batch"] * dims["num_q_heads"] * dims["q_len"], dims["kv_len"]
-    shape: list[int] = site["input_shapes"][0]
-    attrs: Site = site["attributes"]
-    if kind == "layernorm":
-        normalized = ast.literal_eval(str(attrs.get("normalized_shape", shape[-1])))
-        width: int = math.prod(normalized) if isinstance(normalized, (list, tuple)) else normalized
-    else:
-        dim = ast.literal_eval(str(attrs.get("dim", -1)))
-        axes: Sequence[int] = dim if isinstance(dim, (list, tuple)) else [dim]
-        width = math.prod(shape[axis] for axis in axes)
-    return math.prod(shape) // width, width
-
-
 def _reduce(site: Site, action: str, gpu: Target, dtype: str, options: Report) -> Report:
     from proofline.discovery.monoid_policy import POLICIES, MonoidPolicy
     from proofline.discovery.recurrence import analyze_semiring_and_recurrence
 
     kind: str = _REDUCTIONS[site["op"]]
-    rows: int
-    width: int
-    rows, width = _reduction_shape(site)
+    shape = reduction_shape(site)
+    if shape is None:
+        raise ValueError(f"{site['name']}: unknown {kind} shape")
+    rows, width = shape
     if action == "semiring":
         result: Report = analyze_semiring_and_recurrence(
             "online_monoid", gpu, dtype=dtype, op_kind=kind, batch=rows, seq_len=width, hidden_dim=1

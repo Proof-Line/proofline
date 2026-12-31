@@ -48,6 +48,55 @@ def test_one_precision_and_one_workspace_limit_across_handoffs(model) -> None:
     assert 0 < plan["n_surviving"] <= 2
 
 
+@pytest.mark.parametrize(
+    ("expression", "rows", "width"),
+    [
+        ("F.layer_norm(x, x.shape[-2:])", 3, 35),
+        ("torch.softmax(x, dim=1)", 21, 5),
+        ("torch.softmax(x, dim=-3)", 35, 3),
+    ],
+)
+def test_discovery_and_scheduling_share_the_logical_reduction(
+    tmp_path, expression, rows, width
+) -> None:
+    source = tmp_path / "reduce.py"
+    source.write_text(
+        f"""import torch
+import torch.nn.functional as F
+
+class Reduction(torch.nn.Module):
+    def forward(self, x):
+        return {expression}
+""",
+        encoding="utf-8",
+    )
+    model = pl.SemanticInput(
+        compile_files(source), entry="Reduction", inputs=["x=3,5,7:fp32"]
+    )
+    study = pl.Engine("h100", "fp32").study(model, region=0)
+    expected = {"num_rows": rows, "hidden_dim": width}
+    assert study.discover(action="semiring")["dimensions"] == expected
+    schedule = study.schedule()["region"]["dimensions"]
+    assert {key: schedule[key] for key in expected} == expected
+
+
+def test_multi_axis_reduction_does_not_imply_a_row_kernel() -> None:
+    from proofline.host.regions import reduction_shape, region_dimensions
+
+    site = {
+        "name": "scores",
+        "op": "logsumexp",
+        "inputs": [{"role": "input", "shape": [3, 5, 7]}],
+        "input_shapes": [[3, 5, 7]],
+        "attributes": {"dim": "[0, -1]"},
+    }
+    assert reduction_shape(site) == (5, 21)
+    assert region_dimensions(site, "reduction") is None
+    site["attributes"]["dim"] = "[-1, 2]"
+    with pytest.raises(ValueError, match="duplicate"):
+        reduction_shape(site)
+
+
 def test_study_checks_the_enclosing_graph_including_the_epilogue(model) -> None:
     study = pl.Engine("h100").study(
         model, region="matmul", domain=[pl.WorkloadAxes(prompt_len=256)]
