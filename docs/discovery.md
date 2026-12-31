@@ -347,16 +347,20 @@ producer becomes an input boundary rather than a guessed algebraic rewrite.
 Live FX discovery and recurrence tracing keep their model factories;
 all discovery actions accept a saved physical target.
 
-A generated einsum module has two boundaries:
+A generated einsum module distinguishes full computations from individual steps:
 
-- `run_optimal_einsum(*operands)` implements the complete selected tree in
-  PyTorch. The inputs are the prepared operands of the equation.
+- `run_left_to_right_einsum(*operands)` and `run_optimal_einsum(*operands)`
+  implement the complete baseline and selected trees in PyTorch. Both take
+  the prepared operands of the equation.
 - `launch_hbl_dominant_contraction(...)` takes **only** the operands of the
-  reported `dominant_contraction`. A two-dimensional launch is appropriate
-  for `mk,kn->mn`, but not for `mk,kn->nm`, which also transposes the output.
-  The launcher uses the actual PyTorch equation when the matrix path is
-  unavailable. The latter path targets contiguous FP16/BF16 CUDA matrices
-  in inference mode.
+  reported `dominant_contraction` in `dominant_inputs` order. A matrix launch
+  fits `mk,kn->mn`, but not `mk,kn->nm`, which also transposes the output.
+  The Triton path requires contiguous FP16/BF16 CUDA matrices of the planned
+  shape and dtype in inference mode without autocast. Otherwise the launcher
+  uses the actual PyTorch equation.
+- `run_hbl_matrix(a, b)`, when generated for a matrix step, rejects a call
+  outside that launch domain. Use it for timing instead of accidentally
+  measuring the PyTorch fallback.
 
 `matrix_kernel_scope` says whether the matrix body covers the
 `full_contraction`, just a `dominant_step`, or is a `template_only` hint.

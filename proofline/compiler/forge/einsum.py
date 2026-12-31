@@ -7,6 +7,11 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
+BASELINE_ENTRY = "run_left_to_right_einsum"
+TREE_ENTRY = "run_optimal_einsum"
+MATRIX_ENTRY = "run_hbl_matrix"
+MATRIX_DTYPES = {"fp16": "float16", "bf16": "bfloat16"}
+
 
 def _matrix_axes(equation: str) -> tuple[str, str, str] | None:
     """The device body computes exactly [M,K] x [K,N] -> [M,N]."""
@@ -55,9 +60,11 @@ def _expression(step: Mapping[str, Any]) -> str:
     return f"{','.join(step['pair'])}->{step['out']}"
 
 
-def _runner(equation: str, count: int, steps: Sequence[Mapping[str, Any]]) -> str:
+def _runner(
+    name: str, equation: str, count: int, steps: Sequence[Mapping[str, Any]]
+) -> str:
     args = ", ".join(f"t{i}" for i in range(count))
-    lines = [f"def run_optimal_einsum({args}):"]
+    lines = [f"def {name}({args}):"]
     for step in steps:
         inputs = ", ".join(step["inputs"])
         lines.append(
@@ -103,27 +110,46 @@ if triton is not None:
 """
 
 
-def _launcher(equation: str, tiles: Mapping[str, int], matrix: bool) -> str:
-    if not matrix:
+def _launcher(
+    equation: str,
+    tiles: Mapping[str, int],
+    shape: tuple[int, int, int] | None,
+    dtype: str,
+) -> str:
+    if shape is None or dtype not in MATRIX_DTYPES:
         args = "a, b" if "," in equation else "a"
         return f"""def launch_hbl_dominant_contraction({args}):
     return torch.einsum(DOMINANT_CONTRACTION, {args})
 """
-    return f"""def launch_hbl_dominant_contraction(a, b):
-    # A matrix launcher is not a general einsum. Use PyTorch for broadcasts,
-    # training, unsupported layouts and non-CUDA execution.
-    if not (
+    m, n, k = shape
+    return f"""def _matrix_inputs(a, b):
+    return (
         triton is not None and torch.is_inference_mode_enabled()
         and type(a) is torch.Tensor and type(b) is torch.Tensor
         and a.is_cuda and a.device == b.device
-        and a.dtype == b.dtype and a.dtype in (torch.float16, torch.bfloat16)
+        and a.dtype == b.dtype == torch.{MATRIX_DTYPES[dtype]}
         and a.layout == b.layout == torch.strided
         and a.is_contiguous() and b.is_contiguous()
         and not a.is_neg() and not b.is_neg()
-        and a.ndim == b.ndim == 2 and a.shape[1] == b.shape[0]
-        and a.numel() and b.numel()
-    ):
+        and tuple(a.shape) == {(m, k)!r} and tuple(b.shape) == {(k, n)!r}
+        and not torch.is_autocast_enabled()
+    )
+
+
+def launch_hbl_dominant_contraction(a, b):
+    if not _matrix_inputs(a, b):
         return torch.einsum(DOMINANT_CONTRACTION, a, b)
+    return _launch_matrix(a, b)
+
+
+def {MATRIX_ENTRY}(a, b):
+    # A timed Triton trial must not accidentally time the PyTorch fallback.
+    if not _matrix_inputs(a, b):
+        raise ValueError("Outside the generated Triton matrix domain")
+    return _launch_matrix(a, b)
+
+
+def _launch_matrix(a, b):
     M, K = a.shape
     _, N = b.shape
     c = torch.empty((M, N), device=a.device, dtype=a.dtype)
@@ -141,20 +167,28 @@ def emit_einsum(
     equation: str,
     operand_count: int,
     hw_steps: Sequence[Mapping[str, Any]],
+    baseline_steps: Sequence[Mapping[str, Any]],
     tile_hint: Mapping[str, Any],
     *,
+    dim_sizes: Mapping[str, int],
+    dtype: str,
     policy: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Emit the selected PyTorch expression and a separate matrix scaffold."""
+    """Emit both complete PyTorch trees and a separate matrix scaffold."""
     dominant = max(hw_steps, key=lambda step: step["flops"], default=None)
     original = equation.replace(" ", "")
     step = _expression(dominant) if dominant is not None else original
     axes = _matrix_axes(step)
     hints = tile_hint["smem_tiles"]
     tiles = _tiles(hints, axes, policy)
-    matrix = axes is not None and min(tiles.values()) >= 16
+    shape = None
+    if axes is not None and all(t >= 16 and t.bit_count() == 1 for t in tiles.values()):
+        m, n, k = (dim_sizes[name] for name in axes)
+        # Launch indices and contiguous element offsets use signed i32.
+        if max(m * k, k * n, m * n) < 2**31:
+            shape = (m, n, k)
     scope = "template_only"
-    if matrix:
+    if shape is not None:
         scope = "dominant_step"
         if (
             len(hw_steps) == 1
@@ -175,13 +209,16 @@ HBL_SMEM_TILES = {hints!r}
 DOMINANT_CONTRACTION = {step!r}
 MATRIX_KERNEL_SCOPE = {scope!r}
 
-{_runner(equation, operand_count, hw_steps)}
+{_runner(BASELINE_ENTRY, equation, operand_count, baseline_steps)}
+
+{_runner(TREE_ENTRY, equation, operand_count, hw_steps)}
 {_MATRIX_KERNEL}
-{_launcher(step, tiles, matrix)}'''
+{_launcher(step, tiles, shape, dtype)}'''
     ast.parse(code)
     return {
         "kind": "einsum_synthesized_kernel",
         "dominant_contraction": step,
+        "dominant_inputs": list(dominant["inputs"]) if dominant is not None else ["t0"],
         "matrix_kernel_scope": scope,
         "hbl_triton_tiles": tiles,
         "ast_syntax_valid": True,

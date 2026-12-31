@@ -42,12 +42,30 @@ def test_generated_runner_and_dominant_step_have_distinct_abis(
     module = run_path(str(source))
     assert module["MATRIX_KERNEL_SCOPE"] == result["matrix_kernel_scope"] == scope
     for name, expression in [
+        ("run_left_to_right_einsum", equation),
         ("run_optimal_einsum", equation),
         ("launch_hbl_dominant_contraction", result["dominant_contraction"]),
     ]:
         args = _operands(expression, sizes)
         actual = module[name](*args)
         torch.testing.assert_close(actual, torch.einsum(expression, *args))
+
+
+def test_timed_matrix_entry_cannot_measure_the_cpu_fallback(tmp_path: Path) -> None:
+    equation = "ab,bc->ac"
+    sizes = {"a": 3, "b": 5, "c": 7}
+    plan = pl.synthesize_einsum_kernel(equation, sizes, "h100", dtype="fp16")
+    assert plan["dominant_inputs"] == ["t0", "t1"]
+    source = tmp_path / "matrix.py"
+    source.write_text(plan["code"], encoding="utf-8")
+    module = run_path(str(source))
+    a, b = (operand.half() for operand in _operands(equation, sizes))
+    with torch.inference_mode():
+        torch.testing.assert_close(
+            module["launch_hbl_dominant_contraction"](a, b), a @ b
+        )
+        with pytest.raises(ValueError, match="Triton matrix domain"):
+            module["run_hbl_matrix"](a, b)
 
 
 def test_tile_hint_follows_matrix_roles_not_alphabetic_order() -> None:
@@ -69,7 +87,11 @@ def test_a_valid_matrix_step_can_still_be_a_partial_implementation() -> None:
         dtype="bf16",
     )
     assert plan["matrix_kernel_scope"] == "dominant_step"
-    assert len(plan["hardware_optimal_tree"]["steps"]) > 1
+    steps = plan["hardware_optimal_tree"]["steps"]
+    assert len(steps) > 1
+    assert plan["dominant_inputs"] == list(
+        max(steps, key=lambda step: step["flops"])["inputs"]
+    )
 
 
 def test_matrix_body_in_the_triton_cpu_interpreter(tmp_path: Path) -> None:
