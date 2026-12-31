@@ -228,6 +228,15 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
         iters=3,
     )
     assert observation["parity_passed"] and observation["measured_us"] > 0
+    before = session.state_path.read_bytes()
+    with pytest.raises(ValueError, match="External callable"):
+        session.observe([observation])
+    assert before == session.state_path.read_bytes()
+    assert session.status()["best_candidate_id"] is None
+
+    observation = runner["benchmark_trial"](trial["trial_key"], seed=7, warmup=1, iters=3)
+    assert observation["parity_passed"] and observation["measured_us"] > 0
+    assert observation["execution"]["window"]["checks"] == 5
     result: dict[str, Any] = session.observe([observation])
     assert result["status"]["best_candidate_id"] == trial["candidate_id"]
     assert session.observe([observation])["accepted"] == 0

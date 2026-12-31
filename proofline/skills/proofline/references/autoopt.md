@@ -13,13 +13,19 @@ proofline autoopt harness --state proj.json --out measure.py
 Use one coordinator per state file. `next` respects the remaining trial
 budget; repeated reads can return the same `proposed_candidates`.
 Treat `calibrated_pred_us` as a ranking estimate. Running `measure.py`
-alone prints harness metadata. On the target, bind each candidate's
-implementation and matching reference, then call
-`measure.benchmark_candidate(ref_fn, cand_fn, inputs, trial_key=trial["trial_key"])`.
-For einsum, use `trial["config"]["entry_point"]` in the generated module.
-Run matrix trials under `torch.inference_mode()` on the planned target.
-Do not substitute the fallback launcher or a partial contraction.
-Save the returned records as a JSON array in `results.json`.
+alone prints harness metadata. When `worker_entry == "benchmark_trial"`
+(CPU einsum), run `measure.benchmark_trial(trial["trial_key"], seed=27,
+warmup=2, iters=9)` on a trusted session export. Use the same environment,
+seed and window across candidates. Save complete successful records as a
+JSON array in `results.json`. Keep failures without timing as diagnostics.
+
+`benchmark_candidate(ref_fn, cand_fn, inputs)` is for external research only;
+a trial key cannot turn that function into the generated program. Do not
+strip fields or submit its times to the session. With no worker entry, use
+a separate manual-report session only after actually checking and timing
+the matching implementation. For a Triton matrix use the named entry
+under inference mode on the planned target, not its fallback launcher.
+A tuning choice is not deployment authorization.
 
 ```bash
 proofline autoopt observe --state proj.json --observations results.json --json

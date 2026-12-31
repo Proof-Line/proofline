@@ -87,14 +87,18 @@ def _copy_owner(root):
     return copy
 
 
-def _sample_inputs(inputs):
-    """Materialize a private value sample preserving repeated owners and views."""
+def _ordinary_dispatch():
     if (
         torch._C._len_torch_dispatch_stack()
         or torch._C._is_torch_function_mode_enabled()
         or torch._C._are_functorch_transforms_active()
     ):
         raise _UnsupportedSample("Expected ordinary Torch dispatch")
+
+
+def _sample_inputs(inputs):
+    """Materialize a private value sample preserving repeated owners and views."""
+    _ordinary_dispatch()
     if type(inputs) not in (tuple, list) or not inputs:
         raise _UnsupportedSample("Expected a nonempty flat sequence of tensors")
     owners = [_owner(tensor) for tensor in inputs]

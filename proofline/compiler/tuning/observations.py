@@ -10,6 +10,7 @@ from proofline._native import tuning
 from proofline._revision import json_digest as _digest
 from proofline._utils import strict_bool, strict_float
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
+from proofline.compiler.tuning.execution import program_binding, read_execution
 from proofline.compiler.tuning.features import _extract_physical_features
 from proofline.compiler.tuning.semantic import identity
 
@@ -18,7 +19,7 @@ _STRUCTURED_EVIDENCE = ("error_report", "bench_report", "schedule_hint")
 _FIELDS = frozenset({
     "trial_key", "candidate_id", "measured_us", "parity_passed", "max_abs_diff",
     "ci_half_width_us", "measured_ci95_us", "instance_us", "heldout_us",
-    "ref_median_us", "max_rel_diff", "speedup_vs_ref_x",
+    "ref_median_us", "max_rel_diff", "speedup_vs_ref_x", "execution",
     *_TEXT_EVIDENCE, *_STRUCTURED_EVIDENCE,
 })
 
@@ -114,6 +115,7 @@ class Measurement:
     heldout_us: dict[str, float]
     ref_median_us: float | None = None
     ci_from_interval: bool = False
+    execution: dict[str, Any] | None = None
 
     @classmethod
     def read(
@@ -123,9 +125,12 @@ class Measurement:
         heldout_names: frozenset[str] = frozenset(),
         attribution: Mapping[str, Any] | None = None,
         contract: Mapping[str, float] | None = None,
+        programs: Mapping[str, dict[str, Any]] | None = None,
     ) -> Measurement:
         if not isinstance(row, Mapping):
             raise TypeError("Expected a mapping per observation")
+        key: tuning.TrialKey = _key(row)
+        execution = read_execution(row, (programs or {}).get(key.candidate_id))
         # A misspelled or unrecognized diagnostic must not silently disappear.
         pinned = attribution or {}
         for name in row:
@@ -134,7 +139,6 @@ class Measurement:
                     raise ValueError(f"Observation {name} conflicts with the pinned operator")
             elif name not in _FIELDS:
                 raise ValueError(f"Unsupported observation field: {name!r}")
-        key: tuning.TrialKey = _key(row)
         measured: float = strict_float(
             row.get("measured_us"), "measured_us", min_val=0.0, exclusive_min=True
         )
@@ -190,6 +194,7 @@ class Measurement:
             heldout,
             ref_median,
             ci_from_interval,
+            execution,
         )
 
     def legacy_identity(self) -> str:
@@ -226,6 +231,8 @@ class Measurement:
         )
         if self.ref_median_us is not None:
             payload = (*payload, self.ref_median_us)
+        if self.execution is not None:
+            payload = (*payload, self.execution)
         return _digest(payload)
 
 
@@ -234,6 +241,8 @@ class _Catalog:
 
     def __init__(self, state: dict[str, Any]) -> None:
         self.session_id: str = state["session_id"]
+        self._state = state
+        self.programs: dict[str, dict[str, Any]] = {}
         # Legacy worker keys are durable. A semantic trial additionally binds
         # the region and its two IR revisions, even for equal kernel shapes.
         domain: tuple[Any, ...] = (
@@ -243,6 +252,8 @@ class _Catalog:
         )
         if "parity_contract" in state:
             domain = (*domain, state["parity_contract"])
+        if "worker_protocol" in state:
+            domain = (*domain, state["worker_protocol"])
         if "semantic_revision" in state:
             domain = (*domain, identity(state))
             if "binding_revision" not in state:
@@ -265,6 +276,9 @@ class _Catalog:
             (self.domain, row.get("backend"), row.get("config"), row.get("code"))
         )
         self.keys[cid] = tuning.TrialKey(self.session_id, cid, revision)
+        program = program_binding(self._state, row, key_fields(self.keys[cid]))
+        if program is not None:
+            self.programs[cid] = program
         parent_id: str = str(row.get("parent_id") or "")
         return tuning.Candidate(cid, revision, estimate, features, parent_id)
 

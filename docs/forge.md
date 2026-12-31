@@ -536,10 +536,48 @@ proofline autoopt observe --state gemm.json --observations results.json --json
 The same `next` and `observe` actions are available via `proofline_autoopt` on
 MCP. Each proposed candidate includes a `trial_key` with session ID, candidate
 ID and implementation revision. The revision identifies the workload,
-target, dtype, backend, configuration and source. Bind an implementation
-matching that candidate; the harness times callables supplied by the worker.
-Pass `trial_key=trial["trial_key"]` to `measure.benchmark_candidate` and write
-a JSON array of those returned objects to `results.json` (or use `-` for stdin).
+target, dtype, backend, configuration and source. A key identifies a requested
+trial; it does not tell which Python function actually ran.
+
+For CPU einsum sessions, `worker_entry == "benchmark_trial"` identifies a
+runnable proposal. The exported script embeds the issued program, chooses
+its named function by key, generates fresh dense operands with a private
+generator and compares with the original equation. It accepts **no** callable,
+source path, input tensor or tolerance override. Example using the SDK:
+
+```python
+from pathlib import Path
+import runpy
+from proofline import OperatorOptSession
+
+spec = {"mode": "einsum", "equation": "ab,bc,cd->ad",
+        "dim_sizes": {"a": 9, "b": 11, "c": 13, "d": 5}}
+session = OperatorOptSession.create("cpu.json", spec, "cpu_avx512", dtype="fp32")
+batch = session.request_batch(2)
+Path("measure.py").write_text(batch["bench_harness_code"], encoding="utf-8")
+measure = runpy.run_path("measure.py")  # only run trusted exports
+rows = [measure[t["worker_entry"]](t["trial_key"], seed=27, warmup=2, iters=9)
+        for t in batch["proposed_candidates"] if t["worker_entry"]]
+completed = [r for r in rows if r["parity_passed"]]
+if completed:
+    print(session.observe(completed)["status"]["measurement_domain"])
+```
+
+For CLI or MCP, submit the complete successful rows as a JSON array.
+Keep failures separately; they have no usable time. The coordinator checks
+the binding, call counts and raw timing pairs, recomputes medians, intervals
+and speedup, and retains the execution record. It will not pool different
+inputs, timing windows, environments or manual reports. The profile is a
+prior: a worker reporting AVX2 under a plan priced for AVX512 provides
+**AVX2 CPU observations**, not measurements of an AVX512 machine.
+Worker JSON is a report, not authenticated execution. Tuning choices,
+including dispatch hints and exported source, carry
+`deployment_authorized: false`; they do not install a replacement.
+
+`measure.benchmark_candidate(ref_fn, cand_fn, inputs, ...)` remains available
+for external callable experiments, including GPU probes. Its results are
+**not** observations of issued candidates, even with a matching trial key.
+Do not strip the execution record or relabel the result as a manual trial.
 
 For callable experiments the harness takes a flat sequence of plain tensors
 on one CPU or CUDA device. It samples private dense owners (versions 0 or 1)
@@ -559,7 +597,8 @@ and complex errors are evaluated in double precision relative to the
 reference, without first rounding to FP32. A mismatch discards the window;
 no partial median or speedup is reported.
 
-A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
+For proposals without a worker entry, independent manual reports remain
+available in a separate reporting session. A minimal report contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 

@@ -17,6 +17,7 @@ from proofline._native import tuning
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
+from proofline.compiler.tuning.execution import issue_programs, measurement_domain
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
@@ -47,6 +48,7 @@ from proofline.compiler.tuning.semantic import (
     tuning_query,
     validate_replay,
 )
+from proofline.compiler.tuning.worker_protocol import WORKER_PROTOCOL
 from proofline.config import (
     Configuration,
     current_config,
@@ -155,6 +157,7 @@ class OperatorOptSession:
             "session_id": uuid.uuid4().hex,
             "tuning_policy": dataclasses.asdict(TUNING["default"]),
             "version": __version__,
+            "worker_protocol": WORKER_PROTOCOL,
             "gpu": dev.name,
             "gpu_spec": str(gpu) if isinstance(gpu, str) else dev.name,
             "gpu_dict": dataclasses.asdict(dev),
@@ -210,6 +213,8 @@ class OperatorOptSession:
         }
         if subject is not None:
             state.update(identity(plan), semantic_ir=subject.document, semantic_options=subject.options)
+        if query.mode == "einsum":
+            state["bench_harness_code"] = issue_programs(state, Pending(state).programs)
         sess: OperatorOptSession = cls(state_path, state)
         sess.save()
         return sess
@@ -340,6 +345,7 @@ class OperatorOptSession:
                 **identity(state),
                 "constraint_revision": revision,
                 "trial_key": key_fields(trial.key),
+                "worker_entry": "benchmark_trial" if trial.key.candidate_id in pending.programs else None,
                 "parity_contract": state.get("parity_contract"),
             }
             for trial in batch.trials
@@ -450,9 +456,14 @@ class OperatorOptSession:
                     heldout_names=heldout_names,
                     attribution=query.identity,
                     contract=state.get("parity_contract"),
+                    programs=snapshot.programs,
                 )
                 for row in observations
             ]
+            for row in rows:
+                domain = measurement_domain(row.execution)
+                if domain != state.setdefault("measurement_domain", domain):
+                    raise ValueError("Cannot mix measurement domains in one session")
             return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(
@@ -475,7 +486,8 @@ class OperatorOptSession:
                 # Preserve exact retry idempotency for sessions persisted before
                 # measured_ci95_us and ref_median_us were digested into evidence_id.
                 if (
-                    "ref_median_us" not in prior
+                    row.execution is None
+                    and "ref_median_us" not in prior
                     and (not row.ci_from_interval or "ci_half_width_us" not in prior)
                     and prior.get("evidence_id") == row.legacy_identity()
                 ):
@@ -607,6 +619,8 @@ class OperatorOptSession:
             "mutation_verdict": "NOISY_SKIP" if is_noisy else mut["verdict"],
             "applied_changes": [] if is_noisy else mut["applied_changes"],
         }
+        if row.execution is not None:
+            trial_entry["execution"] = row.execution
         if row.instance_us:
             trial_entry["instance_us"] = dict(row.instance_us)
         if row.heldout_us:
@@ -668,6 +682,13 @@ class OperatorOptSession:
 
         trial_entry["spawned_candidate_id"] = spawned_id
 
+    def _selection_scope(self) -> dict[str, Any]:
+        # An exported tuning choice is not permission to replace a user program.
+        return {
+            "measurement_domain": self.state.get("measurement_domain"),
+            "deployment_authorized": False,
+        }
+
     def status(self) -> dict[str, Any]:
         best_id: str | None = self.state.get("best_candidate_id")
         best_cand: dict[str, Any] | None = self.state["candidates"].get(best_id) if best_id else None
@@ -693,6 +714,7 @@ class OperatorOptSession:
         )
         return {
             "kind": "operator_autoopt_status",
+            **self._selection_scope(),
             **identity(self.state),
             "state_path": str(self.state_path),
             "gpu": self.state["gpu"],
@@ -809,6 +831,7 @@ class OperatorOptSession:
         )
         return {
             "kind": "operator_autoopt_dispatch_table",
+            **self._selection_scope(),
             **identity(self.state),
             "gpu": self.state["gpu"],
             "dtype": self.state["dtype"],
@@ -831,6 +854,7 @@ class OperatorOptSession:
         p.write_text(str(code), encoding="utf-8")
         return {
             "exported": True,
+            **self._selection_scope(),
             **identity(self.state),
             "candidate_id": best_id,
             "entry_point": (best_cand.get("config") or {}).get("entry_point"),

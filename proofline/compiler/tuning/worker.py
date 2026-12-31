@@ -1,37 +1,26 @@
 """Portable AutoOpt worker. Only Torch and the standard library are available here."""
 
-import math
-import random
-import statistics
 import time
+from copy import deepcopy
 from contextlib import nullcontext
 from typing import NamedTuple
 
 import torch
 
-from .worker_inputs import _ordinary_tensor, _owner, _sample_inputs, _UnsupportedSample
+from proofline.experiments.measurement.samples import (
+    cpu_environment,
+    cpu_operands,
+    hash_u8_chunks,
+)
 
-
-def _bootstrap_ci95(samples, seed=0, n_boot=400):
-    if len(samples) < 2:
-        m = float(samples[0]) if samples else 0.0
-        return [m, m]
-    rng = random.Random(seed)
-    n = len(samples)
-    meds = sorted(
-        statistics.median(samples[rng.randrange(n)] for _ in range(n))
-        for _ in range(n_boot)
-    )
-    return [meds[int(0.025 * n_boot)], meds[int(0.975 * n_boot)]]
-
-
-def _check_window(warmup, iters, l2_flush_mb, rtol, atol):
-    for value, low, high in ((warmup, 0, 500), (iters, 1, 5000), (l2_flush_mb, 0, 512)):
-        if type(value) is not int or not low <= value <= high:
-            raise ValueError("Invalid warmup, iteration count or flush size")
-    for value in (rtol, atol):
-        if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
-            raise ValueError("Expected finite nonnegative tolerances")
+from .worker_inputs import (
+    _ordinary_dispatch,
+    _ordinary_tensor,
+    _owner,
+    _sample_inputs,
+    _UnsupportedSample,
+)
+from .worker_protocol import GENERATED, WORKER_PROTOCOL, _check_window, timing_summary
 
 
 def _input_state(args):
@@ -121,25 +110,29 @@ def _invoke(fn, args, timed, flush):
 def _compare(ref, cand, rtol, atol):
     """A single finite tensor. Use the reference magnitude, not the candidate's."""
     if ref.shape != cand.shape or ref.dtype != cand.dtype:
-        return "Output shape or dtype mismatch", None, None
+        return "Output shape or dtype mismatch", None, None, None
     if not ref.numel():
-        return None, 0.0, 0.0
+        return None, 0.0, 0.0, 0.0
     if not (ref.is_floating_point() or ref.is_complex()):
         if torch.equal(ref, cand):
-            return None, 0.0, 0.0
-        return "Exact output mismatch", None, None
+            return None, 0.0, 0.0, 0.0
+        return "Exact output mismatch", None, None, None
     dtype = torch.complex128 if ref.is_complex() else torch.float64
     expected = ref.to(dtype)
     error = (cand.to(dtype) - expected).abs()
     scale = expected.abs()
     relative = error / scale.clamp_min(1e-12)
     if not all(torch.isfinite(x).all().item() for x in (error, scale, relative)):
-        return "Nonfinite output or error", None, None
-    passed = bool((error <= atol + rtol * scale).all().item())
+        return "Nonfinite output or error", None, None, None
+    allowed = atol + rtol * scale
+    passed = bool((error <= allowed).all().item())
+    # In a passing exact comparison, every zero allowance has zero error.
+    normalized = torch.where(allowed > 0, error / allowed, 0.0)
     return (
         None if passed else "Output outside tolerance",
         error.max().item(),
         relative.max().item(),
+        normalized.max().item(),
     )
 
 
@@ -159,7 +152,7 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
     flush = None
     if device.type == "cuda" and l2_flush_mb:
         flush = torch.empty(l2_flush_mb * 1024**2, dtype=torch.uint8, device=device)
-    maxima = (0.0, 0.0)
+    maxima = (0.0, 0.0, 0.0)
     times = ([], [])
     expected = None
     for index in range(1 + warmup + iters):
@@ -169,7 +162,9 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
         for side in order:
             pair[side] = _invoke(*sides[side], timed, flush)
         ref, cand = pair[0], pair[1]
-        error, absolute, relative = _compare(ref.value, cand.value, rtol, atol)
+        error, absolute, relative, normalized = _compare(
+            ref.value, cand.value, rtol, atol
+        )
         if ref.inputs_changed or cand.inputs_changed:
             error = "Read-only inputs changed"
         elif ref.rng_changed or cand.rng_changed:
@@ -185,22 +180,30 @@ def _paired(sides, warmup, iters, l2_flush_mb, rtol, atol):
             return _failure(error, index + 1, absolute, relative)
         if expected is None:
             expected = ref
-        maxima = max(maxima[0], absolute), max(maxima[1], relative)
+        maxima = (
+            max(maxima[0], absolute),
+            max(maxima[1], relative),
+            max(maxima[2], normalized),
+        )
         if timed:
             times[0].append(ref.elapsed_us)
             times[1].append(cand.elapsed_us)
 
-    med_ref, med_cand = map(statistics.median, times)
-    if min(med_ref, med_cand) <= 0:
-        return _failure("Non-positive median time", index + 1)
+    if min(map(min, times)) <= 0:
+        return _failure("Non-positive sample time", index + 1)
     return {
-        "ref_median_us": med_ref,
-        "measured_us": med_cand,
-        "measured_ci95_us": _bootstrap_ci95(times[1]),
-        "speedup_vs_ref_x": med_ref / med_cand,
+        **timing_summary(*times),
         "parity_passed": True,
         "max_abs_diff": maxima[0],
         "max_rel_diff": maxima[1],
+        "window": {
+            "checks": index + 1,
+            "reference_us": times[0],
+            "candidate_us": times[1],
+            "max_norm_violation": maxima[2],
+            "max_abs_diff": maxima[0],
+            "max_rel_diff": maxima[1],
+        },
     }
 
 
@@ -225,4 +228,54 @@ def _benchmark_candidate(
         result = _failure(str(exc))
     if trial_key is not None:
         result["trial_key"] = trial_key
+    return result
+
+
+@torch.inference_mode(False)
+@torch.no_grad()
+def _benchmark_trial(programs, trial_key, *, seed, warmup, iters):
+    """Execute the emitted function, not an argument supplied by the caller."""
+    cid = trial_key.get("candidate_id") if isinstance(trial_key, dict) else None
+    if cid not in programs:
+        raise ValueError("No generated trial for this candidate on this worker")
+    binding, entry = programs[cid]
+    if binding["trial_key"] != trial_key:
+        raise ValueError("Trial key does not match this harness")
+    if type(seed) is not int or not 0 <= seed < 2**63:
+        raise ValueError("Expected a nonnegative int64 seed")
+    _check_window(warmup, iters, 0, **binding["tolerances"])
+    _ordinary_dispatch()
+    with torch.autocast("cpu", enabled=False):
+        dtype = getattr(torch, binding["dtype"].removeprefix("torch."))
+        args = cpu_operands(binding["shapes"], dtype, seed)
+        context = {
+            "environment": cpu_environment(),
+            "seed": seed,
+            "inputs_sha256": [
+                hash_u8_chunks(x.view(-1).view(torch.uint8)) for x in args
+            ],
+            "warmup": warmup,
+            "iters": iters,
+        }
+
+        def reference(*operands):
+            return torch.einsum(binding["equation"], *operands)
+
+        result = _benchmark_candidate(
+            reference,
+            entry,
+            args,
+            warmup=warmup,
+            iters=iters,
+            l2_flush_mb=0,
+            trial_key=trial_key,
+            **binding["tolerances"],
+        )
+    result["execution"] = {
+        "kind": GENERATED,
+        "protocol": WORKER_PROTOCOL,
+        "binding": deepcopy(binding),
+        "context": context,
+        "window": result.pop("window", None),
+    }
     return result

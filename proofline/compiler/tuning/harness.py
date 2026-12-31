@@ -57,13 +57,22 @@ def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     body = (root / "worker.py").read_text(encoding="utf-8")
     # Inline local dependencies without depending on import formatting.
     lines = body.splitlines(keepends=True)
+    sources = {
+        ".worker_inputs": root / "worker_inputs.py",
+        ".worker_protocol": root / "worker_protocol.py",
+        "proofline.experiments.measurement.samples": root.parents[1]
+        / "experiments/measurement/samples.py",
+    }
     for node in reversed(ast.parse(body).body):
-        if isinstance(node, ast.ImportFrom) and node.level:
-            if node.level != 1 or node.module != "worker_inputs":
-                raise ValueError(f"Unexpected worker dependency: {node.module}")
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        name = "." * node.level + (node.module or "")
+        if name in sources:
             lines[node.lineno - 1 : node.end_lineno] = [
-                (root / "worker_inputs.py").read_text(encoding="utf-8")
+                sources[name].read_text(encoding="utf-8")
             ]
+        elif node.level or name.startswith("proofline"):
+            raise ValueError(f"Unexpected worker dependency: {name}")
     body = "".join(lines)
     wrapper = f"""
 def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}, trial_key=None):
@@ -71,6 +80,20 @@ def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_
         ref_fn, cand_fn, inputs, warmup=warmup, iters=iters,
         l2_flush_mb=l2_flush_mb, rtol=rtol, atol=atol, trial_key=trial_key,
     )
+    result["execution"] = {{
+        "kind": "external_callable",
+        "protocol": WORKER_PROTOCOL,
+        "tolerances": {{"rtol": rtol, "atol": atol}},
+        "window": result.pop("window", None),
+    }}
+    return {{**OPERATOR_IDENTITY, **result}}
+
+
+_PROGRAMS = {{}}
+
+
+def benchmark_trial(trial_key, *, seed=0, warmup={wu}, iters={it}):
+    result = _benchmark_trial(_PROGRAMS, trial_key, seed=seed, warmup=warmup, iters=iters)
     return {{**OPERATOR_IDENTITY, **result}}
 
 
