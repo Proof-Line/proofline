@@ -339,8 +339,10 @@ def _verify_group_sequence(
     sq_diff_sum = 0.0
     sq_ref_sum = 0.0
     for rt, lt in zip(ref_tensors, low_tensors):
-        rt32 = rt.detach().cpu().to(torch.float32).reshape(-1)
-        lt32 = lt.detach().cpu().to(torch.float32).reshape(-1)
+        # Comparing real projections would certify an omitted conjugation.
+        dtype = torch.complex64 if rt.is_complex() or lt.is_complex() else torch.float32
+        rt32 = rt.detach().cpu().to(dtype).reshape(-1)
+        lt32 = lt.detach().cpu().to(dtype).reshape(-1)
         if rt.shape != lt.shape:
             return {
                 "verified": False,
@@ -362,7 +364,7 @@ def _verify_group_sequence(
                 }
             max_abs = max(max_abs, cur_max)
             sq_diff_sum += float((diff * diff).sum().item())
-            sq_ref_sum += float((rt32 * rt32).sum().item())
+            sq_ref_sum += float(rt32.abs().square().sum().item())
 
     rms_rel = math.sqrt(sq_diff_sum) / max(math.sqrt(sq_ref_sum), 1e-12)
     return {

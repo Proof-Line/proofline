@@ -252,6 +252,26 @@ def test_cpu_verifier_detects_an_omitted_write_with_equal_outputs() -> None:
     assert original.count.item() == 0
 
 
+@pytest.mark.parametrize("imaginary", [3., float("inf")])
+def test_cpu_verifier_does_not_discard_imaginary_errors(imaginary: float) -> None:
+    from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
+
+    class Conjugate(nn.Module):
+        def forward(self, x):
+            return x.conj()
+
+    x = torch.tensor([complex(1., imaginary)])
+    identity = fx.symbolic_trace(nn.Identity())
+    parity = _verify_cpu_semantic_parity(Conjugate(), identity, (x,), [])
+    assert not parity["verified"]
+    if imaginary == 3.:
+        assert parity["max_abs_diff"] == 6.
+        assert parity["rms_rel_err"] == pytest.approx(6 / 10**.5)
+        assert _verify_cpu_semantic_parity(nn.Identity(), identity, (x,), [])["verified"]
+    else:
+        assert "non-finite" in parity["error"]
+
+
 def test_cpu_verifier_does_not_flatten_away_a_shape_mismatch() -> None:
     from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
 
