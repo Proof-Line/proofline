@@ -7,7 +7,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
 
-from proofline.compiler.forge.einsum import MATRIX_ENTRY
+from proofline._utils import strict_int
+from proofline.compiler.forge.einsum import BASELINE_ENTRY, MATRIX_ENTRY, TREE_ENTRY
 from proofline.host.models import load_source_file
 
 if TYPE_CHECKING:
@@ -27,6 +28,8 @@ class OptimizationResearch:
     ) -> None:
         offers = study.propose(axes, via=via)
         self._machine = study.engine.constraints
+        self._limit = study.problem.budget.max_trials
+        self._used = 0
         self._offers = {item.revision: item for item in offers}
         if len({item.comparison_revision for item in offers}) > 1:
             raise ValueError("The proposed work boundaries differ")
@@ -41,6 +44,39 @@ class OptimizationResearch:
         if candidate_id not in self._offers:
             raise ValueError("Unknown candidate in this study")
         return self._offers[candidate_id]
+
+    @property
+    def trials_used(self) -> int:
+        """Count started executions in this session, including failed attempts."""
+        return self._used
+
+    def verify(self, candidate_id: str, *, seed: int = 0) -> OptimizationCandidate:
+        """Check a fresh CPU sample without recording timing."""
+        return self._trial(candidate_id, seed, 0, 0)
+
+    def execute(
+        self, candidate_id: str, *, seed: int = 0, warmup: int, iters: int
+    ) -> OptimizationCandidate:
+        """Time the generated entry on CPU, checking every call."""
+        count = strict_int(iters, "iters", min_val=1)
+        return self._trial(candidate_id, seed, warmup, count)
+
+    def _trial(
+        self, candidate_id: str, seed: int, warmup: int, iters: int
+    ) -> OptimizationCandidate:
+        from proofline.experiments.contractions import CpuTrial, run_tree
+
+        candidate = self.inspect(candidate_id)
+        if candidate.entry_point not in (BASELINE_ENTRY, TREE_ENTRY):
+            raise ValueError("Local execution requires a generated Torch contraction")
+        trial = CpuTrial(seed, warmup, iters)
+        if self._limit is not None and self._used >= self._limit:
+            raise ValueError("Trial budget exhausted")
+        self._used += 1
+        with _generated_module(candidate) as module:
+            updated = run_tree(module, candidate, trial)
+        self._offers[candidate_id] = updated
+        return updated
 
     def inspect_build(self, candidate_id: str) -> OptimizationCandidate:
         """Add compiled resource facts, without treating them as runtime evidence."""

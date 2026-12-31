@@ -202,6 +202,33 @@ binary on a device nor establishes which specialization a runtime would
 pick. This inspector currently handles the strict matrix trial on NVIDIA
 targets. No ID from a different catalog or caller-supplied source is loaded.
 
+### Run a numerical experiment without installing a replacement
+
+```python
+for key in run.ids:
+    if run.inspect(key).backend == "pytorch_eager":
+        checked = run.verify(key, seed=27)
+        if checked.evidence[-1].kind == "sample":
+            measured = run.execute(key, seed=27, warmup=2, iters=9)
+            print(measured.entry_point, measured.evidence[-1].to_dict())
+```
+
+Both calls use fresh dense CPU operands drawn in ABI order by a private
+Torch generator. They do not copy application tensors or exercise their
+layout, aliasing, gradients or state. The reference is one same-dtype
+`torch.einsum` on the original equation, not a high-precision oracle.
+Torch may plan that call itself. A single session charges one trial per
+started call to `verify` or `execute`, including failures. Local CPU calls
+spend no GPU seconds or external service fees.
+
+`execute` checks a preflight, each warmup and each timed entry call on the
+same inputs. Input storage/version and CPU RNG checks, reference generation
+and comparisons are outside the clock. A mismatch ends the trial and keeps
+a counterexample instead of a partial timing. Inspect the context for the
+seed, input and reference digests, environment, tolerances and timing window.
+Two successful CPU windows are exploratory observations, not a paired
+speedup test, model calibration or evidence of target GPU performance.
+
 ### Can two operations run at the same time?
 
 ```python
