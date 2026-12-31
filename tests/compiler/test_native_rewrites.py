@@ -875,6 +875,38 @@ def test_live_capture_refuses_shared_enum_state(entry: str, verify: bool, bindin
 
 
 @_LIVE_ENTRIES
+@pytest.mark.parametrize("buffer", [True, False])
+@pytest.mark.parametrize("shared", [True, False])
+def test_eager_allocation_observations_are_not_traceable(
+    entry: str, verify: bool, buffer: bool, shared: bool,
+) -> None:
+    class Conditional(nn.Module):
+        def forward(self, x):
+            t = self.cell if buffer else x
+            if torch.is_tensor(t) and (t.is_shared() if shared else not t.untyped_storage().resizable()):
+                return x + 1
+            return x + 2
+
+    t = torch.zeros(2).share_memory_() if shared else torch.frombuffer(bytearray(8), dtype=torch.float32)
+    model = Conditional()
+    if buffer:
+        model.register_buffer("cell", t)
+    x = torch.zeros_like(t) if buffer else t
+    assert model(x).eq(1).all()
+    with pytest.raises(ValueError if entry == "forge" else fx.proxy.TraceError, match="is_shared|untyped_storage"):
+        _capture_entry(model, x, entry, verify)
+    assert t.is_shared() == shared and not t.any() and not x.any() and not t._version
+    assert model(x).eq(1).all()
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_nonstandard_allocations_still_allow_arithmetic(shared: bool) -> None:
+    t = torch.zeros(2).share_memory_() if shared else torch.frombuffer(bytearray(8), dtype=torch.float32)
+    graph, _ = optimize_fx_module(nn.Sigmoid(), t)
+    assert torch.equal(graph(t), t.sigmoid()) and not t.any()
+
+
+@_LIVE_ENTRIES
 @pytest.mark.parametrize("place", ["input", "buffer", "parameter", "nested"])
 def test_live_capture_refuses_inference_tensors_before_copy(place: str, entry: str, verify: bool) -> None:
     calls = []

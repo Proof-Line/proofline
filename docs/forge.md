@@ -596,6 +596,11 @@ do not use their closures as private mutable state. Copies and checks
 are outside the timing interval. Untimed validation also rejects reads of
 a tensor's original version, autograd history or view ancestry. Storage
 aliases can be preserved even when this metadata cannot.
+Shared-memory and externally backed inputs still support ordinary tensor
+math. Do not inspect their allocation flags: even a byte-exact copy can
+change `is_shared()`, pinning or storage resizability. A worker can use
+raw storage handles for ordinary resizable CPU allocations, not to
+establish parity for a program that depends on special backing storage.
 A failure or exception has no usable timing; keep the diagnostic rather
 than inventing a latency. Use `cases=[tail_args]`
 for extra shapes and `input_factory=lambda seed: ...` for independent input

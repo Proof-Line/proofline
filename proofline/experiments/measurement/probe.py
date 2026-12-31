@@ -41,6 +41,7 @@ from proofline.experiments.measurement.precision import (
     _check_live_inputs_precision,
     _collect_tensor_devices,
 )
+from proofline.experiments.measurement.reachability import _collect_all_reachable_tensors
 from proofline.experiments.measurement.runtime import (
     _disable_all_autocast,
     _is_fp32_unsupported_error,
@@ -122,6 +123,9 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
         )
     isolation_tiers.extend([iso_b, iso_c])
 
+    def sources() -> list[torch.Tensor]:
+        return _collect_all_reachable_tensors((template.original, trial.baseline, trial.candidate))
+
     # Snapshot version/bits on the ACTUAL cloned call inputs right BEFORE calling (avoids set_() _version=1 false positives!)
     pos_b_par, kw_b_par = _clone_graph((template.args, template.kwargs))
     snap_b_par = _snapshot_input_state((pos_b_par, kw_b_par))
@@ -167,7 +171,7 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
                 trial.device.target, trial.device.index, seed=trial.seed, tracker=trial.rng_tracker
             ),
         ):
-            with _SnapshotReads(detached=False):
+            with _SnapshotReads(detached=False, storage_sources=sources):
                 out_base_raw = base_par(*pos_b_par, **kw_b_par)
             trial.device.synchronize()
             out_devs_b = _collect_tensor_devices(out_base_raw)
@@ -186,7 +190,7 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
                 trial.device.target, trial.device.index, seed=trial.seed, tracker=trial.rng_tracker
             ),
         ):
-            with _SnapshotReads(detached=False):
+            with _SnapshotReads(detached=False, storage_sources=sources):
                 out_cand_raw = cand_par(*pos_c_par, **kw_c_par)
             trial.device.synchronize()
             out_devs_c = _collect_tensor_devices(out_cand_raw)
@@ -308,7 +312,7 @@ def probe_targets(trial: Trial, template: Template) -> Probe | dict[str, Any]:
                     if not prec_state.get("verified", False):
                         prec_unverified = True
                     else:
-                        with _SnapshotReads(detached=False):
+                        with _SnapshotReads(detached=False, storage_sources=sources):
                             out_fp32_raw = base_fp32(*pos_fp32, **kw_fp32)
                         trial.device.synchronize()
                         fp32_mut_init = _input_mutated(snap_fp32, (pos_fp32, kw_fp32))

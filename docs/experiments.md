@@ -25,6 +25,10 @@ Initial validation also rejects reliance on a tensor's absolute version
 counter or autograd history, which the private copies do not reproduce.
 This read check does not instrument timed calls. The paired copier can
 still reconstruct input view bases and compare write effects.
+Do not branch on allocation details such as shared memory, pinning or
+raw storage resizability. Validation rejects these observations when
+the original backing cannot be established. This does not exclude
+ordinary tensor operations on inputs borrowed from external buffers.
 
 For a live selector, pass `--constraints` or `--gpu` to also model a target.
 Python callers can use `target=machine` on either live API. The prediction

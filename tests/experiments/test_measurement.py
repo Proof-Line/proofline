@@ -27,6 +27,37 @@ from proofline.experiments.policy import MeasurementPolicy, measurements, tolera
 
 
 @pytest.mark.parametrize("diagnostic", [True, False])
+@pytest.mark.parametrize("buffer", [True, False])
+@pytest.mark.parametrize("shared", [True, False])
+def test_paired_allocation_observations_cannot_flip_on_both_sides(
+    diagnostic: bool, buffer: bool, shared: bool,
+) -> None:
+    from proofline.experiments.error_locator import locate_operator_error
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            t = x if self.cell is None else self.cell
+            return x + 1 if (t.is_shared() if self.shared else not t.untyped_storage().resizable()) else x + 2
+
+    class Wrong(torch.nn.Module):
+        def forward(self, x):
+            return x + 2
+
+    ref = Conditional()
+    ref.shared = shared
+    t = torch.zeros(2).share_memory_() if shared else torch.frombuffer(bytearray(8), dtype=torch.float32)
+    ref.register_buffer("cell", t if buffer else None)
+    x = torch.zeros_like(t) if buffer else t
+    assert ref(x).eq(1).all() and Wrong()(x).eq(2).all()
+    with pytest.raises(ValueError, match="is_shared|untyped_storage"):
+        if diagnostic:
+            locate_operator_error(ref, Wrong(), x, backend="cpu", dtype="fp32")
+        else:
+            benchmark_pair(ref, Wrong(), x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+    assert t.is_shared() == shared and not t.any() and not x.any() and not t._version
+
+
+@pytest.mark.parametrize("diagnostic", [True, False])
 @pytest.mark.parametrize("read", ["_version", "is_leaf"])
 def test_paired_snapshot_metadata_cannot_verify_a_different_branch(read: str, diagnostic: bool) -> None:
     from proofline.experiments.error_locator import locate_operator_error

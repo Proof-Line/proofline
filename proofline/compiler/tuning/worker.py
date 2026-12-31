@@ -49,7 +49,7 @@ def _copy_operator(fn):
     return method
 
 
-def _call(fn, inputs, device, timed, flush):
+def _call(fn, inputs, device, timed, flush, originals):
     # Copy all operands together: repeated arguments and views must still alias.
     args = _copy_operands(inputs)
     module = _owner(fn)
@@ -70,7 +70,12 @@ def _call(fn, inputs, device, timed, flush):
     if flush is not None:
         flush.zero_()
     if not timed:
-        with _SnapshotReads():
+        def sources():
+            yield from (x for x in inputs if torch.is_tensor(x))
+            for original in originals:
+                yield from (t for _, t in original.tensors.values())
+
+        with _SnapshotReads(storage_sources=sources):
             out = fn(*args)
         elapsed = 0.0
     elif device.type == "cuda":
@@ -213,7 +218,7 @@ def _measure(
                 values = [None, None]
                 for idx in (1, 0) if reverse else (0, 1):
                     values[idx] = _call(
-                        functions[idx], args, device, timed, flush if timed else None
+                        functions[idx], args, device, timed, flush if timed else None, originals
                     )
                 (ref, ref_us, ref_clean), (got, cand_us, cand_clean) = values
                 if expected is not None and (

@@ -189,6 +189,9 @@ ordinary tensors this restriction. FX
 also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`,
 `._version`, `._is_view()` or `._base`: neither autograd history nor the
 initial version counter is part of a detached inference snapshot.
+Live validation also rejects raw storage handles and queries about
+allocation properties such as `is_shared()` and `is_pinned()`. Copying
+preserves tensor values and storage ties, not the backing allocator.
 The eager probe checks history and view reads even when a Python branch
 like `torch.is_tensor(x)` bypasses the tracing proxy. Probes retain the
 `requires_grad` flag, Parameter type and Buffer registration without

@@ -499,6 +499,29 @@ def test_worker_refuses_shared_enum_state(bench, reference, binding):
     assert not x.any() and x._version == 0
 
 
+@pytest.mark.parametrize("where", ["input", "buffer", "factory", "cases"])
+@pytest.mark.parametrize("shared", [True, False])
+def test_worker_rejects_lost_allocation_observations(bench, shared, where):
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            t = self.cell if where == "buffer" else x
+            special = t.is_shared() if shared else not t.untyped_storage().resizable()
+            return x + 1 if special else x + 2
+
+    model = Conditional()
+    t = torch.zeros(2).share_memory_() if shared else torch.frombuffer(bytearray(8), dtype=torch.float32)
+    if where == "buffer":
+        model.register_buffer("cell", t)
+    x = t if where == "input" else t.clone()
+    extra = {"cases": [(t,)]} if where == "cases" else {"input_factory": lambda seed: (t,)} if where == "factory" else {}
+    assert model(t.clone() if where == "buffer" else t).eq(1).all()
+    row = bench(lambda x: x + 2, model, (x,), **extra)
+    assert not row["parity_passed"] and not row["speedup_valid"] and row["measured_us"] is None
+    assert ("is_shared" if shared else "untyped_storage") in row["failure"]
+    assert t.is_shared() == shared and not t.any() and not t._version
+    assert bench(torch.sin, torch.sin, (t,))["parity_passed"]
+
+
 @pytest.mark.parametrize("read", ["_version", "_base", "_is_view"])
 @pytest.mark.parametrize("operand", [True, False])
 def test_worker_checks_snapshot_metadata_reads_before_timing(bench, read, operand):
