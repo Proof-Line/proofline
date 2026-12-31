@@ -544,6 +544,12 @@ A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 
+For manual reporting, `session.record_trial` and MCP `record` also require
+an explicit boolean `parity_passed`. On the CLI supply exactly one of
+`--parity-passed` and `--parity-failed`. Older calls that supplied only a
+time must now provide the actual check result. A reported pass is a worker
+claim, not proof that the implementation is safe to install.
+
 For an einsum trial, load the generated module and call the function named
 by `trial["config"]["entry_point"]`. A single module can contain a baseline,
 a selected tree and a matrix step. The key covers the entry as well as the

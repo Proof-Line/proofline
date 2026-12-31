@@ -109,7 +109,7 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     path: Path = tmp_path / "session.json"
     session: OperatorOptSession = _create(path)
     cid: str = next(iter(session.state["candidates"]))
-    session.record_trial(cid, session.state["model_floor_us"] * 2.0)
+    session.record_trial(cid, session.state["model_floor_us"] * 2.0, parity_passed=True)
     state: dict[str, Any] = json.loads(path.read_text())
     del state["tuning_policy"], state["session_id"]
     del state["trials"][0]["trial_key"], state["trials"][0]["evidence_id"]
@@ -135,6 +135,35 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     assert result["status"]["n_trials"] == 2
     assert result["status"]["best_measured_us"] == best_us
     assert max(result["status"]["calibration"]["factors"].values()) <= 0.4
+
+
+def test_missing_parity_is_not_a_success_on_any_transport(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    session = _create(path)
+    trial = session.next_batch(1)[0]
+    cid = trial["candidate_id"]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="parity_passed"):
+        session.record_trial(cid, 1.0)
+    with pytest.raises(ValueError, match="parity_passed"):
+        session.observe([{"trial_key": trial["trial_key"], "measured_us": 1.0}])
+    with pytest.raises(ValueError, match="parity_passed"):
+        dispatch("proofline_autoopt", {
+            "action": "record", "state_path": str(path),
+            "candidate_id": cid, "measured_us": 1.0,
+        })
+    args = ["record", "--state", str(path), "--candidate-id", cid, "--measured-us", "1"]
+    for flags in ([], ["--parity-passed", "--parity-failed"]):
+        with pytest.raises(SystemExit) as error:
+            _cmd_autoopt([*args, *flags])
+        assert error.value.code == 2
+    assert path.read_bytes() == before
+
+    _cmd_autoopt([*args, "--parity-failed"])
+    saved = OperatorOptSession.load(path)
+    assert saved.state["trials"][0]["parity_passed"] is False
+    assert saved.state["best_candidate_id"] is None
+    assert not saved.state["calibration"]["ratios"]
 
 
 def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> None:

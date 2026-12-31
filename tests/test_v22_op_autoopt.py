@@ -174,6 +174,9 @@ def test_operator_opt_session_end_to_end_calibration_parity_mutation_and_stoppin
     spec = {"mode": "family", "family": "gemm", "m": 256, "n": 4096, "k": 4096}
     sess = OperatorOptSession.create(st_path, spec, "h100", dtype="bf16", target_efficiency=0.85, max_rounds=8, patience=3)
     assert st_path.is_file()
+    with pytest.raises(ValueError, match="parity_passed"):
+        sess.record_trial(next(iter(sess.state["candidates"])), 1.0)
+    assert sess.state["round"] == 0
 
     # Reload from disk and propose first batch
     sess2 = OperatorOptSession.load(st_path)
@@ -297,7 +300,7 @@ def test_autoopt_cli_mcp_jsonschema_and_zero_numpy(tmp_path: Path) -> None:
     cid = next(c["candidate_id"] for c in pr["proposed_candidates"] if c.get("code"))
     floor_us = float(st_init["model_floor_us"])
 
-    rec = json.loads(_run_cli("autoopt", "record", "--state", str(state_json), "--candidate-id", cid, "--measured-us", f"{floor_us * 1.05:.4f}", "--json"))
+    rec = json.loads(_run_cli("autoopt", "record", "--state", str(state_json), "--candidate-id", cid, "--measured-us", f"{floor_us * 1.05:.4f}", "--parity-passed", "--json"))
     assert rec["promoted"] is True and rec["stop_status"] == "STOP_NEAR_MODEL_FLOOR"
 
     _run_cli("autoopt", "harness", "--state", str(state_json), "--out", str(harness_py))

@@ -69,6 +69,12 @@ def test_multishape_pareto_merge_noise_gate_and_heldout_isolation(tmp_path: Path
     assert len(triton_cands) >= 2
     floor: float = float(sess.state["model_floor_us"])
 
+    # Timings for individual shapes do not supply a missing correctness check.
+    unchecked: dict[str, Any] = {"instance_us": {"M1": 1.0, "M1024": 1.0}}
+    with pytest.raises(ValueError, match="parity_passed"):
+        sess.record_trial(triton_cands[0]["candidate_id"], floor, **unchecked)
+    assert not sess.export_dispatch_table()["routes"]
+
     # Evaluate all initial candidates well above model_floor_us so session keeps running,
     # with distinct Pareto winners on M1 vs M1024.
     all_pending = list(sess.state["candidates"])
@@ -78,6 +84,7 @@ def test_multishape_pareto_merge_noise_gate_and_heldout_isolation(tmp_path: Path
             sess.record_trial(
                 cid,
                 floor * 4.0,
+                parity_passed=True,
                 instance_us={"M1": 30.0, "M1024": 300.0, "M256_heldout": 80.0},
                 ci_half_width_us=0.5,
             )
@@ -86,6 +93,7 @@ def test_multishape_pareto_merge_noise_gate_and_heldout_isolation(tmp_path: Path
             sess.record_trial(
                 cid,
                 floor * 2.0,
+                parity_passed=True,
                 instance_us={"M1": 10.0, "M1024": 160.0, "M256_heldout": 42.0},
                 ci_half_width_us=0.4,
             )
@@ -94,6 +102,7 @@ def test_multishape_pareto_merge_noise_gate_and_heldout_isolation(tmp_path: Path
             sess.record_trial(
                 cid,
                 floor * 2.1,
+                parity_passed=True,
                 instance_us={"M1": 16.0, "M1024": 110.0, "M256_heldout": 38.0},
                 ci_half_width_us=0.4,
             )
@@ -102,6 +111,7 @@ def test_multishape_pareto_merge_noise_gate_and_heldout_isolation(tmp_path: Path
             sess.record_trial(
                 cid,
                 floor * (2.6 + 0.1 * idx),
+                parity_passed=True,
                 instance_us={"M1": 22.0, "M1024": 190.0, "M256_heldout": 55.0},
                 ci_half_width_us=0.5,
             )
@@ -136,6 +146,7 @@ def test_multishape_pareto_merge_noise_gate_and_heldout_isolation(tmp_path: Path
     res_noisy = sess.record_trial(
         noisy_cid,
         floor * 1.2,  # looks much faster than incumbent floor*2.0, but 20% CI half-width is too noisy
+        parity_passed=True,
         instance_us={"M1": 5.0, "M1024": 50.0},
         ci_half_width_us=floor * 0.24,
     )
@@ -164,11 +175,11 @@ def test_ci_overlap_with_incumbent_triggers_noisy_skip(tmp_path: Path) -> None:
         max_rel_noise=0.10,
     )
     cids = list(sess.state["candidates"])
-    r0 = sess.record_trial(cids[0], 100.0, ci_half_width_us=1.0)
+    r0 = sess.record_trial(cids[0], 100.0, parity_passed=True, ci_half_width_us=1.0)
     assert r0["promoted"] is True and r0["noisy_skip"] is False
     # 97.0 us looks 3% faster (< 99.5), relative noise is only 4.1% (< 10%),
     # but 97.0 + 4.0 = 101.0 >= 100.0 overlaps the incumbent's 95% CI!
-    r1 = sess.record_trial(cids[1], 97.0, ci_half_width_us=4.0)
+    r1 = sess.record_trial(cids[1], 97.0, parity_passed=True, ci_half_width_us=4.0)
     assert r1["noisy_skip"] is True
     assert r1["promoted"] is False
     assert sess.state["best_candidate_id"] == cids[0]
@@ -221,13 +232,13 @@ def test_end_to_end_three_way_merge_spawns_novel_triton_candidate(tmp_path: Path
     # Evaluate every pending candidate so neighbor_slots opens on next_batch().
     for cid in list(sess.state["candidates"]):
         if cid == "child_small":
-            sess.record_trial(cid, floor * 2.0, instance_us={"M1": 8.0, "M1024": 150.0})
+            sess.record_trial(cid, floor * 2.0, parity_passed=True, instance_us={"M1": 8.0, "M1024": 150.0})
         elif cid == "child_large":
-            sess.record_trial(cid, floor * 2.1, instance_us={"M1": 15.0, "M1024": 95.0})
+            sess.record_trial(cid, floor * 2.1, parity_passed=True, instance_us={"M1": 15.0, "M1024": 95.0})
         elif cid == root_id:
-            sess.record_trial(cid, floor * 2.4, instance_us={"M1": 14.0, "M1024": 140.0})
+            sess.record_trial(cid, floor * 2.4, parity_passed=True, instance_us={"M1": 14.0, "M1024": 140.0})
         else:
-            sess.record_trial(cid, floor * 3.0, instance_us={"M1": 25.0, "M1024": 220.0})
+            sess.record_trial(cid, floor * 3.0, parity_passed=True, instance_us={"M1": 25.0, "M1024": 220.0})
 
     pf = sess.status()["pareto_frontier"]
     assert any(

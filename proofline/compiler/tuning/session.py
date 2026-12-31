@@ -361,7 +361,7 @@ class OperatorOptSession:
         candidate_id: str,
         measured_us: float,
         *,
-        parity_passed: bool = True,
+        parity_passed: bool | None = None,
         max_abs_diff: float | None = None,
         ptx_source: str | None = None,
         ptxas_log: str | None = None,
@@ -374,6 +374,7 @@ class OperatorOptSession:
         heldout_us: Mapping[str, float] | None = None,
         ref_median_us: float | None = None,
     ) -> dict[str, Any]:
+        """Record a reported result. Like observe(), require an explicit parity decision."""
         cid: str = str(candidate_id).strip()
         if cid not in self.state["candidates"]:
             raise ValueError(f"Unknown candidate_id {cid!r}; known: {sorted(self.state['candidates'])}")

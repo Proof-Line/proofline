@@ -181,7 +181,7 @@ def description() -> dict[str, Any]:
                         "error_report",
                         "bench_report",
                     ],
-                    req=["state_path", "candidate_id", "measured_us"],
+                    req=["state_path", "candidate_id", "measured_us", "parity_passed"],
                 ),
                 _act_branch(
                     "mutate",
@@ -319,8 +319,9 @@ def _observe(args: dict[str, Any]) -> dict[str, Any]:
 def _record(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
-    if "measured_us" not in args:
-        raise ValueError("proofline_autoopt(record) requires 'measured_us'")
+    for name in ("measured_us", "parity_passed"):
+        if name not in args:
+            raise ValueError(f"proofline_autoopt(record) requires {name!r}")
     for dk_o in ("error_report", "bench_report"):
         if dk_o in args and not isinstance(args[dk_o], dict):
             raise ValueError(f"'{dk_o}' must be an object if provided")
@@ -330,7 +331,7 @@ def _record(args: dict[str, Any]) -> dict[str, Any]:
     return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).record_trial(
         _req_nonempty_str(args, "candidate_id"),
         _req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True),
-        parity_passed=_req_strict_bool(args, "parity_passed", True),
+        parity_passed=args["parity_passed"],
         max_abs_diff=_req_strict_float(args, "max_abs_diff", 0.0, min_val=0.0)
         if "max_abs_diff" in args
         else None,

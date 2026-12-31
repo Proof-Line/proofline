@@ -28,6 +28,9 @@ proofline autoopt status --state proj.json --json
 
 Preserve each full `trial_key`, `measured_us` and `parity_passed`. Exact
 retries are idempotent; conflicting or stale records reject the batch.
+Manual `record` needs `--parity-passed` or `--parity-failed` on the CLI
+and an explicit `parity_passed` boolean in Python or MCP. If no comparison
+was made, do not submit a passing trial.
 Review `accepted` and `status.stop_status` after observation. Request
 another batch only for `CONTINUE` with pending work. Check
 `best_candidate_id` and `winning_code_available` before export. Without
