@@ -110,6 +110,16 @@ def _analyze_projection(
         )
 
 
+def _machine(dev: GPU, dtype: str, dispatch: Dispatch) -> tuple[str, float, discovery.Machine]:
+    """Bind the same arithmetic, memory and launch rates for search and edits."""
+    layout: NumericFormat | None = format_spec(dtype)
+    dk = layout.name if layout is not None else _norm_dtype(dtype)
+    width = layout.activation_bytes if layout is not None else dtype_bytes(dk)
+    peak = float(dev.peak_flops(dk))
+    seconds = dev.eager_tau if dispatch == "eager" else dev.tau_graph
+    return dk, peak, discovery.Machine(width, peak, dev.BW, seconds)
+
+
 def _evaluate_projection(
     equation: str,
     dim_sizes: Mapping[str, int],
@@ -127,9 +137,7 @@ def _evaluate_projection(
     cap = get_arch_capability(dev)
     if dtype is None:
         dtype = effective_settings("discover")["dtype"]
-    layout: NumericFormat | None = format_spec(dtype)
-    dk: str = layout.name if layout is not None else _norm_dtype(dtype)
-    b_elem: float = layout.activation_bytes if layout is not None else dtype_bytes(dk)
+    dk, f_eff, machine = _machine(dev, dtype, dispatch)
 
     lhs_ops, rhs, all_indices = _parse_einsum_equation(equation)
     if not isinstance(dim_sizes, Mapping):
@@ -156,9 +164,6 @@ def _evaluate_projection(
         smem,
         max(dev.sram_bytes, smem),
     )
-    f_eff: float = float(dev.peak_flops(dk))
-    dispatch_seconds = dev.eager_tau if dispatch == "eager" else dev.tau_graph
-    machine: discovery.Machine = discovery.Machine(b_elem, f_eff, dev.BW, dispatch_seconds)
     study: projection_study.Study
     certificates: list[projection_study.Certificate]
     study, certificates = projection_study.analyze(
@@ -439,6 +444,44 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
     }
 
 
+def _checked_path(equation: str, operands: Sequence[str], plan: discovery.Path) -> dict[str, Any]:
+    # Check the actual sequence independently of search and the HBL cost bound.
+    path = _path_report(operands, plan)
+    path["algebraic_certificate"] = verify_contraction_tree(equation, path["steps"])
+    return path
+
+
+def price_contraction_order(
+    boundary: Mapping[str, Any],
+    dtype: str,
+    target: BoundTarget,
+    joins: Sequence[Sequence[int | str]],
+) -> dict[str, Any]:
+    """Reprice a complete eager tree. Only the pair choices come from the caller."""
+    equation = boundary["equation"]
+    operands, output, _ = _parse_einsum_equation(equation)
+    count = len(operands)
+    if not isinstance(joins, (list, tuple)) or len(joins) != count - 1:
+        raise ValueError("Expected a complete binary contraction order")
+    order = []
+    for i, step in enumerate(joins):
+        if not isinstance(step, (list, tuple)) or len(step) not in (2, 3):
+            raise ValueError("Expected (lhs, rhs) or (lhs, rhs, output_axes)")
+        lhs = _strict_int(step[0], "lhs", min_val=0, max_val=count + i - 1)
+        rhs = _strict_int(step[1], "rhs", min_val=0, max_val=count + i - 1)
+        axes = step[2] if len(step) == 3 else None
+        if axes is not None and (not isinstance(axes, str) or len(axes) > 52):
+            raise ValueError("Expected a string of output axes")
+        order.append(discovery.Join(lhs, rhs, axes))
+
+    _, _, machine = _machine(target.gpu, dtype, "eager")
+    plan = discovery.price_joins(
+        operands, output, boundary["dimensions"], machine,
+        [op["element_bytes"] for op in boundary["operands"]], order,
+    )
+    return _checked_path(equation, operands, plan)
+
+
 def solve_einsum_and_hbl_io(
     equation: str,
     dim_sizes: Mapping[str, int],
@@ -476,12 +519,7 @@ def solve_einsum_and_hbl_io(
     lr: dict[str, Any]
     flop_opt: dict[str, Any]
     hw_opt: dict[str, Any]
-    lr, flop_opt, hw_opt = (_path_report(lhs_ops, path) for path in plans)
-
-    # A legal tree is a prerequisite for lowering. Its algebraic certificate
-    # is independent of the optional Z3 check of the HBL cost bound.
-    for tree in (lr, flop_opt, hw_opt):
-        tree["algebraic_certificate"] = verify_contraction_tree(equation, tree["steps"])
+    lr, flop_opt, hw_opt = (_checked_path(equation, lhs_ops, path) for path in plans)
 
     lr_wall = max(float(lr["total_wall_us"]), 1e-9)
     hw_wall = max(float(hw_opt["total_wall_us"]), 1e-9)

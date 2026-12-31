@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
@@ -161,35 +161,91 @@ def contraction_candidates(
             "external_bias": report["bias_epilogue"],
         }
     )
-    candidates = []
-    for row in selected:
-        certificate = row["algebraic_certificate"]
-        # Prices are observations about this derivation, not part of its identity.
-        steps = [
-            {key: step[key] for key in ("inputs", "pair", "out", "out_var")}
-            for step in row["cost_basis"]["steps"]
-        ]
-        conditions = ("prepared_operands",)
-        if row["backend"] == "triton":
-            conditions += ("cuda_or_hip", "contiguous", "inference_mode", "no_autocast")
-        candidate = bind_offer(
-            problem,
-            report["workload_revision"],
-            boundary,
-            row,
-            precision=report["dtype"],
-            derivation=FrozenFacts(
-                {"tree_revision": certificate["tree_revision"], "steps": steps}
-            ),
-            conditions=conditions,
+    return tuple(
+        _bind_contraction(
+            problem, report["workload_revision"], boundary, report["dtype"], row
         )
-        candidates.append(
-            candidate.record(
-                "algorithm",
-                "real_sum_product",
-                "algebraic_proof",
-                certificate["method"],
-                certificate,
-            )
-        )
-    return tuple(candidates)
+        for row in selected
+    )
+
+
+def _bind_contraction(
+    problem: OptimizationProblem,
+    workload_revision: str,
+    boundary: FrozenFacts,
+    dtype: str,
+    row: Record,
+    *,
+    parents: tuple[str, ...] = (),
+) -> OptimizationCandidate:
+    certificate = row["algebraic_certificate"]
+    # Prices are observations about this derivation, not part of its identity.
+    steps = [
+        {key: step[key] for key in ("inputs", "pair", "out", "out_var")}
+        for step in row["cost_basis"]["steps"]
+    ]
+    conditions = ("prepared_operands",)
+    if row["backend"] == "triton":
+        conditions += ("cuda_or_hip", "contiguous", "inference_mode", "no_autocast")
+    candidate = bind_offer(
+        problem,
+        workload_revision,
+        boundary,
+        row,
+        precision=dtype,
+        derivation=FrozenFacts(
+            {"tree_revision": certificate["tree_revision"], "steps": steps}
+        ),
+        conditions=conditions,
+        parents=parents,
+    )
+    return candidate.record(
+        "algorithm",
+        "real_sum_product",
+        "algebraic_proof",
+        certificate["method"],
+        certificate,
+    )
+
+
+def transform_contraction(
+    parent: OptimizationCandidate,
+    machine: ConstraintIR,
+    joins: Sequence[Sequence[int | str]],
+    offers: Mapping[str, OptimizationCandidate],
+    limit: int,
+) -> OptimizationCandidate:
+    """Admit only a native-derived, independently checked, engine-lowered tree."""
+    from proofline.compiler.tuning.einsum import prescribed_offer
+    from proofline.compiler.tuning.portfolio import rank_offers
+    from proofline.discovery.contractions import price_contraction_order
+    from proofline.host.ir import physical
+
+    boundary = parent.boundary.to_dict()
+    if boundary["kind"] != "prepared_contraction":
+        raise ValueError("Join edits require a prepared contraction")
+    with physical(machine) as target:
+        path = price_contraction_order(boundary, parent.precision, target, joins)
+        # One prepared boundary, one eager implementation per prescribed path.
+        # An existing counterexample must not disappear under a new parent ID.
+        tree_id = path["algebraic_certificate"]["tree_revision"]
+        for item in offers.values():
+            if (
+                item.backend == "pytorch_eager"
+                and item.derivation.to_dict()["tree_revision"] == tree_id
+            ):
+                return item
+        if len(offers) >= limit:
+            raise ValueError("Candidate budget exhausted")
+        row = prescribed_offer(boundary, parent.precision, path)
+        selected, rejected = rank_offers([row], target.gpu, 1)
+        if not selected:
+            raise ValueError(f"Rejected contraction: {rejected[0]['prune_reasons']}")
+    return _bind_contraction(
+        parent.problem,
+        parent.workload_revision,
+        parent.boundary,
+        parent.precision,
+        selected[0],
+        parents=(parent.revision,),
+    )

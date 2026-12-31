@@ -177,6 +177,42 @@ comparison revisions. `candidate.boundary.to_dict()` lists exactly which
 operands the generated contraction takes. A packed storage model can still
 be analyzed without a corresponding dense PyTorch implementation.
 
+### Propose a different contraction order
+
+For a linked three-matrix chain `mk,kl,ln->mn` the inputs have IDs 0, 1 and
+2. Step *i* consumes two live IDs and produces ID *n+i*. The optional third
+field orders the surviving axes. For example, form `ln,kl->nk` then
+`nk,mk->mn`:
+
+```python
+# chain is the bound three-matrix module in tests/journeys/test_research.py.
+run = pl.Engine("h100", "fp32").study(
+    chain, region=1, semantics=pl.ObservationContract(atol=1e-4),
+    budget=pl.SearchBudget(max_candidates=3, max_trials=2),
+).research(via="einsum")
+parent = run.ids[0]
+child = run.transform(parent, joins=[(2, 1, "nk"), (3, 0)])
+print(run.estimate(parent), run.estimate(child.revision))
+for key in (parent, child.revision):
+    result = run.execute(key, seed=27, warmup=2, iters=9)
+print(run.compare(context_revision=result.evidence[-1].context_revision))
+```
+
+Only the join choices come from the caller. The host retains the original
+boundary, precision and target. The native cost model determines live axes
+and prices this order without rerunning the search. The independent sum
+checker precedes code generation. A new tree gets its own implementation
+and evidence, not its parent's measurements. Repeating an existing eager
+tree returns that candidate, including any counterexample. The candidate
+limit covers the original shortlist **and** added trees. These are
+caller-proposed orders, not discoveries attributed to the optimizer.
+
+For dimensions `m=9, k=11, l=13, n=5` the changed tree reduces model work
+from 3,744 to 2,420 FLOP and the largest intermediate from 468 to 220 bytes.
+Both estimates are still 20 µs on the H100 model: two eager dispatches
+dominate. Logical axis order changes actual generated calls but does not
+guarantee a particular physical layout or a speedup.
+
 ### Check a predicted resource against a real build
 
 Use a local research session to keep one set of offers and inspect by

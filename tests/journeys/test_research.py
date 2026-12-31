@@ -145,6 +145,81 @@ def test_real_floating_counterexample_to_an_algebraically_valid_tree(
         assert not any(e.stage == "implementation" for e in child.evidence)
 
 
+def test_prescribed_order_uses_the_same_cost_model_and_a_fresh_body(
+    tmp_path, monkeypatch
+):
+    import proofline.discovery.contractions as solver
+
+    study = pl.Engine("h100", "fp32").study(
+        _chain(tmp_path),
+        region=1,
+        semantics=pl.ObservationContract(atol=1e-4),
+        budget=pl.SearchBudget(max_candidates=3, max_trials=2),
+    )
+    run = study.research(via="einsum")
+    first, other = run.ids
+    parent = run.execute(first, seed=27, warmup=1, iters=3)
+    original = run.estimate(first)
+    assert parent.boundary.to_dict()["equation"] == "mk,kl,ln->mn"
+
+    def no_search(*args, **kwargs):
+        pytest.fail("A prescribed order must not repeat the portfolio search")
+
+    monkeypatch.setattr(solver, "solve_einsum_and_hbl_io", no_search)
+    assert run.transform(first, joins=[(0, 1), (3, 2)]) is parent
+    # Explicitly transpose the intermediate and reverse operand roles.
+    child = run.transform(first, joins=[(2, 1, "nk"), (3, 0)])
+    assert child.parents == (first,) and child.origin == "prescribed_contraction"
+    assert child.comparison_revision == parent.comparison_revision
+    assert child.algorithm_revision != parent.algorithm_revision
+    assert run.ids == (first, other, child.revision)
+    assert run.inspect(first) is parent and run.estimate(first) == original
+    assert not any(e.kind in ("sample", "measured_cpu") for e in child.evidence)
+    proof = next(e for e in child.evidence if e.kind == "algebraic_proof")
+    assert proof.details.to_dict()["summed_indices"] == ["l", "k"]
+    assert "ln,kl->nk" in child.source and "nk,mk->mn" in child.source
+    estimate = run.estimate(child.revision)
+    assert estimate["latency_us"] == original["latency_us"] == 20
+    assert estimate["flops"] == 2 * (5 * 13 * 11 + 5 * 11 * 9)
+    assert estimate["peak_intermediate_bytes"] == 5 * 11 * 4
+    assert estimate["flops"] < original["flops"]
+    assert run.propose()["proposed"][0]["candidate_id"] in (other, child.revision)
+    observed = run.execute(child.revision, seed=27, warmup=1, iters=3)
+    context = parent.evidence[-1].context_revision
+    assert set(run.compare(context_revision=context)["ranked_ids"]) == {
+        first,
+        child.revision,
+    }
+    assert run.transform(first, joins=[[2, 1], [3, 0]]) is observed
+    with pytest.raises(ValueError, match="Candidate budget"):
+        run.transform(first, joins=[(1, 0, "lm"), (3, 2)])
+    assert run.trials_used == 2
+
+
+def test_transform_refuses_foreign_entries_and_invalid_derivations_atomically(tmp_path):
+    run = pl.Engine("h100").study(_chain(tmp_path), region=1).research(via="einsum")
+    ids, original = run.ids, run.compare()
+    for joins in (
+        [(0, 1)],
+        [(0, 0), (3, 2)],
+        [(0, 1), (0, 2)],
+        [(3, 2), (0, 1)],
+        [(0, 1, "m"), (3, 2)],
+        [(0, 1), (3, 2, "nm")],
+        [(False, 1), (3, 2)],
+        [(-1, 1), (3, 2)],
+        [(0, 1, "bad code"), (3, 2)],
+    ):
+        with pytest.raises(ValueError):
+            run.transform(ids[0], joins=joins)
+    assert run.ids == ids and run.compare() == original and not run.trials_used
+    kernels = pl.Engine("h100").study(_model(), region=0).research()
+    with pytest.raises(ValueError, match="Unknown candidate"):
+        kernels.transform(ids[0], joins=[(0, 1)])
+    with pytest.raises(ValueError, match="prepared contraction"):
+        kernels.transform(kernels.ids[0], joins=[(0, 1)])
+
+
 def test_portable_samples_reproduce_the_research_input_digests(tmp_path: Path) -> None:
     from proofline.experiments.measurement.samples import cpu_operands, hash_u8_chunks
 

@@ -14,7 +14,7 @@ from proofline.host.models import load_source_file
 from proofline.optimization.experiments import LOCAL, Allowance, TrialQuote
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterator, Mapping, Sequence
     from types import ModuleType
 
     from proofline.host.study import OptimizationStudy, ProposalSource
@@ -29,6 +29,8 @@ class OptimizationResearch:
         self, study: OptimizationStudy, axes: WorkloadAxes | None, via: ProposalSource
     ) -> None:
         offers = study.propose(axes, via=via)
+        self._config = study.engine.config
+        self._candidate_limit = study._candidate_limit()
         self._machine = study.engine.constraints
         self._problem = study.problem
         # A detached constraint image can carry no price. Do not turn its
@@ -44,7 +46,7 @@ class OptimizationResearch:
 
     @property
     def ids(self) -> tuple[str, ...]:
-        """Stable, in initial model rank order; no source text in the index."""
+        """Initial model rank order, followed by accepted edits in insertion order."""
         return tuple(self._offers)
 
     def inspect(self, candidate_id: str) -> OptimizationCandidate:
@@ -52,6 +54,25 @@ class OptimizationResearch:
         if candidate_id not in self._offers:
             raise ValueError("Unknown candidate in this study")
         return self._offers[candidate_id]
+
+    def transform(
+        self, candidate_id: str, *, joins: Sequence[Sequence[int | str]]
+    ) -> OptimizationCandidate:
+        """Try a binary contraction order, optionally specifying intermediate axes.
+
+        Inputs are numbered from zero. Join i produces operand n+i. Repeat
+        proposals return the existing eager tree, including its observations.
+        """
+        from proofline.config import use_config
+        from proofline.host.proposals import transform_contraction
+
+        parent = self.inspect(candidate_id)
+        with use_config(self._config):
+            result = transform_contraction(
+                parent, self._machine, joins, self._offers, self._candidate_limit
+            )
+        self._offers[result.revision] = result
+        return result
 
     def estimate(self, candidate_id: str) -> dict[str, Any]:
         """Screen the existing schedule estimate against this problem's objective."""

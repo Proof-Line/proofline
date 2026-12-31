@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from proofline._revision import revision
-from proofline.compiler.forge.einsum import BASELINE_ENTRY, TREE_ENTRY
+from proofline.compiler.forge.einsum import BASELINE_ENTRY, PRESCRIBED_ENTRY, TREE_ENTRY
 from proofline.optimization.candidate import OptimizationCandidate
 from proofline.optimization.experiments import (
     LOCAL,
@@ -18,7 +18,7 @@ from proofline.optimization.experiments import (
 
 
 def cpu_entry(candidate: OptimizationCandidate) -> bool:
-    return candidate.entry_point in (BASELINE_ENTRY, TREE_ENTRY)
+    return candidate.entry_point in (BASELINE_ENTRY, TREE_ENTRY, PRESCRIBED_ENTRY)
 
 
 def _questions(candidate: OptimizationCandidate) -> frozenset[str]:

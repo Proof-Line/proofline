@@ -12,7 +12,9 @@ from proofline.compiler.forge.einsum import (
     MATRIX_ENTRY,
     MATRIX_STAGES,
     MATRIX_WARPS,
+    PRESCRIBED_ENTRY,
     TREE_ENTRY,
+    emit_prescribed,
 )
 from proofline.compiler.tuning.search import _config_signature, _safe_stability_dtype
 from proofline.compiler.tuning.semantic import TuningQuery
@@ -22,6 +24,7 @@ from proofline.hardware.devices import dtype_bytes
 from proofline.host.ir import BoundTarget
 
 Record = dict[str, Any]
+_EAGER = {"backend": "pytorch_eager", "launch_mode": "pytorch_eager"}
 
 
 def _matrix_exclusions(target: BoundTarget, scope: str, dtype: str) -> list[str]:
@@ -80,6 +83,28 @@ def _offer(
     }
 
 
+def prescribed_offer(boundary: Record, dtype: str, path: Record) -> Record:
+    """Use the same costing and stability gates as searched eager trees."""
+    code = emit_prescribed(
+        boundary["equation"], len(boundary["operands"]), path["steps"]
+    )
+    plan = {
+        "dtype": dtype,
+        "dispatch": "eager",
+        "prescribed_tree": path,
+        "code": code,
+        "ast_syntax_valid": True,
+    }
+    return _offer(
+        plan,
+        "prescribed_contraction",
+        "prescribed_contraction_order",
+        PRESCRIBED_ENTRY,
+        tree="prescribed_tree",
+        config=_EAGER,
+    )
+
+
 def contraction_offers(query: TuningQuery) -> tuple[Record, list[Record], list[Record]]:
     """Return the priced study, full offers and excluded templates."""
     spec = query.operation.dimensions
@@ -114,7 +139,6 @@ def solved_offers(
             f"No direct einsum implementation for {dtype}; "
             "use contraction discovery to inspect the mathematical plan"
         )
-    eager = {"backend": "pytorch_eager", "launch_mode": "pytorch_eager"}
     offers = [
         _offer(
             plan,
@@ -122,7 +146,7 @@ def solved_offers(
             "naive_left_to_right",
             BASELINE_ENTRY,
             tree="left_to_right_baseline",
-            config=eager,
+            config=_EAGER,
         ),
         _offer(
             plan,
@@ -130,7 +154,7 @@ def solved_offers(
             "hw_optimal_contraction_tree",
             TREE_ENTRY,
             tree="hardware_optimal_tree",
-            config=eager,
+            config=_EAGER,
         ),
     ]
     name = "einsum_fused_hbl_triton"

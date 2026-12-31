@@ -9,6 +9,7 @@ from typing import Any
 
 BASELINE_ENTRY = "run_left_to_right_einsum"
 TREE_ENTRY = "run_optimal_einsum"
+PRESCRIBED_ENTRY = "run_prescribed_einsum"
 MATRIX_ENTRY = "run_hbl_matrix"
 MATRIX_WARPS = 4
 MATRIX_STAGES = 1
@@ -76,6 +77,19 @@ def _runner(
         lines.append(f"    out = torch.einsum({equation!r}, {args})")
     lines.append("    return out")
     return "\n".join(lines)
+
+
+def emit_prescribed(
+    equation: str, operand_count: int, steps: Sequence[Mapping[str, Any]]
+) -> str:
+    """Lower one checked path; no auxiliary search winner or GPU template."""
+    code = (
+        "import torch\n\n"
+        + _runner(PRESCRIBED_ENTRY, equation, operand_count, steps)
+        + "\n"
+    )
+    ast.parse(code)
+    return code
 
 
 _MATRIX_KERNEL = """
