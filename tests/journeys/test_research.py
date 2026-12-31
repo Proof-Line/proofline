@@ -135,6 +135,25 @@ def test_real_floating_counterexample_to_an_algebraically_valid_tree(
         assert not any(e.stage == "implementation" for e in child.evidence)
 
 
+def test_portable_samples_reproduce_the_research_input_digests(tmp_path: Path) -> None:
+    from proofline.experiments.measurement.samples import cpu_operands, hash_u8_chunks
+
+    run = (
+        pl.Engine("cpu_avx512", "fp32")
+        .study(_chain(tmp_path), region=1)
+        .research(via="einsum")
+    )
+    observation = run.verify(run.ids[0], seed=27).evidence[-1]
+    context = observation.details.to_dict()["context"]
+    samples = cpu_operands([(9, 11), (11, 13), (13, 5)], torch.float32, 27)
+    for arg, saved in zip(samples, context["inputs"], strict=True):
+        assert hash_u8_chunks(arg.view(-1).view(torch.uint8)) == saved["sha256"]
+        assert arg.untyped_storage().resizable()
+    assert not any(
+        context["environment"][key] for key in ("autocast", "grad", "inference_mode")
+    )
+
+
 def test_execution_consumes_trials_not_global_rng() -> None:
     budget = pl.SearchBudget(max_trials=3, gpu_seconds=0, cost_usd=0)
     study = pl.Engine("h100").study(_model(), region=0, budget=budget)

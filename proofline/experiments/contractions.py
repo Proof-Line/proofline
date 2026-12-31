@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import platform
 from dataclasses import asdict, dataclass
 from time import perf_counter_ns
 from types import ModuleType
@@ -14,6 +13,7 @@ from proofline._revision import revision
 from proofline._utils import strict_int
 from proofline.experiments.measurement.mutation import _input_mutated
 from proofline.experiments.measurement.parity import _compare_output_trees
+from proofline.experiments.measurement.samples import cpu_environment, cpu_operands
 from proofline.experiments.measurement.snapshots import (
     _snapshot_input_state,
     _tensor_content_sha256,
@@ -48,21 +48,6 @@ def _tensor(tensor: torch.Tensor) -> dict[str, Any]:
     }
 
 
-def _environment() -> dict[str, Any]:
-    return {
-        "device": "cpu",
-        "platform": platform.platform(),
-        "cpu_capability": torch.backends.cpu.get_cpu_capability(),
-        "threads": torch.get_num_threads(),
-        "matmul_precision": torch.get_float32_matmul_precision(),
-        "torch": str(torch.__version__),
-        "python": platform.python_version(),
-        "autocast": False,
-        "grad": False,
-        "inference_mode": False,
-    }
-
-
 def run_tree(
     module: ModuleType,
     candidate: OptimizationCandidate,
@@ -87,11 +72,7 @@ def _evaluate(
         raise ValueError("A trial needs an entry point")
     boundary = candidate.boundary.to_dict()
     dtype, _ = _parse_bench_dtype_strict(candidate.precision)
-    rng = torch.Generator(device="cpu").manual_seed(trial.seed)
-    args = tuple(
-        torch.randn(op["shape"], dtype=dtype, generator=rng, device="cpu")
-        for op in boundary["operands"]
-    )
+    args = cpu_operands((op["shape"] for op in boundary["operands"]), dtype, trial.seed)
     before = _snapshot_input_state(args)
     state = torch.get_rng_state()
     # Use the original equation, not either emitted sequence of steps.
@@ -101,7 +82,7 @@ def _evaluate(
         raise RuntimeError("The contraction reference changed inputs or RNG")
     contract = candidate.problem.semantics
     context = {
-        "environment": _environment(),
+        "environment": cpu_environment(),
         "generator": "torch.randn",
         "trial": asdict(trial),
         "inputs": [_tensor(arg) for arg in args],

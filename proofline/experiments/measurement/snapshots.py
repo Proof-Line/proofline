@@ -36,6 +36,7 @@ from proofline.experiments.measurement.inspection import (
 from proofline.experiments.measurement.reachability import (
     _collect_all_reachable_ndarrays,
 )
+from proofline.experiments.measurement.samples import hash_u8_chunks as _hash_u8_chunks
 from proofline.experiments.measurement.storage import (
     _CloneMemo,
     _snapshot_clone,
@@ -983,22 +984,6 @@ def _snapshot_input_state(
     if np_snap is not None and type(obj) is np_snap.ndarray:
         out_other_s["np_sig"] = _np_ndarray_compact_sig(obj, np_snap)
     return out_other_s
-
-
-def _hash_u8_chunks(u8: torch.Tensor) -> str:
-    h = hashlib.sha256()
-    chunk = 4 * 1024 * 1024
-    n_b = int(u8.numel())
-    on_cpu = u8.device.type == "cpu"
-    for off in range(0, n_b, chunk):
-        # Copy each <=4 MiB chunk before `.numpy()` so CPU UntypedStorage.resizable() is NEVER cleared by NumPy buffer sharing.
-        sl = u8[off : off + chunk].clone() if on_cpu else u8[off : off + chunk].cpu()
-        try:
-            chunk_b = sl.numpy().tobytes()
-        except Exception:
-            chunk_b = bytes(sl.tolist())
-        h.update(chunk_b)
-    return h.hexdigest()
 
 
 def _tensor_content_sha256(t: torch.Tensor) -> str:
