@@ -210,7 +210,8 @@ def print_graph_advice(report: dict[str, Any]) -> None:
     if "roofline_floor_ms" in report:
         print(
             f"\n[Graph Optimization Waterfall] {report['model']} ({report['architecture']}) on {report['device']}\n"
-            f"  Current={report['reference_current_ms']:.2f} ms | Roofline Floor={report['roofline_floor_ms']:.2f} ms | "
+            f"  Reference ({report.get('reference_source', 'unverified')})={report['reference_current_ms']:.2f} ms | "
+            f"Roofline Floor={report['roofline_floor_ms']:.2f} ms | "
             f"Headroom={report['optimizable_headroom_ms']:.2f} ms"
         )
     else:

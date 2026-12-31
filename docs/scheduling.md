@@ -41,6 +41,16 @@ layer's bias. Use a new binding to specialize another shape. A loop's
 visit count affects [aggregate launch pricing](forge.md#forge-from-saved-images),
 not the per-call kernel shape.
 
+Unlike `schedule` and `forge scaffold`, exploratory `forge microkernel` and
+`forge audit-kernel` accept explicit geometry as a **what-if** assumption.
+The original `region.dimensions` stays unchanged. See `geometry_overrides`
+and the effective plan's `workload` (under `target_squeeze_plan` for audits).
+The workload revision covers that geometry, mask, phase, precision and family;
+a hypothetical plan does not identify an execution of the original shape.
+`--top-k` (`top_k` in Python and MCP) limits each target's returned candidates,
+not the search itself. The default is 5 on a single target and 3 per target
+in comparisons. Explicit limits from 1 to 32 apply in both modes.
+
 For Python, use the same images and named inputs:
 
 ```python

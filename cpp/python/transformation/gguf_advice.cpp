@@ -3,6 +3,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <algorithm>
 #include <unordered_set>
 
 namespace proofline::bindings {
@@ -41,6 +42,7 @@ prepare(
         gpu.attr("BW").cast<double>(),
         gpu.attr("tau_graph").cast<double>()
     };
+    const Count generated = report["gen_len"].cast<Count>();
     const Policy rules{
         policy.attr("dispatch_steps").cast<double>(),
         policy.attr("dispatch_floor_us").cast<double>(),
@@ -51,7 +53,7 @@ prepare(
         policy.attr("small_batch_tax").cast<double>(),
         policy.attr("large_batch_tax").cast<double>(),
         policy.attr("gap_share").cast<double>(),
-        policy.attr("max_draft_length").cast<Count>(),
+        std::min(policy.attr("max_draft_length").cast<Count>(), generated ? generated - 1 : 0),
         policy.attr("moe_scale").cast<double>(),
         policy.attr("dense_scale").cast<double>(),
         policy.attr("min_gain").cast<double>()
@@ -66,6 +68,8 @@ prepare(
             d["expected_accept_tokens"].cast<double>(),
             d["is_block_diffusion_draft"].cast<bool>()
         };
+        if (report.contains("window_outputs"))
+            draft->window_outputs = report["window_outputs"].cast<std::map<Count, double>>();
     }
     return {
         weights,
@@ -73,7 +77,7 @@ prepare(
         rules,
         batch,
         report["prompt_len"].cast<Count>(),
-        report["gen_len"].cast<Count>() > 0,
+        generated > 0,
         external_draft,
         report["fits_vram_cleanly"].cast<bool>(),
         report["TTFT_floor_s"].cast<double>(),

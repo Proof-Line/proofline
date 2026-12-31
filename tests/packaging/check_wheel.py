@@ -113,6 +113,37 @@ def main() -> None:
         assert page["markdown"] == (
             installed / "skills/proofline" / compile_topic
         ).read_text(encoding="utf-8")
+        # The two discovery paths must also work without Torch or a solver:
+        # the packaged native policy and the exact Python transaction checker.
+        tensor_specs = {
+            s: {"shape": [512 if s == "A" else 384, 384], "const": False}
+            for s in "ABCD"
+        }
+        branches = proofline.discover_egraph_from_expr(
+            "A @ (B @ C) + Softmax(A @ (B @ D))",
+            tensor_specs,
+            "h100",
+            dtype="bf16",
+            verify_numeric=False,
+        )
+        assert branches["egraph_stats"]["selection_source"] == "joint"
+        assert branches["discovered"]["kernels"] == 5
+        direct = {
+            "write": {"op": "emit", "value": "ok", "next": "end"},
+            "end": {"op": "halt"},
+        }
+        retry = {
+            "stage": {"op": "propose", "value": "wrong", "next": "undo"},
+            "undo": {"op": "rollback", "next": "write"},
+        }
+        request = {
+            "candidate": {"entry": "stage", "blocks": retry | direct},
+            "reference": {"entry": "write", "blocks": direct},
+            "horizon": 1,
+        }
+        checked = run_cli(work, "discover", "protocol", json.dumps(request))
+        assert checked == proofline.verify_protocol(**request)
+        assert checked["equivalent"] and checked["candidate"]["peak_pending"] == 1
         # A wheel-only host can compile author syntax with no framework
         # installation. Check the same path a user runs out of tree.
         layer: Path = work / "layer.py"
@@ -298,7 +329,9 @@ def main() -> None:
             work, "forge", "microkernel", "stick_breaking", "--constraints", "env.json"
         )
         assert mk_cli["constraint_revision"] == environment["revision"]
-        assert mk_cli["sfu_offload"]["certified"] is True
+        assert mk_cli["sfu_offload"]["certified"] is False
+        assert mk_cli["sfu_offload_status"] == "grid_validated"
+        assert mk_cli["sfu_offload"]["validation_scope"] == "cpu_fp32_grid"
         sample_cu: Path = work / "sample.cu"
         sample_cu.write_text(
             "__global__ void k() { float z = __fmul_rn(1.0f, 2.0f); (void)z; }\n",

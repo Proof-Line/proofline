@@ -111,6 +111,8 @@ triton_stream_row(
         if (family == KernelFamily::LayerNorm) {
             // Merge translated central moments, not E[x²] - E[x]².
             // Keep the first element as the common origin for backward.
+            // Assign the remaining extent before tl.minimum: the Triton 3.8
+            // interpreter unwraps constexpr(width) - tensor(base) on assignment.
             code += "        anchor = tl.full((), 0.0, tl.float32)\n"
                     "        mean_shifted = tl.full((), 0.0, tl.float32)\n"
                     "        m2 = tl.full((), 0.0, tl.float32)\n"
@@ -122,9 +124,10 @@ triton_stream_row(
                       "            row = tl.where(mask, "
                     + result
                     + " - anchor, 0.0)\n"
-                      "            count = tl.minimum(BLOCK, "
+                      "            remaining = "
                     + width
-                    + " - base).to(tl.float32)\n"
+                    + " - base\n"
+                      "            count = tl.minimum(BLOCK, remaining).to(tl.float32)\n"
                       "            local_mean = tl.sum(row, axis=0) / count\n"
                       "            centered = tl.where(mask, row - local_mean, 0.0)\n"
                       "            delta = local_mean - mean_shifted\n"

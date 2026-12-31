@@ -62,12 +62,6 @@ _VALID_DTYPE_KEYS: frozenset[str] = frozenset(
 )
 
 
-def _next_pow2(n: int) -> int:
-    if n <= 1:
-        return 1
-    return 1 << (n - 1).bit_length()
-
-
 def _prod(dims: Sequence[int]) -> int:
     out = 1
     for d in dims:

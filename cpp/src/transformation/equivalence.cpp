@@ -74,8 +74,10 @@ EGraph::intern(Term term, const Shape& shape, bool constant) {
         return id;
     }
     const Id id = classes_.size();
-    if (id >= limit_)
+    if (id >= limit_) {
+        progress_.node_limit_hit = true;
         return missing;
+    }
     lookup_.emplace(term, id);
     classes_.push_back({id, shape, constant, {std::move(term)}});
     return id;
@@ -129,7 +131,7 @@ EGraph::rebuild() {
 
 Statistics
 EGraph::stats() const {
-    Statistics counts;
+    Statistics counts = progress_;
     for (const EquivalenceClass& group : classes_) {
         counts.classes += !group.nodes.empty();
         counts.nodes += group.nodes.size();
@@ -212,7 +214,9 @@ EGraph::lift_scales(bool transpose, bool precompute) {
 std::size_t
 EGraph::saturate(const RewritePolicy& policy, bool precompute_constants) {
     std::size_t applications = 0;
+    progress_ = {};
     for (std::size_t iteration = 0; iteration < policy.iterations; ++iteration) {
+        ++progress_.rounds;
         const std::size_t n = size();
         if (iteration == 0 && policy.rules.contains("absorb_scale"))
             lift_scales(policy.rules.contains("transpose_matmul"), precompute_constants);
@@ -242,8 +246,10 @@ EGraph::saturate(const RewritePolicy& policy, bool precompute_constants) {
         // out in the aggregate statistics.
         if (merged)
             rebuild();
-        else if (size() == n)
+        else if (size() == n) {
+            progress_.fixed_point = !progress_.node_limit_hit;
             break;
+        }
     }
     return applications;
 }

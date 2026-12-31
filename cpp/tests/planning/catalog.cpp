@@ -25,8 +25,8 @@ main() {
     // generated catalogs through real native inference, including KV capacity.
     assert(analysis.meets_slo());
     assert(analysis.max_batch == 111);
-    assert(std::abs(analysis.objective.tokens_per_second - 5475.5) <= 0.05);
-    assert(std::abs(analysis.objective.usd_per_million - 0.142) <= 0.00005);
+    assert(std::abs(analysis.objective.tokens_per_second - 2378.0) <= 0.05);
+    assert(std::abs(analysis.objective.usd_per_million - 0.3271) <= 0.00005);
     assert(analysis.objective.tokens_per_second == result.primary.objective.tokens_per_second);
     assert(run.launch.batch == analysis.colocated->latency.batch);
     namespace r = proofline::resources;
@@ -62,7 +62,7 @@ main() {
     const auto local = d::target_offer(alternative, custom, 1, 0, 0);
     assert(local.precision.weight_bytes == .75 && local.machine.tensor_rate == 1e12);
     assert(result.sweep.size() == d::builtin_sweep().size());
-    assert(result.economics.size() == 2 && result.economics[0].offer == 1);
+    assert(result.economics.size() == 2 && result.economics[0].offer == 0);
     const auto& hardware = proofline::resources::builtin_target("h100");
     const auto discount = d::fit(hardware, model, 1, "w4a16", h100.hourly_usd / 2);
     assert(

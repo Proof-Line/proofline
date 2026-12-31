@@ -30,6 +30,25 @@ intermediate with fast memory, not the occupancy of a specific proposed tile.
 For indirect accesses the shape represents the accessed slice rather than the
 extent of a backing allocation. The CPU evaluator is optional.
 
+## Normalized exponential sums
+
+For `sum_j(exp(x)*C[j,d])/sum_j(exp(x))`, the final ratio uses the two
+shifted accumulators directly. A sum of exponential branches (for example
+`exp(x)+exp(0-x)`) can first be distributed over the reduction. If the
+numerator and unweighted denominator have matching branch peaks, each
+accumulator is rescaled by `exp(m_branch - max_branch_peak)` before adding.
+The CPU fold and generated kernel consume the same epilogue IR. No raw
+`exp(m_branch)` needs to be reconstructed for those ratios. This assumes
+finite scores and a positive denominator; it does not address overflowing
+score products, weights or accumulators, or give a general error bound.
+Unnormalized sums may legitimately exceed FP32 range.
+
+`z3_proof.proved` refers to the real family merge identities, not arbitrary
+epilogues, generated code or rounding. `merge_rescaling_nonpositive` concerns
+the **exponent arguments** in the merge only. `overflow_safe` is null because
+there is no end-to-end floating-point proof. CPU parity is a finite sample;
+the primitive `fp_stability` estimate excludes the epilogue.
+
 ## Configure a new boundary
 
 The shipped [policy](../proofline/config/data/monoids.json) compares full

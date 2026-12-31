@@ -273,12 +273,18 @@ TensorStudy::points(const Offer& offer, std::span<const Count> batches) const {
     std::vector<inference::BatchPoint> result;
     result.reserve(batches.size());
     for (const Count batch : batches) {
+        const double prefill = latency_ms(offer, prompt_demand(batch));
         if (scenario_.generated) {
-            result.push_back(
-                generation_point(replica, batch, scenario_.generated, ttft, decode_ms(offer, batch))
-            );
+            result.push_back(generation_point(
+                replica,
+                batch,
+                scenario_.generated,
+                ttft,
+                decode_ms(offer, batch),
+                prefill
+            ));
         } else {
-            result.push_back({batch, latency_ms(offer, prompt_demand(batch)), 0., 0., 0.});
+            result.push_back({batch, prefill, 0., 0., 0., prefill});
         }
     }
     return result;

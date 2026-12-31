@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from proofline._utils import dict_or_empty as _d
+from proofline._utils import list_or_empty as _l
 from proofline._utils import opt_finite_nonneg as _opt_finite_nonneg
 from proofline.compiler.plans.certification import (
     evaluate_megakernel_certification,
@@ -104,12 +106,6 @@ def _revalidate_plan_paired_benchmark(plan_d: dict[str, Any]) -> dict[str, Any] 
 
 def format_optimization_plan(plan: dict[str, Any]) -> str:
     """Format an `optimize_module` report into a crisp, layered human-readable CLI plan."""
-
-    def _d(v: Any) -> dict[str, Any]:
-        return v if isinstance(v, dict) else {}
-
-    def _l(v: Any) -> list[Any]:
-        return v if isinstance(v, list) else (list(v) if isinstance(v, tuple) else [])
 
     plan_d = _d(plan)
     lines: list[str] = []

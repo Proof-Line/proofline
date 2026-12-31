@@ -14,8 +14,6 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from proofline.commands.optimization import (
     _baseline_spec_source_sha256 as _baseline_spec_source_sha256,
-)
-from proofline.commands.optimization import (
     evaluate_trial,
     prepare_baseline,
 )

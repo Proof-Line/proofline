@@ -32,6 +32,7 @@ from proofline.hardware.profiles import (
     apple_architecture,
     apple_topology,
     encode_memory_tiers,
+    sanitize_profile,
 )
 
 # Suppress PyTorch's C++/Python initialization warning when optional `numpy` is absent
@@ -1375,15 +1376,6 @@ def _run_measurement(
 ) -> tuple[dict[str, Any], str]:
     """Publish a single probe and return the exact JSON used for its evidence ID."""
 
-    def _sanitize_json_val(v: Any) -> Any:
-        if isinstance(v, float) and not math.isfinite(v):
-            return None
-        if isinstance(v, dict):
-            return {k: _sanitize_json_val(val) for k, val in v.items()}
-        if isinstance(v, list):
-            return [_sanitize_json_val(val) for val in v]
-        return v
-
     r = measure(device, n, extended=extended, include_hierarchy=include_hierarchy)
     for req_k in ("F", "BW", "t", "tau_eager", "tau_graph"):
         rv = r.get(req_k)
@@ -1391,7 +1383,7 @@ def _run_measurement(
             raise ValueError(
                 f"measured hardware parameter {req_k!r} must be finite, got {rv!r}"
             )
-    profile: dict[str, Any] = _sanitize_json_val(r)
+    profile: dict[str, Any] = sanitize_profile(r)
     text: str = json.dumps(profile, indent=2, allow_nan=False) + "\n"
     if out:
         from proofline.host.documents import write_report

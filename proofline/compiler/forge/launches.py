@@ -20,6 +20,7 @@ from proofline.compiler.forge.policy import (
     Host,
     LaunchPolicy,
 )
+from proofline.compiler.lowering.expressions import _emit_cuda_graph_runner
 from proofline.config import (
     current_config,
     effective_settings,
@@ -230,39 +231,7 @@ def _emit_cuda_graph_wrapper(fn_name: str, static_shapes: bool) -> str:
         if not static_shapes
         else "# Static shapes confirmed: zero host dispatch overhead after initial capture."
     )
-    return (
-        f"{bucket_note}\n"
-        f"class {fn_name}GraphRunner:\n"
-        '    """Low-overhead CUDA Graph launcher with static I/O slots & shape-bucket cache."""\n'
-        "    def __init__(self, fn, warmup: int = 3):\n"
-        "        self.fn = fn\n"
-        "        self.warmup = warmup\n"
-        "        self._graphs = {}\n\n"
-        "    def __call__(self, *inputs):\n"
-        "        import torch\n"
-        "        if not inputs or not all(torch.is_tensor(t) and t.is_cuda for t in inputs):\n"
-        "            return self.fn(*inputs)\n"
-        "        key = tuple((tuple(t.shape), t.dtype, t.device) for t in inputs)\n"
-        "        entry = self._graphs.get(key)\n"
-        "        if entry is None:\n"
-        "            static_in = tuple(t.clone() for t in inputs)\n"
-        "            s = torch.cuda.Stream()\n"
-        "            s.wait_stream(torch.cuda.current_stream())\n"
-        "            with torch.cuda.stream(s):\n"
-        "                for _ in range(self.warmup):\n"
-        "                    static_out = self.fn(*static_in)\n"
-        "            torch.cuda.current_stream().wait_stream(s)\n"
-        "            g = torch.cuda.CUDAGraph()\n"
-        "            with torch.cuda.graph(g):\n"
-        "                static_out = self.fn(*static_in)\n"
-        "            entry = (g, static_in, static_out)\n"
-        "            self._graphs[key] = entry\n"
-        "        g, static_in, static_out = entry\n"
-        "        for dst, src in zip(static_in, inputs):\n"
-        "            dst.copy_(src)\n"
-        "        g.replay()\n"
-        "        return static_out\n"
-    )
+    return bucket_note + "\n" + _emit_cuda_graph_runner(fn_name + "GraphRunner")
 
 
 def _emit_pdl_cuda_snippet() -> str:

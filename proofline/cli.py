@@ -8,15 +8,11 @@ import sys
 from proofline.commands.models import (
     _parse_parallel_strategy as _parse_parallel_strategy,
 )
-from proofline.commands.summaries import _fmt_strategy as _fmt_strategy
 from proofline.commands.summaries import (
+    _fmt_strategy as _fmt_strategy,
     _print_distributed_summary as _print_distributed_summary,
-)
-from proofline.commands.summaries import _print_llm_summary as _print_llm_summary
-from proofline.commands.summaries import (
+    _print_llm_summary as _print_llm_summary,
     _print_pack_jobs_summary as _print_pack_jobs_summary,
-)
-from proofline.commands.summaries import (
     _print_train_saturation_summary as _print_train_saturation_summary,
 )
 from proofline.fleet.batch import infer_leading_batch as _infer_leading_batch  # noqa: F401 - legacy API

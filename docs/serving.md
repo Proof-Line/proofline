@@ -30,8 +30,8 @@ proofline fit --from ir build/fit-ir/model.json --constraints build/fit-ir/h100.
 For the packaged H100 profile, 3.739 GiB of weights and 576 MiB of KV
 per sequence admit a batch of 111. Under the 10 ms token deadline the
 selected colocated batch is **50**, with TTFT 123.05 ms, TPOT 9.879 ms,
-5,061.2 modeled output tokens/s and $0.1537 per million output tokens.
-At 50 ms the same inputs select batch 111 and 5,475.5 output tokens/s.
+2,310.3 modeled output tokens/s and $0.3367 per million output tokens.
+At 50 ms the same inputs select batch 111 and 2,378.0 output tokens/s.
 Inspect `colocated_best` as well as `batch_sweep`: refinement can select
 an intermediate batch absent from the coarse geometric grid.
 
@@ -252,7 +252,7 @@ int main() {
 The [native example](../cpp/tests/planning/catalog.cpp) and
 [Python counterpart](../tests/serving/test_deployment.py) use 4,096 prompt and
 512 output tokens. With the bundled H100 profile, both choose batch 111,
-5,475.5 modeled output tokens/s and $0.142 per million output tokens. These
+2,378.0 modeled output tokens/s and $0.3271 per million output tokens. These
 are cost-model results. Results for different operating assumptions should
 carry their corresponding profile and scenario.
 
@@ -349,11 +349,81 @@ explicit function arguments and CLI flags override their respective request
 defaults. Both use the selected serving policy. A nested `use_config` creates a
 separate snapshot, including the cache of lowered machine and precision inputs.
 
+## Interpreting speculative windows
+
+For conditional prefix acceptance `alpha`, one round produces a base token
+plus accepted drafts, with mean `1 + alpha + ... + alpha**gamma`. The
+stationary model divides `V + gamma*(D+c)` by this mean. Strict improvement
+is possible iff `alpha*V > D+c` without a window limit. This says nothing
+about a particular implementation preserving the target distribution.
+For a separate finite check of candidate control flow and output probabilities,
+see [probabilistic protocols](protocols.md).
+
+The rational `speculative_decoding_exact_bounds` defaults to an uncapped
+search; the native floating evaluator defaults to 64. `search_truncated`
+means one more draft would **strictly** help, not merely that the selected
+window equals the limit. At `(alpha,V,D,c)=(0.99,10,0.1,0)` the uncapped
+answer is 113; a 64-token cap returns 64 with truncation.
+
+`prove_llm_trajectory_z3(..., spec_alpha=..., spec_draft_ratio=...)` marks
+`proven` for the **base latency model only**. Optional speculation uses the
+mean base decode floor (picoseconds), linear draft cost and constant verify
+cost. `steady_state_gamma` respects `spec_max_gamma` (default 32).
+`optimal_gamma` also requires a whole first round to fit in `gen_len`;
+it minimizes the stationary ratio on that restricted domain, not the cost
+of a finite request. Shrink the window again as the remaining length falls.
+Neither protocol correctness, speedup nor the separate KV estimate is
+certified by the trajectory proof.
+
+### GGUF acceptance inputs
+
+For `analyze_gguf_generation` and `advise_gguf_graph`, set `spec_tokens=K`
+and optionally pass, for example:
+
+```python
+acceptance = {"spec_tokens": 4, "metric": "conditional_step_acceptance", "value": 0.6}
+```
+
+This yields **2.3056** output tokens per full cycle. The policy
+`spec_accept_ratio=0.6` instead means the fraction of drafted tokens accepted
+(`accepted_over_drafted`), yielding **3.4**. Other metrics are
+`accepted_draft_tokens_per_cycle` (0…K), `emitted_tokens_per_cycle` (1…K+1),
+or `accepted_drafts_per_round` (nonempty list of integers, 0…K). The optional
+`window` labels the sample. The legacy scalars `expected_accept_tokens` and
+`mean_accept_len` both mean **total output**, including the base token.
+Specify one representation only. Neither a scalar nor a supplied ledger
+proves its own origin; inspect `speculative.acceptance.source`. Likewise,
+`measured_cycle_ms` is an unverified caller assertion, not a paired report.
+
+The advisor fits a constant conditional probability to this one window's
+mean and extrapolates it to missing K. To replace extrapolations, pass
+`acceptance_by_window=[{"spec_tokens": 2, "metric": "accepted_drafts_per_round", "value": [2, 2, 1]}]`
+to the advisor. Use distinct additional windows within the sweep. Each
+`window_model.k_sweep` row reports its input or `extrapolated=true`. K=0
+is the ordinary decoding fallback, not a fit. Different
+prefix survival distributions can give the same mean; this extrapolation is
+a modeling assumption. Verify the actual output distribution and measure
+each proposed window. Estimates are for full cycles, not the final short
+tail of a request.
+
 ## Prompt-only requests
 
 ```bash
 proofline fit llama3-8b --gpu 4xh100 --gen-len 0 --compare-gpus h100,4xh100
 ```
+
+For generation, colocated `output_tok_per_s` is an **analytical full-request
+rate**, not a measurement or a pure-decode rate. With batch B per replica,
+R replicas and G decode steps, the serialized model charges
+`batch_service_ms = batch_prefill_ms + G × pure_decode_TPOT_ms` and returns
+`1000 × R × B × G / batch_service_ms`. Prefill covers all B prompts, including
+collectives and the effect of cached prefixes, even without chunking and at
+B=1. Machine-readable generation rates retain unrounded values. Prices use
+the same underlying rates. TTFT is an isolated prompt estimate (the probe
+batch for a constrained tensor program); TPOT includes a heuristic chunk
+interference term for the SLO. Neither estimates queueing or guarantees that
+all requests will experience these latencies under saturation. Splitting
+phases instead limits request rate by the slower pool.
 
 With zero generated tokens the work ends at prefill. The native sweep evaluates
 each entire input batch and charges its collective latency. The TTFT budget

@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
@@ -30,11 +31,14 @@ import torch._functorch.config as partition
 from torch import Tensor, nn
 from torch.utils.checkpoint import checkpoint
 
+import proofline._native
+from proofline._utils import atomic_write_json
 from proofline.source import SourceSession, compile_files
 
 from . import programs, run
 from . import rematerialize as train
 from . import train_programs as feedback
+from . import training_evidence as evidence
 from .compare_metrics import Counts, counters, delta, gpu_phase, ratio
 
 Record = dict[str, Any]
@@ -192,9 +196,9 @@ def _isolated(args: argparse.Namespace) -> None:
     # their staging area; the checked deployment tree stays read-only.
     staging: Path = Path(os.environ["TORCHINDUCTOR_CACHE_DIR"]).parent
     w: train.Workload = train._workload(key, staging, args)
-    assert case["identity"] == _identity(w)
     project: Path = Path(source["project"])
-    assert source["tree"] == programs._tree(project)
+    if case["identity"] != _identity(w) or source["tree"] != programs._tree(project):
+        raise RuntimeError(f"{key}/{label}: training inputs, weights or sources changed")
     model: nn.Module = w.instantiate(project)
     before: Counts = counters()
     with partition.patch(activation_memory_budget=route.fraction):
@@ -226,7 +230,8 @@ def _isolated(args: argparse.Namespace) -> None:
             "source": route.source,
             "fraction": route.fraction if route.compile else None,
         }
-    programs._write(folder / f"{label}.json", metrics)
+    metrics.update(case_id=case["case_id"], route=label)
+    atomic_write_json(folder / f"{label}.json", metrics)
 
 
 def _environment(cache: Path) -> dict[str, str]:
@@ -417,16 +422,17 @@ def _case(key: str, folder: Path, args: argparse.Namespace, cache: Path) -> Reco
         "input_shape": list(w.x.shape),
         "regional_budget_bytes": BUDGETS[key],
     }
+    case["case_id"] = evidence.case_id(args.run_id, key, case)
     manifest: Path = folder / "published.json"
-    resume: bool = args.resume and manifest.is_file()
+    resume = args.resume and manifest.is_file()
     if resume:
-        prior: Record = programs._read(manifest)
-        if prior["identity"] != case["identity"] or any(
-            source["tree"] != prior["sources"][name]["tree"]
-            for name, source in sources.items()
+        prior = programs._read(manifest)
+        if (
+            prior.get("case_id") != case["case_id"]
+            or evidence.case_id(args.run_id, key, prior) != case["case_id"]
         ):
-            raise RuntimeError(f"{folder}: training inputs, weights or sources changed")
-    programs._write(manifest, case)
+            raise RuntimeError(f"{folder}: run, training inputs, weights or sources changed")
+    atomic_write_json(manifest, case)
     print(f"{key}: {aliases}", flush=True)
     arms: Record = case["arms"]
 
@@ -434,15 +440,15 @@ def _case(key: str, folder: Path, args: argparse.Namespace, cache: Path) -> Reco
         sample: Path = folder / f"{label}.json"
         if args.cpu:
             return {}
-        elif resume and sample.is_file():
-            return programs._read(sample)
-        else:
-            return _observe(key, label, cache / label, args)
+        row = programs._read(sample) if resume and sample.is_file() else _observe(key, label, cache / label, args)
+        return evidence.check_attachment(row, case, label)
 
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         arms.update(zip(seen.values(), pool.map(observe, seen.values()), strict=True))
     if not args.cpu and not resume:
-        programs._write(folder / "wrappers.json", _wrapper_evidence(cache))
+        wrappers = folder / "wrappers.json"
+        atomic_write_json(wrappers, _wrapper_evidence(cache))
+        case["wrappers_sha256"] = run._digest(wrappers)
     models: dict[str, nn.Module] = {}
     for label, row in arms.items():
         with nullcontext() if args.cpu else gpu_phase(timing=False):
@@ -568,22 +574,23 @@ def _direction(w: train.Workload, project: Path, label: str, seed: int) -> Recor
     }
 
 
-def _derivatives(args: argparse.Namespace) -> None:
+def _derivatives(args: argparse.Namespace, report: Record) -> None:
     folder: Path = args.output / "stories"
     case: Record = programs._read(folder / "published.json")
     path: Path = folder / "derivatives.json"
     data: Record = programs._read(path) if args.resume and path.is_file() else {}
-    pending: list[str] = [
-        name
-        for name in args.derivatives
-        if data.get(name, {}).get("seed") != args.seed + 100_000
-    ]
+    evidence.validate_probes(report, case, data)
+    for source in case["sources"].values():
+        if programs._tree(Path(source["project"])) != source["tree"]:
+            raise ValueError("Published Stories project changed")
+    pending = [name for name in args.derivatives if name not in data]
     if not pending:
         return
     with _cache_scope():
         with gpu_phase(timing=False):
             w: train.Workload = train._workload("stories", folder, args)
-            assert case["identity"] == _identity(w)
+            if case["identity"] != _identity(w):
+                raise ValueError("Stories probe inputs or weights changed")
             with torch.no_grad():
                 w.x.copy_(w.x.roll(1, 0))
                 w.target.copy_(w.target.roll(1, 0))
@@ -596,8 +603,9 @@ def _derivatives(args: argparse.Namespace) -> None:
             ):
                 torch.compiler.reset()
                 data[label] = _direction(w, project, label, args.seed + 100_000)
+                data[label].update(case_id=case["case_id"], route=label)
             print(label, data[label], flush=True)
-            programs._write(path, data)
+            atomic_write_json(path, data)
 
 
 def _wrapper_evidence(cache: Path) -> Record:
@@ -687,7 +695,8 @@ def _summary(report: Record, out: Path) -> None:
                     "",
                     f"At {cap} MiB, fastest observed route at the default partition budget: **{choices['fastest']}**. Fitting routes at that setting: {', '.join(choices['feasible'])}.",
                 ]
-            if (out / key / "wrappers.json").is_file():
+            wrappers = out / key / "wrappers.json"
+            if wrappers.is_file() and case.get("wrappers_sha256") == run._digest(wrappers):
                 lines += [
                     "",
                     f"[Inductor wrapper digests, matrix multiplication sites and seed generation]({key}/wrappers.json).",
@@ -719,7 +728,16 @@ def _summary(report: Record, out: Path) -> None:
                 f"| {metrics['gradient']['count']} | {metrics['gradient']['relative_l2']:.3g} | {metrics['updated']['max_abs']:.3g} |"
             )
     probe_file: Path = out / "stories/derivatives.json"
+    probes: Record = {}
     if "stories" in report["cases"] and probe_file.is_file():
+        try:
+            data = programs._read(probe_file)
+            published = programs._read(probe_file.with_name("published.json"))
+            evidence.validate_probes(report, published, data)
+            probes = data
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            lines += ["", "Derivative attachment omitted: missing or mismatched provenance."]
+    if probes:
         lines += [
             "",
             "## Stories · are these gradients for the same dropout draw?",
@@ -733,7 +751,7 @@ def _summary(report: Record, out: Path) -> None:
             "| Route | Private generators | Repeat logit error · public / full reset | Backward | Difference | Relative error |",
             "|---|---:|---:|---:|---:|---:|",
         ]
-        for label, probe in programs._read(probe_file).items():
+        for label, probe in probes.items():
             point: Record = next(p for p in probe["points"] if p["eps"] == 0.001)
             lines.append(
                 f"| {label} | {probe['private_generators']} | {probe['public_reset_max_abs']:.3g} / {probe['full_reset_max_abs']:.3g} "
@@ -787,10 +805,8 @@ def main() -> None:
         return
     out.mkdir(exist_ok=True, parents=True)
     SCRATCH.mkdir(exist_ok=True, parents=True)
-    if args.derivatives:
-        _derivatives(args)
-        _summary(programs._read(path), out)
-        return
+    if args.derivatives and (args.cpu or not path.is_file()):
+        parser.error("--derivatives requires an existing GPU training run")
     with nullcontext() if args.cpu else gpu_phase(timing=False):
         env: Record = (
             {"gpu": "CPU", "torch": str(torch.__version__)}
@@ -802,11 +818,15 @@ def main() -> None:
         compiler_threads=os.getenv("TORCHINDUCTOR_COMPILE_THREADS"),
         workers=args.workers,
         benchmark_sha256=run._digest(Path(__file__)),
+        helper_sha256=run._digest(Path(evidence.__file__)),
+        proofline_native_sha256=run._digest(Path(proofline._native.__file__)),
+        python=sys.version,
+        threads=torch.get_num_threads(),
     )
     report: Record = {
         "environment": env,
         "version": subprocess.check_output(
-            ["git", "rev-parse", "HEAD"], text=True
+            ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, text=True
         ).strip(),
         "command": shlex.join(
             [
@@ -821,32 +841,35 @@ def main() -> None:
         "rounds": args.rounds,
         "cases": {},
     }
-    if args.resume and path.is_file():
+    if (args.resume or args.derivatives) and path.is_file():
         prior: Record = programs._read(path)
-        if any(prior[k] != report[k] for k in ("seed", "rounds", "cpu")) or any(
-            prior["environment"].get(k) != env.get(k)
-            for k in (
-                "torch",
-                "gpu",
-                "driver",
-                "proofline_native_sha256",
-                "compiler_threads",
-            )
-        ):
-            parser.error("Use a new --output for a different workload or environment")
-        report["cases"] = prior["cases"]
-    programs._write(path, report)
+        try:
+            evidence.validate_resume(prior, report)
+            if args.derivatives:
+                _derivatives(args, prior)
+                _summary(prior, out)
+                return
+        except (ValueError, FileNotFoundError) as exc:
+            parser.error(str(exc))
+        prior.setdefault("resume_commands", []).append(report["command"])
+        report = prior  # Keep the original observation environment and start time.
+    else:
+        args.resume = False  # Orphaned manifests never authorize reuse.
+        report["nonce"] = uuid.uuid4().hex
+        report["run_id"] = evidence.run_id(report)
+    args.run_id = report["run_id"]
+    atomic_write_json(path, report)
     for key in args.models:
         if key in report["cases"]:
             continue
         with _cache_scope() as cache:
             case: Record = _case(key, out / key, args, cache)
             report["cases"][key] = case
-            programs._write(path, report)
+            atomic_write_json(path, report)
             _summary(report, out)
     with _cache_scope(), nullcontext() if args.cpu else gpu_phase(timing=False):
         report["dropout"] = _dropout(args)
-        programs._write(path, report)
+        atomic_write_json(path, report)
         _summary(report, out)
     print(out / "summary.md")
 

@@ -5,7 +5,8 @@ PyTorch graphs to a shared set of cost and stability policies. The numerical
 engine consumes dimensions, hardware rates and compiled arithmetic. Neither GPU
 names nor a list of supported networks appears in the contraction kernel.
 Related systems: [precision planning](precision.md), [indexed reductions and
-checkpoint selection](monoids.md), [configuration precedence](configuration.md).
+checkpoint selection](monoids.md), [finite rollback protocols](protocols.md),
+[configuration precedence](configuration.md).
 
 ## Native transformation boundary (2026-12-22)
 
@@ -22,15 +23,57 @@ the host evaluates the same DAG that was priced.
 
 The [extractor](../cpp/src/transformation/equality.cpp) compares stable
 choices by the wall time returned by the [kernel launch
-planner](../cpp/include/proofline/kernels/dispatch.hpp), then work. It retains
-a best local DAG per class, a heuristic for shared expressions rather than
-a global minimum proof (see also [e-boost](https://arxiv.org/abs/2508.13020)).
-When every feasible expression exceeds the numerical budget the result
-preserves the original expression and its failing stability verdict. The
-editable Python `TensorEGraph` remains compatible for callers constructing
-individual equivalence classes. Normal discovery submits one request and
-releases the GIL for search; the renderer formats class counts, reasons and
-expression text.
+planner](../cpp/include/proofline/kernels/dispatch.hpp), then work (ties
+within 1e-9 µs and 1e-6 FLOP respectively). It first computes local DAGs per
+class. Then it searches **joint** assignments from the root, favoring choices
+that expose shared work. Each reachable class chooses exactly one node;
+cycles and unstable nodes are excluded. The worst reachable per-operation
+estimate is reported, not a cumulative forward-error guarantee. The
+incumbent survives an interrupted search; a stable original also guards
+against a cost regression. If no stable result is found, the input and its
+failing verdict remain visible. The legacy editable Python `TensorEGraph`
+is not used for extraction.
+
+For example (H100 BF16 **model**, not hardware timing):
+
+```python
+from proofline import discover_egraph_from_expr
+
+r = discover_egraph_from_expr(
+    "A @ (B @ C) + Softmax(A @ (B @ D))",
+    {s: {"shape": [512 if s == "A" else 384, 384], "const": False} for s in "ABCD"},
+    "h100", dtype="bf16",
+)
+print(r["baseline"]["wall_us"], r["discovered"]["wall_us"])  # 8.011, 6.755
+print(r["egraph_stats"]["joint_search"])
+```
+
+Each branch prefers right association alone, but sharing `A @ B` eliminates
+one kernel. Here the native search prices nine complete assignments.
+The [test oracle](../cpp/tests/transformation/joint_cases.hpp) independently
+builds the full small product and reprices reconstructed input programs.
+
+`egraph_stats` distinguishes two budgets:
+
+- `max_iterations` and the applicable node limit bound generation.
+  `node_limit_hit` means a new term was refused, not just that capacity
+  was reached. `saturation_fixed_point` means a round observed no change
+  without a refused insertion. This only concerns the configured rules.
+- Under `[catalogs.algebra.egraph]`, `max_joint_trials = 512`,
+  `max_joint_visits = 32768`, and `joint_timeout_ms = 50` bound refinement
+  after local extraction. Zero trials disables it; visits and timeout must
+  be positive. A trial can fail or be interrupted before scoring. Visits
+  count DFS steps, including returning to a parent. Ordering and bookkeeping
+  cost extra; the elapsed-time check is cooperative, not an end-to-end
+  deadline. A timeout can depend on host load.
+- `selection_source` identifies the retained input, local DAG, or joint
+  improvement. `joint_search.complete` is true for `unique` (no alternative)
+  or `exhausted` only. It describes coverage of stable acyclic assignments
+  **in this generated graph**, even if generation stopped early or none
+  passed the stability policy. It does not prove a global optimum over all
+  expressions, numerical equivalence, or performance on a device.
+  `disabled`, `trial_limit`, `visit_limit`, and `deadline` give no such
+  coverage claim. Rejection diagnostics are representative, not a census.
 
 The [scan application](../cpp/include/proofline/transformation/scans.hpp)
 prices serial launch regimes, a Blelloch scan and chunked implementations in

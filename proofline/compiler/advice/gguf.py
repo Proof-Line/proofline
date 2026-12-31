@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import gguf_advice as native
 from proofline._native import routing
+from proofline._utils import strict_float, strict_int
 from proofline.compiler.advice.prescriptions import GraphPrescription
 from proofline.compiler.plans.policy import GGUF, current_policy
 from proofline.config import settings
@@ -16,6 +17,7 @@ from proofline.host.ir import BoundTarget, physical
 from proofline.serving.gguf import (
     GGUFInput,
     GGUFSnapshot,
+    _acceptance,
     packed_draft,
     packed_generation,
     packed_input,
@@ -38,10 +40,13 @@ def advise_gguf_graph(
     draft_gguf_path: GGUFInput | None = None,
     spec_tokens: int = 0,
     mean_accept_len: float | None = None,
+    acceptance: Mapping[str, Any] | None = None,
+    acceptance_by_window: Sequence[Mapping[str, Any]] = (),
     measured_cycle_ms: float | None = None,
 ) -> dict[str, Any]:
     """Inspect every layer/tensor of a `.gguf` model (+ optional speculative draft) and rank
     concrete computation-graph & speculative-dispatch optimizations by `saved_us` per pass/cycle.
+    Legacy `mean_accept_len` counts all emitted tokens, including the base token.
     """
     convention: Mapping[str, Any] = settings("serving")
     # The advisor historically uses the general generation horizon. Bind it
@@ -61,6 +66,7 @@ def advise_gguf_graph(
             draft=packed_draft(draft_gguf_path, gen_len),
             spec_tokens=spec_tokens,
             expected_accept_tokens=mean_accept_len,
+            acceptance=acceptance,
         )
         return advise_packed(
             packed,
@@ -68,7 +74,7 @@ def advise_gguf_graph(
             base_rep,
             batch,
             has_draft=draft_gguf_path is not None,
-            mean_accept_len=mean_accept_len,
+            acceptance_by_window=acceptance_by_window,
             measured_cycle_ms=measured_cycle_ms,
         )
 
@@ -80,7 +86,7 @@ def advise_packed(
     batch: int,
     *,
     has_draft: bool = False,
-    mean_accept_len: float | None = None,
+    acceptance_by_window: Sequence[Mapping[str, Any]] = (),
     measured_cycle_ms: float | None = None,
 ) -> dict[str, Any]:
     """Rank the same packed tensors and generation trajectory as the check."""
@@ -93,8 +99,21 @@ def advise_packed(
     gen_len = int(base_rep["gen_len"])
     spec_tokens = int(base_rep["speculative"]["spec_tokens"]) if base_rep["speculative"] else 0
 
+    if measured_cycle_ms is not None:
+        measured_cycle_ms = strict_float(measured_cycle_ms, "measured_cycle_ms", exclusive_min=0.0)
+    extra: dict[int, dict[str, Any]] = {}
+    if not isinstance(acceptance_by_window, (list, tuple)):
+        raise ValueError("acceptance_by_window requires a sequence of acceptance records")
+    for row in acceptance_by_window:
+        if not spec_tokens or not isinstance(row, Mapping):
+            raise ValueError("Supplemental acceptance requires speculation and a record per window")
+        k = strict_int(row.get("spec_tokens"), "spec_tokens", min_val=1, max_val=min(policy.max_draft_length, gen_len - 1))
+        if k == spec_tokens or k in extra:
+            raise ValueError(f"Duplicate acceptance for K={k}")
+        extra[k] = _acceptance(k, 0.0, None, row)
+    outputs = {k: entry["emitted_tokens_per_cycle"] for k, entry in extra.items()}
     study: native.Study = native.Study(
-        base_rep, device, policy, batch, has_draft, measured_cycle_ms
+        {**base_rep, "window_outputs": outputs}, device, policy, batch, has_draft, measured_cycle_ms
     )
     placement: routing.Placement | None = None
     off_rep: dict[str, Any] = {}
@@ -111,6 +130,19 @@ def advise_packed(
         placement = offload.request.place()
         off_rep = offload.report(placement)
     advice: native.Advice = study.advise(packed.tensors, nonlinear, placement)
+    if spec_tokens:
+        extra[spec_tokens] = base_rep["speculative"]["acceptance"]
+    sweep_rows = [
+        {
+            "spec_tokens": trial.tokens,
+            "verify_batch_M": trial.verify_batch,
+            "expected_mean_len": trial.expected,
+            "score_tok_s": trial.throughput,
+            "acceptance": extra.get(trial.tokens),
+            "extrapolated": trial.tokens != 0 and trial.tokens not in extra,
+        }
+        for trial in advice.sweep
+    ]
     prescriptions: list[dict[str, Any]] = []
     m_batch: int = advice.verify_batch
     n_sm: int = max(1, int(device.sm_count))
@@ -182,26 +214,20 @@ def advise_packed(
                 }
             case native.Change.DRAFT_LENGTH:
                 cur_k: int = spec_tokens
-                has_empirical: bool = mean_accept_len is not None
                 alpha_est: float = advice.alpha
                 gain_ratio: float = advice.gain
-                sweep_rows: list[dict[str, Any]] = [
-                    {
-                        "spec_tokens": trial.tokens,
-                        "verify_batch_M": trial.verify_batch,
-                        "expected_mean_len": trial.expected,
-                        "score_tok_s": trial.throughput,
-                    }
-                    for trial in advice.sweep
-                ]
                 category = "speculative_draft_schedule_tuning"
-                target = f"Draft window K={cur_k} -> K={advice.best_tokens} (step alpha={alpha_est:.2f}, empirical={has_empirical})"
+                target = f"Draft window K={cur_k} -> K={advice.best_tokens} (fitted step alpha={alpha_est:.2f})"
                 action = (
-                    f"Tune `--spec-draft-n-max {advice.best_tokens}` (verify batch M={advice.best_batch}) "
-                    f"with confidence gate `--spec-draft-p-min 0.15..0.30` for an estimated {gain_ratio * 100:.1f}% higher token/s."
+                    f"Try K={advice.best_tokens} (verify batch M={advice.best_batch})"
+                    if advice.best_tokens else "Try disabling speculation"
+                ) + (
+                    f": modeled throughput gain {gain_ratio * 100:.1f}% assuming constant "
+                    "conditional acceptance for missing windows. Validate output distribution and time on target."
                 )
                 details = {
-                    "has_empirical_acceptance": has_empirical,
+                    "has_empirical_acceptance": False,
+                    "acceptance": base_rep["speculative"]["acceptance"],
                     "inferred_step_alpha": round(alpha_est, 3),
                     "best_k_in_sweep": advice.best_tokens,
                     "gain_pct": round(gain_ratio * 100.0, 2),
@@ -232,7 +258,7 @@ def advise_packed(
             target=target,
             saved_us=round(item.saved_us, 1),
             share_of_headroom_pct=round(item.share_pct, 1),
-            lossless=True,
+            lossless=item.change != native.Change.DRAFT_LENGTH,
             action=action,
             details=details,
         )
@@ -243,6 +269,17 @@ def advise_packed(
         "device": device.name,
         "roofline_floor_ms": round(advice.floor_ms, 3),
         "reference_current_ms": round(advice.reference_ms, 3),
+        "reference_source": "model_estimate" if measured_cycle_ms is None else "user_supplied_unverified",
+        "speculative": base_rep["speculative"],
+        "window_model": {
+            "source_k": spec_tokens,
+            "inferred_step_alpha": advice.alpha,
+            "extrapolation": "constant_conditional_prefix_acceptance",
+            "k_sweep": sweep_rows,
+            "best_k_in_sweep": advice.best_tokens,
+            "output_unit": "emitted_tokens_including_base",
+            "evidence": "model_only",
+        } if spec_tokens else None,
         "optimizable_headroom_ms": round(advice.headroom_ms, 3),
         "prescriptions": prescriptions,
     }

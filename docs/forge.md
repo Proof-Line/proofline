@@ -35,6 +35,25 @@ rates, `--kernels` for a different launch count, or explicit per-kernel
 model in `semantic_chain` alongside the timing source. `--measured-us`
 remains a separate observation.
 
+## Which polynomial bounds apply?
+
+Only a registered built-in identifier, never a Python callable's display name,
+selects a theorem. `certified_min_degree` is a **lower** bound on the degree
+of one exact polynomial, conditional on the theorem's node enclosures.
+It neither certifies FP32 evaluation nor rules out a piecewise implementation.
+It does not prune rounded programs from the sampled search.
+`certify_min_estrin_degree` separates the static table (`min_degree_lb`)
+from estimates conditional on Decimal samples (`conditional_min_degree_lb`).
+Neither is an upper bound on a candidate's error.
+
+`grid_validated` and `meets_eps` mean that the **sample** maximum met the
+budget. `cert_grid_n` is the actual number of distinct FP32 inputs, including
+endpoint neighbours and retained counterexamples. Inspect `domain`, `worst_x`
+and `max_abs_err`. Even when a helper is emitted, `certified=false`:
+`CERTIFIED_GRID_LINF_FP32` is a legacy label for CPU grid replay only. Check
+the actual domain, backend rounding and end-to-end parity before adopting
+it. Only a separate upper-bound proof could establish an all-input claim.
+
 ## Cross-vendor micro-kernel contracts and source audits
 
 For hand-tuned or agent-authored CUDA, HIP, Metal, and accelerator kernels
@@ -45,22 +64,27 @@ Stick-Breaking Attention, GLA, or Mamba-2 SSD), `forge microkernel` and
 
 ```sh
 proofline forge microkernel stick_breaking \
-  --ir model.json --entry Projection --region 0 --constraints target.json --training
+  --ir model.json --entry Projection --region 0 --constraints target.json --training \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256
 proofline forge microkernel stick_breaking \
   --compare-gpus a100,rtx4090,rtx5090_measured,h100,b200,mi300x,mi355x,apple_m4_pro_measured \
   --dtype bf16 --head-dim 64 --q-len 2048 --phase training
-proofline forge audit-kernel path/to/kernel.cu \
-  --ir model.json --region 0 --constraints target.json --training
+proofline forge scaffold gemm --backend cuda --out kernel.cu \
+  --ir model.json --entry Projection --region 0 --constraints target.json \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256
+proofline forge audit-kernel kernel.cu --family gemm \
+  --ir model.json --entry Projection --region 0 --constraints target.json --training \
+  --input x=B,128:bf16 --input weight=128,64:bf16 --batch-size 256
 ```
 
 In Python, call `engine.forge(model, action="microkernel", family="stick_breaking", region=0)`
-or `engine.forge(model, action="audit_kernel", source="path/to/kernel.cu", region=0)`.
+or `engine.forge(model, action="audit_kernel", source="kernel.cu", region=0)`.
 In MCP, `proofline_forge` accepts `action="microkernel"` and `action="audit_kernel"`
 with the same inline `ir` and `constraints` fields as `scaffold`.
 
 `microkernel` maps each target's Constraint IR to its matrix/fragment
 ownership contract, multi-stage ring-buffer sizing, 4-unit cycle breakdown
-(`mma` / `sfu` / `fma` / `hbm`), and certified 0-SFU Estrin FMA replacements
+(`mma` / `sfu` / `fma` / `hbm`), and grid-tested 0-SFU Estrin FMA candidates
 (`emit_native_approx_expr` for CUDA/HIP/Metal/Triton). `audit-kernel`
 statically flags ISA/wavefront traps (such as `wgmma`/`tcgen05` on `sm120` or
 32-lane masks on AMD CDNA wave64), single-buffered async staging, dense inner

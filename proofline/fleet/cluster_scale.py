@@ -310,6 +310,11 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
             ),
             f"  Economics : {sel.get('output_tok_per_s', 0.0):,.1f} out tok/s | {serving_cost}",
         ]
+        if sel.get("unservable_request_fraction") is not None:
+            lines.append(
+                f"  Resident  : max KV/request={wl['max_request_kv_MiB']:.3f} MiB | "
+                f"unservable={sel['unservable_request_fraction']:.2%} (full context)"
+            )
         if sel.get("reason"):
             lines.append(f"  Capacity  : {sel['reason']}")
         if sel.get("mode") == "pd_disaggregated" and "kv_transfer" in sel:
@@ -331,6 +336,13 @@ def format_cluster_report(report: Mapping[str, Any]) -> str:
         lines = [
             f"[Cluster Evidence Reconciliation] status={report['overall_status']} | dominant_gap={report['dominant_gap_bucket']} | cal_scale={report['suggested_calibration_scale']}",
         ]
+        window = report.get("serving_window")
+        if window:
+            log = report["parsed_evidence"]["serving_log"]
+            lines.append(
+                f"  Serving   : identity={window['identity_status']} | "
+                f"paired={log['n_paired']}/{log['num_requests']} | eligible={window['eligible']}"
+            )
         for chk in report.get("checks", []):
             lines.append(
                 f"  [{chk['status']:10s}] {chk['metric']}: pred={chk.get('predicted')} vs meas={chk.get('measured')} {chk.get('unit', '')}"

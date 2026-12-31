@@ -98,6 +98,14 @@ def opt_finite_nonneg(val: Any) -> float | None:
     return fv
 
 
+def dict_or_empty(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def list_or_empty(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else (list(value) if isinstance(value, tuple) else [])
+
+
 def sanitize_json(obj: Any) -> Any:
     if isinstance(obj, bool) or obj is None or isinstance(obj, (int, str)):
         return obj

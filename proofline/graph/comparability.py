@@ -33,6 +33,10 @@ from enum import Enum
 from fractions import Fraction
 from typing import Any
 
+from proofline._rational import fraction_pair as _frac_pair
+from proofline._rational import from_z3 as _z3_val_to_frac
+from proofline._rational import z3_rational as _z3_q
+
 
 # ============================================================================
 # Exact Rational Helpers
@@ -50,10 +54,6 @@ def to_fraction(x: int | float | str | Fraction) -> Fraction:
     return Fraction(float(x)).limit_denominator(10**12)
 
 
-def _frac_pair(val: Fraction) -> tuple[int, int]:
-    return (val.numerator, val.denominator)
-
-
 def _rdot(u: Sequence[Fraction], v: Sequence[Fraction]) -> Fraction:
     return sum((a * b for a, b in zip(u, v)), Fraction(0))
 
@@ -66,16 +66,6 @@ def _import_z3() -> Any:
             'Exact Z3 Farkas/Pareto certification requires `z3-solver` (`python -m pip install "z3-solver>=4.12"`).'
         ) from exc
     return z3
-
-
-def _z3_q(z3_mod: Any, val: Fraction) -> Any:
-    return z3_mod.Q(val.numerator, val.denominator)
-
-
-def _z3_val_to_frac(v: Any) -> Fraction:
-    if hasattr(v, "as_fraction"):
-        return v.as_fraction()
-    return Fraction(str(v))
 
 
 # ============================================================================
@@ -126,12 +116,12 @@ class BoundTier(Enum):
 
 @dataclass(frozen=True)
 class BoundLadder:
-    """Certified 4-tier monotonic bound ladder (`uncond <= alg_family <= schedule_class <= measured`)."""
+    """Three analytical tiers, optionally checked against an independent observation."""
 
     t_uncond: Fraction
     t_alg: Fraction
     t_sched: Fraction
-    t_meas: Fraction
+    t_meas: Fraction | None = None
     unit: str = "us"
     label: str = ""
 
@@ -139,7 +129,16 @@ class BoundLadder:
         object.__setattr__(self, "t_uncond", to_fraction(self.t_uncond))
         object.__setattr__(self, "t_alg", to_fraction(self.t_alg))
         object.__setattr__(self, "t_sched", to_fraction(self.t_sched))
-        object.__setattr__(self, "t_meas", to_fraction(self.t_meas))
+        if self.t_meas is not None:
+            if isinstance(self.t_meas, bool):
+                raise ValueError("t_meas must be a positive observation")
+            try:
+                measured = to_fraction(self.t_meas)
+            except (OverflowError, ValueError, ZeroDivisionError) as exc:
+                raise ValueError("t_meas must be finite") from exc
+            if measured <= 0:
+                raise ValueError("t_meas must be positive")
+            object.__setattr__(self, "t_meas", measured)
         if self.t_uncond <= 0:
             raise ValueError(f"t_uncond must be > 0, got {self.t_uncond}")
 
@@ -150,6 +149,8 @@ class BoundLadder:
             errs.append(f"monotonicity_violation: uncond({self.t_uncond}) > alg_family({self.t_alg})")
         if self.t_alg > self.t_sched:
             errs.append(f"monotonicity_violation: alg_family({self.t_alg}) > schedule_class({self.t_sched})")
+        if self.t_meas is None:
+            return errs
         if self.t_sched > self.t_meas:
             errs.append(f"soundness_falsified: schedule_class({self.t_sched}) > measured({self.t_meas})")
         if self.t_alg > self.t_meas:
@@ -159,8 +160,15 @@ class BoundLadder:
         return errs
 
     @property
-    def is_sound(self) -> bool:
-        return len(self.falsification_violations()) == 0
+    def is_sound(self) -> bool | None:
+        if self.falsification_violations():
+            return False
+        return True if self.t_meas is not None else None
+
+    def _observation(self) -> Fraction:
+        if self.t_meas is None:
+            raise ValueError("An independent measurement is required for this operation")
+        return self.t_meas
 
     def at_tier(self, tier: BoundTier | str) -> Fraction:
         t = BoundTier.parse(tier)
@@ -170,50 +178,59 @@ class BoundLadder:
             return self.t_alg
         if t is BoundTier.SCHEDULE_CLASS:
             return self.t_sched
-        return self.t_meas
+        return self._observation()
 
     def efficiency(self, tier: BoundTier | str = BoundTier.SCHEDULE_CLASS) -> Fraction:
         """Exact efficiency ratio `eta = T*(tier) / T_meas`."""
-        return self.at_tier(tier) / self.t_meas
+        return self.at_tier(tier) / self._observation()
 
     def gap_decomposition(self) -> dict[str, Fraction]:
         """Exact 3-part gap: `algorithmic_tax + schedule_tax + engineering_headroom == total_gap`."""
+        measured = self._observation()
         return {
-            "total_gap": self.t_meas - self.t_uncond,
+            "total_gap": measured - self.t_uncond,
+            **self._taxes(),
+            "engineering_headroom": measured - self.t_sched,
+        }
+
+    def _taxes(self) -> dict[str, Fraction]:
+        return {
             "algorithmic_tax": self.t_alg - self.t_uncond,
             "schedule_tax": self.t_sched - self.t_alg,
-            "engineering_headroom": self.t_meas - self.t_sched,
         }
 
     def as_interval(self, lower_tier: BoundTier | str) -> IntervalCert:
         """Promote `[at_tier(lower_tier), t_meas]` into a certified interval at `lower_tier`."""
+        measured = self._observation()
         if not self.is_sound:
             raise ValueError(
                 f"Cannot build certified interval from falsified ladder: {self.falsification_violations()}"
             )
         t = BoundTier.parse(lower_tier)
-        return IntervalCert(tier=t, L=self.at_tier(t), U=self.t_meas, label=self.label)
+        return IntervalCert(tier=t, L=self.at_tier(t), U=measured, label=self.label)
 
     def to_dict(self) -> dict[str, Any]:
-        gaps = self.gap_decomposition()
+        observed = self.t_meas is not None
+        gaps = self.gap_decomposition() if observed else self._taxes()
         return {
             "label": self.label,
             "unit": self.unit,
             "uncond": float(self.t_uncond),
             "alg_family": float(self.t_alg),
             "schedule_class": float(self.t_sched),
-            "measured": float(self.t_meas),
+            "measured": None if self.t_meas is None else float(self.t_meas),
+            "measurement_status": "provided" if observed else "not_provided",
             "exact_rat": {
                 "uncond": _frac_pair(self.t_uncond),
                 "alg_family": _frac_pair(self.t_alg),
                 "schedule_class": _frac_pair(self.t_sched),
-                "measured": _frac_pair(self.t_meas),
+                "measured": None if self.t_meas is None else _frac_pair(self.t_meas),
             },
             "is_sound": self.is_sound,
             "falsification_violations": self.falsification_violations(),
-            "efficiency_sched": float(self.efficiency(BoundTier.SCHEDULE_CLASS)),
-            "efficiency_uncond": float(self.efficiency(BoundTier.UNCOND)),
-            "gaps": {k: float(v) for k, v in gaps.items()},
+            "efficiency_sched": float(self.efficiency()) if observed else None,
+            "efficiency_uncond": float(self.efficiency(BoundTier.UNCOND)) if observed else None,
+            "gaps": {"total_gap": None, "engineering_headroom": None, **{k: float(v) for k, v in gaps.items()}},
         }
 
 

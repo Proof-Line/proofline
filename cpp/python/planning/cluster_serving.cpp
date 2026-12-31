@@ -246,9 +246,19 @@ bind_cluster_serving(py::module_& m) {
         .def_readonly("wait_p99_ms", &Throughput::wait_p99_ms)
         .def_readonly("output_tps", &Throughput::output_tps)
         .def_readonly("usd_per_million", &Throughput::usd_per_million);
+    py::class_<KvAdmission>(m, "KvAdmission")
+        .def_readonly("prefill_budget", &KvAdmission::prefill_budget)
+        .def_readonly("decode_budget", &KvAdmission::decode_budget)
+        .def_readonly("mean_fits", &KvAdmission::mean_fits)
+        .def_readonly("max_batch", &KvAdmission::max_batch)
+        .def_readonly("fits", &KvAdmission::fits)
+        .def_readonly("unservable_fraction", &KvAdmission::unservable_fraction);
     py::class_<Colocated>(m, "Colocated")
+        .def_readonly("admission", &Colocated::admission)
         .def_readonly("depth", &Colocated::depth)
         .def_readonly("group", &Colocated::group)
+        .def_readonly("tp", &Colocated::tp)
+        .def_readonly("ep", &Colocated::ep)
         .def_readonly("replicas", &Colocated::replicas)
         .def_property_readonly("limit", [](const Colocated& row) { return label(row.limit); })
         .def_readonly("batch", &Colocated::batch)
@@ -268,6 +278,7 @@ bind_cluster_serving(py::module_& m) {
         .def_readonly("utilization", &Transfer::utilization)
         .def_readonly("saturated", &Transfer::saturated);
     py::class_<Disaggregated>(m, "Disaggregated")
+        .def_readonly("admission", &Disaggregated::admission)
         .def_readonly("depth", &Disaggregated::depth)
         .def_property_readonly("limit", [](const Disaggregated& row) { return label(row.limit); })
         .def_readonly("prefill", &Disaggregated::prefill)

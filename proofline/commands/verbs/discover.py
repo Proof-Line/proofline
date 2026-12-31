@@ -15,6 +15,7 @@ from proofline.commands.options import (
 )
 from proofline.commands.verbs.arguments import (
     _materialize_fx_cli_inputs,
+    _parse_cli_object,
     _parse_kv_dims,
 )
 from proofline.config import effective_settings, settings
@@ -69,6 +70,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         ),
     )
     sub: argparse._SubParsersAction[CommandParser] = p.add_subparsers(dest="action", required=True)
+
+    protocol = sub.add_parser("protocol", help="Compare finite output laws and rollback invariants")
+    protocol.add_argument("request", type=_parse_cli_object, help="JSON object, file or - for stdin")
+    protocol.add_argument("--json", action="store_true")
 
     pm: CommandParser = sub.add_parser(
         "monoid", help="Discover an online reduction law and optionally emit Triton"
@@ -201,7 +206,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         parser.add_argument("--context-len", type=int)
 
     args: argparse.Namespace = p.parse_args(argv)
-    if args.action in ("fx", "recurrence-fx"):
+    if args.action in ("fx", "recurrence-fx", "protocol"):
         return args
     required: tuple[str, ...] = {
         "egraph": ("preset",),
@@ -228,11 +233,15 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 def _cmd_discover(argv: list[str]) -> None:
-    """Algorithmic discovery & multi-level I/O lower bounds (`proofline discover <egraph|einsum|semiring|fx>`)."""
+    """Dispatch a protocol check, a linked region or a device-specific discovery query."""
     a: argparse.Namespace = _parse_args(argv)
     subject: SemanticInput | None = ir_input(a)
-    if subject is not None:
-        rep: dict[str, Any] = _linked(a, subject)
+    if a.action == "protocol":
+        from proofline.discovery.protocol import verify_request
+
+        rep = verify_request(a.request)
+    elif subject is not None:
+        rep = _linked(a, subject)
     else:
         with physical(a.constraints or a.gpu) as target:
             if target.count != 1:

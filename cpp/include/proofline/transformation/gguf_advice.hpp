@@ -3,6 +3,7 @@
 #include <proofline/routing.hpp>
 
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,6 +48,7 @@ struct Draft {
     Count tokens;
     double cycle_ms, proposal_ms, accepted;
     bool block_diffusion;
+    std::map<Count, double> window_outputs{}; // unverified caller means, including the base token
 };
 
 struct Study {

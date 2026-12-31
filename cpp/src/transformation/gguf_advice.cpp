@@ -117,26 +117,44 @@ packing(const Study& s, std::span<const Tensor> tensors, double dispatch_us, Adv
 
 double
 accepted(double alpha, Count tokens) {
-    return (1. - std::pow(alpha, static_cast<double>(tokens) + 1.)) / (1. - alpha);
+    if (alpha == 0. || tokens == 0)
+        return 1.;
+    if (alpha == 1.)
+        return static_cast<double>(tokens) + 1.;
+    return -std::expm1((static_cast<double>(tokens) + 1.) * std::log(alpha)) / (1. - alpha);
 }
 
 void
 choose_draft(const Study& s, const Draft& d, Advice& out) {
-    double lo = .01, hi = .99;
-    for (int i = 0; i < 32; ++i) {
+    const double full = static_cast<double>(d.tokens) + 1.;
+    if (!std::isfinite(d.accepted) || d.accepted < 1. || d.accepted > full)
+        throw std::invalid_argument("GGUF mean output must be in [1, K+1]");
+    for (const auto& [k, mean] : d.window_outputs)
+        if (!k
+            || k == d.tokens
+            || k > s.policy.max_draft_length
+            || !std::isfinite(mean)
+            || mean < 1.
+            || mean > static_cast<double>(k) + 1.)
+            throw std::invalid_argument("Invalid GGUF acceptance for supplemental window");
+    double lo = 0., hi = 1.;
+    for (int i = 0; i < 56; ++i) {
         const double mid = (lo + hi) * .5;
         if (accepted(mid, d.tokens) < d.accepted)
             lo = mid;
         else
             hi = mid;
     }
-    out.alpha = (lo + hi) * .5;
+    out.alpha = d.accepted == 1. ? 0. : d.accepted == full ? 1. : (lo + hi) * .5;
     const Weights& w = s.weights;
     const Policy& p = s.policy;
     const double share = w.routed_bytes / std::max(1., w.backbone_bytes + w.routed_bytes);
     const auto trial = [&](Count tokens) {
         const Count batch = columns(s.batch, tokens);
-        const double expected = accepted(out.alpha, tokens);
+        const auto supplied = d.window_outputs.find(tokens);
+        const double expected = tokens == d.tokens                   ? d.accepted
+                                : supplied != d.window_outputs.end() ? supplied->second
+                                                                     : accepted(out.alpha, tokens);
         double scale = 1. + p.dense_scale * tokens;
         if (w.experts && w.active_experts) {
             // Normalize to the ordinary one-token decode measured at this batch.
@@ -144,21 +162,23 @@ choose_draft(const Study& s, const Draft& d, Advice& out) {
             const double ratio = (1. - std::pow(miss, batch)) / (1. - std::pow(miss, s.batch));
             scale = (1. - share) * (1. + p.moe_scale * tokens) + share * ratio;
         }
-        const double cycle =
-            s.token_ms * scale
-            + (d.block_diffusion ? d.proposal_ms : d.proposal_ms * tokens / d.tokens);
+        const double cycle = s.token_ms * scale
+                             + (!tokens             ? 0.
+                                : d.block_diffusion ? d.proposal_ms
+                                                    : d.proposal_ms * tokens / d.tokens);
         const double throughput = 1000. * s.batch * expected / std::max(cycle, 1e-9);
         // Keep the published precision as the selection domain (first tie wins).
         out.sweep.push_back(
             {tokens, batch, round_scaled(expected, 1000.), round_scaled(throughput, 100.)}
         );
     };
+    trial(0); // Non-speculative decoding pays no draft cost, including diffusion.
     for (Count k = 1; k <= p.max_draft_length; ++k)
         trial(k);
     if (d.tokens > p.max_draft_length)
         trial(d.tokens);
     const Trial& best = *std::ranges::max_element(out.sweep, {}, &Trial::throughput);
-    const Trial& current = out.sweep[std::min(p.max_draft_length, d.tokens - 1)];
+    const Trial& current = d.tokens > p.max_draft_length ? out.sweep.back() : out.sweep[d.tokens];
     out.best_tokens = best.tokens;
     out.best_batch = best.verify_batch;
     out.gain = best.throughput / std::max(current.throughput, 1e-6) - 1.;
@@ -175,6 +195,8 @@ advise(
     const Weights& w = s.weights;
     if (!p.rows_per_block || !s.batch || !(s.target.bandwidth > 0.))
         throw std::invalid_argument("GGUF requires positive block rows, batch and bandwidth");
+    if (s.measured_ms && (!std::isfinite(*s.measured_ms) || *s.measured_ms <= 0.))
+        throw std::invalid_argument("GGUF cycle duration must be finite and positive");
     if (s.needs_offload() && !offload)
         throw std::invalid_argument("GGUF advice requires an expert placement");
     Advice out;
@@ -221,7 +243,8 @@ advise(
         if (out.best_tokens != k && out.gain > p.min_gain) {
             const double cycle =
                 s.measured_ms.value_or(0.) != 0. ? *s.measured_ms : s.draft->cycle_ms;
-            add(Change::DraftLength, cycle * 1e3 * out.gain);
+            // Convert throughput gain to time saved for equal expected output.
+            add(Change::DraftLength, cycle * 1e3 * out.gain / (1. + out.gain));
         }
     }
     if (s.needs_offload()) {

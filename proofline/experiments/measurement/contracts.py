@@ -7,6 +7,7 @@ import re
 from typing import Any
 
 from proofline._native import paired
+from proofline._utils import strict_bool
 
 MIN_INFERENCE_BLOCKS: int = paired.minimum_blocks
 MIN_INFERENCE_ITERS: int = paired.minimum_pairs
@@ -55,10 +56,7 @@ _VALID_FP32_STATUSES = frozenset(
 )
 
 
-def _require_bool(val: Any, name: str) -> bool:
-    if not isinstance(val, bool):
-        raise ValueError(f"{name} must be a bool, got {val!r}")
-    return val
+_require_bool = strict_bool
 
 
 def _require_finite(val: Any, name: str) -> float:

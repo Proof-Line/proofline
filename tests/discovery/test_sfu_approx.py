@@ -174,6 +174,57 @@ def test_pade_checks_the_rounded_coordinate_not_just_the_nominal_interval(
         )
 
 
+def test_callable_name_does_not_select_a_theorem_or_cost_model():
+    def quadratic(x):
+        return x * x
+
+    kw = dict(domain=(0.0, 1.0), max_abs_err=1e-6, families=("estrin_poly",), max_degree=7)
+    builtin = sfu.synthesize_scalar_approx("log2_1p", **kw)
+    proof = builtin["certified_min_degree"]
+    assert builtin["builtin_id"] == "log2_1p"
+    assert proof["min_degree_lb"] == 7 and proof["lean_certificates"]
+    assert proof["pruned_single_poly_degrees"] == []
+    for name in ("quadratic", "log2_1p", "exp2", "sigmoid"):
+        quadratic.__name__ = name
+        custom = sfu.synthesize_scalar_approx(quadratic, **kw)
+        assert custom["function"] == name and custom["builtin_id"] is None
+        assert custom["certified_min_degree"] is None
+        assert custom["best_gpu"]["degree_p"] == 2
+        report = sfu.compare_scalar_approx_on_gpu(quadratic, "h100", **kw)
+        assert report["baseline_source"] == "generic_assumption"
+    proof["lean_certificates"].clear()
+    assert sfu.synthesize_scalar_approx("log2_1p", **kw)["certified_min_degree"]["lean_certificates"]
+
+
+@pytest.mark.parametrize(("fn", "domain", "tol", "x", "degree"), [
+    ("log2_1p", (0, 1), 4.1e-7, float.fromhex("0x1.fffff2p-1"), 7),
+    ("exp2", (-1, 0), 1e-7, float.fromhex("-0x1.df5c06p-3"), 6),
+])
+def test_retained_off_grid_counterexamples_are_checked(fn, domain, tol, x, degree):
+    report = sfu.synthesize_scalar_approx(
+        fn, domain=domain, max_abs_err=tol, max_degree=degree, families=("estrin_poly",)
+    )
+    p = report["best_gpu"]
+    assert x in sfu._cert_grid(*domain, 4096, p["knot"])
+    assert p["validation_scope"] == "cpu_fp32_grid" and not p["certified"]
+    err = abs(sfu.eval_approx_scalar(p, x) - sfu._FUNCTIONS[fn](x))
+    assert err <= p["max_abs_err"] and (not p["meets_eps"] or err <= tol)
+    if p["meets_eps"]:
+        assert p["knot"] is not None  # the original unsplit candidate fails
+
+
+def test_static_and_decimal_degree_evidence_are_separate():
+    from proofline.scheduling.tight_bounds import certify_min_estrin_degree
+
+    numerical = certify_min_estrin_degree("tanh", (-1, 1), 1e-4, max_degree=4)
+    assert not numerical["lean_certificates"]
+    assert numerical["min_degree_lb"] == 0 < numerical["conditional_min_degree_lb"]
+    assert "conditional" in numerical["per_degree_scope"]
+    shifted = certify_min_estrin_degree("exp2", (0, 1), 2e-6)
+    assert shifted["min_degree_lb"] == 5
+    assert any("@shift(1)" in t for t in shifted["lean_certificates"])
+
+
 def test_varpro_inner_projection_and_inadmissible_poles() -> None:
     us = [i / 32 for i in range(33)]
     ys = [1.25 - 3 / (u + 0.75) + 0.5 / (u + 3) for u in us]

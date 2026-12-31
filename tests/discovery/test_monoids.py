@@ -15,9 +15,53 @@ from proofline.discovery.loop_ir import (
     sweep_hbm_bottlenecks,
 )
 from proofline.discovery.monoid_policy import POLICIES
-from proofline.discovery.monoid_synth import discover_online_algorithm
+from proofline.discovery.monoid_synth import _stream, discover_online_algorithm
 from proofline.discovery.monoid_triton_emit import emit_monoid_triton_kernel
 from proofline.hardware.devices import GPU, GPU_PRESETS
+
+
+@pytest.mark.parametrize("kind", ["single", "expanded", "combined"])
+def test_normalization_never_reconstructs_absolute_peak(kind: str) -> None:
+    torch = pytest.importorskip("torch")
+    expressions = {
+        "single": "sum_j(exp(x)*C[j,d])/sum_j(exp(x))",
+        "expanded": "(sum_j(exp(x)*C[j,d])+sum_j(exp(0-x)*C[j,d]))/(sum_j(exp(x))+sum_j(exp(0-x)))",
+        "combined": "sum_j((exp(x)+exp(0-x))*C[j,d])/sum_j(exp(x)+exp(0-x))",
+    }
+    dims = {"i": 3, "j": 2, "d": 1}
+    plan = discover_online_algorithm(
+        "x=X[i,j]; " + expressions[kind], dims, verify_z3=True, verify_cpu=True
+    )
+    spec = plan["monoid_spec"]
+    assert spec["normalized_ratios"] == 1
+    assert plan["fp_stability"]["covers_epilogue"] is False
+    proof = plan["z3_proof"]
+    assert proof["overflow_safe"] is None
+    if proof["available"]:
+        assert proof["merge_rescaling_nonpositive"] is True
+    assert plan["cpu_parity"]["verified"]
+    emitted = emit_monoid_triton_kernel(plan, verify_cpu=True)
+    assert emitted["ast_valid"] and emitted["cpu_tiled_parity"]["split_verified"]
+    x = torch.tensor([[90.0, -90.0], [-1000.0, -1001.0], [1000.0, -999.0]])
+    c = torch.tensor([[1.0], [3.0]])
+    score = x.double() if kind == "single" else torch.logaddexp(x.double(), -x.double())
+    reference = score.softmax(1) @ c.double()
+    for block in (1, 2, 7):
+        result = _stream(torch, spec, {"X": x, "C": c}, dims, block)
+        assert torch.isfinite(result).all()
+        torch.testing.assert_close(result.double(), reference, atol=2e-6, rtol=0)
+
+
+def test_different_scales_are_not_canceled() -> None:
+    torch = pytest.importorskip("torch")
+    dims = {"i": 1, "j": 2}
+    plan = discover_online_algorithm("sum_j(exp(X[i,j]))/sum_j(exp(Y[i,j]))", dims)
+    spec = plan["monoid_spec"]
+    assert spec["normalized_ratios"] == 0
+    inputs = {"X": torch.ones(1, 2), "Y": torch.zeros(1, 2)}
+    assert _stream(torch, spec, inputs, dims, 1).item() == pytest.approx(2.718281828459)
+    unnormalized = discover_online_algorithm("sum_j(exp(X[i,j]))", dims)
+    assert unnormalized["monoid_spec"]["normalized_ratios"] == 0
 
 
 def test_shape_sweep_preserves_order_and_crosses_capacity() -> None:

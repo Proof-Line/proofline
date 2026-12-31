@@ -35,29 +35,17 @@ from proofline.compiler.megakernel import analyze_inter_kernel_boundaries
 from proofline.compiler.optimization_input import OptimizationInput
 from proofline.compiler.plans.certification import (
     evaluate_blueprint_step_certification as evaluate_blueprint_step_certification,
-)
-from proofline.compiler.plans.certification import (
     evaluate_megakernel_certification as evaluate_megakernel_certification,
 )
-from proofline.compiler.plans.constraints import _budget_tol_mb as _budget_tol_mb
 from proofline.compiler.plans.constraints import (
+    _budget_tol_mb as _budget_tol_mb,
     _extract_primary_baseline_act_mb as _extract_primary_baseline_act_mb,
-)
-from proofline.compiler.plans.constraints import (
     _infer_blueprint_has_work_standalone as _infer_blueprint_has_work_standalone,
-)
-from proofline.compiler.plans.constraints import (
     _infer_blueprint_scope as _infer_blueprint_scope,
-)
-from proofline.compiler.plans.constraints import (
     _matches_serialized_ratio as _matches_serialized_ratio,
-)
-from proofline.compiler.plans.constraints import _raw_first as _raw_first
-from proofline.compiler.plans.constraints import (
+    _raw_first as _raw_first,
     _require_finite_nonneg,
     _round_preserve_pos,
-)
-from proofline.compiler.plans.constraints import (
     _validate_kernel_lat_entry as _validate_kernel_lat_entry,
 )
 from proofline.compiler.plans.diagnostics import schedule_diagnostics
@@ -70,8 +58,6 @@ from proofline.compiler.plans.persistent import read_persistent
 from proofline.compiler.plans.policy import current_policy
 from proofline.compiler.plans.presentation import (
     _revalidate_plan_paired_benchmark as _revalidate_plan_paired_benchmark,
-)
-from proofline.compiler.plans.presentation import (
     format_optimization_plan as format_optimization_plan,
 )
 from proofline.compiler.plans.provenance import Evidence, gather_evidence

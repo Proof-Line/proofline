@@ -88,13 +88,24 @@ struct DepthProfile {
 [[nodiscard]] DepthProfile
 depth_profile(std::span<const fleet::Depth> distribution, Count batch, double compaction);
 
+// Peak KV for one sequence is sharded over TP, not across independent EP lanes.
+// An empty mask means only the mean was supplied; it is not a tail guarantee.
+struct KvAdmission {
+    double prefill_budget, decode_budget;
+    bool mean_fits;
+    Count max_batch{};
+    std::vector<bool> fits{};
+    double unservable_fraction{};
+};
+
 struct Colocated {
-    Count group, replicas;
+    Count group, replicas, tp, ep;
     Limit limit;
     Count batch{};
     Throughput throughput{};
     double blocking_ms{};
     std::optional<DepthProfile> depth{};
+    std::optional<KvAdmission> admission{};
 };
 
 struct Pool {
@@ -117,6 +128,7 @@ struct Disaggregated {
     fleet::Collective exchange{};
     Bottleneck bottleneck{};
     std::optional<DepthProfile> depth{};
+    std::optional<KvAdmission> admission{};
 };
 
 struct Plan {

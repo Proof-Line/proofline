@@ -8,13 +8,12 @@ from proofline.commands.mcp.arguments import (
     _opt_nonempty_str,
     _opt_str_or_map,
     _req_nonempty_str,
-    _req_strict_bool,
 )
 from proofline.commands.mcp.physical import CONSTRAINTS, EXCLUSIVE_TARGET, selector
 from proofline.commands.mcp.schema import _b, _i, _ns, _s
 from proofline.commands.mcp.semantic import IMAGE, fields, read
 from proofline.config import effective_settings
-from proofline.host.ir import SemanticInput, physical
+from proofline.host.ir import SemanticInput
 
 _HARDWARE: dict[str, str] = {
     "ncu_csv": "Nsight Compute CSV",
@@ -49,14 +48,16 @@ _WORKLOAD: dict[str, Any] = {
     "inductor_code": _ns("TorchInductor output_code.py or debug directory"),
 }
 
+_MODEL_ONLY = tuple(k for k in _WORKLOAD if k not in ("trace", "n_steps_in_trace"))
+
 
 def description() -> dict[str, Any]:
-    policy: dict[str, Any] = effective_settings("analysis")
+    policy: dict[str, Any] = effective_settings("gap")
     return {
         "description": (
             "Reconcile a semantic prediction with a profiler trace, paired benchmark, "
             "Inductor code, or hardware artifacts. Also accepts live PyTorch selectors "
-            "and standalone hardware evidence."
+            "and standalone trace or hardware evidence."
         ),
         "inputSchema": {
             "type": "object",
@@ -106,7 +107,7 @@ def description() -> dict[str, Any]:
                     "input_spec": ["target"],
                 },
                 "if": {"not": {"required": ["target"]}},
-                "then": {"not": {"anyOf": [{"required": [k]} for k in _WORKLOAD]}},
+                "then": {"not": {"anyOf": [{"required": [k]} for k in _MODEL_ONLY]}},
             },
             "additionalProperties": False,
         },
@@ -117,64 +118,31 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
     if "target" in args and "ir" in args:
         raise ValueError("Supply the semantic image as target or ir, once")
     subject: SemanticInput | None = read(args, "ir" if "ir" in args else "target")
-    policy: dict[str, Any] = effective_settings(
-        "gap" if subject is not None else "analysis"
-    )
+    policy = effective_settings("gap")
     target = selector(args, policy["gpu"])
     dtype: str = _req_nonempty_str(args, "dtype", policy["dtype"])
     artifacts: dict[str, Any] = {
         k: _opt_str_or_map(args, k, raw_text=True) for k in _HARDWARE if k in args
     }
-    if "ncu_csv" not in artifacts and any(k in args for k in _SELECTORS):
-        raise ValueError("Launch selectors require ncu_csv")
-    selectors: dict[str, Any] = {k: args[k] for k in _SELECTORS if k in args}
-    selectors["target_kernel_name"] = _opt_nonempty_str(args, "target_kernel_name")
-    if subject is not None and "input_spec" in args:
-        raise ValueError("Bind the semantic target using inputs")
-    with physical(target) as device:
-        if device.count != 1:
-            raise ValueError("proofline_reconcile requires one target device")
-        if subject is None:
-            model: str | None = _opt_nonempty_str(args, "target")
-            input_spec: str | None = _opt_nonempty_str(args, "input_spec")
-            if (model is None) != (input_spec is None):
-                raise ValueError(
-                    "target and input_spec must be provided together in proofline_reconcile"
-                )
-            if model is not None and input_spec is not None:
-                from proofline.evidence.semantic import selector_input
+    from proofline.evidence.semantic import analyze_gap
 
-                subject = selector_input(model, input_spec, device, dtype)
-        if subject is None:
-            if not artifacts or any(k in args for k in _WORKLOAD):
-                raise ValueError(
-                    "Supply hardware artifacts or an inline Semantic IR with evidence"
-                )
-            from proofline.evidence.hw_evidence import reconcile_hardware_evidence
+    model = None if subject is not None else _opt_nonempty_str(args, "target")
+    input_spec = _opt_nonempty_str(args, "input_spec")
+    if (model is None) != (input_spec is None):
+        raise ValueError("target and input_spec must be provided together in proofline_reconcile")
+    if subject is None and model is None and any(k in args for k in _MODEL_ONLY):
+        raise ValueError("Workload options require a model with evidence")
 
-            report = reconcile_hardware_evidence(
-                device=device.gpu, **artifacts, **selectors
-            )
-            if "constraints" in args:
-                report["constraint_revision"] = device.revision
-            return report
-        from proofline.evidence.semantic import analyze_gap
-
-        options: dict[str, Any] = {k: args[k] for k in _WORKLOAD if k in args}
-        for key in ("trace", "benchmark"):
-            if key in args:
-                options[key] = _opt_str_or_map(args, key)
-        for key in (
-            "quant",
-            "kv_dtype",
-            "lm_head_dtype",
-            "embed_dtype",
-            "inductor_code",
-            "side",
-        ):
-            if key in args:
-                options[key] = _req_nonempty_str(args, key)
-        options["as_decoder"] = _req_strict_bool(args, "as_decoder", False)
-        return analyze_gap(
-            subject, device.gpu, dtype=dtype, **options, **artifacts, **selectors
-        )
+    options = {k: args[k] for k in (*_SELECTORS, *_WORKLOAD) if k in args}
+    for key in ("trace", "benchmark"):
+        if key in args:
+            options[key] = _opt_str_or_map(args, key)
+    for key in ("quant", "kv_dtype", "lm_head_dtype", "embed_dtype", "inductor_code", "side"):
+        if key in args:
+            options[key] = _req_nonempty_str(args, key)
+    return analyze_gap(
+        subject if subject is not None else model, target,
+        input_spec=input_spec, dtype=dtype,
+        target_kernel_name=_opt_nonempty_str(args, "target_kernel_name"),
+        **options, **artifacts,
+    )

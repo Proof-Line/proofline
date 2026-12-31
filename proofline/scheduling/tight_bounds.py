@@ -1,8 +1,8 @@
 """Canonical stdlib-only evaluators for Proofline v3.0.0 machine-checked Lean 4 tight lower bounds.
 
 Zero external dependencies (pure Python stdlib only: `math`, `decimal`, `fractions`, `dataclasses`).
-Every formula in this module corresponds 1-to-1 to a machine-checked Lean 4.37.1 theorem in
-`proofs/` (zero Mathlib, zero custom axioms, `-DwarningAsError=true`):
+The following Lean sources cover core mathematical statements, not Python execution,
+finite search budgets, numerical sampling or fitted hardware inputs:
 
 - **Track A (I/O & Memory Hierarchy):**
   `proofs/LoomisWhitneyGEMM.lean`, `proofs/CausalFlashAttentionIO.lean`,
@@ -2095,17 +2095,10 @@ def _dec_target(fn_name: str, x: decimal.Decimal) -> decimal.Decimal:
     raise ValueError(f"unsupported function {fn_name!r}")
 
 
-def certify_min_estrin_degree(
-    fn_name: str,
-    domain: tuple[float, float],
-    target_eps: float,
-    max_degree: int = 10,
-) -> dict[str, Any]:
-    """Certify a provable minimax polynomial degree lower bound `d*(target_eps)` via de la Vallee Poussin.
-
-    Checks kernel-verified Lean 4 certificates first (`CERTIFIED_SFU_DEGREE_TABLE`) and runs exact
-    60-digit Decimal Remez + rational de la Vallee Poussin certification for arbitrary domains/tolerances.
-    """
+def _table_degree_bound(fn_name: str, domain: tuple[float, float], target_eps: float) -> dict[str, Any]:
+    """Static node-envelope theorems only, with domain inclusion and exp2 shift."""
+    if not math.isfinite(target_eps) or target_eps <= 0 or isinstance(target_eps, bool):
+        raise ValueError("target_eps must be finite and positive")
     lo_f, hi_f = Fraction(str(domain[0])), Fraction(str(domain[1]))
     if not lo_f < hi_f:
         raise ValueError("domain must satisfy lo < hi")
@@ -2134,6 +2127,33 @@ def certify_min_estrin_degree(
                         min_degree_lb = cert["min_degree_lb"]
                     matched_lean_certs.append(f"{cert['lean_theorem']}@shift({k_hi})")
 
+    return {
+        "function": fn_name,
+        "domain": domain,
+        "target_eps": target_eps,
+        "min_degree_lb": min_degree_lb,
+        "min_estrin_fma_lb": min_degree_lb + max(0, ceil_log2(min_degree_lb + 1) - 1),
+        "min_estrin_depth_lb": ceil_log2(min_degree_lb + 1),
+        "lean_certificates": matched_lean_certs,
+        "scope": "single_exact_polynomial_given_node_envelopes",
+    }
+
+
+def certify_min_estrin_degree(
+    fn_name: str,
+    domain: tuple[float, float],
+    target_eps: float,
+    max_degree: int = 10,
+) -> dict[str, Any]:
+    """Separate theorem-backed degree bounds from numerical alternation searches.
+
+    Decimal samples are rounded to rational envelopes; their containment of
+    the true target is an assumption, not verified outward rounding.
+    """
+    static = _table_degree_bound(fn_name, domain, target_eps)
+    min_degree_lb = static["min_degree_lb"]
+    lo_f, hi_f = Fraction(str(domain[0])), Fraction(str(domain[1]))
+    eps_frac = Fraction(str(target_eps))
     per_degree: list[dict[str, Any]] = []
     if fn_name in ("log2_1p", "exp2", "sigmoid", "tanh"):
         ctx = decimal.Context(prec=60)
@@ -2197,17 +2217,10 @@ def certify_min_estrin_degree(
                         }
                     )
 
-    estrin_fma_lb = (
-        0 if min_degree_lb <= 0 else min_degree_lb + max(0, ceil_log2(min_degree_lb + 1) - 1)
-    )
     return {
-        "function": fn_name,
-        "domain": domain,
-        "target_eps": target_eps,
-        "min_degree_lb": min_degree_lb,
-        "min_estrin_fma_lb": estrin_fma_lb,
-        "min_estrin_depth_lb": ceil_log2(min_degree_lb + 1) if min_degree_lb > 0 else 0,
-        "lean_certificates": matched_lean_certs,
+        **static,
+        "conditional_min_degree_lb": min_degree_lb,
+        "per_degree_scope": "conditional_on_decimal_sample_enclosures",
         "per_degree": per_degree,
     }
 
@@ -3003,9 +3016,11 @@ def prefix_sharing_kv_bounds(
 
 def speculative_geom_sum(alpha: Fraction | int | float, gamma: int) -> Fraction:
     """Exact `E[tau(gamma, alpha)] = sum_{j=0}^{gamma} alpha^j`."""
-    if gamma < 0:
-        raise ValueError("gamma must be non-negative")
+    if type(gamma) is not int or gamma < 0:
+        raise ValueError("gamma must be a non-negative integer")
     a = _to_fraction(alpha)
+    if isinstance(alpha, bool) or not 0 <= a <= 1:
+        raise ValueError("alpha must lie in [0, 1]")
     s = Fraction(0)
     p = Fraction(1)
     for _ in range(gamma + 1):
@@ -3029,8 +3044,18 @@ def speculative_decoding_exact_bounds(
     t_v0: Fraction | int | float,
     t_d: Fraction | int | float,
     c_v: Fraction | int | float = Fraction(0),
+    *,
+    max_gamma: int | None = None,
 ) -> dict[str, Any]:
-    """Exact rational speculative decoding expected-latency floor, optimal `gamma*`, and impossibility."""
+    """Stationary cost per output token under constant conditional acceptance.
+
+    The shortest minimizer wins ties. No finite-horizon or distributional
+    correctness claim follows from this scalar cost model.
+    """
+    if max_gamma is not None and (type(max_gamma) is not int or max_gamma < 0):
+        raise ValueError("max_gamma must be a non-negative integer")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float, Fraction)) for v in (alpha, t_v0, t_d, c_v)):
+        raise ValueError("Acceptance and latency parameters must be numbers")
     a = _to_fraction(alpha)
     tv0 = _to_fraction(t_v0)
     td = _to_fraction(t_d)
@@ -3041,21 +3066,27 @@ def speculative_decoding_exact_bounds(
         raise ValueError("t_v0 > 0, t_d > 0, c_v >= 0 required")
     step = td + cv
 
-    def lat(g: int) -> Fraction:
-        return (tv0 + step * g) / speculative_geom_sum(a, g)
-
-    impossible = a * tv0 <= step
-    if a == 0 or impossible:
-        gamma_star = 0
-    else:
-        ratio = tv0 / step
-        gamma_star = 0
-        while speculative_phi(a, gamma_star) < ratio:
-            gamma_star += 1
-    opt_lat = lat(gamma_star)
+    # Adjacent comparison of (V+g*step)/sum(alpha**i). The first
+    # non-improving increment is globally decisive in this model.
+    gamma_star = 0
+    output = Fraction(1)
+    next_mass = a
+    truncated = False
+    while step * output < (tv0 + step * gamma_star) * next_mass:
+        if gamma_star == max_gamma:
+            truncated = True
+            break
+        gamma_star += 1
+        output += next_mass
+        next_mass *= a
+    opt_lat = (tv0 + step * gamma_star) / output
     return {
-        "impossible": impossible,
+        "impossible": a * tv0 <= step,
         "gamma_star": gamma_star,
+        "max_gamma": max_gamma,
+        "search_truncated": truncated,
+        "expected_output_tokens": output,
+        "scope": "steady_state_conditional_acceptance_linear_cost",
         "autoregressive_latency": tv0,
         "optimal_expected_latency": opt_lat,
         "optimal_speedup": tv0 / opt_lat,

@@ -413,23 +413,19 @@ def _extract_physical_params(
     tpot_floor_ms = float(sweep[0]["TPOT_ms"])
     ttft_floor_s = ttft_floor_ms / 1000.0
     tpot_bmax_s = _interpolate_tpot_ms(sweep, float(b_max)) / 1000.0
-    saturated_output_tok_per_s = float(sweep[-1].get("output_tok_per_s") or 0.0)
-    if saturated_output_tok_per_s <= 0.0 and gen_len > 0 and tpot_bmax_s > 0.0:
-        saturated_output_tok_per_s = float(b_max) / tpot_bmax_s
-
+    saturated_output_tok_per_s = float(sweep[-1]["output_tok_per_s"])
     mu_prefill_rps = float(dp_replicas) / ttft_floor_s if ttft_floor_s > 0.0 else math.inf
     if gen_len > 0:
-        mu_decode_rps = (
-            saturated_output_tok_per_s / float(gen_len)
-            if saturated_output_tok_per_s > 0.0
-            else 0.0
-        )
+        # Saturated throughput pays for every prompt, unlike pure decode.
+        decode_s = float(sweep[-1]["pure_decode_TPOT_ms"]) * gen_len / 1000.0
+        mu_decode_rps = b_max / decode_s if decode_s > 0.0 else math.inf
+        mu_compute_rps = min(mu_prefill_rps, saturated_output_tok_per_s / gen_len)
         mean_exec_at_bmax_s = ttft_floor_s + float(gen_len) * tpot_bmax_s
     else:
         mu_decode_rps = math.inf
+        mu_compute_rps = mu_prefill_rps
         mean_exec_at_bmax_s = ttft_floor_s
 
-    mu_compute_rps = min(mu_prefill_rps, mu_decode_rps)
     mu_kv_rps = float(b_max) / mean_exec_at_bmax_s if mean_exec_at_bmax_s > 0.0 else 0.0
     mu_service_rps = min(mu_compute_rps, mu_kv_rps)
 
@@ -564,7 +560,6 @@ def _evaluate_traffic_on_params(
     ttft_floor_s = ttft_floor_ms / 1000.0
     mu_prefill_rps = float(params["mu_prefill_rps"])
     mu_compute_rps = float(params["mu_compute_rps"])
-    mu_kv_rps = float(params["mu_kv_rps"])
     mu_service_rps = float(params["mu_service_rps"])
     saturated_output_tok_per_s = float(params["saturated_output_tok_per_s"])
     saturated_usd_per_1m = float(params["saturated_usd_per_1m"])

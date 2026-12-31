@@ -247,15 +247,12 @@ def prove_concurrent_makespan_z3(
     )
 
     t_floor_exact_us = t_star_ps / _PS_PER_US
-    t_serial_us = Fraction(float(rep.get("T_serial_queue_us", float(t_floor_exact_us)))).limit_denominator(10**9)
     t_uncond_us = max(Fraction(1, 10**6), min(t_floor_exact_us, wall8.wall_max()))
     t_alg_sched_us = max(t_uncond_us, t_floor_exact_us)
-    t_meas_ref = max(t_alg_sched_us, t_serial_us)
     ladder = BoundLadder(
         t_uncond=t_uncond_us,
         t_alg=t_alg_sched_us,
         t_sched=t_alg_sched_us,
-        t_meas=t_meas_ref,
         unit="us",
         label=f"concurrent_{device.name}_{len(workloads)}jobs",
     )

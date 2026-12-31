@@ -2,16 +2,23 @@
 
 #include "proofline/inference.hpp"
 
-#include <algorithm>
-
 namespace proofline::inference {
 
-// Both decoder trajectories and linked tensor programs feed the same
-// continuous-batching approximation. Times are milliseconds per request.
+// Isolated TTFT and chunk interference describe latency, not capacity.
+// A sustained batch must pay for all its prompts even when chunking is
+// disabled or batch == 1. Model serialized prefill and decode phases.
 [[nodiscard]] inline BatchPoint
-generation_point(Replica replica, Count batch, double steps, double ttft, double pure) {
+generation_point(
+    Replica replica,
+    Count batch,
+    double steps,
+    double ttft,
+    double pure,
+    double batch_prefill
+) {
     const double tpot = pure + (batch > 1 ? replica.prefill_fraction * ttft / steps : 0);
-    const double throughput = tpot > 0 ? batch * 1e3 / std::max(tpot, 1e-6) * replica.replicas : 0;
-    return {batch, ttft, pure, tpot, throughput};
+    const double service = batch_prefill + steps * pure;
+    const double throughput = service > 0 ? batch * steps * 1e3 * replica.replicas / service : 0;
+    return {batch, ttft, pure, tpot, throughput, batch_prefill};
 }
 } // namespace proofline::inference

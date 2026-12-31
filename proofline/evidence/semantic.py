@@ -150,24 +150,26 @@ class _Prediction:
 
 
 def live_input(
-    model: Any, inputs: Any, target: BoundTarget, dtype: Any
+    model: Any, inputs: Any, target: BoundTarget, dtype: Any, *, eval_mode: bool = True
 ) -> SemanticInput:
     """Capture one path for all static comparisons without running a profiler."""
     from proofline.graph.semantic import graph_input
 
     return graph_input(
-        model, inputs, gpu=target.gpu, dtype=dtype, input_requires_grad=False
+        model, inputs, gpu=target.gpu, dtype=dtype, input_requires_grad=False, eval_mode=eval_mode
     )
 
 
 def selector_input(
-    selector: str, input_spec: str, target: BoundTarget, dtype: str
+    selector: str, input_spec: str, target: BoundTarget, dtype: str, *, eval_mode: bool = True
 ) -> SemanticInput:
+    from proofline.graph.stage_checks import parse_dtype
     from proofline.host.models import _instantiate_model, parse_input_spec
 
-    _, model = _instantiate_model(selector, meta_init=True)
+    parse_dtype(dtype)
     inputs: Any = parse_input_spec(input_spec, default_dtype=dtype)
-    return live_input(model, inputs, target, dtype)
+    _, model = _instantiate_model(selector, meta_init=True)
+    return live_input(model, inputs, target, dtype, eval_mode=eval_mode)
 
 
 def _predict(
@@ -395,9 +397,10 @@ def _hardware_gap(
 
 
 def analyze_gap(
-    subject: SemanticInput | Mapping[str, Any] | Path | str,
+    subject: SemanticInput | Mapping[str, Any] | Path | str | None,
     target: GPU | ConstraintIR | str | None = None,
     *,
+    input_spec: str | None = None,
     dtype: str | None = None,
     batch_size: int = 1,
     prompt_len: int = 1,
@@ -424,11 +427,19 @@ def analyze_gap(
     launch_seq: int | None = None,
     report_segment: int | None = None,
 ) -> Report:
-    """Compare one prediction to a trace, timed bench side, generated code or set of hardware artifacts."""
-    from proofline.config import effective_settings
+    """Bind one evidence mode. Only an explicit input_spec executes a live selector.
 
+    Without a subject, return standalone trace or hardware attribution, not a
+    comparison. A path or image without input_spec is always treated as IR.
+    """
+    from proofline.config import effective_settings
+    from proofline.hardware.constraints import ConstraintIR
+
+    policy = effective_settings("gap")
     if dtype is None:
-        dtype = effective_settings("gap")["dtype"]
+        dtype = policy["dtype"]
+    if target is None:
+        target = policy["gpu"]
     has_hardware: bool = any(
         x is not None for x in (ncu_csv, sass_dump, inductor_cache, ptxas_log)
     )
@@ -457,6 +468,8 @@ def analyze_gap(
         if trace is None:
             raise ValueError("n_steps_in_trace requires a trace")
         strict_int(n_steps_in_trace, "n_steps_in_trace", min_val=1)
+    if not isinstance(as_decoder, bool):
+        raise ValueError("as_decoder must be a boolean")
     if not isinstance(eval_mode, bool):
         raise TypeError("eval_mode must be boolean")
     if not eval_mode and benchmark is None:
@@ -465,8 +478,25 @@ def analyze_gap(
         x is not None for x in (launch_id, launch_seq, report_segment)
     ):
         raise ValueError("Launch selectors require ncu_csv")
+    if side not in ("baseline", "candidate"):
+        raise ValueError("side must be baseline or candidate")
     if side != "baseline" and benchmark is None:
         raise ValueError("side requires a paired benchmark")
+    # Reject malformed requests before importing or invoking a live selector.
+    batch_size = strict_int(batch_size, "batch_size", min_val=1)
+    prompt_len = strict_int(prompt_len, "prompt_len", min_val=1)
+    if context_len is not None:
+        context_len = strict_int(context_len, "context_len", min_val=1)
+    gen_len = strict_int(gen_len, "gen_len", min_val=0)
+    if launch_seq is not None:
+        strict_int(launch_seq, "launch_seq", min_val=0)
+    if report_segment is not None:
+        strict_int(report_segment, "report_segment", min_val=0)
+    if benchmark is not None:
+        payload = read_json(Path(benchmark)) if isinstance(benchmark, (str, Path)) else benchmark
+        if not isinstance(payload, dict):
+            raise ValueError("Expected a paired benchmark JSON object")
+        benchmark = payload
     formats: dict[str, str] = {
         key: value
         for key, value in (
@@ -481,12 +511,40 @@ def analyze_gap(
         raise ValueError(
             "Generation observations require a profiler trace spanning the request"
         )
-    source: SemanticInput = SemanticInput.coerce(subject)
+    hardware: Report = {
+        "ncu_csv": ncu_csv, "sass_dump": sass_dump, "inductor_cache": inductor_cache,
+        "ptxas_log": ptxas_log, "target_kernel_name": target_kernel_name,
+        "launch_id": launch_id, "launch_seq": launch_seq, "report_segment": report_segment,
+    }
     with physical(target) as bound:
         if bound.count != 1:
             raise ValueError(
                 "Single-device gap attribution requires one prediction target"
             )
+        if subject is None:
+            if input_spec is not None or benchmark is not None or inductor_code is not None or region is not None:
+                raise ValueError("Paired replay, Inductor comparison and region selection require a model")
+            if context_len is not None or prompt_len != 1 or batch_size != 1 or gen_len or quant or as_decoder:
+                raise ValueError("Symbolic workload and generation options require a model")
+            if trace is not None:
+                from proofline.evidence.timeline import attribute_from_profiler_trace
+
+                raw_report = attribute_from_profiler_trace(
+                    trace, gpu=bound.gpu, n_steps_in_trace=n_steps_in_trace
+                )
+            else:
+                from proofline.evidence.hw_evidence import reconcile_hardware_evidence
+
+                raw_report = reconcile_hardware_evidence(device=bound.gpu, **hardware)
+            if isinstance(target, ConstraintIR):
+                raw_report["constraint_revision"] = bound.revision
+            return raw_report
+        if input_spec is None:
+            source = SemanticInput.coerce(subject)
+        else:
+            if not isinstance(subject, str):
+                raise ValueError("Bind a semantic image using inputs, not input_spec")
+            source = selector_input(subject, input_spec, bound, dtype, eval_mode=eval_mode)
         if (as_decoder or gen_len or quant is not None) and source.frontend not in (
             "gguf",
             "onnx",
@@ -495,14 +553,10 @@ def analyze_gap(
         identity: Report = bound.identity(source)
         workload: Report = {
             "dtype": _dtype_key(dtype),
-            "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-            "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-            "context_len": strict_int(
-                prompt_len if context_len is None else context_len,
-                "context_len",
-                min_val=1,
-            ),
-            "gen_len": strict_int(gen_len, "gen_len", min_val=0),
+            "batch_size": batch_size,
+            "prompt_len": prompt_len,
+            "context_len": prompt_len if context_len is None else context_len,
+            "gen_len": gen_len,
             "quant": quant,
             **formats,
         }
@@ -531,13 +585,8 @@ def analyze_gap(
                 trace, bound, identity, workload, prediction, n_steps_in_trace
             )
         elif benchmark is not None:
-            raw: Any = (
-                read_json(Path(benchmark))
-                if isinstance(benchmark, (str, Path))
-                else benchmark
-            )
             observation: Report = benchmark_observation(
-                raw,
+                benchmark,
                 source,
                 bound,
                 side=side,
@@ -567,22 +616,7 @@ def analyze_gap(
                 {"status": "static", "observed_us": None},
             )
         else:
-            result = _hardware_gap(
-                source,
-                bound,
-                workload,
-                region,
-                {
-                    "ncu_csv": ncu_csv,
-                    "sass_dump": sass_dump,
-                    "inductor_cache": inductor_cache,
-                    "ptxas_log": ptxas_log,
-                    "target_kernel_name": target_kernel_name,
-                    "launch_id": launch_id,
-                    "launch_seq": launch_seq,
-                    "report_segment": report_segment,
-                },
-            )
+            result = _hardware_gap(source, bound, workload, region, hardware)
         return {
             **identity,
             "workload": workload,

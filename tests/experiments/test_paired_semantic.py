@@ -38,6 +38,54 @@ def model(tmp_path: Path) -> Record:
     return compile_files(source)
 
 
+def test_checkout_executes_verified_bytes_including_deferred_imports(tmp_path: Path, monkeypatch) -> None:
+    import torch
+
+    from proofline import source
+    from proofline.experiments.semantic import materialize
+
+    package = tmp_path / "projection"
+    package.mkdir()
+    (package / "__init__.py").write_text("")
+    entry = package / "model.py"
+    entry.write_text(
+        "from torch import nn\n"
+        "class Net(nn.Module):\n"
+        "    def forward(self, x):\n"
+        "        from .ops import scale\n"
+        "        return x + scale(x)\n"
+    )
+    ops = package / "ops.py"
+    ops.write_text("def scale(x): return x * 2\n")
+    image = compile_files(package, root=tmp_path)
+    model = SemanticInput(image, entry="Net", inputs={"x": [4, 4]})
+    capture = source._compile_snapshot
+
+    def change_after_parse(paths, root):
+        verified = capture(paths, root)
+        entry.write_text("raise AssertionError('unverified entry')\n")
+        ops.write_text("raise AssertionError('unverified dependency')\n")
+        return verified
+
+    monkeypatch.setattr(source, "_compile_snapshot", change_after_parse)
+    call = materialize(model, project_root=tmp_path)
+    value = torch.ones(4, 4)
+    assert torch.equal(call.model(value), 3 * value)
+    with pytest.raises(ValueError, match="revision"):
+        materialize(model, project_root=tmp_path)
+
+
+def test_checkout_rejects_unverified_local_import(tmp_path: Path) -> None:
+    from proofline.experiments.semantic import materialize
+
+    entry = tmp_path / "model.py"
+    entry.write_text("import custom_dep\n" + _SOURCE)
+    (tmp_path / "custom_dep.py").write_text("raise AssertionError('must not run')\n")
+    model = SemanticInput(compile_files(entry), entry="Projection", inputs={"x": [4, 16]})
+    with pytest.raises(ValueError, match="missing from verified source image"):
+        materialize(model, project_root=tmp_path)
+
+
 def test_checked_source_and_detached_pair(
     model: Record, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

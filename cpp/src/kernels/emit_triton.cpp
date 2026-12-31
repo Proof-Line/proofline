@@ -138,24 +138,24 @@ def _triton_precision() -> None:
 }
 
 std::string
-triton_definition(std::string code, LaunchMode mode, const std::string& key) {
-    code += "\n    if _triton_interpret:\n        _kernel_"
-            + key
-            + " = _SimulatedGrid(_kernel_"
-            + key
-            + ")\n";
+triton_definition(
+    std::string code,
+    LaunchMode mode,
+    const std::string& key,
+    const std::string& forward,
+    const std::string& backward
+) {
+    code += "\n    if _triton_interpret:\n        " + forward + " = _SimulatedGrid(" + forward + ")\n";
+    if (!backward.empty())
+        code += "        " + backward + " = _SimulatedGrid(" + backward + ")\n";
     if (mode == LaunchMode::Legacy)
-        return "if triton is not None:\n" + std::string(precision) + code;
+        return std::string(legacy_imports) + "if triton is not None:\n" + std::string(precision) + code;
     if (mode == LaunchMode::Prepared || mode == LaunchMode::Dispatched) {
-        // Keep real, inspectable @jit source in the companion. A CPU import
-        // only registers the declarations; first device use binds all global
+        // CPU import registers real @jit source; first device use binds all
         // launch names once, before entering any kernel in the region.
-        return "@_triton_definitions.append\ndef _define_"
-               + key
-               + "() -> None:\n    global _kernel_"
-               + key
-               + "\n"
-               + code;
+        const auto names = backward.empty() ? forward : forward + ", " + backward;
+        return "@_triton_definitions.append\ndef _define_" + key
+               + "() -> None:\n    global " + names + "\n" + code;
     }
     return top_level(code);
 }
@@ -774,9 +774,7 @@ generate(
           "        simulate_bf16: tl.constexpr = _triton_interpret and out.dtype.element_ty "
           "== tl.bfloat16\n"
         + launch.body;
-    source = triton_definition(std::move(source), mode, key);
-    if (mode == LaunchMode::Legacy)
-        source.insert(0, legacy_imports);
+    source = triton_definition(std::move(source), mode, key, "_kernel_" + key);
     const std::string args = launch_arguments(inputs, dynamic_epsilon);
     const auto signature = "(args: "
                            + args

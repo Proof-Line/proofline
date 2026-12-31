@@ -341,7 +341,7 @@ def _checkout(
 ) -> tuple[torch.nn.Module, dict[str, tuple[int, ...]], dict[str, str]]:
     """Check all saved definitions before invoking an explicitly selected checkout."""
     from proofline.host.models import _instantiate_model, _split_spec_and_call
-    from proofline.source import compile_files
+    from proofline.source import _compile_snapshot
 
     doc: dict[str, Any] = subject.document
     files: list[dict[str, Any]] = doc["files"]
@@ -382,7 +382,7 @@ def _checkout(
         raise ValueError(
             "Expected the selected entry and dependencies inside --project-root"
         )
-    actual: dict[str, Any] = compile_files(paths, root=checkout)
+    actual, snapshot = _compile_snapshot(paths, checkout)
     if (
         actual["files"] != files
         or actual["program"] != doc["program"]
@@ -391,7 +391,7 @@ def _checkout(
         raise ValueError(
             "Source revision or semantic definitions changed; compile this checkout again"
         )
-    _, model = _instantiate_model(f"{entry_path}:{selected}", meta_init=False)
+    _, model = _instantiate_model(f"{entry_path}:{selected}", meta_init=False, snapshot=snapshot)
     if type(model).__qualname__ != declaration["qualname"]:
         raise ValueError(f"{selected} returned a different runtime model than {owner}")
     facts = next(row for row in linked["functions"] if row["symbol"] == root)

@@ -97,6 +97,7 @@ struct Replica {
 struct BatchPoint {
     Count batch;
     double ttft_ms, pure_tpot_ms, tpot_ms, throughput;
+    double batch_prefill_ms{}; // all prompts for one complete batch, not isolated TTFT
 };
 
 struct Plan {
@@ -137,7 +138,7 @@ struct PackedResult {
     Count speculative_tokens
 );
 
-// Machine-checked speculative decoding optimal draft length & impossibility certificate
+// Floating evaluation of the stationary linear-cost model on [0, max_gamma]
 // (`ServingDecodeKVCacheBounds.lean`: `speculative_global_optimal_gamma`,
 // `speculative_impossibility_iff`, `speculative_speedup_universal_ceiling`).
 struct SpeculativeBounds {
@@ -148,6 +149,9 @@ struct SpeculativeBounds {
     double optimal_speedup{1.};
     double universal_speedup_ceiling{1.};
     double universal_latency_floor{0.};
+    Count max_gamma{0};
+    bool search_truncated{false};      // gamma+1 strictly improves, but exceeds the budget
+    double expected_output_tokens{1.}; // includes the base token
 };
 
 [[nodiscard]] SpeculativeBounds speculative_decoding_bounds(

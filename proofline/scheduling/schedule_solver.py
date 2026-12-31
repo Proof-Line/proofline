@@ -29,11 +29,7 @@ from proofline.scheduling.gemm_domain import (
     enumerate_gemm,
     ordered_epilogue,
     resolve_widths,
-)
-from proofline.scheduling.gemm_domain import (
     _simulate_l2_swizzle_reuse as _simulate_l2_swizzle_reuse,
-)
-from proofline.scheduling.gemm_domain import (
     _simulate_stream_k_partitions as _simulate_stream_k_partitions,
 )
 from proofline.scheduling.policies import (

@@ -89,6 +89,57 @@ request mixture can be provided as `--request-mix '[{"weight":1,"prompt_len":128
 or the equivalent `request_mix` array. The SDK also accepts the public
 distribution names `prompt_len_mean` and `gen_len_mean`.
 
+`workload.request_mix` preserves the **joint** (prompt, generation) support,
+sorted and normalized with duplicate buckets combined. `traffic_revision` binds
+this distribution (or the supplied moments), arrival process, SLOs and depth
+assumptions. Each layout's `request_mix_fits` mask follows that same order.
+Admission charges full retained context, without prefix sharing, truncation,
+sliding windows or swapping. For split pools the prompt must fit at prefill
+and prompt + generation at decode. One request can shard across its TP ranks,
+not borrow capacity from other EP lanes. A failing positive-mass bucket makes
+the layout infeasible even if `mean_request_fits`; see
+`unservable_request_fraction`. The batch cap reserves the largest bucket for
+every slot. With means/CVs alone the tail and individual-fit fields are null;
+the capacity decision is mean-only. These are analytical KV checks, not a
+simulation of arrivals, allocator fragmentation, preemption or tail latency.
+The latency approximation still uses traffic moments and prompt quantiles.
+
+To bind an intended measurement before collecting data, supply an explicit
+`arrival_qps` and `serving_context` (CLI: `--arrival-qps 2 --serving-context`
+followed by one JSON object; same keys on MCP and Python):
+
+```json
+{"engine":"example","engine_version":"1.0","weights_revision":"weights-1",
+ "window_id":"trial-1","expected_requests":100,"concurrency":8}
+```
+
+This is a **planned** post-warmup window, not an observation. `serving_identity`
+lists the expected labels, image revisions, effective TP/EP, replica and
+batch layout, cache policy and traffic/deployment revisions. The configured
+concurrency is a run label, not a queue-depth prediction. `prediction_revision`
+detects accidental edits to the saved forecast; it does not authenticate a log.
+
+For `cluster reconcile --prediction plan.json --serving-log log.json`, record
+the **actual** deployment and window in the log. Supply the fields named in
+`serving_identity` independently (do not copy the prediction as evidence),
+plus `evidence_kind: "observed"` for caller-attested observations. Use a JSON
+object with that `identity` header and a `requests` array, or repeat the
+fields on every JSONL/CSV record. Every request needs a distinct `request_id`,
+positive finite `ttft_ms` and `tpot_ms` for that same request. Mixed header
+and row labels must agree. Report synthetic inputs as `evidence_kind: "synthetic"`.
+
+`parsed_evidence.serving_log` reports the independent labels and valid/paired
+counts. Top-level revisions identify the forecast, **not** the log.
+`serving_window` checks identity separately from coverage. P99 comparison
+requires the entire planned window of at least 100 requests (a coverage
+policy, not a statistical confidence guarantee). Unbound, incomplete and
+synthetic serving inputs remain `UNVERIFIED` even when `numeric_status` agrees.
+Only an eligible confirmed window may suggest a TTFT scale; it is not applied
+automatically. `CONFIRMED` means numerical agreement within tolerance in the
+reported scope, not independent authentication, SLO compliance or a guarantee
+for another window. Other cluster traces retain numeric diagnostics, not
+permission to recalibrate from an unbound log.
+
 For tensor entries use `--batch-size` for B, `--seq-len` or `--prompt-len` for
 new tokens T, and `--context-len` for a separate context S (defaults to T).
 The corresponding Python and MCP keys are `batch_size`, `seq_len` or

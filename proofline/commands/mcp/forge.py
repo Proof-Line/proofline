@@ -112,7 +112,7 @@ def description() -> dict[str, Any]:
         "phase": _s(enum=["training", "inference"]),
         "emit_sfu_offload": _b(default=True),
         "sfu_max_abs_err": _n(gt=0.0),
-        "top_k": _i(1, 32, default=5),
+        "top_k": _i(1, 32, desc="Candidates per target; single default 5, comparison default 3"),
         "source_path": _ns("Path to CUDA/HIP/Metal/Triton kernel source file to audit"),
         "source_code": _ns("Inline CUDA/HIP/Metal/Triton kernel source code to audit"),
         "filename": _ns("Optional virtual filename hint for language detection"),
@@ -433,8 +433,22 @@ def _fx_codegen(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, A
     return forge_ir(subject, target, "fx_codegen", **workload, **options)
 
 
+def _microkernel_options(args: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "dtype": _req_nonempty_str(args, "dtype", effective_settings("forge")["dtype"]),
+        **{
+            key: _req_strict_int(args, key, 1, min_val=1)
+            for key in ("batch", "num_q_heads", "q_len", "kv_len", "head_dim")
+            if key in args
+        },
+        "causal": _req_strict_bool(args, "causal", True),
+        "causal_alignment": _req_nonempty_str(args, "causal_alignment", "bottom_right"),
+        "op_kind": _opt_nonempty_str(args, "op_kind"),
+        "phase": _opt_nonempty_str(args, "phase"),
+    }
+
+
 def _microkernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
-    policy: dict[str, Any] = effective_settings("forge")
     fam: str | None = _opt_nonempty_str(args, "microkernel_family")
     if fam is None and "ir" not in args:
         raise ValueError("proofline_forge(microkernel) requires 'microkernel_family' or 'ir'")
@@ -447,28 +461,18 @@ def _microkernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, 
         target,
         family=fam,
         compare_gpus=cmp_gpus,
-        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        batch=_req_strict_int(args, "batch", 4, min_val=1),
-        num_q_heads=_req_strict_int(args, "num_q_heads", 12, min_val=1),
-        q_len=_req_strict_int(args, "q_len", 2048, min_val=1),
-        kv_len=_req_strict_int(args, "kv_len", 2048, min_val=1) if "kv_len" in args else None,
-        head_dim=_req_strict_int(args, "head_dim", 64, min_val=1),
-        causal=_req_strict_bool(args, "causal", True),
-        causal_alignment=_req_nonempty_str(args, "causal_alignment", "bottom_right"),
-        op_kind=_opt_nonempty_str(args, "op_kind"),
-        phase=_opt_nonempty_str(args, "phase"),
+        **_microkernel_options(args),
         emit_sfu_offload=_req_strict_bool(args, "emit_sfu_offload", True),
         sfu_max_abs_err=_req_strict_float(args, "sfu_max_abs_err", 5e-5, min_val=0.0, exclusive_min=True)
         if "sfu_max_abs_err" in args
         else None,
-        top_k=_req_strict_int(args, "top_k", 5, min_val=1, max_val=32),
+        top_k=_req_strict_int(args, "top_k", 5, min_val=1, max_val=32) if "top_k" in args else None,
     )
 
 
 def _audit_kernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str, Any]:
     from pathlib import Path
 
-    policy: dict[str, Any] = effective_settings("forge")
     src_path = _opt_nonempty_str(args, "source_path")
     src_code = _opt_nonempty_str(args, "source_code")
     if bool(src_path) == bool(src_code):
@@ -482,16 +486,7 @@ def _audit_kernel(args: dict[str, Any], target: GPU | ConstraintIR) -> dict[str,
         source=source_obj,
         family=_opt_nonempty_str(args, "microkernel_family"),
         filename=_opt_nonempty_str(args, "filename"),
-        dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        batch=_req_strict_int(args, "batch", 4, min_val=1),
-        num_q_heads=_req_strict_int(args, "num_q_heads", 12, min_val=1),
-        q_len=_req_strict_int(args, "q_len", 2048, min_val=1),
-        kv_len=_req_strict_int(args, "kv_len", 2048, min_val=1) if "kv_len" in args else None,
-        head_dim=_req_strict_int(args, "head_dim", 64, min_val=1) if "head_dim" in args else None,
-        causal=_req_strict_bool(args, "causal", True),
-        causal_alignment=_req_nonempty_str(args, "causal_alignment", "bottom_right"),
-        op_kind=_opt_nonempty_str(args, "op_kind"),
-        phase=_opt_nonempty_str(args, "phase"),
+        **_microkernel_options(args),
     )
 
 

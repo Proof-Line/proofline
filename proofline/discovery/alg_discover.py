@@ -52,12 +52,31 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
     kind = str(report.get("kind", "discover"))
     lines: list[str] = []
 
+    if kind == "finite_protocol_verification":
+        lines.append(f"Proofline Discover [Protocol] | horizon={report['horizon']} | {report['status']}")
+        for side in ("candidate", "reference"):
+            data = report[side]
+            detail = data.get("reason") or f"{data['transitions']} transitions"
+            lines.append(f"  {side}: {data['status']} ({detail})")
+        if report["total_variation"] is not None:
+            lines.append(f"  Exact output TV: {report['total_variation']}")
+        if report["counterexample"]:
+            lines.append(f"  Differing prefix: {json.dumps(report['counterexample'])}")
+        if report.get("reason"):
+            lines.append(f"  {report['reason']}")
+        return "\n".join(lines)
+
     if kind == "egraph_algebraic_discovery":
         b = report["baseline"]
         d = report["discovered"]
         st = report["egraph_stats"]
         lines.append(f"Proofline Discover [E-Graph] | preset={report['preset']} | gpu={report['device']} | dtype={report['dtype']}")
         lines.append(f"  Saturation : {st['eclasses']} e-classes, {st['enodes']} e-nodes, {st['rule_applications']} rewrites")
+        if joint := st.get("joint_search"):
+            lines.append(
+                f"  Joint DAG  : {st['selection_source']} / {joint['stop']} ({joint['scored']} priced, "
+                f"{joint['trials']} trials); saturation fixed point={st['saturation_fixed_point']}"
+            )
         lines.append(f"  Baseline   : {b['expression']} -> {b['wall_us']:.3f} us | {b['flops']/1e6:.2f} MFLOP | {b['hbm_bytes']/1e6:.2f} MB | {b['kernels']} kernels")
         lines.append(f"  Discovered : {d['expression']} -> {d['wall_us']:.3f} us | {d['flops']/1e6:.2f} MFLOP | {d['hbm_bytes']/1e6:.2f} MB | {d['kernels']} kernels")
         lines.append(f"  Gain       : {report['speedup_x']:.2f}x wall | {report['flop_reduction_x']:.2f}x FLOPs | {report['hbm_reduction_x']:.2f}x HBM | stable={d['stability']['stable']}")

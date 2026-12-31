@@ -217,6 +217,59 @@ def _initializers(root, red, shift, offset):
     return list(dict.fromkeys(matches))
 
 
+def _expand_exponential_mixtures(root: IRNode, sums: Sequence[Reduce]) -> IRNode:
+    """Distribute a single additive exponential factor, never a cross product."""
+    replacements: dict[str, IRNode] = {}
+    for red in sums:
+        factors = list(_terms(red.body, "mul"))
+        for i, factor in enumerate(factors):
+            if not _is(factor, Binary, "add"):
+                continue
+            terms = list(_terms(factor, "add"))
+            if all(_is(term, Unary, "exp") for term in terms):
+                parts = [
+                    replace(
+                        red, body=_fold("mul", [*factors[:i], term, *factors[i + 1 :]])
+                    )
+                    for term in terms
+                ]
+                replacements[node_hash(red)] = _fold("add", parts)
+                break
+    return substitute(root, replacements)
+
+
+def _normalized_ratios(
+    root: IRNode,
+    scaled: Mapping[IRNode, tuple[Var, Var, bool]],
+) -> dict[str, IRNode]:
+    """Cancel the same positive scale from both sides of a normalized sum."""
+    result: dict[str, IRNode] = {}
+    for node in _walk(root):
+        if not _is(node, Binary, "div"):
+            continue
+        lhs, rhs = list(_terms(node.lhs, "add")), list(_terms(node.rhs, "add"))
+        if not all(term in scaled for term in (*lhs, *rhs)):
+            continue
+        peaks = dict.fromkeys(scaled[t][0] for t in rhs)
+        if not all(scaled[t][2] for t in rhs) or set(peaks) != {
+            scaled[t][0] for t in lhs
+        }:
+            continue
+        # One branch needs no exp. Otherwise restore only factors in [0, 1].
+        common = _fold("max", peaks)
+
+        def rescale(term: IRNode) -> IRNode:
+            peak, acc, _ = scaled[term]
+            if peak == common:
+                return acc
+            return Binary("mul", Unary("exp", Binary("sub", peak, common)), acc)
+
+        result[node_hash(node)] = Binary(
+            "div", _fold("add", map(rescale, lhs)), _fold("add", map(rescale, rhs))
+        )
+    return result
+
+
 def _exponential(root, sums):
     groups = {}
     for red in sums:
@@ -228,6 +281,7 @@ def _exponential(root, sums):
     for axis in dict.fromkeys(k[0] for k in groups):
         used = set(collect_vars(root))
         states, identity, branches, replacements = [], [], [], {}
+        scaled: dict[IRNode, tuple[Var, Var, bool]] = {}
         has_log = False
         for (r, digest, _), entries in groups.items():
             if r != axis:
@@ -255,6 +309,7 @@ def _exponential(root, sums):
                                      init_ir=coeff.to_dict() if coeff else None))
                     init.append(coeff.to_dict() if coeff else Const(0).to_dict())
                     if shift is None:
+                        scaled[red] = (peak, value, weight == Const(1))
                         log = Unary("log", red)
                         if log in set(_walk(root)):
                             replacements[node_hash(log)] = Binary("add", peak, Unary("log", value))
@@ -267,7 +322,8 @@ def _exponential(root, sums):
                                  offset_ir=offset.to_dict() if offset else None,
                                  init_offset=[offset.to_dict(), init] if offset else None,
                                  accumulators=accs, epilogue_extra=None))
-        epi = substitute(root, replacements)
+        ratios = _normalized_ratios(root, scaled)
+        epi = substitute(root, {**replacements, **ratios})
         if axis in bound_axes(epi):
             continue
         if isinstance(epi, Binary) and epi.op in ("add", "sub"):
@@ -279,6 +335,7 @@ def _exponential(root, sums):
         spec = _base(root, axis, family, branches, states, epi, identity,
                      "m_new=max(m1,m2); alpha_i=where(mi > -inf, exp(mi-m_new), 0); "
                      "a_p_new=a_p1*alpha_1+a_p2*alpha_2")
+        spec["normalized_ratios"] = len(ratios)
         # A nonzero seed is inserted once, never once per tile.
         spec["initial_state"] = [v for b in branches for v in
                                  ([b["offset_ir"], *b["init_offset"][1]] if b["init_offset"]
@@ -382,14 +439,15 @@ def verify_monoid_z3(monoid_spec: dict[str, Any]) -> dict[str, Any]:
     family = monoid_spec.get("family")
     start = perf_counter()
     result: dict[str, bool | str | float | None] = dict(available=False, proved=False, associativity_proved=False,
-                  equivalence_proved=False, overflow_safe=None, proof_method=None)
+                  equivalence_proved=False, overflow_safe=None, proof_method=None,
+                  merge_rescaling_nonpositive=None, proof_scope="real_family_merge_only")
     try:
         import z3
         result["available"] = True
         if family in (_EXP, _LOG, _PRODUCT):
             result["proof_method"] = "Z3 ground exponential identities and QF_LRA maxima"
             assoc, equiv, safe = _prove_exp(z3)
-            scope = "finite peaks, one arbitrary component; products follow componentwise"
+            scope = "finite peaks; componentwise merge only, not accumulation, epilogue or FP overflow"
         elif family == _CENTER:
             result["proof_method"] = "Z3 QF_NRA with positive denominators cleared"
             assoc, equiv, safe = _prove_center(z3)
@@ -398,7 +456,7 @@ def verify_monoid_z3(monoid_spec: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Unsupported merge family")
         proved = assoc and equiv and safe is not False
         result.update(associativity_proved=assoc, equivalence_proved=equiv,
-                      overflow_safe=safe, proved=proved,
+                      merge_rescaling_nonpositive=safe, proved=proved,
                       detail=("unsat: " if proved else "inconclusive: ") + scope)
     except (ImportError, ValueError, RuntimeError) as exc:
         result["detail"] = str(exc)
@@ -865,6 +923,14 @@ def discover_online_algorithm(expr_or_ir, dim_sizes, gpu=None, *, dtype=None,
         hbm = find_hbm_bottleneck_tensors(root, dim_sizes, bound, dtype=dtype)
         sums = list(dict.fromkeys(v for v in _walk(root) if _is(v, Reduce, "sum")))
         spec = _center(root, sums, dim_sizes) or _exponential(root, sums)
+        if not spec:
+            expanded = _expand_exponential_mixtures(root, sums)
+            if expanded != root:
+                reductions = dict.fromkeys(v for v in _walk(expanded) if _is(v, Reduce, "sum"))
+                spec = _exponential(expanded, reductions)
+                if spec:
+                    spec["out_indices"] = list(order(root))
+                    spec["expanded_exponential_mixture"] = True
         axis = spec["reduction_axis"] if spec else next((v.axis for v in _walk(root)
                                                          if isinstance(v, Reduce)), None)
         reason = witness = proof = cut = stability = parity = approx = None
@@ -894,6 +960,7 @@ def discover_online_algorithm(expr_or_ir, dim_sizes, gpu=None, *, dtype=None,
             cut = solve_remat_min_cut(spec, hbm, dim_sizes, bound, dtype=dtype)
             stability = infer_fp_error_bound("reduction" if spec["family"] == _CENTER else "lse_reduce",
                                              dtype=dtype, reduction_len=dim_sizes[axis], input_bound=scale)
+            stability = {**stability, "scope": "primitive_reduction_only", "covers_epilogue": False}
         else:
             reason = "NO_SUPPORTED_REDUCTION_LAW"
             for red in sums:
@@ -937,7 +1004,7 @@ def format_monoid_report(report: dict[str, Any]) -> str:
         lines.append(f"No exact match: {report['falsification_reason']}")
     lines.append(f"Estimated HBM: {report['naive_hbm_bytes']} -> "
                  f"{report['streamed_hbm_bytes']} bytes ({report['hbm_reduction_x']:.2f}x)")
-    for label, key, flag in (("Z3", "z3_proof", "proved"), ("CPU", "cpu_parity", "verified")):
+    for label, key, flag in (("Z3 family merge", "z3_proof", "proved"), ("CPU sample", "cpu_parity", "verified")):
         check = report.get(key)
         lines.append(f"{label}: " + ("skipped" if not check else "passed" if check[flag] else "unverified"))
     if report.get("approximate_discovery"):

@@ -234,6 +234,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     )
     p_srv.add_argument("--request-mix", type=json.loads, metavar="JSON",
                        help="Array of {prompt_len, gen_len, weight} request buckets")
+    p_srv.add_argument("--serving-context", type=json.loads, metavar="JSON",
+                       help="Expected engine, weights, concurrency and run window; requires --arrival-qps")
     p_srv.add_argument("--arrival-qps", type=_parse_cli_pos_float, default=None)
     p_srv.add_argument("--ttft-p99-slo-ms", type=_parse_cli_pos_float, setting="ttft_p99_slo_ms")
     p_srv.add_argument("--tpot-p99-slo-ms", type=_parse_cli_pos_float, setting="tpot_p99_slo_ms")
@@ -438,6 +440,7 @@ def _solve_cluster(a: argparse.Namespace) -> dict[str, Any]:
             gen_len_cv=a.gen_cv,
             arrival_qps=a.arrival_qps,
             request_mix=a.request_mix,
+            serving_context=a.serving_context,
             ttft_p99_slo_ms=a.ttft_p99_slo_ms,
             tpot_p99_slo_ms=a.tpot_p99_slo_ms,
             base_prefix_hit_rate=a.prefix_hit,

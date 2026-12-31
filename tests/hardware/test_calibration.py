@@ -198,6 +198,24 @@ def test_a10_and_a10_measured_presets_and_community_overlay(tmp_path: Path) -> N
             assert ov_a10m.peak_flops("bf16") == pytest.approx(79.0236546449303e12)
             assert ov_a10m.peak_flops("fp16") == pytest.approx(76.79691297001442e12)
             assert ov_a10m.peak_flops("fp64") == pytest.approx(407.391965484618e9)
+            for dtype in ("bf16", "fp16", "fp32", "fp64", "fp16_accum"):
+                assert ov_a10m.peak_flops(dtype) == a10m.peak_flops(dtype)
+            assert ov_a10m.usable_vram_bytes() == a10m.usable_vram_bytes()
+
+
+def test_a10_community_gemm_predictions_replay_from_catalog() -> None:
+    from proofline.hardware.devices import GPU_PRESETS
+
+    path = Path(__file__).resolve().parents[2] / "benchmarks/community/a10_150w_calibration.md"
+    rows = [line for line in path.read_text().splitlines() if line.startswith("| ") and "GEMM `" in line]
+    assert len(rows) == 4
+    for row in rows:
+        label, _, nominal, calibrated = row.split("|")[1:5]
+        dtype = label.split()[0].lower()
+        size = int(label.split("`")[1].replace(",", ""))
+        for key, cell in (("a10", nominal), ("a10_measured", calibrated)):
+            predicted_ms = 2 * size**3 / GPU_PRESETS[key].peak_flops(dtype) * 1e3
+            assert cell.strip().startswith(f"`{predicted_ms:.3f} ms`")
 
 
 def test_fp32_envelope_selects_peak_across_probe_sizes() -> None:

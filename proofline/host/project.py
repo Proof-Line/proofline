@@ -6,7 +6,7 @@ import builtins
 import importlib.util
 import sys
 import threading
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -32,15 +32,20 @@ class ProjectModules:
     identically named packages and neither alters process import resolution.
     """
 
-    def __init__(self, path: Path) -> None:
-        if not path.is_file():
+    def __init__(self, path: Path, *, snapshot: Mapping[Path, bytes] | None = None) -> None:
+        if snapshot is None and not path.is_file():
             raise ValueError(
                 f"cannot load module from file: {str(path)!r} (file not found)"
             )
         self.base: Path = source_root(path)
         entry: Path = path.relative_to(self.base)
-        tree: SourceTree = SourceTree(self.base, {entry: path.read_bytes()}, {})
-        tree.collect(entry)
+        sources = (
+            {entry: path.read_bytes()} if snapshot is None else
+            {file.relative_to(self.base): data for file, data in snapshot.items()
+             if file.is_relative_to(self.base)}
+        )
+        tree = SourceTree(self.base, sources, {})
+        tree.collect(entry, sealed=snapshot is not None)
         self.sources: dict[str, tuple[Path, bytes]] = {
             _name(file): (self.base / file, data)
             for file, data in tree.originals.items()

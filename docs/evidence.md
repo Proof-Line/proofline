@@ -5,6 +5,22 @@ counter values) from **choices** (which events count as device copies, how to
 classify bottlenecks, how much analysis work to spend). The same trace can be
 replayed under another policy without changing the trace or recompiling a kernel.
 
+## Model bounds are not measurements
+
+A `bound_ladder` can contain only analytical tiers. In a trajectory, distributed,
+cluster training or concurrent proof, `measured` (also in `exact_rat`), both
+efficiencies, total gap and engineering headroom are **null**. The analytical
+taxes are still available. With no measurement, `is_sound` is unknown (null)
+unless the analytical tiers already contradict each other. A model floor,
+a serial queue estimate or a straggler forecast is not an observation.
+Cluster training's multi-objective intervals compare model estimates only.
+
+Only supply `BoundLadder(..., t_meas=...)` for an independently timed, matching
+workload in the same units. `measurement_status="provided"` reports the
+caller's assertion, not authentication. Four-tier certificates, intervals
+and ratios require this value. A measurement below a bound falsifies it;
+it is never raised to the predicted floor.
+
 ## Replay a semantic prediction
 
 `proofline gap --from ir MODEL.json --constraints DEVICE.json` and the
@@ -13,7 +29,17 @@ inline model as `target` (or `ir`), its `entry` and linkage facts, and the
 inline `constraints`. A live PyTorch selector with `--input` (MCP
 `target` with `input_spec`) is captured once and follows the same projection.
 The stage estimate and canonical floor use that single invocation, including
-the sampled branch. Select one evidence source:
+the sampled branch. For training-mode **forward** pairs use `gap --train`
+or MCP `eval_mode: false`: live capture and replay use that mode together.
+Saved images are not recaptured; the opposite mode remains a mismatch.
+CLI, MCP (including its advertised defaults) and `analyze_gap` resolve
+omitted GPU and precision via `defaults.gap`, inheriting unset fields from
+`defaults.analysis`. Explicit fields override these individually; supply
+either `gpu` or `constraints`, not both. The SDK engine keeps its pinned
+target. Without a model, a trace or hardware artifact provides standalone
+attribution, not a comparison against a prediction.
+
+Select one evidence source:
 
 | CLI | MCP | Compared quantity |
 | --- | --- | --- |

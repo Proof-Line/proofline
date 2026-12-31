@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
+import jsonschema
 import pytest
 
 from proofline.cli import main
@@ -38,6 +41,43 @@ def test_precision_search_policy_is_reversible(capsys: pytest.CaptureFixture[str
         dispatch("proofline_pareto", args | {"use_cuda_graph": None})
 
 
+@pytest.mark.parametrize("limit, status", [(1, "INCONCLUSIVE"), (2, "MISMATCH")])
+def test_protocol_check_does_not_require_a_device(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path, limit: int, status: str
+) -> None:
+    from proofline import verify_protocol
+
+    def output(symbol: str) -> dict[str, Any]:
+        return {"entry": "emit", "blocks": {
+            "emit": {"op": "emit", "value": symbol, "next": "done"}, "done": {"op": "halt"}
+        }}
+
+    req = {"candidate": output("b"), "reference": output("a"), "horizon": 1, "max_steps": limit}
+    report = verify_protocol(**req)
+    assert report["status"] == status and "device" not in report
+    text = json.dumps(req)
+    path = tmp_path / "check.json"
+    path.write_text(text)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(text))
+    for arg in (text, str(path), "-"):
+        assert _request(capsys, "discover", "protocol", arg) == report
+    main(["discover", "protocol", str(path)])
+    assert status in capsys.readouterr().out
+    args = {"action": "protocol", **req}
+    schema = discover.description()["inputSchema"]
+    jsonschema.validate(args, schema)
+    assert dispatch("proofline_discover", args) == report
+    for invalid in ({"gpu": "h100"}, {"horizon": True}, {"max_steps": 0}, {"candidate": {}}, {"reference": None}):
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(args | invalid, schema)
+        with pytest.raises(ValueError):
+            dispatch("proofline_discover", args | invalid)
+        with pytest.raises(SystemExit) as exit_info:
+            main(["discover", "protocol", json.dumps(req | invalid)])
+        assert exit_info.value.code == 2
+
+
 def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFixture[str]) -> None:
     base: tuple[str, ...] = ("discover", "einsum", "mk,kn->mn", "--dims", "m=8,n=16,k=32")
     args: dict[str, Any] = {
@@ -60,6 +100,41 @@ def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFi
         assert cleared == json.loads(json.dumps(dispatch("proofline_discover", args | {"atomic_dims": []})))
         assert default["hbl_multilevel_bound"]["atomic_dims"] == ["k"]
         assert cleared["hbl_multilevel_bound"]["atomic_dims"] == []
+
+
+@pytest.mark.parametrize("trials, stop", [(0, "disabled"), (1, "trial_limit"), (512, "exhausted")])
+def test_joint_extraction_replays_across_interfaces(
+    capsys: pytest.CaptureFixture[str], trials: int, stop: str
+) -> None:
+    from proofline import discover_egraph_from_expr
+
+    expr = "A @ (B @ C) + Softmax(A @ (B @ D))"
+    tensors = {k: {"shape": [512 if k == "A" else 384, 384], "const": False} for k in "ABCD"}
+    with use_config({"catalogs": {"algebra": {"egraph": {"max_joint_trials": trials}}}}):
+        report = discover_egraph_from_expr(expr, tensors, "h100", dtype="bf16")
+        assert report == _request(
+            capsys, "discover", "expr", expr, "--tensors", json.dumps(tensors), "--gpu", "h100", "--dtype", "bf16"
+        )
+        assert report == dispatch(
+            "proofline_discover",
+            {"action": "expr", "expression": expr, "tensors": tensors, "gpu": "h100", "dtype": "bf16"},
+        )
+    stats = report["egraph_stats"]
+    joint = stats["joint_search"]
+    assert stats["saturation_fixed_point"] and not stats["node_limit_hit"]
+    assert joint["stop"] == stop and joint["max_trials"] == trials
+    assert joint["complete"] is (stop == "exhausted")
+    assert joint["scored"] == joint["trials"] == min(9, trials)
+    assert stats["selection_source"] == ("joint" if trials else "local")
+    assert report["numerical_equivalence_witness"]["verified"] is True
+    assert report["baseline"]["wall_us"] == 8.011
+    assert report["discovered"]["wall_us"] == (6.755 if trials else 8.011)
+    if trials:
+        assert report["discovered"]["kernels"] == 5
+        terms = report["selected_dag"]["terms"]
+        products = [term for term in terms if term["op"] == "matmul"]
+        assert len(products) == 3
+        assert products[1]["inputs"][0] == products[2]["inputs"][0]
 
 
 def test_monoid_lowering_switches_follow_active_catalog(capsys: pytest.CaptureFixture[str]) -> None:
