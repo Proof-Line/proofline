@@ -198,7 +198,7 @@ def _resolve_attr(gm: fx.GraphModule, target: str) -> Any:
 def _mutated_state_keys(gm: fx.GraphModule, region: Region) -> set[tuple[str, int]]:
     """Collect underlying storage keys of parameters/buffers written anywhere in the graph."""
     storage_to_keys: dict[int, set[tuple[str, int]]] = {}
-    ops = region.operations()
+    ops = region.operations
     nodes = list(gm.graph.nodes)
     for node, op in zip(nodes, ops, strict=True):
         if node.op == "get_attr":
