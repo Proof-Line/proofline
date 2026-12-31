@@ -550,6 +550,15 @@ autograd, custom storage attributes or shared CPU backing returns a failure
 without a timing. Use trusted, pure functions: this is not a sandbox for
 closures or module state.
 
+Each side receives its own operands and reuses them across preflight,
+warmup and interleaved timing. Every call checks the full read-only backing,
+versions, Torch RNG and output/input aliases outside the timer. The result
+contract covers a single finite tensor, including dtype and shape, not the
+layout of a fresh output. Integers and booleans must match exactly. Floating
+and complex errors are evaluated in double precision relative to the
+reference, without first rounding to FP32. A mismatch discards the window;
+no partial median or speedup is reported.
+
 A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.

@@ -102,3 +102,65 @@ def test_rejection_does_not_materialize_lazy_storage(bench):
     report = bench(torch.neg, torch.neg, (lazy,))
     assert not report["parity_passed"] and report["failure"]
     assert torch._C._is_cow_tensor(lazy) and torch._C._is_cow_tensor(owner)
+
+
+@pytest.mark.parametrize("fail_at", [1, 2, 3, 4, 5])
+def test_every_pair_is_checked_and_a_late_error_discards_the_window(bench, fail_at):
+    calls = 0
+
+    def candidate(x):
+        nonlocal calls
+        calls += 1
+        return -x + int(calls == fail_at)
+
+    result = bench(torch.neg, candidate, (torch.ones(4),))
+    assert not result["parity_passed"]
+    assert result["parity_checks"] == calls == fail_at
+    assert result["max_abs_diff"] == 1
+    assert result["measured_us"] is None
+    assert "measured_ci95_us" not in result and "speedup_vs_ref_x" not in result
+
+
+@pytest.mark.parametrize("side", ["reference", "candidate"])
+@pytest.mark.parametrize("effect", ["version", "outside_view", "rng"])
+def test_state_checks_cover_either_side_even_when_values_match(bench, side, effect):
+    owner = torch.arange(8.0)
+    rng = torch.get_rng_state()
+    calls = 0
+
+    def impure(x):
+        nonlocal calls
+        calls += 1
+        if calls == 4:
+            if effect == "version":
+                x.copy_(x)
+            elif effect == "outside_view":
+                x._base.data[-1] = 99
+            else:
+                torch.rand(1)
+        return -x
+
+    pair = (impure, torch.neg) if side == "reference" else (torch.neg, impure)
+    result = bench(*pair, (owner[:3],))
+    assert not result["parity_passed"] and result["measured_us"] is None
+    assert result["parity_checks"] == 4 and result["max_abs_diff"] == 0
+    assert torch.equal(owner, torch.arange(8.0)) and owner._version == 0
+    assert torch.equal(rng, torch.get_rng_state())
+
+
+def test_comparison_does_not_round_away_errors_or_reverse_the_tolerance(bench):
+    for x, change in (
+        (torch.tensor([2**60]), 1),
+        (torch.tensor([1.0], dtype=torch.float64), 2**-40),
+        (torch.tensor([1j], dtype=torch.complex128), 1j * 2**-40),
+    ):
+        result = bench(torch.neg, lambda t: -t + change, (x,), atol=0, rtol=0)
+        assert not result["parity_passed"]
+    x = torch.tensor([1.0])
+    result = bench(lambda t: t + 0, lambda t: t + 1, (x,), atol=0, rtol=0.5)
+    assert not result["parity_passed"]
+    assert bench(lambda t: t + 1, lambda t: t + 0, (x,), atol=0, rtol=0.5)[
+        "parity_passed"
+    ]
+    assert not bench(lambda t: t, torch.clone, (x,))["parity_passed"]
+    assert not bench(torch.neg, lambda t: -t.double(), (x,))["parity_passed"]

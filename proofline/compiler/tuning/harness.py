@@ -24,11 +24,10 @@ def emit_operator_bench_harness(
     atol: float | None = None,
     identity: Mapping[str, Any] | None = None,
 ) -> str:
-    """Emit a self-contained runnable Python benchmark + FP32 parity harness script.
+    """Emit a Torch-only paired worker, checking preflight, warmup and timing.
 
-    Runs warmup, L2 flush, interleaved paired timing (CUDA events when available,
-    perf_counter on CPU), 95% bootstrap CI, and strict FP32 parity verification,
-    printing a JSON trial log compatible with `OperatorOptSession.record_trial`.
+    A failed pair invalidates the whole timing window. The CLI entry prints
+    metadata; executing trusted callables requires an explicit Python call.
     """
     options: dict[str, Any] = effective_settings("autoopt")
     dtype = options["dtype"] if dtype is None else dtype
