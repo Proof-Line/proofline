@@ -364,6 +364,28 @@ def test_worker_rejects_snapshot_storage_topology_drift(bench, source):
     assert "alias" in row["failure"] or "overlap" in row["failure"]
 
 
+@pytest.mark.parametrize("binding", ["same", "view", "wrapper"])
+@pytest.mark.parametrize("where", ["main", "cases", "factory"])
+def test_worker_input_alias_cannot_disappear_across_snapshots(bench, binding, where):
+    class Depends(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.zeros(4))
+
+        def forward(self, x):
+            return x + int(x.data_ptr() != self.buf.data_ptr())
+
+    model = Depends()
+    x = {"same": model.buf, "view": model.buf[:], "wrapper": torch.from_numpy(model.buf.numpy())}[binding]
+    assert not model(x).any()
+    extra = {"main": {}, "cases": {"cases": [(x,)]}, "factory": {"input_factory": lambda seed: (x,)}}
+    row = bench(lambda t: t + 1., model.forward, (x if where == "main" else x.clone(),), **extra[where])
+    assert not row["parity_passed"] and row["measured_us"] is None
+    assert "alias" in row["failure"] or "overlap" in row["failure"]
+    assert bench(lambda t: t + 1., model, (x.clone(),))["parity_passed"]
+    assert not x.any()
+
+
 def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
     class Aliased(torch.Tensor):
         def __deepcopy__(self, memo):

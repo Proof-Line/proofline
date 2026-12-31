@@ -284,6 +284,15 @@ class _ModuleState:
                 self.bindings.append((path, obj, members))
             todo.extend((f"{path}.{key}" if path else key, value) for key, value in members)
 
+    def check_inputs(self, inputs: tuple[Any, ...], *, error: type[Exception] = ValueError) -> None:
+        # The model and the input group are copied independently. That is
+        # only sound when no caller allocation crosses the boundary.
+        if self.tensors and inputs:
+            arguments = {_storage_key(t) for _, t in _operand_tensors(inputs)}
+            if not self.owners.isdisjoint(arguments):
+                raise error("Input tensor aliases module state")
+            _check_overlap(self.owners | arguments, error)
+
     def changed(self, *, ignore_root: set[str] | None = None) -> str | None:
         for path, obj, before in self.bindings:
             after = tuple(_members(obj))
@@ -323,6 +332,10 @@ def _check_views(
     if signature(original) != signature(private):
         raise error("Tensor snapshot changed aliases or view layout")
 
+    _check_overlap(stores, error)
+
+
+def _check_overlap(stores: set[Any], error: type[Exception]) -> None:
     # Separate frombuffer/from_numpy wrappers may cover the same bytes.
     # deepcopy keys by storage identity and cannot reproduce this overlap.
     ranges = []
@@ -364,12 +377,16 @@ def _tensor_memo(tensors: Iterable[Any]) -> dict[int, Any]:
     return memo
 
 
-def _copy_callable(model: _Callable, *, error: type[Exception] = ValueError) -> _Callable:
+def _copy_callable(
+    model: _Callable, *, error: type[Exception] = ValueError, inputs: tuple[Any, ...] = (),
+) -> _Callable:
     source = _ModuleState(model, error=error)
+    source.check_inputs(inputs, error=error)
     snapshot = copy.deepcopy(model, _tensor_memo(value for _, value in source.tensors.values()))
     # Even a new top-level object may retain a child, container or tensor view.
     # Check before changing modes or making the first call.
     private = _ModuleState(snapshot, error=error)
+    private.check_inputs(inputs, error=error)
     if not source.owners.isdisjoint(private.owners):
         raise error("Module snapshot shares module or tensor state with its source")
     _check_views(source.tensor_edges, private.tensor_edges, error=error)

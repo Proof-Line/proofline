@@ -82,6 +82,8 @@ def _call(fn, inputs, device, timed, flush):
     ):
         raise TypeError("only flat tensor and immutable scalar arguments are supported")
     state = _ModuleState(module) if module is not None else None
+    if state is not None:
+        state.check_inputs(inputs)
     tensors = tuple(t for _, t in state.tensors.values()) if state is not None else ()
     before = _snapshot(operands + tensors)
     # The outer fork restores the caller, but a draw inside this call would
@@ -212,6 +214,10 @@ def _measure(
             torch.random.fork_rng(devices=[device.index] if cuda else []),
             torch.cuda.device(device) if cuda else nullcontext(),
         ):
+            originals = tuple(
+                _ModuleState(owner) for fn in (ref_fn, cand_fn)
+                if (owner := _owner(fn)) is not None
+            )
             functions = (_copy_operator(ref_fn), _copy_operator(cand_fn))
             flush = (
                 torch.empty(l2_flush_mb * 262144, dtype=torch.int32, device=device)
@@ -220,6 +226,8 @@ def _measure(
             )
 
             def pair(args, expected=None, timed=False, reverse=False):
+                for original in originals:
+                    original.check_inputs(args)
                 values = [None, None]
                 for idx in (1, 0) if reverse else (0, 1):
                     values[idx] = _call(

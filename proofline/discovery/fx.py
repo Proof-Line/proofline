@@ -37,7 +37,7 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
         if torch.is_tensor(t) else t
         for t in example_input
     )
-    original = _copy_state(model).cpu().float().eval()
+    original = _copy_state(model, inputs=tuple(example_input)).cpu().float().eval()
     graph = _trace_snapshot(original)
     pure = all(op.effect == Effect.PURE for op in capture_fx(graph).operations)
     if pure:

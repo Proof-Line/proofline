@@ -372,6 +372,26 @@ def test_module_snapshot_validates_storage_topology(kind: str, semantics: str) -
     assert not model.a.any() and not model.b.any()
 
 
+@pytest.mark.parametrize("entry", ["exact", "algebraic", "discovery", "forge"])
+@pytest.mark.parametrize("binding", ["same", "view", "wrapper"])
+def test_live_inputs_cannot_alias_private_module_state(entry: str, binding: str) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import discover_fx_rewrites
+
+    model = _AliasPair("tied")
+    x = {"same": model.a, "view": model.a[:], "wrapper": torch.from_numpy(model.a.numpy())}[binding]
+    with pytest.raises(fx.proxy.TraceError, match="alias|overlap"):
+        if entry == "discovery":
+            discover_fx_rewrites(model, x, "h100", verify_numeric=False)
+        elif entry == "forge":
+            lower_fx_module_to_triton(model, x, "h100", verify_cpu=False)
+        else:
+            optimize_fx_module(model, x, semantics=entry)
+    assert not model.a.any() and not x.any()
+    graph, _ = optimize_fx_module(model, x.clone())
+    assert graph(x.clone()).tolist() == [1.] * 4
+
+
 class _Conjugate(nn.Module):
     def __init__(self):
         super().__init__()

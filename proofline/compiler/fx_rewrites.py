@@ -322,12 +322,12 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
 _Module = TypeVar("_Module", bound=nn.Module)
 
 
-def _copy_state(model: _Module) -> _Module:
+def _copy_state(model: _Module, *, inputs: tuple[Any, ...] = ()) -> _Module:
     # FX traces the class forward directly. Root hooks disappear, whereas
     # child hooks can run on a probe with a closure shared by the caller.
     if any(_has_custom_call(mod) for mod in model.modules()):
         raise fx.proxy.TraceError("Cannot isolate FX capture of custom module calls or hooks")
-    return _copy_callable(model, error=fx.proxy.TraceError)
+    return _copy_callable(model, error=fx.proxy.TraceError, inputs=inputs)
 
 
 class _CaptureRegistry(dict):
@@ -566,8 +566,10 @@ def _check_specialized_shapes(gm: fx.GraphModule, specialized: set[fx.Node]) -> 
     fx.map_arg(destinations, check)
 
 
-def _trace_snapshot(model: nn.Module, *, evaluate: bool = True) -> fx.GraphModule:
-    snapshot = _copy_state(model)
+def _trace_snapshot(
+    model: nn.Module, *, evaluate: bool = True, inputs: tuple[Any, ...] = (),
+) -> fx.GraphModule:
+    snapshot = _copy_state(model, inputs=inputs)
     if evaluate:
         snapshot.eval()
     tracer = _BufferTracer()
@@ -613,7 +615,7 @@ def optimize_fx_module(
         if isinstance(tensor, torch.Tensor) and tensor.is_cuda
     }
     with torch.random.fork_rng(devices=sorted(devices)):
-        gm: fx.GraphModule = _trace_snapshot(model)
+        gm: fx.GraphModule = _trace_snapshot(model, inputs=supplied)
         if semantics != "exact" and policy.enabled.intersection(
             {"identities", "matrix_chain", "eval_batch_norm"}
         ):

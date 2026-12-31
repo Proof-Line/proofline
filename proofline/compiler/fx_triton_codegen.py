@@ -242,7 +242,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     # Never substitute the live caller on a failed copy. Preserve the
     # requested training flags, including mixed-mode submodules.
     with torch.no_grad(), torch.random.fork_rng(devices=[]):
-        model_copy = _copy_state(model).cpu()
+        model_copy = _copy_state(model, inputs=raw_args).cpu()
         try:
             gm = _trace_snapshot(model_copy, evaluate=False)
         except Exception as exc:
