@@ -447,10 +447,14 @@ def _pack(gm: fx.GraphModule, calls: list[fx.Node], number: int) -> list[fx.Node
                 layer.bias is not None and layer.bias.requires_grad for layer in layers
             ),
         )
+    fused._proofline_packed_tags = tuple(str(c.target) for c in calls)  # type: ignore[attr-defined]
     call: fx.Node = _module_call(gm, f"_proofline_fused_linear_{number}", fused.eval(), calls[0])
     with gm.graph.inserting_before(calls[0]):
         split: fx.Node = gm.graph.call_function(torch.split, (call, sizes), {"dim": -1})
-        return [gm.graph.call_function(operator.getitem, (split, i)) for i in range(len(sizes))]
+        items: list[fx.Node] = [gm.graph.call_function(operator.getitem, (split, i)) for i in range(len(sizes))]
+        for item, orig_call in zip(items, calls, strict=True):
+            item.meta["proofline_split_tag"] = str(orig_call.target)
+        return items
 
 
 def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
@@ -711,6 +715,14 @@ def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> N
             node.meta["tensor_meta"] = observed.meta["tensor_meta"]
 
 
+def _input_contiguity_flags(supplied: tuple[Any, ...], placeholder_count: int) -> list[bool] | None:
+    if supplied and all(isinstance(x, int) and not isinstance(x, bool) for x in supplied):
+        return [True] * placeholder_count
+    if supplied and all(torch.is_tensor(x) for x in supplied) and len(supplied) == placeholder_count:
+        return [bool(x.is_contiguous()) for x in supplied]
+    return None
+
+
 def optimize_fx_module(
     model: nn.Module,
     example_input: Any,
@@ -718,6 +730,7 @@ def optimize_fx_module(
     rewrite_policy: str | None = None,
     semantics: str = "algebraic",
     verify: bool = False,
+    tcb: str = "auto",
 ) -> tuple[fx.GraphModule, dict[str, int]]:
     """Return a detached evaluation snapshot and per-pass rewrite counts.
 
@@ -726,7 +739,10 @@ def optimize_fx_module(
     Use semantics="exact" for pure expression reuse alone.
     Pass `verify=True` to run the dynamic multi-call differential oracle
     automatically and fall back `algebraic -> exact -> untouched` on drift.
+    `tcb` controls the Lean 4 DAG TCB static gate (`"auto"`, `"required"`, `"off"`).
     """
+    if tcb not in ("auto", "required", "off"):
+        raise ValueError(f"Unsupported tcb mode: {tcb!r} (expected 'auto', 'required', or 'off')")
     policy: RewritePolicy = resolve_rewrite_policy(rewrite_policy)
     supplied: tuple[Any, ...] = (
         tuple(example_input) if isinstance(example_input, (tuple, list)) else (example_input,)
@@ -754,7 +770,85 @@ def optimize_fx_module(
             else:
                 inputs = (torch.zeros(*example_input, dtype=torch.float32),)
             _propagate_shapes(gm, inputs)
-    stats = _materialize(gm, _plan(gm, policy, semantics))
+    orig_tcb_snapshot: tuple[str, str, str] | None = None
+    in_contig = _input_contiguity_flags(supplied, len(placeholders))
+    if tcb != "off":
+        from proofline.tcb.fx_extractor import extract_fx_dag
+
+        try:
+            orig_tcb_snapshot = extract_fx_dag(gm, input_contig=in_contig)
+        except ValueError:
+            orig_tcb_snapshot = None
+
+    plan: rewrites.Plan = _plan(gm, policy, semantics)
+    has_zero_action: bool = any(e.action == Action.ZERO for e in plan.edits)
+    stats = _materialize(gm, plan)
+
+    tcb_rejected: bool = False
+    tcb_verified_flag: int | None = None
+    if tcb != "off":
+        covered_edits = (
+            stats.get("zero_identity_eliminated", 0)
+            + stats.get("cse_eliminated", 0)
+            + stats.get("fused_shared_input_linear_groups", 0)
+        )
+        outside_edits = (
+            stats.get("eval_bn_folded", 0)
+            + stats.get("reassociated_matmul_chains", 0)
+            + (1 if has_zero_action else 0)
+        )
+        if orig_tcb_snapshot is not None and outside_edits == 0 and (covered_edits > 0 or tcb == "required"):
+            from proofline.tcb.client import check_tcb_request
+            from proofline.tcb.fx_extractor import extract_fx_dag
+
+            orig_has_opaque = ":opaque_" in orig_tcb_snapshot[0]
+            if not orig_has_opaque or tcb == "required":
+                try:
+                    opt_nodes, opt_outs, _ = extract_fx_dag(gm, input_contig=in_contig)
+                    kind = "linpack_dag" if stats.get("fused_shared_input_linear_groups", 0) > 0 else "fx_dag"
+                    req = f"{kind}|{orig_tcb_snapshot[0]}|{orig_tcb_snapshot[1]}|{opt_nodes}|{opt_outs}|{orig_tcb_snapshot[2]}"
+                    verdict = check_tcb_request(req, mode=tcb)  # type: ignore[arg-type]
+                    if verdict.status == "verified":
+                        tcb_verified_flag = 1
+                    elif verdict.status == "unavailable":
+                        tcb_verified_flag = 0
+                        if tcb == "required":
+                            tcb_rejected = True
+                    else:
+                        tcb_verified_flag = 0
+                        tcb_rejected = True
+                except ValueError:
+                    tcb_verified_flag = 0
+                    if tcb == "required":
+                        tcb_rejected = True
+        elif tcb == "required":
+            tcb_verified_flag = 0
+            tcb_rejected = True
+
+    if tcb_rejected:
+        if semantics != "exact":
+            gm_exact, stats_exact = optimize_fx_module(
+                model,
+                example_input,
+                rewrite_policy=rewrite_policy,
+                semantics="exact",
+                verify=verify,
+                tcb=tcb,
+            )
+            stats_exact["tcb_fallback"] = max(1, int(stats_exact.get("tcb_fallback", 0)))
+            return gm_exact, stats_exact
+        untouched = copy.deepcopy(model)
+        zero_stats = dict.fromkeys(stats, 0)
+        zero_stats["tcb_verified"] = 0
+        zero_stats["tcb_fallback"] = 2
+        if verify:
+            zero_stats["verification_passed"] = 1
+            zero_stats["verification_fallback"] = 2
+        return untouched, zero_stats
+
+    if (verify or tcb == "required") and tcb_verified_flag is not None:
+        stats["tcb_verified"] = tcb_verified_flag
+
     if verify:
         from proofline.compiler.op_contract_probe import verify_model_equivalence
 
@@ -787,6 +881,7 @@ def optimize_fx_module(
                 rewrite_policy=rewrite_policy,
                 semantics="exact",
                 verify=True,
+                tcb=tcb,
             )
             stats_exact["verification_fallback"] = max(1, int(stats_exact.get("verification_fallback", 0)))
             return gm_exact, stats_exact

@@ -22,6 +22,26 @@ env:
   MKL_NUM_THREADS: "1"
 
 jobs:
+  lean-tcb:
+    name: Lean 4 TCB / ubuntu-24.04
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Lean 4.34.1 via elan
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.1
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Build, axiom-audit, and self-test zero-dep proofline-tcb binary
+        run: python tools/build_lean_tcb.py
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: proofline-tcb-ubuntu-24.04
+          path: proofline/bin/proofline-tcb
+          if-no-files-found: error
+
   native:
     name: C++ kernel / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -31,6 +51,30 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2025]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install Lean 4.34.1 via elan (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain leanprover/lean4:v4.34.1
+          echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+      - name: Install Lean 4.34.1 via elan (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          curl.exe -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 -o elan-init.ps1
+          .\elan-init.ps1 -NoPrompt $true -DefaultToolchain leanprover/lean4:v4.34.1
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.elan\bin"
+      - name: Build, axiom-audit, and self-test proofline-tcb on ${{ matrix.os }}
+        run: python tools/build_lean_tcb.py
+      - name: Export PROOFLINE_TCB_BIN (Unix)
+        if: runner.os != 'Windows'
+        run: echo "PROOFLINE_TCB_BIN=${PWD}/proofline/bin/proofline-tcb" >> "${GITHUB_ENV}"
+      - name: Export PROOFLINE_TCB_BIN (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Add-Content -Path $env:GITHUB_ENV -Value "PROOFLINE_TCB_BIN=$PWD\proofline\bin\proofline-tcb.exe"
       # An uncaught exception in the Windows debug CRT can wait for an
       # interactive dialog for CTest's full default of 1,500 s per executable.
       - name: Build and test without Python
@@ -46,6 +90,7 @@ jobs:
           ctest --test-dir build/consumer -C Debug --timeout 90 --output-on-failure --no-tests=error
 
   test:
+    needs: [lean-tcb]
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -56,6 +101,12 @@ jobs:
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proofline-tcb-ubuntu-24.04
+          path: proofline/bin
+      - name: Enable executable bit on Lean TCB binary
+        run: chmod +x proofline/bin/proofline-tcb
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -106,9 +157,16 @@ jobs:
           candidate: "@narrow"
 
   package:
+    needs: [lean-tcb]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: proofline-tcb-ubuntu-24.04
+          path: ${{ runner.temp }}/tcb_artifact
+      - name: Enable executable bit on Lean TCB artifact
+        run: chmod +x "${{ runner.temp }}/tcb_artifact/proofline-tcb"
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
@@ -117,11 +175,12 @@ jobs:
           python -m pip install --upgrade build twine
           python -m build
           python -m twine check --strict dist/*
-      - name: Run from an isolated wheel installation
+      - name: Run from an isolated wheel installation (both without and with Lean TCB binary)
         run: |
           python -m venv "${RUNNER_TEMP}/wheel-env"
           "${RUNNER_TEMP}/wheel-env/bin/python" -m pip install --no-deps dist/*.whl
           "${RUNNER_TEMP}/wheel-env/bin/python" -I tests/packaging/check_wheel.py
+          PROOFLINE_TCB_BIN="${RUNNER_TEMP}/tcb_artifact/proofline-tcb" "${RUNNER_TEMP}/wheel-env/bin/python" -I tests/packaging/check_wheel.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: inputs.archive-sdist
         with:

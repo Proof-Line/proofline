@@ -97,6 +97,28 @@ def _split_reduction(
 """
 
 
+def verify_gemm_epilogue_plan(
+    split_k: int,
+    kernel_ops: Sequence[str],
+    host_ops: Sequence[str],
+    operations: Sequence[str],
+    *,
+    c_is_fp32: bool,
+    mode: str = "auto",
+) -> Any:
+    """Verify a GEMM CTA/host epilogue split through Proofline's Lean 4 TCB."""
+    from proofline.tcb.client import check_tcb_request
+    from proofline.tcb.fx_extractor import build_epilogue_request
+
+    req = build_epilogue_request(split_k, kernel_ops, host_ops, operations, c_is_fp32=c_is_fp32)
+    verdict = check_tcb_request(req, mode=mode)  # type: ignore[arg-type]
+    if verdict.status in ("rejected", "fault_fail_closed") or (
+        mode == "required" and not verdict.verified
+    ):
+        raise ValueError(f"Lean 4 TCB rejected GEMM epilogue plan: {verdict.raw_response}")
+    return verdict
+
+
 def _render_gemm_triton(
     m: int,
     n: int,
@@ -199,6 +221,15 @@ def _render_gemm_triton(
             raise ValueError(
                 f"Triton GEMM epilogue requires one of {sorted(lowering)}, got {op!r}"
             )
+    if operations:
+        verify_gemm_epilogue_plan(
+            split,
+            kernel_ops,
+            host_ops,
+            operations,
+            c_is_fp32=bool(host_ops),
+            mode="auto",
+        )
 
     acc_tl_dtype = "tl.float32" if fp32_accum else "tl.float16"
     dot_prec = ""

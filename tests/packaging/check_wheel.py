@@ -417,6 +417,20 @@ def main() -> None:
     pcc = certificates.emit_bound_ladder_cert(ladder_a)
     assert certificates.verify_certificate(pcc).verified
 
+    # Verify Lean 4 TCB framed client works in torch-free, numpy-free, z3-free wheels.
+    from proofline.tcb import client as tcb_client
+
+    hdr = tcb_client.encode_hex_header(4)
+    assert hdr == b"00000004:" and tcb_client.decode_hex_header(hdr) == 4
+    if tcb_client.find_tcb_binary() is not None:
+        v_ok = tcb_client.check_tcb_request("epilogue|1|bias|fp8_quant|bias,fp8_quant|1")
+        v_bad = tcb_client.check_tcb_request("epilogue|1|bias,fp8_quant||bias,fp8_quant|1")
+        assert v_ok.verified and not v_bad.verified
+        tcb_client.reset_default_tcb_client()
+    else:
+        v_unavail = tcb_client.check_tcb_request("epilogue|1|bias||bias|1")
+        assert not v_unavail.verified and v_unavail.status == "unavailable"
+
     assert GPU_PRESETS["h100"] == h100
     assert not {"torch", "numpy", "z3"}.intersection(sys.modules)
     print(f"Verified proofline {package.version} using {extension}")

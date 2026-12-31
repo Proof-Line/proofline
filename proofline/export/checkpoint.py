@@ -755,6 +755,40 @@ _CONTRACTS_
 """
 
 
+def verify_checkpoint_plan_tcb(
+    slots: tuple[nn.Module, ...] | list[nn.Module],
+    spans: list[tuple[int, int]],
+    emitted_guards: list[str],
+    *,
+    pure_block_types: tuple[type[nn.Module], ...] = (),
+    mode: str = "auto",
+) -> Any:
+    """Verify an activation-checkpointing span & guard plan via Proofline's Lean 4 TCB."""
+    from proofline.tcb.client import check_tcb_request
+    from proofline.tcb.fx_extractor import build_checkpoint_request
+
+    req = build_checkpoint_request(
+        slots, spans, emitted_guards, pure_block_types=pure_block_types
+    )
+    return check_tcb_request(req, mode=mode)  # type: ignore[arg-type]
+
+
+def _default_checkpoint_guards(slots: list[str], spans: list[tuple[int, int]]) -> list[str]:
+    guards = ["NoTorchFunctionMode", "NoTorchDispatchMode", "NoForwardAD", "NoHooks"]
+    for s, e in spans:
+        for idx in range(s, e):
+            guards.extend(
+                [
+                    f"SlotExactClass:{idx}:{slots[idx]}",
+                    f"SubtreeClosedWorld:{idx}",
+                    f"NoMutableBuffers:{idx}",
+                    f"NoInplace:{idx}",
+                    f"NoLazyParams:{idx}",
+                ]
+            )
+    return guards
+
+
 def checkpoint_source(
     source: str,
     name: str,
@@ -853,6 +887,24 @@ def checkpoint_source(
     )
     if not sites or not selected.feasible:
         return skip(selected.reason)
+    tcb_spans = [(i, i + 1) for i in sites]
+    pure_types = tuple({type(m) for m in chain.modules})
+    tcb_slot_names = [
+        "linear" if isinstance(m, nn.Linear)
+        else "layernorm" if isinstance(m, nn.LayerNorm)
+        else "relu" if (isinstance(m, nn.ReLU) and not m.inplace)
+        else "block"
+        for m in chain.modules
+    ]
+    tcb_verdict = verify_checkpoint_plan_tcb(
+        chain.modules,
+        tcb_spans,
+        _default_checkpoint_guards(tcb_slot_names, tcb_spans),
+        pure_block_types=pure_types,
+        mode="auto",
+    )
+    if tcb_verdict.status in ("rejected", "fault_fail_closed"):
+        return skip(f"Lean 4 TCB rejected checkpoint plan: {tcb_verdict.raw_response}")
     contracts: dict[
         int, tuple[tuple[int, ...], tuple[tuple[int, ...], ...], str, tuple[str, ...]]
     ] = {

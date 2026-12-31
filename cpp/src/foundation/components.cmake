@@ -8,4 +8,6 @@ target_sources(proofline_kernel
     include/proofline/roofline.hpp
     include/proofline/topology.hpp
     include/proofline/decimal.hpp
-    include/proofline/projection_lp.hpp)
+    include/proofline/projection_lp.hpp
+    include/proofline/tcb_process_client.hpp)
+proofline_check(foundation foundation tcb_process_client)
