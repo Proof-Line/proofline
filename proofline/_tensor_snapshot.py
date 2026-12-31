@@ -8,7 +8,7 @@ import types
 import warnings
 from collections.abc import Iterable, Iterator
 from decimal import Decimal
-from enum import Enum
+from enum import Enum, EnumMeta
 from fractions import Fraction
 from itertools import pairwise
 from typing import Any, TypeVar
@@ -285,6 +285,7 @@ class _ModuleState:
         self.bindings: list[tuple[str, Any, tuple[tuple[str, Any], ...]]] = []
         self.structure: list[tuple[Any, ...]] = []
         seen: dict[int, int] = {}
+        checked_classes: set[int] = set()
         todo: list[tuple[str, Any]] = [("", root)]
         while todo:
             path, obj = todo.pop()
@@ -305,7 +306,12 @@ class _ModuleState:
                 value = obj.hex() if type(obj) is float else obj
                 self.structure.append((path, type(obj), value))
                 continue
-            if isinstance(obj, (type, Enum, types.FunctionType, types.BuiltinFunctionType)):
+            # Enum members are process-wide singletons. Even a member
+            # with a scalar value and no custom fields can acquire state
+            # on its first call. A post-call check is already too late.
+            if issubclass(type(obj), (Enum, EnumMeta)):
+                raise error(f"Cannot isolate shared Enum state at {path or '<root>'}")
+            if isinstance(obj, (type, types.FunctionType, types.BuiltinFunctionType)):
                 self.structure.append((path, id(obj)))
             # GraphModule regenerates a fresh Python class for each copy.
             kind = torch.fx.GraphModule if isinstance(obj, torch.fx.GraphModule) else type(obj)
@@ -333,7 +339,7 @@ class _ModuleState:
                 todo.append((f"{path}.__defaults__", obj.__defaults__))
                 todo.append((f"{path}.__kwdefaults__", obj.__kwdefaults__))
                 continue
-            if isinstance(obj, (type, Enum, torch.fx.Graph)):
+            if isinstance(obj, (type, torch.fx.Graph)):
                 continue
             if isinstance(obj, slice):
                 todo.extend((path, item) for item in (obj.start, obj.stop, obj.step))
@@ -345,6 +351,16 @@ class _ModuleState:
                 isinstance(obj, _STATE_TYPES) or _has_inspectable_python_state(obj)
             ):
                 raise error(f"Cannot isolate opaque module state at {path}: {type(obj).__name__}")
+            # A class default is reachable via self just like an
+            # instance field, but is absent from the instance dictionary.
+            if type(obj) not in _CONTAINERS:
+                for cls in type(obj).__mro__:
+                    if id(cls) in checked_classes:
+                        continue
+                    checked_classes.add(id(cls))
+                    for name, default in type.__getattribute__(cls, "__dict__").items():
+                        if issubclass(type(default), (Enum, EnumMeta)):
+                            raise error(f"Cannot isolate shared Enum class default: {name}")
             members = tuple(_members(obj))
             if type(obj) not in (tuple, frozenset, torch.Size):
                 self.owners.add(id(obj))

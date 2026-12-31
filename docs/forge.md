@@ -562,6 +562,9 @@ the checked operator calls. For modules and their bound methods, the
 worker checks tensor values and versions as well as training flags, Python
 attributes and nested state (including ordinary containers and slots). Even
 an increment inside a dictionary invalidates an otherwise identical output.
+Do not store Enum members or Enum types in operator state. They can
+share writable attributes with the original even after a deep copy.
+For a fixed mode, store its plain scalar value instead.
 Do not store iterators, private random generators or opaque mutable objects
 on the module; their internal updates cannot be checked and the worker
 rejects them before timing.

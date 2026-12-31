@@ -781,6 +781,39 @@ def test_verifier_uses_source_input_flag_not_detach_default() -> None:
 
 
 @_LIVE_ENTRIES
+@pytest.mark.parametrize("binding", ["member", "nested", "type", "class_default"])
+def test_live_capture_refuses_shared_enum_state(entry: str, verify: bool, binding: str) -> None:
+    from enum import Enum
+
+    class Mode(Enum):
+        EVAL = 1
+
+        def __init__(self, value):
+            self.calls = 0
+
+    class Counter(nn.Module):
+        def forward(self, x):
+            mode = self.mode
+            if binding == "nested":
+                mode = mode["state"][0]
+            elif binding == "type":
+                mode = mode.EVAL
+            mode.calls += 1
+            return x + 1
+
+    model = Counter()
+    if binding == "class_default":
+        Counter.mode = Mode.EVAL
+    else:
+        model.mode = {"member": Mode.EVAL, "nested": {"state": [Mode.EVAL]}, "type": Mode}[binding]
+    x = torch.zeros(1, 2)
+    with pytest.raises(fx.proxy.TraceError, match="Enum"):
+        _capture_entry(model, x, entry, verify)
+    assert not Mode.EVAL.calls and not x.any() and x._version == 0
+    assert model(x).eq(1).all() and Mode.EVAL.calls == 1
+
+
+@_LIVE_ENTRIES
 @pytest.mark.parametrize("place", ["input", "buffer", "parameter", "nested"])
 def test_live_capture_refuses_inference_tensors_before_copy(place: str, entry: str, verify: bool) -> None:
     calls = []

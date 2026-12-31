@@ -211,6 +211,10 @@ As with shape propagation, only run trusted models.
 Keep custom Python
 attributes on the module, not the tensor. Tensor snapshots allow standard
 `nn.Buffer` registration flags but refuse arbitrary attached state.
+Keep Enum members and Enum classes out of the copied state, including
+class defaults. Deep copying a member returns the same singleton, so even
+a first attribute assignment would affect the original model. Store an
+ordinary immutable value (such as a mode string) instead.
 
 Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call

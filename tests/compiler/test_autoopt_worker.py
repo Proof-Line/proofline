@@ -415,6 +415,36 @@ def test_worker_input_alias_cannot_disappear_across_snapshots(bench, binding, wh
     assert not x.any()
 
 
+@pytest.mark.parametrize("reference", [True, False])
+@pytest.mark.parametrize("binding", ["member", "key", "fresh", "class_default"])
+def test_worker_refuses_shared_enum_state(bench, reference, binding):
+    from enum import IntEnum
+
+    class Mode(IntEnum):
+        EVAL = 1
+
+    class Counter(torch.nn.Module):
+        def forward(self, x):
+            mode = next(iter(self.mode)) if binding == "key" else self.mode
+            mode.calls = getattr(mode, "calls", 0) + 1
+            return x + 1
+
+    model = Counter()
+    if binding != "fresh":
+        Mode.EVAL.calls = 0
+    if binding == "class_default":
+        Counter.mode = Mode.EVAL
+    else:
+        model.mode = {Mode.EVAL: 1} if binding == "key" else Mode.EVAL
+    x = torch.zeros(1)
+    pair = (model.forward, lambda x: x + 1) if reference else (lambda x: x + 1, model)
+    row = bench(*pair, (x,))
+    assert not row["parity_passed"] and not row["speedup_valid"]
+    assert "Enum" in row["failure"] and row["measured_us"] is None
+    assert row["parity_checks"] == 0 and getattr(Mode.EVAL, "calls", None) == (None if binding == "fresh" else 0)
+    assert not x.any() and x._version == 0
+
+
 @pytest.mark.parametrize("place", ["input", "cases", "factory", "state", "output"])
 @pytest.mark.parametrize("reference", [True, False])
 def test_worker_refuses_inference_tensors(bench, place, reference):
