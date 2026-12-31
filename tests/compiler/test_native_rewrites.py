@@ -60,6 +60,195 @@ def test_source_and_executable_use_the_same_product_witness() -> None:
     torch.testing.assert_close(exact(x), model(x), atol=0, rtol=0)
 
 
+class _Increment(nn.Module):
+    def __init__(self, where: str):
+        super().__init__()
+        self.where = where
+        if where == "buffer":
+            self.register_buffer("count", torch.zeros(1, 2))
+
+    def forward(self, x):
+        if self.where == "buffer":
+            v = self.count
+            v += 1
+            return x + v
+        x += 1
+        return x * 2
+
+
+def _check_increments(model, x, where):
+    target = model.count if where == "buffer" else x
+    initial = target._version
+    for i in (1, 2, 3):
+        out = model(x)
+        assert out.eq(i if where == "buffer" else 2 * i).all()
+        assert target.eq(i).all() and target._version == initial + i
+        if where == "buffer":
+            assert model.count is target and not x.any()
+
+
+@pytest.mark.parametrize("where", ["buffer", "input"])
+@pytest.mark.parametrize("mode", ["exact", "algebraic"])
+def test_augmented_assignment_survives_capture_and_reload(where: str, mode: str) -> None:
+    from proofline.semantics import Effect, capture_fx
+
+    model = _Increment(where)
+    x = torch.zeros(1, 2)
+    graph, _ = optimize_fx_module(model, x, semantics=mode)
+    second, _ = optimize_fx_module(graph, x, semantics=mode)
+    buf = BytesIO()
+    torch.save(graph, buf)
+    buf.seek(0)
+    loaded = torch.load(buf, weights_only=False)
+    assert not x.any() and x._version == 0
+    for module in (graph, second, loaded):
+        _check_increments(module, x.clone(), where)
+        region = capture_fx(module)
+        write, = (op for op in region.operations if op.effect == Effect.WRITE)
+        assert write.id in region.live() and write.storage == region.operations[write.inputs[0]].storage
+    if where == "buffer":
+        assert not model.count.any() and model.count._version == 0
+
+
+@pytest.mark.parametrize("where", ["buffer", "input"])
+@pytest.mark.parametrize("verify", [True, False])
+def test_augmented_assignment_is_a_discovery_barrier(where: str, verify: bool) -> None:
+    from proofline.discovery.fx import (
+        detect_recurrence_semiring_in_module,
+        discover_fx_rewrites,
+    )
+
+    model = _Increment(where)
+    x = torch.zeros(1, 2)
+    kept, report = discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+    assert not report["promoted"] and report["kept_original_reason"] == "fx_effect_barrier"
+    assert report["numerical_parity"] == {"checked": False}
+    with pytest.raises(ValueError, match="effects"):
+        detect_recurrence_semiring_in_module(model, x, "h100")
+    assert not x.any() and x._version == 0
+    _check_increments(kept, x, where)
+    if where == "buffer":
+        assert model.count._version == 0 and not model.count.any()
+
+
+@pytest.mark.parametrize("where", ["buffer", "input"])
+@pytest.mark.parametrize("verify", [False, True])
+def test_augmented_assignment_in_forge_preserves_effects(where: str, verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+
+    model = _Increment(where)
+    x = torch.zeros(1, 2)
+    report = lower_fx_module_to_triton(model, x, "h100", dtype="fp32", verify_cpu=verify)
+    assert report["cpu_semantic_parity"]["verified"] is (True if verify else None)
+    assert not x.any() and x._version == 0
+    assert "iadd" in report["combined_code"]
+    if where == "buffer":
+        assert model.count._version == 0 and not model.count.any()
+
+
+@pytest.mark.parametrize("name", [
+    "iadd", "isub", "imul", "itruediv", "ifloordiv", "imod", "ipow",
+    "iand", "ior", "ixor", "ilshift", "irshift",
+])
+def test_augmented_assignment_keeps_dead_result_and_view_write(name: str) -> None:
+    import operator
+
+    op = getattr(operator, name)
+
+    class Update(nn.Module):
+        def forward(self, x):
+            v = x[:, 1:]
+            op(v, 2)
+            return x
+
+    x = torch.tensor([[-3, 5, 7]])
+    if name == "itruediv":
+        x = x.float()
+    expected = x.clone()
+    model = Update()
+    model(expected)
+    graph, _ = optimize_fx_module(model, x)
+    assert x._version == 0 and graph(x) is x
+    assert x._version == expected._version and torch.equal(x, expected)
+
+
+@pytest.mark.parametrize("kind", ["input", "view", "buffer", "dunder", "method"])
+def test_augmented_assignment_keeps_receiver_identity(kind: str) -> None:
+    class Update(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.zeros(1, 2))
+
+        def forward(self, x):
+            alias = self.buf if kind == "buffer" else x
+            if kind == "view":
+                alias = alias[:, 1:]
+            y = alias
+            if kind == "method":
+                y = y.add_(1)
+            elif kind == "dunder":
+                y = y.__iadd__(1)
+            else:
+                y += 1
+            return alias, y, y + int(y is alias)
+
+    x = torch.zeros(1, 2)
+    graph, _ = optimize_fx_module(Update(), x)
+    first, second, result = graph(x)
+    assert first is second and result.eq(2).all()
+
+
+@pytest.mark.parametrize("read", ["size", "shape", "expression", "numel"])
+def test_augmented_assignment_on_immutable_metadata_cannot_change_other_uses(read: str) -> None:
+    class Dimensions(nn.Module):
+        def forward(self, x):
+            if read == "numel":
+                n = torch.numel(x)
+            else:
+                n = x.shape[0] if read == "shape" else x.size(0)
+                if read == "expression":
+                    n = n * 2 + 1
+            original = n
+            n += 1
+            return x + (n - original)
+
+    x = torch.zeros(2)
+    graph, _ = optimize_fx_module(Dimensions(), x)
+    assert graph(x).eq(1).all() and not x.any()
+
+
+@pytest.mark.parametrize("place", ["attribute", "index"])
+def test_augmented_assignment_does_not_ignore_implicit_writeback(place: str) -> None:
+    class Assign(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(2))
+
+        def forward(self, x):
+            if place == "attribute":
+                self.count += 1
+            else:
+                x[0] += 1
+            return x + self.count
+
+    model, sample = Assign(), torch.zeros(2)
+    with pytest.raises(fx.proxy.TraceError, match="rebind|item assignment"):
+        optimize_fx_module(model, sample)
+    assert not sample.any() and not model.count.any()
+
+
+def test_augmented_matrix_product_still_allocates() -> None:
+    class Product(nn.Module):
+        def forward(self, x, y):
+            x @= y
+            return x
+
+    x = torch.eye(2)
+    graph, _ = optimize_fx_module(Product(), (x, x))
+    output = graph(x, x)
+    assert output is not x and torch.equal(x, output) and x._version == 0
+
+
 class Mutating(nn.Module):
     def forward(self, x: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         y: Tensor = torch.sin(x)

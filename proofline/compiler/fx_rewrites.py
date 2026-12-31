@@ -30,7 +30,7 @@ from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_pol
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
 from proofline.semantics import Effect, Region, capture_fx
-from proofline.semantics.fx import _RANDOM_FUNCTIONS, _has_custom_call
+from proofline.semantics.fx import _AUGMENTED, _RANDOM_FUNCTIONS, _has_custom_call
 from proofline.semantics.overload import overload_effects
 
 
@@ -437,7 +437,35 @@ class _ValueProxy(fx.Proxy):
         super().__setattr__(name, value)
 
 
-class _BufferProxy(_ValueProxy):
+class _TensorProxy(_ValueProxy):
+    """Tensor arithmetic has in-place methods; immutable dimensions do not."""
+
+    def __setitem__(self, index: Any, value: Any) -> NoReturn:
+        # x[i] += y also assigns the result back to the index. Recording
+        # only the view update would lose a scatter or a version change.
+        raise fx.proxy.TraceError("Cannot capture tensor item assignment")
+
+
+def _inplace_method(name: str) -> Any:
+    # FX's operator.iadd codegen rebinds the *source* local, even if it
+    # holds an immutable size. Record a Tensor method for tensor updates
+    # and leave Python's ordinary arithmetic fallback intact for sizes.
+    def update(self: _TensorProxy, *args: Any, **kwargs: Any) -> fx.Proxy:
+        self.tracer.create_proxy("call_method", name, (self, *args), kwargs)
+        # Return the identical object. The write stays live without users.
+        return self
+
+    return update
+
+
+for _method in _AUGMENTED | {
+    "add_", "sub_", "mul_", "div_", "floor_divide_", "remainder_", "pow_",
+    "bitwise_and_", "bitwise_or_", "bitwise_xor_", "bitwise_left_shift_", "bitwise_right_shift_",
+}:
+    setattr(_TensorProxy, _method, _inplace_method(_method))
+
+
+class _BufferProxy(_TensorProxy):
     """Only snapshot geometry is concrete; buffer data and writes stay in FX."""
 
     def __init__(self, node: fx.Node, tracer: _BufferTracer, shape: torch.Size) -> None:
@@ -527,6 +555,7 @@ class _BufferTracer(fx.Tracer):
         # FX also instantiates this tracer when deserializing generated code.
         self.buffer_shapes: dict[str, torch.Size] = {}
         self.specialized: set[fx.Node] = set()
+        self.immutable: set[fx.Node] = set()
         self.ties: tuple[int, ...] = ()
         self.arguments: list[fx.Proxy] = []
 
@@ -554,7 +583,16 @@ class _BufferTracer(fx.Tracer):
     def proxy(self, node: fx.Node) -> fx.Proxy:
         if node.op == "get_attr" and str(node.target) in self.buffer_shapes:
             return _BufferProxy(node, self, self.buffer_shapes[str(node.target)])
-        value = _ValueProxy(node, self)
+        if (
+            (node.op == "call_method" and node.target in {"size", "stride", "dim", "numel", "storage_offset", "item"})
+            or node.target is torch.numel
+            or (node.target is getattr and node.args[1] in {"shape", "ndim"})
+            or (getattr(node.target, "__module__", None) == "_operator"
+                and node.all_input_nodes and self.immutable.issuperset(node.all_input_nodes))
+        ):
+            self.immutable.add(node)
+            return _ValueProxy(node, self)
+        value = _TensorProxy(node, self)
         if self.ties and node.op == "placeholder" and len(self.arguments) < len(self.ties):
             if str(node.target).startswith("*"):
                 raise fx.proxy.TraceError("Cannot check repeated input identity through variadic placeholders")

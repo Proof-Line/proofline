@@ -55,6 +55,12 @@ _RANDOM_FUNCTIONS = frozenset(getattr(torch, name) for name in _RANDOM if hasatt
 _DROPOUT: frozenset[str] = _names(
     "dropout dropout1d dropout2d dropout3d alpha_dropout feature_dropout feature_alpha_dropout native_dropout"
 )
+# Tensor's augmented arithmetic updates and returns its receiver. There
+# is no Tensor.__imatmul__: Python falls back to allocating matmul.
+_AUGMENTED = _names(
+    "__iadd__ __isub__ __imul__ __itruediv__ __ifloordiv__ __imod__ __ipow__ "
+    "__iand__ __ior__ __ixor__ __ilshift__ __irshift__"
+)
 _PURE_OPERATORS: frozenset[Any] = frozenset(
     (
         operator.add,
@@ -239,7 +245,7 @@ def _call(
     out: Any = node.kwargs.get("out")
     if out is not None:
         return _writes([out], ids, destinations)
-    if name.endswith("_") and not name.endswith("__"):
+    if name in _AUGMENTED or (name.endswith("_") and not name.endswith("__")):
         if node.args and isinstance(node.args[0], (list, tuple)):
             return _writes([node.args[0]], ids, destinations)
         return Effect.WRITE, first

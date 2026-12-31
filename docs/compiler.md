@@ -203,8 +203,14 @@ this is rejected, as are potentially resizing `out=` destinations on the
 same storage. A disabled dropout, a dropout of an empty tensor or an
 element returned by a bulk in-place update may still refer to that buffer.
 Transposing an independent clone does not change the buffer.
-In-place tensor updates such as `self.count.copy_(value)`
-can be represented as runtime operations. Replacing the binding
+In-place tensor updates such as `self.count.copy_(value)` and augmented
+arithmetic on a local tensor alias (`v = self.count; v += 1`) or input
+are runtime writes. They update the original tensor even when the result
+is not used. Matrix `@=` still allocates, and arithmetic on symbolic
+dimensions such as `n = x.size(0); n += 1` does not write the input.
+Assigning back to an attribute or index (`self.count += 1` or
+`x[i] += 1`) has an extra writeback step and is rejected.
+Replacing the binding
 (`self.count = value`) is different: it can break aliases and change what
 an earlier read observes. Capture rejects assignments to registered
 buffers, parameters and submodules, including non-persistent and nested
