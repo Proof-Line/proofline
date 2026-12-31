@@ -119,17 +119,22 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     ):
         legacy: OperatorOptSession = OperatorOptSession.load(path)
         keys: list[dict[str, Any]] = legacy.next_batch(16, explore_neighbors=False)
-    assert len(keys) == 1
+    # A pre-keyed trial can no longer consume the first round or set a winner.
+    assert len(keys) == 2
     resumed: OperatorOptSession = OperatorOptSession.load(path)
     assert keys == resumed.next_batch(16, explore_neighbors=False)
-    best_us: float = resumed.state["best_measured_us"]
+    assert resumed.status()["quarantined_trials"] == 1
+    assert resumed.state["best_measured_us"] is None
+    assert resumed.state["quarantine"]["trials"] == state["trials"]
+    best_us: float = state["best_measured_us"]
     result: dict[str, Any] = resumed.observe(
         [
             {
-                "trial_key": keys[0]["trial_key"],
+                "trial_key": trial["trial_key"],
                 "parity_passed": True,
-                "measured_us": best_us * 1.5,
+                "measured_us": best_us * factor,
             }
+            for trial, factor in zip(keys, (1, 1.5), strict=True)
         ]
     )
     assert result["status"]["n_trials"] == 2

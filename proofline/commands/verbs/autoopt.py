@@ -323,7 +323,7 @@ def _cmd_autoopt(argv: list[str]) -> None:
         )
     elif a.action == "harness":
         sess = OperatorOptSession.load(a.state)
-        code: str = str(sess.state["bench_harness_code"])
+        code: str = sess.worker_source()
         if a.out:
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(code)

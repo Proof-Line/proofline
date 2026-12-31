@@ -5,19 +5,18 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline import __version__
 from proofline._compat import publish_records
 from proofline._native import tuning
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
-from proofline.compiler.tuning.execution import issue_programs, measurement_domain
+from proofline.compiler.tuning.checkpoints import install_plan, open_checkpoint, reissue
+from proofline.compiler.tuning.execution import measurement_domain
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
@@ -48,7 +47,6 @@ from proofline.compiler.tuning.semantic import (
     tuning_query,
     validate_replay,
 )
-from proofline.compiler.tuning.worker_protocol import WORKER_PROTOCOL
 from proofline.config import (
     Configuration,
     current_config,
@@ -154,67 +152,23 @@ class OperatorOptSession:
         dev: GPU = query.target.gpu
         subject: SemanticInput | None = query.subject
         state: dict[str, Any] = {
-            "session_id": uuid.uuid4().hex,
             "tuning_policy": dataclasses.asdict(TUNING["default"]),
-            "version": __version__,
-            "worker_protocol": WORKER_PROTOCOL,
             "gpu": dev.name,
             "gpu_spec": str(gpu) if isinstance(gpu, str) else dev.name,
             "gpu_dict": dataclasses.asdict(dev),
             "constraint_ir": query.target.constraints.to_dict(),
             "family_query": _family_query(plan["spec"]),
-            "dtype": plan["dtype"],
-            "spec": plan["spec"],
-            "model_floor_us": plan["model_floor_us"],
-            "baseline_wall_us": plan["baseline_wall_us"],
             "target_efficiency": float(target_efficiency),
             "max_rounds": _strict_int(max_rounds, "max_rounds", min_val=1, max_val=200),
             "patience": _strict_int(patience, "patience", min_val=1, max_val=50),
-            "round": 0,
-            "rounds_without_improvement": 0,
-            "calibration": {
-                "model_type": "uncalibrated",
-                "ratios": [],
-                "scale_factor": 1.0,
-                "factors": {
-                    "a_compute": 1.0,
-                    "a_memory": 1.0,
-                    "a_l2": 1.0,
-                    "a_launch": 1.0,
-                },
-                "loo_mape_pct": None,
-                "loo_mape_4factor_pct": None,
-                "loo_mape_scalar_pct": None,
-            },
-            "accuracy_pareto_summary": plan["accuracy_pareto_summary"],
-            "candidates": {
-                c["candidate_id"]: {**c, "status": "pending"} for c in plan["surviving_candidates"]
-            },
-            "seen_signatures": [c["config_signature"] for c in plan["surviving_candidates"]],
-            "pruned_initial": plan["pruned_candidates"],
-            "trials": [],
-            "best_candidate_id": None,
-            "best_measured_us": None,
-            "best_efficiency": 0.0,
-            "stop_status": "CONTINUE",
             "max_rel_noise": float(max_rel_noise),
             "use_merge": bool(use_merge),
             "eval_shapes": [dict(s) for s in eval_shapes] if eval_shapes else [],
             "heldout_shapes": [dict(s) for s in heldout_shapes] if heldout_shapes else [],
-            "pareto_frontier": {
-                "per_instance": {},
-                "pareto_ids": [],
-                "noisy_ids": [],
-                "merge_pairs": [],
-            },
-            "parity_contract": plan["parity_contract"],
-            "bench_harness_code": plan["bench_harness_code"],
-            **({"unplaced_backends": plan["unplaced_backends"]} if plan.get("unplaced_backends") else {}),
         }
         if subject is not None:
             state.update(identity(plan), semantic_ir=subject.document, semantic_options=subject.options)
-        if query.mode == "einsum":
-            state["bench_harness_code"] = issue_programs(state, Pending(state).programs)
+        install_plan(state, plan)
         sess: OperatorOptSession = cls(state_path, state)
         sess.save()
         return sess
@@ -239,10 +193,11 @@ class OperatorOptSession:
             # old defaults for planning without changing that worker's identity.
             data.setdefault("trial_spec", data["spec"])
             data["spec"] = resolved
+        session = cls(p, open_checkpoint(data))
         if "semantic_ir" in data or "semantic_revision" in data:
-            with _trial_environment(data) as query:
-                validate_replay(data, query.target)
-        return cls(p, data)
+            with _trial_environment(session._checkpoint()) as query:
+                validate_replay(session.state, query.target)
+        return session
 
     def _commit(self, state: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -255,17 +210,25 @@ class OperatorOptSession:
             os.replace(tmp, self.state_path)
         finally:
             tmp.unlink(missing_ok=True)
-        self.state.update(state)
+        self.state = state
+
+    def _require_active(self) -> None:
+        if self.state["stop_status"] == "REISSUE_REQUIRED":
+            raise ValueError("Historical observations quarantined; request a new batch first")
+
+    def worker_source(self) -> str:
+        """Return the current harness, never code retired with an old ledger."""
+        self._require_active()
+        return self.state["bench_harness_code"]
 
     def save(self) -> None:
+        self._require_active()
         self._commit(self.state)
 
     def _checkpoint(self) -> dict[str, Any]:
         # Pin the search ladders and calibration solver for a legacy session
         # on its first new proposal. Leave older snapshots readable as-is.
         state: dict[str, Any] = dict(self.state)
-        if "session_id" not in state:
-            state["session_id"] = uuid.uuid4().hex
         if "tuning_policy" not in state:
             state["tuning_policy"] = dataclasses.asdict(TUNING["default"])
         if "family_query" not in state:
@@ -297,6 +260,10 @@ class OperatorOptSession:
         size: int = _strict_int(batch_size, "batch_size", min_val=1, max_val=16)
         _strict_bool(explore_neighbors, "explore_neighbors")
         state: dict[str, Any] = self._checkpoint()
+        restarting = state["stop_status"] == "REISSUE_REQUIRED"
+        if restarting:
+            with _trial_environment(state) as query:
+                reissue(state, query)
         added: list[dict[str, Any]] = []
         merged_ids: list[str] = []
         pending: Pending = Pending(state)
@@ -335,7 +302,7 @@ class OperatorOptSession:
                         added.extend(nbrs)
         if added:
             batch = pending.rank(size, preview)
-        if added or state.keys() != self.state.keys():
+        if restarting or added or state.keys() != self.state.keys():
             self._commit(state)
         revision: str = state["constraint_ir"]["revision"]
         picked: list[dict[str, Any]] = [
@@ -383,6 +350,7 @@ class OperatorOptSession:
         ref_median_us: float | None = None,
     ) -> dict[str, Any]:
         """Record a reported result. Like observe(), require an explicit parity decision."""
+        self._require_active()
         cid: str = str(candidate_id).strip()
         if cid not in self.state["candidates"]:
             raise ValueError(f"Unknown candidate_id {cid!r}; known: {sorted(self.state['candidates'])}")
@@ -435,6 +403,7 @@ class OperatorOptSession:
             or not observations
         ):
             raise ValueError("observations must be a nonempty array")
+        self._require_active()
         state: dict[str, Any] = self._checkpoint()
         with _trial_environment(state) as query:
             snapshot: Snapshot = Snapshot(state)
@@ -752,6 +721,7 @@ class OperatorOptSession:
                 1 for c in self.state["candidates"].values() if c.get("status") == "pending"
             ),
             "n_trials": len(self.state["trials"]),
+            "quarantined_trials": len(self.state.get("quarantine", {}).get("trials", [])),
             "accuracy_pareto_summary": self.state.get("accuracy_pareto_summary"),
             "winning_config": best_cand.get("config") if best_cand else None,
             "winning_code_available": bool(best_cand and best_cand.get("code")),

@@ -608,6 +608,15 @@ an explicit boolean `parity_passed`. On the CLI supply exactly one of
 time must now provide the actual check result. A reported pass is a worker
 claim, not proof that the implementation is safe to install.
 
+Sessions without a current evidence version, worker protocol or keyed
+history open with `stop_status="REISSUE_REQUIRED"`. Inspection leaves the
+file untouched. Historical times cannot set a winner, calibration or
+routes, and the old harness cannot be exported. Request a new batch to
+replan from the saved problem and issue fresh keys and a new worker.
+The previous checkpoint remains under `state["quarantine"]` for audit.
+Remeasure; do not transplant an old result onto a new key. A newer,
+unknown protocol requires a reader that understands it.
+
 New sessions pin the resolved `parity_contract` in the proposal and the
 trial revision. A successful report cannot relax either tolerance. Use
 `error_report` for locator evidence, `bench_report` for a paired report,

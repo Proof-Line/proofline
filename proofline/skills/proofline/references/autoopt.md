@@ -37,6 +37,8 @@ retries are idempotent; conflicting or stale records reject the batch.
 Manual `record` needs `--parity-passed` or `--parity-failed` on the CLI
 and an explicit `parity_passed` boolean in Python or MCP. If no comparison
 was made, do not submit a passing trial.
+For `REISSUE_REQUIRED`, request a new batch, export the new harness
+and remeasure. Old results are quarantined, not calibration data.
 Review `accepted` and `status.stop_status` after observation. Request
 another batch only for `CONTINUE` with pending work. Check
 `best_candidate_id` and `winning_code_available` before export. Without

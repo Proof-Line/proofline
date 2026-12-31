@@ -243,8 +243,8 @@ class _Catalog:
         self.session_id: str = state["session_id"]
         self._state = state
         self.programs: dict[str, dict[str, Any]] = {}
-        # Legacy worker keys are durable. A semantic trial additionally binds
-        # the region and its two IR revisions, even for equal kernel shapes.
+        # A semantic trial additionally binds the region and its two IR
+        # revisions, even for equal kernel shapes.
         domain: tuple[Any, ...] = (
             state.get("trial_spec", state["spec"]),
             state.get("gpu_dict", state["gpu"]),
@@ -253,7 +253,7 @@ class _Catalog:
         if "parity_contract" in state:
             domain = (*domain, state["parity_contract"])
         if "worker_protocol" in state:
-            domain = (*domain, state["worker_protocol"])
+            domain = (*domain, state["worker_protocol"], state.get("evidence_version"))
         if "semantic_revision" in state:
             domain = (*domain, identity(state))
             if "binding_revision" not in state:

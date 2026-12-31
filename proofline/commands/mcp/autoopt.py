@@ -384,7 +384,7 @@ def _harness(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     session: OperatorOptSession = OperatorOptSession.load(_req_nonempty_str(args, "state_path"))
-    return {**session.status(), "bench_harness_code": session.state["bench_harness_code"]}
+    return {**session.status(), "bench_harness_code": session.worker_source()}
 
 
 def _export(args: dict[str, Any]) -> dict[str, Any]:
