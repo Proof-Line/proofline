@@ -34,6 +34,8 @@ from proofline.tcb.client import (
 from proofline.tcb.fx_extractor import (
     build_checkpoint_request,
     build_fx_rewrite_request,
+    build_matrix_chain_request,
+    build_revolve_window_request,
 )
 
 
@@ -357,3 +359,58 @@ def test_gemm_epilogue_and_checkpoint_tcb_plus_dynamic_boundary() -> None:
     torch_ckpt(m_dyn, x2, use_reentrant=False).sum().backward()
     g_ckpt = x2.grad.detach().clone()
     assert not torch.allclose(g_direct, g_ckpt, rtol=1e-4, atol=1e-4)  # Dynamic sigma catches it!
+
+
+def test_matrix_chain_and_revolve_window_tcb_soundness() -> None:
+    _require_tcb_binary()
+
+    # Algorithm 5: Matrix-chain reassociation (256x16 @ 16x256 @ 256x16)
+    # Left-assoc: 2*256*16*256 + 2*256*256*16 = 4,194,304 FLOPs
+    # Right-assoc: 2*16*256*16 + 2*256*16*16 = 262,144 FLOPs (16x cheaper!)
+    req_mc_ok = build_matrix_chain_request([256, 16, 256, 16], [0, 1, "*", 2, "*"], [0, 1, 2, "*", "*"])
+    v_mc_ok = check_tcb_request(req_mc_ok, mode="required")
+    assert v_mc_ok.verified and "flops=4194304->262144" in v_mc_ok.raw_response
+
+    # FLOP regression rejected
+    req_mc_reg = build_matrix_chain_request([256, 16, 256, 16], [0, 1, 2, "*", "*"], [0, 1, "*", 2, "*"])
+    v_mc_reg = check_tcb_request(req_mc_reg, mode="required")
+    assert not v_mc_reg.verified and "flop_regression" in v_mc_reg.raw_response
+
+    # Swapped operand order (non-commutative matmul!) rejected
+    req_mc_swap = build_matrix_chain_request([16, 16, 16, 16], [0, 1, "*", 2, "*"], [1, 0, "*", 2, "*"])
+    v_mc_swap = check_tcb_request(req_mc_swap, mode="required")
+    assert not v_mc_swap.verified and "opt_tree_leaves_mismatch" in v_mc_swap.raw_response
+
+    # Algorithm 6: Revolve recurrent checkpoint window
+    full_rec_guards = [
+        "NoTorchFunctionMode",
+        "NoTorchDispatchMode",
+        "NoForwardAD",
+        "NoHooks",
+        "StepSharedWeights",
+        "ZeroClockLeak",
+        "NoMutableBuffers",
+    ]
+    req_rev_ok = build_revolve_window_request(16, 4, [4, 8, 12], "block", full_rec_guards)
+    assert check_tcb_request(req_rev_ok, mode="required").verified
+
+    # Exceeds checkpoint budget (3 > 2) rejected
+    req_rev_bud = build_revolve_window_request(16, 2, [4, 8, 12], "block", full_rec_guards)
+    v_bud = check_tcb_request(req_rev_bud, mode="required")
+    assert not v_bud.verified and "checkpoint_budget_exceeded" in v_bud.raw_response
+
+    # Non-monotonic / out-of-bounds boundaries rejected
+    req_rev_ord = build_revolve_window_request(16, 4, [8, 4, 12], "block", full_rec_guards)
+    assert not check_tcb_request(req_rev_ord, mode="required").verified
+
+    # Impure step (BatchNorm / unknown op) rejected
+    req_rev_bn = build_revolve_window_request(16, 4, [4, 8, 12], "batchnorm", full_rec_guards)
+    v_bn = check_tcb_request(req_rev_bn, mode="required")
+    assert not v_bn.verified and "impure_recurrent_step" in v_bn.raw_response
+
+    # Missing ZeroClockLeak guard rejected
+    no_clock = [g for g in full_rec_guards if g != "ZeroClockLeak"]
+    req_rev_clk = build_revolve_window_request(16, 4, [4, 8, 12], "block", no_clock)
+    v_clk = check_tcb_request(req_rev_clk, mode="required")
+    assert not v_clk.verified and "undischarged_recurrent_guard:ZeroClockLeak" in v_clk.raw_response
+

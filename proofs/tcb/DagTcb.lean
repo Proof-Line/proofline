@@ -62,6 +62,10 @@ def opAxiom : String → OpAxiom
   | "linear"             => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
   | "linear_packed"      => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
   | "layernorm"          => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
+  | "rmsnorm"            => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
+  | "matmul"             => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
+  | "sdpa"               => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
+  | "conv2d"             => { pure := true,  producesContig := false, mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
   | "embedding_pure"     => { pure := true,  producesContig := true,  mayMaterializeContig := true,  preservesContig := true,  allocatesFresh := true,  observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
   | "split_slice"        => { pure := true,  producesContig := false, mayMaterializeContig := false, preservesContig := false, allocatesFresh := false, observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
   | "slice_strided"      => { pure := true,  producesContig := false, mayMaterializeContig := false, preservesContig := false, allocatesFresh := false, observesLayout := false, observesIdentity := false, tileLocalEpilogue := false }
@@ -546,7 +550,224 @@ theorem checkGuardedReplay_sound
     have hEx : ∃ x, x ∈ requiredReplayGuards slots spans ∧ x ∉ emittedGuards := ⟨g, hg, hNotIn⟩
     simp [List.filter_eq_nil_iff, hEx] at h
 
-/-! ## 7. Wire Parser for Full DAGs (`id:op:tag:arg0,arg1;...`) -/
+/-! ## 7. Algorithm 5 Verifier — Matrix-Chain Reassociation (Associativity + Exact Nat FLOPs) -/
+
+inductive ChainTree where
+  | leaf (idx : Nat)
+  | mul  (l r : ChainTree)
+  deriving DecidableEq, Repr
+
+def ChainTree.leaves : ChainTree → List Nat
+  | .leaf i  => [i]
+  | .mul l r => l.leaves ++ r.leaves
+
+theorem ChainTree.leaves_ne_nil (t : ChainTree) : t.leaves ≠ [] := by
+  induction t with
+  | leaf i => simp [ChainTree.leaves]
+  | mul l r ihl _ =>
+    simp only [ChainTree.leaves, ne_eq, List.append_eq_nil_iff]
+    intro h
+    exact ihl h.1
+
+def ChainTree.eval {α : Type} (f : α → α → α) (env : Nat → α) : ChainTree → α
+  | .leaf i  => env i
+  | .mul l r => f (l.eval f env) (r.eval f env)
+
+def evalNonEmpty {α : Type} (f : α → α → α) (fallback : α) : List α → α
+  | []      => fallback
+  | [a]     => a
+  | a :: b :: rest => f a (evalNonEmpty f fallback (b :: rest))
+
+theorem evalNonEmpty_append {α : Type} (f : α → α → α) (fallback : α)
+    (hAssoc : ∀ a b c, f (f a b) c = f a (f b c))
+    (xs ys : List α) (hx : xs ≠ []) (hy : ys ≠ []) :
+    evalNonEmpty f fallback (xs ++ ys) =
+      f (evalNonEmpty f fallback xs) (evalNonEmpty f fallback ys) := by
+  induction xs with
+  | nil => contradiction
+  | cons a rest ih =>
+    cases rest with
+    | nil =>
+      cases ys with
+      | nil => contradiction
+      | cons b bs => rfl
+    | cons b bs =>
+      have hRestNe : b :: bs ≠ [] := List.cons_ne_nil b bs
+      have hTailNe : (b :: bs) ++ ys ≠ [] := by simp
+      have hStep : evalNonEmpty f fallback ((a :: b :: bs) ++ ys) =
+          f a (evalNonEmpty f fallback ((b :: bs) ++ ys)) := by
+        cases hEq : (b :: bs) ++ ys with
+        | nil => exact False.elim (hTailNe hEq)
+        | cons c cs => simp [List.cons_append, hEq, evalNonEmpty]
+      rw [hStep, ih hRestNe]
+      simp [evalNonEmpty, hAssoc]
+
+theorem ChainTree.eval_eq_evalNonEmpty {α : Type} (f : α → α → α) (fallback : α)
+    (env : Nat → α) (hAssoc : ∀ a b c, f (f a b) c = f a (f b c)) (t : ChainTree) :
+    t.eval f env = evalNonEmpty f fallback (t.leaves.map env) := by
+  induction t with
+  | leaf i => rfl
+  | mul l r ihl ihr =>
+    simp only [ChainTree.eval, ChainTree.leaves, List.map_append]
+    have hl : l.leaves.map env ≠ [] := by
+      intro h; exact l.leaves_ne_nil (List.map_eq_nil_iff.mp h)
+    have hr : r.leaves.map env ≠ [] := by
+      intro h; exact r.leaves_ne_nil (List.map_eq_nil_iff.mp h)
+    rw [evalNonEmpty_append f fallback hAssoc _ _ hl hr, ihl, ihr]
+
+def ChainTree.shapeAndFlops (dims : List Nat) : ChainTree → Option (Nat × Nat × Nat)
+  | .leaf i =>
+    match dims[i]?, dims[i + 1]? with
+    | some r, some c => if r > 0 && c > 0 then some (r, c, 0) else none
+    | _, _           => none
+  | .mul l r =>
+    match l.shapeAndFlops dims, r.shapeAndFlops dims with
+    | some (m, k1, fl), some (k2, n, fr) =>
+      if k1 == k2 then some (m, n, fl + fr + 2 * m * k1 * n) else none
+    | _, _ => none
+
+def checkMatrixChainReassoc (dims : List Nat) (orig opt : ChainTree) :
+    Except String (Nat × Nat) :=
+  if dims.length < 3 || !dims.all (fun d => decide (d > 0)) then
+    .error "invalid_chain_dims"
+  else if orig.leaves != List.range (dims.length - 1) then
+    .error "orig_tree_leaves_mismatch"
+  else if opt.leaves != orig.leaves then
+    .error "opt_tree_leaves_mismatch"
+  else
+    match orig.shapeAndFlops dims, opt.shapeAndFlops dims with
+    | some (m1, n1, fOrig), some (m2, n2, fOpt) =>
+      if m1 != m2 || n1 != n2 then
+        .error "output_shape_mismatch"
+      else if fOpt > fOrig then
+        .error s!"flop_regression:{fOpt}>{fOrig}"
+      else
+        .ok (fOrig, fOpt)
+    | _, _ => .error "incompatible_matmul_dims"
+
+theorem checkMatrixChainReassoc_sound {α : Type} (f : α → α → α) (fallback : α)
+    (env : Nat → α) (hAssoc : ∀ a b c, f (f a b) c = f a (f b c))
+    (dims : List Nat) (orig opt : ChainTree) (fOrig fOpt : Nat)
+    (h : checkMatrixChainReassoc dims orig opt = .ok (fOrig, fOpt)) :
+    opt.eval f env = orig.eval f env ∧ fOpt ≤ fOrig := by
+  unfold checkMatrixChainReassoc at h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  rename_i hLeaves
+  have hEqLeaves : opt.leaves = orig.leaves := by
+    simpa [bne_iff_ne, Decidable.not_not] using hLeaves
+  split at h <;> try cases h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  rename_i hFlop
+  refine ⟨?_, Nat.le_of_not_lt (by simpa using hFlop)⟩
+  rw [ChainTree.eval_eq_evalNonEmpty f fallback env hAssoc opt,
+      ChainTree.eval_eq_evalNonEmpty f fallback env hAssoc orig,
+      hEqLeaves]
+
+/-! ## 8. Algorithm 6 Verifier — Recurrent / Revolve Checkpoint Schedule Soundness -/
+
+def recurrentReplayGuards : List String :=
+  ["NoTorchFunctionMode", "NoTorchDispatchMode", "NoForwardAD", "NoHooks",
+   "StepSharedWeights", "ZeroClockLeak", "NoMutableBuffers"]
+
+def strictlyIncreasingInBound (lo hi : Nat) : List Nat → Bool
+  | []      => decide (lo < hi)
+  | c :: cs => decide (lo < c) && strictlyIncreasingInBound c hi cs
+
+def segmentSpanSum (prev hi : Nat) : List Nat → Nat
+  | []      => hi - prev
+  | c :: cs => (c - prev) + segmentSpanSum c hi cs
+
+theorem segmentSpanSum_eq (prev hi : Nat) (cs : List Nat)
+    (hInc : strictlyIncreasingInBound prev hi cs = true) :
+    segmentSpanSum prev hi cs = hi - prev := by
+  induction cs generalizing prev with
+  | nil => rfl
+  | cons c rest ih =>
+    simp only [strictlyIncreasingInBound, Bool.and_eq_true, decide_eq_true_eq] at hInc
+    rcases hInc with ⟨hLt, hRest⟩
+    have hSub : c < hi := by
+      cases rest with
+      | nil => simpa [strictlyIncreasingInBound] using hRest
+      | cons c2 cs2 =>
+        -- prove by helper lemma: strictlyIncreasingInBound implies lo < hi
+        have hBound : ∀ a b l, strictlyIncreasingInBound a b l = true → a < b := by
+          intro a b l
+          induction l generalizing a with
+          | nil => intro h0; simpa [strictlyIncreasingInBound] using h0
+          | cons x xs ihx =>
+            intro h0
+            simp only [strictlyIncreasingInBound, Bool.and_eq_true, decide_eq_true_eq] at h0
+            exact Nat.lt_trans h0.1 (ihx x h0.2)
+        exact hBound c hi (c2 :: cs2) hRest
+    simp only [segmentSpanSum]
+    rw [ih c hRest]
+    omega
+
+def checkRevolveSchedule (horizon budget : Nat) (ckpts : List Nat) (stepOp : String)
+    (emittedGuards : List String) : Except String (List String) :=
+  if horizon == 0 || budget == 0 then
+    .error "invalid_horizon_or_budget"
+  else if ckpts.length > budget then
+    .error s!"checkpoint_budget_exceeded:{ckpts.length}>{budget}"
+  else if !strictlyIncreasingInBound 0 horizon ckpts then
+    .error "invalid_checkpoint_boundaries"
+  else if !(opAxiom stepOp).pure then
+    .error s!"impure_recurrent_step:{stepOp}"
+  else
+    let missing := recurrentReplayGuards.filter (fun g => !emittedGuards.contains g)
+    if !missing.isEmpty then
+      .error s!"undischarged_recurrent_guard:{String.intercalate "," missing}"
+    else
+      .ok [stepOp]
+
+theorem checkRevolveSchedule_sound (horizon budget : Nat) (ckpts : List Nat)
+    (stepOp : String) (emittedGuards axioms : List String)
+    (h : checkRevolveSchedule horizon budget ckpts stepOp emittedGuards = .ok axioms) :
+    ckpts.length ≤ budget ∧
+    segmentSpanSum 0 horizon ckpts = horizon ∧
+    (opAxiom stepOp).pure = true ∧
+    ∀ g ∈ recurrentReplayGuards, emittedGuards.contains g = true := by
+  unfold checkRevolveSchedule at h
+  split at h <;> try cases h
+  split at h <;> try cases h
+  rename_i hBud
+  split at h <;> try cases h
+  rename_i hInc
+  split at h <;> try cases h
+  rename_i hPure
+  have hIncT : strictlyIncreasingInBound 0 horizon ckpts = true := by simpa using hInc
+  have hPureT : (opAxiom stepOp).pure = true := by simpa using hPure
+  refine ⟨Nat.le_of_not_lt (by simpa using hBud), ?_, hPureT, ?_⟩
+  · simpa using segmentSpanSum_eq 0 horizon ckpts hIncT
+  · intro g hg
+    by_cases hmem : emittedGuards.contains g = true
+    · exact hmem
+    · exfalso
+      have hNotIn : g ∉ emittedGuards := by simpa [List.contains_iff_mem] using hmem
+      have hEx : ∃ x, x ∈ recurrentReplayGuards ∧ x ∉ emittedGuards := ⟨g, hg, hNotIn⟩
+      simp [List.filter_eq_nil_iff, hEx] at h
+
+/-! ## 9. Wire Parser for Full DAGs, Matrix Chains, and Revolve Schedules -/
+
+private def parseRpnStep (st : List ChainTree) (tok : String) : Option (List ChainTree) :=
+  if tok == "*" then
+    match st with
+    | r :: l :: rest => some (.mul l r :: rest)
+    | _              => none
+  else
+    match tok.toNat? with
+    | some idx => some (.leaf idx :: st)
+    | none     => none
+
+private def parseChainRpn (s : String) : Option ChainTree := do
+  let toks := if s.isEmpty then [] else (s.splitOn ",").filter (fun x => !x.isEmpty)
+  let st ← toks.foldlM parseRpnStep []
+  match st with
+  | [t] => some t
+  | _   => none
 
 private def splitNonEmpty (sep : String) (s : String) : List String :=
   if s.isEmpty then [] else (s.splitOn sep).filter (fun x => !x.isEmpty)
@@ -625,6 +846,19 @@ def checkRequest (req : String) : String :=
       fmt "replay" <|
         checkGuardedReplay (splitNonEmpty "," slotsStr) spans (splitNonEmpty "," guardStr)
     | none => "REJECTED|replay|bad_spans"
+  | ["matrix_chain", dimsStr, origRpn, optRpn] =>
+    match parseNatList "," dimsStr, parseChainRpn origRpn, parseChainRpn optRpn with
+    | some dims, some origT, some optT =>
+      match checkMatrixChainReassoc dims origT optT with
+      | .ok (fOrig, fOpt) => s!"VERIFIED|matrix_chain|flops={fOrig}->{fOpt}"
+      | .error msg        => s!"REJECTED|matrix_chain|{msg}"
+    | _, _, _ => "REJECTED|matrix_chain|parse_error"
+  | ["revolve_window", hStr, bStr, ckptsStr, stepOp, guardStr] =>
+    match hStr.toNat?, bStr.toNat?, parseNatList "," ckptsStr with
+    | some h, some b, some ckpts =>
+      fmt "revolve_window" <|
+        checkRevolveSchedule h b ckpts stepOp (splitNonEmpty "," guardStr)
+    | _, _, _ => "REJECTED|revolve_window|parse_error"
   | _ => "REJECTED|protocol|malformed_request"
 
 end Proofline.DagTCB

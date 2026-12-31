@@ -858,6 +858,8 @@ def test_certify_analysis_lower_bound_bridge_and_rewrite_lean_hygiene() -> None:
 
     for lean_name in ("RewriteAndLinkerSoundness.lean", "UnifiedTightLowerBounds.lean"):
         lean_file = REPO_ROOT / "proofs" / lean_name
+        if not lean_file.is_file():
+            lean_file = REPO_ROOT / "docs" / "formal_archive" / lean_name
         assert lean_file.is_file(), f"Missing {lean_file}"
         src = lean_file.read_text(encoding="utf-8")
         no_block = re.sub(r"/-.*?-/", "", src, flags=re.DOTALL)

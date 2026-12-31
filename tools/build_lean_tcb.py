@@ -32,6 +32,8 @@ REQUIRED_THEOREMS: tuple[str, ...] = (
     "Proofline.DagTCB.checkLinearPackDag_sound",
     "Proofline.DagTCB.checkEpilogueFusion_sound",
     "Proofline.DagTCB.checkGuardedReplay_sound",
+    "Proofline.DagTCB.checkMatrixChainReassoc_sound",
+    "Proofline.DagTCB.checkRevolveSchedule_sound",
 )
 _AXIOM_LINE_RE = re.compile(r"^'([^']+)'\s+depends on axioms:\s+\[([^\]]*)\]\s*$")
 
@@ -132,6 +134,13 @@ def _selftest_binary(binary: Path) -> None:
         assert send_frame(b"ping").startswith("PONG|")
         assert send_frame(b"epilogue|1|bias|fp8_quant|bias,fp8_quant|1").startswith("VERIFIED|")
         assert send_frame(b"epilogue|1|bias,fp8_quant||bias,fp8_quant|1").startswith("REJECTED|")
+        # Algorithm 5: Matrix-chain reassociation (256x16 @ 16x256 @ 256x16)
+        assert send_frame(b"matrix_chain|256,16,256,16|0,1,*,2,*|0,1,2,*,*").startswith("VERIFIED|")
+        assert send_frame(b"matrix_chain|256,16,256,16|0,1,2,*,*|0,1,*,2,*").startswith("REJECTED|")
+        # Algorithm 6: Revolve recurrent checkpoint schedule
+        g = "NoTorchFunctionMode,NoTorchDispatchMode,NoForwardAD,NoHooks,StepSharedWeights,ZeroClockLeak,NoMutableBuffers"
+        assert send_frame(f"revolve_window|16|4|4,8,12|block|{g}".encode("ascii")).startswith("VERIFIED|")
+        assert send_frame(f"revolve_window|16|2|4,8,12|block|{g}".encode("ascii")).startswith("REJECTED|")
         # Newline injection inside framed payload must be rejected WITHOUT desyncing stream
         r_nl = send_frame(b"epilogue|1|bias||bias|1\nping")
         assert r_nl.startswith("REJECTED|") and "illegal_newline" in r_nl

@@ -228,7 +228,10 @@ def test_optimal_parallelism_recommender_and_formal_proofs(tmp_path: Path) -> No
     if lean_bin:
         assert lean_cert["verified"] is True
 
-    assert (ROOT / "proofs" / "DistributedCollectivesBounds.lean").is_file()
+    assert (
+        (ROOT / "proofs" / "DistributedCollectivesBounds.lean").is_file()
+        or (ROOT / "docs" / "formal_archive" / "DistributedCollectivesBounds.lean").is_file()
+    )
 
 
 def test_adversarial_edge_cases_and_core_only_imports(tmp_path: Path) -> None:

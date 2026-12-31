@@ -85,6 +85,10 @@ def _classify_call_function(
         return "sigmoid", "", t_args
     if fn in (torch.tanh, F.tanh) and len(t_args) == 1:
         return "tanh", "", t_args
+    if fn in (torch.matmul, operator.matmul) and len(t_args) == 2 and not kw:
+        return "matmul", "", t_args
+    if fn is F.scaled_dot_product_attention and len(t_args) >= 3:
+        return "sdpa", "", t_args[:3]
     if fn is torch.transpose and len(t_args) == 1:
         return "transpose", "", t_args
 
@@ -158,6 +162,10 @@ def _classify_call_module(
         return "batchnorm", tag, t_args, None
     if isinstance(submod, nn.LayerNorm):
         return "layernorm", tag, t_args, None
+    if hasattr(nn, "RMSNorm") and isinstance(submod, nn.RMSNorm):
+        return "rmsnorm", tag, t_args, None
+    if isinstance(submod, nn.Conv2d):
+        return "conv2d", tag, t_args, None
     if isinstance(submod, nn.ReLU):
         return ("opaque_inplace_relu" if submod.inplace else "relu"), (tag if submod.inplace else ""), t_args, None
     if isinstance(submod, nn.SiLU):
@@ -295,3 +303,33 @@ def build_epilogue_request(
         f"{','.join(_sanitize_tag(o) for o in orig_ops)}|"
         f"{1 if c_is_fp32 else 0}"
     )
+
+
+def build_matrix_chain_request(
+    dims: Sequence[int],
+    orig_rpn: Sequence[str | int],
+    opt_rpn: Sequence[str | int],
+) -> str:
+    """Build a Lean 4 TCB `matrix_chain` verification request.
+
+    `dims` has length `k + 1` for `k` matrices (`M_i` has shape `(dims[i], dims[i+1])`).
+    `orig_rpn` / `opt_rpn` encode binary parenthesizations in postfix RPN, e.g.
+    `[0, 1, "*", 2, "*"]` for `(M0 @ M1) @ M2` and `[0, 1, 2, "*", "*"]` for `M0 @ (M1 @ M2)`.
+    """
+    dims_s = ",".join(str(int(d)) for d in dims)
+    orig_s = ",".join(str(t) for t in orig_rpn)
+    opt_s = ",".join(str(t) for t in opt_rpn)
+    return f"matrix_chain|{dims_s}|{orig_s}|{opt_s}"
+
+
+def build_revolve_window_request(
+    horizon: int,
+    budget: int,
+    checkpoints: Sequence[int],
+    step_op: str,
+    emitted_guards: Sequence[str],
+) -> str:
+    """Build a Lean 4 TCB `revolve_window` verification request for recurrent checkpointing."""
+    ckpts_s = ",".join(str(int(c)) for c in checkpoints)
+    guards_s = ",".join(g for g in emitted_guards)
+    return f"revolve_window|{int(horizon)}|{int(budget)}|{ckpts_s}|{_sanitize_tag(step_op)}|{guards_s}"

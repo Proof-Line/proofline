@@ -12,6 +12,7 @@ from examples.quickstart_models import mlp_block
 from proofline import GPU_PRESETS, dag_from_torch_module, prove_lower_bound_z3, prove_microarch_bound_z3
 
 PROOFS_DIR = Path(__file__).resolve().parents[1] / "proofs"
+ARCHIVE_DIR = Path(__file__).resolve().parents[1] / "docs" / "formal_archive"
 
 
 @pytest.mark.parametrize(
@@ -23,6 +24,8 @@ def test_lean4_operational_proofs_compile_cleanly(lean_file: str) -> None:
     if not lean_bin:
         pytest.skip("lean binary not installed on PATH")
     target = PROOFS_DIR / lean_file
+    if not target.is_file():
+        target = ARCHIVE_DIR / lean_file
     assert target.is_file()
     assert "sorry" not in target.read_text(encoding="utf-8")
     res = subprocess.run([lean_bin, "-DwarningAsError=true", str(target)], capture_output=True, text=True)
