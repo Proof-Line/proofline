@@ -311,8 +311,9 @@ def _check_views(
     private: Iterable[tuple[str, torch.Tensor]],
     *,
     error: type[Exception] = ValueError,
+    converted: bool = False,
 ) -> None:
-    """A disjoint copy must also preserve object ties and backing allocations."""
+    """A copy or device/dtype conversion must preserve object and storage ties."""
     stores: set[Any] = set()
 
     def signature(items: Iterable[tuple[str, torch.Tensor]]) -> list[tuple[Any, ...]]:
@@ -325,7 +326,8 @@ def _check_views(
             layout = (tuple(t.stride()), t.storage_offset()) if t.layout == torch.strided else ()
             result.append((
                 name, objects.setdefault(id(t), len(objects)), groups.setdefault(storage, len(groups)),
-                t.device, t.dtype, t.layout, tuple(t.shape), layout, t.is_conj(), t.is_neg(),
+                None if converted else (t.device, t.dtype), t.layout, tuple(t.shape), layout,
+                t.is_conj(), t.is_neg(),
             ))
         return result
 

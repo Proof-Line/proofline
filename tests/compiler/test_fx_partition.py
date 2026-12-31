@@ -219,6 +219,39 @@ def test_live_binding_preserves_lazy_input_aliases() -> None:
     assert samples[1].is_neg()
 
 
+def test_live_probe_preserves_repeated_input_objects() -> None:
+    from proofline.compiler.fx_triton_codegen import LiveModule, bind_live
+    from proofline.scheduling.defaults import kernel_target
+
+    class Combine(nn.Module):
+        def forward(self, x, y):
+            return x + y
+
+    x = torch.ones(4, 8, dtype=torch.float64)
+    live = LiveModule(Combine(), (x, x))
+    samples = bind_live(live, kernel_target("h100", caller="test"), "fp32").samples
+    assert samples[0] is samples[1] and samples[0] is not x
+
+
+@pytest.mark.parametrize("entry", ["forge", "discovery"])
+def test_fp32_probe_cannot_split_aliased_inputs(entry: str) -> None:
+    from proofline.discovery.fx import discover_fx_rewrites
+
+    class Effect(nn.Module):
+        def forward(self, x, y):
+            x.add_(1.)
+            return y
+
+    x = torch.zeros(4, 8, dtype=torch.float64)
+    inputs = x, x[:]
+    with pytest.raises(fx.proxy.TraceError, match="alias"):
+        if entry == "forge":
+            lower_fx_module_to_triton(Effect(), inputs, "h100", dtype="fp32", verify_cpu=True)
+        else:
+            discover_fx_rewrites(Effect(), inputs, "h100", verify_numeric=False)
+    assert not x.any()
+
+
 def test_cpu_verifier_does_not_resolve_lazy_inputs_before_the_reference() -> None:
     from proofline.compiler.lowering.parity import _verify_cpu_semantic_parity
 

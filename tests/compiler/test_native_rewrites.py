@@ -392,6 +392,29 @@ def test_live_inputs_cannot_alias_private_module_state(entry: str, binding: str)
     assert graph(x.clone()).tolist() == [1.] * 4
 
 
+@pytest.mark.parametrize("verify", [False, True])
+def test_fp32_probe_cannot_split_aliased_module_state(verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import discover_fx_rewrites
+
+    model = _AliasPair("tied")
+    model.a = torch.zeros(4, dtype=torch.float64)
+    model.b = model.a[:]
+    x = torch.zeros(4, 8)
+    with pytest.raises(fx.proxy.TraceError, match="alias"):
+        discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+    if verify:
+        with pytest.raises(fx.proxy.TraceError, match="alias"):
+            lower_fx_module_to_triton(model, x, "h100", dtype="fp32", verify_cpu=True)
+    else:
+        # Without an FP32 witness the CPU binding needs no conversion.
+        report = lower_fx_module_to_triton(model, x, "h100", dtype="fp32", verify_cpu=False)
+        assert report["cpu_semantic_parity"]["verified"] is None
+    graph, _ = optimize_fx_module(model, x)
+    assert [graph(x)[0, 0].item() for _ in range(3)] == [1, 2, 3]
+    assert not model.a.any() and model.a.data_ptr() == model.b.data_ptr()
+
+
 class _Conjugate(nn.Module):
     def __init__(self):
         super().__init__()

@@ -19,7 +19,13 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
-from proofline._tensor_snapshot import _copy_callable, _copy_operands, _ModuleState
+from proofline._tensor_snapshot import (
+    _check_views,
+    _copy_callable,
+    _copy_operands,
+    _ModuleState,
+    _operand_tensors,
+)
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
@@ -330,6 +336,39 @@ def _copy_state(model: _Module, *, inputs: tuple[Any, ...] = ()) -> _Module:
     return _copy_callable(model, error=fx.proxy.TraceError, inputs=inputs)
 
 
+def _cpu_state(model: _Module, inputs: tuple[Any, ...], *, fp32: bool) -> _Module:
+    """Moving registered tensors one at a time can silently split views."""
+    private = _copy_state(model, inputs=inputs).cpu()
+    if fp32:
+        private.float()
+    _check_views(
+        _ModuleState(model).tensor_edges, _ModuleState(private).tensor_edges,
+        error=fx.proxy.TraceError, converted=True,
+    )
+    return private
+
+
+def _detach_inputs(
+    inputs: tuple[Any, ...], *, cpu: bool = False, fp32: bool = False,
+) -> tuple[Any, ...]:
+    # Repeated arguments must still be the same object, not just views
+    # pointing to the same storage. Callers copy the group before use.
+    memo: dict[int, torch.Tensor] = {}
+    for _, t in _operand_tensors(inputs):
+        if id(t) in memo:
+            continue
+        value = t.detach()
+        if cpu:
+            value = value.cpu()
+        memo[id(t)] = value.float() if fp32 and value.is_floating_point() else value
+    result = tuple(memo.get(id(t), t) for t in inputs)
+    _check_views(
+        _operand_tensors(inputs), _operand_tensors(result),
+        error=fx.proxy.TraceError, converted=True,
+    )
+    return result
+
+
 class _CaptureRegistry(dict):
     """Keep FX get_attr/call_module targets stable, even for temporary rebindings."""
 
@@ -621,7 +660,7 @@ def optimize_fx_module(
         ):
             inputs: tuple[torch.Tensor, ...]
             if supplied and all(torch.is_tensor(x) for x in supplied):
-                inputs = tuple(x.detach() for x in supplied)
+                inputs = _detach_inputs(supplied)
             else:
                 inputs = (torch.zeros(*example_input, dtype=torch.float32),)
             _propagate_shapes(gm, inputs)

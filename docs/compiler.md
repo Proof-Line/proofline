@@ -156,7 +156,10 @@ tensor objects or storage groups. It also rejects distinct CPU or CUDA
 storage wrappers with overlapping byte ranges (for example, two calls
 to `torch.frombuffer` on the same array). Use views of one base tensor
 instead. Example inputs must not alias module state: the evaluation
-snapshot and its operands are independent copies. Live capture also declines
+snapshot and its operands are independent copies. Repeated input
+arguments retain object identity. Discovery and Forge decline a CPU
+probe if device or FP32 conversion would split aliases or change view
+geometry. Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call
 wrappers: tracing the class forward can skip hooks, while shape propagation
 can run hook closures on behalf of the caller. Inspecting an existing graph

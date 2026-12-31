@@ -20,7 +20,8 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
     import torch
 
     from proofline.compiler.fx_rewrites import (
-        _copy_state,
+        _cpu_state,
+        _detach_inputs,
         _propagate_shapes,
         _trace_snapshot,
     )
@@ -32,12 +33,9 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
         raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
     if not example_input:
         raise ValueError("example_input sequence must not be empty")
-    args = tuple(
-        (t.detach().cpu().float() if t.is_floating_point() else t.detach().cpu())
-        if torch.is_tensor(t) else t
-        for t in example_input
-    )
-    original = _copy_state(model, inputs=tuple(example_input)).cpu().float().eval()
+    raw = tuple(example_input)
+    args = _detach_inputs(raw, cpu=True, fp32=True)
+    original = _cpu_state(model, raw, fp32=True).eval()
     graph = _trace_snapshot(original)
     pure = all(op.effect == Effect.PURE for op in capture_fx(graph).operations)
     if pure:

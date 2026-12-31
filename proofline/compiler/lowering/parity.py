@@ -91,13 +91,13 @@ def _verify_cpu_semantic_parity(
     import torch
 
     from proofline._tensor_snapshot import _copy_operands
-    from proofline.compiler.fx_rewrites import _copy_state
+    from proofline.compiler.fx_rewrites import _copy_state, _cpu_state, _detach_inputs
 
     # Neither execution may start from the other one's final state. In
     # particular, an output may be a live view of a mutated input or buffer.
-    reference = _copy_state(model_ref).cpu().float()
+    reference = _cpu_state(model_ref, cpu_args, fp32=True)
     lowered = _copy_state(reference)
-    args = tuple(t.detach().cpu().float() if t.is_floating_point() else t.detach().cpu() for t in cpu_args)
+    args = _detach_inputs(cpu_args, cpu=True, fp32=True)
     expected_args, actual_args = _copy_operands(args), _copy_operands(args)
 
     def tensors(module, inputs):

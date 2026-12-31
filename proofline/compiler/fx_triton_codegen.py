@@ -226,7 +226,8 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
 
     from proofline._tensor_snapshot import _copy_operands
     from proofline.compiler.fx_rewrites import (
-        _copy_state,
+        _cpu_state,
+        _detach_inputs,
         _propagate_shapes,
         _trace_snapshot,
     )
@@ -237,12 +238,12 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     if not isinstance(model, nn.Module):
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
-    cpu_args = _copy_operands(tuple(t.detach().cpu() for t in raw_args))
+    cpu_args = _copy_operands(_detach_inputs(raw_args, cpu=True))
 
     # Never substitute the live caller on a failed copy. Preserve the
     # requested training flags, including mixed-mode submodules.
     with torch.no_grad(), torch.random.fork_rng(devices=[]):
-        model_copy = _copy_state(model, inputs=raw_args).cpu()
+        model_copy = _cpu_state(model, raw_args, fp32=False)
         try:
             gm = _trace_snapshot(model_copy, evaluate=False)
         except Exception as exc:
