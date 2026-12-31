@@ -57,6 +57,23 @@ main() {
     assert(recorded[1].stop == Stop::NearFloor && resumed.progress().winner == "d");
     assert(resumed.next_batch(2).trials.empty());
     assert(resumed.next_batch(2, true).trials.size() == 1);
+    // A fast but PTX-blocked row cannot reprice other candidates, even on replay.
+    {
+        TuningSession screened("run", policy, portfolio);
+        Observation blocked = b;
+        blocked.ptx_blocked = true;
+        blocked.instance_us = {{"small", 1.0}};
+        const auto decisions = screened.observe(std::vector{a, blocked});
+        assert(decisions.front().promoted && !decisions.back().promoted);
+        TuningSession restored("run", policy, portfolio, screened.observations());
+        for (const auto* ledger : {&screened, &restored}) {
+            assert(ledger->progress().winner == "a");
+            assert(ledger->frontier().per_instance.empty());
+            assert(ledger->calibration().ratios == std::vector<double>{2.0});
+            assert(ledger->next_batch(1).trials.front().predicted_us == 20.0);
+        }
+    }
+
     const auto moves = neighbors(
         Family::Products,
         {32, 64, 4, 2, 1, 128, false, false},
