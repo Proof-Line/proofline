@@ -7,8 +7,10 @@
 #include <cmath>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 
 namespace proofline::graph {
 namespace {
@@ -117,6 +119,20 @@ check_node(const Node& node) {
 }
 
 [[nodiscard]] double
+gemm_effective_batch(const GemmDesc& d) noexcept {
+    if (d.batch <= 0.) {
+        return 0.;
+    }
+    // Fix P1/P2: when BOTH A and B are shared across the batch dimension,
+    // all batch slices project onto the same physical A[i,k] and B[k,j],
+    // violating Loomis-Whitney injectivity across `batch`. Restrict HK work
+    // to 1 batch slice while preserving full batch writes/reads in compulsory I/O.
+    const bool a_shared = d.a_shared_batch || d.a_param_fraction >= 0.5;
+    const bool b_shared = d.b_shared_batch || d.b_param_fraction >= 0.5;
+    return (a_shared && b_shared) ? 1.0 : d.batch;
+}
+
+[[nodiscard]] double
 gemm_segment_ratio(
     const GemmDesc& d,
     double m_domain,
@@ -144,7 +160,7 @@ gemm_segment_ratio(
     const double b_a = std::max(d.b_a, 1e-12);
     const double b_b = std::max(d.b_b, 1e-12);
     const double b_c = std::max(d.b_c, 1e-12);
-    const double w_mul = mult * d.batch * d.m * d.n * d.k;
+    const double w_mul = mult * gemm_effective_batch(d) * d.m * d.n * d.k;
     const double L = m_domain + s_bytes;
     const bool materialized = backward || (d.output_materialized && !force_unmaterialized);
 
@@ -360,92 +376,224 @@ sdpa_segment_ratio(
     return f_seg > 0. ? (n_pairs * d_out) / f_seg : 0.;
 }
 
-// Theorem 5.1 (guarded): multi-operator HK bound across GEMM + SDPA stages.
-// Persistent multi-stage graphs may share inputs across stages (KTierHierarchyBounds.lean
-// 8-dot-product 544 B < 640 B counterexample), so persistent multi-stage takes max across
-// stages rather than summing independent ratios; sequential materialized stages use
-// unified superadditive segment accumulation with zero -(p-1)*S cold dead zone.
+[[nodiscard]] double
+hbl_segment_ratio(
+    const HblContractionDesc& d,
+    double m_domain,
+    double s_bytes,
+    bool backward,
+    bool force_unmaterialized
+) noexcept {
+    if (!std::isfinite(m_domain) || m_domain <= 0. || s_bytes <= 0.) {
+        return 0.;
+    }
+    if (!(d.alpha > 1.0 && std::isfinite(d.alpha)) || d.c_cover <= 0. || d.b_eff <= 0.) {
+        return 0.;
+    }
+    const bool materialized = backward || (d.output_materialized && !force_unmaterialized);
+    if (!materialized) {
+        // Without output materialization, a contraction output may be reduced on-chip;
+        // conservatively omit the materialized HBL segment ratio.
+        return 0.;
+    }
+    const double w = backward ? d.backward_work : d.work;
+    if (w <= 0.) {
+        return 0.;
+    }
+    const double L = m_domain + s_bytes;
+    const double f_seg = hbl_f_seg_exact(d, L);
+    return f_seg > 0. ? w / f_seg : 0.;
+}
+
+[[nodiscard]] double
+stage_single_hk(
+    const Costs& c,
+    double m_domain,
+    double p,
+    bool warm_end,
+    bool include_backward,
+    bool is_internal_persistent
+) noexcept {
+    if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
+        GemmDesc tmp = *g;
+        if (is_internal_persistent)
+            tmp.output_materialized = false;
+        double best = gemm_hk_exact(tmp, m_domain, p, warm_end, false);
+        if (include_backward) {
+            best = std::max(best, gemm_hk_exact(*g, m_domain, p, warm_end, true));
+        }
+        return best;
+    }
+    if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
+        double best = sdpa_hk_fwd_exact(*a, m_domain, p, warm_end);
+        if (include_backward) {
+            best = std::max(best, sdpa_hk_bwd_exact(*a, m_domain, p, warm_end));
+        }
+        return best;
+    }
+    if (const auto* h = std::get_if<HblContractionDesc>(&c.contraction)) {
+        HblContractionDesc tmp = *h;
+        if (is_internal_persistent)
+            tmp.output_materialized = false;
+        double best = hbl_hk_exact(tmp, m_domain, p, warm_end, false);
+        if (include_backward) {
+            best = std::max(best, hbl_hk_exact(*h, m_domain, p, warm_end, true));
+        }
+        return best;
+    }
+    if (const auto* f = std::get_if<FftDesc>(&c.contraction)) {
+        return fft_io_exact(*f, m_domain, p, warm_end);
+    }
+    if (const auto* ssm = std::get_if<SsmScanDesc>(&c.contraction)) {
+        return ssm_scan_io_exact(*ssm, m_domain, p, warm_end);
+    }
+    if (const auto* srt = std::get_if<SortTopkDesc>(&c.contraction)) {
+        return sort_topk_io_exact(*srt, m_domain, p, warm_end);
+    }
+    if (const auto* sp = std::get_if<SpmmDesc>(&c.contraction)) {
+        return spmm_io_exact(*sp, m_domain, p, warm_end);
+    }
+    return 0.;
+}
+
+[[nodiscard]] double
+stage_segment_ratio(
+    const Costs& c,
+    double m_domain,
+    double s_bytes,
+    bool include_backward,
+    bool is_internal_persistent
+) noexcept {
+    if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
+        double r = gemm_segment_ratio(*g, m_domain, s_bytes, false, is_internal_persistent);
+        if (include_backward) {
+            r += gemm_segment_ratio(*g, m_domain, s_bytes, true, false);
+        }
+        return r;
+    }
+    if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
+        double r = sdpa_segment_ratio(*a, m_domain, s_bytes, false);
+        if (include_backward) {
+            r += sdpa_segment_ratio(*a, m_domain, s_bytes, true);
+        }
+        return r;
+    }
+    if (const auto* h = std::get_if<HblContractionDesc>(&c.contraction)) {
+        double r = hbl_segment_ratio(*h, m_domain, s_bytes, false, is_internal_persistent);
+        if (include_backward) {
+            r += hbl_segment_ratio(*h, m_domain, s_bytes, true, false);
+        }
+        return r;
+    }
+    return 0.;
+}
+
+// Theorem 5.1 (persistence- & disjoint-group-aware multi-stage HK bound):
+// - Fixes P4 (64 shared-input sequential dot products beating summed ratios on persistent caches)
+//   and KTierHierarchyBounds.lean's 8-dot-product counterexample: whenever a tier persists across
+//   stages (L2/L3/HBM or Persistent phase), stages in the default shared group (`disjoint_group_id
+//   == 0`) NEVER sum ratios — they take `max`.
+// - Fixes P5: internal producer status in Persistent mode uses true DAG producer-consumer edges
+//   (`stage_has_consumer[idx]`) instead of array position `idx + 1 < stages.size()`.
+// - Module 3 (certified disjoint-data superadditive fusion): when stages carry distinct positive
+//   `disjoint_group_id`s (zero shared storage addresses), convexity L_1^a + L_2^a <= (L_1+L_2)^a
+//   (a >= 1) makes summing per-group max segment ratios unconditionally sound!
+// - On non-persistent scratchpads (`!tier_persists_across_stages`, e.g. SMEM/RF wiped between
+//   separate sequential launches), summing per-stage bounds is unconditionally sound.
 [[nodiscard]] double
 graph_hk_for_tier(
     std::span<const Costs> stages,
+    std::span<const std::uint8_t> stage_has_consumer,
     double m_domain,
     double p_eff,
     bool warm_end,
     bool include_backward,
-    bool persistent_internal_unmat
+    bool persistent_internal_unmat,
+    bool tier_persists_across_stages
 ) noexcept {
-    if (!std::isfinite(m_domain) || m_domain <= 0.) {
+    if (!std::isfinite(m_domain) || m_domain <= 0. || stages.empty()) {
         return 0.;
     }
     const double p = std::max(1.0, p_eff);
-    if (persistent_internal_unmat && stages.size() > 1) {
-        // Sound persistent guard: avoid summing overlapping-input persistent stages.
-        double best = 0.;
-        for (std::size_t idx = 0; idx < stages.size(); ++idx) {
-            const Costs& c = stages[idx];
-            const bool is_internal = (idx + 1 < stages.size());
-            if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
-                GemmDesc tmp = *g;
-                if (is_internal)
-                    tmp.output_materialized = false;
-                best = std::max(best, gemm_hk_exact(tmp, m_domain, p, warm_end, false));
-                if (include_backward) {
-                    best = std::max(best, gemm_hk_exact(*g, m_domain, p, warm_end, true));
-                }
-            } else if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
-                best = std::max(best, sdpa_hk_fwd_exact(*a, m_domain, p, warm_end));
-                if (include_backward) {
-                    best = std::max(best, sdpa_hk_bwd_exact(*a, m_domain, p, warm_end));
-                }
+    const auto is_internal = [&](std::size_t idx) noexcept -> bool {
+        return persistent_internal_unmat
+               && idx < stage_has_consumer.size()
+               && stage_has_consumer[idx] != 0;
+    };
+
+    // Always at least the tightest single-stage exact bound.
+    double best = 0.;
+    for (std::size_t idx = 0; idx < stages.size(); ++idx) {
+        best = std::max(
+            best,
+            stage_single_hk(stages[idx], m_domain, p, warm_end, include_backward, is_internal(idx))
+        );
+    }
+    if (stages.size() == 1) {
+        return best;
+    }
+
+    if (!tier_persists_across_stages) {
+        // Non-persistent scratchpad (e.g. SMEM/RF wiped between sequential launches):
+        // no state carries across stages, so summing per-stage segment ratios (or exact bounds)
+        // across launches is unconditionally sound.
+        const std::array<double, 3> budgets{m_domain, 2.0 * m_domain, 4.0 * m_domain};
+        for (const double s : budgets) {
+            Sum segments;
+            for (std::size_t idx = 0; idx < stages.size(); ++idx) {
+                segments.add(
+                    stage_segment_ratio(stages[idx], m_domain, s, include_backward, false)
+                );
             }
+            const double r = segments.value();
+            if (r <= 0.)
+                continue;
+            const double q_s =
+                p == 1.0
+                    ? s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0)
+                    : s * std::max(0.0, r - 1.0) - (warm_end ? 2.0 * p * m_domain : 0.0);
+            best = std::max(best, q_s);
         }
         return best;
     }
 
-    // Sequential materialized stages (or single stage): unified superadditive segment ratio.
+    // Persistent tier (L2/L3/HBM or Persistent phase): ONLY distinct positive certified
+    // `disjoint_group_id`s may superadditively sum their per-group max segment ratios
+    // (`UnifiedTightLowerBounds.lean`). Uncertified group `0` can alias ANY positive group,
+    // so group `0` is NEVER added into the positive-group sum (it contributes only via `best`).
+    std::map<std::uint32_t, std::vector<std::size_t>> positive_groups;
+    for (std::size_t idx = 0; idx < stages.size(); ++idx) {
+        if (stages[idx].disjoint_group_id > 0) {
+            positive_groups[stages[idx].disjoint_group_id].push_back(idx);
+        }
+    }
+    if (positive_groups.size() <= 1) {
+        return best;
+    }
     const std::array<double, 3> budgets{m_domain, 2.0 * m_domain, 4.0 * m_domain};
-    double best = 0.;
     for (const double s : budgets) {
         Sum segments;
-        for (const Costs& c : stages) {
-            if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
-                segments.add(gemm_segment_ratio(*g, m_domain, s, false, false));
-                if (include_backward) {
-                    segments.add(gemm_segment_ratio(*g, m_domain, s, true, false));
-                }
-            } else if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
-                segments.add(sdpa_segment_ratio(*a, m_domain, s, false));
-                if (include_backward) {
-                    segments.add(sdpa_segment_ratio(*a, m_domain, s, true));
-                }
+        for (const auto& [gid, members] : positive_groups) {
+            (void)gid;
+            double group_max_ratio = 0.;
+            for (const std::size_t idx : members) {
+                group_max_ratio = std::max(
+                    group_max_ratio,
+                    stage_segment_ratio(
+                        stages[idx], m_domain, s, include_backward, is_internal(idx)
+                    )
+                );
             }
+            segments.add(group_max_ratio);
         }
         const double r = segments.value();
-        if (r <= 0.) {
+        if (r <= 0.)
             continue;
-        }
-        double q_s = 0.;
-        if (p == 1.0) {
-            q_s = s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0);
-        } else {
-            q_s = s * std::max(0.0, r - 1.0) - (warm_end ? 2.0 * p * m_domain : 0.0);
-        }
+        const double q_s =
+            p == 1.0
+                ? s * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0)
+                : s * std::max(0.0, r - 1.0) - (warm_end ? 2.0 * p * m_domain : 0.0);
         best = std::max(best, q_s);
-    }
-    // Also never fall below single-stage exact closed-form optimum (e.g. unmaterialized S*).
-    if (stages.size() == 1) {
-        const Costs& c = stages.front();
-        if (const auto* g = std::get_if<GemmDesc>(&c.contraction)) {
-            best = std::max(best, gemm_hk_exact(*g, m_domain, p, warm_end, false));
-            if (include_backward) {
-                best = std::max(best, gemm_hk_exact(*g, m_domain, p, warm_end, true));
-            }
-        } else if (const auto* a = std::get_if<SdpaDesc>(&c.contraction)) {
-            best = std::max(best, sdpa_hk_fwd_exact(*a, m_domain, p, warm_end));
-            if (include_backward) {
-                best = std::max(best, sdpa_hk_bwd_exact(*a, m_domain, p, warm_end));
-            }
-        }
     }
     return best;
 }
@@ -571,14 +719,22 @@ gemm_transfers(const GemmDesc& d, bool backward) noexcept {
             return {0., d.output_materialized ? c : 0.};
         return {};
     }
-    const double a = (d.a_param_fraction >= 0.5 ? 1. : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
-    const double b = (d.b_param_fraction >= 0.5 ? 1. : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
+    const bool a_shared = d.a_shared_batch || d.a_param_fraction >= 0.5;
+    const bool b_shared = d.b_shared_batch || d.b_param_fraction >= 0.5;
+    const double a = (a_shared ? 1. : d.batch) * d.m * d.k * std::max(d.b_a, 0.);
+    const double b = (b_shared ? 1. : d.batch) * d.k * d.n * std::max(d.b_b, 0.);
     if (!backward)
         return {d.aliased_ab ? std::max(a, b) : a + b, d.output_materialized ? c : 0.};
     if (!(d.g_a || d.g_b))
         return {};
-    if (d.aliased_ab)
+    if (d.aliased_ab) {
+        // Fix P3: single-sided aliased gradient only reads the OTHER view and writes its own shape.
+        if (d.g_a && !d.g_b)
+            return {c + b, a};
+        if (!d.g_a && d.g_b)
+            return {c + a, b};
         return {c + std::max(a, b), std::max(a, b)};
+    }
     // Fused dA+dB reads dC once. Each active gradient reads the other
     // operand and writes its own shape at that operand's storage width.
     return {c + (d.g_a ? b : 0.) + (d.g_b ? a : 0.), (d.g_a ? a : 0.) + (d.g_b ? b : 0.)};
@@ -665,10 +821,11 @@ gemm_io_exact(
     // `gemm_parallel_cold_zero_deadzone`: for any cold-start materialized
     // non-aliased GEMM, 4*bA*bB*bC*W^2 <= M*Q^2 with zero -2*M subtraction.
     double q_cold_zero_loss = 0.;
+    const double eff_batch = gemm_effective_batch(d);
     if (!warm_end && !backward && !d.aliased_ab && d.output_materialized
-        && d.k > 0. && std::isfinite(m_domain) && m_domain > 0.
+        && d.k > 0. && eff_batch > 0. && std::isfinite(m_domain) && m_domain > 0.
         && d.b_a > 0. && d.b_b > 0. && d.b_c > 0.) {
-        const double w_mul = d.batch * d.m * d.n * d.k;
+        const double w_mul = eff_batch * d.m * d.n * d.k;
         q_cold_zero_loss = 2.0 * std::sqrt((d.b_a * d.b_b * d.b_c) / m_domain) * w_mul;
     }
     return std::max({q_comp, q_hk, q_cold_zero_loss});
@@ -828,6 +985,330 @@ sdpa_io_bwd_exact(
     return std::max(q_comp, sdpa_hk_bwd_exact(d, m_domain, p, warm_end));
 }
 
+HblContractionDesc
+conv_hbl_desc(
+    double batch,
+    double c_in,
+    double c_out,
+    double spatial_out,
+    double kernel_vol,
+    double groups,
+    double b_x,
+    double b_w,
+    double b_y,
+    double spatial_in,
+    bool transposed,
+    bool g_input,
+    bool g_weight,
+    double active_spatial_pairs,
+    double active_kernel_vol
+) noexcept {
+    HblContractionDesc desc{};
+    if (batch <= 0. || c_in <= 0. || c_out <= 0. || spatial_out <= 0. || kernel_vol <= 0.) {
+        return desc;
+    }
+    const double g = std::max(1.0, groups);
+    const double c_in_g = c_in / g;
+    const double c_out_g = c_out / g;
+    const double sp_in = spatial_in > 0. ? spatial_in : spatial_out;
+    const double bx = std::max(b_x, 1e-12);
+    const double bw = std::max(b_w, 1e-12);
+    const double by = std::max(b_y, 1e-12);
+    // Exact Cauchy-Schwarz + Loomis-Whitney direct/im2col ConvNd theorem:
+    //   Every in-bounds (output, input) spatial pair uniquely determines its kernel tap k,
+    //   so active nonzero spatial pairs never exceed min(sp_primary * K_vol, sp_in * sp_out).
+    //   Padded taps outside [0, sp_in) multiply by static zero and are excluded from MAC work.
+    //   Summing over the `eff_k_vol` active taps yields:
+    //     |E| <= sqrt(eff_k_vol) * |X|^{1/2} * |W|^{1/2} * |Y|^{1/2},
+    //   recovering exact GEMM (c_cover = 3^{-3/2}) when eff_k_vol == 1.
+    const double max_pairs =
+        std::min((transposed ? sp_in : spatial_out) * kernel_vol, sp_in * spatial_out);
+    const double eff_pairs =
+        active_spatial_pairs > 0. ? std::min(active_spatial_pairs, max_pairs) : max_pairs;
+    const double eff_k_vol =
+        std::max(
+            1.0,
+            active_kernel_vol > 0.
+                ? std::min(active_kernel_vol, kernel_vol)
+                : std::min(kernel_vol, std::max(1.0, eff_pairs))
+        );
+    const double macs =
+        transposed
+            ? (batch * eff_pairs * c_in * c_out_g)
+            : (batch * eff_pairs * c_out * c_in_g);
+    const double x_bytes = batch * c_in * sp_in * bx;
+    const double w_bytes = g * c_out_g * c_in_g * kernel_vol * bw;
+    const double y_bytes = batch * c_out * spatial_out * by;
+    desc.work = macs;
+    desc.alpha = 1.5;
+    desc.c_cover = std::sqrt(eff_k_vol) / (3.0 * std::sqrt(3.0));
+    desc.b_eff = std::sqrt(bx * bw * by);
+    desc.compulsory_reads = x_bytes + w_bytes;
+    desc.compulsory_writes = y_bytes;
+    desc.output_materialized = true;
+    desc.g_input = g_input;
+    desc.g_weight = g_weight;
+    const double bwd_mult = (g_input ? 1.0 : 0.0) + (g_weight ? 1.0 : 0.0);
+    desc.backward_work = bwd_mult * macs;
+    desc.backward_reads =
+        (bwd_mult > 0. ? y_bytes : 0.) + (g_input ? w_bytes : 0.) + (g_weight ? x_bytes : 0.);
+    desc.backward_writes = (g_input ? x_bytes : 0.) + (g_weight ? w_bytes : 0.);
+    return desc;
+}
+
+double
+hbl_f_seg_exact(const HblContractionDesc& d, double L) noexcept {
+    if (!(L > 0. && std::isfinite(L) && d.alpha > 1.0 && std::isfinite(d.alpha)
+          && d.c_cover > 0. && d.b_eff > 0.)) {
+        return 0.;
+    }
+    return (d.c_cover / d.b_eff) * std::pow(L, d.alpha);
+}
+
+double
+hbl_hk_exact(
+    const HblContractionDesc& d,
+    double m_domain,
+    double p_eff,
+    bool warm_end,
+    bool backward
+) noexcept {
+    if (!std::isfinite(m_domain) || m_domain <= 0.) {
+        return 0.;
+    }
+    if (!(d.alpha > 1.0 && std::isfinite(d.alpha)) || d.c_cover <= 0. || d.b_eff <= 0.) {
+        return 0.;
+    }
+    const bool materialized = backward || d.output_materialized;
+    if (!materialized) {
+        return 0.;
+    }
+    const double w = backward ? d.backward_work : d.work;
+    if (w <= 0.) {
+        return 0.;
+    }
+    const double p = std::max(1.0, p_eff);
+    // Exact optimal HBL segment budget S* = M / (alpha - 1) maximizing S / (M + S)^alpha.
+    const double s_opt = m_domain / (d.alpha - 1.0);
+    const double f_seg = hbl_f_seg_exact(d, m_domain + s_opt);
+    if (f_seg <= 0.) {
+        return 0.;
+    }
+    const double r = w / f_seg;
+    if (p == 1.0) {
+        return std::max(0.0, s_opt * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0));
+    }
+    const double q_cold = s_opt * std::max(0.0, r - 1.0);
+    return warm_end ? std::max(0.0, q_cold - 2.0 * p * m_domain) : q_cold;
+}
+
+double
+hbl_io_exact(
+    const HblContractionDesc& d,
+    double m_domain,
+    double p_eff,
+    bool warm_end,
+    bool backward
+) noexcept {
+    const double p = std::max(1.0, p_eff);
+    const double reads = backward ? d.backward_reads : d.compulsory_reads;
+    const double writes =
+        backward ? d.backward_writes : (d.output_materialized ? d.compulsory_writes : 0.);
+    const double q_comp = Transfers{reads, writes}.external(retained(m_domain, p, warm_end));
+    const double q_hk = hbl_hk_exact(d, m_domain, p, warm_end, backward);
+    return std::max(q_comp, q_hk);
+}
+
+double
+fft_io_exact(
+    const FftDesc& d,
+    double m_domain,
+    double p_eff,
+    bool warm_end
+) noexcept {
+    if (d.n <= 0. || d.batch <= 0. || d.elem_bytes <= 0.) {
+        return 0.;
+    }
+    const double p = std::max(1.0, p_eff);
+    const double in_e = d.in_elems > 0. ? d.in_elems : d.n;
+    const double out_e = d.out_elems > 0. ? d.out_elems : (d.is_real_fft ? (std::floor(d.n / 2.0) + 1.0) : d.n);
+    const double in_b = d.in_elem_bytes > 0. ? d.in_elem_bytes : (d.is_real_fft ? (0.5 * d.elem_bytes) : d.elem_bytes);
+    const double out_b = d.out_elem_bytes > 0. ? d.out_elem_bytes : d.elem_bytes;
+    const double reads = d.batch * in_e * in_b;
+    const double writes = d.batch * out_e * out_b;
+    const double q_comp = Transfers{reads, writes}.external(retained(m_domain, p, warm_end));
+    if (!std::isfinite(m_domain) || m_domain <= 0.) {
+        return q_comp;
+    }
+    // Hong-Kung (1981) Theorem 4.1 FFT butterfly lower bound:
+    // Complex FFT of length N uses complex words of size `c_bytes`; real/Hermitian FFT
+    // (`is_real_fft`) reduces via even/odd packing to a complex FFT of length `floor(N/2)`.
+    const double c_bytes = std::max({d.elem_bytes, in_b, out_b});
+    const double n_eff = d.is_real_fft ? std::floor(d.n / 2.0) : d.n;
+    if (n_eff < 2.0 || c_bytes <= 0.) {
+        return q_comp;
+    }
+    const double m_words = m_domain / c_bytes;
+    if (m_words < 2.0 || n_eff <= m_words) {
+        return q_comp;
+    }
+    const double w_bfly = d.batch * n_eff * std::log2(n_eff);
+    const double f_seg = 2.0 * m_words * std::log2(2.0 * m_words);
+    if (f_seg <= 0.) {
+        return q_comp;
+    }
+    const double r = w_bfly / f_seg;
+    const double q_hk =
+        p == 1.0
+            ? std::max(0.0, m_domain * std::max(0.0, std::ceil(r) - 1.0) - (warm_end ? m_domain : 0.0))
+            : std::max(0.0, m_domain * std::max(0.0, r - 1.0) - (warm_end ? 2.0 * p * m_domain : 0.0));
+    return std::max(q_comp, q_hk);
+}
+
+double
+ssm_scan_io_exact(
+    const SsmScanDesc& d,
+    double m_domain,
+    double p_eff,
+    bool warm_end
+) noexcept {
+    if (d.batch <= 0. || d.seq_len <= 0. || d.n_heads <= 0. || d.d_model <= 0. || d.d_state <= 0.) {
+        return 0.;
+    }
+    const double p = std::max(1.0, p_eff);
+    const double b_act = std::max(d.b_act, 1e-12);
+    const double b_st = std::max(d.b_state, 1e-12);
+    const double act_stream = d.batch * d.n_heads * d.seq_len * d.d_model * b_act;
+    const double proj_stream = d.batch * d.n_heads * d.seq_len * d.d_state * b_act;
+    const double q_comp =
+        Transfers{act_stream + proj_stream, act_stream}.external(retained(m_domain, p, warm_end));
+    if (!std::isfinite(m_domain) || m_domain <= 0.) {
+        return q_comp;
+    }
+    double q_bound = q_comp;
+    if (d.dense_transition) {
+        // Causal dense recurrent transition (LSTM/GRU): each timestep t=1..T depends on h_{t-1},
+        // requiring full W_hh (d_state * d_state * b_st) per step; if W_hh > M, every step spills.
+        const double w_hh_bytes = d.d_state * d.d_state * b_st;
+        if (w_hh_bytes > m_domain) {
+            const double q_seq_spill =
+                d.seq_len * (w_hh_bytes - m_domain) - (warm_end ? p * m_domain : 0.0);
+            q_bound = std::max(q_bound, q_seq_spill);
+        }
+    } else {
+        // Outer-product / diagonal SSM (Mamba-2 / GLA / DeltaNet / RWKV):
+        // Primal state tiling (1/d_tile + 1/s_tile >= 2/sqrt(M/b)) and dual chunked MatMul
+        // both satisfy the exact rank-3 contraction lower bound with b_eff = b_act * sqrt(min(b_act, b_st)).
+        const double b_min = std::min(b_act, b_st);
+        const double work = d.batch * d.n_heads * d.seq_len * d.d_model * d.d_state;
+        const double q_tile =
+            (2.0 * b_act * std::sqrt(b_min) * work) / std::sqrt(m_domain)
+            - (warm_end ? 2.0 * p * m_domain : 0.0);
+        q_bound = std::max(q_bound, q_tile);
+        // If an explicit ALG_FAMILY fixed chunk size C > 0 is prescribed and inter-chunk
+        // state S_head exceeds fast memory M, inter-chunk state transfers add spill.
+        if (d.chunk_size > 0. && d.seq_len > d.chunk_size) {
+            const double n_chunks = std::floor(d.seq_len / d.chunk_size);
+            const double state_head = d.d_model * d.d_state * b_st;
+            if (state_head > m_domain && n_chunks > 1.0) {
+                const double q_chunk_state =
+                    2.0 * d.batch * d.n_heads * (n_chunks - 1.0) * (state_head - m_domain)
+                    - (warm_end ? p * m_domain : 0.0);
+                q_bound = std::max(q_bound, q_chunk_state);
+            }
+        }
+    }
+    return q_bound;
+}
+
+double
+sort_topk_io_exact(
+    const SortTopkDesc& d,
+    double m_domain,
+    double p_eff,
+    bool warm_end
+) noexcept {
+    if (d.n <= 0. || d.batch <= 0. || d.elem_bytes <= 0.) {
+        return 0.;
+    }
+    const double p = std::max(1.0, p_eff);
+    const bool is_topk = d.k > 0. && d.k < d.n;
+    const double out_elems = is_topk ? d.k : d.n;
+    const double eff_line = d.line_bytes > 0. ? std::max(d.line_bytes, d.elem_bytes) : d.elem_bytes;
+    const double reads = resources::align_up_line_bytes(eff_line, d.batch * d.n * d.elem_bytes);
+    const double writes = resources::align_up_line_bytes(eff_line, d.batch * out_elems * d.elem_bytes);
+    const double q_comp = Transfers{reads, writes}.external(retained(m_domain, p, warm_end));
+    if (!std::isfinite(m_domain) || m_domain <= 0.) {
+        return q_comp;
+    }
+    const double m_words = m_domain / d.elem_bytes;
+    const double b_words = std::max(1.0, eff_line / d.elem_bytes);
+    const double sort_n = is_topk ? d.k : d.n;
+    if (sort_n <= m_words || m_words < 2.0 * b_words) {
+        return q_comp;
+    }
+    // Aggarwal-Vitter (1988) Theorem 3.1 external comparison sort lower bound:
+    // Q_sort >= batch * N_sort * b * log2(N_sort / M_w) / log2(2 * M_w / B_w).
+    const double num = std::log2(sort_n / m_words);
+    const double den = std::max(1.0, std::log2(2.0 * m_words / b_words));
+    const double q_sort =
+        d.batch * sort_n * d.elem_bytes * (num / den) - (warm_end ? 2.0 * p * m_domain : 0.0);
+    return std::max(q_comp, q_sort);
+}
+
+double
+spmm_io_exact(
+    const SpmmDesc& d,
+    double m_domain,
+    double p_eff,
+    bool warm_end
+) noexcept {
+    if (d.nnz <= 0. || d.m <= 0. || d.n <= 0. || d.k <= 0. || d.elem_bytes <= 0.) {
+        return 0.;
+    }
+    const double p = std::max(1.0, p_eff);
+    const double idx_b = std::max(d.idx_bytes, 0.);
+    const double line_b = d.line_bytes > 0. ? d.line_bytes : d.elem_bytes;
+    // CSR/CSC sparse matrix compulsory footprint: values + col_idx + row_ptr.
+    const double sparse_bytes =
+        d.nnz * (d.elem_bytes + idx_b) + (d.m + 1.0) * idx_b;
+    const double row_bytes = d.n * d.elem_bytes;
+    // Without deduplicated CSR index evidence, all `nnz` entries could reference the same
+    // single dense row (unconditional minimum = 1 row). When `distinct_b_lines` is certified
+    // from column indices, `distinct_b_lines * line_b` captures exact sector amplification;
+    // when only `distinct_b_rows` is certified, pack densely before line alignment to avoid
+    // overcounting adjacent rows sharing a single cache line.
+    const auto dense_min_reads = [&](double max_dim, double cert_rows, double cert_lines) -> double {
+        if (cert_lines > 0.) {
+            return cert_lines * line_b;
+        }
+        const double active_rows =
+            cert_rows > 0. ? std::min({max_dim, d.nnz, cert_rows}) : 1.0;
+        return resources::align_up_line_bytes(line_b, active_rows * row_bytes);
+    };
+    const double b_min_reads = dense_min_reads(d.k, d.distinct_b_rows, d.distinct_b_lines);
+    double reads = 0.;
+    double writes = 0.;
+    if (!d.is_sddmm) {
+        // SpMM: C[m, n] = A_sparse[m, k] @ B[k, n]
+        reads = sparse_bytes + b_min_reads;
+        writes = d.m * row_bytes;
+    } else {
+        // SDDMM: C_sparse[m, k] = (A[m, n] @ B[k, n]^T) * mask_sparse
+        const double a_min_reads = dense_min_reads(d.m, d.distinct_a_rows, d.distinct_a_lines);
+        reads = sparse_bytes + a_min_reads + b_min_reads;
+        writes = d.nnz * d.elem_bytes;
+    }
+    const double q_comp = Transfers{reads, writes}.external(retained(m_domain, p, warm_end));
+    if (!std::isfinite(m_domain) || m_domain <= 0.) {
+        return q_comp;
+    }
+    // When dense B (k * n * b) exceeds fast memory M, each output row of C can only retain
+    // M / (n * b) rows of B simultaneously; still bounded conservatively by compulsory + HK
+    // only on dense-equivalent distinct MACs (`min(nnz, m*k) * n`) scaled by density.
+    return q_comp;
+}
+
 Plan::Plan(
     std::span<const Node> nodes,
     Boundary boundary,
@@ -858,6 +1339,20 @@ Plan::Plan(
     }
     const Depth depth = critical_depth(nodes);
     stages_.reserve(nodes.size());
+    // Fix P5: record true producer-consumer status from DAG edges, independent of insertion order.
+    stage_has_consumer_.assign(nodes.size(), 0);
+    std::unordered_map<Id, std::size_t> id_to_stage;
+    id_to_stage.reserve(nodes.size());
+    for (std::size_t idx = 0; idx < nodes.size(); ++idx) {
+        id_to_stage.emplace(nodes[idx].id, idx);
+    }
+    for (const Node& node : nodes) {
+        for (const Id parent : node.parents) {
+            if (const auto it = id_to_stage.find(parent); it != id_to_stage.end()) {
+                stage_has_consumer_[it->second] = 1;
+            }
+        }
+    }
     Sum work, backward, persistent_backward, traffic, store, remat;
     Sum forward_excess, store_excess;
     Sum mono_fwd_excess, mono_bwd_excess;
@@ -924,6 +1419,44 @@ Plan::Plan(
                     (c.gradient_input || c.gradient_parameter)
                         ? std::max(c.store_traffic, c.tiled_backward * hk_scale)
                         : 0.0;
+            } else if (auto* h = std::get_if<HblContractionDesc>(&c.contraction)) {
+                const double s_act = scale.activations;
+                const double s_w = weights > 0.0 ? scale.weights : scale.activations;
+                const double hk_scale = std::sqrt(s_act * s_w * s_act);
+                h->b_eff *= hk_scale;
+                h->compulsory_reads = scale.bytes(h->compulsory_reads, weights);
+                h->compulsory_writes *= s_act;
+                h->backward_reads = scale.bytes(h->backward_reads, gradients);
+                h->backward_writes = scale.bytes(h->backward_writes, gradients);
+                c.tiled_traffic =
+                    c.tiled_traffic > old_traffic
+                        ? std::max(c.traffic, c.tiled_traffic * hk_scale)
+                        : c.traffic;
+                c.tiled_backward =
+                    (c.gradient_input || c.gradient_parameter)
+                        ? std::max(c.store_traffic, c.tiled_backward * hk_scale)
+                        : 0.0;
+            } else if (auto* f = std::get_if<FftDesc>(&c.contraction)) {
+                f->elem_bytes *= scale.activations;
+                if (f->in_elem_bytes > 0.)
+                    f->in_elem_bytes *= scale.activations;
+                if (f->out_elem_bytes > 0.)
+                    f->out_elem_bytes *= scale.activations;
+                c.tiled_traffic = scale.bytes(c.tiled_traffic, weights);
+                c.tiled_backward = scale.bytes(c.tiled_backward, gradients);
+            } else if (auto* ssm = std::get_if<SsmScanDesc>(&c.contraction)) {
+                ssm->b_act *= scale.activations;
+                ssm->b_state *= scale.activations;
+                c.tiled_traffic = scale.bytes(c.tiled_traffic, weights);
+                c.tiled_backward = scale.bytes(c.tiled_backward, gradients);
+            } else if (auto* srt = std::get_if<SortTopkDesc>(&c.contraction)) {
+                srt->elem_bytes *= scale.activations;
+                c.tiled_traffic = scale.bytes(c.tiled_traffic, weights);
+                c.tiled_backward = scale.bytes(c.tiled_backward, gradients);
+            } else if (auto* sp = std::get_if<SpmmDesc>(&c.contraction)) {
+                sp->elem_bytes *= scale.activations;
+                c.tiled_traffic = scale.bytes(c.tiled_traffic, weights);
+                c.tiled_backward = scale.bytes(c.tiled_backward, gradients);
             } else {
                 c.tiled_traffic = scale.bytes(c.tiled_traffic, weights);
                 c.tiled_backward = scale.bytes(c.tiled_backward, gradients);
@@ -1109,11 +1642,13 @@ Plan::evaluate(const Machine& machine, Phase phase) const {
             }
             double q_hk = graph_hk_for_tier(
                 stages_,
+                stage_has_consumer_,
                 iface.capacity_below_domain,
                 iface.effective_domains,
                 is_warm,
                 is_bwd && has_grad_,
-                is_pers && stages_.size() > 1
+                is_pers && stages_.size() > 1,
+                is_pers || iface.persists_below
             );
             // Honor explicit scalar Q_hk on legacy hand-built nodes without Contraction descriptors.
             if (iface.tier_class == resources::TierClass::MainMemory) {

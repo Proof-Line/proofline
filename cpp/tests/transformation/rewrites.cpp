@@ -173,4 +173,134 @@ main() {
             verify_rewrite_plan(pack_subst, ps_traits, policy, bad_pack);
         assert(!bad_rep.valid);
     }
+
+    // R4 Regression: `return x, (x + 0).sum()` — observable read-only source `x` MUST plan
+    // and verify cleanly without Planner/Verifier mismatch.
+    {
+        const Region obs_src(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{4, 6}}, "float32"},
+             {2, "add0", {1}, Effect::Pure, {}, {}, "", {{4, 6}}, "float32"},
+             {3, "sum", {2}, Effect::Pure, {}, {}, "", std::vector<proofline::semantics::Id>{}, "float32"}},
+            {1, 3}
+        );
+        const std::vector<Traits> os_traits{
+            {},
+            {.kind = OperationKind::Add, .scalar = 0.0},
+            {}
+        };
+        const RewritePlan os_plan = plan_rewrites(obs_src, os_traits, policy);
+        assert(verify_rewrite_plan(obs_src, os_traits, policy, os_plan).valid);
+        assert(os_plan.edits.size() == 1 && os_plan.edits[0].action == Action::Substitute);
+    }
+
+    // R2 Regression: Unbatched 2D Conv1d(spatial_dims=1) + BatchNorm1d(spatial_dims=1)
+    // MUST NOT fold; batched 3D Conv1d + BatchNorm1d MAY fold.
+    {
+        const Region unbatched(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{1, 2}}, "float32"},
+             {2, "conv1d", {1}, Effect::Pure, {}, {}, "", {{2, 2}}, "float32"},
+             {3, "bn1d", {2}, Effect::Pure, {}, {}, "", {{2, 2}}, "float32"}},
+            {3}
+        );
+        const std::vector<Traits> ub_traits{
+            {},
+            {.kind = OperationKind::Convolution, .out_features = 2, .spatial_dims = 1},
+            {.kind = OperationKind::BatchNorm, .in_features = 2, .spatial_dims = 1}
+        };
+        assert(plan_rewrites(unbatched, ub_traits, policy).edits.empty());
+        // Adversarial Fold on unbatched 2D Conv1d MUST be rejected by verifier.
+        RewritePlan bad_fold;
+        bad_fold.edits.push_back({Action::Fold, {3, 2}, {1}});
+        assert(!verify_rewrite_plan(unbatched, ub_traits, policy, bad_fold).valid);
+
+        const Region batched(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{4, 1, 2}}, "float32"},
+             {2, "conv1d", {1}, Effect::Pure, {}, {}, "", {{4, 2, 2}}, "float32"},
+             {3, "bn1d", {2}, Effect::Pure, {}, {}, "", {{4, 2, 2}}, "float32"}},
+            {3}
+        );
+        const RewritePlan b_plan = plan_rewrites(batched, ub_traits, policy);
+        assert(b_plan.edits.size() == 1 && b_plan.edits[0].action == Action::Fold);
+    }
+
+    // Closed-world Opaque guard: Effect::Opaque consumer blocks non-contiguous Substitute
+    // even when traits.observes_layout == false.
+    {
+        const Region opq_reg(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{5, 10}}, "float32"},
+             {2, "slice", {1}, Effect::Pure, 1, {}, "", {{5, 6}}, "float32"},
+             {3, "add0", {2}, Effect::Pure, {}, {}, "", {{5, 6}}, "float32"},
+             {4, "unknown_op", {3}, Effect::Opaque, {}, {}, "", {{5, 6}}, "float32"}},
+            {4}
+        );
+        const std::vector<Traits> opq_traits{
+            {},
+            {.kind = OperationKind::Other, .contiguous_output = false},
+            {.kind = OperationKind::Add, .scalar = 0.0},
+            {.kind = OperationKind::Other, .observes_layout = false}
+        };
+        const RewritePlan opq_plan = plan_rewrites(opq_reg, opq_traits, policy);
+        assert(opq_plan.edits.empty());
+    }
+
+    // R7 Regression: Translation validator MUST reject value-changing edits, policy violations,
+    // malformed empty operands (without UB), and missing-leaf Reassociate plans.
+    {
+        const Region val_reg(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {2, "add1", {1}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {3, "add2", {1}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {4, "sum", {2, 3}, Effect::Pure, {}, {}, "", std::vector<proofline::semantics::Id>{}, "float32"}},
+            {4}
+        );
+        const std::vector<Traits> val_traits{
+            {},
+            {.kind = OperationKind::Add, .signature = 10, .scalar = 1.0},
+            {.kind = OperationKind::Add, .signature = 20, .scalar = 2.0},
+            {}
+        };
+        // 1) Reuse(x+2 -> x+1) rejected (mismatched signature)
+        RewritePlan bad_reuse;
+        bad_reuse.edits.push_back({Action::Reuse, {3}, {2}});
+        assert(!verify_rewrite_plan(val_reg, val_traits, policy, bad_reuse).valid);
+
+        // 2) Zero(x+2, source=x) rejected (not a zero identity)
+        RewritePlan bad_zero;
+        bad_zero.edits.push_back({Action::Zero, {3}, {1}});
+        assert(!verify_rewrite_plan(val_reg, val_traits, policy, bad_zero).valid);
+
+        // 3) Zero with empty operands rejected cleanly without UB
+        RewritePlan empty_zero;
+        empty_zero.edits.push_back({Action::Zero, {3}, {}});
+        assert(!verify_rewrite_plan(val_reg, val_traits, policy, empty_zero).valid);
+
+        // 4) Valid Zero under Exact policy rejected (policy_admission)
+        const Region z_reg(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {2, "mul0", {1}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {3, "sum", {2}, Effect::Pure, {}, {}, "", std::vector<proofline::semantics::Id>{}, "float32"}},
+            {3}
+        );
+        const std::vector<Traits> z_traits{{}, {.kind = OperationKind::Multiply, .scalar = 0.0}, {}};
+        RewritePolicy exact_pol{Expression("2 * macs", {"macs"}, work)};
+        exact_pol.numerics = Numerics::Exact;
+        RewritePlan exact_zero;
+        exact_zero.edits.push_back({Action::Zero, {2}, {1}});
+        assert(!verify_rewrite_plan(z_reg, z_traits, exact_pol, exact_zero).valid);
+        assert(verify_rewrite_plan(z_reg, z_traits, policy, exact_zero).valid);
+
+        // 5) Reassociate missing leaf C on (A@B)@C rejected
+        RewritePlan bad_reassoc;
+        Edit e{Action::Reassociate, {50, 30}, {10, 20, 40}};
+        e.steps = {{0, 1}};
+        bad_reassoc.edits.push_back(std::move(e));
+        assert(!verify_rewrite_plan(chain, products, policy, bad_reassoc).valid);
+
+        // 6) Reassociate duplicating leaf (0, 1) then (3, 1) rejected
+        RewritePlan bad_reassoc2;
+        Edit e2{Action::Reassociate, {50, 30}, {10, 20, 40}};
+        e2.steps = {{0, 1}, {3, 1}};
+        bad_reassoc2.edits.push_back(std::move(e2));
+        assert(!verify_rewrite_plan(chain, products, policy, bad_reassoc2).valid);
+    }
 }

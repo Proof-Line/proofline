@@ -61,6 +61,8 @@ SUPPORTED_CLAIM_KINDS: tuple[str, ...] = (
     "gemm_hk_floor",
     "ktier_aligned_floor",
     "revolve_remat_floor",
+    "hbl_contraction_floor",
+    "fft_io_floor",
 )
 
 RationalLike = int | float | str | Fraction
@@ -483,12 +485,19 @@ def emit_pareto_separation_cert(
         u_a = _to_exact_fraction(_pick(("u_a", "U_A", "ua")))
         l_b = _to_exact_fraction(_pick(("l_b", "L_B", "lb")))
         u_b = _to_exact_fraction(_pick(("u_b", "U_B", "ub")))
+        common_tier = (
+            _coerce_tier_rank(cert_or_bounds["tier"])
+            if "tier" in cert_or_bounds
+            else None
+        )
         if "tier_a" in cert_or_bounds:
             tier_a = _coerce_tier_rank(cert_or_bounds["tier_a"])
+        elif common_tier is not None:
+            tier_a = common_tier
         if "tier_b" in cert_or_bounds:
             tier_b = _coerce_tier_rank(cert_or_bounds["tier_b"])
-        elif "tier" in cert_or_bounds:
-            tier_a = tier_b = _coerce_tier_rank(cert_or_bounds["tier"])
+        elif common_tier is not None:
+            tier_b = common_tier
         sys_a = str(cert_or_bounds.get("system_a", "A"))
         sys_b = str(cert_or_bounds.get("system_b", "B"))
     elif isinstance(cert_or_bounds, (tuple, list)):
@@ -682,6 +691,31 @@ def _exact_floor_sqrt_rat(value: Fraction, scale: int = 1_000_000_000) -> Fracti
     return Fraction(math.isqrt(scaled), scale)
 
 
+def _exact_floor_nth_root_rat(value: Fraction, n: int, scale: int = 1_000_000) -> Fraction:
+    """Return an exact rational `r >= 0` guaranteed to satisfy `r^n <= value`."""
+    if value <= 0 or n < 1:
+        return Fraction(0)
+    if n == 1:
+        return value
+    if n == 2:
+        return _exact_floor_sqrt_rat(value, scale=scale)
+    target = (value.numerator * (scale ** n)) // value.denominator
+    if target <= 0:
+        return Fraction(0)
+    lo = 0
+    hi = 1
+    while (hi ** n) <= target:
+        lo = hi
+        hi *= 2
+    while lo + 1 < hi:
+        mid = (lo + hi) // 2
+        if (mid ** n) <= target:
+            lo = mid
+        else:
+            hi = mid
+    return Fraction(lo, scale)
+
+
 def emit_gemm_hk_floor_cert(
     *,
     m_mem_bytes: RationalLike,
@@ -695,9 +729,24 @@ def emit_gemm_hk_floor_cert(
     q_claim_bytes: RationalLike | None = None,
     t_claim_s: RationalLike | None = None,
     subject: str = "",
+    m: int | None = None,
+    n: int | None = None,
+    k: int | None = None,
+    batch: int | None = None,
+    a_shared_batch: bool | None = None,
+    b_shared_batch: bool | None = None,
+    output_materialized: bool | None = None,
+    aliased_ab: bool | None = None,
+    cold_start: bool | None = None,
 ) -> ProofCarryingCertificate:
     """Emit a zero-`sqrt` `gemm_hk_floor` certificate certifying the Lean-4-proved
-    cold-start Loomis-Whitney square-law floor `M * q_hk^2 <= 4 * bA * bB * bC * W^2`."""
+    cold-start Loomis-Whitney square-law floor `M * q_hk^2 <= 4 * bA * bB * bC * W^2`.
+
+    When contraction dimensions / applicability flags (`m`, `n`, `k`, `batch`,
+    `a_shared_batch`, `b_shared_batch`, `output_materialized`, `aliased_ab`,
+    `cold_start`) are supplied, they are bound in `payload["preconditions"]` and
+    enforced by `verify_certificate` (rejecting e.g. double-broadcast batch GEMMs
+    that violate Loomis-Whitney injectivity across `batch`)."""
     m_mem = _to_exact_fraction(m_mem_bytes)
     work = _to_exact_fraction(work_macs)
     ba = _to_exact_fraction(b_a)
@@ -722,7 +771,7 @@ def emit_gemm_hk_floor_cert(
     else:
         t_claim = Fraction(0)
 
-    payload = {
+    payload: dict[str, Any] = {
         "m_mem_bytes": rat_pair(m_mem),
         "work_macs": rat_pair(work),
         "b_a": rat_pair(ba),
@@ -733,6 +782,27 @@ def emit_gemm_hk_floor_cert(
         "bandwidth_bps": rat_pair(bw),
         "t_claim_s": rat_pair(t_claim),
     }
+    precond: dict[str, Any] = {}
+    if m is not None:
+        precond["m"] = int(m)
+    if n is not None:
+        precond["n"] = int(n)
+    if k is not None:
+        precond["k"] = int(k)
+    if batch is not None:
+        precond["batch"] = int(batch)
+    if a_shared_batch is not None:
+        precond["a_shared_batch"] = bool(a_shared_batch)
+    if b_shared_batch is not None:
+        precond["b_shared_batch"] = bool(b_shared_batch)
+    if output_materialized is not None:
+        precond["output_materialized"] = bool(output_materialized)
+    if aliased_ab is not None:
+        precond["aliased_ab"] = bool(aliased_ab)
+    if cold_start is not None:
+        precond["cold_start"] = bool(cold_start)
+    if precond:
+        payload["preconditions"] = precond
     witness = {
         "q_hk_bytes": rat_pair(q_hk),
     }
@@ -858,6 +928,183 @@ def emit_revolve_remat_floor_cert(
     )
 
 
+_MAX_HBL_EXP = 64
+_MAX_FFT_LOG2 = 256
+_MAX_VERIFIER_RAT_BITS = 512
+
+
+def _rat_within_bit_budget(q: Fraction, max_bits: int = _MAX_VERIFIER_RAT_BITS) -> bool:
+    return q.numerator.bit_length() <= max_bits and q.denominator.bit_length() <= max_bits
+
+
+def emit_hbl_contraction_floor_cert(
+    *,
+    m_mem_bytes: RationalLike,
+    work: RationalLike,
+    coeff_num: RationalLike,
+    coeff_den: RationalLike = 1,
+    exp_q: int = 2,
+    exp_m: int = 1,
+    exp_w: int = 2,
+    q_comp_bytes: RationalLike,
+    bandwidth_bps: RationalLike,
+    q_hbl_bytes: RationalLike | None = None,
+    q_claim_bytes: RationalLike | None = None,
+    t_claim_s: RationalLike | None = None,
+    contraction_kind: str = "custom",
+    descriptor: Mapping[str, Any] | None = None,
+    subject: str = "",
+) -> ProofCarryingCertificate:
+    """Emit a zero-float `hbl_contraction_floor` certificate certifying the exact
+    integer-power HBL inequality `coeff_den * M^exp_m * q_hbl^exp_q <= coeff_num * W^exp_w`
+    (covers GEMM, Conv1d/2d/3d with `coeff_den = active_kernel_vol`, and custom einsum).
+
+    When `contraction_kind` is `"conv_nd"` or `"gemm"` with a valid physical `descriptor`,
+    `assumption_tier` is `"PHYSICAL_UNCOND"`; custom user-supplied parameters are tagged
+    `"CONDITIONAL_HBL"` to surface their external HBL premise explicitly."""
+    for fname, val in (("exp_q", exp_q), ("exp_m", exp_m), ("exp_w", exp_w)):
+        if not (_is_strict_int(val) and 1 <= val <= _MAX_HBL_EXP):
+            raise ValueError(f"{fname} must be int in [1, {_MAX_HBL_EXP}], got {val!r}")
+    m_mem = _to_exact_fraction(m_mem_bytes)
+    w_val = _to_exact_fraction(work)
+    c_num = _to_exact_fraction(coeff_num)
+    c_den = _to_exact_fraction(coeff_den)
+    q_comp = _to_exact_fraction(q_comp_bytes)
+    bw = _to_exact_fraction(bandwidth_bps)
+
+    if q_hbl_bytes is not None:
+        q_hbl = _to_exact_fraction(q_hbl_bytes)
+    elif m_mem > 0 and c_num > 0 and c_den > 0 and w_val >= 0:
+        rhs = (c_num * (w_val ** exp_w)) / (c_den * (m_mem ** exp_m))
+        q_hbl = _exact_floor_nth_root_rat(rhs, exp_q)
+    else:
+        q_hbl = Fraction(0)
+
+    q_claim = _to_exact_fraction(q_claim_bytes) if q_claim_bytes is not None else max(q_comp, q_hbl)
+    t_claim = (
+        _to_exact_fraction(t_claim_s)
+        if t_claim_s is not None
+        else (q_claim / bw if bw > 0 else Fraction(0))
+    )
+    tier = "PHYSICAL_UNCOND" if (contraction_kind in ("conv_nd", "gemm") and descriptor) else "CONDITIONAL_HBL"
+    payload: dict[str, Any] = {
+        "m_mem_bytes": rat_pair(m_mem),
+        "work": rat_pair(w_val),
+        "coeff_num": rat_pair(c_num),
+        "coeff_den": rat_pair(c_den),
+        "exp_q": int(exp_q),
+        "exp_m": int(exp_m),
+        "exp_w": int(exp_w),
+        "q_comp_bytes": rat_pair(q_comp),
+        "q_claim_bytes": rat_pair(q_claim),
+        "bandwidth_bps": rat_pair(bw),
+        "t_claim_s": rat_pair(t_claim),
+        "contraction_kind": str(contraction_kind),
+        "assumption_tier": tier,
+    }
+    if descriptor is not None:
+        payload["descriptor"] = dict(descriptor)
+    witness = {
+        "q_hbl_bytes": rat_pair(q_hbl),
+    }
+    return ProofCarryingCertificate.create(
+        claim_kind="hbl_contraction_floor",
+        subject=subject or "hbl_contraction_floor",
+        payload=payload,
+        witness=witness,
+    )
+
+
+def emit_fft_io_floor_cert(
+    *,
+    n_size: int,
+    batch: int,
+    elem_bytes: RationalLike,
+    m_mem_bytes: RationalLike,
+    bandwidth_bps: RationalLike,
+    q_comp_bytes: RationalLike | None = None,
+    q_fft_bytes: RationalLike | None = None,
+    q_claim_bytes: RationalLike | None = None,
+    t_claim_s: RationalLike | None = None,
+    log2_n_floor: int | None = None,
+    log2_2m_ceil: int | None = None,
+    is_real_fft: bool = False,
+    subject: str = "",
+) -> ProofCarryingCertificate:
+    """Emit a zero-`log2` `fft_io_floor` certificate certifying Hong-Kung (1981)
+    Theorem 4.1 FFT butterfly traffic via exact power-of-2 integer brackets
+    `2^log2_n_floor <= N_eff` and `2*M <= 2^log2_2m_ceil * elem_bytes`.
+
+    Set `is_real_fft=True` for real/Hermitian transforms (`rfft`/`irfft`), which read
+    `N * (elem_bytes/2)` and write `(N//2 + 1) * elem_bytes` (or vice versa) and reduce
+    to a length-`N//2` complex FFT."""
+    if not (_is_strict_int(n_size) and n_size >= 2):
+        raise ValueError(f"n_size must be int >= 2, got {n_size!r}")
+    if not (_is_strict_int(batch) and batch >= 1):
+        raise ValueError(f"batch must be int >= 1, got {batch!r}")
+    eb = _to_exact_fraction(elem_bytes)
+    m_mem = _to_exact_fraction(m_mem_bytes)
+    bw = _to_exact_fraction(bandwidth_bps)
+
+    n_eff = (n_size // 2) if is_real_fft else n_size
+    kn = max(0, int(n_eff.bit_length() - 1)) if log2_n_floor is None else int(log2_n_floor)
+    if log2_2m_ceil is None:
+        km = 1
+        if eb > 0 and m_mem > 0:
+            while km < _MAX_FFT_LOG2 and Fraction(1 << km) * eb < Fraction(2) * m_mem:
+                km += 1
+    else:
+        km = int(log2_2m_ceil)
+    if not (0 <= kn <= _MAX_FFT_LOG2 and 1 <= km <= _MAX_FFT_LOG2):
+        raise ValueError(f"FFT log2 brackets must be within [0, {_MAX_FFT_LOG2}], got kn={kn}, km={km}")
+
+    if q_comp_bytes is not None:
+        q_comp = _to_exact_fraction(q_comp_bytes)
+    elif is_real_fft:
+        # rfft / irfft compulsory: batch * (N * (eb/2) + (N//2 + 1) * eb)
+        q_comp = Fraction(batch * (n_size + 2 * (n_size // 2 + 1)), 2) * eb
+    else:
+        q_comp = Fraction(2 * batch * n_size) * eb
+    if q_fft_bytes is not None:
+        q_fft = _to_exact_fraction(q_fft_bytes)
+    elif km >= 1 and kn >= 1 and eb > 0 and m_mem > 0 and n_eff >= 2:
+        q_fft = max(
+            Fraction(0),
+            (Fraction(kn * batch * n_eff) * eb) / Fraction(2 * km) - m_mem,
+        )
+    else:
+        q_fft = Fraction(0)
+
+    q_claim = _to_exact_fraction(q_claim_bytes) if q_claim_bytes is not None else max(q_comp, q_fft)
+    t_claim = (
+        _to_exact_fraction(t_claim_s)
+        if t_claim_s is not None
+        else (q_claim / bw if bw > 0 else Fraction(0))
+    )
+    payload = {
+        "n_size": int(n_size),
+        "batch": int(batch),
+        "elem_bytes": rat_pair(eb),
+        "m_mem_bytes": rat_pair(m_mem),
+        "q_comp_bytes": rat_pair(q_comp),
+        "q_claim_bytes": rat_pair(q_claim),
+        "bandwidth_bps": rat_pair(bw),
+        "t_claim_s": rat_pair(t_claim),
+        "is_real_fft": bool(is_real_fft),
+    }
+    witness = {
+        "log2_n_floor": kn,
+        "log2_2m_ceil": km,
+        "q_fft_bytes": rat_pair(q_fft),
+    }
+    return ProofCarryingCertificate.create(
+        claim_kind="fft_io_floor",
+        subject=subject or "fft_io_floor",
+        payload=payload,
+        witness=witness,
+    )
+
+
 def certify_analysis_lower_bound(
     claim_kind: str,
     *,
@@ -872,10 +1119,15 @@ def certify_analysis_lower_bound(
         cert = emit_ktier_aligned_floor_cert(**kwargs)
     elif claim_kind == "revolve_remat_floor":
         cert = emit_revolve_remat_floor_cert(**kwargs)
+    elif claim_kind == "hbl_contraction_floor":
+        cert = emit_hbl_contraction_floor_cert(**kwargs)
+    elif claim_kind == "fft_io_floor":
+        cert = emit_fft_io_floor_cert(**kwargs)
     else:
         raise ValueError(
             f"Unsupported analysis lower-bound claim_kind: {claim_kind!r}; "
-            "expected 'gemm_hk_floor', 'ktier_aligned_floor', or 'revolve_remat_floor'"
+            "expected 'gemm_hk_floor', 'ktier_aligned_floor', 'revolve_remat_floor', "
+            "'hbl_contraction_floor', or 'fft_io_floor'"
         )
     py_res = verify_certificate(cert)
     lean_res = verify_certificate_lean(cert, lean_exe=lean_exe) if verify_lean else None
@@ -1380,6 +1632,225 @@ def _verify_gemm_hk_floor(
         passed.append("time_floor_valid")
     else:
         failures.append(f"time_floor_valid: t_claim * bw ({t_claim * bw}) > q_claim ({q_claim})")
+    precond = payload.get("preconditions")
+    if precond is not None:
+        if not isinstance(precond, Mapping):
+            failures.append("preconditions: expected mapping")
+        else:
+            if precond.get("output_materialized") is False:
+                failures.append("preconditions: cold square law requires output_materialized=True")
+            if precond.get("aliased_ab") is True:
+                failures.append("preconditions: cold square law requires aliased_ab=False")
+            if precond.get("cold_start") is False:
+                failures.append("preconditions: cold square law requires cold_start=True")
+            b_val = precond.get("batch")
+            a_sh = precond.get("a_shared_batch") is True
+            b_sh = precond.get("b_shared_batch") is True
+            if a_sh and b_sh and _is_strict_int(b_val) and b_val > 1:
+                # Double-broadcast across batch violates Loomis-Whitney injectivity unless work <= m*n*k
+                m_v, n_v, k_v = precond.get("m"), precond.get("n"), precond.get("k")
+                if all(_is_strict_int(v) and v >= 0 for v in (m_v, n_v, k_v)):
+                    assert isinstance(m_v, int) and isinstance(n_v, int) and isinstance(k_v, int)
+                    if work > Fraction(m_v * n_v * k_v):
+                        failures.append(
+                            "preconditions: double-broadcast GEMM cannot count batch > 1 in HK work_macs"
+                        )
+                else:
+                    failures.append(
+                        "preconditions: double-broadcast GEMM with batch > 1 violates Loomis-Whitney injectivity"
+                    )
+            elif all(
+                _is_strict_int(precond.get(k_dim)) and precond.get(k_dim) >= 0
+                for k_dim in ("m", "n", "k")
+            ):
+                eff_b = int(b_val) if _is_strict_int(b_val) and b_val >= 0 else 1
+                max_w = Fraction(eff_b * int(precond["m"]) * int(precond["n"]) * int(precond["k"]))
+                if work > max_w:
+                    failures.append(f"preconditions: work_macs ({work}) > batch*m*n*k ({max_w})")
+                else:
+                    passed.append("preconditions_bound_ok")
+
+
+def _verify_hbl_contraction_floor(
+    payload: Mapping[str, Any],
+    witness: Mapping[str, Any],
+    passed: list[str],
+    failures: list[str],
+) -> None:
+    m_mem = _parse_exact_rat(payload.get("m_mem_bytes"), "payload.m_mem_bytes", failures)
+    work = _parse_exact_rat(payload.get("work"), "payload.work", failures)
+    c_num = _parse_exact_rat(payload.get("coeff_num"), "payload.coeff_num", failures)
+    c_den = _parse_exact_rat(payload.get("coeff_den"), "payload.coeff_den", failures)
+    q_comp = _parse_exact_rat(payload.get("q_comp_bytes"), "payload.q_comp_bytes", failures)
+    q_hbl = _parse_exact_rat(witness.get("q_hbl_bytes"), "witness.q_hbl_bytes", failures)
+    q_claim = _parse_exact_rat(payload.get("q_claim_bytes"), "payload.q_claim_bytes", failures)
+    bw = _parse_exact_rat(payload.get("bandwidth_bps"), "payload.bandwidth_bps", failures)
+    t_claim = _parse_exact_rat(payload.get("t_claim_s"), "payload.t_claim_s", failures)
+    exp_q = payload.get("exp_q")
+    exp_m = payload.get("exp_m")
+    exp_w = payload.get("exp_w")
+    parse_err = False
+    for fname, val in (("payload.exp_q", exp_q), ("payload.exp_m", exp_m), ("payload.exp_w", exp_w)):
+        if not _is_strict_int(val) or val < 1 or val > _MAX_HBL_EXP:
+            failures.append(f"{fname}: expected strict int in [1, {_MAX_HBL_EXP}], got {val!r}")
+            parse_err = True
+    if parse_err or None in (m_mem, work, c_num, c_den, q_comp, q_hbl, q_claim, bw, t_claim):
+        return
+    assert (
+        m_mem is not None and work is not None and c_num is not None and c_den is not None
+        and q_comp is not None and q_hbl is not None and q_claim is not None
+        and bw is not None and t_claim is not None
+        and isinstance(exp_q, int) and isinstance(exp_m, int) and isinstance(exp_w, int)
+    )
+    for fname, qv in (
+        ("m_mem_bytes", m_mem), ("work", work), ("coeff_num", c_num),
+        ("coeff_den", c_den), ("q_hbl_bytes", q_hbl),
+    ):
+        if not _rat_within_bit_budget(qv):
+            failures.append(f"resource_budget: {fname} exceeds {_MAX_VERIFIER_RAT_BITS}-bit verifier cap")
+            return
+    if m_mem > 0 and c_num > 0 and c_den > 0 and bw > 0:
+        passed.append("positive_parameters")
+    else:
+        failures.append("positive_parameters: m_mem, coeff_num, coeff_den, bandwidth_bps must be > 0")
+    if work >= 0 and q_comp >= 0 and q_hbl >= 0 and q_claim >= 0 and t_claim >= 0:
+        passed.append("nonneg_quantities")
+    else:
+        failures.append("nonneg_quantities: work, q_comp, q_hbl, q_claim, t_claim must be >= 0")
+    # If marked PHYSICAL_UNCOND, verify physical descriptor binding (e.g. ConvNd active taps).
+    tier = payload.get("assumption_tier")
+    ckind = payload.get("contraction_kind")
+    desc = payload.get("descriptor")
+    if tier == "PHYSICAL_UNCOND":
+        if not isinstance(desc, Mapping) or ckind not in ("conv_nd", "gemm"):
+            failures.append("descriptor_binding: PHYSICAL_UNCOND requires a valid conv_nd or gemm descriptor")
+        elif ckind == "conv_nd":
+            req_ints = ("batch", "c_in", "c_out", "spatial_in", "spatial_out", "kernel_vol", "groups")
+            if not all(_is_strict_int(desc.get(k)) and desc[k] >= 1 for k in req_ints):
+                failures.append("descriptor_binding: conv_nd descriptor missing positive integer dims")
+            else:
+                b_d = int(desc["batch"])
+                ci = int(desc["c_in"])
+                co = int(desc["c_out"])
+                si = int(desc["spatial_in"])
+                so = int(desc["spatial_out"])
+                kv = int(desc["kernel_vol"])
+                gr = int(desc["groups"])
+                max_pairs = min(so * kv, si * so)
+                act_p = desc.get("active_spatial_pairs", max_pairs)
+                if not (_is_strict_int(act_p) and 0 <= act_p <= max_pairs):
+                    failures.append(f"descriptor_binding: active_spatial_pairs ({act_p}) > max ({max_pairs})")
+                else:
+                    max_macs = Fraction(b_d * ci * co * act_p, gr)
+                    if work > max_macs:
+                        failures.append(f"descriptor_binding: work ({work}) exceeds physical conv MACs ({max_macs})")
+                    else:
+                        passed.append("descriptor_binding_ok")
+    lhs = c_den * (m_mem ** exp_m) * (q_hbl ** exp_q)
+    rhs = c_num * (work ** exp_w)
+    if lhs <= rhs:
+        passed.append("hbl_integer_power_law")
+    else:
+        failures.append(f"hbl_integer_power_law: coeff_den*M^{exp_m}*q_hbl^{exp_q} ({lhs}) > coeff_num*W^{exp_w} ({rhs})")
+    if q_claim <= q_comp or q_claim <= q_hbl:
+        passed.append("traffic_floor_valid")
+    else:
+        failures.append(f"traffic_floor_valid: q_claim ({q_claim}) > max(q_comp, q_hbl)")
+    if t_claim * bw <= q_claim:
+        passed.append("time_floor_valid")
+    else:
+        failures.append(f"time_floor_valid: t_claim * bw ({t_claim * bw}) > q_claim ({q_claim})")
+
+
+def _verify_fft_io_floor(
+    payload: Mapping[str, Any],
+    witness: Mapping[str, Any],
+    passed: list[str],
+    failures: list[str],
+) -> None:
+    n_size = payload.get("n_size")
+    batch = payload.get("batch")
+    is_real_raw = payload.get("is_real_fft", False)
+    kn = witness.get("log2_n_floor")
+    km = witness.get("log2_2m_ceil")
+    eb = _parse_exact_rat(payload.get("elem_bytes"), "payload.elem_bytes", failures)
+    m_mem = _parse_exact_rat(payload.get("m_mem_bytes"), "payload.m_mem_bytes", failures)
+    q_comp = _parse_exact_rat(payload.get("q_comp_bytes"), "payload.q_comp_bytes", failures)
+    q_fft = _parse_exact_rat(witness.get("q_fft_bytes"), "witness.q_fft_bytes", failures)
+    q_claim = _parse_exact_rat(payload.get("q_claim_bytes"), "payload.q_claim_bytes", failures)
+    bw = _parse_exact_rat(payload.get("bandwidth_bps"), "payload.bandwidth_bps", failures)
+    t_claim = _parse_exact_rat(payload.get("t_claim_s"), "payload.t_claim_s", failures)
+    parse_err = False
+    if not isinstance(is_real_raw, bool):
+        failures.append(f"payload.is_real_fft: expected bool, got {is_real_raw!r}")
+        parse_err = True
+    for fname, val in (
+        ("payload.n_size", n_size),
+        ("payload.batch", batch),
+        ("witness.log2_n_floor", kn),
+        ("witness.log2_2m_ceil", km),
+    ):
+        if not _is_strict_int(val) or val < 0:
+            failures.append(f"{fname}: expected non-negative strict int, got {val!r}")
+            parse_err = True
+    if parse_err or None in (eb, m_mem, q_comp, q_fft, q_claim, bw, t_claim):
+        return
+    assert (
+        eb is not None and m_mem is not None and q_comp is not None and q_fft is not None
+        and q_claim is not None and bw is not None and t_claim is not None
+        and isinstance(n_size, int) and isinstance(batch, int)
+        and isinstance(kn, int) and isinstance(km, int) and isinstance(is_real_raw, bool)
+    )
+    # Guard shift exponents and integer sizes BEFORE `1 << k` to prevent unbounded big-int DoS.
+    if kn > _MAX_FFT_LOG2 or km > _MAX_FFT_LOG2:
+        failures.append(f"resource_budget: FFT log2 brackets ({kn}, {km}) exceed {_MAX_FFT_LOG2}")
+        return
+    if n_size.bit_length() > _MAX_FFT_LOG2 or batch.bit_length() > _MAX_FFT_LOG2:
+        failures.append(f"resource_budget: FFT n_size/batch exceeds {_MAX_FFT_LOG2}-bit verifier cap")
+        return
+    for fname, qv in (("elem_bytes", eb), ("m_mem_bytes", m_mem), ("q_comp_bytes", q_comp), ("q_fft_bytes", q_fft)):
+        if not _rat_within_bit_budget(qv):
+            failures.append(f"resource_budget: {fname} exceeds {_MAX_VERIFIER_RAT_BITS}-bit verifier cap")
+            return
+    if n_size >= 2 and batch >= 1 and km >= 1 and eb > 0 and m_mem > 0 and bw > 0:
+        passed.append("valid_domain")
+    else:
+        failures.append("valid_domain: require n_size>=2, batch>=1, log2_2m_ceil>=1, elem_bytes/m_mem/bw>0")
+    if q_comp >= 0 and q_fft >= 0 and q_claim >= 0 and t_claim >= 0:
+        passed.append("nonneg_quantities")
+    else:
+        failures.append("nonneg_quantities: q_comp, q_fft, q_claim, t_claim must be >= 0")
+    comp_scale = (batch * (n_size + 2 * (n_size // 2 + 1))) if is_real_raw else (4 * batch * n_size)
+    if Fraction(2) * q_comp <= Fraction(comp_scale) * eb:
+        passed.append("fft_compulsory_cap_valid")
+    else:
+        failures.append(
+            f"fft_compulsory_cap_valid: q_comp ({q_comp}) exceeds transform compulsory bound "
+            f"({Fraction(comp_scale, 2) * eb})"
+        )
+    n_eff = (n_size // 2) if is_real_raw else n_size
+    if (1 << kn) <= n_eff:
+        passed.append("log2_n_floor_bracket")
+    else:
+        failures.append(f"log2_n_floor_bracket: 2^{kn} > n_eff={n_eff}")
+    if Fraction(2) * m_mem <= Fraction(1 << km) * eb:
+        passed.append("log2_2m_ceil_bracket")
+    else:
+        failures.append(f"log2_2m_ceil_bracket: 2*m_mem ({2 * m_mem}) > 2^{km}*elem_bytes")
+    if q_fft == 0 or (kn >= 1 and Fraction(2 * km) * (q_fft + m_mem) <= Fraction(kn * batch * n_eff) * eb):
+        passed.append("fft_butterfly_pebble_bound")
+    else:
+        failures.append(
+            f"fft_butterfly_pebble_bound: 2*{km}*(q_fft+M) > {kn}*{batch}*{n_eff}*elem_bytes"
+        )
+    if q_claim <= q_comp or q_claim <= q_fft:
+        passed.append("traffic_floor_valid")
+    else:
+        failures.append(f"traffic_floor_valid: q_claim ({q_claim}) > max(q_comp, q_fft)")
+    if t_claim * bw <= q_claim:
+        passed.append("time_floor_valid")
+    else:
+        failures.append(f"time_floor_valid: t_claim * bw ({t_claim * bw}) > q_claim ({q_claim})")
 
 
 def _verify_ktier_aligned_floor(
@@ -1438,6 +1909,7 @@ def _verify_revolve_remat_floor(
     rep_count = witness.get("rep_count")
     t_fwd = _parse_exact_rat(payload.get("t_fwd_unit_s"), "payload.t_fwd_unit_s", failures)
     t_claim = _parse_exact_rat(payload.get("t_claim_s"), "payload.t_claim_s", failures)
+    local_parse_err = False
     for fname, val in (
         ("payload.layers", layers),
         ("payload.slots", slots),
@@ -1446,7 +1918,8 @@ def _verify_revolve_remat_floor(
     ):
         if not _is_strict_int(val) or val < 0:
             failures.append(f"{fname}: expected non-negative strict int, got {val!r}")
-    if failures or t_fwd is None or t_claim is None:
+            local_parse_err = True
+    if local_parse_err or t_fwd is None or t_claim is None:
         return
     assert (
         isinstance(layers, int) and isinstance(slots, int)
@@ -1551,24 +2024,32 @@ def verify_certificate(
         failures.append("digest_mismatch: sha256_digest does not match canonical certificate body")
 
     if isinstance(payload, Mapping) and isinstance(witness, Mapping) and isinstance(claim_kind, str):
+        math_passed: list[str] = []
+        math_failures: list[str] = []
         if claim_kind == "bound_ladder":
-            _verify_bound_ladder(payload, witness, passed, failures)
+            _verify_bound_ladder(payload, witness, math_passed, math_failures)
         elif claim_kind == "farkas_wall":
-            _verify_farkas_wall(payload, witness, passed, failures)
+            _verify_farkas_wall(payload, witness, math_passed, math_failures)
         elif claim_kind == "pareto_separation":
-            _verify_pareto_separation(payload, witness, passed, failures)
+            _verify_pareto_separation(payload, witness, math_passed, math_failures)
         elif claim_kind == "queuing_stability":
-            _verify_queuing_stability(payload, witness, passed, failures)
+            _verify_queuing_stability(payload, witness, math_passed, math_failures)
         elif claim_kind == "error_budget":
-            _verify_error_budget(payload, witness, passed, failures)
+            _verify_error_budget(payload, witness, math_passed, math_failures)
         elif claim_kind == "schedule_gap":
-            _verify_schedule_gap(payload, witness, passed, failures)
+            _verify_schedule_gap(payload, witness, math_passed, math_failures)
         elif claim_kind == "gemm_hk_floor":
-            _verify_gemm_hk_floor(payload, witness, passed, failures)
+            _verify_gemm_hk_floor(payload, witness, math_passed, math_failures)
         elif claim_kind == "ktier_aligned_floor":
-            _verify_ktier_aligned_floor(payload, witness, passed, failures)
+            _verify_ktier_aligned_floor(payload, witness, math_passed, math_failures)
         elif claim_kind == "revolve_remat_floor":
-            _verify_revolve_remat_floor(payload, witness, passed, failures)
+            _verify_revolve_remat_floor(payload, witness, math_passed, math_failures)
+        elif claim_kind == "hbl_contraction_floor":
+            _verify_hbl_contraction_floor(payload, witness, math_passed, math_failures)
+        elif claim_kind == "fft_io_floor":
+            _verify_fft_io_floor(payload, witness, math_passed, math_failures)
+        passed.extend(math_passed)
+        failures.extend(math_failures)
 
     verified = digest_ok and len(failures) == 0 and len(passed) > 0
     return VerificationResult(
@@ -1603,9 +2084,9 @@ def to_lean_witness_text(
         raise ValueError("Certificate payload and witness must be mappings")
 
     lines: list[str] = [
-        f"# schema={raw.get('schema_version', SCHEMA_VERSION)}",
-        f"# subject={raw.get('subject', '')}",
-        f"# sha256={raw.get('sha256_digest', '')}",
+        f"# schema={json.dumps(str(raw.get('schema_version', SCHEMA_VERSION)), ensure_ascii=True)}",
+        f"# subject={json.dumps(str(raw.get('subject', '')), ensure_ascii=True)}",
+        f"# sha256={json.dumps(str(raw.get('sha256_digest', '')), ensure_ascii=True)}",
         f"KIND {kind}",
     ]
 
@@ -1709,6 +2190,26 @@ def to_lean_witness_text(
         ):
             n, d = _raw_pair_tokens(src_map.get(field), field)
             lines.append(f"{key} {n} {d}")
+        precond = payload.get("preconditions")
+        if isinstance(precond, Mapping):
+            for key, field in (("DIM_M", "m"), ("DIM_N", "n"), ("DIM_K", "k"), ("BATCH", "batch")):
+                if field in precond:
+                    val = precond[field]
+                    if not _is_strict_int(val) or val < 0:
+                        raise ValueError(f"gemm_hk_floor preconditions.{field} must be non-negative int, got {val!r}")
+                    lines.append(f"{key} {val}")
+            for key, field in (
+                ("A_SHARED_BATCH", "a_shared_batch"),
+                ("B_SHARED_BATCH", "b_shared_batch"),
+                ("OUTPUT_MATERIALIZED", "output_materialized"),
+                ("ALIASED_AB", "aliased_ab"),
+                ("COLD_START", "cold_start"),
+            ):
+                if field in precond:
+                    bval = precond[field]
+                    if not isinstance(bval, bool):
+                        raise ValueError(f"gemm_hk_floor preconditions.{field} must be bool, got {bval!r}")
+                    lines.append(f"{key} {1 if bval else 0}")
     elif kind == "ktier_aligned_floor":
         for key, field in (
             ("Q_RAW", "q_raw_bytes"),
@@ -1737,6 +2238,52 @@ def to_lean_witness_text(
         for key, field in (("T_FWD_UNIT", "t_fwd_unit_s"), ("T_CLAIM", "t_claim_s")):
             n, d = _raw_pair_tokens(payload.get(field), field)
             lines.append(f"{key} {n} {d}")
+    elif kind == "hbl_contraction_floor":
+        for key, src_map, field in (
+            ("M_MEM", payload, "m_mem_bytes"),
+            ("WORK", payload, "work"),
+            ("COEFF_NUM", payload, "coeff_num"),
+            ("COEFF_DEN", payload, "coeff_den"),
+            ("Q_COMP", payload, "q_comp_bytes"),
+            ("Q_HBL", witness, "q_hbl_bytes"),
+            ("Q_CLAIM", payload, "q_claim_bytes"),
+            ("BW", payload, "bandwidth_bps"),
+            ("T_CLAIM", payload, "t_claim_s"),
+        ):
+            n, d = _raw_pair_tokens(src_map.get(field), field)
+            lines.append(f"{key} {n} {d}")
+        for key, field in (("EXP_Q", "exp_q"), ("EXP_M", "exp_m"), ("EXP_W", "exp_w")):
+            val = payload.get(field)
+            if not _is_strict_int(val) or val < 0:
+                raise ValueError(f"hbl_contraction_floor {field} must be non-negative int, got {val!r}")
+            lines.append(f"{key} {val}")
+    elif kind == "fft_io_floor":
+        for key, src_map, field in (
+            ("N_SIZE", payload, "n_size"),
+            ("BATCH", payload, "batch"),
+            ("LOG2_N_FLOOR", witness, "log2_n_floor"),
+            ("LOG2_2M_CEIL", witness, "log2_2m_ceil"),
+        ):
+            val = src_map.get(field)
+            if not _is_strict_int(val) or val < 0:
+                raise ValueError(f"fft_io_floor {field} must be non-negative int, got {val!r}")
+            lines.append(f"{key} {val}")
+        for key, src_map, field in (
+            ("ELEM_BYTES", payload, "elem_bytes"),
+            ("M_MEM", payload, "m_mem_bytes"),
+            ("Q_COMP", payload, "q_comp_bytes"),
+            ("Q_FFT", witness, "q_fft_bytes"),
+            ("Q_CLAIM", payload, "q_claim_bytes"),
+            ("BW", payload, "bandwidth_bps"),
+            ("T_CLAIM", payload, "t_claim_s"),
+        ):
+            n, d = _raw_pair_tokens(src_map.get(field), field)
+            lines.append(f"{key} {n} {d}")
+        if "is_real_fft" in payload:
+            is_real_flag = payload["is_real_fft"]
+            if not isinstance(is_real_flag, bool):
+                raise ValueError(f"fft_io_floor is_real_fft must be bool, got {is_real_flag!r}")
+            lines.append(f"IS_REAL_FFT {1 if is_real_flag else 0}")
 
     return "\n".join(lines) + "\n"
 
@@ -1862,11 +2409,13 @@ def verify_certificate_lean(
         for f in py_res.failures
         if not f.startswith("digest_mismatch:") and not f.startswith("invalid_digest_format:")
     ]
-    python_math_verified = len(math_failures) == 0 and len(py_res.checks_passed) > 0
+    envelope_checks = {"schema_version_ok", "sha256_digest_ok"}
+    actual_math_checks = [c for c in py_res.checks_passed if c not in envelope_checks]
+    python_math_verified = len(math_failures) == 0 and len(actual_math_checks) > 0
     agrees = lean_verified == python_math_verified
 
     return LeanVerificationResult(
-        verified=lean_verified,
+        verified=bool(lean_verified and python_math_verified),
         claim_kind=claim_kind,
         exit_code=proc.returncode,
         verdict_line=verdict_line,
@@ -1893,7 +2442,9 @@ __all__ = [
     "emit_bound_ladder_cert",
     "emit_error_budget_cert",
     "emit_farkas_wall_cert",
+    "emit_fft_io_floor_cert",
     "emit_gemm_hk_floor_cert",
+    "emit_hbl_contraction_floor_cert",
     "emit_ktier_aligned_floor_cert",
     "emit_pareto_separation_cert",
     "emit_queuing_stability_cert",

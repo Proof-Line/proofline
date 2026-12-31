@@ -547,6 +547,89 @@ check_permutation_invariance() {
     } while (std::next_permutation(p3.begin(), p3.end()));
 }
 
+void
+check_astra_linker_soundness_regressions() {
+    // L1: Recursive call with transposed shape MUST widen shared summary.inputs.
+    {
+        const Function f{
+            .symbol = "f",
+            .parameters = {"x"},
+            .terms =
+                {arg(0, "x"),
+                 {.id = 1, .op = "transpose", .inputs = {0}, .attributes = {{"dim0", "0"}, {"dim1", "1"}}},
+                 {.id = 2, .op = "call", .inputs = {1}, .target = "f"}},
+            .outputs = {0}
+        };
+        const auto linked = link_program({{}, {f}}, {"f", {{"x", {Shape{"2", "3"}, "fp32", "cpu"}}}});
+        const auto& formal = linked.functions.front().inputs.at("x");
+        assert(formal.shape && formal.shape->size() == 2);
+        assert((*formal.shape)[0] != "2" && (*formal.shape)[1] != "3");
+    }
+
+    // L2: Joining sparse_coo with strided or channels_last MUST widen to "unknown" (Top),
+    // NEVER asserting "strided", while preserving "" join "strided" == "strided".
+    {
+        const Function helper{
+            .symbol = "helper", .parameters = {"x"}, .terms = {arg(0, "x")}, .outputs = {0}
+        };
+        for (const std::string dense_layout : {"strided", "channels_last", "contiguous"}) {
+            for (const bool flip : {false, true}) {
+                const Function root{
+                    .symbol = "main",
+                    .parameters = {"a", "b"},
+                    .terms =
+                        {arg(0, "a"),
+                         arg(1, "b"),
+                         {.id = 2, .op = "call", .inputs = {flip ? 1 : 0}, .target = "helper"},
+                         {.id = 3, .op = "call", .inputs = {flip ? 0 : 1}, .target = "helper"}},
+                    .outputs = {2}
+                };
+                const auto linked = link_program(
+                    {{}, {helper, root}},
+                    {"main",
+                     {{"a", {std::nullopt, "fp32", "cpu", "sparse_coo"}},
+                      {"b", {std::nullopt, "fp32", "cpu", dense_layout}}}}
+                );
+                const auto& formal = linked.functions.front().inputs.at("x");
+                assert(formal.layout == "unknown");
+            }
+        }
+    }
+
+    // L3: Generated formal axis name for x MUST NOT capture caller's user symbol `x_axis0` on y.
+    {
+        const Function helper{
+            .symbol = "helper",
+            .parameters = {"x", "y"},
+            .terms = {arg(0, "x"), arg(1, "y")},
+            .outputs = {1}
+        };
+        const Function root{
+            .symbol = "main",
+            .parameters = {"x1", "x2", "y"},
+            .terms =
+                {arg(0, "x1"),
+                 arg(1, "x2"),
+                 arg(2, "y"),
+                 {.id = 3, .op = "call", .inputs = {0, 2}, .target = "helper"},
+                 {.id = 4, .op = "call", .inputs = {1, 2}, .target = "helper"}},
+            .outputs = {3}
+        };
+        const auto linked = link_program(
+            {{}, {helper, root}},
+            {"main",
+             {{"x1", {Shape{"2"}}}, {"x2", {Shape{"3"}}}, {"y", {Shape{"x_axis0"}}}}}
+        );
+        const auto& h_summary = linked.functions.front();
+        assert(h_summary.inputs.at("x").shape && (*h_summary.inputs.at("x").shape)[0] != "x_axis0");
+        assert(h_summary.inputs.at("y").shape == Shape({"x_axis0"}));
+        const auto& first_edge = linked.calls.front();
+        const auto localized = edge_types(h_summary, first_edge);
+        assert(localized.at(0).shape == Shape({"2"}));
+        assert(localized.at(1).shape == Shape({"x_axis0"}));
+    }
+}
+
 } // namespace
 
 int
@@ -564,6 +647,7 @@ main() {
     check_shapeless_propagation();
     check_no_conflict_resurrection();
     check_permutation_invariance();
+    check_astra_linker_soundness_regressions();
     auto& calls = program.functions.back().terms;
     std::swap(calls[3], calls[4]);
     check_calls(program);

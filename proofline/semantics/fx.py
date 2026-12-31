@@ -36,7 +36,7 @@ _PURE: frozenset[str] = _names(
     expm1 log log1p log2 log10 erf relu relu6 leaky_relu gelu silu mish hardswish
     hardsigmoid softplus softmax log_softmax _softmax _log_softmax maximum minimum
     where masked_fill logical_not logical_and logical_or eq ne lt le gt ge isfinite
-    matmul bmm mm baddbmm mv linear conv1d conv2d conv3d convolution einsum
+    matmul bmm mm baddbmm mv linear conv1d conv2d conv3d convolution
     layer_norm native_layer_norm group_norm rms_norm sum mean amax amin max min std
     prod var var_mean norm linalg_vector_norm zeros zeros_like ones ones_like full full_like
     new_ones new_zeros arange tril triu clone _to_copy cat stack repeat index_select gather
@@ -162,17 +162,38 @@ def _writes(
     return (Effect.WRITE if destinations else Effect.OPAQUE), None
 
 
+def _getitem_receiver_is_pure(node: fx.Node, effects: dict[fx.Node, Effect]) -> bool:
+    if not node.args or not isinstance(node.args[0], fx.Node):
+        return True
+    recv: fx.Node = node.args[0]
+    if "tensor_meta" in recv.meta:
+        return True
+    val: Any = recv.meta.get("val")
+    if isinstance(val, (torch.Tensor, tuple, list)):
+        return True
+    if recv.meta.get("proofline_input_pure") is True:
+        return True
+    if recv.op == "get_attr":
+        return True
+    if recv.op in ("call_function", "call_method", "call_module"):
+        return effects.get(recv, Effect.OPAQUE) != Effect.OPAQUE
+    return False
+
+
 def _call(
     node: fx.Node,
     ids: dict[fx.Node, int],
     first: int | None,
     destinations: list[int],
+    effects: dict[fx.Node, Effect],
 ) -> tuple[Effect, int | None]:
     target: Any = node.target
     if node.op == "call_method":
         name: str = str(target)
     elif target is operator.getitem:
-        return Effect.PURE, first
+        if _getitem_receiver_is_pure(node, effects):
+            return Effect.PURE, first
+        return Effect.OPAQUE, None
     elif target in _PURE_OPERATORS:
         return Effect.PURE, None
     elif target is getattr:
@@ -223,6 +244,13 @@ def _call(
         return Effect.WRITE, first
     if name in _VIEWS:
         return Effect.PURE, first
+    if name == "einsum":
+        # Single-operand einsum (e.g. "ij->ji" / "ij->ij") returns a view aliasing its input.
+        tensor_inputs: list[fx.Node] = []
+        fx.map_arg((node.args, node.kwargs), lambda n: (tensor_inputs.append(n), n)[1])
+        if len(tensor_inputs) <= 1:
+            return Effect.PURE, first
+        return Effect.PURE, None
     if name in _PURE:
         return Effect.PURE, None
     if name in ("embedding", "embedding_bag"):
@@ -282,6 +310,7 @@ def capture_fx(gm: fx.GraphModule) -> Region:
     instructions: list[Instruction] = []
     outputs: list[int] = []
     storage_ids: dict[Any, int] = {}
+    node_effects: dict[fx.Node, Effect] = {}
     for node, index in ids.items():
         inputs: list[int] = []
 
@@ -304,7 +333,8 @@ def capture_fx(gm: fx.GraphModule) -> Region:
         elif node.op == "call_module":
             effect, alias = _module(gm.get_submodule(str(node.target)), first)
         elif node.op in ("call_function", "call_method"):
-            effect, alias = _call(node, ids, first, destinations)
+            effect, alias = _call(node, ids, first, destinations, node_effects)
+        node_effects[node] = effect
 
         value: Any = _state(gm, node)
         metadata: Any = node.meta.get("tensor_meta", value)

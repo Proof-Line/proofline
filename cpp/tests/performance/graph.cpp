@@ -343,6 +343,249 @@ main() {
         check(est_store.floor > est_opt.floor);
     }
 
+    // P1 & P2 Regression: Double-broadcast GEMM (a_param=1, b_param=1, batch=1024, m=n=1, k=16,
+    // b=4, M=256) has a feasible 4,224 B cold schedule; forward, warm, backward, and unmaterialized
+    // bounds MUST NOT exceed feasible schedules!
+    {
+        const GemmDesc dbl_bcast{
+            .m = 1., .n = 1., .k = 16., .batch = 1024.,
+            .b_a = 4., .b_b = 4., .b_c = 4.,
+            .aliased_ab = false, .output_materialized = true,
+            .g_a = true, .g_b = false,
+            .a_param_fraction = 1., .b_param_fraction = 1.
+        };
+        check(std::abs(gemm_io_exact(dbl_bcast, 256., 1., false, false) - 4224.0) < 1e-6);
+        check(gemm_io_exact(dbl_bcast, 256., 1., true, false) <= 4224.0);
+        check(std::abs(gemm_io_exact(dbl_bcast, 256., 1., false, true) - 4224.0) < 1e-6);
+        GemmDesc dbl_unmat = dbl_bcast;
+        dbl_unmat.output_materialized = false;
+        check(gemm_io_exact(dbl_unmat, 256., 1., false, false) <= 132.0);
+    }
+
+    // P3 Regression: Single-sided aliased gradient (m=k=1, n=2, b=4, a=4B, b=8B, c=8B, g_a=F, g_b=T)
+    // must charge 20 B (read A+dC = 12B, write dB = 8B), NOT 24 B.
+    {
+        const GemmDesc alias_one{
+            .m = 1., .n = 2., .k = 1., .batch = 1.,
+            .b_a = 4., .b_b = 4., .b_c = 4.,
+            .aliased_ab = true, .output_materialized = true,
+            .g_a = false, .g_b = true
+        };
+        check(std::abs(gemm_compulsory_bwd(alias_one) - 20.0) < 1e-6);
+    }
+
+    // P4 Regression: 64 sequential materialized 1x16 @ 16x1 FP32 dot products sharing A, B on M=256B
+    // persistent cache have feasible 384 B schedule; persistent tier MUST NOT sum ratios to 512 B!
+    {
+        MemoryHierarchy tiny_h;
+        tiny_h.tiers.push_back(MemoryTier{
+            .level_name = "l2",
+            .tier_class = TierClass::SharedCache,
+            .capacity_per_domain_bytes = 256.0,
+            .bandwidth_bps = 1e9,
+            .num_domains = 1,
+            .persists_across_launches = true,
+        });
+        tiny_h.tiers.push_back(MemoryTier{
+            .level_name = "hbm",
+            .tier_class = TierClass::MainMemory,
+            .capacity_per_domain_bytes = 1e9,
+            .bandwidth_bps = 1e9,
+            .num_domains = 1,
+        });
+        const Machine tiny_m{1e12, 1e9, 0., 0., tiny_h, CacheRegime::Cold, true};
+        const GemmDesc dot16{.m = 1., .n = 1., .k = 16., .batch = 1., .b_a = 4., .b_b = 4., .b_c = 4.};
+        std::vector<Node> dots64;
+        for (int i = 0; i < 64; ++i) {
+            Costs c{};
+            c.work = 32.;
+            c.traffic = 132.;
+            c.contraction = dot16;
+            dots64.push_back(Node{i, c, {}});
+        }
+        const Plan dots_plan(dots64, {.inputs = 128., .parameters = 0., .outputs = 256.});
+        const Estimate est64 = dots_plan.evaluate(tiny_m, Phase::Forward);
+        check(est64.minimum_io <= 384.0 + 1e-6);
+
+        // Module 3: When 2 stages carry distinct positive `disjoint_group_id`s (strictly disjoint
+        // storage), persistent tier superadditively sums their segment ratios (> single-stage max),
+        // while default group 0 keeps the sound max without overcounting shared inputs.
+        const GemmDesc g2048{.m = 2048., .n = 2048., .k = 2048., .batch = 1., .b_a = 2., .b_b = 2., .b_c = 2.};
+        Costs c1{}, c2{};
+        c1.work = 2. * 2048. * 2048. * 2048.;
+        c1.traffic = gemm_compulsory_fwd(g2048);
+        c1.contraction = g2048;
+        c1.disjoint_group_id = 1;
+        c2 = c1;
+        c2.disjoint_group_id = 2;
+        const Plan single_plan(
+            std::vector<Node>{{0, c1, {}}},
+            {.inputs = 2048. * 2048. * 2., .parameters = 2048. * 2048. * 2.,
+             .outputs = 2048. * 2048. * 2.}
+        );
+        const Plan disj_plan(
+            std::vector<Node>{{0, c1, {}}, {1, c2, {}}},
+            {.inputs = 2. * 2048. * 2048. * 2., .parameters = 2. * 2048. * 2048. * 2.,
+             .outputs = 2. * 2048. * 2048. * 2.}
+        );
+        Costs c1_shared = c1;
+        c1_shared.disjoint_group_id = 0;
+        Costs c2_shared = c2;
+        c2_shared.disjoint_group_id = 0;
+        const Plan shared_plan(
+            std::vector<Node>{{0, c1_shared, {}}, {1, c2_shared, {}}},
+            {.inputs = 2048. * 2048. * 2., .parameters = 2048. * 2048. * 2.,
+             .outputs = 2. * 2048. * 2048. * 2.}
+        );
+        const Estimate single_est = single_plan.evaluate(rtx_cold, Phase::PersistentForward);
+        const Estimate disj_est = disj_plan.evaluate(rtx_cold, Phase::PersistentForward);
+        const Estimate shared_est = shared_plan.evaluate(rtx_cold, Phase::PersistentForward);
+        const double single_hk = single_est.tiers[0].hk_bytes;
+        check(single_hk > 0.0);
+        check(std::abs(shared_est.tiers[0].hk_bytes - single_hk) <= 1.0);
+        check(disj_est.tiers[0].hk_bytes > 1.8 * single_hk);
+
+        // Uncertified group 0 + certified group 1 MUST NOT sum across persistent tiers.
+        Costs c_zero = c1;
+        c_zero.disjoint_group_id = 0;
+        const Plan mixed_gid_plan(
+            std::vector<Node>{{0, c_zero, {}}, {1, c1, {}}},
+            {.inputs = 2. * 2048. * 2048. * 2., .parameters = 2. * 2048. * 2048. * 2.,
+             .outputs = 2. * 2048. * 2048. * 2.}
+        );
+        const Estimate mixed_est = mixed_gid_plan.evaluate(rtx_cold, Phase::PersistentForward);
+        check(std::abs(mixed_est.tiers[0].hk_bytes - single_hk) <= 1.0);
+    }
+
+    // P5 Regression: Out-of-order `[sum(parent=outer), outer]` persistent DAG must detect `outer`
+    // as an internal producer (has consumer) and apply unmaterialized bound (<= 772 B, not 3,584 B).
+    {
+        MemoryHierarchy tiny_h;
+        tiny_h.tiers.push_back(MemoryTier{
+            .level_name = "l2",
+            .tier_class = TierClass::SharedCache,
+            .capacity_per_domain_bytes = 256.0,
+            .bandwidth_bps = 1e9,
+            .num_domains = 1,
+            .persists_across_launches = true,
+        });
+        tiny_h.tiers.push_back(MemoryTier{
+            .level_name = "hbm",
+            .tier_class = TierClass::MainMemory,
+            .capacity_per_domain_bytes = 1e9,
+            .bandwidth_bps = 1e9,
+            .num_domains = 1,
+        });
+        const Machine tiny_m{1e12, 1e9, 0., 0., tiny_h, CacheRegime::Cold, true};
+        const GemmDesc outer64{.m = 64., .n = 64., .k = 1., .batch = 1., .b_a = 4., .b_b = 4., .b_c = 4.};
+        Costs c_sum{.work = 4096., .traffic = 16388.};
+        Costs c_outer{.work = 8192., .traffic = 16896., .contraction = outer64};
+        const std::vector<Node> out_of_order{{10, c_sum, {20}}, {20, c_outer, {}}};
+        const Plan ooo_plan(out_of_order, {.inputs = 512., .parameters = 0., .outputs = 4.});
+        const Estimate est_ooo = ooo_plan.evaluate(tiny_m, Phase::PersistentForward);
+        check(est_ooo.minimum_io <= 772.0 + 1e-6);
+    }
+
+    // Module 1 & 2: Unified HBL (Conv1d/2d/3d), FFT, SSM/LSTM, External Sort/TopK, and SpMM.
+    {
+        // 1x1 pointwise Conv2d matches exact GEMM HBL bound.
+        const HblContractionDesc pw = conv_hbl_desc(4., 256., 512., 56. * 56., 1., 1., 2., 2., 2.);
+        const GemmDesc pw_gemm{.m = 4. * 56. * 56., .n = 512., .k = 256., .batch = 1.,
+                               .b_a = 2., .b_b = 2., .b_c = 2., .b_param_fraction = 1.};
+        const double m_sm = 228. * 1024.;
+        check(std::abs(hbl_hk_exact(pw, m_sm, 1., false, false)
+                       - gemm_hk_exact(pw_gemm, m_sm, 1., false, false)) < 1.0);
+
+        // 3x3 ResNet Conv2d: sqrt(9) = 3x smaller per-MAC HK factor than naive im2col GEMM,
+        // still strictly > compulsory for large channels.
+        const HblContractionDesc c3x3 = conv_hbl_desc(16., 256., 256., 56. * 56., 9., 1., 2., 2., 2.);
+        const double q_c3x3 = hbl_io_exact(c3x3, m_sm, 1., false, false);
+        check(q_c3x3 > c3x3.compulsory_reads + c3x3.compulsory_writes);
+
+        // Depthwise 3x3 Conv2d: never exceeds feasible direct-conv compulsory streaming traffic.
+        const HblContractionDesc dw3x3 = conv_hbl_desc(16., 256., 256., 56. * 56., 9., 256., 2., 2., 2.);
+        const double dw_comp = dw3x3.compulsory_reads + dw3x3.compulsory_writes;
+        check(std::abs(hbl_io_exact(dw3x3, m_sm, 1., false, false) - dw_comp) < 1e-6);
+
+        // FFT butterfly lower bound (N = 2^20 complex64, M = 16 KiB -> > compulsory 2*N*8).
+        const FftDesc fft_big{.n = 1048576., .batch = 4., .elem_bytes = 8.};
+        const double q_fft = fft_io_exact(fft_big, 16. * 1024., 1., false);
+        const double q_fft_comp = 2. * 4. * 1048576. * 8.;
+        check(q_fft >= q_fft_comp && q_fft <= 10.0 * q_fft_comp);
+
+        // SSM outer-product (Mamba-2 large state) vs dense LSTM transition spill.
+        const SsmScanDesc mamba_big{
+            .batch = 1., .seq_len = 4096., .n_heads = 16., .d_model = 256., .d_state = 256.,
+            .b_act = 2., .b_state = 4., .dense_transition = false
+        };
+        const double q_mamba = ssm_scan_io_exact(mamba_big, 16. * 1024., 1., false);
+        check(q_mamba > 4.0 * (4096. * 16. * 256. * 2.));
+        const SsmScanDesc lstm_big{
+            .batch = 1., .seq_len = 512., .n_heads = 1., .d_model = 1024., .d_state = 1024.,
+            .b_act = 2., .b_state = 2., .dense_transition = true
+        };
+        const double q_lstm = ssm_scan_io_exact(lstm_big, 256. * 1024., 1., false);
+        check(q_lstm >= 512. * (1024. * 1024. * 2. - 256. * 1024.) - 1.0);
+
+        // External sort vs TopK: large N >> M sort beats compulsory; small-k TopK stays compulsory.
+        const SortTopkDesc sort_big{.n = 64. * 1024. * 1024., .batch = 1., .k = 0., .elem_bytes = 4., .line_bytes = 64.};
+        check(sort_topk_io_exact(sort_big, 16. * 1024., 1., false) > 0.);
+        const SortTopkDesc topk_small{.n = 1024. * 1024., .batch = 1., .k = 16., .elem_bytes = 4., .line_bytes = 64.};
+        const double q_topk = sort_topk_io_exact(topk_small, 256. * 1024., 1., false);
+        check(q_topk >= 1024. * 1024. * 4. && q_topk < 1024. * 1024. * 5.);
+
+        // SpMM Astra Round-2 regression: 16 rows referencing the SAME column (m=k=nnz=16, n=1,
+        // elem=idx=line=4B) has feasible schedule 196 + 4 + 64 = 264 B (never 324 B).
+        const SpmmDesc spmv_same_col{
+            .nnz = 16., .m = 16., .n = 1., .k = 16.,
+            .elem_bytes = 4., .idx_bytes = 4., .line_bytes = 4.
+        };
+        check(std::abs(spmm_io_exact(spmv_same_col, 256. * 1024., 1., false) - 264.0) < 1e-6);
+
+        // Certified distinct B cache lines capture sector amplification cleanly.
+        const SpmmDesc spmv_cert{
+            .nnz = 100000., .m = 10000., .n = 1., .k = 10000.,
+            .elem_bytes = 4., .idx_bytes = 4., .line_bytes = 64.,
+            .distinct_b_rows = 10000., .distinct_b_lines = 10000.
+        };
+        const SpmmDesc spmv_noline{
+            .nnz = 100000., .m = 10000., .n = 1., .k = 10000.,
+            .elem_bytes = 4., .idx_bytes = 4., .line_bytes = 4.,
+            .distinct_b_rows = 10000., .distinct_b_lines = 10000.
+        };
+        check(spmm_io_exact(spmv_cert, 256. * 1024., 1., false)
+              > spmm_io_exact(spmv_noline, 256. * 1024., 1., false));
+
+        // Astra Round-2 regressions:
+        // (1) Non-parameter expanded BMM double-broadcast (`a_shared_batch=b_shared_batch=true`)
+        //     must stay <= 4,224 B feasible schedule even when param fractions are 0.
+        const GemmDesc bmm_bcast{
+            .m = 1., .n = 1., .k = 16., .batch = 1024.,
+            .b_a = 4., .b_b = 4., .b_c = 4.,
+            .a_param_fraction = 0., .b_param_fraction = 0.,
+            .a_shared_batch = true, .b_shared_batch = true
+        };
+        check(std::abs(gemm_io_exact(bmm_bcast, 256., 1., false, false) - 4224.0) < 1e-6);
+
+        // (2) FP32 RFFT length 64 reads 256 B and writes 33*8 = 264 B -> 520 B (never 1,024 B).
+        const FftDesc rfft64{
+            .n = 64., .batch = 1., .elem_bytes = 8.,
+            .in_elems = 64., .out_elems = 33., .in_elem_bytes = 4., .out_elem_bytes = 8.,
+            .is_real_fft = true
+        };
+        check(std::abs(fft_io_exact(rfft64, 4096., 1., false) - 520.0) < 1e-6);
+
+        // (3) Padded 31x31 Conv2d on 1x1 input/output (padding=15): only 1 active spatial tap!
+        //     HK must stay well below 33,024 B feasible traffic (never 126,464 B).
+        const HblContractionDesc pad31 =
+            conv_hbl_desc(1., 64., 64., 1., 961., 1., 4., 4., 4., 1., false, false, false, 1., 1.);
+        check(hbl_hk_exact(pad31, 256., 1., false, false) <= 33024.0);
+        // Even without explicit active_spatial_pairs, passing spatial_in=1 clamps pairs <= 1*1.
+        const HblContractionDesc pad31_auto =
+            conv_hbl_desc(1., 64., 64., 1., 961., 1., 4., 4., 4., 1.);
+        check(hbl_hk_exact(pad31_auto, 256., 1., false, false) <= 33024.0);
+    }
+
     malformed({{0, {}, {1}}, {1, {}, {0}}});
     malformed({{2, {}, {99}}});
     malformed({{1, {}, {}}, {1, {}, {}}});
