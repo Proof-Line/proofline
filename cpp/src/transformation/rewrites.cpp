@@ -55,8 +55,75 @@ protects_parents(const Operation& op, const Traits& traits) {
 }
 
 bool
-observes_layout_trait(const Traits& traits) {
-    return traits.observes_layout || traits.kind == Kind::ObserveLayout;
+observes_layout_trait(const Operation& op, const Traits& traits) {
+    return traits.observes_layout
+           || traits.kind == Kind::ObserveLayout
+           || op.effect == semantics::Effect::Opaque;
+}
+
+struct StorageGuards {
+    std::unordered_set<Id> protected_storage;
+    std::unordered_set<Id> observable_storage;
+
+    [[nodiscard]] bool
+    escapes(const Operation& op) const {
+        return op.observable
+               || observable_storage.contains(op.storage)
+               || protected_storage.contains(op.storage);
+    }
+};
+
+StorageGuards
+compute_storage_guards(const semantics::Region& region, std::span<const Traits> traits) {
+    StorageGuards guards;
+    const auto& ops = region.operations();
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const Operation& op = ops[i];
+        if (op.observable)
+            guards.observable_storage.insert(op.storage);
+        if (op.effect == semantics::Effect::Write
+            || op.effect == semantics::Effect::State
+            || op.effect == semantics::Effect::Opaque)
+            guards.protected_storage.insert(op.storage);
+        if (protects_parents(op, traits[i])) {
+            for (const Id parent : op.parents)
+                guards.protected_storage.insert(region.at(parent).storage);
+        }
+    }
+    return guards;
+}
+
+bool
+foldable_affine_bn(
+    const Operation& affine_op,
+    const Traits& affine_traits,
+    const Operation& norm_op,
+    const Traits& norm_traits
+) {
+    if (norm_traits.kind != Kind::BatchNorm
+        || norm_op.barrier
+        || norm_op.inputs.size() != 1
+        || norm_op.inputs.front() != affine_op.id
+        || affine_op.barrier
+        || affine_traits.out_features != norm_traits.in_features)
+        return false;
+    // BatchNorm1d uses axis 1; Linear uses the final dimension (match only on 2D).
+    if (affine_traits.kind == Kind::Linear)
+        return matrix(affine_op) && (norm_traits.spatial_dims == 0 || norm_traits.spatial_dims == 1);
+    // Conv1d/2d/3d output is (N, C_out, *spatial) only when batched (rank == spatial_dims + 2).
+    // Unbatched Conv1d outputs 2D (C_out, L) where channel axis is 0 while BatchNorm1d
+    // normalizes axis 1; require known batched rank and matching spatial dimensionality.
+    if (affine_traits.kind == Kind::Convolution) {
+        if (!affine_op.shape)
+            return false;
+        if (affine_traits.spatial_dims > 0) {
+            return (norm_traits.spatial_dims == 0
+                    || norm_traits.spatial_dims == affine_traits.spatial_dims)
+                   && affine_op.shape->size() == affine_traits.spatial_dims + 2;
+        }
+        return affine_op.shape->size() >= 3;
+    }
+    return false;
 }
 
 struct Value {
@@ -93,6 +160,7 @@ public:
           chains_(chains) {
         if (traits.size() != region.operations().size())
             throw std::invalid_argument("provide one rewrite trait per region operation");
+        guards_ = compute_storage_guards(region, traits);
         std::size_t index = 0, epoch = 0;
         values_.reserve(traits.size());
         for (const Operation& op : region.operations()) {
@@ -100,12 +168,6 @@ public:
             if (op.barrier) {
                 ++epoch;
                 plan_.effects.push_back(op.id);
-            }
-            // Any host/state/opaque/write operation or identity observer can
-            // expose storage pointers, share buffers (e.g. numpy), or mutate.
-            if (protects_parents(op, facts)) {
-                for (const Id parent : op.parents)
-                    protected_.insert(region.at(parent).storage);
             }
             values_.emplace(op.id, Value{op, facts, epoch, op.id, op.inputs});
         }
@@ -116,10 +178,10 @@ public:
         for (std::size_t i = ops.size(); i-- > 0;) {
             const Operation& op = ops[i];
             Value& value = at(op.id);
-            value.escapes = op.observable || protected_.contains(op.storage);
+            value.escapes = guards_.escapes(op);
             if (value.escapes || protects_parents(op, value.traits))
                 value.needs_identity = true;
-            if (observes_layout_trait(value.traits)) {
+            if (observes_layout_trait(op, value.traits)) {
                 for (const Id parent : op.parents)
                     at(parent).needs_layout = true;
             }
@@ -172,7 +234,7 @@ private:
     std::string_view dtype_;
     ChainQuery* chains_;
     std::unordered_map<Id, Value> values_;
-    std::unordered_set<Id> protected_;
+    StorageGuards guards_;
     std::unordered_map<Id, std::vector<Id>> post_users_;
     RewritePlan plan_;
 
@@ -188,16 +250,10 @@ private:
             if (norm.traits.kind != Kind::BatchNorm || op.barrier || op.inputs.size() != 1)
                 continue;
             Value& affine = at(op.inputs.front());
-            if (affine.op.barrier
-                || affine.op.uses != 1
+            if (affine.op.uses != 1
                 || affine.escapes
                 || affine.epoch != norm.epoch
-                || affine.traits.out_features != norm.traits.in_features)
-                continue;
-            // BatchNorm1d uses axis 1; Linear uses the final dimension. They
-            // only necessarily coincide for a matrix.
-            if (!(affine.traits.kind == Kind::Convolution
-                  || (affine.traits.kind == Kind::Linear && matrix(affine.op))))
+                || !foldable_affine_bn(affine.op, affine.traits, op, norm.traits))
                 continue;
             norm.consumed = affine.consumed = true;
             plan_.edits.push_back({Action::Fold, {op.id, affine.op.id}, affine.inputs});
@@ -233,7 +289,7 @@ private:
         };
         const auto match = [&](const Value* value) {
             return value
-                   && !protected_.contains(value->op.storage)
+                   && !guards_.protected_storage.contains(value->op.storage)
                    && same_type(out.op, value->op)
                    && (!out.needs_layout || value->traits.contiguous_output);
         };
@@ -330,7 +386,7 @@ private:
             Value& value = at(op.id);
             if (value.result != op.id)
                 continue;
-            if (observes_layout_trait(value.traits)) {
+            if (observes_layout_trait(op, value.traits)) {
                 for (const Id input : value.inputs)
                     at(input).needs_layout = true;
             }
@@ -435,7 +491,7 @@ private:
                 || op.barrier
                 || v.traits.kind != Kind::Linear
                 || v.inputs.size() != 1
-                || protected_.contains(op.storage))
+                || guards_.protected_storage.contains(op.storage))
                 continue;
             groups.append(
                 {v.inputs.front(),
@@ -460,7 +516,7 @@ private:
                            const Value& use = at(user);
                            return use.op.barrier
                                   || use.op.storage == value.op.storage
-                                  || observes_layout_trait(use.traits)
+                                  || observes_layout_trait(use.op, use.traits)
                                   || protects_parents(use.op, use.traits);
                        });
                 if (value.escapes
@@ -479,7 +535,7 @@ VerificationReport
 verify_rewrite_plan(
     const semantics::Region& region,
     std::span<const Traits> traits,
-    const RewritePolicy&,
+    const RewritePolicy& policy,
     const RewritePlan& plan
 ) {
     VerificationReport report;
@@ -492,10 +548,10 @@ verify_rewrite_plan(
         return report;
     }
 
+    const StorageGuards guards = compute_storage_guards(region, traits);
     std::unordered_map<Id, std::size_t> pos;
     pos.reserve(ops.size());
     std::vector<std::size_t> epoch(ops.size(), 0);
-    std::unordered_set<Id> protected_storage;
     std::unordered_set<Id> barrier_ids;
     std::size_t cur_epoch = 0;
     for (std::size_t i = 0; i < ops.size(); ++i) {
@@ -506,12 +562,6 @@ verify_rewrite_plan(
             barrier_ids.insert(op.id);
         }
         epoch[i] = cur_epoch;
-        if (op.observable)
-            protected_storage.insert(op.storage);
-        if (protects_parents(op, traits[i])) {
-            for (const Id parent : op.parents)
-                protected_storage.insert(region.at(parent).storage);
-        }
     }
 
     const auto fail = [&](std::size_t edit_idx, Id op_id, std::string inv, std::string detail) {
@@ -526,39 +576,87 @@ verify_rewrite_plan(
             fail(0, barrier, "barrier_preservation", "region barrier missing from plan.effects");
     }
 
-    // Reconstruct canonical substitution map and packed-branch ownership.
+    // Reconstruct canonical substitution map, ownership, and per-action structural arity
+    // strictly BEFORE any `.front()` access.
     std::unordered_map<Id, Id> redirect;
+    std::unordered_set<Id> zero_ops;
     std::unordered_set<Id> packed_unmaterialized;
+    std::unordered_set<Id> owned_members;
     for (std::size_t e = 0; e < plan.edits.size(); ++e) {
         const Edit& edit = plan.edits[e];
         if (edit.members.empty()) {
             fail(e, 0, "structural_validity", "edit has no members");
             continue;
         }
+        bool ids_ok = true;
         for (const Id member : edit.members) {
-            if (!pos.contains(member))
+            if (!pos.contains(member)) {
                 fail(e, member, "structural_validity", "edit member not found in region");
-            else if (barrier_ids.contains(member))
+                ids_ok = false;
+            } else if (barrier_ids.contains(member)) {
                 fail(e, member, "barrier_preservation", "edit targets a region barrier");
+                ids_ok = false;
+            }
+            if (!owned_members.insert(member).second) {
+                fail(e, member, "structural_validity", "operation targeted by multiple edits");
+                ids_ok = false;
+            }
         }
         for (const Id operand : edit.operands) {
-            if (!pos.contains(operand))
+            if (!pos.contains(operand)) {
                 fail(e, operand, "structural_validity", "edit operand not found in region");
+                ids_ok = false;
+            }
         }
-        if (edit.action == Action::Substitute || edit.action == Action::Reuse) {
-            if (edit.operands.size() != 1) {
-                fail(e, edit.members.front(), "structural_validity", "redirect edit requires 1 operand");
+        if (!ids_ok)
+            continue;
+        switch (edit.action) {
+        case Action::Substitute:
+        case Action::Reuse:
+            if (edit.members.size() != 1 || edit.operands.size() != 1) {
+                fail(e, edit.members.front(), "structural_validity", "redirect edit requires 1 member and 1 operand");
             } else {
                 redirect[edit.members.front()] = edit.operands.front();
             }
-        } else if (edit.action == Action::Pack) {
-            const std::unordered_set<Id> mat(
-                edit.materialized_outputs.begin(), edit.materialized_outputs.end()
-            );
-            for (const Id member : edit.members) {
-                if (!mat.contains(member))
-                    packed_unmaterialized.insert(member);
+            break;
+        case Action::Zero:
+            if (edit.members.size() != 1 || edit.operands.size() != 1) {
+                fail(e, edit.members.front(), "structural_validity", "Zero edit requires 1 member and 1 operand");
+            } else {
+                zero_ops.insert(edit.members.front());
             }
+            break;
+        case Action::Fold:
+            if (edit.members.size() != 2) {
+                fail(e, edit.members.front(), "structural_validity", "Fold edit requires exactly 2 members");
+            }
+            break;
+        case Action::Reassociate:
+            if (edit.members.size() < 2
+                || edit.operands.size() != edit.members.size() + 1
+                || edit.steps.size() != edit.members.size()) {
+                fail(
+                    e,
+                    edit.members.front(),
+                    "structural_validity",
+                    "Reassociate edit requires m >= 2 members, m + 1 operands, and m steps"
+                );
+            }
+            break;
+        case Action::Pack: {
+            if (edit.members.size() < 2 || edit.operands.size() != 1) {
+                fail(e, edit.members.front(), "structural_validity", "Pack edit requires >= 2 members and 1 shared operand");
+            } else {
+                const std::unordered_set<Id> mat(
+                    edit.materialized_outputs.begin(), edit.materialized_outputs.end()
+                );
+                for (const Id member : edit.members) {
+                    if (!mat.contains(member))
+                        packed_unmaterialized.insert(member);
+                }
+            }
+            break;
+        }
         }
     }
     if (!report.valid)
@@ -586,6 +684,20 @@ verify_rewrite_plan(
         canonical.emplace(op.id, *root);
     }
 
+    // Reconstruct constant tags in region topological order for algebraic verification.
+    std::vector<Constant> constants(ops.size(), Constant::Unknown);
+    for (std::size_t i = 0; i < ops.size(); ++i) {
+        const Operation& op = ops[i];
+        if (zero_ops.contains(op.id)) {
+            constants[i] = Constant::Zero;
+        } else if (!guards.escapes(op)) {
+            if (traits[i].kind == Kind::Zeros)
+                constants[i] = Constant::Zero;
+            else if (traits[i].kind == Kind::Ones)
+                constants[i] = Constant::One;
+        }
+    }
+
     // Build pre-rewrite and post-rewrite layout/identity demands.
     std::vector<bool> pre_needs_layout(ops.size(), false);
     std::vector<bool> post_needs_layout(ops.size(), false);
@@ -594,7 +706,7 @@ verify_rewrite_plan(
 
     for (std::size_t i = ops.size(); i-- > 0;) {
         const Operation& op = ops[i];
-        if (observes_layout_trait(traits[i])) {
+        if (observes_layout_trait(op, traits[i])) {
             for (const Id parent : op.parents)
                 pre_needs_layout[pos.at(parent)] = true;
         }
@@ -620,11 +732,11 @@ verify_rewrite_plan(
     for (std::size_t i = ops.size(); i-- > 0;) {
         const Operation& op = ops[i];
         const std::size_t idx = i;
-        if (op.observable || protected_storage.contains(op.storage) || protects_parents(op, traits[i]))
+        if (guards.escapes(op) || protects_parents(op, traits[i]))
             post_needs_identity[idx] = true;
         if (canonical.at(op.id) != op.id)
             continue;
-        if (observes_layout_trait(traits[i])) {
+        if (observes_layout_trait(op, traits[i])) {
             for (const Id raw_in : op.inputs)
                 post_needs_layout[pos.at(canonical.at(raw_in))] = true;
         }
@@ -652,37 +764,96 @@ verify_rewrite_plan(
         return traits[pos.at(id)].contiguous_output && !packed_unmaterialized.contains(id);
     };
 
-    // Check Invariants 1, 2, 3 across all edits.
+    const auto canon_inputs = [&](std::size_t op_idx) -> std::vector<Id> {
+        std::vector<Id> out;
+        out.reserve(ops[op_idx].inputs.size());
+        for (const Id raw_in : ops[op_idx].inputs)
+            out.push_back(canonical.at(raw_in));
+        return out;
+    };
+
+    const auto eval_algebra_identity = [&](std::size_t di, bool check_layout) -> std::pair<Identity, std::pair<std::optional<Id>, std::optional<Id>>> {
+        const Operation& op = ops[di];
+        const Traits& tr = traits[di];
+        const AlgebraOp aop = algebra(tr.kind);
+        if (aop == AlgebraOp::Other || op.inputs.empty() || !op.shape)
+            return {Identity::Keep, {std::nullopt, std::nullopt}};
+        const bool scalar = tr.scalar.has_value();
+        const bool affine = aop == AlgebraOp::Affine;
+        if (op.inputs.size() != (scalar || affine ? 1 : 2))
+            return {Identity::Keep, {std::nullopt, std::nullopt}};
+        std::optional<Id> left_id = canonical.at(op.inputs[0]);
+        std::optional<Id> right_id =
+            op.inputs.size() == 2 ? std::optional<Id>(canonical.at(op.inputs[1])) : std::nullopt;
+        if (tr.scalar_first)
+            std::swap(left_id, right_id);
+        const auto constant_of = [&](const std::optional<Id>& oid) {
+            if (oid)
+                return constants[pos.at(*oid)];
+            if (tr.scalar == 0.)
+                return Constant::Zero;
+            if (tr.scalar == 1.)
+                return Constant::One;
+            return Constant::Unknown;
+        };
+        const auto match_of = [&](const std::optional<Id>& oid) {
+            if (!oid)
+                return false;
+            const std::size_t oi = pos.at(*oid);
+            return !guards.protected_storage.contains(ops[oi].storage)
+                   && same_type(op, ops[oi])
+                   && (!check_layout || !pre_needs_layout[di] || is_final_contiguous(*oid));
+        };
+        const Identity id_res = simplify(
+            {aop,
+             constant_of(left_id),
+             constant_of(right_id),
+             match_of(left_id),
+             match_of(right_id),
+             left_id.has_value() && left_id == right_id,
+             tr.alpha,
+             tr.bias}
+        );
+        return {id_res, {left_id, right_id}};
+    };
+
+    // Check Policy Admission, Value Semantics, and Safety Invariants 1-4 across all edits.
     for (std::size_t e = 0; e < plan.edits.size(); ++e) {
         const Edit& edit = plan.edits[e];
         if (edit.action == Action::Reuse) {
             const Id dst = edit.members.front();
             const Id src = edit.operands.front();
             const std::size_t di = pos.at(dst), si = pos.at(src);
-            if (ops[di].observable
-                || protected_storage.contains(ops[di].storage)
-                || post_needs_identity[di]) {
+            if (guards.escapes(ops[di]) || post_needs_identity[di]) {
                 fail(e, dst, "identity_preservation", "CSE eliminated identity-observed or escaping value");
             }
-            if (ops[si].observable
-                || protected_storage.contains(ops[si].storage)
-                || post_needs_identity[si]) {
+            if (guards.escapes(ops[si]) || post_needs_identity[si]) {
                 fail(e, src, "identity_preservation", "CSE reused identity-observed or escaping producer");
             }
             if (epoch[di] != epoch[si]) {
                 fail(e, dst, "barrier_preservation", "CSE crossed a barrier epoch");
             }
+            if (si >= di) {
+                fail(e, dst, "structural_validity", "CSE source does not dominate target");
+            }
+            if (!reuse(traits[di].signature != 0, false, false, policy).apply) {
+                fail(e, dst, "policy_admission", "CSE edit rejected by active RewritePolicy");
+            }
+            if (traits[di].signature == 0 || traits[di].signature != traits[si].signature) {
+                fail(e, dst, "value_semantics", "CSE reused operation with mismatched expression signature");
+            }
+            if (canon_inputs(di) != canon_inputs(si)) {
+                fail(e, dst, "value_semantics", "CSE reused operation with mismatched canonical operands");
+            }
         } else if (edit.action == Action::Substitute) {
             const Id dst = edit.members.front();
             const Id src = edit.operands.front();
             const Id root = canonical.at(dst);
-            const std::size_t di = pos.at(dst), ri = pos.at(root);
-            if (ops[di].observable
-                || protected_storage.contains(ops[di].storage)
-                || post_needs_identity[di]) {
+            const std::size_t di = pos.at(dst), si = pos.at(src);
+            if (guards.escapes(ops[di]) || post_needs_identity[di]) {
                 fail(e, dst, "identity_preservation", "Substitute eliminated identity-observed or escaping value");
             }
-            if (protected_storage.contains(ops[pos.at(src)].storage)) {
+            if (guards.protected_storage.contains(ops[si].storage)) {
                 fail(e, src, "identity_preservation", "Substitute redirected to protected storage");
             }
             if (pre_needs_layout[di] && !is_final_contiguous(root)) {
@@ -693,11 +864,27 @@ verify_rewrite_plan(
                     "Substitute replaced layout-observed value with potentially non-contiguous operand"
                 );
             }
+            if (!admit(Rule::Identity, policy).apply) {
+                fail(e, dst, "policy_admission", "Substitute edit rejected by active RewritePolicy");
+            }
+            if (si >= di) {
+                fail(e, dst, "structural_validity", "Substitute source does not dominate target");
+            }
+            const auto [ident, lr] = eval_algebra_identity(di, /*check_layout=*/false);
+            const bool valid_subst =
+                (ident == Identity::Left && lr.first && canonical.at(*lr.first) == root)
+                || (ident == Identity::Right && lr.second && canonical.at(*lr.second) == root);
+            if (!valid_subst) {
+                fail(e, dst, "value_semantics", "Substitute edit does not satisfy a valid algebraic identity");
+            }
         } else if (edit.action == Action::Zero) {
             const Id dst = edit.members.front();
             const Id src = edit.operands.front();
             const Id root = canonical.at(src);
             const std::size_t di = pos.at(dst);
+            if (guards.escapes(ops[di]) || post_needs_identity[di]) {
+                fail(e, dst, "identity_preservation", "Zero eliminated identity-observed or escaping value");
+            }
             if (pre_needs_layout[di] && !is_final_contiguous(root)) {
                 fail(
                     e,
@@ -706,13 +893,183 @@ verify_rewrite_plan(
                     "Zero replacement changes stride layout of non-contiguous layout-observed value"
                 );
             }
+            if (!admit(Rule::Identity, policy).apply) {
+                fail(e, dst, "policy_admission", "Zero edit rejected by active RewritePolicy");
+            }
+            const auto [ident, _] = eval_algebra_identity(di, /*check_layout=*/false);
+            if (ident != Identity::Zero) {
+                fail(e, dst, "value_semantics", "Zero edit does not satisfy a valid zero-annihilation identity");
+            }
+            if (ops[di].inputs.empty() || root != canonical.at(ops[di].inputs.front())) {
+                fail(e, dst, "value_semantics", "Zero operand does not match template operand of target");
+            }
+        } else if (edit.action == Action::Fold) {
+            const Id norm_id = edit.members[0];
+            const Id affine_id = edit.members[1];
+            const std::size_t ni = pos.at(norm_id), ai = pos.at(affine_id);
+            if (!fold(false, policy).apply) {
+                fail(e, norm_id, "policy_admission", "Fold edit rejected by active RewritePolicy");
+            }
+            if (epoch[ai] != epoch[ni]) {
+                fail(e, norm_id, "barrier_preservation", "Fold crossed a barrier epoch");
+            }
+            if (ops[ai].uses != 1 || guards.escapes(ops[ai])) {
+                fail(e, affine_id, "identity_preservation", "Fold producer is escaping or multi-use");
+            }
+            if (!foldable_affine_bn(ops[ai], traits[ai], ops[ni], traits[ni])) {
+                fail(
+                    e,
+                    norm_id,
+                    "value_semantics",
+                    "Fold members are not a compatible channel-aligned affine + eval BatchNorm pair"
+                );
+            }
+            if (edit.operands != ops[ai].inputs) {
+                fail(e, norm_id, "value_semantics", "Fold operands do not match affine producer inputs");
+            }
+        } else if (edit.action == Action::Reassociate) {
+            const Id root_id = edit.members.front();
+            const std::size_t root_i = pos.at(root_id);
+            if (!admit(Rule::Reassociate, policy).apply) {
+                fail(e, root_id, "policy_admission", "Reassociate edit rejected by active RewritePolicy");
+            }
+            const std::unordered_set<Id> member_set(edit.members.begin(), edit.members.end());
+            bool members_ok = true;
+            for (std::size_t mi_idx = 0; mi_idx < edit.members.size(); ++mi_idx) {
+                const Id mid = edit.members[mi_idx];
+                const std::size_t mi = pos.at(mid);
+                if (traits[mi].kind != Kind::Product || ops[mi].inputs.size() != 2) {
+                    fail(e, mid, "value_semantics", "Reassociate member is not a binary matrix product");
+                    members_ok = false;
+                }
+                if (epoch[mi] != epoch[root_i]) {
+                    fail(e, mid, "barrier_preservation", "Reassociate chain crossed a barrier epoch");
+                    members_ok = false;
+                }
+                if (mi_idx > 0 && guards.escapes(ops[mi])) {
+                    fail(e, mid, "identity_preservation", "Reassociate internal product escapes");
+                    members_ok = false;
+                }
+                if (mi_idx > 0) {
+                    const auto u_it = post_users.find(mid);
+                    if (u_it == post_users.end()
+                        || u_it->second.size() != 1
+                        || !member_set.contains(u_it->second.front())) {
+                        fail(e, mid, "value_semantics", "Reassociate internal product has external or multiple users");
+                        members_ok = false;
+                    }
+                }
+            }
+            if (members_ok) {
+                std::vector<Id> expected_leaves;
+                std::unordered_set<Id> visited;
+                auto collect_leaves = [&](auto&& self, Id cur) -> bool {
+                    if (!member_set.contains(cur)) {
+                        expected_leaves.push_back(cur);
+                        return true;
+                    }
+                    if (!visited.insert(cur).second)
+                        return false;
+                    const std::size_t ci = pos.at(cur);
+                    return self(self, canonical.at(ops[ci].inputs[0]))
+                           && self(self, canonical.at(ops[ci].inputs[1]));
+                };
+                if (!collect_leaves(collect_leaves, root_id)
+                    || visited.size() != member_set.size()
+                    || expected_leaves != edit.operands) {
+                    fail(
+                        e,
+                        root_id,
+                        "value_semantics",
+                        "Reassociate operands do not match exact left-to-right leaves of product chain"
+                    );
+                } else {
+                    struct Slot {
+                        std::vector<std::size_t> leaves;
+                        std::int64_t rows{};
+                        std::int64_t cols{};
+                    };
+                    std::vector<Slot> slots;
+                    slots.reserve(edit.operands.size() + edit.steps.size());
+                    bool shapes_ok = true;
+                    for (std::size_t li = 0; li < edit.operands.size(); ++li) {
+                        const Operation& lop = ops[pos.at(edit.operands[li])];
+                        if (!lop.shape
+                            || lop.shape->size() < 2
+                            || !std::ranges::all_of(*lop.shape, [](auto a) { return a >= 0; })) {
+                            fail(e, edit.operands[li], "value_semantics", "Reassociate leaf lacks valid >=2D shape");
+                            shapes_ok = false;
+                            break;
+                        }
+                        const auto& sh = *lop.shape;
+                        slots.push_back({{li}, sh[sh.size() - 2], sh.back()});
+                    }
+                    if (shapes_ok) {
+                        bool steps_ok = true;
+                        for (const auto& [lhs_slot, rhs_slot] : edit.steps) {
+                            if (lhs_slot >= slots.size() || rhs_slot >= slots.size()) {
+                                fail(e, root_id, "structural_validity", "Reassociate step references out-of-range slot");
+                                steps_ok = false;
+                                break;
+                            }
+                            const Slot& ls = slots[lhs_slot];
+                            const Slot& rs = slots[rhs_slot];
+                            if (ls.cols != rs.rows) {
+                                fail(e, root_id, "value_semantics", "Reassociate step has incompatible inner matrix dimensions");
+                                steps_ok = false;
+                                break;
+                            }
+                            std::vector<std::size_t> merged = ls.leaves;
+                            merged.insert(merged.end(), rs.leaves.begin(), rs.leaves.end());
+                            slots.push_back({std::move(merged), ls.rows, rs.cols});
+                        }
+                        if (steps_ok) {
+                            std::vector<std::size_t> expected_order(edit.operands.size());
+                            for (std::size_t li = 0; li < expected_order.size(); ++li)
+                                expected_order[li] = li;
+                            if (slots.back().leaves != expected_order) {
+                                fail(
+                                    e,
+                                    root_id,
+                                    "value_semantics",
+                                    "Reassociate steps do not combine all leaves once in exact associative order"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         } else if (edit.action == Action::Pack) {
+            if (!pack(edit.members.size(), policy).apply) {
+                fail(e, edit.members.front(), "policy_admission", "Pack edit rejected by active RewritePolicy");
+            }
+            const Id shared_in = canonical.at(edit.operands.front());
+            const std::size_t first_i = pos.at(edit.members.front());
+            const std::size_t group_epoch = epoch[first_i];
+            const std::size_t group_in_features = traits[first_i].in_features;
+            const std::size_t group_placement = traits[first_i].placement;
             const std::unordered_set<Id> mat(
                 edit.materialized_outputs.begin(), edit.materialized_outputs.end()
             );
             for (const Id member : edit.members) {
                 const std::size_t mi = pos.at(member);
                 const Operation& mop = ops[mi];
+                if (traits[mi].kind != Kind::Linear
+                    || mop.inputs.size() != 1
+                    || canonical.at(mop.inputs.front()) != shared_in
+                    || traits[mi].in_features != group_in_features
+                    || traits[mi].placement != group_placement
+                    || epoch[mi] != group_epoch) {
+                    fail(
+                        e,
+                        member,
+                        "value_semantics",
+                        "Pack member is not a compatible same-input, same-placement, same-epoch Linear"
+                    );
+                }
+                if (guards.protected_storage.contains(mop.storage)) {
+                    fail(e, member, "identity_preservation", "Pack member has protected storage");
+                }
                 bool sensitive_user = false;
                 if (const auto it = post_users.find(member); it != post_users.end()) {
                     sensitive_user = std::any_of(
@@ -723,13 +1080,12 @@ verify_rewrite_plan(
                             const Operation& uop = ops[ui];
                             return uop.barrier
                                    || uop.storage == mop.storage
-                                   || observes_layout_trait(traits[ui])
+                                   || observes_layout_trait(uop, traits[ui])
                                    || protects_parents(uop, traits[ui]);
                         }
                     );
                 }
-                if ((mop.observable
-                     || protected_storage.contains(mop.storage)
+                if ((guards.escapes(mop)
                      || post_needs_layout[mi]
                      || post_needs_identity[mi]
                      || sensitive_user)

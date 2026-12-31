@@ -200,13 +200,27 @@ struct DeviceLat {
 };
 
 struct LayoutLat {
-    enum class Kind { Bottom, Exact, Unknown, Strided };
+    // 5-state sound join-semilattice:
+    //   Bottom < ExactDense("contiguous") < DefaultDense ("") < DenseStrided ("strided") < Top ("unknown")
+    //   Bottom < ExactDense("channels_last*") < DenseStrided ("strided") < Top ("unknown")
+    //   Bottom < ExactNonDense("sparse_*", ...) < Top ("unknown")
+    // Preserves "" join "strided" == "strided" for dense default inputs while
+    // ensuring sparse_coo join strided/channels_last widens to Top ("unknown")
+    // and never resurrects across multi-hop calls.
+    enum class Kind { Bottom, ExactDense, DefaultDense, DenseStrided, ExactNonDense, Top };
     Kind kind{Kind::Bottom};
     std::string value;
 
     static bool
-    may_stride(std::string_view layout) {
-        return layout.starts_with("channels_last");
+    is_dense_exact(std::string_view layout) {
+        return layout == "contiguous" || layout.starts_with("channels_last");
+    }
+
+    [[nodiscard]] bool
+    is_dense_family() const {
+        return kind == Kind::ExactDense
+               || kind == Kind::DefaultDense
+               || kind == Kind::DenseStrided;
     }
 
     static LayoutLat
@@ -217,43 +231,66 @@ struct LayoutLat {
     static LayoutLat
     from_reached(std::string_view raw) {
         if (raw.empty())
-            return {Kind::Unknown, {}};
+            return {Kind::DefaultDense, {}};
+        if (raw == "unknown" || raw == "?" || raw == "*")
+            return {Kind::Top, {}};
         if (raw == "strided")
-            return {Kind::Strided, {}};
-        return {Kind::Exact, std::string(raw)};
+            return {Kind::DenseStrided, {}};
+        if (is_dense_exact(raw))
+            return {Kind::ExactDense, std::string(raw)};
+        return {Kind::ExactNonDense, std::string(raw)};
     }
 
     void
     join_with(const LayoutLat& other) {
-        if (other.kind == Kind::Bottom || kind == Kind::Strided)
+        if (other.kind == Kind::Bottom || kind == Kind::Top)
             return;
         if (kind == Kind::Bottom) {
             *this = other;
             return;
         }
-        if (other.kind == Kind::Strided) {
-            kind = Kind::Strided;
+        if (other.kind == Kind::Top) {
+            kind = Kind::Top;
             value.clear();
             return;
         }
         if (kind == other.kind && value == other.value)
             return;
-        if ((kind == Kind::Exact && may_stride(value))
-            || (other.kind == Kind::Exact && may_stride(other.value))) {
-            kind = Kind::Strided;
+        if (is_dense_family() && other.is_dense_family()) {
+            // contiguous < DefaultDense < DenseStrided; channels_last* < DenseStrided.
+            const bool a_default_or_contig =
+                kind == Kind::DefaultDense
+                || (kind == Kind::ExactDense && value == "contiguous");
+            const bool b_default_or_contig =
+                other.kind == Kind::DefaultDense
+                || (other.kind == Kind::ExactDense && other.value == "contiguous");
+            if (a_default_or_contig && b_default_or_contig) {
+                kind = Kind::DefaultDense;
+                value.clear();
+                return;
+            }
+            kind = Kind::DenseStrided;
             value.clear();
             return;
         }
-        kind = Kind::Unknown;
+        kind = Kind::Top;
         value.clear();
     }
 
     [[nodiscard]] std::string
     materialize() const {
-        if (kind == Kind::Exact)
+        switch (kind) {
+        case Kind::ExactDense:
+        case Kind::ExactNonDense:
             return value;
-        if (kind == Kind::Strided)
+        case Kind::DenseStrided:
             return "strided";
+        case Kind::Top:
+            return "unknown";
+        case Kind::Bottom:
+        case Kind::DefaultDense:
+            return {};
+        }
         return {};
     }
 };
@@ -300,13 +337,31 @@ struct ShapeLat {
     }
 
     [[nodiscard]] std::optional<Shape>
-    materialize(const std::string& slot) const {
+    materialize(
+        const std::string& slot,
+        std::unordered_set<std::string>* used_symbols = nullptr,
+        std::map<std::pair<std::string, std::size_t>, std::string>* formal_axes = nullptr
+    ) const {
         if (kind != Kind::Ranked)
             return std::nullopt;
         Shape out;
         out.reserve(dims.size());
-        for (std::size_t k = 0; k < dims.size(); ++k)
-            out.push_back(dims[k] ? *dims[k] : axis(slot, k));
+        for (std::size_t k = 0; k < dims.size(); ++k) {
+            if (dims[k]) {
+                out.push_back(*dims[k]);
+            } else {
+                std::string sym = axis(slot, k);
+                if (used_symbols) {
+                    std::size_t suffix = 1;
+                    while (used_symbols->contains(sym))
+                        sym = axis(slot, k) + "_" + std::to_string(suffix++);
+                    used_symbols->insert(sym);
+                }
+                if (formal_axes)
+                    (*formal_axes)[{slot, k}] = sym;
+                out.push_back(std::move(sym));
+            }
+        }
         return out;
     }
 };
@@ -341,9 +396,13 @@ struct FactLat {
     }
 
     [[nodiscard]] ValueType
-    materialize(const std::string& slot) const {
+    materialize(
+        const std::string& slot,
+        std::unordered_set<std::string>* used_symbols = nullptr,
+        std::map<std::pair<std::string, std::size_t>, std::string>* formal_axes = nullptr
+    ) const {
         return {
-            shape.materialize(slot),
+            shape.materialize(slot, used_symbols, formal_axes),
             dtype.materialize(),
             device.materialize(),
             layout.materialize()
@@ -354,13 +413,16 @@ struct FactLat {
 // Order-independent join of caller facts via FactLattice. Unreached call edges
 // and pending (not-yet-evaluated callee) arguments map to Bottom, while reached
 // unknown/conflicting facts map to Top and never resurrect.
+// Fresh formal-axis allocation guarantees generated axis names never capture
+// user-supplied shape symbols from other slots, members, or bindings.
 template <typename ReachedFn, typename PendingFn>
 InputTypes
 common_types(
     const std::vector<const CallEdge*>& callers,
     InputTypes CallEdge::* group,
     ReachedFn is_reached,
-    PendingFn is_pending
+    PendingFn is_pending,
+    std::map<std::pair<std::string, std::size_t>, std::string>* formal_axes = nullptr
 ) {
     const bool state = group == &CallEdge::members;
     std::vector<const CallEdge*> active;
@@ -379,6 +441,38 @@ common_types(
         const auto& values = active[i]->*group;
         std::erase_if(keys, [&](const std::string& name) { return !values.contains(name); });
     }
+    // Preserve prior generated formal names so recursive fixed-point sweeps
+    // stay stable while still avoiding capture of any user-supplied symbols.
+    std::unordered_set<std::string> prior_formals;
+    if (formal_axes) {
+        for (const auto& [_, sym] : *formal_axes)
+            prior_formals.insert(sym);
+        std::erase_if(*formal_axes, [&](const auto& kv) {
+            const bool is_state_slot = kv.first.first.starts_with("state.");
+            return is_state_slot == state;
+        });
+    }
+    std::unordered_set<std::string> used_symbols;
+    const auto record_type_symbols = [&](const ValueType& vt) {
+        if (!vt.shape)
+            return;
+        for (const auto& d : *vt.shape) {
+            if (!prior_formals.contains(d))
+                used_symbols.insert(d);
+        }
+    };
+    for (const CallEdge* edge : active) {
+        for (const auto& [k, v] : edge->bindings) {
+            if (!prior_formals.contains(k))
+                used_symbols.insert(k);
+            if (!prior_formals.contains(v))
+                used_symbols.insert(v);
+        }
+        for (const auto& [_, vt] : edge->inputs)
+            record_type_symbols(vt);
+        for (const auto& [_, vt] : edge->members)
+            record_type_symbols(vt);
+    }
     InputTypes result;
     for (const std::string& name : keys) {
         const auto slot = state ? "state." + name : name;
@@ -389,18 +483,23 @@ common_types(
             const auto& incoming = (edge->*group).at(name);
             acc.join_with(FactLat::from_reached(incoming));
         }
-        result.emplace(name, acc.materialize(slot));
+        result.emplace(name, acc.materialize(slot, &used_symbols, formal_axes));
     }
     return result;
 }
 
 InputTypes
-common_types(const std::vector<const CallEdge*>& callers, InputTypes CallEdge::* group) {
+common_types(
+    const std::vector<const CallEdge*>& callers,
+    InputTypes CallEdge::* group,
+    std::map<std::pair<std::string, std::size_t>, std::string>* formal_axes = nullptr
+) {
     return common_types(
         callers,
         group,
         [](const CallEdge*) { return true; },
-        [](const CallEdge*, const std::string&) { return false; }
+        [](const CallEdge*, const std::string&) { return false; },
+        formal_axes
     );
 }
 
@@ -409,16 +508,25 @@ bind_axes(
     Attributes& bindings,
     const InputTypes& formal,
     const InputTypes& actual,
+    const std::map<std::pair<std::string, std::size_t>, std::string>& formal_axes,
     const std::string& prefix = {}
 ) {
+    const bool explicit_axes = !formal_axes.empty();
     for (const auto& [name, type] : formal) {
         const auto arg = actual.find(name);
         if (!type.shape || arg == actual.end() || !arg->second.shape)
             continue;
         const auto n = std::min(type.shape->size(), arg->second.shape->size());
-        for (std::size_t i = 0; i < n; ++i)
-            if ((*type.shape)[i] == axis(prefix + name, i))
+        const std::string slot = prefix + name;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (explicit_axes) {
+                const auto it = formal_axes.find({slot, i});
+                if (it != formal_axes.end() && (*type.shape)[i] == it->second)
+                    bindings.emplace(it->second, (*arg->second.shape)[i]);
+            } else if ((*type.shape)[i] == axis(slot, i)) {
                 bindings.emplace((*type.shape)[i], (*arg->second.shape)[i]);
+            }
+        }
     }
 }
 
@@ -702,6 +810,7 @@ class Linker {
 
     std::vector<Changes> changes_;
     std::vector<bool> evaluated_;
+    std::vector<InputTypes> root_inputs_;
     std::vector<std::unordered_set<Id>> pending_values_;
     std::unordered_set<const CallEdge*> reached_edges_;
     std::unordered_map<const CallEdge*, std::set<std::string>> pending_args_;
@@ -713,6 +822,7 @@ class Linker {
     refinement::InputStrides
     argument_strides(std::size_t index) const {
         refinement::InputStrides arguments;
+        const bool has_root = index < root_inputs_.size() && !root_inputs_[index].empty();
         if (callers_[index].empty()) {
             // Only the workload entry accepts the dense-input convention.
             // A helper's actual argument may have been transposed by a caller.
@@ -723,7 +833,16 @@ class Linker {
             return arguments;
         }
         bool first = true;
+        if (has_root) {
+            for (const auto& [name, type] : root_inputs_[index])
+                if (type.layout.empty() || type.layout == "contiguous")
+                    if (auto steps = refinement::dense_strides(type))
+                        arguments.emplace(name, std::move(*steps));
+            first = false;
+        }
         for (const auto* caller : callers_[index]) {
+            if (!reached_edges_.contains(caller))
+                continue;
             const auto found = strides_.find(caller);
             if (found == strides_.end())
                 return {};
@@ -741,8 +860,12 @@ class Linker {
 
     std::optional<std::string>
     common_scalar(std::size_t index, const std::string& name) const {
+        if (index < root_inputs_.size() && root_inputs_[index].contains(name))
+            return {};
         std::optional<std::string> value;
         for (const auto* caller : callers_[index]) {
+            if (!reached_edges_.contains(caller))
+                continue;
             const auto found = scalars_.find(caller);
             if (found == scalars_.end())
                 return {};
@@ -960,7 +1083,7 @@ class Linker {
                 summary.bindings = std::move(state.bindings);
                 summary.members = std::move(state.members);
             } else {
-                summary.members = common_types(callers_[i], &CallEdge::members);
+                summary.members = common_types(callers_[i], &CallEdge::members, &summary.formal_axes);
                 summary.bindings = callers_[i].front()->bindings;
                 for (std::size_t j = 1; j < callers_[i].size(); ++j) {
                     const auto& bindings = callers_[i][j]->bindings;
@@ -1230,31 +1353,31 @@ class Linker {
         const auto index = indices_.at(edge.target);
         auto& target = result_.functions[index];
         const auto& fn = result_.program.functions[index];
+        if (reached_edges_.insert(&edge).second)
+            changes_[index].incoming = true;
+        auto& pending_set = pending_args_[&edge];
+        if (pending_set != arguments.pending) {
+            pending_set = std::move(arguments.pending);
+            changes_[index].incoming = true;
+        }
+        if (!arguments.strides.empty() || strides_.contains(&edge)) {
+            auto& known = strides_[&edge];
+            if (arguments.strides != known) {
+                known = std::move(arguments.strides);
+                changes_[index].incoming = true;
+            }
+        }
+        if (edge.inputs != arguments.types)
+            changes_[index].incoming = true;
+        edge.inputs = std::move(arguments.types);
+        if (!arguments.scalars.empty() || scalars_.contains(&edge)) {
+            auto& known = scalars_[&edge];
+            if (arguments.scalars != known) {
+                known = std::move(arguments.scalars);
+                changes_[index].incoming = true;
+            }
+        }
         if (!edge.recursive) {
-            if (reached_edges_.insert(&edge).second)
-                changes_[index].incoming = true;
-            auto& pending_set = pending_args_[&edge];
-            if (pending_set != arguments.pending) {
-                pending_set = std::move(arguments.pending);
-                changes_[index].incoming = true;
-            }
-            if (!arguments.strides.empty() || strides_.contains(&edge)) {
-                auto& known = strides_[&edge];
-                if (arguments.strides != known) {
-                    known = std::move(arguments.strides);
-                    changes_[index].incoming = true;
-                }
-            }
-            if (edge.inputs != arguments.types)
-                changes_[index].incoming = true;
-            edge.inputs = std::move(arguments.types);
-            if (!arguments.scalars.empty() || scalars_.contains(&edge)) {
-                auto& known = scalars_[&edge];
-                if (arguments.scalars != known) {
-                    known = std::move(arguments.scalars);
-                    changes_[index].incoming = true;
-                }
-            }
             callee_pending = !evaluated_[index];
             const auto live = exits_.find(index);
             const auto& outputs = live == exits_.end() ? fn.outputs : live->second.values;
@@ -1271,7 +1394,6 @@ class Linker {
                 facts
             );
         }
-        edge.inputs = std::move(arguments.types);
         callee_pending = false;
         return false;
     }
@@ -1376,16 +1498,42 @@ class Linker {
         const bool full = propagate && std::exchange(changes_[i].incoming, false);
         if (!full && changed.empty())
             return;
-        if (full && !callers_[i].empty())
-            summary.inputs = common_types(
-                callers_[i],
-                &CallEdge::inputs,
-                [&](const CallEdge* edge) { return reached_edges_.contains(edge); },
-                [&](const CallEdge* edge, const std::string& name) {
-                    const auto it = pending_args_.find(edge);
-                    return it != pending_args_.end() && it->second.contains(name);
-                }
-            );
+        if (full && !callers_[i].empty()) {
+            const bool has_root = i < root_inputs_.size() && !root_inputs_[i].empty();
+            if (has_root) {
+                CallEdge root_seed;
+                root_seed.inputs = root_inputs_[i];
+                std::vector<const CallEdge*> combined;
+                combined.reserve(callers_[i].size() + 1);
+                combined.push_back(&root_seed);
+                combined.insert(combined.end(), callers_[i].begin(), callers_[i].end());
+                summary.inputs = common_types(
+                    combined,
+                    &CallEdge::inputs,
+                    [&](const CallEdge* edge) {
+                        return edge == &root_seed || reached_edges_.contains(edge);
+                    },
+                    [&](const CallEdge* edge, const std::string& name) {
+                        if (edge == &root_seed)
+                            return false;
+                        const auto it = pending_args_.find(edge);
+                        return it != pending_args_.end() && it->second.contains(name);
+                    },
+                    &summary.formal_axes
+                );
+            } else {
+                summary.inputs = common_types(
+                    callers_[i],
+                    &CallEdge::inputs,
+                    [&](const CallEdge* edge) { return reached_edges_.contains(edge); },
+                    [&](const CallEdge* edge, const std::string& name) {
+                        const auto it = pending_args_.find(edge);
+                        return it != pending_args_.end() && it->second.contains(name);
+                    },
+                    &summary.formal_axes
+                );
+            }
+        }
         const auto& edges = edges_[function.symbol];
         const auto strides = argument_strides(i);
         refinement::Flow flow(function, summary.facts, summary.refinements, returned_[i], strides);
@@ -1568,6 +1716,16 @@ public:
                 bind_inputs(root.function, request, InputScope::Bound);
         }
         receivers(request);
+        root_inputs_.resize(result_.functions.size());
+        if (selected_ && !result_.functions.empty())
+            root_inputs_.back() = result_.functions.back().inputs;
+        // Include recursive edges in the interprocedural input-fact join so a
+        // recursive call with altered shape/dtype/device/layout widens the shared
+        // function summary instead of leaving the entry signature unsoundly narrow.
+        for (const CallEdge& edge : result_.calls) {
+            if (!edge.target.empty() && edge.recursive)
+                callers_[indices_.at(edge.target)].push_back(&edge);
+        }
         for (std::size_t i = 0; i < result_.functions.size(); ++i)
             result_.functions[i].invariants = refinement::invariants(result_.program.functions[i]);
         // Postorder puts dependencies first. Propagate full-lattice facts
@@ -1717,8 +1875,8 @@ edge_types(const FunctionFacts& summary, const CallEdge& edge) {
 Attributes
 edge_bindings(const FunctionFacts& summary, const CallEdge& edge) {
     Attributes bindings = edge.bindings;
-    bind_axes(bindings, summary.inputs, edge.inputs);
-    bind_axes(bindings, summary.members, edge.members, "state.");
+    bind_axes(bindings, summary.inputs, edge.inputs, summary.formal_axes);
+    bind_axes(bindings, summary.members, edge.members, summary.formal_axes, "state.");
     return bindings;
 }
 

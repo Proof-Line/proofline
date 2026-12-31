@@ -177,13 +177,23 @@ theorem rank_join_ge_left (x y : DeviceLat) : rank x ≤ rank (join x y) := by
 
 end DeviceLat
 
-/-! ### 1.3 `LayoutLat`: Height-3 View-Preserving Semilattice -/
+/-! ### 1.3 `LayoutLat`: Height-4 Sound Storage/Memory-Format Semilattice
+
+Hasse diagram (guaranteeing `x ⊑ join x y` for ALL layouts, including sparse):
+  `bot < exactContig < defaultDense ("") < denseStrided ("strided") < top ("unknown")`
+  `bot < exactDenseOther ("channels_last*") < denseStrided ("strided") < top ("unknown")`
+  `bot < exactNonDense ("sparse_coo", ...) < top ("unknown")`
+Preserves `"" ⊔ "strided" = "strided"` for default dense tensors while ensuring
+`sparse_coo ⊔ strided = top ("unknown")` and `sparse_coo ⊔ channels_last = top`. -/
 
 inductive LayoutLat where
   | bot
-  | exact (name : String) (mayStride : Bool)
-  | unknown
-  | strided
+  | exactContig
+  | exactDenseOther (name : String)
+  | defaultDense
+  | denseStrided
+  | exactNonDense (name : String)
+  | top
   deriving DecidableEq, Repr
 
 namespace LayoutLat
@@ -191,31 +201,46 @@ namespace LayoutLat
 def join : LayoutLat → LayoutLat → LayoutLat
   | .bot, y => y
   | x, .bot => x
-  | .strided, _ => .strided
-  | _, .strided => .strided
-  | .unknown, .unknown => .unknown
-  | .unknown, .exact _ m => if m then .strided else .unknown
-  | .exact _ m, .unknown => if m then .strided else .unknown
-  | .exact a ma, .exact b mb =>
-    if a == b && ma == mb then .exact a ma
-    else if ma || mb then .strided
-    else .unknown
+  | .top, _ => .top
+  | _, .top => .top
+  | .exactContig, .exactContig => .exactContig
+  | .exactContig, .defaultDense => .defaultDense
+  | .defaultDense, .exactContig => .defaultDense
+  | .defaultDense, .defaultDense => .defaultDense
+  | .exactDenseOther a, .exactDenseOther b => if a == b then .exactDenseOther a else .denseStrided
+  | .exactContig, .exactDenseOther _ => .denseStrided
+  | .exactDenseOther _, .exactContig => .denseStrided
+  | .defaultDense, .exactDenseOther _ => .denseStrided
+  | .exactDenseOther _, .defaultDense => .denseStrided
+  | .denseStrided, .exactContig => .denseStrided
+  | .exactContig, .denseStrided => .denseStrided
+  | .denseStrided, .defaultDense => .denseStrided
+  | .defaultDense, .denseStrided => .denseStrided
+  | .denseStrided, .exactDenseOther _ => .denseStrided
+  | .exactDenseOther _, .denseStrided => .denseStrided
+  | .denseStrided, .denseStrided => .denseStrided
+  | .exactNonDense a, .exactNonDense b => if a == b then .exactNonDense a else .top
+  | .exactNonDense _, _ => .top
+  | _, .exactNonDense _ => .top
 
 def rank : LayoutLat → Nat
   | .bot => 0
-  | .exact _ _ => 1
-  | .unknown => 2
-  | .strided => 3
+  | .exactContig => 1
+  | .exactDenseOther _ => 1
+  | .exactNonDense _ => 1
+  | .defaultDense => 2
+  | .denseStrided => 3
+  | .top => 4
 
 theorem join_bot_left (x : LayoutLat) : join .bot x = x := rfl
 
 theorem join_bot_right (x : LayoutLat) : join x .bot = x := by
   cases x <;> rfl
 
-theorem join_strided_left (x : LayoutLat) : join .strided x = .strided := by
+theorem join_top_left (x : LayoutLat) : join .top x = .top := by
   cases x <;> rfl
 
-theorem join_strided_right (x : LayoutLat) : join x .strided = .strided := by
+theorem join_top_right (x : LayoutLat) : join x .top = .top := by
   cases x <;> rfl
 
 theorem join_idem (x : LayoutLat) : join x x = x := by
@@ -227,7 +252,16 @@ theorem join_comm (x y : LayoutLat) : join x y = join y x := by
 theorem join_assoc (x y z : LayoutLat) : join (join x y) z = join x (join y z) := by
   cases x <;> cases y <;> cases z <;> grind [join]
 
-theorem rank_le_three (x : LayoutLat) : rank x ≤ 3 := by
+theorem sparse_join_strided_is_top (name : String) :
+    join (.exactNonDense name) .denseStrided = .top := rfl
+
+theorem sparse_join_dense_is_top (sparseName denseName : String) :
+    join (.exactNonDense sparseName) (.exactDenseOther denseName) = .top := rfl
+
+theorem default_join_strided_is_strided :
+    join .defaultDense .denseStrided = .denseStrided := rfl
+
+theorem rank_le_four (x : LayoutLat) : rank x ≤ 4 := by
   cases x <;> simp [rank]
 
 theorem rank_join_ge_left (x y : LayoutLat) : rank x ≤ rank (join x y) := by

@@ -42,6 +42,7 @@ class Traits:
         observes_identity: bool = False,
         observes_layout: bool = False,
         contiguous_output: bool = False,
+        spatial_dims: int = 0,
     ) -> None: ...
 
 class VerificationIssue:

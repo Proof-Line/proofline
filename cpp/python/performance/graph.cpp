@@ -5,6 +5,8 @@
 #include <cctype>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace proofline::bindings {
 namespace py = pybind11;
@@ -86,6 +88,7 @@ parse_memory_tier(py::handle item) {
         .latency_s = get_double("latency_s", 0.0),
         .q_half_bytes = get_double("q_half_bytes", 0.0),
         .sub_ports_per_domain = get_size("sub_ports_per_domain", 1),
+        .line_size_bytes = get_double("line_size_bytes", 0.0),
     };
 }
 
@@ -101,7 +104,11 @@ parse_hierarchy(py::handle obj) {
 }
 
 void
-attach_contraction(py::handle op, graph::Node& node) {
+attach_contraction(
+    py::handle op,
+    graph::Node& node,
+    std::unordered_map<std::int64_t, std::uint32_t>& storage_owner_group
+) {
     if (!py::hasattr(op, "kind") || !py::hasattr(op, "attrs"))
         return;
     py::object attrs_obj = op.attr("attrs");
@@ -123,6 +130,38 @@ attach_contraction(py::handle op, graph::Node& node) {
         return v.is_none() ? fallback : v.cast<bool>();
     };
 
+    // Only accept positive `disjoint_group_id` when backed by explicit non-empty
+    // `disjoint_storage_ids` verified pairwise disjoint across distinct positive groups.
+    if (attrs.contains("disjoint_group_id")) {
+        py::object v = py::reinterpret_borrow<py::object>(attrs["disjoint_group_id"]);
+        if (!v.is_none()) {
+            const auto gid =
+                static_cast<std::uint32_t>(std::max<std::int64_t>(0, v.cast<std::int64_t>()));
+            if (gid > 0 && attrs.contains("disjoint_storage_ids")) {
+                py::object sids_obj = py::reinterpret_borrow<py::object>(attrs["disjoint_storage_ids"]);
+                if (!sids_obj.is_none()) {
+                    std::vector<std::int64_t> sids;
+                    for (py::handle sid_h : py::reinterpret_borrow<py::iterable>(sids_obj)) {
+                        sids.push_back(sid_h.cast<std::int64_t>());
+                    }
+                    if (!sids.empty()) {
+                        for (const std::int64_t sid : sids) {
+                            const auto [it, inserted] = storage_owner_group.emplace(sid, gid);
+                            if (!inserted && it->second != gid) {
+                                throw py::value_error(
+                                    "conflicting disjoint_group_id: storage id "
+                                    + std::to_string(sid) + " shared between groups "
+                                    + std::to_string(it->second) + " and " + std::to_string(gid)
+                                );
+                            }
+                        }
+                        node.costs.disjoint_group_id = gid;
+                    }
+                }
+            }
+        }
+    }
+
     if (kind == "gemm" && attrs.contains("m") && attrs.contains("n") && attrs.contains("k")
         && attrs.contains("b_a")) {
         const double b_a = get_double("b_a", 2.0);
@@ -142,6 +181,8 @@ attach_contraction(py::handle op, graph::Node& node) {
             .g_b = get_bool("g_b", node.costs.gradient_parameter),
             .a_param_fraction = get_double("a_param_fraction", 0.0),
             .b_param_fraction = get_double("b_param_fraction", 0.0),
+            .a_shared_batch = get_bool("a_shared_batch", false),
+            .b_shared_batch = get_bool("b_shared_batch", false),
         };
     } else if (kind == "sdpa" && attrs.contains("n_q") && attrs.contains("n_kv")
                && attrs.contains("d_qk") && attrs.contains("b_q")) {
@@ -186,6 +227,56 @@ attach_contraction(py::handle op, graph::Node& node) {
             .d_latent = get_double("d_latent", 0.0),
             .d_rope = get_double("d_rope", 0.0),
         };
+    } else if (kind == "conv" && attrs.contains("batch") && attrs.contains("c_in")
+               && attrs.contains("c_out") && attrs.contains("spatial_out")
+               && attrs.contains("kernel_vol")) {
+        const double b_x = get_double("b_x", 2.0);
+        const double b_w = get_double("b_w", b_x);
+        const double b_y = get_double("b_y", b_x);
+        node.costs.contraction = graph::conv_hbl_desc(
+            get_double("batch", 1.0),
+            get_double("c_in", 0.0),
+            get_double("c_out", 0.0),
+            get_double("spatial_out", 0.0),
+            get_double("kernel_vol", 1.0),
+            get_double("groups", 1.0),
+            b_x,
+            b_w,
+            b_y,
+            get_double("spatial_in", 0.0),
+            get_bool("transposed", false),
+            node.costs.gradient_input,
+            get_bool("weight_requires_grad", node.costs.gradient_parameter),
+            get_double("active_spatial_pairs", 0.0),
+            get_double("active_kernel_vol", 0.0)
+        );
+    } else if (kind == "fft" && attrs.contains("fft_n") && attrs.contains("fft_batch")) {
+        node.costs.contraction = graph::FftDesc{
+            .n = get_double("fft_n", 0.0),
+            .batch = get_double("fft_batch", 1.0),
+            .elem_bytes = get_double("elem_bytes", 8.0),
+            .has_backward = node.costs.gradient_input,
+            .in_elems = get_double("in_elems", 0.0),
+            .out_elems = get_double("out_elems", 0.0),
+            .in_elem_bytes = get_double("in_elem_bytes", 0.0),
+            .out_elem_bytes = get_double("out_elem_bytes", 0.0),
+            .is_real_fft = get_bool("is_real_fft", false),
+        };
+    } else if (attrs.contains("hbl_work") && attrs.contains("hbl_alpha")) {
+        node.costs.contraction = graph::HblContractionDesc{
+            .work = get_double("hbl_work", 0.0),
+            .alpha = get_double("hbl_alpha", 1.5),
+            .c_cover = get_double("hbl_c_cover", 0.19245008972987526),
+            .b_eff = get_double("hbl_b_eff", 2.8284271247461903),
+            .compulsory_reads = get_double("hbl_compulsory_reads", 0.0),
+            .compulsory_writes = get_double("hbl_compulsory_writes", 0.0),
+            .backward_work = get_double("hbl_backward_work", 0.0),
+            .backward_reads = get_double("hbl_backward_reads", 0.0),
+            .backward_writes = get_double("hbl_backward_writes", 0.0),
+            .output_materialized = get_bool("output_materialized", true),
+            .g_input = node.costs.gradient_input,
+            .g_weight = node.costs.gradient_parameter,
+        };
     }
 }
 
@@ -220,7 +311,9 @@ bind_graph(py::module_& m) {
                         bool g_a,
                         bool g_b,
                         double a_param_fraction,
-                        double b_param_fraction) {
+                        double b_param_fraction,
+                        bool a_shared_batch,
+                        bool b_shared_batch) {
                 return GemmDesc{
                     m_dim,
                     n_dim,
@@ -234,7 +327,9 @@ bind_graph(py::module_& m) {
                     g_a,
                     g_b,
                     a_param_fraction,
-                    b_param_fraction
+                    b_param_fraction,
+                    a_shared_batch,
+                    b_shared_batch
                 };
             }),
             py::arg("m"),
@@ -249,7 +344,9 @@ bind_graph(py::module_& m) {
             py::arg("g_a") = false,
             py::arg("g_b") = false,
             py::arg("a_param_fraction") = 0.0,
-            py::arg("b_param_fraction") = 0.0
+            py::arg("b_param_fraction") = 0.0,
+            py::arg("a_shared_batch") = false,
+            py::arg("b_shared_batch") = false
         )
         .def_readwrite("m", &GemmDesc::m)
         .def_readwrite("n", &GemmDesc::n)
@@ -261,7 +358,9 @@ bind_graph(py::module_& m) {
         .def_readwrite("aliased_ab", &GemmDesc::aliased_ab)
         .def_readwrite("output_materialized", &GemmDesc::output_materialized)
         .def_readwrite("g_a", &GemmDesc::g_a)
-        .def_readwrite("g_b", &GemmDesc::g_b);
+        .def_readwrite("g_b", &GemmDesc::g_b)
+        .def_readwrite("a_shared_batch", &GemmDesc::a_shared_batch)
+        .def_readwrite("b_shared_batch", &GemmDesc::b_shared_batch);
 
     py::class_<SdpaDesc>(m, "SdpaDesc")
         .def(
@@ -365,6 +464,156 @@ bind_graph(py::module_& m) {
         .def_readwrite("mla_shared_kv", &SdpaDesc::mla_shared_kv)
         .def_readwrite("allow_p_mat", &SdpaDesc::allow_p_mat);
 
+    py::class_<HblContractionDesc>(m, "HblContractionDesc")
+        .def(
+            py::init([](double work,
+                        double alpha,
+                        double c_cover,
+                        double b_eff,
+                        double compulsory_reads,
+                        double compulsory_writes,
+                        double backward_work,
+                        double backward_reads,
+                        double backward_writes,
+                        bool output_materialized,
+                        bool g_input,
+                        bool g_weight) {
+                return HblContractionDesc{
+                    work, alpha, c_cover, b_eff, compulsory_reads, compulsory_writes,
+                    backward_work, backward_reads, backward_writes, output_materialized,
+                    g_input, g_weight
+                };
+            }),
+            py::arg("work") = 0.0,
+            py::arg("alpha") = 1.5,
+            py::arg("c_cover") = 0.19245008972987526,
+            py::arg("b_eff") = 2.8284271247461903,
+            py::arg("compulsory_reads") = 0.0,
+            py::arg("compulsory_writes") = 0.0,
+            py::arg("backward_work") = 0.0,
+            py::arg("backward_reads") = 0.0,
+            py::arg("backward_writes") = 0.0,
+            py::arg("output_materialized") = true,
+            py::arg("g_input") = false,
+            py::arg("g_weight") = false
+        )
+        .def_readwrite("work", &HblContractionDesc::work)
+        .def_readwrite("alpha", &HblContractionDesc::alpha)
+        .def_readwrite("c_cover", &HblContractionDesc::c_cover)
+        .def_readwrite("b_eff", &HblContractionDesc::b_eff)
+        .def_readwrite("compulsory_reads", &HblContractionDesc::compulsory_reads)
+        .def_readwrite("compulsory_writes", &HblContractionDesc::compulsory_writes)
+        .def_readwrite("output_materialized", &HblContractionDesc::output_materialized);
+
+    py::class_<FftDesc>(m, "FftDesc")
+        .def(
+            py::init([](double n,
+                        double batch,
+                        double elem_bytes,
+                        bool has_backward,
+                        double in_elems,
+                        double out_elems,
+                        double in_elem_bytes,
+                        double out_elem_bytes,
+                        bool is_real_fft) {
+                return FftDesc{
+                    n, batch, elem_bytes, has_backward,
+                    in_elems, out_elems, in_elem_bytes, out_elem_bytes, is_real_fft
+                };
+            }),
+            py::arg("n"),
+            py::arg("batch") = 1.0,
+            py::arg("elem_bytes") = 8.0,
+            py::arg("has_backward") = false,
+            py::arg("in_elems") = 0.0,
+            py::arg("out_elems") = 0.0,
+            py::arg("in_elem_bytes") = 0.0,
+            py::arg("out_elem_bytes") = 0.0,
+            py::arg("is_real_fft") = false
+        )
+        .def_readwrite("n", &FftDesc::n)
+        .def_readwrite("batch", &FftDesc::batch)
+        .def_readwrite("elem_bytes", &FftDesc::elem_bytes)
+        .def_readwrite("in_elems", &FftDesc::in_elems)
+        .def_readwrite("out_elems", &FftDesc::out_elems)
+        .def_readwrite("in_elem_bytes", &FftDesc::in_elem_bytes)
+        .def_readwrite("out_elem_bytes", &FftDesc::out_elem_bytes)
+        .def_readwrite("is_real_fft", &FftDesc::is_real_fft);
+
+    py::class_<SsmScanDesc>(m, "SsmScanDesc")
+        .def(
+            py::init([](double batch,
+                        double seq_len,
+                        double n_heads,
+                        double d_model,
+                        double d_state,
+                        double b_act,
+                        double b_state,
+                        bool dense_transition,
+                        double chunk_size,
+                        bool has_backward) {
+                return SsmScanDesc{
+                    batch, seq_len, n_heads, d_model, d_state, b_act, b_state,
+                    dense_transition, chunk_size, has_backward
+                };
+            }),
+            py::arg("batch") = 1.0,
+            py::arg("seq_len") = 0.0,
+            py::arg("n_heads") = 1.0,
+            py::arg("d_model") = 0.0,
+            py::arg("d_state") = 0.0,
+            py::arg("b_act") = 2.0,
+            py::arg("b_state") = 4.0,
+            py::arg("dense_transition") = false,
+            py::arg("chunk_size") = 0.0,
+            py::arg("has_backward") = false
+        );
+
+    py::class_<SortTopkDesc>(m, "SortTopkDesc")
+        .def(
+            py::init([](double n, double batch, double k, double elem_bytes, double line_bytes) {
+                return SortTopkDesc{n, batch, k, elem_bytes, line_bytes};
+            }),
+            py::arg("n"),
+            py::arg("batch") = 1.0,
+            py::arg("k") = 0.0,
+            py::arg("elem_bytes") = 4.0,
+            py::arg("line_bytes") = 0.0
+        );
+
+    py::class_<SpmmDesc>(m, "SpmmDesc")
+        .def(
+            py::init([](double nnz,
+                        double m_dim,
+                        double n_dim,
+                        double k_dim,
+                        double elem_bytes,
+                        double idx_bytes,
+                        double line_bytes,
+                        bool is_sddmm,
+                        double distinct_b_rows,
+                        double distinct_b_lines,
+                        double distinct_a_rows,
+                        double distinct_a_lines) {
+                return SpmmDesc{
+                    nnz, m_dim, n_dim, k_dim, elem_bytes, idx_bytes, line_bytes, is_sddmm,
+                    distinct_b_rows, distinct_b_lines, distinct_a_rows, distinct_a_lines
+                };
+            }),
+            py::arg("nnz"),
+            py::arg("m"),
+            py::arg("n"),
+            py::arg("k"),
+            py::arg("elem_bytes") = 4.0,
+            py::arg("idx_bytes") = 4.0,
+            py::arg("line_bytes") = 64.0,
+            py::arg("is_sddmm") = false,
+            py::arg("distinct_b_rows") = 0.0,
+            py::arg("distinct_b_lines") = 0.0,
+            py::arg("distinct_a_rows") = 0.0,
+            py::arg("distinct_a_lines") = 0.0
+        );
+
     py::class_<TierEstimate>(m, "TierEstimate")
         .def_readonly("level_name", &TierEstimate::level_name)
         .def_readonly("compulsory_bytes", &TierEstimate::compulsory_bytes)
@@ -455,9 +704,10 @@ bind_graph(py::module_& m) {
                      ) {
                 std::vector<Node> nodes;
                 nodes.reserve(ops.size());
+                std::unordered_map<std::int64_t, std::uint32_t> storage_owner_group;
                 for (const py::handle op : ops) {
                     Node lowered = fields.lower(op);
-                    attach_contraction(op, lowered);
+                    attach_contraction(op, lowered, storage_owner_group);
                     nodes.push_back(std::move(lowered));
                 }
                 Boundary boundary{inputs, parameters, outputs};
@@ -597,6 +847,76 @@ bind_graph(py::module_& m) {
         py::arg("L"),
         py::arg("d_out"),
         py::arg("d_eff_sq")
+    );
+    m.def(
+        "conv_hbl_desc",
+        &conv_hbl_desc,
+        py::arg("batch"),
+        py::arg("c_in"),
+        py::arg("c_out"),
+        py::arg("spatial_out"),
+        py::arg("kernel_vol"),
+        py::arg("groups") = 1.0,
+        py::arg("b_x") = 2.0,
+        py::arg("b_w") = 2.0,
+        py::arg("b_y") = 2.0,
+        py::arg("spatial_in") = 0.0,
+        py::arg("transposed") = false,
+        py::arg("g_input") = false,
+        py::arg("g_weight") = false,
+        py::arg("active_spatial_pairs") = 0.0,
+        py::arg("active_kernel_vol") = 0.0
+    );
+    m.def("hbl_f_seg_exact", &hbl_f_seg_exact, py::arg("desc"), py::arg("L"));
+    m.def(
+        "hbl_hk_exact",
+        &hbl_hk_exact,
+        py::arg("desc"),
+        py::arg("m_domain"),
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false,
+        py::arg("backward") = false
+    );
+    m.def(
+        "hbl_io_exact",
+        &hbl_io_exact,
+        py::arg("desc"),
+        py::arg("m_domain"),
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false,
+        py::arg("backward") = false
+    );
+    m.def(
+        "fft_io_exact",
+        &fft_io_exact,
+        py::arg("desc"),
+        py::arg("m_domain"),
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false
+    );
+    m.def(
+        "ssm_scan_io_exact",
+        &ssm_scan_io_exact,
+        py::arg("desc"),
+        py::arg("m_domain"),
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false
+    );
+    m.def(
+        "sort_topk_io_exact",
+        &sort_topk_io_exact,
+        py::arg("desc"),
+        py::arg("m_domain"),
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false
+    );
+    m.def(
+        "spmm_io_exact",
+        &spmm_io_exact,
+        py::arg("desc"),
+        py::arg("m_domain"),
+        py::arg("p_eff") = 1.0,
+        py::arg("warm_end") = false
     );
 }
 } // namespace proofline::bindings

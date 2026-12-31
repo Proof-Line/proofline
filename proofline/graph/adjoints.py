@@ -180,6 +180,19 @@ def _contraction(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
     a_param_frac = 1.0 if info_a[4] else 0.0
     b_param_frac = 1.0 if info_b[4] else 0.0
 
+    def _is_batch_shared(t: torch.Tensor, is_param: bool) -> bool:
+        if batch <= 1:
+            return False
+        if is_param:
+            return True
+        if t.dim() < 3:
+            return True
+        # Any expanded/broadcast batch dimension has stride == 0 (shared underlying storage).
+        return any(int(t.shape[d_i]) > 1 and int(t.stride(d_i)) == 0 for d_i in range(t.dim() - 2))
+
+    a_shared_batch = _is_batch_shared(t_a, bool(info_a[4]))
+    b_shared_batch = _is_batch_shared(t_b, bool(info_b[4]))
+
     node_attrs.update(
         {
             "batch": batch,
@@ -193,6 +206,8 @@ def _contraction(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
             "output_materialized": True,
             "a_param_fraction": a_param_frac,
             "b_param_fraction": b_param_frac,
+            "a_shared_batch": a_shared_batch,
+            "b_shared_batch": b_shared_batch,
         }
     )
     if short == "linear":
@@ -356,6 +371,7 @@ def _contraction(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
         m, n, k, batch, b_a, b_b, b_c,
         aliased_ab=aliased_ab, g_a=g_a, g_b=g_b,
         a_param_fraction=a_param_frac, b_param_fraction=b_param_frac,
+        a_shared_batch=a_shared_batch, b_shared_batch=b_shared_batch,
     )
     node.Q_hk_fwd = max(node.Q_fwd, _native_graph.gemm_hk_exact(desc, trace.sm_sram_bytes))
 
@@ -452,12 +468,65 @@ def _convolution(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
             and all(s_d == 1 for s_d in stride_t)
             and all(p_d == 0 for p_d in pad_t)
         )
+        k_vol = 1
+        for k_d in k_sizes:
+            k_vol *= max(1, int(k_d))
+        sp_out = 1
+        for s_d in ot.shape[2:]:
+            sp_out *= max(1, int(s_d))
+        sp_in = 1
+        for s_d in x.shape[2:]:
+            sp_in *= max(1, int(s_d))
+        # Exact in-bounds (non-padded) spatial (output, kernel-tap) pair count and active tap count.
+        active_pairs = 1
+        active_k_vol = 1
+        for d_idx in range(sp_ndim):
+            in_d = int(x.shape[2 + d_idx])
+            out_d = int(ot.shape[2 + d_idx])
+            k_d = int(k_sizes[d_idx])
+            s_d = max(1, int(stride_t[d_idx]))
+            p_d = max(0, int(pad_t[d_idx]))
+            dil_d = max(1, int(dil_t[d_idx]))
+            axis_pairs = 0
+            axis_taps = 0
+            if not transposed:
+                for k_i in range(k_d):
+                    # 0 <= o * s_d - p_d + k_i * dil_d < in_d
+                    lo_num = p_d - k_i * dil_d
+                    hi_num = in_d + p_d - k_i * dil_d
+                    o_lo = max(0, (lo_num + s_d - 1) // s_d if lo_num > 0 else 0)
+                    o_hi = min(out_d, (hi_num + s_d - 1) // s_d if hi_num > 0 else 0)
+                    cnt = max(0, o_hi - o_lo)
+                    axis_pairs += cnt
+                    if cnt > 0:
+                        axis_taps += 1
+            else:
+                for k_i in range(k_d):
+                    # 0 <= i * s_d - p_d + k_i * dil_d < out_d
+                    lo_num = p_d - k_i * dil_d
+                    hi_num = out_d + p_d - k_i * dil_d
+                    i_lo = max(0, (lo_num + s_d - 1) // s_d if lo_num > 0 else 0)
+                    i_hi = min(in_d, (hi_num + s_d - 1) // s_d if hi_num > 0 else 0)
+                    cnt = max(0, i_hi - i_lo)
+                    axis_pairs += cnt
+                    if cnt > 0:
+                        axis_taps += 1
+            active_pairs *= axis_pairs
+            active_k_vol *= max(1, axis_taps)
         conv_attrs: dict[str, Any] = {
             "batch": int(x.shape[0]),
             "c_in": c_in_v,
             "c_out": c_out_v,
             "spatial_ndim": sp_ndim,
             "kernel_size": k_sizes,
+            "kernel_vol": k_vol,
+            "spatial_out": sp_out,
+            "spatial_in": sp_in,
+            "active_spatial_pairs": active_pairs,
+            "active_kernel_vol": active_k_vol,
+            "b_x": float(x.element_size()),
+            "b_w": float(w.element_size()),
+            "b_y": float(ot.element_size()),
             "stride": stride_t,
             "padding": pad_t,
             "dilation": dil_t,
@@ -556,6 +625,40 @@ def annotate_adjoint(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
         _contraction(trace, call, node)
     elif kind == "conv" and len(in_tensors) >= 2:
         _convolution(trace, call, node)
+    elif kind == "fft" and in_tensors:
+        x0 = in_tensors[0]
+        ot0 = out_tensors[0] if out_tensors else x0
+        is_real = bool(
+            (x0.is_complex() != ot0.is_complex())
+            or any(tok in short for tok in ("rfft", "irfft", "hfft", "ihfft"))
+        )
+        # For rfft/irfft, the full logical transform length lives on the real-valued side.
+        full_t = x0 if (is_real and not x0.is_complex()) else ot0
+        shape = full_t.shape
+        dims = kwargs.get(
+            "dim",
+            args[1] if len(args) > 1 and isinstance(args[1], (list, tuple)) else None,
+        )
+        fft_n = 1
+        if dims and shape:
+            for d_i in dims:
+                fft_n *= max(1, int(shape[int(d_i) % len(shape)]))
+        elif shape:
+            fft_n = max(1, int(shape[-1]))
+        full_elems = max(1, int(full_t.numel()))
+        fft_batch = max(1, full_elems // max(1, fft_n))
+        in_eb = float(x0.element_size())
+        out_eb = float(ot0.element_size())
+        in_elems = float(x0.numel()) / float(fft_batch)
+        out_elems = float(ot0.numel()) / float(fft_batch)
+        node_attrs["fft_n"] = float(fft_n)
+        node_attrs["fft_batch"] = float(fft_batch)
+        node_attrs["elem_bytes"] = float(max(in_eb, out_eb))
+        node_attrs["in_elems"] = float(in_elems)
+        node_attrs["out_elems"] = float(out_elems)
+        node_attrs["in_elem_bytes"] = float(in_eb)
+        node_attrs["out_elem_bytes"] = float(out_eb)
+        node_attrs["is_real_fft"] = is_real
     elif kind == "reduce":
         node.W_bwd_dx = work("reduce_dx", forward=node.W_fwd) if req_grad_in else 0.0
         node.W_bwd_dw = work("reduce_dw", forward=node.W_fwd) if req_grad_param else 0.0

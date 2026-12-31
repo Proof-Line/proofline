@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import dis
 import operator
 from dataclasses import dataclass
 from typing import Any
@@ -16,7 +17,7 @@ from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
-from proofline.semantics import Region, capture_fx
+from proofline.semantics import Effect, Region, capture_fx
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +79,8 @@ _OBSERVE_IDENTITY_NAMES: frozenset[str] = frozenset(
         "is_set_to",
         "is_",
         "is_not",
+        "as_strided",
+        "storage_offset",
     }
 )
 _CONTIGUOUS_OUTPUT_FUNCTIONS: frozenset[Any] = frozenset(
@@ -86,8 +89,6 @@ _CONTIGUOUS_OUTPUT_FUNCTIONS: frozenset[Any] = frozenset(
         torch.ones,
         torch.empty,
         torch.full,
-        torch.cat,
-        torch.stack,
         torch.arange,
         torch.linspace,
         torch.nn.functional.linear,
@@ -114,9 +115,8 @@ def _is_contiguous_output(node: fx.Node, gm: fx.GraphModule, name: str) -> bool:
         mod = gm.get_submodule(str(node.target))
         return isinstance(mod, nn.Linear)
     if node.op == "call_method":
-        if name == "contiguous":
-            fmt = node.kwargs.get("memory_format", torch.contiguous_format)
-            return fmt == torch.contiguous_format
+        # Note: `x.contiguous()` is a no-op view when `x` is already contiguous with a
+        # non-zero `storage_offset`, so it does NOT guarantee a fresh zero-offset tensor.
         if name == "clone":
             return node.kwargs.get("memory_format") == torch.contiguous_format
         if name in {"new_zeros", "new_ones", "new_empty", "new_full"}:
@@ -130,9 +130,6 @@ def _is_contiguous_output(node: fx.Node, gm: fx.GraphModule, name: str) -> bool:
             return node.kwargs.get("memory_format") == torch.contiguous_format
         if name == "clone":
             return node.kwargs.get("memory_format") == torch.contiguous_format
-        if name == "contiguous":
-            fmt = node.kwargs.get("memory_format", torch.contiguous_format)
-            return fmt == torch.contiguous_format
     return False
 
 
@@ -150,6 +147,7 @@ def _make_traits(
     observes_identity: bool = False,
     observes_layout: bool = False,
     contiguous_output: bool = False,
+    spatial_dims: int = 0,
 ) -> rewrites.Traits:
     return rewrites.Traits(
         kind,
@@ -164,6 +162,7 @@ def _make_traits(
         observes_identity,
         observes_layout,
         contiguous_output,
+        spatial_dims,
     )
 
 
@@ -182,12 +181,77 @@ def _skeleton(value: Any) -> Any:
     return type(value), value
 
 
+def _tensor_storage_key(tensor: torch.Tensor) -> tuple[str, int]:
+    try:
+        return ("storage", int(tensor.untyped_storage().data_ptr()))
+    except (RuntimeError, NotImplementedError):
+        return ("id", id(tensor))
+
+
+def _resolve_attr(gm: fx.GraphModule, target: str) -> Any:
+    value: Any = gm
+    for part in target.split("."):
+        value = getattr(value, part)
+    return value
+
+
+def _mutated_state_keys(gm: fx.GraphModule, region: Region) -> set[tuple[str, int]]:
+    """Collect underlying storage keys of parameters/buffers written anywhere in the graph."""
+    storage_to_keys: dict[int, set[tuple[str, int]]] = {}
+    ops = region.operations()
+    nodes = list(gm.graph.nodes)
+    for node, op in zip(nodes, ops, strict=True):
+        if node.op == "get_attr":
+            val = _resolve_attr(gm, str(node.target))
+            if isinstance(val, torch.Tensor):
+                storage_to_keys.setdefault(op.storage, set()).add(_tensor_storage_key(val))
+    op_by_id = {op.id: op for op in ops}
+    mutated_storages: set[int] = set()
+    for op in ops:
+        if op.effect in (Effect.WRITE, Effect.STATE):
+            mutated_storages.add(op.storage)
+            for parent in op.parents:
+                # For in-place writes through alias/get_attr or destinations, conservatively mark
+                # parent storages when they carry state attributes.
+                if parent in op_by_id:
+                    mutated_storages.add(op_by_id[parent].storage)
+        elif op.effect == Effect.OPAQUE:
+            mutated_storages.add(op.storage)
+            for parent in op.parents:
+                if parent in op_by_id:
+                    mutated_storages.add(op_by_id[parent].storage)
+    keys: set[tuple[str, int]] = set()
+    for st in mutated_storages:
+        keys.update(storage_to_keys.get(st, ()))
+    return keys
+
+
+def _module_reads_mutated_state(mod: nn.Module, mutated_keys: set[tuple[str, int]]) -> bool:
+    if not mutated_keys:
+        return False
+    for tensor in (*mod.parameters(), *mod.buffers()):
+        if _tensor_storage_key(tensor) in mutated_keys:
+            return True
+    return False
+
+
+def _bn_spatial_dims(mod: nn.modules.batchnorm._BatchNorm) -> int:
+    if isinstance(mod, nn.BatchNorm1d):
+        return 1
+    if isinstance(mod, nn.BatchNorm2d):
+        return 2
+    if isinstance(mod, nn.BatchNorm3d):
+        return 3
+    return 0
+
+
 def _facts(
     node: fx.Node,
     gm: fx.GraphModule,
     policy: RewritePolicy,
     signatures: dict[Any, int],
     placements: dict[tuple[torch.device, torch.dtype, bool], int],
+    mutated_state_keys: set[tuple[str, int]],
 ) -> rewrites.Traits:
     if node.op not in ("call_module", "call_function", "call_method"):
         return _make_traits(Kind.OTHER)
@@ -221,6 +285,10 @@ def _facts(
             pass
     if node.op == "call_module" and len(node.args) == 1 and not node.kwargs:
         mod: nn.Module = gm.get_submodule(str(node.target))
+        # If any parameter or buffer of this module is mutated in-graph, compile-time
+        # weight packing / BN folding / CSE would freeze stale state.
+        if _module_reads_mutated_state(mod, mutated_state_keys):
+            return _make_traits(Kind.OTHER, signature=0, contiguous_output=contig_out)
         if isinstance(mod, nn.Linear):
             trainable: bool = mod.weight.requires_grad or (
                 mod.bias is not None and mod.bias.requires_grad
@@ -243,6 +311,7 @@ def _facts(
                 signature,
                 out_features=mod.out_channels,
                 contiguous_output=contig_out,
+                spatial_dims=len(mod.kernel_size),
             )
         if (
             isinstance(mod, nn.modules.batchnorm._BatchNorm)
@@ -254,6 +323,7 @@ def _facts(
                 signature,
                 in_features=mod.num_features,
                 contiguous_output=contig_out,
+                spatial_dims=_bn_spatial_dims(mod),
             )
     kind: Kind = (
         _METHODS.get(name, Kind.OTHER)
@@ -290,10 +360,12 @@ def _facts(
 
 def _plan(gm: fx.GraphModule, policy: RewritePolicy, semantics: str) -> rewrites.Plan:
     region: Region = capture_fx(gm)
+    mutated_keys: set[tuple[str, int]] = _mutated_state_keys(gm, region)
     signatures: dict[Any, int] = {}
     placements: dict[tuple[torch.device, torch.dtype, bool], int] = {}
     traits: list[rewrites.Traits] = [
-        _facts(node, gm, policy, signatures, placements) for node in gm.graph.nodes
+        _facts(node, gm, policy, signatures, placements, mutated_keys)
+        for node in gm.graph.nodes
     ]
     native_pol = native_policy(policy, semantics)
     plan: rewrites.Plan = rewrites.plan(region, traits, native_pol)
@@ -461,7 +533,140 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
     return stats
 
 
+_SKIP_IDENTITY_SCAN_ROOTS: frozenset[str] = frozenset(
+    {
+        "torch",
+        "builtins",
+        "typing",
+        "collections",
+        "functools",
+        "itertools",
+        "math",
+        "operator",
+        "dataclasses",
+        "enum",
+        "abc",
+        "inspect",
+        "types",
+        "warnings",
+        "contextlib",
+        "copy",
+        "dis",
+        "sys",
+        "os",
+        "re",
+        "json",
+    }
+)
+
+
+def _is_skippable_module(mod_name: str | None) -> bool:
+    if not mod_name:
+        return False
+    return mod_name.split(".", 1)[0] in _SKIP_IDENTITY_SCAN_ROOTS
+
+
+def _reject_untraceable_identity_ops(model: nn.Module) -> None:
+    """Reject Python `is` / `is not` checks between non-None values before FX tracing.
+
+    `torch.fx.symbolic_trace` evaluates `x is y` eagerly on distinct `Proxy` objects
+    and folds it to a constant `False`, breaking runtime object-identity semantics.
+    Recursively walks nested code objects and reachable user-defined helper callables
+    (module globals, closure freevars, and helper methods on submodules).
+    """
+    visited_codes: set[Any] = set()
+    queue: list[tuple[Any, dict[str, Any], dict[str, Any], Any, str]] = []
+
+    def _enqueue_callable(obj: Any, owner_mod: Any, label: str) -> None:
+        if isinstance(obj, (staticmethod, classmethod)):
+            obj = obj.__func__
+        func = getattr(obj, "__func__", obj)
+        code = getattr(func, "__code__", None)
+        if code is None:
+            call_fn = getattr(type(obj), "__call__", None)
+            if call_fn is not None and not _is_skippable_module(getattr(type(obj), "__module__", None)):
+                func = call_fn
+                code = getattr(func, "__code__", None)
+                owner_mod = obj
+        if code is None or code in visited_codes:
+            return
+        if _is_skippable_module(getattr(func, "__module__", None)):
+            return
+        globs = getattr(func, "__globals__", None)
+        globs_dict = globs if isinstance(globs, dict) else {}
+        closure_map: dict[str, Any] = {}
+        closure = getattr(func, "__closure__", None)
+        if closure and code.co_freevars:
+            for name, cell in zip(code.co_freevars, closure):
+                try:
+                    closure_map[name] = cell.cell_contents
+                except ValueError:
+                    pass
+        queue.append((code, globs_dict, closure_map, owner_mod, label))
+
+    for mod in model.modules():
+        if type(mod).__module__.startswith("torch.nn.modules.") and "forward" not in vars(mod):
+            continue
+        fwd = getattr(mod, "forward", None)
+        if fwd is not None:
+            _enqueue_callable(fwd, mod, f"{type(mod).__name__}.forward")
+
+    while queue:
+        code, globs, closure_map, owner_mod, label = queue.pop()
+        if code in visited_codes:
+            continue
+        visited_codes.add(code)
+        insns = list(dis.get_instructions(code))
+        for idx, ins in enumerate(insns):
+            if ins.opname == "IS_OP":
+                prev1 = insns[idx - 1] if idx >= 1 else None
+                prev2 = insns[idx - 2] if idx >= 2 else None
+                is_none_rhs = (
+                    prev1 is not None and prev1.opname == "LOAD_CONST" and prev1.argval is None
+                )
+                is_none_lhs = (
+                    prev2 is not None
+                    and prev2.opname == "LOAD_CONST"
+                    and prev2.argval is None
+                    and prev1 is not None
+                    and prev1.opname in ("LOAD_FAST", "LOAD_DEREF", "LOAD_GLOBAL", "LOAD_CONST")
+                )
+                if not (is_none_rhs or is_none_lhs):
+                    raise fx.proxy.TraceError(
+                        f"Cannot symbolically trace object-identity comparison (`is` / `is not`) "
+                        f"in {label}; FX proxies fold `x is y` to constant False"
+                    )
+            elif ins.opname == "LOAD_GLOBAL" and isinstance(ins.argval, str):
+                target_obj = globs.get(ins.argval)
+                if callable(target_obj):
+                    _enqueue_callable(target_obj, None, f"{label}->{ins.argval}")
+            elif ins.opname == "LOAD_DEREF" and isinstance(ins.argval, str):
+                target_obj = closure_map.get(ins.argval)
+                if callable(target_obj):
+                    _enqueue_callable(target_obj, None, f"{label}->{ins.argval}")
+            elif ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(ins.argval, str):
+                if owner_mod is not None and hasattr(owner_mod, ins.argval):
+                    try:
+                        attr_obj = getattr(owner_mod, ins.argval)
+                    except Exception:
+                        attr_obj = None
+                    if callable(attr_obj) and not isinstance(attr_obj, nn.Module):
+                        _enqueue_callable(attr_obj, owner_mod, f"{label}.{ins.argval}")
+                prev1 = insns[idx - 1] if idx >= 1 else None
+                if prev1 is not None and prev1.opname == "LOAD_GLOBAL" and isinstance(prev1.argval, str):
+                    mod_obj = globs.get(prev1.argval)
+                    if mod_obj is not None and not _is_skippable_module(getattr(mod_obj, "__name__", None)):
+                        attr_obj = getattr(mod_obj, ins.argval, None)
+                        if callable(attr_obj):
+                            _enqueue_callable(attr_obj, None, f"{label}->{prev1.argval}.{ins.argval}")
+
+        for const in code.co_consts:
+            if hasattr(const, "co_code") and const not in visited_codes:
+                queue.append((const, globs, closure_map, owner_mod, f"{label}.<nested>"))
+
+
 def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
+    _reject_untraceable_identity_ops(model)
     snapshot: nn.Module = copy.deepcopy(model).eval()
     if next(snapshot.buffers(), None) is None:
         return fx.symbolic_trace(snapshot)
@@ -530,6 +735,13 @@ def optimize_fx_module(
     }
     with torch.random.fork_rng(devices=sorted(devices)):
         gm: fx.GraphModule = _trace_snapshot(model)
+        placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+        if supplied and all(isinstance(x, int) for x in supplied):
+            for ph in placeholders:
+                ph.meta["proofline_input_pure"] = True
+        else:
+            for ph, arg in zip(placeholders, supplied):
+                ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
         if semantics != "exact" and policy.enabled.intersection(
             {"identities", "matrix_chain", "eval_batch_norm"}
         ):

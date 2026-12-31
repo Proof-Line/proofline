@@ -32,7 +32,13 @@ from proofline.graph.certificates import (
 )
 from proofline.graph.certificates import emit_farkas_wall_cert as emit_farkas_wall_cert
 from proofline.graph.certificates import (
+    emit_fft_io_floor_cert as emit_fft_io_floor_cert,
+)
+from proofline.graph.certificates import (
     emit_gemm_hk_floor_cert as emit_gemm_hk_floor_cert,
+)
+from proofline.graph.certificates import (
+    emit_hbl_contraction_floor_cert as emit_hbl_contraction_floor_cert,
 )
 from proofline.graph.certificates import (
     emit_ktier_aligned_floor_cert as emit_ktier_aligned_floor_cert,

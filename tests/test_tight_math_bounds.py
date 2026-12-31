@@ -869,3 +869,124 @@ def test_native_cpp_tight_bounds_parity() -> None:
     assert fr.tier_mismatch is False
     assert list(fr.frontier_indices) == [0]
     assert len(fr.strictly_dominated) == 1
+
+
+def test_native_hbl_conv_fft_ssm_sort_spmm_and_p1_p5_bounds() -> None:
+    """Verify new C++ unified HBL/Conv/FFT/SSM/Sort/SpMM lower bounds and P1-P5 fixes."""
+    _require_native()
+    from proofline._native import graph as ng
+
+    # 1. Conv 1x1 pointwise matches exact GEMM HBL; 3x3 ResNet tightens over compulsory;
+    #    depthwise 3x3 never exceeds feasible compulsory streaming traffic.
+    m_sm = 228.0 * 1024.0
+    pw = ng.conv_hbl_desc(4.0, 256.0, 512.0, 56.0 * 56.0, 1.0, 1.0, 2.0, 2.0, 2.0)
+    pw_gemm = ng.GemmDesc(4.0 * 56.0 * 56.0, 512.0, 256.0, 1.0, 2.0, 2.0, 2.0, b_param_fraction=1.0)
+    assert ng.hbl_hk_exact(pw, m_sm) == pytest.approx(ng.gemm_hk_exact(pw_gemm, m_sm), rel=1e-6)
+
+    c3 = ng.conv_hbl_desc(16.0, 256.0, 256.0, 56.0 * 56.0, 9.0, 1.0, 2.0, 2.0, 2.0)
+    assert ng.hbl_io_exact(c3, m_sm) > c3.compulsory_reads + c3.compulsory_writes
+
+    dw = ng.conv_hbl_desc(16.0, 256.0, 256.0, 56.0 * 56.0, 9.0, 256.0, 2.0, 2.0, 2.0)
+    assert ng.hbl_io_exact(dw, m_sm) == pytest.approx(dw.compulsory_reads + dw.compulsory_writes, rel=1e-9)
+
+    # 2. FFT, SSM/LSTM, External Sort/TopK, and SpMM (ALG_FAMILY cache-line amplification)
+    fft = ng.FftDesc(n=1048576.0, batch=4.0, elem_bytes=8.0)
+    assert ng.fft_io_exact(fft, 16.0 * 1024.0) >= 2.0 * 4.0 * 1048576.0 * 8.0
+
+    mamba = ng.SsmScanDesc(batch=1.0, seq_len=4096.0, n_heads=16.0, d_model=256.0, d_state=256.0)
+    assert ng.ssm_scan_io_exact(mamba, 16.0 * 1024.0) > 4.0 * (4096.0 * 16.0 * 256.0 * 2.0)
+
+    lstm = ng.SsmScanDesc(
+        batch=1.0, seq_len=512.0, n_heads=1.0, d_model=1024.0, d_state=1024.0,
+        b_act=2.0, b_state=2.0, dense_transition=True,
+    )
+    assert ng.ssm_scan_io_exact(lstm, 256.0 * 1024.0) >= 512.0 * (1024.0 * 1024.0 * 2.0 - 256.0 * 1024.0) - 1.0
+
+    srt = ng.SortTopkDesc(n=64.0 * 1024.0 * 1024.0, batch=1.0, k=0.0, elem_bytes=4.0, line_bytes=64.0)
+    assert ng.sort_topk_io_exact(srt, 16.0 * 1024.0) > 0.0
+
+    # Astra Round-2 SpMV single-column counterexample (m=k=nnz=16, n=1, elem=idx=line=4 -> 264 B).
+    spmv_same = ng.SpmmDesc(nnz=16.0, m=16.0, n=1.0, k=16.0, elem_bytes=4.0, idx_bytes=4.0, line_bytes=4.0)
+    assert ng.spmm_io_exact(spmv_same, 256.0 * 1024.0) == pytest.approx(264.0)
+
+    spmv_64 = ng.SpmmDesc(
+        nnz=100000.0, m=10000.0, n=1.0, k=10000.0, elem_bytes=4.0, idx_bytes=4.0, line_bytes=64.0,
+        distinct_b_rows=10000.0, distinct_b_lines=10000.0,
+    )
+    spmv_4 = ng.SpmmDesc(
+        nnz=100000.0, m=10000.0, n=1.0, k=10000.0, elem_bytes=4.0, idx_bytes=4.0, line_bytes=4.0,
+        distinct_b_rows=10000.0, distinct_b_lines=10000.0,
+    )
+    assert ng.spmm_io_exact(spmv_64, 256.0 * 1024.0) > ng.spmm_io_exact(spmv_4, 256.0 * 1024.0)
+
+    # Astra Round-2 regressions: non-param expanded BMM, RFFT-64 FP32 (520 B), padded 31x31 Conv2d.
+    bmm_bcast = ng.GemmDesc(
+        1.0, 1.0, 16.0, 1024.0, 4.0, 4.0, 4.0,
+        a_shared_batch=True, b_shared_batch=True,
+    )
+    assert ng.gemm_io_exact(bmm_bcast, 256.0, 1.0, False, False) == pytest.approx(4224.0)
+
+    rfft64 = ng.FftDesc(
+        n=64.0, batch=1.0, elem_bytes=8.0,
+        in_elems=64.0, out_elems=33.0, in_elem_bytes=4.0, out_elem_bytes=8.0, is_real_fft=True,
+    )
+    assert ng.fft_io_exact(rfft64, 4096.0) == pytest.approx(520.0)
+
+    pad31 = ng.conv_hbl_desc(1.0, 64.0, 64.0, 1.0, 961.0, 1.0, 4.0, 4.0, 4.0, spatial_in=1.0)
+    assert ng.hbl_hk_exact(pad31, 256.0) <= 33024.0
+
+    # 3. Astra P1/P2 double-broadcast GEMM must not exceed 4,224 B cold schedule.
+    dbl = ng.GemmDesc(
+        1.0, 1.0, 16.0, 1024.0, 4.0, 4.0, 4.0,
+        aliased_ab=False, output_materialized=True, g_a=True, g_b=False,
+        a_param_fraction=1.0, b_param_fraction=1.0,
+    )
+    assert ng.gemm_io_exact(dbl, 256.0, 1.0, False, False) == pytest.approx(4224.0)
+    assert ng.gemm_io_exact(dbl, 256.0, 1.0, False, True) == pytest.approx(4224.0)
+
+    # 4. MemoryTier line_size_bytes parsed cleanly through Python bindings.
+    tiers = [
+        {"level_name": "hbm", "tier_class": "main_memory", "capacity_per_domain_bytes": 1e9,
+         "bandwidth_bps": 1e9, "num_domains": 1, "line_size_bytes": 128.0},
+    ]
+    mach = ng.Machine(1e12, 1e9, 0.0, 0.0, memory_tiers=tiers)
+    assert mach is not None
+
+    # 5. Astra Round-2 disjoint_group_id storage-ID provenance enforcement in Plan binding.
+    from proofline.graph.ir import OpNode
+
+    def _gemm_op(nid: int, gid: int, sids: list[int] | None) -> OpNode:
+        attrs: dict[str, object] = {
+            "m": 2048.0, "n": 2048.0, "k": 2048.0, "batch": 1.0,
+            "b_a": 2.0, "b_b": 2.0, "b_c": 2.0, "disjoint_group_id": gid,
+        }
+        if sids is not None:
+            attrs["disjoint_storage_ids"] = sids
+        return OpNode(
+            nid, "mm", "gemm", 2.0 * (2048.0**3), 0.0, 0.0, 3.0 * 2048.0 * 2048.0 * 2.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False, False, attrs=attrs,
+        )
+
+    pers_tiers = [
+        {"level_name": "smem", "tier_class": "on_chip_local", "capacity_per_domain_bytes": 384.0 * 1024.0,
+         "bandwidth_bps": 0.0, "num_domains": 170, "persists_across_launches": False},
+        {"level_name": "l2", "tier_class": "shared_cache", "capacity_per_domain_bytes": 96e6,
+         "bandwidth_bps": 6.5e12, "num_domains": 1, "persists_across_launches": True},
+        {"level_name": "hbm", "tier_class": "main_memory", "capacity_per_domain_bytes": 32e9,
+         "bandwidth_bps": 1.792e12, "num_domains": 1, "persists_across_launches": True},
+    ]
+    pers_mach = ng.Machine(209.5e12, 1.792e12, 0.93e-6, 10e-6, memory_tiers=pers_tiers)
+    single_est = ng.Plan([_gemm_op(0, 1, [10, 11, 12])], 8e6, 8e6, 8e6).evaluate(
+        pers_mach, ng.Phase.PERSISTENT_FORWARD
+    )
+    disj_est = ng.Plan(
+        [_gemm_op(0, 1, [10, 11, 12]), _gemm_op(1, 2, [20, 21, 22])], 16e6, 16e6, 16e6
+    ).evaluate(pers_mach, ng.Phase.PERSISTENT_FORWARD)
+    uncert_est = ng.Plan(
+        [_gemm_op(0, 1, None), _gemm_op(1, 2, None)], 16e6, 16e6, 16e6
+    ).evaluate(pers_mach, ng.Phase.PERSISTENT_FORWARD)
+    assert single_est.tiers[0].hk_bytes > 0.0
+    assert uncert_est.tiers[0].hk_bytes == pytest.approx(single_est.tiers[0].hk_bytes, rel=1e-9)
+    assert disj_est.tiers[0].hk_bytes > 1.8 * single_est.tiers[0].hk_bytes
+    with pytest.raises(ValueError, match="conflicting disjoint_group_id"):
+        ng.Plan([_gemm_op(0, 1, [10, 11]), _gemm_op(1, 2, [10, 21])], 16e6, 16e6, 16e6)

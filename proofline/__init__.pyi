@@ -102,6 +102,22 @@ from proofline.compiler.op_autoopt import format_autoopt_report as format_autoop
 from proofline.compiler.op_autoopt import (
     mutate_kernel_from_evidence as mutate_kernel_from_evidence,
 )
+from proofline.compiler.op_contract_probe import (
+    FxEquivalenceFailure as FxEquivalenceFailure,
+)
+from proofline.compiler.op_contract_probe import (
+    FxEquivalenceReport as FxEquivalenceReport,
+)
+from proofline.compiler.op_contract_probe import OpContractReport as OpContractReport
+from proofline.compiler.op_contract_probe import (
+    OpContractViolation as OpContractViolation,
+)
+from proofline.compiler.op_contract_probe import (
+    probe_torch_op_contracts as probe_torch_op_contracts,
+)
+from proofline.compiler.op_contract_probe import (
+    verify_fx_equivalence as verify_fx_equivalence,
+)
 from proofline.compiler.optimizer import (
     format_optimization_plan as format_optimization_plan,
 )
@@ -466,7 +482,13 @@ from proofline.graph.certificates import (
 )
 from proofline.graph.certificates import emit_farkas_wall_cert as emit_farkas_wall_cert
 from proofline.graph.certificates import (
+    emit_fft_io_floor_cert as emit_fft_io_floor_cert,
+)
+from proofline.graph.certificates import (
     emit_gemm_hk_floor_cert as emit_gemm_hk_floor_cert,
+)
+from proofline.graph.certificates import (
+    emit_hbl_contraction_floor_cert as emit_hbl_contraction_floor_cert,
 )
 from proofline.graph.certificates import (
     emit_ktier_aligned_floor_cert as emit_ktier_aligned_floor_cert,

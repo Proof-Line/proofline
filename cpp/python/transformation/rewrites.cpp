@@ -43,7 +43,8 @@ bind_rewrites(py::module_& m) {
                 double,
                 bool,
                 bool,
-                bool
+                bool,
+                std::size_t
             >(),
             py::arg("kind"),
             py::arg("signature") = 0,
@@ -56,7 +57,8 @@ bind_rewrites(py::module_& m) {
             py::arg("alpha") = 1.0,
             py::arg("observes_identity") = false,
             py::arg("observes_layout") = false,
-            py::arg("contiguous_output") = false
+            py::arg("contiguous_output") = false,
+            py::arg("spatial_dims") = 0
         );
     py::class_<VerificationIssue>(m, "VerificationIssue")
         .def_readonly("edit_index", &VerificationIssue::edit_index)

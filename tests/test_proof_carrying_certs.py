@@ -37,7 +37,9 @@ from proofline.graph.certificates import (
     emit_bound_ladder_cert,
     emit_error_budget_cert,
     emit_farkas_wall_cert,
+    emit_fft_io_floor_cert,
     emit_gemm_hk_floor_cert,
+    emit_hbl_contraction_floor_cert,
     emit_ktier_aligned_floor_cert,
     emit_pareto_separation_cert,
     emit_queuing_stability_cert,
@@ -146,6 +148,26 @@ def _sample_valid_certs() -> dict[str, ProofCarryingCertificate]:
             slots=8,
             t_fwd_unit_s=Fraction(1, 1000),
             subject="llama70b_revolve_80l_8s",
+        ),
+        "hbl_contraction_floor": emit_hbl_contraction_floor_cert(
+            m_mem_bytes=228 * 1024,
+            work=16 * 56 * 56 * 256 * 256 * 9,
+            coeff_num=4 * 2 * 2 * 2,
+            coeff_den=9,  # 3x3 Conv2d exact Cauchy-Schwarz K_vol = 9
+            exp_q=2,
+            exp_m=1,
+            exp_w=2,
+            q_comp_bytes=16 * 256 * 56 * 56 * 4 + 256 * 256 * 9 * 2,
+            bandwidth_bps=3_350_000_000_000,
+            subject="resnet_conv3x3_hbl_floor",
+        ),
+        "fft_io_floor": emit_fft_io_floor_cert(
+            n_size=1048576,
+            batch=4,
+            elem_bytes=8,
+            m_mem_bytes=16 * 1024,
+            bandwidth_bps=3_350_000_000_000,
+            subject="fft_1m_complex64_floor",
         ),
     }
 
@@ -705,6 +727,24 @@ def test_live_lean4_checker_rejects_tampered_certificates() -> None:
     assert res_rev.verified is False
     assert res_rev.agrees_with_python is True
 
+    # 3e. Tampered HBL contraction floor (overstated q_hbl violating coeff_den*M*q^2 <= coeff_num*W^2)
+    bad_hbl = copy.deepcopy(certs["hbl_contraction_floor"].to_dict())
+    h_num, h_den = bad_hbl["witness"]["q_hbl_bytes"]
+    bad_hbl["witness"]["q_hbl_bytes"] = [h_num * 2, h_den]
+    bad_hbl["payload"]["q_claim_bytes"] = [h_num * 2, h_den]
+    res_hbl = verify_certificate_lean(_re_sign(bad_hbl), lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+    assert res_hbl.exit_code == 1
+    assert res_hbl.verified is False
+    assert res_hbl.agrees_with_python is True
+
+    # 3f. Tampered FFT butterfly floor (forged log2_n_floor=21 for N=2^20)
+    bad_fft = copy.deepcopy(certs["fft_io_floor"].to_dict())
+    bad_fft["witness"]["log2_n_floor"] = 21
+    res_fft = verify_certificate_lean(_re_sign(bad_fft), lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+    assert res_fft.exit_code == 1
+    assert res_fft.verified is False
+    assert res_fft.agrees_with_python is True
+
     # 4. Tampered Queuing stability (lambda >= mu)
     bad_queue = copy.deepcopy(certs["queuing_stability"].to_dict())
     bad_queue["payload"]["arrival_rps"] = [130, 1]
@@ -816,10 +856,161 @@ def test_certify_analysis_lower_bound_bridge_and_rewrite_lean_hygiene() -> None:
         assert lean_res.verified is True
         assert lean_res.agrees_with_python is True
 
-    soundness_lean = REPO_ROOT / "proofs" / "RewriteAndLinkerSoundness.lean"
-    assert soundness_lean.is_file()
-    src = soundness_lean.read_text(encoding="utf-8")
-    no_block = re.sub(r"/-.*?-/", "", src, flags=re.DOTALL)
-    no_comments = re.sub(r"--.*", "", no_block)
-    for forbidden in ("sorry", "admit", "native_decide", "implemented_by", "unsafe"):
-        assert re.search(rf"\b{forbidden}\b", no_comments) is None, f"Forbidden token {forbidden}"
+    for lean_name in ("RewriteAndLinkerSoundness.lean", "UnifiedTightLowerBounds.lean"):
+        lean_file = REPO_ROOT / "proofs" / lean_name
+        assert lean_file.is_file(), f"Missing {lean_file}"
+        src = lean_file.read_text(encoding="utf-8")
+        no_block = re.sub(r"/-.*?-/", "", src, flags=re.DOTALL)
+        no_comments = re.sub(r"--.*", "", no_block)
+        for forbidden in ("sorry", "admit", "native_decide", "implemented_by", "unsafe"):
+            assert re.search(rf"\b{forbidden}\b", no_comments) is None, (
+                f"Forbidden token {forbidden} in {lean_name}"
+            )
+
+
+def test_astra_c1_c2_c3_c4_certificate_soundness_regressions() -> None:
+    """Regressions for Astra C1, C2, C3, C4 certificate audit findings."""
+    # C1: Invalid Revolve layers=0 WITH stale digest must NOT report python_math_verified=True!
+    valid_rev = emit_revolve_remat_floor_cert(layers=1, slots=1, t_fwd_unit_s=1)
+    tampered_rev = copy.deepcopy(valid_rev.to_dict())
+    tampered_rev["payload"]["layers"] = 0  # Keep stale digest!
+    py_c1 = verify_certificate(tampered_rev)
+    assert py_c1.verified is False
+    assert any("valid_domain" in f for f in py_c1.failures)
+    if LEAN_EXE is not None:
+        lean_c1 = verify_certificate_lean(tampered_rev, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert lean_c1.verified is False
+        assert lean_c1.python_math_verified is False
+        assert lean_c1.agrees_with_python is True
+
+    # C2: Explicit tier_a=1 with shared fallback tier=2 must retain (1, 2) and fail same_bound_tier.
+    c2_cert = emit_pareto_separation_cert(
+        {"l_a": 1, "u_a": 1, "l_b": 2, "u_b": 2, "tier_a": 1, "tier": 2}
+    )
+    assert c2_cert.payload["tier_a"] == 1 and c2_cert.payload["tier_b"] == 2
+    assert verify_certificate(c2_cert).verified is False
+
+    # C3: Multiline subject must stay escaped inside a single `# subject=...` comment line.
+    c3_cert = emit_ktier_aligned_floor_cert(
+        q_raw_bytes=129,
+        line_bytes=128,
+        bandwidth_bps=1000,
+        subject="baseline\nreplicate 2",
+    )
+    wtext = to_lean_witness_text(c3_cert)
+    assert "replicate 2" not in [ln.strip() for ln in wtext.splitlines() if not ln.startswith("#")]
+    assert verify_certificate(c3_cert).verified is True
+    if LEAN_EXE is not None:
+        lean_c3 = verify_certificate_lean(c3_cert, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert lean_c3.verified is True
+        assert lean_c3.agrees_with_python is True
+
+    # C4: Double-broadcast GEMM preconditions reject batch=1024 HK overcount (16,384 B)
+    # in BOTH Python AND Lean 4 independently, while accepting the paired 4,224 B certificate!
+    c4_bad = emit_gemm_hk_floor_cert(
+        m_mem_bytes=256,
+        work_macs=16384,
+        b_a=4,
+        b_b=4,
+        b_c=4,
+        q_comp_bytes=4224,
+        bandwidth_bps=1,
+        m=1,
+        n=1,
+        k=16,
+        batch=1024,
+        a_shared_batch=True,
+        b_shared_batch=True,
+        output_materialized=True,
+        aliased_ab=False,
+        cold_start=True,
+    )
+    py_c4 = verify_certificate(c4_bad)
+    assert py_c4.verified is False
+    assert any("double-broadcast" in f for f in py_c4.failures)
+    c4_ok = emit_gemm_hk_floor_cert(
+        m_mem_bytes=256,
+        work_macs=16,
+        b_a=4,
+        b_b=4,
+        b_c=4,
+        q_comp_bytes=4224,
+        bandwidth_bps=1,
+        m=1,
+        n=1,
+        k=16,
+        batch=1024,
+        a_shared_batch=True,
+        b_shared_batch=True,
+        output_materialized=True,
+        aliased_ab=False,
+        cold_start=True,
+    )
+    assert verify_certificate(c4_ok).verified is True
+    if LEAN_EXE is not None:
+        lean_c4_bad = verify_certificate_lean(c4_bad, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert lean_c4_bad.verified is False
+        assert lean_c4_bad.exit_code != 0
+        assert lean_c4_bad.python_math_verified is False
+        assert lean_c4_bad.agrees_with_python is True
+        lean_c4_ok = verify_certificate_lean(c4_ok, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert lean_c4_ok.verified is True
+        assert lean_c4_ok.agrees_with_python is True
+
+
+def test_astra_round2_rfft_hbl_tier_and_bigint_dos_guards() -> None:
+    """Astra Round-2 regressions: RFFT-64 520 B vs 1024 B, HBL assumption_tier, and DoS caps."""
+    import time
+
+    # 1. RFFT-64 FP32: 520 B accepted by both checkers; 1,024 B rejected by both!
+    rfft_ok = emit_fft_io_floor_cert(
+        n_size=64, batch=1, elem_bytes=8, m_mem_bytes=4096, bandwidth_bps=1, is_real_fft=True
+    )
+    assert rfft_ok.payload["q_comp_bytes"] == [520, 1]
+    assert verify_certificate(rfft_ok).verified is True
+    rfft_bad = emit_fft_io_floor_cert(
+        n_size=64,
+        batch=1,
+        elem_bytes=8,
+        m_mem_bytes=4096,
+        bandwidth_bps=1,
+        q_comp_bytes=1024,
+        is_real_fft=True,
+    )
+    assert verify_certificate(rfft_bad).verified is False
+    if LEAN_EXE is not None:
+        lr_ok = verify_certificate_lean(rfft_ok, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert lr_ok.verified is True and lr_ok.agrees_with_python is True
+        lr_bad = verify_certificate_lean(rfft_bad, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert lr_bad.verified is False and lr_bad.exit_code != 0 and lr_bad.agrees_with_python is True
+
+    # 2. HBL custom cert defaults to CONDITIONAL_HBL; PHYSICAL_UNCOND requires descriptor match.
+    hbl_custom = emit_hbl_contraction_floor_cert(
+        m_mem_bytes=256, work=4096, coeff_num=256, coeff_den=1,
+        q_comp_bytes=1024, bandwidth_bps=1,
+    )
+    assert hbl_custom.payload["assumption_tier"] == "CONDITIONAL_HBL"
+    assert verify_certificate(hbl_custom).verified is True
+    hbl_forged_phys = copy.deepcopy(hbl_custom.to_dict())
+    hbl_forged_phys["payload"]["assumption_tier"] = "PHYSICAL_UNCOND"
+    assert verify_certificate(hbl_forged_phys).verified is False
+
+    # 3. Unbounded big-int exponent DoS payloads rejected immediately in < 1s by BOTH Python and Lean.
+    hbl_dos = copy.deepcopy(hbl_custom.to_dict())
+    hbl_dos["payload"]["exp_q"] = 10**9
+    t0 = time.monotonic()
+    py_hbl_dos = verify_certificate(hbl_dos)
+    assert py_hbl_dos.verified is False
+    assert (time.monotonic() - t0) < 1.0
+
+    fft_dos = copy.deepcopy(rfft_ok.to_dict())
+    fft_dos["witness"]["log2_2m_ceil"] = 10**9
+    t0 = time.monotonic()
+    py_fft_dos = verify_certificate(fft_dos)
+    assert py_fft_dos.verified is False
+    assert (time.monotonic() - t0) < 1.0
+    if LEAN_EXE is not None:
+        l_hbl_dos = verify_certificate_lean(hbl_dos, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert l_hbl_dos.verified is False and l_hbl_dos.exit_code != 0 and l_hbl_dos.agrees_with_python is True
+        l_fft_dos = verify_certificate_lean(fft_dos, lean_exe=LEAN_EXE, checker_path=LEAN_CHECKER)
+        assert l_fft_dos.verified is False and l_fft_dos.exit_code != 0 and l_fft_dos.agrees_with_python is True

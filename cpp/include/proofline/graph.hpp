@@ -27,6 +27,8 @@ struct GemmDesc {
     bool g_b{false};
     double a_param_fraction{0.};
     double b_param_fraction{0.};
+    bool a_shared_batch{false};
+    bool b_shared_batch{false};
 };
 
 struct SdpaDesc {
@@ -60,7 +62,101 @@ struct SdpaDesc {
     double d_rope{0.};
 };
 
-using Contraction = std::variant<std::monostate, GemmDesc, SdpaDesc>;
+// Unified Hölder-Brascamp-Lieb (HBL) / Shearer tensor contraction descriptor.
+// Covers arbitrary higher-order einsum, Conv1d/2d/3d (standard, strided, dilated,
+// grouped, 1x1 pointwise, transposed), and multi-tensor contractions.
+// For a segment with accessible budget L = M + S bytes, work is bounded by:
+//   f_seg(L) = c_cover * (L ^ alpha) / b_eff
+// where alpha = sum_j s_j > 1 is the fractional edge-cover exponent,
+// c_cover = prod_j (s_j / alpha)^{s_j} * overlap_factor (for GEMM: alpha=1.5,
+// c_cover = 3^{-3/2}; for ConvNd with kernel volume K_vol: overlap_factor = sqrt(K_vol)),
+// and b_eff = prod_j b_j^{s_j}.
+struct HblContractionDesc {
+    double work{};
+    double alpha{1.5};
+    double c_cover{0.19245008972987526}; // 3^{-3/2} (exact GEMM constant)
+    double b_eff{2.8284271247461903};    // sqrt(2^3) for BF16/FP16
+    double compulsory_reads{};
+    double compulsory_writes{};
+    double backward_work{};
+    double backward_reads{};
+    double backward_writes{};
+    bool output_materialized{true};
+    bool g_input{false};
+    bool g_weight{false};
+};
+
+// FFT butterfly DAG descriptor (Hong-Kung 1981 / Aggarwal-Vitter 1988).
+// Covers 1D/ND complex/real FFTs, spectral convolutions (FNO), and audio pipelines.
+// For real/Hermitian transforms (`is_real_fft = true`, e.g. rfft/irfft), supply
+// distinct `in_elems`, `out_elems`, `in_elem_bytes`, and `out_elem_bytes` so
+// compulsory I/O and the N/2-complex-equivalent butterfly floor stay sound.
+struct FftDesc {
+    double n{};
+    double batch{1.};
+    double elem_bytes{8.}; // complex64 default
+    bool has_backward{false};
+    double in_elems{0.};       // 0 => defaults to n
+    double out_elems{0.};      // 0 => defaults to n
+    double in_elem_bytes{0.};  // 0 => defaults to elem_bytes
+    double out_elem_bytes{0.}; // 0 => defaults to elem_bytes
+    bool is_real_fft{false};
+};
+
+// Linear recurrence / State-Space Model (SSM) scan descriptor.
+// Covers Mamba/Mamba-2, RWKV, GLA, DeltaNet (outer-product state) and
+// LSTM/GRU (dense recurrent transition matrix W_hh).
+struct SsmScanDesc {
+    double batch{1.};
+    double seq_len{};
+    double n_heads{1.};
+    double d_model{};
+    double d_state{};
+    double b_act{2.};
+    double b_state{4.};
+    bool dense_transition{false}; // true for LSTM/GRU dense W_hh[d_state, d_state]
+    double chunk_size{0.};        // 0 = unconstrained/optimal; >0 = ALG_FAMILY fixed chunk
+    bool has_backward{false};
+};
+
+// External comparison sort / TopK descriptor (Aggarwal-Vitter 1988).
+struct SortTopkDesc {
+    double n{};
+    double batch{1.};
+    double k{0.}; // 0 or >= n means full sort; 1 <= k < n means TopK
+    double elem_bytes{4.};
+    double line_bytes{0.}; // 0 defaults to elem_bytes
+};
+
+// Sparse Matrix-Matrix Multiplication (SpMM / SDDMM) descriptor (`ALG_FAMILY` tier).
+// Unconditionally charges 1 active dense row when column deduplication evidence is absent;
+// pass certified `distinct_b_rows` / `distinct_b_lines` (and `distinct_a_*` for SDDMM)
+// from CSR/CSC index inspection to tighten with cache-line/sector amplification.
+struct SpmmDesc {
+    double nnz{};
+    double m{};
+    double n{};
+    double k{};
+    double elem_bytes{4.};
+    double idx_bytes{4.};
+    double line_bytes{64.};
+    bool is_sddmm{false};
+    double distinct_b_rows{0.};
+    double distinct_b_lines{0.};
+    double distinct_a_rows{0.};
+    double distinct_a_lines{0.};
+};
+
+using Contraction = std::variant<
+    std::monostate,
+    GemmDesc,
+    SdpaDesc,
+    HblContractionDesc,
+    FftDesc,
+    SsmScanDesc,
+    SortTopkDesc,
+    SpmmDesc
+>;
 
 struct SdpaActiveCounts {
     double pairs_per_head{};
@@ -85,6 +181,9 @@ struct Costs {
     bool gradient_input{true};
     bool gradient_parameter{true};
     Contraction contraction{};
+    // 0 = conservative shared-data group (never summed across persistent tiers);
+    // distinct positive IDs certify strictly disjoint input/weight/output storage.
+    std::uint32_t disjoint_group_id{0};
 };
 
 using Id = std::int64_t;
@@ -249,6 +348,69 @@ sdpa_active_counts(double n_q, double n_k, bool causal, bool bottom_right = fals
     bool allow_saved_p = false
 ) noexcept;
 
+// Unified HBL contraction, Conv1d/2d/3d, and non-contraction (FFT, SSM, Sort/TopK, SpMM) IO bounds.
+[[nodiscard]] HblContractionDesc conv_hbl_desc(
+    double batch,
+    double c_in,
+    double c_out,
+    double spatial_out,
+    double kernel_vol,
+    double groups = 1.,
+    double b_x = 2.,
+    double b_w = 2.,
+    double b_y = 2.,
+    double spatial_in = 0.,
+    bool transposed = false,
+    bool g_input = false,
+    bool g_weight = false,
+    double active_spatial_pairs = 0.,
+    double active_kernel_vol = 0.
+) noexcept;
+
+[[nodiscard]] double hbl_f_seg_exact(const HblContractionDesc& desc, double L) noexcept;
+[[nodiscard]] double hbl_hk_exact(
+    const HblContractionDesc& desc,
+    double m_domain,
+    double p_eff = 1.,
+    bool warm_end = false,
+    bool backward = false
+) noexcept;
+[[nodiscard]] double hbl_io_exact(
+    const HblContractionDesc& desc,
+    double m_domain,
+    double p_eff = 1.,
+    bool warm_end = false,
+    bool backward = false
+) noexcept;
+
+[[nodiscard]] double fft_io_exact(
+    const FftDesc& desc,
+    double m_domain,
+    double p_eff = 1.,
+    bool warm_end = false
+) noexcept;
+
+[[nodiscard]] double ssm_scan_io_exact(
+    const SsmScanDesc& desc,
+    double m_domain,
+    double p_eff = 1.,
+    bool warm_end = false
+) noexcept;
+
+[[nodiscard]] double sort_topk_io_exact(
+    const SortTopkDesc& desc,
+    double m_domain,
+    double p_eff = 1.,
+    bool warm_end = false
+) noexcept;
+
+[[nodiscard]] double spmm_io_exact(
+    const SpmmDesc& desc,
+    double m_domain,
+    double p_eff = 1.,
+    bool warm_end = false
+) noexcept;
+
 // An immutable numerical snapshot. The dependency graph is reduced to its
 // critical chains at compile time, so evaluating another machine needs no edges.
 class Plan {
@@ -264,6 +426,7 @@ public:
 
 private:
     std::vector<Costs> stages_;
+    std::vector<std::uint8_t> stage_has_consumer_;
     Boundary boundary_;
     double forward_work_{};
     double backward_work_{};

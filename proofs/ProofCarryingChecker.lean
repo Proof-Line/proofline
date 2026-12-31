@@ -274,6 +274,10 @@ def sub (a b : ExactRat) : ExactRat :=
 def mul (a b : ExactRat) : ExactRat :=
   ⟨a.num * b.num, a.den * b.den, Nat.mul_pos a.denPos b.denPos⟩
 
+def pow (a : ExactRat) : Nat → ExactRat
+  | 0 => ExactRat.one
+  | n + 1 => a.mul (a.pow n)
+
 /-- Exact rational equality via integer cross-multiplication. -/
 def eqv (a b : ExactRat) : Prop :=
   a.num * (b.den : Int) = b.num * (a.den : Int)
@@ -1294,6 +1298,9 @@ theorem scheduleGap_ratio_and_mip_bounds (w : ScheduleGapWitness)
 
 /-! ## Section 9B: Certificate Kinds 7–9 (Exact-Rational Lower-Bound Floors) -/
 
+private theorem natCast_intCast_rat (n : Nat) : (((n : Int) : Rat)) = (n : Rat) :=
+  rfl
+
 /-! ### Kind 7: `gemm_hk_floor` (Zero-`sqrt` Loomis-Whitney / Hong-Kung Square-Law Floor) -/
 
 structure GemmHkFloorWitness where
@@ -1307,11 +1314,58 @@ structure GemmHkFloorWitness where
   qClaim : ExactRat
   bw : ExactRat
   tClaim : ExactRat
+  dimM : Option Nat := none
+  dimN : Option Nat := none
+  dimK : Option Nat := none
+  batch : Option Nat := none
+  aSharedBatch : Bool := false
+  bSharedBatch : Bool := false
+  outputMaterialized : Bool := true
+  aliasedAb : Bool := false
+  coldStart : Bool := true
   deriving Repr
 
+private def gemmDoubleBcast (w : GemmHkFloorWitness) : Bool :=
+  w.aSharedBatch && w.bSharedBatch && decide (1 < w.batch.getD 1)
+
+def SpecGemmPreconditions (w : GemmHkFloorWitness) : Prop :=
+  w.outputMaterialized = true ∧
+  w.aliasedAb = false ∧
+  w.coldStart = true ∧
+  (if gemmDoubleBcast w = true then
+    match w.dimM, w.dimN, w.dimK with
+    | some m, some n, some k => w.work.toRat ≤ ((m * n * k : Nat) : Rat)
+    | _, _, _ => False
+   else
+    match w.dimM, w.dimN, w.dimK with
+    | some m, some n, some k => w.work.toRat ≤ ((w.batch.getD 1 * m * n * k : Nat) : Rat)
+    | _, _, _ => True)
+
+def checkGemmPreconditions (w : GemmHkFloorWitness) : Bool :=
+  let workOk :=
+    if gemmDoubleBcast w then
+      match w.dimM, w.dimN, w.dimK with
+      | some m, some n, some k => w.work.leb (ExactRat.ofInt ((m * n * k : Nat) : Int))
+      | _, _, _ => false
+    else
+      match w.dimM, w.dimN, w.dimK with
+      | some m, some n, some k =>
+        w.work.leb (ExactRat.ofInt ((w.batch.getD 1 * m * n * k : Nat) : Int))
+      | _, _, _ => true
+  w.outputMaterialized && (!w.aliasedAb) && w.coldStart && workOk
+
+private theorem checkGemmPreconditions_iff (w : GemmHkFloorWitness) :
+    checkGemmPreconditions w = true ↔ SpecGemmPreconditions w := by
+  unfold checkGemmPreconditions SpecGemmPreconditions
+  cases hD : gemmDoubleBcast w <;> cases w.dimM <;> cases w.dimN <;> cases w.dimK <;>
+    simp [Bool.and_eq_true, ExactRat.leb_iff_toRat,
+      ExactRat.toRat_ofInt, natCast_intCast_rat, and_assoc]
+
 /-- Mathematical specification for `gemm_hk_floor`:
-    certifies both compulsory (`qComp`) and zero-`sqrt` cold-start Loomis-Whitney
-    (`M * qHk^2 ≤ 4 * bA * bB * bC * W^2`) byte floors plus `tClaim ≤ qClaim / bw`. -/
+    certifies both compulsory (`qComp`), zero-`sqrt` cold-start Loomis-Whitney
+    (`M * qHk^2 ≤ 4 * bA * bB * bC * W^2`), optional contraction preconditions
+    (rejecting double-broadcast batch overcounts, unmaterialized/aliased/warm violations),
+    and `tClaim ≤ qClaim / bw`. -/
 def SpecGemmHkFloor (w : GemmHkFloorWitness) : Prop :=
   0 < w.mMem.toRat ∧
   0 ≤ w.work.toRat ∧
@@ -1326,7 +1380,8 @@ def SpecGemmHkFloor (w : GemmHkFloorWitness) : Prop :=
   w.mMem.toRat * (w.qHk.toRat * w.qHk.toRat) ≤
     4 * (w.bA.toRat * w.bB.toRat * w.bC.toRat) * (w.work.toRat * w.work.toRat) ∧
   (w.qClaim.toRat ≤ w.qComp.toRat ∨ w.qClaim.toRat ≤ w.qHk.toRat) ∧
-  w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat
+  w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat ∧
+  SpecGemmPreconditions w
 
 def checkGemmHkFloor (w : GemmHkFloorWitness) : Bool :=
   let lhs := w.mMem.mul (w.qHk.mul w.qHk)
@@ -1343,13 +1398,14 @@ def checkGemmHkFloor (w : GemmHkFloorWitness) : Bool :=
   ExactRat.zero.leb w.tClaim &&
   lhs.leb rhs &&
   (w.qClaim.leb w.qComp || w.qClaim.leb w.qHk) &&
-  (w.tClaim.mul w.bw).leb w.qClaim
+  (w.tClaim.mul w.bw).leb w.qClaim &&
+  checkGemmPreconditions w
 
 theorem checkGemmHkFloor_sound (w : GemmHkFloorWitness)
     (h : checkGemmHkFloor w = true) : SpecGemmHkFloor w := by
   simp only [checkGemmHkFloor, Bool.and_eq_true, Bool.or_eq_true, ExactRat.leb_iff_toRat,
     ExactRat.ltb_iff_toRat, ExactRat.toRat_zero, ExactRat.toRat_ofInt, ExactRat.toRat_mul] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩, h14⟩
   have hTime : w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat :=
     (rat_div_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h9) |> fun _ => by
       have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h9).mp
@@ -1360,11 +1416,11 @@ theorem checkGemmHkFloor_sound (w : GemmHkFloorWitness)
     have h4 : ((4 : Int) : Rat) = (4 : Rat) := rfl
     rw [h4] at h11
     grind
-  exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hSq, h12, hTime⟩
+  exact ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, hSq, h12, hTime, (checkGemmPreconditions_iff w).mp h14⟩
 
 theorem checkGemmHkFloor_complete (w : GemmHkFloorWitness)
     (h : SpecGemmHkFloor w) : checkGemmHkFloor w = true := by
-  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13⟩
+  rcases h with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14⟩
   have hTimeMul : w.tClaim.toRat * w.bw.toRat ≤ w.qClaim.toRat := by
     have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h9).mpr h13
     rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
@@ -1374,9 +1430,10 @@ theorem checkGemmHkFloor_complete (w : GemmHkFloorWitness)
     have h4 : ((4 : Int) : Rat) = (4 : Rat) := rfl
     rw [h4]
     grind
+  have hPre : checkGemmPreconditions w = true := (checkGemmPreconditions_iff w).mpr h14
   simp only [checkGemmHkFloor, Bool.and_eq_true, Bool.or_eq_true, ExactRat.leb_iff_toRat,
     ExactRat.ltb_iff_toRat, ExactRat.toRat_zero, ExactRat.toRat_ofInt, ExactRat.toRat_mul]
-  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, hSq⟩, h12⟩, hTimeMul⟩
+  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, hSq⟩, h12⟩, hTimeMul⟩, hPre⟩
 
 /-- **Physical Soundness Corollary (`gemmHkFloor_physical_sound`)**:
     Any schedule moving `qTrue ≥ 0` bytes obeying both compulsory and Loomis-Whitney
@@ -1388,7 +1445,7 @@ theorem gemmHkFloor_physical_sound (w : GemmHkFloorWitness)
            w.mMem.toRat * (qTrue * qTrue))
     (hTime : qTrue / w.bw.toRat ≤ tTrue) :
     w.tClaim.toRat ≤ tTrue := by
-  rcases checkGemmHkFloor_sound w h with ⟨hM, _, _, _, _, _, hqHkNN, _, hBw, _, hSq, hOr, hT⟩
+  rcases checkGemmHkFloor_sound w h with ⟨hM, _, _, _, _, _, hqHkNN, _, hBw, _, hSq, hOr, hT, _⟩
   have hQle : w.qClaim.toRat ≤ qTrue := by
     cases hOr with
     | inl hc => grind
@@ -1451,9 +1508,6 @@ def checkKTierAlignedFloor (w : KTierAlignedFloorWitness) : Bool :=
   ceilOk &&
   w.qAligned.eqb (kRat.mul w.lineBytes) &&
   (w.tClaim.mul w.bw).leb w.qAligned
-
-private theorem natCast_intCast_rat (n : Nat) : (((n : Int) : Rat)) = (n : Rat) :=
-  rfl
 
 theorem checkKTierAlignedFloor_sound (w : KTierAlignedFloorWitness)
     (h : checkKTierAlignedFloor w = true) : SpecKTierAlignedFloor w := by
@@ -1595,6 +1649,325 @@ theorem checkRevolveRematFloor_complete (w : RevolveRematFloorWitness)
   | inl h0 => exact Or.inl h0
   | inr hp => rcases hp with ⟨ha, hb, hc⟩; exact Or.inr ⟨⟨ha, hb⟩, hc⟩
 
+def ratPow (x : Rat) : Nat → Rat
+  | 0 => 1
+  | n + 1 => x * ratPow x n
+
+theorem ratPow_pos {x : Rat} (hx : 0 < x) : ∀ n : Nat, 0 < ratPow x n
+  | 0 => by simp [ratPow]; decide
+  | k + 1 => rat_mul_pos hx (ratPow_pos hx k)
+
+theorem ratPow_nonneg {x : Rat} (hx : 0 ≤ x) : ∀ n : Nat, 0 ≤ ratPow x n
+  | 0 => by simp [ratPow]; decide
+  | k + 1 => rat_mul_nonneg hx (ratPow_nonneg hx k)
+
+theorem ratPow_strict_mono {a b : Rat} (ha : 0 ≤ a) (hab : a < b) :
+    ∀ n : Nat, 1 ≤ n → ratPow a n < ratPow b n
+  | 0, h => by omega
+  | 1, _ => by simp only [ratPow, Rat.mul_one]; exact hab
+  | k + 2, _ => by
+    have hk := ratPow_strict_mono ha hab (k + 1) (by omega)
+    have hbPos : 0 < b := by grind
+    have h1 : a * ratPow a (k + 1) ≤ b * ratPow a (k + 1) :=
+      Rat.mul_le_mul_of_nonneg_right (by grind) (ratPow_nonneg ha (k + 1))
+    have h2 : b * ratPow a (k + 1) < b * ratPow b (k + 1) := by
+      rw [Rat.mul_comm b (ratPow a (k + 1)), Rat.mul_comm b (ratPow b (k + 1))]
+      exact rat_mul_lt_mul_right hk hbPos
+    change a * ratPow a (k + 1) < b * ratPow b (k + 1)
+    grind
+
+theorem ExactRat.toRat_pow (a : ExactRat) : ∀ n : Nat, (a.pow n).toRat = ratPow a.toRat n
+  | 0 => ExactRat.toRat_one
+  | n + 1 => by simp [ExactRat.pow, ratPow, ExactRat.toRat_mul, ExactRat.toRat_pow a n]
+
+/-! ### Kind 10: `hbl_contraction_floor` (General Rational-Exponent HBL Contraction Floor) -/
+
+def maxHblExp : Nat := 64
+def maxFftLog2 : Nat := 256
+
+structure HblContractionFloorWitness where
+  mMem : ExactRat
+  work : ExactRat
+  coeffNum : ExactRat
+  coeffDen : ExactRat
+  expQ : Nat
+  expM : Nat
+  expW : Nat
+  qComp : ExactRat
+  qHbl : ExactRat
+  qClaim : ExactRat
+  bw : ExactRat
+  tClaim : ExactRat
+  deriving Repr
+
+def SpecHblContractionFloor (w : HblContractionFloorWitness) : Prop :=
+  0 < w.mMem.toRat ∧
+  0 < w.coeffNum.toRat ∧
+  0 < w.coeffDen.toRat ∧
+  0 < w.bw.toRat ∧
+  1 ≤ w.expQ ∧ w.expQ ≤ maxHblExp ∧
+  1 ≤ w.expM ∧ w.expM ≤ maxHblExp ∧
+  1 ≤ w.expW ∧ w.expW ≤ maxHblExp ∧
+  0 ≤ w.work.toRat ∧
+  0 ≤ w.qComp.toRat ∧
+  0 ≤ w.qHbl.toRat ∧
+  0 ≤ w.qClaim.toRat ∧
+  0 ≤ w.tClaim.toRat ∧
+  w.coeffDen.toRat * ratPow w.mMem.toRat w.expM * ratPow w.qHbl.toRat w.expQ ≤
+    w.coeffNum.toRat * ratPow w.work.toRat w.expW ∧
+  (w.qClaim.toRat ≤ w.qComp.toRat ∨ w.qClaim.toRat ≤ w.qHbl.toRat) ∧
+  w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat
+
+def checkHblContractionFloor (w : HblContractionFloorWitness) : Bool :=
+  -- Guard exponents strictly BEFORE any `ExactRat.pow` to prevent unbounded big-int DoS.
+  if !(decide (1 ≤ w.expQ) && decide (w.expQ ≤ maxHblExp) &&
+       decide (1 ≤ w.expM) && decide (w.expM ≤ maxHblExp) &&
+       decide (1 ≤ w.expW) && decide (w.expW ≤ maxHblExp)) then
+    false
+  else
+    let lhs := (w.coeffDen.mul (w.mMem.pow w.expM)).mul (w.qHbl.pow w.expQ)
+    let rhs := w.coeffNum.mul (w.work.pow w.expW)
+    ExactRat.zero.ltb w.mMem &&
+    ExactRat.zero.ltb w.coeffNum &&
+    ExactRat.zero.ltb w.coeffDen &&
+    ExactRat.zero.ltb w.bw &&
+    ExactRat.zero.leb w.work &&
+    ExactRat.zero.leb w.qComp &&
+    ExactRat.zero.leb w.qHbl &&
+    ExactRat.zero.leb w.qClaim &&
+    ExactRat.zero.leb w.tClaim &&
+    lhs.leb rhs &&
+    (w.qClaim.leb w.qComp || w.qClaim.leb w.qHbl) &&
+    (w.tClaim.mul w.bw).leb w.qClaim
+
+theorem checkHblContractionFloor_sound (w : HblContractionFloorWitness)
+    (h : checkHblContractionFloor w = true) : SpecHblContractionFloor w := by
+  unfold checkHblContractionFloor at h
+  split at h
+  · contradiction
+  · rename_i hExpNot
+    have hExp : 1 ≤ w.expQ ∧ w.expQ ≤ maxHblExp ∧ 1 ≤ w.expM ∧ w.expM ≤ maxHblExp ∧
+        1 ≤ w.expW ∧ w.expW ≤ maxHblExp := by
+      simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not, not_or] at hExpNot
+      omega
+    simp only [Bool.and_eq_true, Bool.or_eq_true,
+      ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.toRat_zero, ExactRat.toRat_mul,
+      ExactRat.toRat_pow] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩, h14⟩, h15⟩
+    have hTime : w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat := by
+      have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h4).mp
+      rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
+      exact this h15
+    exact ⟨h1, h2, h3, h4, hExp.1, hExp.2.1, hExp.2.2.1, hExp.2.2.2.1, hExp.2.2.2.2.1,
+      hExp.2.2.2.2.2, h8, h9, h10, h11, h12, h13, h14, hTime⟩
+
+theorem checkHblContractionFloor_complete (w : HblContractionFloorWitness)
+    (h : SpecHblContractionFloor w) : checkHblContractionFloor w = true := by
+  rcases h with ⟨h1, h2, h3, h4, h5a, h5b, h6a, h6b, h7a, h7b, h8, h9, h10, h11, h12, h13, h14, h15⟩
+  have hTimeMul : w.tClaim.toRat * w.bw.toRat ≤ w.qClaim.toRat := by
+    have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h4).mpr h15
+    rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
+    exact this
+  unfold checkHblContractionFloor
+  have hGuard :
+      (!(decide (1 ≤ w.expQ) && decide (w.expQ ≤ maxHblExp) &&
+         decide (1 ≤ w.expM) && decide (w.expM ≤ maxHblExp) &&
+         decide (1 ≤ w.expW) && decide (w.expW ≤ maxHblExp))) = false := by
+    simp [h5a, h5b, h6a, h6b, h7a, h7b]
+  rw [hGuard]
+  simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.or_eq_true,
+    ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.toRat_zero, ExactRat.toRat_mul,
+    ExactRat.toRat_pow]
+  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h8⟩, h9⟩, h10⟩, h11⟩, h12⟩, h13⟩, h14⟩, hTimeMul⟩
+
+theorem hblContractionFloor_physical_sound (w : HblContractionFloorWitness)
+    (h : checkHblContractionFloor w = true) {qTrue tTrue : Rat}
+    (hQnn : 0 ≤ qTrue)
+    (hComp : w.qComp.toRat ≤ qTrue)
+    (hHbl : w.coeffNum.toRat * ratPow w.work.toRat w.expW ≤
+            w.coeffDen.toRat * ratPow w.mMem.toRat w.expM * ratPow qTrue w.expQ)
+    (hTime : qTrue / w.bw.toRat ≤ tTrue) :
+    w.tClaim.toRat ≤ tTrue := by
+  rcases checkHblContractionFloor_sound w h with
+    ⟨hM, _, hDen, hBw, hExpQ, _, _, _, _, _, _, _, hQHblNN, _, _, hPowLe, hClaim, hT⟩
+  have hQle : w.qClaim.toRat ≤ qTrue := by
+    cases hClaim with
+    | inl hC => grind
+    | inr hH =>
+      have hFactor : 0 < w.coeffDen.toRat * ratPow w.mMem.toRat w.expM :=
+        rat_mul_pos hDen (ratPow_pos hM w.expM)
+      have hChain :
+          (w.coeffDen.toRat * ratPow w.mMem.toRat w.expM) * ratPow w.qHbl.toRat w.expQ ≤
+          (w.coeffDen.toRat * ratPow w.mMem.toRat w.expM) * ratPow qTrue w.expQ := by grind
+      have hPow : ratPow w.qHbl.toRat w.expQ ≤ ratPow qTrue w.expQ := by
+        rw [Rat.mul_comm _ (ratPow w.qHbl.toRat w.expQ),
+            Rat.mul_comm _ (ratPow qTrue w.expQ)] at hChain
+        exact (rat_scale_le_iff _ _ hFactor).mp hChain
+      have hHblLe : w.qHbl.toRat ≤ qTrue := by
+        by_cases hle : w.qHbl.toRat ≤ qTrue
+        · exact hle
+        · have hlt := ratPow_strict_mono hQnn (show qTrue < w.qHbl.toRat by grind) w.expQ hExpQ
+          grind
+      grind
+  have hDivLe : w.qClaim.toRat / w.bw.toRat ≤ qTrue / w.bw.toRat := by
+    apply (rat_scale_le_iff _ _ hBw).mp
+    rw [rat_div_mul_cancel _ (by grind), rat_div_mul_cancel _ (by grind)]
+    exact hQle
+  grind
+
+/-! ### Kind 11: `fft_io_floor` (Hong–Kung FFT Butterfly Exact Integer-Bracket Floor) -/
+
+structure FftIoFloorWitness where
+  nSize : Nat
+  batch : Nat
+  elemBytes : ExactRat
+  mMem : ExactRat
+  log2NFloor : Nat
+  log2TwoMCeil : Nat
+  qComp : ExactRat
+  qFft : ExactRat
+  qClaim : ExactRat
+  bw : ExactRat
+  tClaim : ExactRat
+  isRealFft : Bool := false
+  deriving Repr
+
+private def fftEffectiveN (w : FftIoFloorWitness) : Nat :=
+  if w.isRealFft then w.nSize / 2 else w.nSize
+
+/-- Exact integer-scaled compulsory traffic upper bound:
+    - Complex FFT: `2 * qComp ≤ 4 * batch * nSize * elemBytes` (i.e. `qComp ≤ 2 * batch * nSize * eb`)
+    - Real/Hermitian FFT (rfft/irfft): `2 * qComp ≤ batch * (nSize + 2 * (nSize / 2 + 1)) * elemBytes`
+      (i.e. `qComp ≤ batch * (nSize * (eb/2) + (nSize/2 + 1) * eb)`, e.g. 520 B for N=64 FP32). -/
+private def fftCompScaleNum (w : FftIoFloorWitness) : Nat :=
+  if w.isRealFft then w.batch * (w.nSize + 2 * (w.nSize / 2 + 1))
+  else 4 * w.batch * w.nSize
+
+def SpecFftIoFloor (w : FftIoFloorWitness) : Prop :=
+  2 ≤ w.nSize ∧
+  1 ≤ w.batch ∧
+  w.log2NFloor ≤ maxFftLog2 ∧
+  1 ≤ w.log2TwoMCeil ∧ w.log2TwoMCeil ≤ maxFftLog2 ∧
+  0 < w.elemBytes.toRat ∧
+  0 < w.mMem.toRat ∧
+  0 < w.bw.toRat ∧
+  0 ≤ w.qComp.toRat ∧
+  0 ≤ w.qFft.toRat ∧
+  0 ≤ w.qClaim.toRat ∧
+  0 ≤ w.tClaim.toRat ∧
+  ((2 : Int) : Rat) * w.qComp.toRat ≤ ((fftCompScaleNum w : Nat) : Rat) * w.elemBytes.toRat ∧
+  Nat.pow 2 w.log2NFloor ≤ fftEffectiveN w ∧
+  ((2 : Int) : Rat) * w.mMem.toRat ≤ ((Nat.pow 2 w.log2TwoMCeil : Nat) : Rat) * w.elemBytes.toRat ∧
+  (w.qFft.toRat = 0 ∨
+    (1 ≤ w.log2NFloor ∧
+     ((2 * w.log2TwoMCeil : Nat) : Rat) * (w.qFft.toRat + w.mMem.toRat) ≤
+       ((w.log2NFloor * (w.batch * fftEffectiveN w) : Nat) : Rat) * w.elemBytes.toRat)) ∧
+  (w.qClaim.toRat ≤ w.qComp.toRat ∨ w.qClaim.toRat ≤ w.qFft.toRat) ∧
+  w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat
+
+def checkFftIoFloor (w : FftIoFloorWitness) : Bool :=
+  -- Guard shift exponents strictly BEFORE any `Nat.pow 2` to prevent unbounded big-int DoS.
+  if !(decide (w.log2NFloor ≤ maxFftLog2) &&
+       decide (1 ≤ w.log2TwoMCeil) && decide (w.log2TwoMCeil ≤ maxFftLog2)) then
+    false
+  else
+    let two := ExactRat.ofInt 2
+    let nEff := fftEffectiveN w
+    let compCap := ExactRat.ofInt ((fftCompScaleNum w : Nat) : Int)
+    let pow2M := ExactRat.ofInt ((Nat.pow 2 w.log2TwoMCeil : Nat) : Int)
+    let twoKm := ExactRat.ofInt ((2 * w.log2TwoMCeil : Nat) : Int)
+    let knBN := ExactRat.ofInt ((w.log2NFloor * (w.batch * nEff) : Nat) : Int)
+    let fftOk :=
+      w.qFft.eqb ExactRat.zero ||
+      (decide (1 ≤ w.log2NFloor) && (twoKm.mul (w.qFft.add w.mMem)).leb (knBN.mul w.elemBytes))
+    decide (2 ≤ w.nSize) &&
+    decide (1 ≤ w.batch) &&
+    ExactRat.zero.ltb w.elemBytes &&
+    ExactRat.zero.ltb w.mMem &&
+    ExactRat.zero.ltb w.bw &&
+    ExactRat.zero.leb w.qComp &&
+    ExactRat.zero.leb w.qFft &&
+    ExactRat.zero.leb w.qClaim &&
+    ExactRat.zero.leb w.tClaim &&
+    (two.mul w.qComp).leb (compCap.mul w.elemBytes) &&
+    decide (Nat.pow 2 w.log2NFloor ≤ nEff) &&
+    (two.mul w.mMem).leb (pow2M.mul w.elemBytes) &&
+    fftOk &&
+    (w.qClaim.leb w.qComp || w.qClaim.leb w.qFft) &&
+    (w.tClaim.mul w.bw).leb w.qClaim
+
+theorem checkFftIoFloor_sound (w : FftIoFloorWitness)
+    (h : checkFftIoFloor w = true) : SpecFftIoFloor w := by
+  unfold checkFftIoFloor at h
+  split at h
+  · contradiction
+  · rename_i hLogNot
+    have hLog : w.log2NFloor ≤ maxFftLog2 ∧ 1 ≤ w.log2TwoMCeil ∧ w.log2TwoMCeil ≤ maxFftLog2 := by
+      simp only [Bool.not_eq_true', Bool.and_eq_false_iff, decide_eq_false_iff_not, not_or] at hLogNot
+      omega
+    simp only [Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+      ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.eqb_iff_toRat, ExactRat.toRat_zero,
+      ExactRat.toRat_ofInt, ExactRat.toRat_mul, ExactRat.toRat_add, natCast_intCast_rat] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, hCompCap⟩, h12⟩, h13⟩, h14⟩, h15⟩, h16⟩
+    have hTime : w.tClaim.toRat ≤ w.qClaim.toRat / w.bw.toRat := by
+      have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h7).mp
+      rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
+      exact this h16
+    exact ⟨h1, h2, hLog.1, hLog.2.1, hLog.2.2, h5, h6, h7, h8, h9, h10, h11, hCompCap, h12, h13, h14, h15, hTime⟩
+
+theorem checkFftIoFloor_complete (w : FftIoFloorWitness)
+    (h : SpecFftIoFloor w) : checkFftIoFloor w = true := by
+  rcases h with ⟨h1, h2, h3b, h4a, h4b, h5, h6, h7, h8, h9, h10, h11, hCompCap, h12, h13, h14, h15, h16⟩
+  have hTimeMul : w.tClaim.toRat * w.bw.toRat ≤ w.qClaim.toRat := by
+    have := (rat_scale_le_iff w.tClaim.toRat (w.qClaim.toRat / w.bw.toRat) h7).mpr h16
+    rw [rat_div_mul_cancel w.qClaim.toRat (by grind)] at this
+    exact this
+  unfold checkFftIoFloor
+  have hGuard :
+      (!(decide (w.log2NFloor ≤ maxFftLog2) &&
+         decide (1 ≤ w.log2TwoMCeil) && decide (w.log2TwoMCeil ≤ maxFftLog2))) = false := by
+    simp [h3b, h4a, h4b]
+  rw [hGuard]
+  simp only [Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq,
+    ExactRat.leb_iff_toRat, ExactRat.ltb_iff_toRat, ExactRat.eqb_iff_toRat, ExactRat.toRat_zero,
+    ExactRat.toRat_ofInt, ExactRat.toRat_mul, ExactRat.toRat_add, natCast_intCast_rat]
+  exact ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h5⟩, h6⟩, h7⟩, h8⟩, h9⟩, h10⟩, h11⟩, hCompCap⟩, h12⟩, h13⟩, h14⟩, h15⟩, hTimeMul⟩
+
+theorem fftIoFloor_physical_sound (w : FftIoFloorWitness)
+    (h : checkFftIoFloor w = true) {qTrue tTrue : Rat}
+    (hQnn : 0 ≤ qTrue)
+    (hComp : w.qComp.toRat ≤ qTrue)
+    (hBfly : ((w.log2NFloor * (w.batch * fftEffectiveN w) : Nat) : Rat) * w.elemBytes.toRat ≤
+             ((2 * w.log2TwoMCeil : Nat) : Rat) * (qTrue + w.mMem.toRat))
+    (hTime : qTrue / w.bw.toRat ≤ tTrue) :
+    w.tClaim.toRat ≤ tTrue := by
+  rcases checkFftIoFloor_sound w h with
+    ⟨_, _, _, hKm, _, _, _, hBw, _, _, _, _, _, _, _, hFft, hClaim, hT⟩
+  have hQle : w.qClaim.toRat ≤ qTrue := by
+    cases hClaim with
+    | inl hC => grind
+    | inr hF =>
+      cases hFft with
+      | inl h0 => grind
+      | inr hIneqPair =>
+        have hIneq := hIneqPair.2
+        have h2KmPos : (0 : Rat) < ((2 * w.log2TwoMCeil : Nat) : Rat) := by
+          rw [← natCast_intCast_rat]
+          exact (rat_ofInt_lt 0 ((2 * w.log2TwoMCeil : Nat) : Int)).mpr (by omega)
+        have hChain :
+            ((2 * w.log2TwoMCeil : Nat) : Rat) * (w.qFft.toRat + w.mMem.toRat) ≤
+            ((2 * w.log2TwoMCeil : Nat) : Rat) * (qTrue + w.mMem.toRat) := by grind
+        rw [Rat.mul_comm _ (w.qFft.toRat + w.mMem.toRat),
+            Rat.mul_comm _ (qTrue + w.mMem.toRat)] at hChain
+        have hSumLe : w.qFft.toRat + w.mMem.toRat ≤ qTrue + w.mMem.toRat :=
+          (rat_scale_le_iff _ _ h2KmPos).mp hChain
+        grind
+  have hDivLe : w.qClaim.toRat / w.bw.toRat ≤ qTrue / w.bw.toRat := by
+    apply (rat_scale_le_iff _ _ hBw).mp
+    rw [rat_div_mul_cancel _ (by grind), rat_div_mul_cancel _ (by grind)]
+    exact hQle
+  grind
+
 /-! ## Section 10: Unified Certificate Sum Type & Master Soundness Theorem -/
 
 inductive CertificateWitness where
@@ -1607,69 +1980,81 @@ inductive CertificateWitness where
   | gemmHkFloor (w : GemmHkFloorWitness)
   | ktierAlignedFloor (w : KTierAlignedFloorWitness)
   | revolveRematFloor (w : RevolveRematFloorWitness)
+  | hblContractionFloor (w : HblContractionFloorWitness)
+  | fftIoFloor (w : FftIoFloorWitness)
   deriving Repr
 
 def CertificateWitness.kindName : CertificateWitness → String
-  | .boundLadder _       => "bound_ladder"
-  | .farkasWall _        => "farkas_wall"
-  | .paretoSeparation _  => "pareto_separation"
-  | .queuingStability _  => "queuing_stability"
-  | .errorBudget _       => "error_budget"
-  | .scheduleGap _       => "schedule_gap"
-  | .gemmHkFloor _       => "gemm_hk_floor"
-  | .ktierAlignedFloor _ => "ktier_aligned_floor"
-  | .revolveRematFloor _ => "revolve_remat_floor"
+  | .boundLadder _         => "bound_ladder"
+  | .farkasWall _          => "farkas_wall"
+  | .paretoSeparation _    => "pareto_separation"
+  | .queuingStability _    => "queuing_stability"
+  | .errorBudget _         => "error_budget"
+  | .scheduleGap _         => "schedule_gap"
+  | .gemmHkFloor _         => "gemm_hk_floor"
+  | .ktierAlignedFloor _   => "ktier_aligned_floor"
+  | .revolveRematFloor _   => "revolve_remat_floor"
+  | .hblContractionFloor _ => "hbl_contraction_floor"
+  | .fftIoFloor _          => "fft_io_floor"
 
 def SpecCertificate : CertificateWitness → Prop
-  | .boundLadder w       => SpecBoundLadder w
-  | .farkasWall w        => SpecFarkasWall w
-  | .paretoSeparation w  => SpecParetoSeparation w
-  | .queuingStability w  => SpecQueuingStability w
-  | .errorBudget w       => SpecErrorBudget w
-  | .scheduleGap w       => SpecScheduleGap w
-  | .gemmHkFloor w       => SpecGemmHkFloor w
-  | .ktierAlignedFloor w => SpecKTierAlignedFloor w
-  | .revolveRematFloor w => SpecRevolveRematFloor w
+  | .boundLadder w         => SpecBoundLadder w
+  | .farkasWall w          => SpecFarkasWall w
+  | .paretoSeparation w    => SpecParetoSeparation w
+  | .queuingStability w    => SpecQueuingStability w
+  | .errorBudget w         => SpecErrorBudget w
+  | .scheduleGap w         => SpecScheduleGap w
+  | .gemmHkFloor w         => SpecGemmHkFloor w
+  | .ktierAlignedFloor w   => SpecKTierAlignedFloor w
+  | .revolveRematFloor w   => SpecRevolveRematFloor w
+  | .hblContractionFloor w => SpecHblContractionFloor w
+  | .fftIoFloor w          => SpecFftIoFloor w
 
 def checkCertificate : CertificateWitness → Bool
-  | .boundLadder w       => checkBoundLadder w
-  | .farkasWall w        => checkFarkasWall w
-  | .paretoSeparation w  => checkParetoSeparation w
-  | .queuingStability w  => checkQueuingStability w
-  | .errorBudget w       => checkErrorBudget w
-  | .scheduleGap w       => checkScheduleGap w
-  | .gemmHkFloor w       => checkGemmHkFloor w
-  | .ktierAlignedFloor w => checkKTierAlignedFloor w
-  | .revolveRematFloor w => checkRevolveRematFloor w
+  | .boundLadder w         => checkBoundLadder w
+  | .farkasWall w          => checkFarkasWall w
+  | .paretoSeparation w    => checkParetoSeparation w
+  | .queuingStability w    => checkQueuingStability w
+  | .errorBudget w         => checkErrorBudget w
+  | .scheduleGap w         => checkScheduleGap w
+  | .gemmHkFloor w         => checkGemmHkFloor w
+  | .ktierAlignedFloor w   => checkKTierAlignedFloor w
+  | .revolveRematFloor w   => checkRevolveRematFloor w
+  | .hblContractionFloor w => checkHblContractionFloor w
+  | .fftIoFloor w          => checkFftIoFloor w
 
 /-- **Master Certificate Checker Soundness Theorem**:
     for EVERY certificate kind, `checkCertificate c = true` implies `SpecCertificate c`. -/
 theorem checkCertificate_sound (c : CertificateWitness)
     (h : checkCertificate c = true) : SpecCertificate c := by
   cases c with
-  | boundLadder w       => exact checkBoundLadder_sound w h
-  | farkasWall w        => exact checkFarkasWall_sound w h
-  | paretoSeparation w  => exact checkParetoSeparation_sound w h
-  | queuingStability w  => exact checkQueuingStability_sound w h
-  | errorBudget w       => exact checkErrorBudget_sound w h
-  | scheduleGap w       => exact checkScheduleGap_sound w h
-  | gemmHkFloor w       => exact checkGemmHkFloor_sound w h
-  | ktierAlignedFloor w => exact checkKTierAlignedFloor_sound w h
-  | revolveRematFloor w => exact checkRevolveRematFloor_sound w h
+  | boundLadder w         => exact checkBoundLadder_sound w h
+  | farkasWall w          => exact checkFarkasWall_sound w h
+  | paretoSeparation w    => exact checkParetoSeparation_sound w h
+  | queuingStability w    => exact checkQueuingStability_sound w h
+  | errorBudget w         => exact checkErrorBudget_sound w h
+  | scheduleGap w         => exact checkScheduleGap_sound w h
+  | gemmHkFloor w         => exact checkGemmHkFloor_sound w h
+  | ktierAlignedFloor w   => exact checkKTierAlignedFloor_sound w h
+  | revolveRematFloor w   => exact checkRevolveRematFloor_sound w h
+  | hblContractionFloor w => exact checkHblContractionFloor_sound w h
+  | fftIoFloor w          => exact checkFftIoFloor_sound w h
 
 /-- Master Certificate Checker Completeness Theorem. -/
 theorem checkCertificate_complete (c : CertificateWitness)
     (h : SpecCertificate c) : checkCertificate c = true := by
   cases c with
-  | boundLadder w       => exact checkBoundLadder_complete w h
-  | farkasWall w        => exact checkFarkasWall_complete w h
-  | paretoSeparation w  => exact checkParetoSeparation_complete w h
-  | queuingStability w  => exact checkQueuingStability_complete w h
-  | errorBudget w       => exact checkErrorBudget_complete w h
-  | scheduleGap w       => exact checkScheduleGap_complete w h
-  | gemmHkFloor w       => exact checkGemmHkFloor_complete w h
-  | ktierAlignedFloor w => exact checkKTierAlignedFloor_complete w h
-  | revolveRematFloor w => exact checkRevolveRematFloor_complete w h
+  | boundLadder w         => exact checkBoundLadder_complete w h
+  | farkasWall w          => exact checkFarkasWall_complete w h
+  | paretoSeparation w    => exact checkParetoSeparation_complete w h
+  | queuingStability w    => exact checkQueuingStability_complete w h
+  | errorBudget w         => exact checkErrorBudget_complete w h
+  | scheduleGap w         => exact checkScheduleGap_complete w h
+  | gemmHkFloor w         => exact checkGemmHkFloor_complete w h
+  | ktierAlignedFloor w   => exact checkKTierAlignedFloor_complete w h
+  | revolveRematFloor w   => exact checkRevolveRematFloor_complete w h
+  | hblContractionFloor w => exact checkHblContractionFloor_complete w h
+  | fftIoFloor w          => exact checkFftIoFloor_complete w h
 
 /-! ## Section 11: Canonical Line-Based Witness Parser & Executable Verifier -/
 
@@ -1879,15 +2264,32 @@ private def parseScheduleGapLines (lines : List (List String)) :
   let relGapFrac := lookupField kvs "REL_GAP_FRAC"
   return { ub, lb, maxGapFrac, absGap, relGapFrac }
 
+private def parseBoolFlag (s : String) (label : String) : Except String Bool :=
+  match s with
+  | "0" => Except.ok false
+  | "1" => Except.ok true
+  | _ => throw s!"invalid boolean flag '{s}' for {label} (expected 0 or 1)"
+
 private def parseGemmHkFloorLines (lines : List (List String)) :
     Except String GemmHkFloorWitness := do
   let mut kvs : List (String × ExactRat) := []
+  let mut nats : List (String × Nat) := []
+  let mut flags : List (String × Bool) := []
   for toks in lines do
     match toks with
     | [k, n, d] =>
       if k ∈ ["M_MEM", "WORK", "B_A", "B_B", "B_C", "Q_COMP", "Q_HK", "Q_CLAIM", "BW", "T_CLAIM"] then
         let q ← parseExactRatTokens n d k
         kvs ← insertUnique kvs k q
+      else
+        throw s!"unknown gemm_hk_floor key: {k}"
+    | [k, v] =>
+      if k ∈ ["DIM_M", "DIM_N", "DIM_K", "BATCH"] then
+        let n ← parseNatToken v k
+        nats ← insertUnique nats k n
+      else if k ∈ ["A_SHARED_BATCH", "B_SHARED_BATCH", "OUTPUT_MATERIALIZED", "ALIASED_AB", "COLD_START"] then
+        let b ← parseBoolFlag v k
+        flags ← insertUnique flags k b
       else
         throw s!"unknown gemm_hk_floor key: {k}"
     | _ => throw s!"malformed gemm_hk_floor line: {toks}"
@@ -1901,7 +2303,18 @@ private def parseGemmHkFloorLines (lines : List (List String)) :
   let qClaim ← requireField kvs "Q_CLAIM"
   let bw ← requireField kvs "BW"
   let tClaim ← requireField kvs "T_CLAIM"
-  return { mMem, work, bA, bB, bC, qComp, qHk, qClaim, bw, tClaim }
+  return {
+    mMem, work, bA, bB, bC, qComp, qHk, qClaim, bw, tClaim
+    dimM := lookupField nats "DIM_M"
+    dimN := lookupField nats "DIM_N"
+    dimK := lookupField nats "DIM_K"
+    batch := lookupField nats "BATCH"
+    aSharedBatch := (lookupField flags "A_SHARED_BATCH").getD false
+    bSharedBatch := (lookupField flags "B_SHARED_BATCH").getD false
+    outputMaterialized := (lookupField flags "OUTPUT_MATERIALIZED").getD true
+    aliasedAb := (lookupField flags "ALIASED_AB").getD false
+    coldStart := (lookupField flags "COLD_START").getD true
+  }
 
 private def parseKTierAlignedFloorLines (lines : List (List String)) :
     Except String KTierAlignedFloorWitness := do
@@ -1957,22 +2370,102 @@ private def parseRevolveRematFloorLines (lines : List (List String)) :
   let tClaim ← requireField rats "T_CLAIM"
   return { layers, slots, repCount, rClaim, tFwdUnit, tClaim }
 
+private def parseHblContractionFloorLines (lines : List (List String)) :
+    Except String HblContractionFloorWitness := do
+  let mut rats : List (String × ExactRat) := []
+  let mut nats : List (String × Nat) := []
+  for toks in lines do
+    match toks with
+    | [k, n, d] =>
+      if k ∈ ["M_MEM", "WORK", "COEFF_NUM", "COEFF_DEN", "Q_COMP", "Q_HBL", "Q_CLAIM", "BW", "T_CLAIM"] then
+        if n.length > 160 || d.length > 160 then
+          throw s!"hbl_contraction_floor rational token exceeds 160-digit DoS bound for {k}"
+        let q ← parseExactRatTokens n d k
+        rats ← insertUnique rats k q
+      else
+        throw s!"unknown hbl_contraction_floor key: {k}"
+    | [k, v] =>
+      if k ∈ ["EXP_Q", "EXP_M", "EXP_W"] then
+        if v.length > 16 then
+          throw s!"hbl_contraction_floor exponent token exceeds digit bound for {k}"
+        let n ← parseNatToken v k
+        nats ← insertUnique nats k n
+      else
+        throw s!"unknown hbl_contraction_floor key: {k}"
+    | _ => throw s!"malformed hbl_contraction_floor line: {toks}"
+  let mMem ← requireField rats "M_MEM"
+  let work ← requireField rats "WORK"
+  let coeffNum ← requireField rats "COEFF_NUM"
+  let coeffDen ← requireField rats "COEFF_DEN"
+  let expQ ← requireField nats "EXP_Q"
+  let expM ← requireField nats "EXP_M"
+  let expW ← requireField nats "EXP_W"
+  let qComp ← requireField rats "Q_COMP"
+  let qHbl ← requireField rats "Q_HBL"
+  let qClaim ← requireField rats "Q_CLAIM"
+  let bw ← requireField rats "BW"
+  let tClaim ← requireField rats "T_CLAIM"
+  return { mMem, work, coeffNum, coeffDen, expQ, expM, expW, qComp, qHbl, qClaim, bw, tClaim }
+
+private def parseFftIoFloorLines (lines : List (List String)) :
+    Except String FftIoFloorWitness := do
+  let mut rats : List (String × ExactRat) := []
+  let mut nats : List (String × Nat) := []
+  let mut flags : List (String × Bool) := []
+  for toks in lines do
+    match toks with
+    | [k, n, d] =>
+      if k ∈ ["ELEM_BYTES", "M_MEM", "Q_COMP", "Q_FFT", "Q_CLAIM", "BW", "T_CLAIM"] then
+        if n.length > 160 || d.length > 160 then
+          throw s!"fft_io_floor rational token exceeds 160-digit DoS bound for {k}"
+        let q ← parseExactRatTokens n d k
+        rats ← insertUnique rats k q
+      else
+        throw s!"unknown fft_io_floor key: {k}"
+    | [k, v] =>
+      if k ∈ ["N_SIZE", "BATCH", "LOG2_N_FLOOR", "LOG2_2M_CEIL"] then
+        if v.length > 80 then
+          throw s!"fft_io_floor integer token exceeds digit bound for {k}"
+        let n ← parseNatToken v k
+        nats ← insertUnique nats k n
+      else if k == "IS_REAL_FFT" then
+        let b ← parseBoolFlag v k
+        flags ← insertUnique flags k b
+      else
+        throw s!"unknown fft_io_floor key: {k}"
+    | _ => throw s!"malformed fft_io_floor line: {toks}"
+  let nSize ← requireField nats "N_SIZE"
+  let batch ← requireField nats "BATCH"
+  let elemBytes ← requireField rats "ELEM_BYTES"
+  let mMem ← requireField rats "M_MEM"
+  let log2NFloor ← requireField nats "LOG2_N_FLOOR"
+  let log2TwoMCeil ← requireField nats "LOG2_2M_CEIL"
+  let qComp ← requireField rats "Q_COMP"
+  let qFft ← requireField rats "Q_FFT"
+  let qClaim ← requireField rats "Q_CLAIM"
+  let bw ← requireField rats "BW"
+  let tClaim ← requireField rats "T_CLAIM"
+  let isRealFft := (lookupField flags "IS_REAL_FFT").getD false
+  return { nSize, batch, elemBytes, mMem, log2NFloor, log2TwoMCeil, qComp, qFft, qClaim, bw, tClaim, isRealFft }
+
 /-- Parse a canonical line-based certificate witness file into a typed `CertificateWitness`. -/
 def parseCertificateText (text : String) : Except String CertificateWitness := do
   match parseNonEmptyLines text with
   | [] => throw "empty certificate file"
   | ["KIND", kind] :: rest =>
     match kind with
-    | "bound_ladder"        => return .boundLadder (← parseBoundLadderLines rest)
-    | "farkas_wall"         => return .farkasWall (← parseFarkasWallLines rest)
-    | "pareto_separation"   => return .paretoSeparation (← parseParetoLines rest)
-    | "queuing_stability"   => return .queuingStability (← parseQueuingLines rest)
-    | "error_budget"        => return .errorBudget (← parseErrorBudgetLines rest)
-    | "schedule_gap"        => return .scheduleGap (← parseScheduleGapLines rest)
-    | "gemm_hk_floor"       => return .gemmHkFloor (← parseGemmHkFloorLines rest)
-    | "ktier_aligned_floor" => return .ktierAlignedFloor (← parseKTierAlignedFloorLines rest)
-    | "revolve_remat_floor" => return .revolveRematFloor (← parseRevolveRematFloorLines rest)
-    | other                 => throw s!"unknown certificate kind: {other}"
+    | "bound_ladder"          => return .boundLadder (← parseBoundLadderLines rest)
+    | "farkas_wall"           => return .farkasWall (← parseFarkasWallLines rest)
+    | "pareto_separation"     => return .paretoSeparation (← parseParetoLines rest)
+    | "queuing_stability"     => return .queuingStability (← parseQueuingLines rest)
+    | "error_budget"          => return .errorBudget (← parseErrorBudgetLines rest)
+    | "schedule_gap"          => return .scheduleGap (← parseScheduleGapLines rest)
+    | "gemm_hk_floor"         => return .gemmHkFloor (← parseGemmHkFloorLines rest)
+    | "ktier_aligned_floor"   => return .ktierAlignedFloor (← parseKTierAlignedFloorLines rest)
+    | "revolve_remat_floor"   => return .revolveRematFloor (← parseRevolveRematFloorLines rest)
+    | "hbl_contraction_floor" => return .hblContractionFloor (← parseHblContractionFloorLines rest)
+    | "fft_io_floor"          => return .fftIoFloor (← parseFftIoFloorLines rest)
+    | other                   => throw s!"unknown certificate kind: {other}"
   | first :: _ =>
     throw s!"first directive must be 'KIND <kind>', got: {first}"
 

@@ -45,6 +45,8 @@ struct Traits {
     bool observes_identity{false};
     bool observes_layout{false};
     bool contiguous_output{false};
+    // Spatial dimensionality for ConvNd / BatchNormNd (1, 2, 3), or 0 when unspecified/non-spatial.
+    std::size_t spatial_dims{0};
 };
 
 enum class Action { Substitute, Zero, Reuse, Reassociate, Pack, Fold };
