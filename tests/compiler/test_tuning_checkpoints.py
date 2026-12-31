@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import pickle
 import runpy
 from pathlib import Path
 
@@ -94,6 +95,76 @@ def test_retirement_removes_all_decisions_until_remeasurement(
     winner = pl.OperatorOptSession.load(path).export_winner(tmp_path / "new.py")
     assert winner["entry_point"] == fresh["config"]["entry_point"]
     assert Path(winner["path"]).read_text() == fresh["code"]
+
+
+def test_cached_decisions_cannot_overrule_the_native_ledger(tmp_path: Path):
+    path = tmp_path / "session.json"
+    session = _study(path)
+    a, b = session.next_batch(2)
+    session.observe(
+        [
+            {
+                "trial_key": a["trial_key"],
+                "measured_us": 4,
+                "parity_passed": True,
+                "instance_us": {"short": 4},
+            },
+            {
+                "trial_key": b["trial_key"],
+                "measured_us": 1,
+                "parity_passed": False,
+                "instance_us": {"short": 1},
+            },
+        ]
+    )
+    correct = session.status()
+    dispatch = session.export_dispatch_table()
+    assert dispatch["routes"]["short"]["candidate_id"] == a["candidate_id"]
+    saved = json.loads(path.read_text())
+    # Edit only denormalized projections, not the trials.
+    saved.update(
+        round=0,
+        stop_status="REISSUE_REQUIRED",
+        best_candidate_id=b["candidate_id"],
+        best_measured_us=1,
+        calibration={"ratios": [999]},
+        measurement_domain={"kind": "unearned"},
+    )
+    saved["trials"][1]["promoted"] = True
+    saved["candidates"][a["candidate_id"]]["status"] = "pending"
+    saved["candidates"][a["candidate_id"]]["measured_us"] = 0.01
+    saved["pareto_frontier"]["per_instance"]["short"] = {
+        "candidate_id": b["candidate_id"],
+        "best_us": 1,
+    }
+    path.write_text(json.dumps(saved))
+    before = path.read_bytes()
+    loaded = pl.OperatorOptSession.load(path)
+    assert loaded.status() == correct
+    assert not loaded.state["trials"][1]["promoted"]
+    assert loaded.export_dispatch_table() == dispatch
+    assert loaded.next_batch(2, explore_neighbors=False) == []
+    assert path.read_bytes() == before
+    loaded.state["best_candidate_id"] = b["candidate_id"]
+    restored = pickle.loads(pickle.dumps(loaded))
+    assert restored.status() == correct
+    winner = loaded.export_winner(tmp_path / "best.py")
+    assert winner["candidate_id"] == a["candidate_id"] and winner["measured_us"] == 4
+
+
+def test_changed_measured_implementation_cannot_be_exported(tmp_path: Path):
+    path = tmp_path / "session.json"
+    session = _study(path)
+    trial = session.next_batch(1)[0]
+    session.record_trial(trial["candidate_id"], 2, parity_passed=True)
+    session.state["candidates"][trial["candidate_id"]]["code"] = "# not measured"
+    out = tmp_path / "best.py"
+    with pytest.raises(ValueError, match="stale"):
+        session.export_winner(out)
+    assert not out.exists()
+    path.write_text(json.dumps(session.state))
+    with pytest.raises(ValueError, match="stale"):
+        pl.OperatorOptSession.load(path)
 
 
 @pytest.mark.parametrize("field", ["worker_protocol", "evidence_version"])

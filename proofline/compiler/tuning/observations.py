@@ -10,7 +10,11 @@ from proofline._native import tuning
 from proofline._revision import json_digest as _digest
 from proofline._utils import strict_bool, strict_float
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
-from proofline.compiler.tuning.execution import program_binding, read_execution
+from proofline.compiler.tuning.execution import (
+    bind_measurement_domain,
+    program_binding,
+    read_execution,
+)
 from proofline.compiler.tuning.features import _extract_physical_features
 from proofline.compiler.tuning.semantic import identity
 
@@ -323,6 +327,8 @@ class Snapshot(_Catalog):
 
     def __init__(self, state: dict[str, Any]) -> None:
         super().__init__(state)
+        if any(cid != c["candidate_id"] for cid, c in state["candidates"].items()):
+            raise ValueError("Candidate identity does not match its catalog slot")
         self.recorded: dict[str, dict[str, Any]] = {
             t["candidate_id"]: t for t in state["trials"]
         }
@@ -332,11 +338,11 @@ class Snapshot(_Catalog):
         ]
         observations: list[tuning.Observation] = [
             tuning.Observation(
-                _key(row) if "trial_key" in row else self.keys[row["candidate_id"]],
-                float(row["measured_us"]),
-                row["parity_passed"],
-                bool(row.get("ptx_blocked", False)),
-                row.get("evidence_id", ""),
+                _key(row),
+                strict_float(row["measured_us"], "measured_us", exclusive_min=0.0),
+                strict_bool(row["parity_passed"], "parity_passed"),
+                strict_bool(row["ptx_blocked"], "ptx_blocked"),
+                row["evidence_id"],
                 sorted(
                     (str(k), float(v))
                     for k, v in (row.get("instance_us") or {}).items()
@@ -354,9 +360,48 @@ class Snapshot(_Catalog):
             state["patience"],
             MultiFactorCalibrator()._options(),
             candidates,
-            observations,
+            [],
             float(state.get("max_rel_noise", 0.10)),
         )
+        self.decisions = self.session.observe(observations)
+
+    def project(self) -> None:
+        """One authoritative projection for a new batch and a restored ledger."""
+        progress: tuning.Progress = self.session.progress
+        self._state.update(
+            round=progress.round,
+            rounds_without_improvement=progress.stagnant,
+            best_candidate_id=progress.winner,
+            best_measured_us=progress.best_us,
+            best_efficiency=progress.efficiency,
+            stop_status=progress.stop.name,
+            calibration=calibration_report(self.session.calibration()),
+            pareto_frontier=frontier_report(
+                self.session.frontier(), self.session.merge_pairs()
+            ),
+        )
+
+    def restore(self) -> None:
+        """Discard cached winners, routes, prices and candidate measurement fields."""
+        state = self._state
+        state.pop("measurement_domain", None)
+        for trial, receipt in zip(state["trials"], self.decisions, strict=True):
+            if receipt.replayed or trial["round"] != receipt.round:
+                raise ValueError("Invalid trial order or duplicate history row")
+            bind_measurement_domain(state, trial.get("execution"))
+            trial.update(promoted=receipt.promoted, noisy_skip=receipt.noisy_skip)
+        for cid, candidate in state["candidates"].items():
+            trial = self.recorded.get(cid)
+            candidate["status"] = "measured" if trial else "pending"
+            for name in (
+                "measured_us", "parity_passed", "noisy_skip",
+                "instance_us", "heldout_us", "ref_median_us",
+            ):
+                if trial and name in trial:
+                    candidate[name] = trial[name]
+                else:
+                    candidate.pop(name, None)
+        self.project()
 
 
 def frontier_report(

@@ -614,7 +614,10 @@ file untouched. Historical times cannot set a winner, calibration or
 routes, and the old harness cannot be exported. Request a new batch to
 replan from the saved problem and issue fresh keys and a new worker.
 The previous checkpoint remains under `state["quarantine"]` for audit.
-Remeasure; do not transplant an old result onto a new key. A newer,
+Remeasure; do not transplant an old result onto a new key. On reload the
+native ledger reconstructs promotion, stop status, calibration and routes
+from the trial sequence rather than trusting the cached winner or frontier.
+A changed implementation no longer matches its saved trial. A newer,
 unknown protocol requires a reader that understands it.
 
 New sessions pin the resolved `parity_contract` in the proposal and the

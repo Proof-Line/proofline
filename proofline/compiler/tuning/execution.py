@@ -162,8 +162,12 @@ def read_execution(row: Mapping[str, Any], expected: Record | None) -> Record | 
     return deepcopy(report)
 
 
-def measurement_domain(execution: Record | None) -> Record:
+def bind_measurement_domain(state: Record, execution: Record | None) -> None:
     """Only pool reports for the same worker environment, inputs and window."""
-    if execution is None:
-        return {"kind": "reported"}
-    return {"kind": execution["kind"], "context": execution["context"]}
+    domain = (
+        {"kind": "reported"}
+        if execution is None
+        else {"kind": execution["kind"], "context": execution["context"]}
+    )
+    if domain != state.setdefault("measurement_domain", domain):
+        raise ValueError("Cannot mix measurement domains in one session")

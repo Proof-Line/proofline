@@ -12,11 +12,12 @@ from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import tuning
+from proofline._revision import json_digest
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
 from proofline.compiler.tuning.checkpoints import install_plan, open_checkpoint, reissue
-from proofline.compiler.tuning.execution import measurement_domain
+from proofline.compiler.tuning.execution import bind_measurement_domain
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
@@ -30,8 +31,6 @@ from proofline.compiler.tuning.observations import (
     Measurement,
     Pending,
     Snapshot,
-    calibration_report,
-    frontier_report,
     key_fields,
 )
 from proofline.compiler.tuning.portfolio import _portfolio
@@ -106,7 +105,18 @@ class OperatorOptSession:
 
     def __init__(self, state_path: str | Path, state: dict[str, Any]) -> None:
         self.state_path = Path(state_path)
-        self.state = state
+        self.state = open_checkpoint(state)
+        self._retired = self.state is not state
+        self._projected: str | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        saved = self.state["quarantine"] if self._retired else self.state
+        return {"state_path": self.state_path, "state": saved}
+
+    def __setstate__(self, saved: dict[str, Any]) -> None:
+        # A pickle has no more authority than the equivalent JSON checkpoint.
+        self.__init__(saved["state_path"], saved["state"])
+        self._refresh()
 
     @classmethod
     def create(
@@ -193,11 +203,21 @@ class OperatorOptSession:
             # old defaults for planning without changing that worker's identity.
             data.setdefault("trial_spec", data["spec"])
             data["spec"] = resolved
-        session = cls(p, open_checkpoint(data))
-        if "semantic_ir" in data or "semantic_revision" in data:
-            with _trial_environment(session._checkpoint()) as query:
-                validate_replay(session.state, query.target)
+        session = cls(p, data)
+        session._refresh()
         return session
+
+    def _refresh(self) -> None:
+        """Rebuild decisions on load or after a caller edits the public state."""
+        if self._projected is not None and self._projected == json_digest(self.state):
+            return
+        with _trial_environment(self._checkpoint()) as query:
+            validate_replay(self.state, query.target)
+            if self._retired:
+                self.state = open_checkpoint(self.state["quarantine"])
+            else:
+                Snapshot(self.state).restore()
+        self._projected = json_digest(self.state)
 
     def _commit(self, state: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -211,9 +231,10 @@ class OperatorOptSession:
         finally:
             tmp.unlink(missing_ok=True)
         self.state = state
+        self._retired = False
 
     def _require_active(self) -> None:
-        if self.state["stop_status"] == "REISSUE_REQUIRED":
+        if self._retired:
             raise ValueError("Historical observations quarantined; request a new batch first")
 
     def worker_source(self) -> str:
@@ -259,9 +280,9 @@ class OperatorOptSession:
             batch_size = effective_settings("autoopt")["batch_size"]
         size: int = _strict_int(batch_size, "batch_size", min_val=1, max_val=16)
         _strict_bool(explore_neighbors, "explore_neighbors")
+        self._refresh()
         state: dict[str, Any] = self._checkpoint()
-        restarting = state["stop_status"] == "REISSUE_REQUIRED"
-        if restarting:
+        if self._retired:
             with _trial_environment(state) as query:
                 reissue(state, query)
         added: list[dict[str, Any]] = []
@@ -302,7 +323,7 @@ class OperatorOptSession:
                         added.extend(nbrs)
         if added:
             batch = pending.rank(size, preview)
-        if restarting or added or state.keys() != self.state.keys():
+        if self._retired or added or state.keys() != self.state.keys():
             self._commit(state)
         revision: str = state["constraint_ir"]["revision"]
         picked: list[dict[str, Any]] = [
@@ -350,6 +371,7 @@ class OperatorOptSession:
         ref_median_us: float | None = None,
     ) -> dict[str, Any]:
         """Record a reported result. Like observe(), require an explicit parity decision."""
+        self._refresh()
         self._require_active()
         cid: str = str(candidate_id).strip()
         if cid not in self.state["candidates"]:
@@ -403,6 +425,7 @@ class OperatorOptSession:
             or not observations
         ):
             raise ValueError("observations must be a nonempty array")
+        self._refresh()
         self._require_active()
         state: dict[str, Any] = self._checkpoint()
         with _trial_environment(state) as query:
@@ -430,9 +453,7 @@ class OperatorOptSession:
                 for row in observations
             ]
             for row in rows:
-                domain = measurement_domain(row.execution)
-                if domain != state.setdefault("measurement_domain", domain):
-                    raise ValueError("Cannot mix measurement domains in one session")
+                bind_measurement_domain(state, row.execution)
             return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(
@@ -513,20 +534,9 @@ class OperatorOptSession:
                         decision,
                         mutations[sample.key.candidate_id].report,
                     )
-            progress: tuning.Progress = snapshot.session.progress
-            state.update(
-                round=progress.round,
-                rounds_without_improvement=progress.stagnant,
-                best_candidate_id=progress.winner,
-                best_measured_us=progress.best_us,
-                best_efficiency=progress.efficiency,
-                stop_status=progress.stop.name,
-                calibration=calibration_report(snapshot.session.calibration()),
-                pareto_frontier=frontier_report(
-                    snapshot.session.frontier(), snapshot.session.merge_pairs()
-                ),
-            )
+            snapshot.project()
             self._commit(state)
+            self._projected = json_digest(state)
         return {
             "kind": "operator_autoopt_batch_result",
             **identity(state),
@@ -659,6 +669,7 @@ class OperatorOptSession:
         }
 
     def status(self) -> dict[str, Any]:
+        self._refresh()
         best_id: str | None = self.state.get("best_candidate_id")
         best_cand: dict[str, Any] | None = self.state["candidates"].get(best_id) if best_id else None
         external: list[str] = [
@@ -733,6 +744,7 @@ class OperatorOptSession:
         self, *, min_specialization_gain: float = 0.02
     ) -> dict[str, Any]:
         """Export per-instance Pareto routes, specializing only when gain clears noise & margin."""
+        self._refresh()
         frontier: Mapping[str, Any] = self.state.get("pareto_frontier") or {}
         per_inst: Mapping[str, Any] = frontier.get("per_instance") or {}
         cands: Mapping[str, Any] = self.state.get("candidates") or {}
@@ -812,6 +824,7 @@ class OperatorOptSession:
         }
 
     def export_winner(self, out_path: str | Path) -> dict[str, Any]:
+        self._refresh()
         best_id: str | None = self.state.get("best_candidate_id")
         if not best_id:
             raise ValueError("No parity-verified winning candidate has been promoted yet")
