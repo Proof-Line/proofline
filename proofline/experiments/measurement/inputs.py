@@ -34,6 +34,8 @@ from proofline.experiments.measurement.inspection import (
 )
 from proofline.experiments.measurement.operands import (
     _ordinary_dispatch,
+    bind_root,
+    copy_backing,
     require_snapshot_source,
     require_snapshot_tensor,
 )
@@ -79,6 +81,9 @@ def _reapply_lazy_view_flags(v: torch.Tensor, src: torch.Tensor) -> torch.Tensor
             out = out.neg()
     if is_param:
         return nn.Parameter(out, requires_grad=req_g)
+    if src._base is None and out._base is not None:
+        # A detached conjugate or negative owner still has no visible base.
+        return out.detach().requires_grad_(req_g)
     return out
 
 
@@ -133,52 +138,24 @@ def _clone_tensor_preserve_storage(
                 f"sharing one underlying storage; casting to {dt_use} cannot preserve both value conversion and byte aliasing."
             )
 
-    def _get_cloned_storage_carrier(src_t: torch.Tensor, tgt_dt: torch.dtype) -> torch.Tensor:
-        r_st = src_t.untyped_storage()
-        if tgt_dt == src_t.dtype:
-            skey = ("raw", st_k, str(dev))
-            c_u8 = storage_memo.get(skey)
-            if c_u8 is None:
-                raw_u8 = torch.empty(0, dtype=torch.uint8, device=src_t.device).set_(
-                    r_st, 0, (r_st.nbytes(),), (1,)
-                )
-                c_u8 = raw_u8.detach().to(device=dev).clone()
-                storage_memo[skey] = c_u8
-            return c_u8
-        ckey = ("cast", st_k, src_t.dtype, tgt_dt, str(dev))
-        c_base = storage_memo.get(ckey)
-        if c_base is None:
-            elem_b = max(1, src_t.element_size())
-            n_st_elems = r_st.nbytes() // elem_b
-            base_1d = torch.empty(0, dtype=src_t.dtype, device=src_t.device).set_(r_st, 0, (n_st_elems,), (1,))
-            c_base = base_1d.detach().to(device=dev, dtype=tgt_dt).clone()
-            storage_memo[ckey] = c_base
-        return c_base
-
-    if t._base is not None:
-        orig_base = t._base
-        b_id = id(orig_base)
-        base_c = base_clone_memo.get(b_id) if base_clone_memo is not None else None
-        if base_c is None:
-            base_dt = dt_use if (orig_base.dtype == t.dtype) else orig_base.dtype
-            carrier_b = _get_cloned_storage_carrier(orig_base, base_dt)
-            b_raw = torch.empty(0, dtype=base_dt, device=dev).set_(
-                carrier_b.untyped_storage(), orig_base.storage_offset(), orig_base.size(), orig_base.stride()
-            )
-            base_c = _reapply_lazy_view_flags(b_raw, orig_base)
-            if base_clone_memo is not None:
-                base_clone_memo[b_id] = base_c
-        v = _derive_view_from_base(base_c, dt_use, tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
-        return _reapply_lazy_view_flags(v, t)
-
-    carrier = _get_cloned_storage_carrier(t, dt_use)
-    v = torch.empty(0, dtype=dt_use, device=dev).set_(
-        carrier.untyped_storage(), t.storage_offset(), t.size(), t.stride()
-    )
-    out = _reapply_lazy_view_flags(v, t)
-    if base_clone_memo is not None:
-        base_clone_memo[id(t)] = out
-    return out
+    owner = t if t._base is None else t._base
+    root = base_clone_memo.get(id(owner)) if base_clone_memo is not None else None
+    if root is None:
+        dtype = dt_use if owner.dtype == t.dtype else owner.dtype
+        key = (
+            ("raw", st_k, str(dev))
+            if dtype == owner.dtype
+            else ("cast", st_k, owner.dtype, dtype, str(dev))
+        )
+        if key not in storage_memo:
+            storage_memo[key] = copy_backing(owner, dev, dtype)
+        root = _reapply_lazy_view_flags(bind_root(storage_memo[key], owner, dtype), owner)
+        if base_clone_memo is not None:
+            base_clone_memo[id(owner)] = root
+    if owner is t:
+        return root
+    view = _derive_view_from_base(root, dt_use, tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
+    return _reapply_lazy_view_flags(view, t)
 
 
 def _verify_input_clone_disjoint(orig: Any, clone: Any) -> bool:

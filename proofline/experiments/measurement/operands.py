@@ -95,35 +95,81 @@ def _owner(tensor):
     return root
 
 
-def _copy_owner(root):
-    storage = root.untyped_storage()
-    if storage.resizable():
-        copy = root.clone()
-    elif root.device.type == "cpu":
-        # frombuffer owners have a non-resizable backing. Keep the exact
-        # byte displacement within a cache line, including at offset zero.
-        buffer = bytearray(storage.nbytes() + 64)
-        raw = torch.frombuffer(buffer, dtype=torch.uint8)
-        offset = (storage.data_ptr() - raw.data_ptr()) % 64
-        raw.narrow(0, offset, storage.nbytes()).copy_(root.view(-1).view(torch.uint8))
-        copy = torch.frombuffer(
-            buffer, dtype=root.dtype, count=root.numel(), offset=offset
-        )
-        copy = copy.view(root.shape).detach()
+def external_buffer(size, address):
+    """Reserve one external CPU span at its original cache-line offset."""
+    if not size:
+        raise _UnsupportedSample("Cannot snapshot an empty external allocation")
+    buffer = bytearray(size + 64)
+    start = torch.frombuffer(buffer, dtype=torch.uint8).data_ptr()
+    return buffer, (address - start) % 64
+
+
+def _external_copy(data, address):
+    raw = data.view(torch.uint8)
+    buffer, offset = external_buffer(raw.numel(), address)
+    torch.frombuffer(buffer, dtype=torch.uint8, count=raw.numel(), offset=offset).copy_(
+        raw
+    )
+    # Create the actual storage only after copying. It starts at version
+    # zero and exposes neither the prefix nor the slack in the bytearray.
+    return torch.frombuffer(buffer, dtype=data.dtype, count=data.numel(), offset=offset)
+
+
+def copy_backing(source, device, dtype):
+    """Copy a whole allocation once, including bytes outside visible views."""
+    storage = source.untyped_storage()
+    cast = source.dtype != dtype
+    width = source.element_size() if cast else 1
+    if storage.nbytes() % width:
+        raise _UnsupportedSample("Cannot cast an allocation with a partial element")
+    raw = torch.empty(
+        0, dtype=source.dtype if cast else torch.uint8, device=source.device
+    ).set_(storage, 0, (storage.nbytes() // width,), (1,))
+    if source.device.type == device.type == "cpu" and not storage.resizable():
+        data = raw.to(dtype=dtype) if cast else raw
+        return _external_copy(data, storage.data_ptr())
+    return raw.to(device=device, dtype=dtype if cast else raw.dtype, copy=True)
+
+
+def bind_root(carrier, source, dtype):
+    """Rebuild an owner with its own version counter, not a view of a visible base."""
+    storage = carrier.untyped_storage()
+    layout = source.shape, source.stride(), source.storage_offset()
+    version = source._version
+    if version == 0:
+        # set_ would bump the version even for a pristine input.
+        width = torch.empty(0, device=carrier.device, dtype=dtype).element_size()
+        size = storage.nbytes() // width * width
+        flat = carrier.view(torch.uint8)[:size].view(dtype)
+        root = flat.as_strided(*layout).detach()
     else:
-        raise _UnsupportedSample("Unsupported device allocation")
-    if copy._version == 0 and root._version == 1:
-        torch.autograd.graph.increment_version(copy)
-    if (
-        copy._version != root._version
-        or copy.stride() != root.stride()
-        or copy.is_pinned() != root.is_pinned()
-        or copy.data_ptr() % 64 != root.data_ptr() % 64
-    ):
-        raise _UnsupportedSample(
-            "The sampled allocation does not match the operand ABI"
+        root = torch.empty(0, device=carrier.device, dtype=dtype).set_(
+            storage, source.storage_offset(), source.shape, source.stride()
         )
-    return copy
+        # Public increment_version is linear. Bound snapshot work instead
+        # of resetting an arbitrarily old operand to a fictitious version.
+        if version > 65536:
+            raise _UnsupportedSample("Tensor version exceeds the snapshot budget")
+        if version > 1:
+            torch.autograd.graph.increment_version([root] * (version - 1))
+    if root._version != version:
+        raise _UnsupportedSample("Cannot reconstruct snapshot version")
+    if root.device == source.device:
+        original = source.untyped_storage()
+        if (
+            storage.resizable() != original.resizable()
+            or root.is_pinned() != source.is_pinned()
+            or storage.data_ptr() % 64 != original.data_ptr() % 64
+        ):
+            raise _UnsupportedSample(
+                "The sampled allocation does not match the operand ABI"
+            )
+    return root
+
+
+def _copy_owner(root):
+    carrier = copy_backing(root, root.device, root.dtype)
+    return bind_root(carrier, root, root.dtype)
 
 
 def _ordinary_dispatch():

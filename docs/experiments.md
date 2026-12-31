@@ -28,6 +28,17 @@ and storage carrying Python attributes are outside this contract. The
 host can still sample plain leaf parameters and lazy conjugate views.
 A refusal is not evidence of a numerical mismatch.
 
+For materialized host inputs, a snapshot reconstructs the owner once,
+then derives its views. A private CPU copy of a `torch.frombuffer` input
+keeps the non-resizable backing and the address modulo 64. Thus an
+unaligned vector load cannot become an aligned load just because a
+sample was copied. Absolute addresses are not preserved. The host
+reproduces version counters up to 65,536 using public increments;
+it rejects larger counters rather than resetting them. The standalone
+worker keeps its narrower [sample contract](forge.md). An explicit
+device or dtype conversion measures the converted workload, not the
+original allocation on the source device.
+
 For a live selector, pass `--constraints` or `--gpu` to also model a target.
 Python callers can use `target=machine` on either live API. The prediction
 uses a semantic capture; plain callables with no inspectable module retain

@@ -20,6 +20,76 @@ def _check(api, ref, cand, x, *, target=None):
     return pl.locate_operator_error(ref, cand, x, **options)["passed"]
 
 
+class _InspectAllocation(nn.Module):
+    def forward(self, x):
+        return (
+            x + (x.data_ptr() % 16 != 0) + x.untyped_storage().resizable() + x._version
+        )
+
+
+class _Add(nn.Module):
+    def __init__(self, delta):
+        super().__init__()
+        self.delta = delta
+
+    def forward(self, x):
+        return x + self.delta
+
+
+@pytest.mark.parametrize("api", ["paired", "locator"])
+@pytest.mark.parametrize("offset", [0, 4])
+@pytest.mark.parametrize("writes", [0, 3])
+def test_a_real_external_allocation_does_not_turn_into_a_fresh_torch_owner(
+    api, offset, writes
+):
+    x = torch.frombuffer(bytearray(32 + offset), dtype=torch.float32, offset=offset)
+    for _ in range(writes):
+        x.add_(1)
+    assert x.data_ptr() % 16 == offset
+    expected = writes + int(offset != 0)
+    assert torch.equal(_InspectAllocation()(x), _Add(expected)(x))
+    assert _check(api, _InspectAllocation(), _Add(expected), x)
+    assert not _check(api, _InspectAllocation(), _Add(expected + 1), x)
+    assert not x.untyped_storage().resizable()
+    assert x._version == writes and x.eq(writes).all()
+
+
+def test_storage_copy_preserves_full_non_dense_owner_and_hidden_views():
+    from proofline.experiments.measurement.inputs import _clone_graph
+
+    raw = torch.frombuffer(bytearray(68), dtype=torch.float32, offset=4)
+    raw.copy_(torch.arange(16.0))
+    owner = raw.as_strided((2, 4), (1, 3), 2).detach()
+    view = owner[:, 1::2]
+    left, right, root = _clone_graph((view, view, owner))
+    assert left is right and left._base is root and root._base is None
+    assert left.stride() == (1, 6) and left.storage_offset() == 5
+    assert root.stride() == (1, 3) and root.storage_offset() == 2
+    assert root.data_ptr() % 64 == owner.data_ptr() % 64
+    assert torch.equal(root.as_strided((16,), (1,), 0), raw)
+    assert not root.untyped_storage().resizable()
+    left.add_(1)
+    assert left._version == root._version == 2 and raw._version == 1
+    assert torch.equal(raw, torch.arange(16.0))
+
+
+@pytest.mark.parametrize("numpy_first", [True, False])
+def test_numpy_and_tensor_outputs_share_the_original_displacement(numpy_first):
+    import numpy as np
+
+    from proofline.experiments.error_locator import _to_cpu_detached_tree
+
+    data = np.arange(1, 9, dtype=np.float32)
+    x = torch.from_numpy(data)
+    pair = (data, x) if numpy_first else (x, data)
+    outputs = _to_cpu_detached_tree(pair)
+    array, tensor = outputs if numpy_first else outputs[::-1]
+    assert tensor.data_ptr() % 64 == x.data_ptr() % 64
+    assert not tensor.untyped_storage().resizable()
+    tensor[0] = 32
+    assert array[0] == 32 and data[0] == 1
+
+
 class _Unreachable(nn.Module):
     def forward(self, x):
         raise AssertionError("an unsupported sample reached the model")
