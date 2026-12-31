@@ -29,7 +29,9 @@ bind_region(py::module_& m) {
         std::string,
         std::optional<std::vector<Id>>,
         std::string,
-        std::vector<Id>
+        std::vector<Id>,
+        std::optional<std::vector<Id>>,
+        std::optional<Id>
     >;
     py::class_<Operation>(m, "Operation")
         .def_readonly("id", &Operation::id)
@@ -46,6 +48,8 @@ bind_region(py::module_& m) {
         .def_readonly("storage", &Operation::storage)
         .def_readonly("version", &Operation::version)
         .def_readonly("shape", &Operation::shape)
+        .def_readonly("strides", &Operation::strides)
+        .def_readonly("storage_offset", &Operation::storage_offset)
         .def_readonly("dtype", &Operation::dtype)
         .def_readonly("origin", &Operation::origin);
     py::class_<Region>(m, "Region")
@@ -57,8 +61,13 @@ bind_region(py::module_& m) {
                 // one bound C++ object per instruction only to copy it back.
                 std::vector<Instruction> instructions;
                 instructions.reserve(rows.size());
-                for (const py::handle row : rows)
+                for (const py::handle item : rows) {
+                    py::sequence row = py::reinterpret_borrow<py::sequence>(item);
+                    // The previous wire record ended after the write targets.
+                    if (row.size() == 10)
+                        row = py::tuple(row) + py::make_tuple(py::none(), py::none());
                     instructions.push_back(std::make_from_tuple<Instruction>(py::cast<Row>(row)));
+                }
                 py::gil_scoped_release release;
                 return Region(std::move(instructions), std::move(outputs), std::move(assumptions));
             }),

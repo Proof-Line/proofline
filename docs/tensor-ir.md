@@ -115,7 +115,11 @@ together before releasing the operands.
   Each SSA instruction has a result, including aggregates. A repeated
   operand remains repeated. `fences` order execution separately from
   tensor operands. Region-local storage IDs, versions and input versions
-  track writes through aliases.
+  track writes through aliases. `Operation.write_storages` identifies the
+  alias sets that advance, even for updates returning a fresh result. A
+  write-only destination is a dependency, not a read. `strides` and
+  `storage_offset` are in elements; an unknown layout stays unknown. Two
+  views of the same storage can have different shapes, strides and offsets.
 - [Native rewrite planning](../cpp/src/transformation/tensor_ir.cpp) uses
   the existing Region and rewrite contracts. It materializes live
   instructions, redirects uses of duplicate values and rebuilds winning

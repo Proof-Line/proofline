@@ -26,11 +26,25 @@ def test_operands_are_occurrences_and_shapes_survive_without_execution() -> None
     assert cat.inputs == [add.id, x.id, add.id] and cat.parents == [add.id, x.id]
     assert add.users == [cat.id, result.id] and add.uses == 4
     assert cat.shape == [3, 15] and cat.dtype == "float32"
+    assert cat.strides == [15, 1] and cat.storage_offset is None
     assert result.inputs == region.outputs == [add.id, cat.id, add.id]
     assert add.observable and cat.observable
     assert [op.name for op in region.operations] == [
         node.name for node in gm.graph.nodes
     ]
+
+
+def test_observed_views_keep_layout_separate_from_storage_identity() -> None:
+    graph = fx.Graph()
+    left, right = graph.placeholder("left"), graph.placeholder("right")
+    source = torch.arange(30).view(5, 6)
+    left.meta["val"] = source[:, 1:4]
+    right.meta["val"] = source.t()
+    graph.output((left, right))
+    a, b, _ = capture_fx(fx.GraphModule(nn.Module(), graph)).operations
+    assert a.storage == b.storage
+    assert (a.shape, a.strides, a.storage_offset) == ([5, 3], [6, 1], 1)
+    assert (b.shape, b.strides, b.storage_offset) == ([6, 5], [1, 6], 0)
 
 
 class _Mutation(nn.Module):

@@ -105,5 +105,23 @@ def test_symbolic_shapes_do_not_concretize_during_capture() -> None:
             raise AssertionError("an unknown extent must remain symbolic")
 
     value: OpNode = _op(73)
-    value.attrs["out_shape"] = (Unknown(), 4096)
-    assert capture_nodes([value]).at(value.id).shape is None
+    value.attrs.update(out_shape=(Unknown(), 4096), out_strides=(Unknown(), 1))
+    op = capture_nodes([value]).at(value.id)
+    assert op.shape is op.strides is op.storage_offset is None
+
+
+def test_layout_coverage_and_the_previous_instruction_wire_format() -> None:
+    row = Instruction(7, "view", (), shape=(3, 4), strides=(6, 1), storage_offset=3)
+    old = Region([tuple(row[:10])], [7]).at(7)
+    assert old.shape == [3, 4] and old.strides is old.storage_offset is None
+    for malformed in (row._replace(strides=(1,)), row._replace(storage_offset=-1)):
+        with pytest.raises(ValueError):
+            Region([malformed], [7])
+
+    value = _op(7)
+    value.attrs.update(out_shape=row.shape, out_strides=row.strides, out_storage_offset=3)
+    single = capture_nodes([value]).at(7)
+    assert (single.strides, single.storage_offset) == ([6, 1], 3)
+    value.attrs["layout_outputs_total"] = 2
+    multi = capture_nodes([value]).at(7)
+    assert multi.strides is multi.storage_offset is None

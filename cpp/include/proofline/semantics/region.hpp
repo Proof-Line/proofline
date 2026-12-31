@@ -32,6 +32,9 @@ struct Instruction {
     // Additional destinations for a multi-buffer mutation. No tuple
     // result should be treated as an alias of its first element.
     std::vector<Id> writes;
+    // In elements. Missing layout is not equivalent to dense or zero-offset.
+    std::optional<std::vector<std::int64_t>> strides;
+    std::optional<std::int64_t> storage_offset;
 };
 
 struct Operation {
@@ -55,6 +58,8 @@ struct Operation {
     // Storage roots advanced by this operation, once per alias set. A state
     // update may have several destinations and return a fresh value.
     std::vector<Id> write_storages;
+    std::optional<std::vector<std::int64_t>> strides;
+    std::optional<std::int64_t> storage_offset;
 };
 
 // An immutable, host-independent snapshot. Operation order is the supplied

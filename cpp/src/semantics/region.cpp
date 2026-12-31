@@ -56,6 +56,12 @@ Region::Region(
         op.origin = std::move(instruction.origin);
         op.shape = std::move(instruction.shape);
         op.dtype = std::move(instruction.dtype);
+        op.strides = std::move(instruction.strides);
+        op.storage_offset = instruction.storage_offset;
+        if (op.strides && op.shape && op.strides->size() != op.shape->size())
+            throw std::invalid_argument("stride rank differs from shape for " + op.name);
+        if (op.storage_offset && *op.storage_offset < 0)
+            throw std::invalid_argument("negative storage offset for " + op.name);
         op.parents.reserve(op.inputs.size());
         op.input_versions.reserve(op.inputs.size());
         const auto reference = [&](Id input) {

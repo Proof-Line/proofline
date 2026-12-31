@@ -300,6 +300,22 @@ def _state(gm: fx.GraphModule, node: fx.Node) -> Any:
     return node.meta.get("val")
 
 
+def _layout(metadata: Any) -> tuple[tuple[int, ...] | None, int | None]:
+    # ShapeProp stores strides but not an offset. Never borrow an offset
+    # from a different observation or materialize symbolic sizes.
+    offset = None
+    if type(metadata) in (torch.Tensor, nn.Parameter):
+        if metadata.layout != torch.strided:
+            return None, None
+        strides = metadata.stride()
+        offset = metadata.storage_offset()
+    else:
+        strides = getattr(metadata, "stride", None)
+    if not isinstance(strides, (tuple, list)) or any(type(s) is not int for s in strides):
+        return None, None
+    return tuple(strides), offset if type(offset) is int else None
+
+
 def capture_fx(gm: fx.GraphModule) -> Region:
     """Snapshot an FX graph without running it or retaining Python objects.
 
@@ -359,6 +375,7 @@ def capture_fx(gm: fx.GraphModule) -> Region:
             else getattr(node.target, "__qualname__", node.name)
         )
         origin: str = node.stack_trace or f"{node.op}:{target}"
+        strides, storage_offset = _layout(metadata)
         instructions.append(
             Instruction(
                 index,
@@ -371,6 +388,8 @@ def capture_fx(gm: fx.GraphModule) -> Region:
                 shape,
                 dtype,
                 destinations,
+                strides,
+                storage_offset,
             )
         )
     return Region(instructions, outputs)
