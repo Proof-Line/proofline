@@ -130,7 +130,8 @@ def diagnostic_failure(report: Mapping[str, Any]) -> str | None:
     for witness in witnesses:
         violation = _reading(witness.get("max_norm_violation", 0))
         if (
-            witness.get("passed") is not True or benchmark_blocked(witness)
+            witness.get("kind") in ("structural_mismatch", "shape_mismatch", "dtype_mismatch")
+            or witness.get("passed") is not True or benchmark_blocked(witness)
             or violation is None or not 0 <= violation <= 1
         ):
             return "UNKNOWN"

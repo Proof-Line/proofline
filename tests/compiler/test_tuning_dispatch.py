@@ -304,6 +304,7 @@ def test_worker_claims_do_not_override_negative_or_mismatched_evidence(tmp_path:
     {"summary": {"candidate_stateful_across_calls": True}},
     {"summary": {"shared_nonfinite_detected": True}},
     {"output_leaf_witnesses": [{"passed": True}, {"passed": False}]},
+    {"worst_output_witness": {"passed": True, "kind": "structural_mismatch"}},
     {"same_dtype_worst_output_witness": {"passed": False}},
 ])
 def test_diagnostic_checks_cannot_be_hidden_by_a_positive_header(tmp_path: Path, contradiction) -> None:
@@ -409,6 +410,46 @@ def test_passing_diagnostic_must_agree_with_displayed_tensor_values(tmp_path: Pa
     assert session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=report)["promoted"]
 
 
+@pytest.mark.parametrize(("kind", "ref", "wrong"), [
+    ("int_tensor", 0, 1), ("bool_tensor", False, True), ("bool_scalar", True, False),
+    ("int_scalar", "9007199254740993", "9007199254740994"),
+    ("scalar", 1.0, 3.0), ("complex_scalar", 0.0, {"real": 0.0, "imag": 1.0}),
+    ("decimal_scalar", "0.10000000000000001", "0.1"), ("ndarray", 2, 3),
+])
+def test_diagnostic_output_values_are_checked_across_kinds(tmp_path: Path, kind, ref, wrong) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    witness = {"kind": kind, "passed": True, "ref_value": ref, "cand_value": wrong}
+    report = {"passed": True, "tolerances": {"rtol": 0, "atol": 0}, "output_leaf_witnesses": [witness]}
+    row = {"trial_key": key, "measured_us": 1.0, "parity_passed": True, "error_report": report}
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="witness"):
+        session.observe([row])
+    assert before == path.read_bytes() and not session.state["calibration"]["ratios"]
+    assert session.export_dispatch_table()["fallback"] is None
+    witness["cand_value"] = ref
+    assert session.observe([row])["receipts"][0]["promoted"]
+    assert OperatorOptSession.load(path).status()["best_candidate_id"] == key["candidate_id"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"max_rel_diff": 1.0}, {"worst_abs_diff": 0.1}, {"max_norm_violation": 0.01},
+])
+def test_diagnostic_display_cannot_exceed_its_own_metrics(tmp_path: Path, bad) -> None:
+    session = _create(tmp_path / "session.json")
+    key = session.next_batch(1)[0]["trial_key"]
+    witness = {
+        "kind": "tensor", "passed": True, "ref_value": 200.0, "cand_value": 201.0,
+        "max_abs_diff": 1.0, "max_norm_violation": 0.5, "max_rel_diff": 0.005, "worst_abs_diff": 1.0,
+    }
+    report = {"passed": True, "tolerances": {"rtol": 0.01, "atol": 0}, "worst_output_witness": {**witness, **bad}}
+    with pytest.raises(ValueError):
+        session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=report)
+    report["worst_output_witness"] = witness
+    assert session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=report)["promoted"]
+
+
 def test_error_report_cannot_relax_pinned_tolerances(tmp_path: Path) -> None:
     import torch
 
@@ -480,7 +521,7 @@ def test_error_report_cannot_relax_pinned_tolerances(tmp_path: Path) -> None:
         restored.export_winner(tmp_path / "blocked.py")
 
 
-@pytest.mark.parametrize("version", [2, 3])
+@pytest.mark.parametrize("version", [2, 3, 4])
 def test_previous_ledger_without_diagnostic_provenance_is_quarantined(tmp_path: Path, version: int) -> None:
     path = tmp_path / "session.json"
     session = _create(path)

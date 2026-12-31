@@ -669,7 +669,9 @@ The ledger distinguishes `worker_assertion`, `worker_checks` and `paired_report`
 Earlier ledgers did not preserve enough information to recheck every
 attachment: version 2 lacked diagnostic tolerances and version 3 could
 still mask failing elements or input writes behind a positive verdict.
-Resuming a pre-v4 session archives its prior observations
+Version 4 did not check all scalar and integer output witnesses and
+kept only the diagnostic digest and tolerances. Resuming a pre-v5
+session archives its prior observations
 as `unverified_trials` and requeues the candidates. The old winner, calibration
 and dispatch decisions are not carried forward. Re-export the worker and
 remeasure. Loading a current ledger replays the native decisions; proposal
@@ -709,7 +711,10 @@ Parity failures from diagnostics override an optimistic worker flag.
 Forge and AutoOpt check the reported precision comparisons, output witnesses,
 determinism and all supplied root-cause labels. Nonzero failure counts,
 nonfinite outputs and inconsistent aliases override a pass flag. AutoOpt
-also rechecks displayed tensor values against diagnostic tolerances.
+also checks displayed tensor and scalar values against their own
+diagnostic tolerances and error summaries. Boolean values must match
+exactly. Unsupported or abbreviated numeric encodings cannot verify a
+result; rerun with finite, unabridged witnesses.
 A general `benchmark_pair` comparison may establish equivalent input
 mutations, but two writers are not a pure operator measurement.
 A failed diagnosis can guide a correctness repair but never

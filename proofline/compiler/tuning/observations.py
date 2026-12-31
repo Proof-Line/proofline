@@ -118,37 +118,60 @@ def _check_errors(row: Mapping[str, Any], rtol: float, atol: float) -> None:
                 raise ValueError("max_norm_violation conflicts with max_rel_diff")
 
 
-def _check_tensor_witness(source: Mapping[str, Any], rtol: float, atol: float) -> None:
-    """Recheck a displayed tensor element, not a pair of unrelated global maxima."""
+def _check_output_witness(source: Mapping[str, Any], rtol: float, atol: float) -> None:
+    """Check the displayed element, never pair maxima from different elements."""
+    import re
     from fractions import Fraction
 
     from proofline.experiments.errors.scalars import _exact_fraction_tol_check_complex
 
+    # The locator has no denominator floor. At zero reference a nonzero
+    # absolute error can legitimately have a null relative diagnostic.
+    if source.get("max_rel_diff") is not None:
+        relative = strict_float(source["max_rel_diff"], "max_rel_diff", min_val=0.0)
+        if not atol and relative > rtol and not math.isclose(relative, rtol, rel_tol=1e-15):
+            raise ValueError("error_report witness exceeds the relative-only tolerance")
     ref, cand = source.get("ref_value"), source.get("cand_value")
-    if source.get("kind") != "tensor" or (ref is None and cand is None):
-        return  # empty tensor or summary without an element
+    if ref is None and cand is None:
+        return  # empty tensor, matching boolean tensor or summary
 
     def number(value: Any) -> Fraction:
-        # The locator encodes wide tensor integers as decimal strings.
-        if isinstance(value, str) and len(value) <= 21 and value.removeprefix("-").isdecimal():
-            return Fraction(int(value))
-        if isinstance(value, (float, int)) and math.isfinite(value):
+        # Wide integers and decimal scalars use strings. Bound the exponent
+        # before constructing a rational; reject abbreviated/nonfinite values.
+        if isinstance(value, str) and len(value) <= 4300 and re.fullmatch(
+            r"[+-]?[0-9]+(?:/[1-9][0-9]*|(?:\.[0-9]*)?(?:[eE][+-]?[0-9]{1,4})?)", value,
+        ):
             return Fraction(value)
-        raise ValueError("Invalid tensor value in error_report witness")
+        if type(value) is int or (type(value) is float and math.isfinite(value)):
+            return Fraction(value)
+        raise ValueError("Invalid value in error_report witness")
 
     def parts(value: Any) -> tuple[Fraction, Fraction]:
         if isinstance(value, Mapping):
             return number(value.get("real")), number(value.get("imag"))
         return number(value), Fraction(0)
 
-    failed, absolute, _, _ = _exact_fraction_tol_check_complex(
-        *parts(ref), *parts(cand), Fraction(atol), Fraction(rtol),
-    )
+    if source.get("kind") in ("bool_scalar", "bool_tensor") or isinstance(ref, bool) or isinstance(cand, bool):
+        if not isinstance(ref, bool) or ref is not cand:
+            raise ValueError("Boolean error_report witness must match exactly")
+        failed, absolute, relative, norm = False, 0.0, 0.0, 0.0
+    else:
+        failed, absolute, relative, norm = _exact_fraction_tol_check_complex(
+            *parts(ref), *parts(cand), Fraction(atol), Fraction(rtol),
+        )
     if failed:
         raise ValueError("error_report witness exceeds its declared tolerances")
-    maximum = strict_float(source.get("max_abs_diff", absolute), "max_abs_diff", min_val=0.0)
-    if absolute > maximum and not math.isclose(absolute, maximum, rel_tol=1e-15):
-        raise ValueError("error_report witness exceeds max_abs_diff")
+    for key, value in (
+        ("max_abs_diff", absolute), ("max_rel_diff", relative),
+        ("max_norm_violation", norm), ("worst_abs_diff", absolute),
+    ):
+        if key not in source or (key == "max_rel_diff" and source[key] is None):
+            continue
+        limit = strict_float(source[key], key, min_val=0.0)
+        if value <= limit and key != "worst_abs_diff":
+            continue
+        if not math.isclose(value, limit, rel_tol=1e-15):
+            raise ValueError(f"error_report witness conflicts with {key}")
 
 
 def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, float] | None:
@@ -173,7 +196,8 @@ def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, f
         declared.append(summary["fp32_promotion_tolerances"])
     declared.extend(source for source in sources if any(k in source for k in fields))
     if not declared:
-        if any("max_abs_diff" in s or "max_norm_violation" in s for s in sources):
+        numeric = {"max_abs_diff", "max_rel_diff", "max_norm_violation", "ref_value", "cand_value"}
+        if any(numeric.intersection(s) for s in sources):
             raise ValueError("Missing error_report tolerances")
         return None  # legacy pass label, not a numerical witness
     tolerances = None
@@ -188,7 +212,7 @@ def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, f
     # Unlike the worker, locate-error can report a null relative error at
     # zero. Only the absolute and normalized metrics share its convention.
     for source in sources:
-        _check_tensor_witness(source, **tolerances)
+        _check_output_witness(source, **tolerances)
         _check_errors(
             {k: source[k] for k in ("max_abs_diff", "max_norm_violation") if k in source},
             **tolerances,

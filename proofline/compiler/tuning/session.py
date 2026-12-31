@@ -103,7 +103,7 @@ def _trial_environment(state: Mapping[str, Any]) -> Iterator[TuningQuery]:
             yield TuningQuery.project(state["spec"], target, state["dtype"], attribution=identity(state))
 
 
-_EVIDENCE_VERSION = 4
+_EVIDENCE_VERSION = 5
 
 
 def _empty_progress() -> dict[str, Any]:
@@ -294,9 +294,9 @@ class OperatorOptSession:
         if "semantic_ir" in data or "semantic_revision" in data:
             with _trial_environment(data) as query:
                 validate_replay(data, query.target)
-        # A digest cannot recover omitted diagnostic tolerances (v2),
-        # failing elements or input effects (v2 and v3) for replay.
-        if "evidence_version" not in data or data["evidence_version"] in (2, 3):
+        # A digest cannot recover omitted tolerances (v2), failing elements
+        # or input effects (through v3), or displayed leaf values (through v4).
+        if "evidence_version" not in data or data["evidence_version"] in (2, 3, 4):
             _upgrade_legacy(data)
         _check_ledger(data)
         if data["trials"]:

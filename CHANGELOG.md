@@ -6,8 +6,9 @@ All notable changes to Proofline are documented here.
 
 ### Reliability and migration
 
-- Operator AutoOpt records require explicit parity. Ledger v4 checks diagnostic
-  tolerances, failure counts and input writes. Observations from v3 and earlier remain
+- Operator AutoOpt records require explicit parity. Ledger v5 checks diagnostic
+  tolerances, output witnesses, failure counts and input writes, and rejects
+  incomplete measurement protocols. Observations from v4 and earlier remain
   inspectable but must be remeasured before promotion. Dispatch and calibration
   check identities, numerical evidence and timing uncertainty; see [Forge](docs/forge.md).
 - Preserve mutable module state, layout and storage observations through FX
