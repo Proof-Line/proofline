@@ -25,6 +25,7 @@ from proofline._tensor_snapshot import (
     _copy_operands,
     _ModuleState,
     _operand_tensors,
+    _tensor_or_base_has_grad,
 )
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
@@ -725,6 +726,57 @@ def _trace_snapshot(
     return gm
 
 
+@contextmanager
+def _isolated_rng(devices: tuple[int, ...] = ()) -> Iterator[None]:
+    state = random.getstate()
+    try:
+        with torch.random.fork_rng(devices=devices):
+            yield
+    finally:
+        random.setstate(state)
+
+
+def _check_capture(
+    model: nn.Module, gm: fx.GraphModule, inputs: tuple[Any, ...],
+    *, evaluate: bool = True, devices: tuple[int, ...] = (),
+) -> None:
+    """Replay before rewriting: e.g. torch.is_tensor(x) bypasses FX dispatch."""
+    def run(traced: bool) -> tuple[Any, list[tuple[str, torch.Tensor]]]:
+        with _isolated_rng(devices), torch.inference_mode(False), torch.no_grad():
+            private = _copy_state(model)
+            if evaluate:
+                private.eval()
+            args = _copy_operands(inputs)
+            state = _ModuleState(private)
+            tensors = [*_operand_tensors(args), *state.tensor_edges]
+            initial = [(t._version, t.untyped_storage()) for _, t in tensors]
+            # Execute the generated forward on the same *set of bindings*:
+            # GraphModule itself omits unused attributes, including state
+            # that a missed write can leave entirely absent from the graph.
+            output = type(gm).forward(private, *args) if traced else private(*args)
+            if (path := state.changed()) is not None:
+                raise fx.proxy.TraceError(f"Uncaptured Python state effects at {path}")
+            effects = [
+                (t._version - version, t.untyped_storage() is storage, _tensor_or_base_has_grad(t))
+                for (_, t), (version, storage) in zip(tensors, initial, strict=True)
+            ]
+            # Keep output ties to inputs and state in the same comparison.
+            tree = fx.node.map_aggregate(output, lambda v: torch.Tensor if torch.is_tensor(v) else v)
+            tensors.extend(("output", t) for t in _iter_tensors(output))
+            tensors.append(("cpu_rng", torch.get_rng_state()))
+            tensors.extend(("cuda_rng", torch.cuda.get_rng_state(device)) for device in devices)
+            return (effects, random.getstate(), _skeleton(tree)), tensors
+
+    expected, left = run(False)
+    observed, right = run(True)
+    if expected != observed:
+        raise fx.proxy.TraceError("FX capture changed source effects or output structure")
+    try:
+        _check_views(left, right)
+    except ValueError as exc:
+        raise fx.proxy.TraceError(f"FX capture changed source effects or output: {exc}") from exc
+
+
 def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:
     # Even eval-mode parameters can be written (e.g. embedding max_norm).
     # Transplant only metadata; the probe must not advance executable state.
@@ -752,20 +804,20 @@ def optimize_fx_module(
     supplied: tuple[Any, ...] = (
         tuple(example_input) if isinstance(example_input, (tuple, list)) else (example_input,)
     )
-    devices: set[int] = {
+    devices = tuple(sorted({
         tensor.get_device()
         for tensor in (*supplied, *model.parameters(), *model.buffers())
         if isinstance(tensor, torch.Tensor) and tensor.is_cuda
-    }
-    with torch.random.fork_rng(devices=sorted(devices)):
+    }))
+    with _isolated_rng(devices):
         gm: fx.GraphModule = _trace_snapshot(model, inputs=supplied)
+        if supplied and all(torch.is_tensor(x) for x in supplied):
+            inputs = _detach_inputs(supplied)
+        else:
+            inputs = (torch.zeros(*example_input, dtype=torch.float32),)
+        _check_capture(model, gm, inputs, devices=devices)
         if semantics != "exact" and policy.enabled.intersection(
             {"identities", "matrix_chain", "eval_batch_norm"}
         ):
-            inputs: tuple[torch.Tensor, ...]
-            if supplied and all(torch.is_tensor(x) for x in supplied):
-                inputs = _detach_inputs(supplied)
-            else:
-                inputs = (torch.zeros(*example_input, dtype=torch.float32),)
             _propagate_shapes(gm, inputs)
     return gm, _materialize(gm, _plan(gm, policy, semantics))

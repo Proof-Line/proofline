@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import random
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
 from typing import Any
 
 from proofline._utils import strict_float as _strict_float
@@ -17,24 +16,12 @@ from proofline.discovery.target import Target, study_target
 from proofline.hardware.devices import GPU
 
 
-@contextmanager
-def _isolated_rng() -> Iterator[None]:
-    import torch
-
-    state = random.getstate()
-    try:
-        with torch.random.fork_rng(devices=[]):
-            yield
-    finally:
-        random.setstate(state)
-
-
 def _pure_call(module: Any, args: tuple[Any, ...]) -> tuple[bool, Any]:
     """A pure FX listing cannot account for a write that tracing missed."""
     import torch
 
     from proofline._tensor_snapshot import _CallState, _copy_operands
-    from proofline.compiler.fx_rewrites import _copy_state
+    from proofline.compiler.fx_rewrites import _copy_state, _isolated_rng
 
     with _isolated_rng(), torch.inference_mode(False), torch.no_grad():
         private = _copy_state(module)
@@ -55,6 +42,7 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
     import torch
 
     from proofline.compiler.fx_rewrites import (
+        _check_capture,
         _cpu_state,
         _detach_inputs,
         _propagate_shapes,
@@ -77,6 +65,7 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
     if pure:
         pure, reference = _pure_call(original, args)
     if pure:
+        _check_capture(original, graph, args)
         _propagate_shapes(graph, args)
     return original, graph, args, pure, reference
 
@@ -108,7 +97,11 @@ def discover_fx_rewrites(
       5. Runs real CPU FP32 numerical parity witness comparing original vs rewritten `GraphModule`.
     """
     from proofline._tensor_snapshot import _copy_operands
-    from proofline.compiler.fx_rewrites import _copy_state, optimize_fx_module
+    from proofline.compiler.fx_rewrites import (
+        _copy_state,
+        _isolated_rng,
+        optimize_fx_module,
+    )
     from proofline.discovery.fx_passes import RewriteSession
     from proofline.graph.meter import analyze
     from proofline.graph.trace import require_complete_report
@@ -237,6 +230,8 @@ def detect_recurrence_semiring_in_module(
         the exact blocking FX node(s), and routes honestly to `persistent_megakernel`.
     """
     from torch import fx, nn
+
+    from proofline.compiler.fx_rewrites import _isolated_rng
 
     with study_target(gpu) as target, _isolated_rng():
         dev: GPU = target.gpu

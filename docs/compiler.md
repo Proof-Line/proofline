@@ -184,6 +184,20 @@ symbolic metadata with Python identity tests such as
 `x.dtype is torch.float32`. They bypass FX. Capture rejects metadata
 reads with no recorded consumer, even if the read was just redundant.
 This is not a general detector of Python control flow.
+
+Before optimizing or lowering a live trace, Proofline runs the original
+and the **unoptimized** FX forward on separate private copies with the
+same RNG state. This catches paths that bypass symbolic dispatch, such
+as a write inside `if torch.is_tensor(x)`. The check compares inputs,
+module bindings, storage contents, version deltas, aliases, output
+structure and RNG transitions. It applies even in exact mode or with
+Forge's optional grouped numerical verification turned off. Discovery
+also checks source and final candidate purity independently.
+These extra forward calls and storage comparisons cost time and memory.
+They check the supplied inference example under `no_grad`, not every
+possible input, future state, Python branch or external side effect.
+As with shape propagation, only run trusted models.
+
 Keep custom Python
 attributes on the module, not the tensor. Tensor snapshots allow standard
 `nn.Buffer` registration flags but refuse arbitrary attached state.

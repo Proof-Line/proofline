@@ -226,8 +226,10 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
 
     from proofline._tensor_snapshot import _copy_operands
     from proofline.compiler.fx_rewrites import (
+        _check_capture,
         _cpu_state,
         _detach_inputs,
+        _isolated_rng,
         _propagate_shapes,
         _trace_snapshot,
     )
@@ -242,10 +244,11 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
 
     # Never substitute the live caller on a failed copy. Preserve the
     # requested training flags, including mixed-mode submodules.
-    with torch.no_grad(), torch.random.fork_rng(devices=[]):
+    with torch.no_grad(), _isolated_rng():
         model_copy = _cpu_state(model, raw_args, fp32=False)
         try:
             gm = _trace_snapshot(model_copy, evaluate=False, inputs=cpu_args)
+            _check_capture(model_copy, gm, cpu_args, evaluate=False)
         except Exception as exc:
             raise ValueError(f"torch.fx.symbolic_trace failed on {type(model).__name__}: {exc}") from exc
         _propagate_shapes(gm, cpu_args)

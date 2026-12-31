@@ -548,6 +548,73 @@ def _capture_entry(model: nn.Module, args: Any, entry: str, verify: bool) -> Non
         optimize_fx_module(model, args, semantics=entry)
 
 
+@pytest.mark.parametrize("entry", ["exact", "algebraic", "forge", "unchecked_forge"])
+@pytest.mark.parametrize("effect", [
+    "input", "buffer", "config", "version", "layout", "signed", "python", "torch", "value", "alias",
+])
+def test_capture_compares_eager_effects_with_the_fx_program(entry: str, effect: str) -> None:
+    class Conditional(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("count", torch.zeros(2, 2))
+            self.history = [0]
+
+        def forward(self, x):
+            y = x + self.count
+            if torch.is_tensor(x):  # a Proxy is not an eager Tensor
+                if effect == "input":
+                    x.add_(1)
+                elif effect == "buffer":
+                    self.count.add_(1)
+                elif effect == "config":
+                    self.history[0] += 1
+                elif effect == "version":
+                    x.add_(0)
+                elif effect == "layout":
+                    x.transpose_(0, 1)
+                elif effect == "signed":
+                    x.data.fill_(-0.)
+                elif effect == "python":
+                    random.random()
+                elif effect == "torch":
+                    torch.rand(1)
+                elif effect == "value":
+                    return y + 1
+                else:
+                    return x
+            return y
+
+    source = Conditional()
+    sample = torch.zeros(2, 2)
+    state, py = torch.get_rng_state(), random.getstate()
+    try:
+        forge = entry.endswith("forge")
+        with pytest.raises(ValueError if forge else fx.proxy.TraceError, match="effects|output"):
+            _capture_entry(source, sample, "forge" if forge else entry, entry != "unchecked_forge")
+        assert source.history == [0] and source.training
+        for t in (source.count, sample):
+            assert not t._version and t.stride() == (2, 1) and not t.any() and not t.signbit().any()
+        assert random.getstate() == py and torch.equal(state, torch.get_rng_state())
+    finally:
+        random.setstate(py)
+        torch.set_rng_state(state)
+
+
+@pytest.mark.parametrize("entry", ["exact", "algebraic", "forge"])
+def test_capture_compares_eager_effects_when_a_write_is_visible(entry: str) -> None:
+    class Twice(nn.Module):
+        def forward(self, x):
+            x.add_(1)
+            if torch.is_tensor(x):
+                x.add_(0)
+            return x
+
+    x = torch.zeros(4, 8)
+    with pytest.raises(ValueError if entry == "forge" else fx.proxy.TraceError, match="effects"):
+        _capture_entry(Twice(), x, entry, False)
+    assert x._version == 0 and not x.any()
+
+
 @_LIVE_ENTRIES
 def test_repeated_input_identity_cannot_change_the_symbolic_program(entry: str, verify: bool) -> None:
     class Decision(nn.Module):
