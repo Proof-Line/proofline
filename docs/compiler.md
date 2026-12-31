@@ -181,6 +181,11 @@ split aliases or change view geometry. Live capture accepts trainable parameters
 `.grad` on model tensors, inputs and their view bases **before** making
 snapshots. Otherwise both sides of a verification could lose the same
 gradient. Use a separate model with empty gradients for inference.
+The same preflight rejects forward AD tangents, gradient dtype overrides
+and registered tensor hooks (including post-accumulation hooks). Detaching
+would drop them even under `no_grad`. An empty hook registry after loading
+a checkpoint is fine for arithmetic; inspecting the registry itself or
+the autograd output number is not supported.
 Use ordinary tensors created outside `torch.inference_mode()` for both
 state and inputs. Inference tensors have no version counter, and copying
 them as ordinary tensors can reverse a `torch.is_inference` branch. Live

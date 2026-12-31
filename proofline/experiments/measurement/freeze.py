@@ -12,6 +12,7 @@ from typing import Any, Literal, TypeAlias
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _grad_dtype_override, _snapshot_issue
 from proofline.experiments.measurement.copy_policy import (
     _EXACT_STD_DICT_CONTAINERS,
     _EXACT_STD_SEQ_CONTAINERS,
@@ -376,6 +377,8 @@ class _Capture:
     def _tensor(self, obj: torch.Tensor, oid: int) -> _FrozenTensor | _FrozenCycle:
         if oid in self.active:
             return _FrozenCycle("tensor", self.active[oid])
+        if issue := _snapshot_issue(obj, capture_grad_dtype=True):
+            raise ValueError(f"Cannot freeze {issue}")
         c_attrs: tuple[tuple[str, Any], ...] = ()
         grad_f: Any = None
         if _object_has_custom_instance_attrs_or_slots(obj) or obj.grad is not None:
@@ -434,6 +437,7 @@ class _Capture:
             orig_is_parameter=bool(type(obj) is nn.Parameter),
             orig_requires_grad=bool(obj.requires_grad),
             orig_grad=grad_f,
+            orig_grad_dtype_override=_grad_dtype_override(obj),
             orig_input_obj_id=("t", in_t_obj) if in_t_obj is not None else None,
             orig_input_st_id=("t", in_st_entry[0]) if in_st_entry is not None else None,
             orig_input_base_id=("t", in_t_base) if in_t_base is not None else None,

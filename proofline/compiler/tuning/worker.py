@@ -16,6 +16,7 @@ from proofline._tensor_snapshot import (
     _copy_operands,
     _ModuleState,
     _SnapshotReads,
+    _tensor_attributes,
 )
 
 
@@ -102,8 +103,7 @@ def _call(fn, inputs, device, timed, flush, originals):
         or not torch.isfinite(out).all().item()
     ):
         raise ValueError("expected a finite tensor result on the input device")
-    if torch.is_inference(out):
-        raise ValueError("Cannot freeze an inference tensor result")
+    _tensor_attributes(out)
     # Freeze even a view of a reusable output buffer before the other call.
     return out.detach().clone(), elapsed, before.unchanged()
 

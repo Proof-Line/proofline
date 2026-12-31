@@ -13,6 +13,7 @@ from typing import Any, Callable
 
 import torch
 
+from proofline._tensor_snapshot import _snapshot_issue
 from proofline.experiments.errors.arrays import (
     _clone_ndarray_preserve_storage,
 )
@@ -296,6 +297,8 @@ class _Snapshot(TreeCopy):
         return sl_snap
 
     def _tensor(self, val: Any, vid: int) -> Any:
+        if issue := _snapshot_issue(val):
+            raise ValueError(f"Cannot freeze {issue}")
         out_t: torch.Tensor = self.clone_tensor(val, torch.device("cpu"), val.dtype)
         self.memo[vid] = out_t
         return out_t

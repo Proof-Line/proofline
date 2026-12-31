@@ -232,15 +232,38 @@ def _view_chain(t: torch.Tensor) -> Iterator[torch.Tensor]:
         cur = cur._base
 
 
+def _grad_dtype_override(t: torch.Tensor) -> tuple[torch.dtype | None, ...]:
+    # Both None and the tensor's own dtype can be explicit overrides.
+    return (t.grad_dtype,) if t.is_leaf and getattr(t, "_has_grad_dtype_override", False) else ()
+
+
+def _snapshot_issue(t: torch.Tensor, *, capture_grad_dtype: bool = False) -> str | None:
+    """State outside Tensor.__dict__ that a private copy cannot reproduce."""
+    for cur in _view_chain(t):
+        if torch.is_inference(cur):
+            return "an inference tensor"
+        # Inference mode can hide even an existing tangent from unpack_dual.
+        # Probe the original, including its view base, before detach or cast.
+        with torch.inference_mode(False), torch.no_grad():
+            if torch.autograd.forward_ad.unpack_dual(cur).tangent is not None:
+                return "a forward AD tangent"
+        for name in ("_backward_hooks", "_post_accumulate_grad_hooks"):
+            hooks = getattr(cur, name, None)
+            # Deserialization and handle.remove() can leave an empty
+            # registry. Allow arithmetic on it, but not registry reads.
+            if hooks is not None and (type(hooks) not in (dict, collections.OrderedDict) or hooks):
+                return f"registered tensor hooks ({name})"
+        if not (capture_grad_dtype and cur is t) and _grad_dtype_override(cur):
+            return "a grad_dtype override"
+    return None
+
+
 def _tensor_attributes(t: torch.Tensor, error: type[Exception] = ValueError) -> bool | None:
     """Parameter reconstruction and detach need not preserve Python payloads."""
+    if issue := _snapshot_issue(t):
+        raise error(f"Cannot snapshot {issue}")
     persistent = None
     for cur in _view_chain(t):
-        # An ordinary clone can change torch.is_inference() on both
-        # sides of a comparison. Keeping the bit instead would leave
-        # mutation checks without a version counter.
-        if torch.is_inference(cur):
-            raise error("Cannot snapshot an inference tensor")
         attrs = _static_instance_dict(cur)
         if not attrs:
             continue
@@ -270,7 +293,10 @@ def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
     return False
 
 
-_SNAPSHOT_HISTORY = frozenset({"_version", "is_leaf", "grad_fn", "retains_grad"})
+_SNAPSHOT_HISTORY = frozenset({
+    "_version", "is_leaf", "grad_fn", "_grad_fn", "retains_grad", "output_nr", "grad_dtype", "_has_grad_dtype_override",
+    "_backward_hooks", "_post_accumulate_grad_hooks", "register_hook", "register_post_accumulate_grad_hook",
+})
 _DETACHED_READS = _SNAPSHOT_HISTORY | {"_base", "_is_view"}
 
 
@@ -306,7 +332,7 @@ class _SnapshotReads(torch.overrides.TorchFunctionMode):
 
     def __torch_function__(self, func: Any, types: Any, args: tuple = (), kwargs: Any = None) -> Any:
         name = getattr(func, "__name__", "")
-        if name == "__get__":
+        if name in ("__get__", "__set__"):
             name = getattr(func.__self__, "__name__", "")
         # Check originals only if an operator asks for raw allocation
         # details. Ordinary math on a shared or borrowed input is fine.

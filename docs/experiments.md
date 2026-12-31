@@ -21,6 +21,11 @@ never adds a predictive forward pass to a stateful callable.
 For both measurements and diagnostics, provide ordinary inputs and module
 state, not tensors created in inference mode. A private clone could lose
 the inference flag and change both implementations before comparison.
+Forward AD tangents, registered tensor gradient hooks and gradient dtype
+overrides are also unsupported in inputs and model state. The paired
+output comparison records any explicit gradient dtype override separately
+from the accumulated gradient. Use plain primals and hook-free state.
+An empty hook registry need not be removed from a loaded checkpoint.
 Initial validation also rejects reliance on a tensor's absolute version
 counter or autograd history, which the private copies do not reproduce.
 This read check does not instrument timed calls. The paired copier can

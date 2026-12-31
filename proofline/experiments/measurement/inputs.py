@@ -12,6 +12,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _snapshot_issue
 from proofline.experiments.measurement.code_inspection import (
     _class_has_unisolated_state,
     _has_any_unisolated_reachable_class_state,
@@ -202,8 +203,8 @@ def _validate_supported_input_graph(
             raise ValueError(
                 f"Custom Tensor/Parameter subclass {type(val).__qualname__!r} is not supported in example_input."
             )
-        if torch.is_inference(val):
-            raise ValueError("Cannot snapshot an inference tensor in example_input.")
+        if issue := _snapshot_issue(val):
+            raise ValueError(f"Cannot snapshot {issue} in example_input.")
         if val.layout != torch.strided:
             raise ValueError(f"Unsupported non-strided tensor layout {val.layout} in example_input.")
         if _tensor_or_base_has_grad(val):

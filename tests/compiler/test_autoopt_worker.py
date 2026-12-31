@@ -573,6 +573,103 @@ def test_worker_refuses_inference_tensors(bench, place, reference):
     assert bench(torch.sin, torch.sin, (plain,))["parity_passed"]
 
 
+@pytest.mark.parametrize("kind", ["dual", "hook", "post_hook"])
+@pytest.mark.parametrize("place", ["input", "state", "factory", "cases", "result"])
+@pytest.mark.parametrize("reference", [True, False])
+def test_worker_refuses_autograd_payload(bench, kind, place, reference):
+    from torch.autograd import forward_ad
+
+    t = torch.zeros(1, 2, requires_grad=kind != "dual")
+    tangent = torch.ones_like(t)
+    events = []
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            if place == "result":
+                return t
+            if place in ("factory", "cases"):
+                return x.clone()  # unsupported cases must fail even without an explicit read
+            value = self.cell if place == "state" else x
+            if kind == "dual":
+                attached = forward_ad.unpack_dual(value).tangent is not None
+            else:
+                attached = value._backward_hooks is not None or value._post_accumulate_grad_hooks is not None
+            return x + int(attached)
+
+    with forward_ad.dual_level():
+        if kind == "dual":
+            t = forward_ad.make_dual(t, tangent)
+        elif kind == "hook":
+            t.register_hook(lambda grad: events.append(1))
+        else:
+            t.register_post_accumulate_grad_hook(lambda p: events.append(2))
+        model = Conditional()
+        if place == "state":
+            model.register_buffer("cell", t)
+        plain = torch.zeros_like(t)
+        args = (t if place == "input" else plain,)
+        pair = (model, torch.clone)
+        options = {"cases": [(t,)]} if place == "cases" else {}
+        if place == "factory":
+            options = {"input_factory": lambda seed: (t,)}
+        row = bench(*(pair if reference else pair[::-1]), args, **options)
+        assert not row["parity_passed"] and not row["speedup_valid"] and row["measured_us"] is None
+        assert ("forward AD" if kind == "dual" else "hook") in row["failure"]
+        assert row["parity_checks"] == {"cases": 2, "factory": 1}.get(place, 0)
+        assert not events and not t.any() and t._version == 0 and not plain.any()
+        if kind == "dual":
+            assert forward_ad.unpack_dual(t).tangent is tangent and not tangent._version and tangent.eq(1).all()
+        assert bench(torch.sin, torch.sin, (plain,))["parity_passed"]
+
+
+@pytest.mark.parametrize("kind", ["base", "parameter", "register", "post_register", "grad_dtype", "masked_dual"])
+def test_worker_detects_hidden_autograd_payload(bench, kind):
+    from torch.autograd import forward_ad
+
+    x = torch.nn.Parameter(torch.ones(2))
+    if kind == "grad_dtype" and not hasattr(torch.Tensor, "grad_dtype"):
+        # Older Torch: exercise the same leaf with an active gradient hook.
+        kind = "parameter"
+    if kind in ("base", "parameter"):
+        x.register_hook(lambda g: g)
+    if kind == "grad_dtype":
+        x.grad_dtype = torch.float64
+
+    def op(a):
+        if kind == "register":
+            a.register_hook(lambda g: g)
+        if kind == "post_register":
+            a.register_post_accumulate_grad_hook(lambda p: None)
+        return a.clone()
+
+    if kind == "masked_dual":
+        with forward_ad.dual_level():
+            dual = forward_ad.make_dual(x, torch.ones_like(x))
+            with torch.inference_mode():
+                row = bench(torch.clone, op, (dual,))
+                assert torch.is_inference_mode_enabled()
+            assert "forward AD" in row["failure"] and forward_ad.unpack_dual(dual).tangent.eq(1).all()
+    else:
+        row = bench(torch.clone, op, (x[:] if kind == "base" else x,))
+        assert ("grad_dtype" if kind == "grad_dtype" else "hook") in row["failure"]
+    assert row["parity_checks"] == 0 and not row["parity_passed"] and row["measured_us"] is None
+    assert x._version == 0 and x.eq(1).all()
+    if kind.endswith("register"):
+        assert x._backward_hooks is None and x._post_accumulate_grad_hooks is None
+
+
+def test_worker_allows_deserialized_weights_without_observing_hook_registry(bench, tmp_path):
+    path = tmp_path / "weight.pt"
+    torch.save(torch.zeros(1, requires_grad=True), path)
+    x = torch.load(path, weights_only=True)
+    assert bench(torch.sin, torch.sin, (x,))["parity_passed"]
+    # Removing a hook leaves an empty mapping, observably different from None.
+    x.register_hook(lambda g: g).remove()
+    row = bench(lambda a: a + int(a._backward_hooks is not None), torch.clone, (x,))
+    assert not row["parity_passed"] and "_backward_hooks" in row["failure"]
+    assert row["measured_us"] is None and x._backward_hooks is not None
+
+
 @pytest.mark.parametrize("where", ["module", "operand", "base", "assign_module", "assign_operand"])
 def test_worker_refuses_gradient_state_even_for_equal_outputs(bench, where):
     class Op(torch.nn.Module):

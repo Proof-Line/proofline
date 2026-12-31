@@ -584,6 +584,10 @@ allocations are unsupported. Inputs (including extra cases and factory
 results) must not alias operator state. As in FX capture, start with
 empty `.grad` slots on state, operands and their view bases. An operator
 that populates one fails the purity check, even if its output matches.
+The worker also rejects forward AD tangents, tensor gradient hooks and
+explicit gradient dtype overrides before copying or freezing results.
+An empty hook registry is fine for ordinary arithmetic, but do not
+inspect it or register new hooks during a trial.
 Use ordinary tensors, not inference tensors, for all input cases, module
 state and results. A frozen copy could change `torch.is_inference` and
 cannot validate the original mutation semantics.

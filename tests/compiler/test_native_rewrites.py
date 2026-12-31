@@ -936,6 +936,81 @@ def test_live_capture_refuses_inference_tensors_before_copy(place: str, entry: s
     assert model(x).eq(1).all()
 
 
+@_LIVE_ENTRIES
+@pytest.mark.parametrize("state", ["input", "buffer", "nested"])
+@pytest.mark.parametrize("kind", ["dual", "hook", "post_hook"])
+def test_autograd_payload_precedes_live_capture(kind: str, state: str, entry: str, verify: bool) -> None:
+    from torch.autograd import forward_ad
+
+    calls = []
+
+    class Conditional(nn.Module):
+        def forward(self, x):
+            calls.append(1)
+            t = x if state == "input" else self.cell if state == "buffer" else self.cache["cell"]
+            if torch.is_tensor(t):
+                if kind == "dual":
+                    special = forward_ad.unpack_dual(t).tangent is not None
+                elif kind == "hook":
+                    special = t._backward_hooks is not None
+                else:
+                    special = t._post_accumulate_grad_hooks is not None
+                if special:
+                    return x + 1
+            return x + 2
+
+    model = Conditional()
+    t = torch.zeros(1, 2, requires_grad=kind != "dual")
+    tangent = torch.ones_like(t)
+    hooks = []
+    with forward_ad.dual_level():
+        if kind == "dual":
+            t = forward_ad.make_dual(t, tangent)
+        elif kind == "hook":
+            t.register_hook(lambda grad: hooks.append(1))
+        else:
+            t.register_post_accumulate_grad_hook(lambda p: hooks.append(2))
+        if state == "buffer":
+            model.register_buffer("cell", t)
+        elif state == "nested":
+            model.cache = {"cell": t}
+        x = t if state == "input" else torch.zeros_like(t)
+        assert model(x).eq(1).all()
+        calls.clear()
+        with pytest.raises(fx.proxy.TraceError, match="forward AD" if kind == "dual" else "hook"):
+            _capture_entry(model, x, entry, verify)
+        assert not calls and not hooks and not x.any() and not t.any() and not t._version
+        if kind == "dual":
+            assert forward_ad.unpack_dual(t).tangent is tangent and tangent.eq(1).all() and not tangent._version
+        else:
+            t.sum().backward()
+            assert hooks == ([1] if kind == "hook" else [2])
+
+
+@_LIVE_ENTRIES
+@pytest.mark.parametrize("attr", ["_backward_hooks", "_post_accumulate_grad_hooks", "output_nr"])
+def test_detached_autograd_observations_cannot_specialize(attr: str, entry: str, verify: bool) -> None:
+    class Observe(nn.Module):
+        def forward(self, x):
+            if torch.is_tensor(x):
+                observed = getattr(x, attr)
+                if (observed == 1 if attr == "output_nr" else observed is not None):
+                    return x + 1
+            return x + 2
+
+    x = torch.zeros(1, 2, requires_grad=True)
+    if attr == "_backward_hooks":
+        x.register_hook(lambda g: g).remove()
+    elif attr == "_post_accumulate_grad_hooks":
+        x.register_post_accumulate_grad_hook(lambda p: None).remove()
+    else:
+        x = torch.zeros(1, 4, requires_grad=True).chunk(2, 1)[1]
+    assert Observe()(x).eq(1).all()
+    with pytest.raises((ValueError, fx.proxy.TraceError), match=attr):
+        _capture_entry(Observe(), x, entry, verify)
+    assert not x.any() and not x._version
+
+
 class _GradBias(nn.Module):
     def __init__(self):
         super().__init__()

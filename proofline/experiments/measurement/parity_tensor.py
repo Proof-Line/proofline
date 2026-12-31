@@ -9,6 +9,7 @@ import torch
 import torch.nn as nn
 
 from proofline._native import parity
+from proofline._tensor_snapshot import _grad_dtype_override
 from proofline.experiments.buffers import _double_buffer
 from proofline.experiments.measurement.frozen import (
     _FrozenTensor,
@@ -251,6 +252,11 @@ def compare_tensor(
     c_req_grad = c.orig_requires_grad if isinstance(c, _FrozenTensor) else bool(c.requires_grad)
     if r_req_grad != c_req_grad:
         ctx.stats.fail(f"tensor requires_grad mismatch at {path}: {r_req_grad} vs {c_req_grad}")
+        return
+    r_override = r.orig_grad_dtype_override if isinstance(r, _FrozenTensor) else _grad_dtype_override(r)
+    c_override = c.orig_grad_dtype_override if isinstance(c, _FrozenTensor) else _grad_dtype_override(c)
+    if r_override != c_override:
+        ctx.stats.fail(f"tensor grad_dtype override mismatch at {path}: {r_override} vs {c_override}")
         return
     r_is_conj = r.orig_is_conj if isinstance(r, _FrozenTensor) else bool(r.is_conj())
     c_is_conj = c.orig_is_conj if isinstance(c, _FrozenTensor) else bool(c.is_conj())

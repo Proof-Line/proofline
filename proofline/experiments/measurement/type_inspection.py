@@ -11,6 +11,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _snapshot_issue
 from proofline.experiments.measurement.copy_policy import (
     _BUILTIN_SAFE_COPY_HOOK_IMPLS,
     _COPY_PROTOCOL_HOOKS,
@@ -428,9 +429,7 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
             return True
         if _object_has_custom_instance_attrs_or_slots(obj):
             return True
-        # Copying an inference tensor to an ordinary tensor would
-        # change observable state before the first reference forward.
-        return torch.is_inference(obj) or _tensor_or_base_has_grad(obj)
+        return _snapshot_issue(obj) is not None or _tensor_or_base_has_grad(obj)
     if isinstance(obj, functools.partial):
         # Explicitly unsupported for isolated cloning
         return True

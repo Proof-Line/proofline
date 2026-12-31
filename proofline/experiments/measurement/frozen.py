@@ -84,6 +84,7 @@ class _FrozenTensor:
         "orig_is_parameter",
         "orig_requires_grad",
         "orig_grad",
+        "orig_grad_dtype_override",
         "orig_input_obj_id",
         "orig_input_st_id",
         "orig_input_base_id",
@@ -108,6 +109,7 @@ class _FrozenTensor:
         orig_is_parameter: bool = False,
         orig_requires_grad: bool = False,
         orig_grad: Any = None,
+        orig_grad_dtype_override: tuple[torch.dtype | None, ...] = (),
         orig_input_obj_id: _OriginId | None = None,
         orig_input_st_id: _OriginId | None = None,
         orig_input_base_id: _OriginId | None = None,
@@ -128,6 +130,7 @@ class _FrozenTensor:
         self.orig_is_parameter = orig_is_parameter
         self.orig_requires_grad = orig_requires_grad
         self.orig_grad = orig_grad
+        self.orig_grad_dtype_override = orig_grad_dtype_override
         self.orig_input_obj_id = orig_input_obj_id
         self.orig_input_st_id = orig_input_st_id
         self.orig_input_base_id = orig_input_base_id

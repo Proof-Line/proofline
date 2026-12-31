@@ -57,6 +57,66 @@ def test_paired_allocation_observations_cannot_flip_on_both_sides(
     assert t.is_shared() == shared and not t.any() and not x.any() and not t._version
 
 
+def test_paired_autograd_payload_survives_output_freeze() -> None:
+    from proofline.experiments.bench import _compare_output_trees, _freeze_to_cpu
+
+    x = torch.ones(2, requires_grad=True)
+    plain = _freeze_to_cpu(x)
+    if hasattr(torch.Tensor, "grad_dtype"):
+        for dtype in (torch.float64, None, torch.float32):
+            x.grad_dtype = dtype
+            frozen = _freeze_to_cpu(x)
+            for other, passed in ((x, True), (plain, False)):
+                result = _compare_output_trees(frozen, other, rtol=0., atol=0., require_dtype_match=True)
+                assert result["passed"] is passed
+    x.register_hook(lambda g: g)
+    with pytest.raises(ValueError, match="hook"):
+        _freeze_to_cpu(x)
+
+
+@pytest.mark.parametrize("kind", ["dual", "hook", "post_hook"])
+@pytest.mark.parametrize("buffer", [False, True])
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_paired_autograd_payload_cannot_disappear(kind: str, buffer: bool, diagnostic: bool) -> None:
+    from torch.autograd import forward_ad
+
+    from proofline.experiments.error_locator import locate_operator_error
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            value = x if self.cell is None else self.cell
+            if self.dual:
+                attached = torch.autograd.forward_ad.unpack_dual(value).tangent is not None
+            else:
+                attached = value._backward_hooks is not None or value._post_accumulate_grad_hooks is not None
+            return x + int(attached)
+
+    ref = Conditional()
+    ref.dual = kind == "dual"
+    t = torch.zeros(1, 2, requires_grad=not ref.dual)
+    events = []
+    with forward_ad.dual_level():
+        if ref.dual:
+            t = forward_ad.make_dual(t, torch.ones_like(t))
+        elif kind == "hook":
+            t.register_hook(lambda grad: events.append(1))
+        else:
+            t.register_post_accumulate_grad_hook(lambda p: events.append(2))
+        ref.register_buffer("cell", t if buffer else None)
+        x = torch.zeros_like(t) if buffer else t
+        assert ref(x).eq(1).all()
+        if diagnostic:
+            with pytest.raises(ValueError, match="forward AD|hook|Cannot safely isolate module"):
+                locate_operator_error(ref, torch.nn.Identity(), x, backend="cpu", dtype="fp32")
+        elif buffer:
+            result = benchmark_pair(ref, torch.nn.Identity(), x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+            assert not result["ok"] and not result["gate_passed"] and result["evidence_tier"] == "UNAVAILABLE"
+        else:
+            with pytest.raises(ValueError, match="forward AD|hook"):
+                benchmark_pair(ref, torch.nn.Identity(), x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+        assert not events and not t.any() and not t._version and ref(x).eq(1).all()
+
+
 @pytest.mark.parametrize("diagnostic", [True, False])
 @pytest.mark.parametrize("read", ["_version", "is_leaf"])
 def test_paired_snapshot_metadata_cannot_verify_a_different_branch(read: str, diagnostic: bool) -> None:
