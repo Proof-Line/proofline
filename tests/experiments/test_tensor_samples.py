@@ -54,6 +54,35 @@ def test_a_real_external_allocation_does_not_turn_into_a_fresh_torch_owner(
     assert x._version == writes and x.eq(writes).all()
 
 
+class _ReadBuffer(nn.Module):
+    def __init__(self, value):
+        super().__init__()
+        self.register_buffer("value", value)
+
+    def forward(self, x):
+        v = self.value
+        return (
+            x
+            + v
+            + (v.data_ptr() % 16 != 0)
+            + v.untyped_storage().resizable()
+            + v._version
+        )
+
+
+@pytest.mark.parametrize("api", ["paired", "locator"])
+def test_isolation_keeps_buffer_allocation_and_version_before_the_first_call(api):
+    values = torch.frombuffer(bytearray(36), dtype=torch.float32, offset=4)
+    values.fill_(2).add_(1)
+    model = _ReadBuffer(values)
+    x = torch.zeros(8)
+    assert model(x).eq(6).all()
+    assert _check(api, model, _Add(6), x)
+    assert not _check(api, model, _Add(5), x)
+    assert model.value is values and values._version == 2
+    assert values.eq(3).all() and not values.untyped_storage().resizable()
+
+
 def test_storage_copy_preserves_full_non_dense_owner_and_hidden_views():
     from proofline.experiments.measurement.inputs import _clone_graph
 

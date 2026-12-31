@@ -39,6 +39,7 @@ from proofline.experiments.measurement.inputs import (
     _clone_tensor_preserve_storage,
     _collect_storage_view_counts,
     snapshot_sources,
+    tensor_copy_memo,
 )
 from proofline.experiments.measurement.inspection import (
     _NN_INTERNAL_DICT_KEYS,
@@ -437,8 +438,9 @@ def _prepare_isolated_target(
         # Pre-deepcopy checks: custom copy protocols, global hooks, overlapping external storages, and mutable class/closure state across ALL reachable modules.
         if _has_custom_copy_protocol(obj):
             return None, "UNISOLATED_REFUSED_MUTATION"
+        tensors = snapshot_sources(obj)
         if _has_overlapping_distinct_storages(
-            snapshot_sources(obj),
+            tensors,
             ndarrays_a=_collect_all_reachable_ndarrays(obj),
         ):
             return None, "UNISOLATED_CLONE_TOPOLOGY_BROKEN"
@@ -461,11 +463,14 @@ def _prepare_isolated_target(
                     h_map = _static_module_registry(s, h_attr)
                     if isinstance(h_map, dict) and len(h_map) > 0:
                         return None, "UNISOLATED_REFUSED_MUTATION"
-        if any(_tensor_or_base_has_grad(t_r) for t_r in _collect_all_reachable_tensors(obj)):
+        if any(_tensor_or_base_has_grad(t_r) for t_r in tensors):
             return None, "UNISOLATED_REFUSED_MUTATION"
         orig_topology = _collect_module_alias_topology(obj)
         orig_slot_state = _collect_module_slot_state(obj)
-        dc_memo_mod: dict[int, Any] = {}
+        try:
+            dc_memo_mod: dict[int, Any] = tensor_copy_memo(tensors)
+        except ValueError:
+            return None, "UNISOLATED_CLONE_TOPOLOGY_BROKEN"
         np_mod_pre = sys.modules.get("numpy")
         if np_mod_pre is not None:
             nd_base_memo_m: dict[int, Any] = {}

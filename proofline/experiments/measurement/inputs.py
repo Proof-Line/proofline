@@ -65,6 +65,17 @@ def snapshot_sources(obj: Any) -> list[torch.Tensor]:
     return tensors
 
 
+def tensor_copy_memo(tensors: list[torch.Tensor]) -> dict[int, torch.Tensor]:
+    """Seed deepcopy with one faithful snapshot of a module's tensor graph.
+
+    A normal deepcopy of a Parameter or buffer can lose its owner, change
+    the allocation, or reset the version before any comparison takes place.
+    """
+    _validate_supported_input_graph(tensors)
+    copies = _clone_graph(tensors)
+    return {id(t): c for t, c in zip(tensors, copies, strict=True)}
+
+
 def _reapply_lazy_view_flags(v: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     """Preserve PyTorch lazy conjugate, lazy negative view bits, `requires_grad`, and exact `nn.Parameter` class on reconstructed storage views."""
     req_g = bool(src.requires_grad)
