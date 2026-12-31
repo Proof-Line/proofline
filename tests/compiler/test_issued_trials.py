@@ -57,6 +57,10 @@ def test_worker_uses_the_actual_session_entry_and_checks_all_pairs(tmp_path: Pat
         assert binding["shapes"] == [[9, 11], [11, 13], [13, 5]]
         assert report["window"]["checks"] == 5
         assert len(report["window"]["candidate_us"]) == 3
+    # Exercise two actual calibrations independent of the host's jitter.
+    # A slightly faster second row with an overlapping interval would be
+    # correctly skipped even with max_rel_noise=0 (tested in pareto_merge).
+    rows.sort(key=lambda row: row["measured_us"])
     first, second = [r["execution"] for r in rows]
     assert first["context"] == second["context"]
     assert first["binding"]["entry_point"] != second["binding"]["entry_point"]
@@ -66,6 +70,8 @@ def test_worker_uses_the_actual_session_entry_and_checks_all_pairs(tmp_path: Pat
     saved = pl.OperatorOptSession.load(session.state_path)
     assert saved.observe(rows)["accepted"] == 0
     assert [r["execution"] for r in saved.state["trials"]] == [first, second]
+    assert not any(r["noisy_skip"] for r in saved.state["trials"])
+    assert saved.state["best_candidate_id"] == rows[0]["trial_key"]["candidate_id"]
     assert len(saved.state["calibration"]["ratios"]) == 2
     dispatch = saved.export_dispatch_table()
     winner = saved.export_winner(tmp_path / "winner.py")
