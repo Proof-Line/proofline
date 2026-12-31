@@ -11,11 +11,10 @@ from contextlib import nullcontext
 import torch
 
 from proofline._tensor_snapshot import (
+    _CallState,
     _copy_callable,
     _copy_operands,
     _ModuleState,
-    _tensor_attributes,
-    _tensor_or_base_has_grad,
 )
 
 
@@ -24,34 +23,6 @@ def _bootstrap_ci95(samples):
     n = len(samples)
     medians = sorted(statistics.median(rng.choices(samples, k=n)) for _ in range(400))
     return [medians[10], medians[390]]
-
-
-def _stamp(tensor):
-    return (
-        tensor._version,
-        tensor.data_ptr(),
-        tensor.shape,
-        tensor.stride(),
-        tensor.storage_offset(),
-        tensor.dtype,
-        tensor.device,
-        tensor.requires_grad,
-        _tensor_or_base_has_grad(tensor),
-        _tensor_attributes(tensor),
-        tensor.is_conj(),
-        tensor.is_neg(),
-    )
-
-
-def _snapshot(tensors):
-    return [(x, _stamp(x), x.detach().clone()) for x in tensors]
-
-
-def _unchanged(before):
-    return all(
-        stamp == _stamp(x) and torch.equal(value, x)
-        for x, stamp, value in before
-    )
 
 
 def _owner(fn):
@@ -89,11 +60,8 @@ def _call(fn, inputs, device, timed, flush):
         for x in args
     ):
         raise TypeError("only flat tensor and immutable scalar arguments are supported")
-    state = _ModuleState(module) if module is not None else None
-    if state is not None:
-        state.check_inputs(inputs)
-    tensors = tuple(t for _, t in state.tensors.values()) if state is not None else ()
-    before = _snapshot(operands + tensors)
+    before = _CallState(module, operands)
+    before.module.check_inputs(inputs)
     # The outer fork restores the caller, but a draw inside this call would
     # still perturb the next operator and would not be a pure replacement.
     py_rng, cpu_rng = random.getstate(), torch.get_rng_state()
@@ -125,8 +93,7 @@ def _call(fn, inputs, device, timed, flush):
     ):
         raise ValueError("expected a finite tensor result on the input device")
     # Freeze even a view of a reusable output buffer before the other call.
-    clean = _unchanged(before) and (state is None or state.changed() is None)
-    return out.detach().clone(), elapsed, clean
+    return out.detach().clone(), elapsed, before.unchanged()
 
 
 def _compare(expected, actual, rtol, atol, result):

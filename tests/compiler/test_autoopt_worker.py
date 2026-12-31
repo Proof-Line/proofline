@@ -39,6 +39,35 @@ def test_inputs_and_output_views_do_not_cross_calls(bench):
     assert not out["parity_passed"] and out["max_abs_diff"] == 2.0
 
 
+@pytest.mark.parametrize("effect", ["sign", "outside"])
+@pytest.mark.parametrize("operand", [True, False])
+@pytest.mark.parametrize("reference", [True, False])
+def test_worker_detects_raw_storage_writes(bench, effect, operand, reference):
+    class Writes(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cell", torch.zeros(4)[1:3])
+
+        def forward(self, x):
+            y = x.sin()
+            t = x if operand else self.cell
+            # Neither .data write increments t._version. The values visible
+            # through this view still compare equal under torch.equal.
+            if effect == "sign":
+                t.data.fill_(-0.)
+            else:
+                t.data.as_strided((1,), (1,), 0).fill_(3.)
+            return y
+
+    model, base = Writes(), torch.zeros(4)
+    pair = (model.forward, torch.sin) if reference else (torch.sin, model)
+    row = bench(*pair, (base[1:3],))
+    assert not row["parity_passed"] and "mutation" in row["failure"]
+    assert not row["parity_checks"] and row["measured_us"] is None and not row["speedup_valid"]
+    for t in (base, model.cell.as_strided((4,), (1,), 0)):
+        assert not t.any() and not t.signbit().any() and t._version == 0
+
+
 @pytest.mark.parametrize("bad_call", [2, 3, 4, 6])
 @pytest.mark.parametrize("raises", [False, True])
 def test_checks_warmup_and_every_timed_call(bench, bad_call, raises):

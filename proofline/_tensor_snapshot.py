@@ -371,6 +371,41 @@ class _ModuleState:
         return None
 
 
+def _storage_bytes(storage: torch.UntypedStorage) -> torch.Tensor:
+    return torch.empty(0, dtype=torch.uint8, device=storage.device).set_(storage)
+
+
+def _stamp(t: torch.Tensor) -> tuple[Any, ...]:
+    return (
+        t._version, id(t.untyped_storage()), t.data_ptr(), t.shape, t.stride(), t.storage_offset(),
+        t.dtype, t.device, t.requires_grad, _tensor_or_base_has_grad(t), _tensor_attributes(t),
+        t.is_conj(), t.is_neg(),
+    )
+
+
+class _CallState:
+    """Check one private call, including writes outside a tensor's logical view."""
+
+    def __init__(self, owner: Any, inputs: tuple[Any, ...]) -> None:
+        self.module = _ModuleState(owner)
+        tensors = {id(t): t for t in inputs if torch.is_tensor(t)}
+        tensors.update((key, t) for key, (_, t) in self.module.tensors.items())
+        # Hold each allocation and its bytes once, not a logical clone per
+        # view. A .data write can bypass _version, and -0. compares equal
+        # to +0. despite changing subsequent computations.
+        self.stores = {
+            s: _storage_bytes(s).clone() for s in {t.untyped_storage() for t in tensors.values()}
+        }
+        self.stamps = [(t, _stamp(t)) for t in tensors.values()]
+
+    def unchanged(self) -> bool:
+        return (
+            self.module.changed() is None
+            and all(_stamp(t) == stamp for t, stamp in self.stamps)
+            and all(torch.equal(_storage_bytes(s), data) for s, data in self.stores.items())
+        )
+
+
 def _check_views(
     original: Iterable[tuple[str, torch.Tensor]],
     private: Iterable[tuple[str, torch.Tensor]],
@@ -408,10 +443,7 @@ def _check_views(
         for src, dst in zip(sources, copies, strict=True):
             if not isinstance(src, torch.UntypedStorage) or src.device.type not in ("cpu", "cuda"):
                 continue
-            if not isinstance(dst, torch.UntypedStorage) or not torch.equal(
-                torch.empty(0, dtype=torch.uint8, device=src.device).set_(src),
-                torch.empty(0, dtype=torch.uint8, device=dst.device).set_(dst),
-            ):
+            if not isinstance(dst, torch.UntypedStorage) or not torch.equal(_storage_bytes(src), _storage_bytes(dst)):
                 raise error("Tensor snapshot changed storage contents")
 
 
