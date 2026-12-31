@@ -196,6 +196,7 @@ def _is_exact_immutable_scalar(val: Any) -> bool:
 _SEQUENCES = (list, tuple, set, frozenset, collections.deque)
 _CONTAINERS = (dict, *_SEQUENCES, bytearray, collections.OrderedDict)
 _STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace, functools.partial)
+_SHARED_DEFAULT_TYPES = (*_STATE_TYPES, torch.Tensor)
 
 
 def _members(obj: Any) -> Iterator[tuple[str, Any]]:
@@ -297,6 +298,29 @@ class _SnapshotReads(torch.overrides.TorchFunctionMode):
         return func(*args, **(kwargs or {}))
 
 
+def _check_class_defaults(cls: type, error: type[Exception]) -> None:
+    """Look at shared data, without binding methods or invoking descriptors."""
+    seen: set[int] = set()
+    for name, default in type.__getattribute__(cls, "__dict__").items():
+        # Class construction metadata such as __annotations__ and Torch's
+        # __constants__ list are not module state.
+        if name.startswith("__") and name.endswith("__"):
+            continue
+        todo = [default]
+        while todo:
+            value = todo.pop()
+            if id(value) in seen:
+                continue
+            seen.add(id(value))
+            kind = type(value)
+            if issubclass(kind, (Enum, EnumMeta)):
+                raise error(f"Cannot isolate shared Enum class default: {name}")
+            if kind is tuple or kind is frozenset or kind is torch.Size:
+                todo.extend(_static_seq_iter(value))
+            elif issubclass(kind, _SHARED_DEFAULT_TYPES):
+                raise error(f"Cannot isolate mutable class default: {name}")
+
+
 class _ModuleState:
     """Retain immediate references at every reachable ordinary state object.
 
@@ -385,9 +409,7 @@ class _ModuleState:
                     if id(cls) in checked_classes:
                         continue
                     checked_classes.add(id(cls))
-                    for name, default in type.__getattribute__(cls, "__dict__").items():
-                        if issubclass(type(default), (Enum, EnumMeta)):
-                            raise error(f"Cannot isolate shared Enum class default: {name}")
+                    _check_class_defaults(cls, error)
             members = tuple(_members(obj))
             if type(obj) not in (tuple, frozenset, torch.Size):
                 self.owners.add(id(obj))

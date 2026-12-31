@@ -781,6 +781,28 @@ def test_verifier_uses_source_input_flag_not_detach_default() -> None:
 
 
 @_LIVE_ENTRIES
+@pytest.mark.parametrize("place", ["list", "tensor", "tuple"])
+def test_module_cannot_inherit_shared_class_storage(place: str, entry: str, verify: bool) -> None:
+    class Parent(nn.Module):
+        history = {"list": [0], "tensor": torch.zeros(1), "tuple": ([0],)}[place]
+
+    class Child(Parent):
+        def forward(self, x):
+            target = self.history[0] if place == "tuple" else self.history
+            target[0] += 1
+            return x + 1
+
+    model = Child()
+    x = torch.zeros(2)
+    with pytest.raises(fx.proxy.TraceError, match="class default"):
+        _capture_entry(model, x, entry, verify)
+    target = model.history[0] if place == "tuple" else model.history
+    assert target[0] == 0 and not x.any() and not x._version
+    if place == "tensor":
+        assert target._version == 0
+
+
+@_LIVE_ENTRIES
 @pytest.mark.parametrize("binding", ["member", "nested", "type", "class_default"])
 def test_live_capture_refuses_shared_enum_state(entry: str, verify: bool, binding: str) -> None:
     from enum import Enum

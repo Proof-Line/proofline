@@ -217,7 +217,10 @@ attributes on the module, not the tensor. Tensor snapshots allow standard
 Keep Enum members and Enum classes out of the copied state, including
 class defaults. Deep copying a member returns the same singleton, so even
 a first attribute assignment would affect the original model. Store an
-ordinary immutable value (such as a mode string) instead.
+ordinary immutable value (such as a mode string) instead. Mutable class
+defaults, including tensors and containers inherited from a base class,
+also belong to the class rather than the copied model. Initialize them
+on each instance instead.
 
 Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call

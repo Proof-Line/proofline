@@ -564,7 +564,8 @@ attributes and nested state (including ordinary containers and slots). Even
 an increment inside a dictionary invalidates an otherwise identical output.
 Do not store Enum members or Enum types in operator state. They can
 share writable attributes with the original even after a deep copy.
-For a fixed mode, store its plain scalar value instead.
+For a fixed mode, store its plain scalar value instead. Put tensor or
+container state on the instance, not in shared class defaults.
 Do not store iterators, private random generators or opaque mutable objects
 on the module; their internal updates cannot be checked and the worker
 rejects them before timing.

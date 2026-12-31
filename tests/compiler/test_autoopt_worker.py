@@ -416,6 +416,23 @@ def test_worker_input_alias_cannot_disappear_across_snapshots(bench, binding, wh
 
 
 @pytest.mark.parametrize("reference", [True, False])
+def test_worker_refuses_shared_class_storage(bench, reference):
+    class Counter(torch.nn.Module):
+        counters = {"n": 0}
+
+        def forward(self, x):
+            self.counters["n"] += 1
+            return x + 1
+
+    model = Counter()
+    pair = (model, lambda x: x + 1)
+    row = bench(*(pair if reference else pair[::-1]), (torch.zeros(1),))
+    assert not row["parity_passed"] and "class default" in row["failure"]
+    assert not row["parity_checks"] and row["measured_us"] is None
+    assert model.counters == {"n": 0}
+
+
+@pytest.mark.parametrize("reference", [True, False])
 @pytest.mark.parametrize("binding", ["member", "key", "fresh", "class_default"])
 def test_worker_refuses_shared_enum_state(bench, reference, binding):
     from enum import IntEnum
