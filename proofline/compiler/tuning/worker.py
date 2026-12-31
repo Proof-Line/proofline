@@ -14,6 +14,7 @@ from proofline._tensor_snapshot import (
     _copy_callable,
     _copy_operands,
     _ModuleState,
+    _tensor_attributes,
     _tensor_or_base_has_grad,
 )
 
@@ -36,6 +37,7 @@ def _stamp(tensor):
         tensor.device,
         tensor.requires_grad,
         _tensor_or_base_has_grad(tensor),
+        _tensor_attributes(tensor),
         tensor.is_conj(),
         tensor.is_neg(),
     )

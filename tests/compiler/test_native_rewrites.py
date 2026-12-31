@@ -517,6 +517,68 @@ def test_requires_grad_without_accumulated_gradient_is_supported() -> None:
     assert graph.get_submodule("0").weight.requires_grad and x.grad is None
 
 
+@_LIVE_ENTRIES
+def test_snapshot_rejects_python_attributes_on_parameters(entry: str, verify: bool) -> None:
+    class Extra(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(1))
+            self.weight.scale = 3.
+
+        def forward(self, x):
+            return x + getattr(self.weight, "scale", 0.)
+
+    model = Extra()
+    x = torch.zeros(2, 4)
+    assert model(x).eq(3).all()
+    with pytest.raises(fx.proxy.TraceError, match="attribute"):
+        _capture_entry(model, x, entry, verify)
+    assert model.weight.scale == 3. and not x.any()
+
+
+@pytest.mark.parametrize("place", ["input", "base", "nested", "proxy", "registry"])
+def test_fx_tensor_attribute_writes_are_not_pure(place: str) -> None:
+    class Change(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("buf", torch.zeros(4))
+
+        def forward(self, x):
+            if place == "proxy":
+                x.calls = 1
+            elif place == "registry":
+                self._buffers["buf"].calls = 1
+            return x + self.buf
+
+    model = Change()
+    base = torch.zeros(4)
+    x = base[:] if place == "base" else base
+    if place in ("input", "base", "nested"):
+        target = model.buf if place == "nested" else base
+        target.calls = [0]
+    with pytest.raises(fx.proxy.TraceError, match="attribute|assign"):
+        optimize_fx_module(model, x, semantics="exact")
+    assert getattr(base, "calls", None) == ([0] if place in ("input", "base") else None)
+    assert getattr(model.buf, "calls", None) == ([0] if place == "nested" else None)
+
+
+def test_standard_buffer_registration_metadata_is_not_custom_state() -> None:
+    class Standard(nn.Module):
+        def __init__(self):
+            super().__init__()
+            if hasattr(nn, "Buffer"):
+                self.value = nn.Buffer(torch.ones(2), persistent=False)
+            else:
+                self.register_buffer("value", torch.ones(2), persistent=False)
+
+        def forward(self, x):
+            return x + self.value
+
+    sample = torch.ones(2)
+    graph, _ = optimize_fx_module(Standard(), sample)
+    assert graph(sample).eq(2.).all()
+
+
 class _SnapshotConfig(nn.Module):
     def __init__(self, kind: str) -> None:
         super().__init__()

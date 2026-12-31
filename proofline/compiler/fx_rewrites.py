@@ -429,7 +429,7 @@ class _ValueProxy(fx.Proxy):
     def __setattr__(self, name: str, value: Any) -> None:
         # Assigning to e.g. weight.data modifies the proxy, not the tensor;
         # FX does not generate a runtime assignment.
-        if name in {"data", "grad", "_grad", "requires_grad", "_is_param", "_is_buffer"}:
+        if name not in {"node", "tracer"} or name in vars(self):
             raise fx.proxy.TraceError(f"Cannot assign tensor.{name} during FX capture")
         super().__setattr__(name, value)
 
@@ -439,8 +439,8 @@ class _BufferProxy(_ValueProxy):
 
     def __init__(self, node: fx.Node, tracer: _BufferTracer, shape: torch.Size) -> None:
         super().__init__(node, tracer)
-        self._shape = shape
-        self._specialized = tracer.specialized
+        object.__setattr__(self, "_shape", shape)
+        object.__setattr__(self, "_specialized", tracer.specialized)
 
     @property
     def shape(self) -> torch.Size:

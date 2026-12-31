@@ -454,6 +454,30 @@ def test_worker_does_not_validate_two_reset_snapshots(bench, where):
     assert x.item() == 1.
 
 
+@pytest.mark.parametrize("where", ["model", "input", "write_model", "write_input"])
+def test_worker_refuses_tensor_attribute_mutations(bench, where):
+    class Op(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = torch.nn.Parameter(torch.ones(2))
+
+        def forward(self, x):
+            target = self.p if where.endswith("model") else x
+            if where.startswith("write"):
+                target.calls = 1
+            return x + getattr(target, "offset", 0.)
+
+    model = Op()
+    x = torch.ones(2)
+    if not where.startswith("write"):
+        target = model.p if where == "model" else x
+        target.offset = 0.
+    row = bench(torch.nn.Identity(), model, (x,))
+    assert not row["parity_passed"] and row["measured_us"] is None
+    assert row["parity_checks"] == 0
+    assert not hasattr(model.p, "calls") and not hasattr(x, "calls")
+
+
 def test_worker_declines_operand_copies_that_keep_caller_storage(bench):
     class Aliased(torch.Tensor):
         def __deepcopy__(self, memo):

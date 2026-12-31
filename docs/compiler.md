@@ -178,7 +178,9 @@ snapshots. Otherwise both sides of a verification could lose the same
 gradient. Use a separate model with empty gradients for inference. FX
 also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`
 or `._base`: neither autograd history nor the identity of optional
-attributes is part of a detached inference snapshot.
+attributes is part of a detached inference snapshot. Keep custom Python
+attributes on the module, not the tensor. Tensor snapshots allow standard
+`nn.Buffer` registration flags but refuse arbitrary attached state.
 
 Live capture also declines
 modules with call hooks, instance-level forward overrides or custom call

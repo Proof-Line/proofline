@@ -200,6 +200,9 @@ _STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace, functools.partia
 
 def _members(obj: Any) -> Iterator[tuple[str, Any]]:
     """Ordered edges, including keys. Never ask user objects for equality or repr."""
+    if isinstance(obj, torch.Tensor):
+        yield from _static_dict_items(_static_instance_dict(obj))
+        return
     if isinstance(obj, functools.partial):
         for name in ("func", "args", "keywords"):
             yield name, vars(functools.partial)[name].__get__(obj)
@@ -220,12 +223,33 @@ def _members(obj: Any) -> Iterator[tuple[str, Any]]:
             yield key if type(key) is str else "<attr>", value
 
 
-def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
-    """Check before detach or deepcopy, which can drop accumulated gradients."""
+def _view_chain(t: torch.Tensor) -> Iterator[torch.Tensor]:
     cur: Any = t
     seen: set[int] = set()
     while torch.is_tensor(cur) and id(cur) not in seen:
         seen.add(id(cur))
+        yield cur
+        cur = cur._base
+
+
+def _tensor_attributes(t: torch.Tensor, error: type[Exception] = ValueError) -> bool | None:
+    """Parameter reconstruction and detach need not preserve Python payloads."""
+    persistent = None
+    for cur in _view_chain(t):
+        attrs = _static_instance_dict(cur)
+        if not attrs:
+            continue
+        # nn.Buffer is a plain tensor with two registration flags.
+        if len(attrs) != 2 or attrs.get("_is_buffer") is not True or type(attrs.get("persistent")) is not bool:
+            raise error("Cannot snapshot custom tensor attributes")
+        if cur is t:
+            persistent = attrs["persistent"]
+    return persistent
+
+
+def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
+    """Check before detach or deepcopy, which can drop accumulated gradients."""
+    for cur in _view_chain(t):
         if cur.is_leaf or cur.retains_grad:
             grad = cur.grad
         else:
@@ -238,7 +262,6 @@ def _tensor_or_base_has_grad(t: torch.Tensor) -> bool:
                 grad = cur.grad
         if grad is not None:
             return True
-        cur = cur._base
     return False
 
 
@@ -261,8 +284,11 @@ class _ModuleState:
         while todo:
             path, obj = todo.pop()
             if isinstance(obj, torch.Tensor):
-                if id(obj) not in self.tensors and _tensor_or_base_has_grad(obj):
-                    raise error(f"Cannot snapshot accumulated .grad at {path}")
+                if id(obj) not in self.tensors:
+                    if _tensor_or_base_has_grad(obj):
+                        raise error(f"Cannot snapshot accumulated .grad at {path}")
+                    _tensor_attributes(obj, error)
+                    self.bindings.append((path, obj, tuple(_members(obj))))
                 self.tensor_edges.append((path, obj))
                 self.tensors.setdefault(id(obj), (path, obj))
                 self.owners.add(_storage_key(obj))
@@ -365,7 +391,8 @@ def _check_views(
             layout = (tuple(t.stride()), t.storage_offset()) if t.layout == torch.strided else ()
             result.append((
                 name, objects.setdefault(id(t), len(objects)), groups.setdefault(storage, len(groups)),
-                None if converted else (type(t), t.device, t.dtype, t.requires_grad), t.layout, tuple(t.shape), layout,
+                None if converted else (type(t), t.device, t.dtype, t.requires_grad, _tensor_attributes(t, error)),
+                t.layout, tuple(t.shape), layout,
                 t.is_conj(), t.is_neg(),
             ))
         return result, list(groups)
@@ -466,4 +493,5 @@ def _operand_tensors(
         if isinstance(t, torch.Tensor):
             if _tensor_or_base_has_grad(t):
                 raise error(f"Cannot snapshot accumulated .grad at input {i}")
+            _tensor_attributes(t, error)
             yield str(i), t
