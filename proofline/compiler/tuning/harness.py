@@ -54,7 +54,18 @@ TARGET_DTYPE = {str(dtype)!r}
 @lru_cache(maxsize=32)
 def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     """Bundle ordinary Python source, pinning just the public entry's defaults."""
-    body = Path(__file__).with_name("worker.py").read_text(encoding="utf-8")
+    root = Path(__file__).parent
+    body = (root / "worker.py").read_text(encoding="utf-8")
+    # Inline local dependencies without depending on import formatting.
+    lines = body.splitlines(keepends=True)
+    for node in reversed(ast.parse(body).body):
+        if isinstance(node, ast.ImportFrom) and node.level:
+            if node.level != 1 or node.module != "worker_inputs":
+                raise ValueError(f"Unexpected worker dependency: {node.module}")
+            lines[node.lineno - 1 : node.end_lineno] = [
+                (root / "worker_inputs.py").read_text(encoding="utf-8")
+            ]
+    body = "".join(lines)
     wrapper = f"""
 def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}, trial_key=None):
     result = _benchmark_candidate(

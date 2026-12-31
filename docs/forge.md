@@ -540,6 +540,16 @@ target, dtype, backend, configuration and source. Bind an implementation
 matching that candidate; the harness times callables supplied by the worker.
 Pass `trial_key=trial["trial_key"]` to `measure.benchmark_candidate` and write
 a JSON array of those returned objects to `results.json` (or use `-` for stdin).
+
+For callable experiments the harness takes a flat sequence of plain tensors
+on one CPU or CUDA device. It samples private dense owners (versions 0 or 1)
+and their strided views, preserving repeated argument identity, full storage,
+offsets, strides and address residues modulo 64. It does not preserve absolute
+addresses or simulate arbitrary Python objects. Unsupported state such as
+autograd, custom storage attributes or shared CPU backing returns a failure
+without a timing. Use trusted, pure functions: this is not a sandbox for
+closures or module state.
+
 A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.

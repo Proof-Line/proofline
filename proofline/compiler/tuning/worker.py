@@ -7,6 +7,8 @@ import time
 
 import torch
 
+from .worker_inputs import _sample_inputs, _UnsupportedSample
+
 
 def _bootstrap_ci95(samples, seed=0, n_boot=400):
     if len(samples) < 2:
@@ -19,47 +21,6 @@ def _bootstrap_ci95(samples, seed=0, n_boot=400):
         for _ in range(n_boot)
     )
     return [round(meds[int(0.025 * n_boot)], 4), round(meds[int(0.975 * n_boot)], 4)]
-
-
-def _clone_value(v, _storages=None):
-    if _storages is None:
-        _storages = {}
-    if torch.is_tensor(v):
-        base = v.detach()
-        if (
-            base.layout == torch.strided
-            and not base.is_conj()
-            and not base.is_neg()
-            and all(s >= 0 for s in base.stride())
-        ):
-            src_st = base.untyped_storage()
-            key = (src_st._cdata, base.device)
-            if key not in _storages:
-                nbytes = src_st.nbytes()
-                raw = torch.empty(nbytes, dtype=torch.uint8, device=base.device)
-                if nbytes > 0:
-                    raw.copy_(
-                        torch.empty(0, dtype=torch.uint8, device=base.device).set_(
-                            src_st, 0, (nbytes,), (1,)
-                        )
-                    )
-                _storages[key] = raw.untyped_storage()
-            cloned = torch.empty(0, dtype=base.dtype, device=base.device)
-            cloned.set_(
-                _storages[key],
-                base.storage_offset(),
-                tuple(base.shape),
-                tuple(base.stride()),
-            )
-            return cloned
-        return base.clone()
-    if isinstance(v, list):
-        return [_clone_value(item, _storages) for item in v]
-    if isinstance(v, tuple):
-        return tuple(_clone_value(item, _storages) for item in v)
-    if isinstance(v, dict):
-        return {k: _clone_value(val, _storages) for k, val in v.items()}
-    return v
 
 
 def _values_match(a, b, rtol, atol):
@@ -96,19 +57,25 @@ def _values_match(a, b, rtol, atol):
     return a == b
 
 
+@torch.inference_mode(False)
+@torch.no_grad()
 def _benchmark_candidate(
     ref_fn, cand_fn, inputs, *, warmup, iters, l2_flush_mb, rtol, atol, trial_key
 ):
     """Run FP32 parity check + L2-flushed interleaved timing for one candidate."""
-    base_inputs = tuple(inputs)
-    use_cuda = torch.cuda.is_available() and any(
-        torch.is_tensor(x) and x.is_cuda for x in base_inputs
-    )
-    cuda_dev = next(
-        (x.device for x in base_inputs if torch.is_tensor(x) and x.is_cuda), None
-    )
-    ref_inputs = _clone_value(base_inputs)
-    cand_inputs = _clone_value(base_inputs)
+    try:
+        ref_inputs = _sample_inputs(inputs)
+        cand_inputs = _sample_inputs(inputs)
+    except _UnsupportedSample as exc:
+        return {
+            "trial_key": trial_key,
+            "failure": str(exc),
+            "parity_passed": False,
+            "measured_us": None,
+            "max_abs_diff": None,
+        }
+    cuda_dev = ref_inputs[0].device
+    use_cuda = cuda_dev.type == "cuda"
     with torch.no_grad():
         y_ref = ref_fn(*ref_inputs)
         y_cand = cand_fn(*cand_inputs)
@@ -140,15 +107,15 @@ def _benchmark_candidate(
         else None
     )
     for _ in range(warmup):
-        ref_fn(*_clone_value(base_inputs))
-        cand_fn(*_clone_value(base_inputs))
+        ref_fn(*_sample_inputs(inputs))
+        cand_fn(*_sample_inputs(inputs))
     if use_cuda:
         torch.cuda.synchronize()
     ref_us, cand_us = [], []
     for i in range(iters):
         order = ("ref", "cand") if (i % 2 == 0) else ("cand", "ref")
         for tag in order:
-            call_inputs = _clone_value(base_inputs)
+            call_inputs = _sample_inputs(inputs)
             if flush_buf is not None:
                 flush_buf.zero_()
             if use_cuda:
