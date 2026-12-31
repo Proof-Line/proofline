@@ -4,6 +4,7 @@ from proofline.optimization.candidate import (
     OptimizationCandidate as OptimizationCandidate,
 )
 from proofline.optimization.candidate import ScopedEvidence as ScopedEvidence
+from proofline.optimization.experiments import TrialQuote as TrialQuote
 from proofline.optimization.problem import ObservationContract as ObservationContract
 from proofline.optimization.problem import OptimizationLimits as OptimizationLimits
 from proofline.optimization.problem import OptimizationProblem as OptimizationProblem

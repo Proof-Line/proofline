@@ -259,6 +259,40 @@ An implementation with a recorded counterexample is held out of both
 rankings for investigation; this is not a claim it failed on other devices.
 Neither ranking authorizes deployment.
 
+### Choose a next experiment under a budget
+
+```python
+run = pl.Engine("h100").study(
+    small, region=0, budget=pl.SearchBudget(max_trials=3, gpu_seconds=0.3, cost_usd=0.03),
+).research(via="einsum")
+# Example caps from an external scheduler, not estimated or actual kernel times.
+quotes = {key: pl.TrialQuote(gpu_seconds=0.15, cost_usd=0.01) for key in run.ids}
+preview = run.propose(limit=2, quotes=quotes)
+print(preview["proposed"], preview["excluded"], preview["after"])
+allocation = run.propose(limit=2, quotes=quotes, reserve=True)
+local = run.propose()  # a separate, free CPU experiment, sharing the trial budget
+if local["proposed"]:
+    key = local["proposed"][0]["candidate_id"]
+    run.execute(key, seed=27, warmup=2, iters=9)
+```
+
+The study generates candidates; the research session chooses **experiments**
+on that shortlist. A preview changes nothing. For a quoted target trial the
+caller must supply a conservative cap for the entire attempt, not just the
+timed kernel. Reserving debits the full quote once per entry in this local
+session, with no refund. This neither launches a job nor controls a remote
+meter. A reservation is not a measurement. `trials_used` counts only started
+local trials; the remaining balance includes both kinds of debit.
+
+Selection first screens the model shortlist. Among eligible entries it
+greedily prefers more new questions per largest share of remaining slots,
+GPU seconds or dollars. Questions cover algorithm numerics, dispatch and
+the particular executable's latency. Shared questions count once per
+batch; model rank breaks ties. This is a coverage heuristic, not expected
+bits of information or a globally optimal allocation. Previously timed CPU
+entries leave the local queue; explicit repeat trials remain possible if
+budget allows. The two queues never share observations.
+
 ### Can two operations run at the same time?
 
 ```python

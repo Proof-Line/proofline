@@ -7,12 +7,14 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
-from proofline._utils import strict_int
-from proofline.compiler.forge.einsum import BASELINE_ENTRY, MATRIX_ENTRY, TREE_ENTRY
+from proofline._utils import strict_bool, strict_int
+from proofline.compiler.forge.einsum import MATRIX_ENTRY
+from proofline.host.experiment_plan import cpu_entry, plan_experiments
 from proofline.host.models import load_source_file
+from proofline.optimization.experiments import LOCAL, Allowance, TrialQuote
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Iterator, Mapping
     from types import ModuleType
 
     from proofline.host.study import OptimizationStudy, ProposalSource
@@ -32,7 +34,9 @@ class OptimizationResearch:
         # A detached constraint image can carry no price. Do not turn its
         # zero placeholder into a claim that execution is free.
         self._hourly_usd = study.engine.device.hourly_usd or None
-        self._limit = study.problem.budget.max_trials
+        self._remaining = Allowance.start(study.problem.budget)
+        self._gpu = study.engine.device.vendor != "cpu"
+        self._reserved: set[str] = set()
         self._used = 0
         self._offers = {item.revision: item for item in offers}
         if len({item.comparison_revision for item in offers}) > 1:
@@ -60,8 +64,41 @@ class OptimizationResearch:
         from proofline.host.research_reports import compare
 
         return compare(
-            self._problem, tuple(self._offers.values()), self._hourly_usd, context_revision
+            self._problem,
+            tuple(self._offers.values()),
+            self._hourly_usd,
+            context_revision,
         )
+
+    def propose(
+        self,
+        limit: int = 1,
+        *,
+        quotes: Mapping[str, TrialQuote] | None = None,
+        reserve: bool = False,
+    ) -> dict[str, Any]:
+        """Preview local experiments or allocate quoted target trials.
+
+        Explicit target reservations debit their full caps before handoff.
+        They do not submit work or enter observations. Local trials are
+        always charged by verify/execute, never by a preview.
+        """
+        strict_bool(reserve, "reserve")
+        if reserve and quotes is None:
+            raise ValueError("Only quoted target experiments can be reserved")
+        report, remaining = plan_experiments(
+            self._offers,
+            self.compare(),
+            self._remaining,
+            limit,
+            quotes=quotes,
+            gpu=self._gpu,
+            reserved=self._reserved,
+        )
+        if reserve:
+            self._reserved.update(item["candidate_id"] for item in report["proposed"])
+            self._remaining = remaining
+        return {**report, "reserved": reserve and bool(report["proposed"])}
 
     @property
     def trials_used(self) -> int:
@@ -85,11 +122,10 @@ class OptimizationResearch:
         from proofline.experiments.contractions import CpuTrial, run_tree
 
         candidate = self.inspect(candidate_id)
-        if candidate.entry_point not in (BASELINE_ENTRY, TREE_ENTRY):
+        if not cpu_entry(candidate):
             raise ValueError("Local execution requires a generated Torch contraction")
         trial = CpuTrial(seed, warmup, iters)
-        if self._limit is not None and self._used >= self._limit:
-            raise ValueError("Trial budget exhausted")
+        self._remaining = self._remaining.debit(LOCAL)
         self._used += 1
         with _generated_module(candidate) as module:
             updated = run_tree(module, candidate, trial)

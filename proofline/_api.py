@@ -24,6 +24,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "host.study": ("OptimizationStudy", "SiteCase"),
     "host.research": ("OptimizationResearch",),
     "optimization.candidate": ("FrozenFacts", "OptimizationCandidate", "ScopedEvidence"),
+    "optimization.experiments": ("TrialQuote",),
     "optimization.problem": (
         "ObservationContract",
         "OptimizationLimits",
