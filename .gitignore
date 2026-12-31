@@ -15,4 +15,6 @@ tmp_*/
 .ruff_cache/
 proofline/_native*.so
 proofline/_native*.pyd
+proofline/bin/proofline-tcb
+proofline/bin/proofline-tcb.exe
 CMakeUserPresets.json
