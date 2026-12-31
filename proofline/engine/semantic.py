@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 from proofline._native.semantic_cost import Pricing, Projection, Workload
 from proofline._utils import strict_int
 from proofline.config import settings
+from proofline.host.workload import WorkloadAxes
 from proofline.serving.generation import _routing, serving_policy
 from proofline.serving.quantization import LLMQuantSpec, native_encoding
 
@@ -41,12 +42,9 @@ class Invocation:
         lm_head_dtype: str | None = None,
         embed_dtype: str | None = None,
     ) -> Invocation:
-        batch_size = strict_int(batch_size, "batch_size", min_val=1)
-        prompt_len = strict_int(prompt_len, "prompt_len", min_val=1)
+        axes = WorkloadAxes(batch_size, prompt_len, context_len)
         gen_len = strict_int(gen_len, "gen_len", min_val=0)
-        if context_len is not None:
-            context_len = strict_int(context_len, "context_len", min_val=1)
-        workload: Workload = Workload(batch_size, prompt_len, gen_len, context_len)
+        workload = Workload(axes.batch_size, axes.prompt_len, gen_len, axes.context_len)
         model: Model = subject.model
         # The serving reader also recognizes decoders in linked Python source.
         decoder: bool = model.shape is not None
@@ -58,9 +56,7 @@ class Invocation:
             model if decoder else subject.graph, workload
         )
         revision: str = subject.workload_revision(
-            batch_size=batch_size,
-            prompt_len=prompt_len,
-            context_len=context_len,
+            **axes.options(),
             **({"gen_len": gen_len} if decoder else {}),
         )
         return cls(

@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from proofline.host.documents import read_json
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline._native.semantic_graph import Program
@@ -56,9 +57,7 @@ def workload_revision(
         {
             "program": semantic_revision,
             "bindings": binding_revision,
-            "B": batch_size,
-            "T": prompt_len,
-            "S": prompt_len if context_len is None else context_len,
+            **WorkloadAxes(batch_size, prompt_len, context_len).symbols(),
             "options": flags,
         },
     )

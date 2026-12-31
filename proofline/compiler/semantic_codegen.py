@@ -12,6 +12,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from proofline.host.workload import WorkloadAxes
+
 if TYPE_CHECKING:
     from proofline.compiler.fx_triton_codegen import LiveModule
     from proofline.compiler.lowering.partition import KernelProgram
@@ -393,13 +395,8 @@ def prepare_execution(
     context_len: int | None = None,
 ) -> Execution:
     """Materialize an executable tape with explicit state and observable exits."""
-    data: Record = subject.graph.evaluate(
-        {
-            "B": batch_size,
-            "T": prompt_len,
-            "S": prompt_len if context_len is None else context_len,
-        }
-    )
+    axes = WorkloadAxes(batch_size, prompt_len, context_len)
+    data: Record = subject.graph.evaluate(axes.symbols())
     tape: Execution = Execution()
     storage: dict[int, _Value] = {}
     producers: dict[int, _Value] = {}

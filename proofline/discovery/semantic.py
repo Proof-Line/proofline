@@ -9,12 +9,13 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline._utils import strict_bool, strict_int
+from proofline._utils import strict_bool
 from proofline.config import effective_settings
 from proofline.discovery.target import Target, reduction_target, study_target
 from proofline.hardware.formats import NumericFormat, dtype_bytes, format_spec
 from proofline.host.ir import BoundTarget, SemanticInput
 from proofline.host.regions import Site, all_sites, select_site
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline._native.semantic_search import Contraction, Projection
@@ -253,11 +254,7 @@ def discover_ir(
         raise ValueError("Expression search options apply to egraph and expr only")
     if action in ("egraph", "expr") and {"atomic_dims", "verify_z3", "emit_code"}.intersection(options):
         raise ValueError("Contraction options apply to einsum only")
-    axes: Report = dict(
-        batch_size=strict_int(batch_size, "batch_size", min_val=1),
-        prompt_len=strict_int(prompt_len, "prompt_len", min_val=1),
-        context_len=None if context_len is None else strict_int(context_len, "context_len", min_val=1),
-    )
+    axes: Report = WorkloadAxes(batch_size, prompt_len, context_len).options()
     with study_target(target) as device:
         dt: str = effective_settings("discover")["dtype"] if dtype is None else dtype
         sites: list[Site] = all_sites(semantic, **axes)

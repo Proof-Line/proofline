@@ -11,14 +11,14 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeAlias, TypedDict
+from typing import TYPE_CHECKING, Any, TypeAlias
 
-from proofline._utils import strict_int
 from proofline.config import current_config, effective_settings
 from proofline.config.domains import numeric_domain
 from proofline.config.export import CHOICES
 from proofline.host.documents import write_report
 from proofline.host.ir import BoundTarget, SemanticInput, physical
+from proofline.host.workload import WorkloadAxes
 from proofline.source import from_ir
 
 if TYPE_CHECKING:
@@ -31,22 +31,6 @@ if TYPE_CHECKING:
 
 Model: TypeAlias = SemanticInput | Mapping[str, Any] | str | Path
 Record: TypeAlias = dict[str, Any]
-
-
-class _Workload(TypedDict):
-    batch_size: int
-    prompt_len: int
-    context_len: int
-
-
-def _workload(batch_size: int, prompt_len: int, context_len: int | None) -> _Workload:
-    return {
-        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-        "context_len": strict_int(
-            prompt_len if context_len is None else context_len, "context_len", min_val=1
-        ),
-    }
 
 
 def execution_revision(
@@ -71,16 +55,12 @@ def execution_revision(
     )
 
 
-def _source_options(subject: SemanticInput, workload: _Workload) -> Record:
+def _source_options(subject: SemanticInput, workload: WorkloadAxes) -> Record:
     # The graph evaluator binds B/T/S at invocation. Link those same symbols
     # here so source rewrites and the physical schedule see the same shapes.
     options: Record = subject.link_options
     bindings: Any = options["bindings"]
-    for name, value in (
-        ("B", workload["batch_size"]),
-        ("T", workload["prompt_len"]),
-        ("S", workload["context_len"]),
-    ):
+    for name, value in workload.symbols().items():
         if isinstance(bindings, dict):
             bindings.setdefault(name, value)
         elif not any(item.partition("=")[0].strip() == name for item in bindings):
@@ -94,7 +74,7 @@ def _package(
     output: Path,
     backend: str,
     dtype: str,
-    workload: _Workload,
+    workload: WorkloadAxes,
     semantics: str,
     revision: str,
 ) -> Record:
@@ -116,13 +96,13 @@ def _package(
             dtype=dtype,
             verify_cpu=False,
             package_semantics=semantics,
-            **workload,
+            **workload.resolved(),
         )
         sources["_triton.py"] = report.pop("combined_code")
         sources["__init__.py"] = report.pop("entry_code")
     else:
         report = lower_semantic_to_python(
-            subject, target.constraints, dtype=dtype, **workload
+            subject, target.constraints, dtype=dtype, **workload.resolved()
         )
         report["runtime"] = "torch"
         sources["__init__.py"] = report.pop("combined_code")
@@ -135,7 +115,7 @@ def _package(
         "entry_point": "run_fused_module",
         "workload_revision": revision,
         "state": "external",
-        "workload": workload,
+        "workload": workload.resolved(),
         "dtype": dtype,
         "files": list(sources),
     }
@@ -152,7 +132,7 @@ def _kernels(
     output: Path,
     backend: str,
     dtype: str,
-    workload: _Workload,
+    workload: WorkloadAxes,
     revision: str,
     training: bool,
 ) -> Record:
@@ -167,7 +147,7 @@ def _kernels(
     files: dict[str, str] = {}
     flags: dict[str, bool] = {"training": True} if training else {}
     canonical: str = target.constraints.canonical_format(dtype)
-    for site in kernel_regions(subject, **workload, training=training):
+    for site in kernel_regions(subject, **workload.resolved(), training=training):
         # A bias, attention mask or non-unit scale changes the launch ABI even
         # when the matrix sizes coincide. Keep incompatible sites distinct.
         key: str = json.dumps(
@@ -211,7 +191,7 @@ def _kernels(
             if field in site
         }
         occurrence["workload_revision"] = subject.workload_revision(
-            **workload,
+            **workload.resolved(),
             dtype=canonical,
             region=site["id"],
             **flags,
@@ -223,7 +203,7 @@ def _kernels(
         "training": training,
         "workload_revision": revision,
         "dtype": dtype,
-        "workload": workload,
+        "workload": workload.resolved(),
         "output": str(output),
         "files": list(files.values()),
         "schedules": list(schedules.values()),
@@ -259,7 +239,7 @@ def compile_policy(**overrides: Any) -> Record:
 def _compile(
     subject: SemanticInput,
     target: BoundTarget,
-    workload: _Workload,
+    workload: WorkloadAxes,
     *,
     dtype: str | None,
     mode: str,
@@ -354,7 +334,7 @@ def _compile(
         selected_dtype,
         eval_mode=eval_mode,
         include_backward=include_backward,
-        **workload,
+        **workload.resolved(),
     )
     planned["workload_revision"] = revision
     planned["compile_contract"] = {
@@ -372,7 +352,7 @@ def _compile(
             "atol": policy["atol"],
             "rtol": policy["rtol"],
         },
-        "workload": workload,
+        "workload": workload.resolved(),
     }
     if emit_source is not None and project_root is None:
         planned["package"] = _package(
@@ -419,7 +399,7 @@ def compile_ir(
     """
     subject: SemanticInput = SemanticInput.coerce(model)
     policy: Record = effective_settings("compile")
-    workload: _Workload = _workload(batch_size, prompt_len, context_len)
+    workload = WorkloadAxes(batch_size, prompt_len, context_len)
     mode = policy["mode"] if mode is None else mode
     if memory_budget_mb is None:
         memory_budget_mb = policy["memory_budget_mb"]
@@ -452,7 +432,7 @@ def compile_ir(
                 # Only joint backward planners have a retained-activation
                 # budget. Inference memory caps belong to the source plan.
                 memory_budget_mb=memory_budget_mb if mode == "training" else None,
-                **workload,
+                **workload.resolved(),
             )
         return result
 
@@ -479,7 +459,7 @@ def optimize_ir(
     from proofline.compiler.optimizer import optimize_module
 
     policy: Record = effective_settings("optimize")
-    workload: _Workload = _workload(batch_size, prompt_len, context_len)
+    workload = WorkloadAxes(batch_size, prompt_len, context_len)
     if mode is None:
         mode = (
             "training"
@@ -534,7 +514,7 @@ def optimize_ir(
             eval_mode=eval_mode,
             include_backward=include_backward,
             memory_budget_mb=memory_budget_mb,
-            **workload,
+            **workload.resolved(),
             **options,
         )
         if not include_source_plan:

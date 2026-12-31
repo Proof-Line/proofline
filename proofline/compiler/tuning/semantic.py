@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline._utils import strict_int
 from proofline.compiler.tuning.search import operator_target, project_spec
 from proofline.config import effective_settings
 from proofline.hardware.devices import GPU
 from proofline.host.ir import BoundTarget
 from proofline.host.operators import Operator, kernel_dtype, product_storage
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -145,13 +145,7 @@ def bind_operator(
     from proofline.host.kernels import site_dtype, site_widths
     from proofline.host.regions import kernel_regions, scaffold_dimensions, select_site
 
-    workload: dict[str, Any] = {
-        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-        "context_len": strict_int(context_len, "context_len", min_val=1)
-        if context_len is not None
-        else None,
-    }
+    workload = WorkloadAxes(batch_size, prompt_len, context_len).options()
     sites: list[dict[str, Any]] = kernel_regions(subject, family, **workload)
     site: dict[str, Any] = select_site(sites, region, family=family)
     dimensions: dict[str, Any] = scaffold_dimensions(site)

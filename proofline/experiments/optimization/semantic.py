@@ -5,37 +5,27 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from proofline.compiler.optimization_input import OptimizationInput
 from proofline.experiments.optimization.memory import _estimate_dag_peak_mem_mb
-from proofline.experiments.optimization.runtime import _strict_int
 from proofline.graph.ir import ComputeDAG
 from proofline.graph.semantic import read_dag
 from proofline.graph.stage_checks import check_dag
 from proofline.graph.trace import require_complete_report
 from proofline.hardware.devices import GPU, _dtype_key
 from proofline.host.ir import SemanticInput
+from proofline.host.workload import WorkloadAxes
 
 
 @dataclass(frozen=True, slots=True)
-class Invocation:
+class Invocation(WorkloadAxes):
     """One request shared by the baseline, all rewrites and the actual benchmark."""
 
-    batch_size: int = 1
-    prompt_len: int = 1
-    context_len: int | None = None
-
-    def __post_init__(self) -> None:
-        _strict_int(self.batch_size, "batch_size", min_val=1)
-        _strict_int(self.prompt_len, "prompt_len", min_val=1)
-        if self.context_len is not None:
-            _strict_int(self.context_len, "context_len", min_val=1)
-
-    def options(self) -> dict[str, Any]:
-        return asdict(self)
+    # AutoLoop session JSON accepts only Python integers, not array scalars.
+    _allow_integral = False
 
     def identity(
         self, subject: SemanticInput, dtype: str, eval_mode: bool
@@ -264,8 +254,7 @@ def external_pair(
     request: Invocation = Invocation(**cfg["invocation"])
     dtype: str = _dtype_key(cfg["dtype"])
     expected: dict[str, Any] = {
-        **request.options(),
-        "context_len": request.context_len or request.prompt_len,
+        **request.resolved(),
         "constraint_revision": cfg["constraint_revision"],
         "eval_mode": cfg["eval_mode"],
         "dtype": dtype,

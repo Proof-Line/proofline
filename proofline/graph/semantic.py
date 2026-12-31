@@ -13,6 +13,7 @@ from proofline.graph.ir import ComputeDAG, OpNode
 from proofline.graph.storage import price_stages, storage_layout
 from proofline.graph.trace import CompleteTrace, PartialTrace
 from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline.host.ir import SemanticInput
@@ -56,11 +57,7 @@ def dimensions(
     context_len: int | None = None,
     training: bool = False,
 ) -> dict[str, float]:
-    dims: dict[str, float] = {
-        "B": batch_size,
-        "T": prompt_len,
-        "S": prompt_len if context_len is None else context_len,
-    }
+    dims: dict[str, float] = {**WorkloadAxes(batch_size, prompt_len, context_len).symbols()}
     if training:
         dims["full_logits"] = 1
     return dims
