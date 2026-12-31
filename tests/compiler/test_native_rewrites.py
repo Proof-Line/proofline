@@ -332,6 +332,107 @@ def test_fx_probe_does_not_renormalize_parameters_before_first_call(with_buffer:
     assert model.weight.sum().item() == 7.
 
 
+def _by_identity(a, b):
+    return a + 1 if a is b else a - 1
+
+
+_LIVE_ENTRIES = pytest.mark.parametrize(("entry", "verify"), [
+    ("exact", True), ("algebraic", True), ("recurrence", True),
+    ("discovery", True), ("discovery", False), ("forge", True), ("forge", False),
+])
+
+
+def _capture_entry(model: nn.Module, args: Any, entry: str, verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import (
+        detect_recurrence_semiring_in_module,
+        discover_fx_rewrites,
+    )
+
+    if entry == "discovery":
+        discover_fx_rewrites(model, args, "h100", verify_numeric=verify)
+    elif entry == "recurrence":
+        detect_recurrence_semiring_in_module(model, args, "h100")
+    elif entry == "forge":
+        lower_fx_module_to_triton(model, args, "h100", verify_cpu=verify)
+    else:
+        optimize_fx_module(model, args, semantics=entry)
+
+
+@_LIVE_ENTRIES
+def test_repeated_input_identity_cannot_change_the_symbolic_program(entry: str, verify: bool) -> None:
+    class Decision(nn.Module):
+        def forward(self, x, y):
+            return _by_identity(x, y)
+
+    x = torch.zeros(4, 8)
+    raw = x, x
+    model = Decision()
+    assert model(*raw).eq(1).all()
+    with pytest.raises(ValueError if entry == "forge" else fx.proxy.TraceError, match="identity"):
+        _capture_entry(model, raw, entry, verify)
+    assert not x.any() and x._version == 0
+
+
+@pytest.mark.parametrize("branch", ["literal", "parent", "effect", "output", "id", "rng"])
+def test_repeated_input_identity_checks_structure_not_first_output(branch: str) -> None:
+    class Decision(nn.Module):
+        def forward(self, x, y, z):
+            if branch == "literal":
+                return x + (1 if x is not z else 2)
+            if branch == "parent":
+                return x + (x if x is not z else y)
+            if branch == "effect":
+                if x is z:
+                    y.add_(1)
+                return x
+            if branch == "output":
+                return {"x": x if x is z else y}
+            if branch == "id":
+                return x + int(id(x) == id(z))
+            if x is z:
+                torch.rand(1)
+            return x
+
+    x = torch.zeros(2)
+    y = x.clone()
+    state = torch.random.get_rng_state()
+    with pytest.raises(fx.proxy.TraceError, match="identity"):
+        optimize_fx_module(Decision(), (x, y, x))
+    assert torch.equal(state, torch.random.get_rng_state()) and not x.any() and not y.any()
+
+
+@pytest.mark.parametrize("mode", ["exact", "algebraic"])
+def test_repeated_inputs_keep_independent_argument_slots(mode: str) -> None:
+    class Combine(nn.Module):
+        def forward(self, a, b, c):
+            return (a + b) * c, {"first": a, "last": c}
+
+    x, y = torch.ones(2), torch.full((2,), 2.)
+    graph, _ = optimize_fx_module(Combine(), (x, y, x), semantics=mode)
+    buf = BytesIO()
+    torch.save(graph, buf)
+    buf.seek(0)
+    for module in (graph, torch.load(buf, weights_only=False), optimize_fx_module(graph, (x, y, x))[0]):
+        assert len([n for n in module.graph.nodes if n.op == "placeholder"]) == 3
+        for z in (x, x[:], y, y.clone()):
+            out, result = module(x, y, z)
+            assert result["first"] is x and result["last"] is z
+            torch.testing.assert_close(out, (x + y) * z)
+
+
+@pytest.mark.parametrize("mode", ["exact", "algebraic"])
+def test_distinct_input_objects_are_not_repeated_inputs(mode: str) -> None:
+    class Decision(nn.Module):
+        def forward(self, a, b):
+            return _by_identity(a, b)
+
+    x = torch.zeros(4)
+    for y in (x[:], x.detach(), x.clone()):
+        graph, _ = optimize_fx_module(Decision(), (x, y), semantics=mode)
+        assert graph(x, y).eq(-1).all()
+
+
 class _GradBias(nn.Module):
     def __init__(self):
         super().__init__()
@@ -343,30 +444,14 @@ class _GradBias(nn.Module):
         return nn.functional.linear(x, self.w, self.b.grad)
 
 
-@pytest.mark.parametrize(("entry", "verify"), [
-    ("exact", True), ("algebraic", True), ("recurrence", True),
-    ("discovery", True), ("discovery", False), ("forge", True), ("forge", False),
-])
+@_LIVE_ENTRIES
 def test_live_capture_checks_source_gradients_before_copy(entry: str, verify: bool) -> None:
-    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
-    from proofline.discovery.fx import (
-        detect_recurrence_semiring_in_module,
-        discover_fx_rewrites,
-    )
-
     model = _GradBias()
     x = torch.zeros(1, 2)
     grad = model.b.grad
     assert model(x).tolist() == [[3., 4.]]
     with pytest.raises(fx.proxy.TraceError, match="grad"):
-        if entry == "discovery":
-            discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
-        elif entry == "recurrence":
-            detect_recurrence_semiring_in_module(model, x, "h100")
-        elif entry == "forge":
-            lower_fx_module_to_triton(model, x, "h100", verify_cpu=verify)
-        else:
-            optimize_fx_module(model, x, semantics=entry)
+        _capture_entry(model, x, entry, verify)
     assert model.b.grad is grad and grad._version == 0 and grad.tolist() == [3., 4.]
     assert not x.any() and model(x).tolist() == [[3., 4.]]
 

@@ -524,6 +524,8 @@ class _BufferTracer(fx.Tracer):
         # FX also instantiates this tracer when deserializing generated code.
         self.buffer_shapes: dict[str, torch.Size] = {}
         self.specialized: set[fx.Node] = set()
+        self.ties: tuple[int, ...] = ()
+        self.arguments: list[fx.Proxy] = []
 
     def trace(self, root: Any, concrete_args: dict[str, Any] | None = None) -> fx.Graph:
         # Deserialization retraces generated Python, so apply the same policy there.
@@ -548,7 +550,14 @@ class _BufferTracer(fx.Tracer):
     def proxy(self, node: fx.Node) -> fx.Proxy:
         if node.op == "get_attr" and str(node.target) in self.buffer_shapes:
             return _BufferProxy(node, self, self.buffer_shapes[str(node.target)])
-        return _ValueProxy(node, self)
+        value = _ValueProxy(node, self)
+        if self.ties and node.op == "placeholder" and len(self.arguments) < len(self.ties):
+            if str(node.target).startswith("*"):
+                raise fx.proxy.TraceError("Cannot check repeated input identity through variadic placeholders")
+            index = len(self.arguments)
+            self.arguments.append(value)
+            return self.arguments[self.ties[index]]
+        return value
 
 
 _RESHAPES = frozenset({
@@ -607,6 +616,37 @@ def _check_specialized_shapes(gm: fx.GraphModule, specialized: set[fx.Node]) -> 
     fx.map_arg(destinations, check)
 
 
+def _input_program(graph: fx.Graph, ties: tuple[int, ...]) -> list[Any]:
+    """Compare every operation, including effects, modulo the example's ties."""
+    refs: dict[fx.Node, tuple[type[fx.Node], int]] = {}
+    result = []
+    for i, node in enumerate(graph.nodes):
+        # Tag references so argument positions cannot collide with integer literals.
+        refs[node] = (fx.Node, ties[i] if i < len(ties) else i)
+        args = fx.map_arg((node.args, node.kwargs), refs.__getitem__)
+        result.append((node.op, node.target, _skeleton(args)))
+    return result
+
+
+def _check_input_identity(
+    snapshot: nn.Module, inputs: tuple[Any, ...], graph: fx.Graph, tracer: _BufferTracer,
+) -> None:
+    # Python 'is' cannot be overloaded by a Proxy. Replay only when the
+    # example actually repeats an object, not merely a value or storage.
+    first: dict[int, int] = {}
+    ties = tuple(first.setdefault(id(x), i) if torch.is_tensor(x) else i for i, x in enumerate(inputs))
+    if all(i == key for i, key in enumerate(ties)):
+        return
+    replay = _BufferTracer()
+    replay.ties = ties
+    replay.buffer_shapes = tracer.buffer_shapes
+    tied = replay.trace(_copy_state(snapshot))
+    if len(replay.arguments) != len(ties) or _input_program(graph, ties) != _input_program(tied, ties):
+        raise fx.proxy.TraceError("FX program depends on repeated input identity")
+    # Keep the original independent slots. Substituting the tied graph
+    # would silently discard operands on later calls with distinct tensors.
+
+
 def _trace_snapshot(
     model: nn.Module, *, evaluate: bool = True, inputs: tuple[Any, ...] = (),
 ) -> fx.GraphModule:
@@ -618,6 +658,7 @@ def _trace_snapshot(
     # Never retry with concrete buffers: that would execute mutations once
     # during tracing and silently omit them from all future invocations.
     graph = tracer.trace(snapshot)
+    _check_input_identity(snapshot, inputs, graph, tracer)
     gm = fx.GraphModule(snapshot, graph)
     _check_specialized_shapes(gm, tracer.specialized)
     return gm

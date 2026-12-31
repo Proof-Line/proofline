@@ -36,7 +36,7 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
     raw = tuple(example_input)
     args = _detach_inputs(raw, cpu=True, fp32=True)
     original = _cpu_state(model, raw, fp32=True).eval()
-    graph = _trace_snapshot(original)
+    graph = _trace_snapshot(original, inputs=args)
     pure = all(op.effect == Effect.PURE for op in capture_fx(graph).operations)
     if pure:
         _propagate_shapes(graph, args)

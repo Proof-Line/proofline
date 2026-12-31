@@ -245,7 +245,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     with torch.no_grad(), torch.random.fork_rng(devices=[]):
         model_copy = _cpu_state(model, raw_args, fp32=False)
         try:
-            gm = _trace_snapshot(model_copy, evaluate=False)
+            gm = _trace_snapshot(model_copy, evaluate=False, inputs=cpu_args)
         except Exception as exc:
             raise ValueError(f"torch.fx.symbolic_trace failed on {type(model).__name__}: {exc}") from exc
         _propagate_shapes(gm, cpu_args)

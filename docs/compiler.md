@@ -157,9 +157,17 @@ storage wrappers with overlapping byte ranges (for example, two calls
 to `torch.frombuffer` on the same array). Use views of one base tensor
 instead. Example inputs must not alias module state: the evaluation
 snapshot and its operands are independent copies. Repeated input
-arguments retain object identity. Discovery and Forge decline a CPU
-probe if device or FP32 conversion would split aliases or change view
-geometry. Live capture accepts trainable parameters but rejects existing
+arguments retain object identity in probes. Python `is` cannot dispatch
+on an FX proxy. If the same tensor appears twice, capture also traces
+with the corresponding proxies tied. It rejects a difference in operations,
+arguments, effects or outputs before optimization, even when numerical
+verification is off. A normal `x + y` keeps both argument slots. Distinct
+views of one storage are not the same object. As with shapes, capture
+checks the supplied pattern, not all future alias combinations: recapture
+when changing which arguments are tied.
+
+Discovery and Forge decline a CPU probe if device or FP32 conversion would
+split aliases or change view geometry. Live capture accepts trainable parameters but rejects existing
 `.grad` on model tensors, inputs and their view bases **before** making
 snapshots. Otherwise both sides of a verification could lose the same
 gradient. Use a separate model with empty gradients for inference. FX
