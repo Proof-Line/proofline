@@ -227,7 +227,8 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     import torch.nn as nn
     from torch.fx.passes.shape_prop import ShapeProp
 
-    from proofline.host.ir import _revision, workload_revision
+    from proofline._revision import revision as _revision
+    from proofline.host.ir import workload_revision
 
     model, sample_input = live.model, live.sample_input
     base_dtype: str = _resolve_dtype(effective_settings("forge")["dtype"] if dtype is None else dtype, cap)

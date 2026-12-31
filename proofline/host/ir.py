@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -11,6 +10,7 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from proofline._revision import revision as _revision
 from proofline.host.documents import read_json
 from proofline.host.workload import WorkloadAxes
 
@@ -33,13 +33,6 @@ def _snapshot(data: Any) -> bytes:
     return json.dumps(
         data, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode()
-
-
-def _revision(kind: str, data: Mapping[str, Any]) -> str:
-    encoded: bytes = json.dumps(
-        data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode()
-    return f"{kind}-v1:" + hashlib.sha256(encoded).hexdigest()
 
 
 def workload_revision(

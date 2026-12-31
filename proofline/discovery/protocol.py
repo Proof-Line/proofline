@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any
 
+from proofline._revision import revision as _revision
 from proofline._utils import strict_bool, strict_int
-from proofline.host.ir import _revision
 
 Document = Mapping[str, Any]
 Word = tuple[str, ...]

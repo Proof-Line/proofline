@@ -2,24 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 from proofline._native import tuning
+from proofline._revision import json_digest as _digest
 from proofline._utils import strict_bool, strict_float
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
 from proofline.compiler.tuning.features import _extract_physical_features
 from proofline.compiler.tuning.semantic import identity
-
-
-def _digest(value: object) -> str:
-    payload: str = json.dumps(
-        value, allow_nan=False, sort_keys=True, separators=(",", ":")
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def key_fields(key: tuning.TrialKey) -> dict[str, str]:
