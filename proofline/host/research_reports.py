@@ -108,7 +108,10 @@ def _checks(candidate: OptimizationCandidate) -> list[ScopedEvidence]:
 
 
 def _observed(candidate: OptimizationCandidate, context: str) -> Record:
-    from proofline.experiments.measurement.statistics import _summarize_samples
+    from proofline.experiments.measurement.statistics import (
+        _quantile,
+        _summarize_samples,
+    )
 
     windows = [
         item
@@ -124,10 +127,17 @@ def _observed(candidate: OptimizationCandidate, context: str) -> Record:
         worst_us=max(times) if times else None,
     )
     report = cost.assess(candidate.problem)
+    relative_iqr = None
     if not times:
         report["exclusions"].append("no_timing_in_context")
+    elif cost.latency_us:
+        times.sort()
+        relative_iqr = (
+            _quantile(times, 0.75) - _quantile(times, 0.25)
+        ) / cost.latency_us
     return {
         "candidate_id": candidate.revision,
+        "relative_iqr": relative_iqr,
         "timing_ids": [item.revision for item in windows],
         "timed_calls": len(times),
         **report,
@@ -144,7 +154,7 @@ def compare(
     boundaries = {item.comparison_revision for item in candidates}
     if len(boundaries) > 1 or any(item.problem != problem for item in candidates):
         raise ValueError("Cannot compare different problems or work boundaries")
-    environment = None
+    context: Record = {}
     rows = []
     for candidate in candidates:
         checks = _checks(candidate)
@@ -156,7 +166,7 @@ def compare(
                 item for item in checks if item.context_revision == context_revision
             ]
             if matches:
-                environment = matches[0].details.to_dict()["context"]["environment"]
+                context = matches[0].details.to_dict()["context"]
             if not any(item.kind == "sample" for item in matches):
                 row["exclusions"].append("no_passing_sample_in_context")
         # Quarantine a known counterexample across seeds. Keep its scope
@@ -166,14 +176,16 @@ def compare(
             row["exclusions"].append("counterexample_on_record")
             row["counterexample_ids"] = failures
         rows.append(row)
-    if context_revision is not None and environment is None:
+    if context_revision is not None and not context:
         raise ValueError("Unknown CPU trial context in this study")
     report = {
         "basis": "estimate" if context_revision is None else "measured_cpu",
         "problem_revision": problem.revision,
         "comparison_revision": next(iter(boundaries), None),
         "context_revision": context_revision,
-        "environment": environment,
+        "environment": context.get("environment"),
+        "trial": context.get("trial"),
+        "profile_id": context.get("profile_id"),
         "deployment_authorized": False,
         **rank_entries(problem, rows),
     }

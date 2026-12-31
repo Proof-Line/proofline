@@ -116,6 +116,18 @@ class OptimizationResearch:
             context_revision,
         )
 
+    def learn(self, *, context_revision: str) -> dict[str, Any]:
+        """Fit and apply local residuals in one exact profiled CPU context."""
+        from proofline.config import use_config
+        from proofline.host.research_feedback import learn
+
+        observed = self.compare(context_revision=context_revision)
+        profile = self._profiles.get(observed["profile_id"])
+        if profile is None:
+            raise ValueError("Feedback requires a CPU profile from before the trial")
+        with use_config(self._config):
+            return learn(self._problem, self._offers, profile, observed)
+
     def propose(
         self,
         limit: int = 1,

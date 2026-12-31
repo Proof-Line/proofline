@@ -319,6 +319,40 @@ profile. Changing the thread count, for example, leaves the trial
 unprofiled. A new probe starts another pricing context; previous records
 and target `estimate()` and `compare()` results stay intact.
 
+### Use measurements to price the next tree
+
+```python
+# Start with a fresh chain session so at least three trials are available.
+run = pl.Engine("h100", "fp32").study(
+    chain, region=1, semantics=pl.ObservationContract(atol=1e-4),
+).research(via="einsum")
+probe = run.profile_cpu(gemm_n=128)
+for key in run.ids:
+    result = run.execute(key, seed=27, warmup=3, iters=31)
+context = result.evidence[-1].context_revision
+child = run.transform(run.ids[0], joins=[(2, 1, "nk"), (3, 0)])
+feedback = run.learn(context_revision=context)
+print(feedback["models"], feedback["rows"][-1])
+```
+
+`learn` rebuilds a **CPU prediction** from this one observed context.
+It does not run another experiment. A row retains the raw local price,
+measured median, signed residual (measured minus predicted), timing IDs
+and reasons not to train. The exploratory screen requires at least five
+timed calls, interquartile range at most 10% of the median, and no
+observed violation. Multiple windows of one path still supply at most
+one pair. An entry with a counterexample cannot teach the model.
+
+Each sequence of binding terms gets a separate fit. The same
+[native residual policy](../proofline/experiments/optimization/residuals.py)
+as AutoLoop needs at least two pairs and an improvement in both training
+and leave-one-path-out error. Otherwise it keeps the raw estimate. A fit
+only applies within the original range of predicted times. In-sample
+values and forecasts for not-yet-measured paths are labeled separately.
+Neither leave-one-out improvement nor a forecast establishes a speedup.
+The original target model, CPU probe and timing evidence remain available
+independently.
+
 ### Choose a next experiment under a budget
 
 ```python
