@@ -167,7 +167,12 @@ on an FX proxy. If the same tensor appears twice, capture also traces
 with the corresponding proxies tied. It rejects a difference in operations,
 arguments, effects or outputs before optimization, even when numerical
 verification is off. A normal `x + y` keeps both argument slots. Distinct
-views of one storage are not the same object. As with shapes, capture
+views of one storage are not the same object. For both repeated objects
+and distinct views, the planner keeps separate input slots but shares
+storage versions. For example, if a write to `y` can affect `x`, a prior
+`saved = x + 0` must remain a snapshot when used after that write. The
+graph keeps only storage group numbers, not examples or data pointers.
+As with shapes, capture
 checks the supplied pattern, not all future alias combinations: recapture
 when changing which arguments are tied.
 

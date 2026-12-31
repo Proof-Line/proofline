@@ -286,6 +286,27 @@ def _state(gm: fx.GraphModule, node: fx.Node) -> Any:
     return node.meta.get("val")
 
 
+_INPUT_STORAGE = "proofline_input_storage"
+
+
+def _bind_input_storages(graph: fx.Graph, inputs: tuple[Any, ...]) -> None:
+    """Keep slot IDs distinct, but publish shared storage without retaining samples."""
+    groups: dict[Any, int] = {}
+    labels = [
+        groups.setdefault(_storage_key(t), len(groups))
+        for t in inputs if isinstance(t, torch.Tensor)
+    ]
+    if len(groups) == len(labels):
+        return
+    slots = [node for node in graph.nodes if node.op == "placeholder"]
+    if len(labels) != len(inputs) or len(slots) < len(inputs) or any(
+        str(node.target).startswith("*") for node in slots[:len(inputs)]
+    ):
+        raise fx.proxy.TraceError("Cannot bind shared input storage to FX placeholders")
+    for slot, label in zip(slots[:len(inputs)], labels, strict=True):
+        slot.meta[_INPUT_STORAGE] = label
+
+
 def capture_fx(gm: fx.GraphModule) -> Region:
     """Snapshot an FX graph without running it or retaining Python objects.
 
@@ -348,7 +369,12 @@ def capture_fx(gm: fx.GraphModule) -> Region:
         )
         dtype: str = str(getattr(metadata, "dtype", "")).removeprefix("torch.")
         storage: int | None = None
-        if node.op in ("placeholder", "get_attr") and isinstance(value, torch.Tensor):
+        if node.op == "placeholder" and _INPUT_STORAGE in node.meta:
+            # Input group numbers and module storage handles are separate
+            # namespaces. Both feed the Region's versioned storage table.
+            key = (_INPUT_STORAGE, node.meta[_INPUT_STORAGE])
+            storage = storage_ids.setdefault(key, len(storage_ids))
+        elif node.op in ("placeholder", "get_attr") and isinstance(value, torch.Tensor):
             storage = storage_of(value)
         target: str = (
             node.target

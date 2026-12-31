@@ -31,7 +31,12 @@ from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_pol
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
 from proofline.semantics import Effect, Region, capture_fx
-from proofline.semantics.fx import _AUGMENTED, _RANDOM_FUNCTIONS, _has_custom_call
+from proofline.semantics.fx import (
+    _AUGMENTED,
+    _RANDOM_FUNCTIONS,
+    _bind_input_storages,
+    _has_custom_call,
+)
 from proofline.semantics.overload import overload_effects
 
 
@@ -721,6 +726,7 @@ def _trace_snapshot(
     # during tracing and silently omit them from all future invocations.
     graph = tracer.trace(snapshot)
     _check_input_identity(snapshot, inputs, graph, tracer)
+    _bind_input_storages(graph, inputs)
     gm = fx.GraphModule(snapshot, graph)
     _check_specialized_shapes(gm, tracer.specialized)
     return gm

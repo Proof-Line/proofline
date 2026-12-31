@@ -237,6 +237,49 @@ def test_augmented_assignment_does_not_ignore_implicit_writeback(place: str) -> 
     assert not sample.any() and not model.count.any()
 
 
+@pytest.mark.parametrize("binding", ["same", "view", "detach", "transpose", "offset", "independent"])
+@pytest.mark.parametrize("method", [True, False])
+def test_saved_read_survives_write_through_another_input_slot(binding: str, method: bool) -> None:
+    from proofline.semantics import capture_fx
+
+    class Snapshot(nn.Module):
+        def forward(self, x, y):
+            saved = x + 0
+            if method:
+                y.add_(1)
+            else:
+                y += 1
+            return saved * 2 + x
+
+    def arguments():
+        base = torch.arange(1., 9.).reshape(2, 4)
+        x = base[:, 1:3]
+        y = {
+            "same": x, "view": x[:], "detach": x.detach(), "transpose": x.T,
+            "offset": base[:, 2:], "independent": x.clone(),
+        }[binding]
+        return x, y
+
+    model = Snapshot()
+    sample = arguments()
+    graph, stats = optimize_fx_module(model, sample)
+    assert not any(t._version for t in sample)
+    reference = arguments()
+    for _ in range(3):
+        torch.testing.assert_close(graph(*sample), model(*reference), rtol=0, atol=0)
+        for actual, expected in zip(sample, reference, strict=True):
+            assert torch.equal(actual, expected) and actual._version == expected._version
+    shared = binding != "independent"
+    assert stats["zero_identity_eliminated"] == int(not shared)
+    x, y, *rest = capture_fx(graph).operations
+    assert (x.storage == y.storage) is shared
+    # Storage ties do not collapse inputs or keep example tensors alive.
+    assert x.id != y.id and rest[-2].input_versions[-1] == int(shared)
+    for node in graph.graph.nodes:
+        if node.op == "placeholder":
+            assert not any(isinstance(v, (torch.Tensor, torch.UntypedStorage)) for v in node.meta.values())
+
+
 def test_augmented_matrix_product_still_allocates() -> None:
     class Product(nn.Module):
         def forward(self, x, y):
