@@ -293,6 +293,7 @@ def _cmd_verify(argv: list[str]) -> None:
                 check_backward=a.backward,
                 stress_layouts=a.stress_layouts,
                 localize_on_fail=a.localize,
+                allow_all_exceptions=False,
             )
         payload = rep_fx.to_dict()
         if a.json:
@@ -340,7 +341,7 @@ def _cmd_verify(argv: list[str]) -> None:
                 lean_res = verify_certificate_lean(raw_text, lean_exe=a.lean_exe)
                 out.update(
                     {
-                        "verified": lean_res.verified,
+                        "verified": bool(py_res.verified and lean_res.verified),
                         "lean_verified": lean_res.verified,
                         "python_math_verified": lean_res.python_math_verified,
                         "agrees_with_python": lean_res.agrees_with_python,

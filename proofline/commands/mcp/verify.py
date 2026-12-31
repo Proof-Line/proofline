@@ -164,6 +164,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
             check_backward=_req_strict_bool(args, "check_backward", False),
             stress_layouts=_req_strict_bool(args, "stress_layouts", False),
             localize_on_fail=_req_strict_bool(args, "localize_on_fail", False),
+            allow_all_exceptions=False,
         )
         return rep_fx.to_dict()
 
@@ -206,7 +207,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
             lean_res = verify_certificate_lean(cert_input, lean_exe=_opt_nonempty_str(args, "lean_exe"))
             out.update(
                 {
-                    "verified": lean_res.verified,
+                    "verified": bool(py_res.verified and lean_res.verified),
                     "lean_verified": lean_res.verified,
                     "python_math_verified": lean_res.python_math_verified,
                     "agrees_with_python": lean_res.agrees_with_python,

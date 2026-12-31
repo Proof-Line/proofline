@@ -250,10 +250,10 @@ public:
             double traffic = 0.;
             for (const Id member : result.members)
                 traffic += facts_.at(member).traffic;
-            const double elements = static_cast<double>(match.heads) * nq * dk
+            const double elements = static_cast<double>(heads(result.query)) * nq * dk
                                     + static_cast<double>(result.key_heads) * nk * dk
                                     + static_cast<double>(result.value_heads) * nk * dv
-                                    + static_cast<double>(match.heads) * nq * dv;
+                                    + static_cast<double>(result.heads) * nq * dv;
             result.eliminated_bytes = std::max(0., traffic - elements * bytes);
             results.push_back(std::move(result));
         };

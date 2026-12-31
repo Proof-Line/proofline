@@ -96,4 +96,7 @@ main() {
     assert(bmatches.front().score_bytes == 120.);
     assert(bmatches.front().heads == 3);
     assert((bmatches.front().output == Shape{3, 2, 7}));
+    // Q is (1,2,4)=32B (not 96B), K is (3,5,4)=240B, V is (3,5,7)=420B, O is (3,2,7)=168B -> 860B.
+    // Total traffic of members {4, 5, 6} is 3*2048 = 6144B -> eliminated = 6144 - 860 = 5284B.
+    assert(bmatches.front().eliminated_bytes == 5284.);
 }

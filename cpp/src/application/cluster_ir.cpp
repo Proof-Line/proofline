@@ -83,14 +83,13 @@ project(
          offer.machine.launch_seconds,
          offer.usable_bytes,
          std::max(min_host_gbs, device.host_bandwidth / 1e9)},
-        (backbone + vision) * non_expert_width
-            + tables * precision.weight_bytes
-            + vocab_delta
-            + resident_aux * aux_width
-            + resident_mtp * precision.weight_bytes,
+        backbone * non_expert_width + tables * precision.weight_bytes + vocab_delta,
         routed * precision.weight_bytes,
         std::max<fleet::Count>(1, full) * mixer.kv_elements * precision.kv_bytes,
         target.revision(),
+        vision * non_expert_width
+            + resident_aux * aux_width
+            + resident_mtp * precision.weight_bytes,
     };
 }
 } // namespace proofline::application::cluster

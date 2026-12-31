@@ -13,10 +13,12 @@ struct Projection {
     fleet::Device device;
     double backbone_bytes, expert_bytes, kv_per_token;
     std::string constraint_revision;
+    double resident_extra_bytes{};
 
     [[nodiscard]] double
     vocabulary_delta() const {
-        return backbone_bytes + expert_bytes - model.total_params * model.weight_bytes;
+        return backbone_bytes + expert_bytes + resident_extra_bytes
+               - model.total_params * model.weight_bytes;
     }
 };
 

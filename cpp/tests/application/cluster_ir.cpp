@@ -32,7 +32,8 @@ main() {
     assert(loose.model.total_params == shard.model.total_params);
     assert(loose.expert_bytes == 4 * shard.expert_bytes);
 
-    // Regression: resident vision_params must be included in total_params and backbone_bytes.
+    // Regression: resident vision_params must be included in total_params and
+    // resident_extra_bytes (VRAM residency), WITHOUT inflating text-decode backbone_bytes.
     auto vlm_shape = d::builtin_model("llama3-8b");
     const auto base_bf16 = application::cluster::project(
         application::serving::Model(planning::decoder_program({vlm_shape, "base"})),
@@ -46,5 +47,6 @@ main() {
         d::builtin_encoding(target, "bf16")
     );
     assert(vlm_bf16.model.total_params - base_bf16.model.total_params == 100'000'000.);
-    assert(vlm_bf16.backbone_bytes - base_bf16.backbone_bytes == 200'000'000.);
+    assert(vlm_bf16.resident_extra_bytes - base_bf16.resident_extra_bytes == 200'000'000.);
+    assert(vlm_bf16.backbone_bytes == base_bf16.backbone_bytes);
 }

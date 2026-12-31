@@ -871,10 +871,21 @@ def _flatten_tensors(obj: Any, path: str = "out") -> list[tuple[str, Tensor]]:
 
 
 def _safe_max_abs_diff(expected: Tensor, actual: Tensor) -> tuple[float | None, bool]:
-    """Compute finite max abs diff and detect non-finite mismatches without raising."""
+    """Compute finite max abs diff (including complex imaginary parts) without raising."""
     if expected.numel() == 0 or expected.shape != actual.shape:
         return 0.0, False
     try:
+        if expected.is_complex() or actual.is_complex():
+            e_c = expected.detach().to(torch.complex128)
+            a_c = actual.detach().to(torch.complex128)
+            e_fin = torch.isfinite(e_c.real) & torch.isfinite(e_c.imag)
+            a_fin = torch.isfinite(a_c.real) & torch.isfinite(a_c.imag)
+            nonfinite = bool((~e_fin).any().item() or (~a_fin).any().item())
+            both_fin = e_fin & a_fin
+            if not bool(both_fin.any().item()):
+                return (0.0 if not nonfinite else None), nonfinite
+            diff = float((e_c[both_fin] - a_c[both_fin]).abs().max().item())
+            return (diff if math.isfinite(diff) else None), nonfinite
         e_f = expected.detach().to(torch.float64)
         a_f = actual.detach().to(torch.float64)
         e_fin = torch.isfinite(e_f)
@@ -1009,8 +1020,19 @@ def _compare_outputs(
         return
 
     if isinstance(expected, float) and isinstance(actual, float):
-        if math.isfinite(expected) and math.isfinite(actual):
-            diff_tracker.append(abs(expected - actual))
+        e_nan, a_nan = math.isnan(expected), math.isnan(actual)
+        e_fin, a_fin = math.isfinite(expected), math.isfinite(actual)
+        if not e_fin or not a_fin:
+            nonfinite_flag[0] = True
+            if e_nan and a_nan:
+                return
+            if expected == actual:
+                return
+            failures.append(
+                FxEquivalenceFailure(call_index, "scalar_float", f"{path}: {expected!r} vs {actual!r}", layout)
+            )
+            return
+        diff_tracker.append(abs(expected - actual))
         if abs(expected - actual) > atol + rtol * abs(expected):
             failures.append(
                 FxEquivalenceFailure(call_index, "scalar_float", f"{path}: {expected!r} vs {actual!r}", layout)
@@ -1040,10 +1062,56 @@ def _snapshot_state(module: Any) -> dict[str, tuple[Tensor, int]]:
     return snap
 
 
+def _split_call_inputs(example_inputs: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
+    """Normalize positional, keyword (`dict`), or mixed `(args_tuple, kwargs_dict)` inputs."""
+    if isinstance(example_inputs, dict) and all(isinstance(k, str) for k in example_inputs):
+        return (), dict(example_inputs)
+    if (
+        isinstance(example_inputs, tuple)
+        and len(example_inputs) == 2
+        and isinstance(example_inputs[0], tuple)
+        and isinstance(example_inputs[1], dict)
+        and all(isinstance(k, str) for k in example_inputs[1])
+    ):
+        return example_inputs[0], dict(example_inputs[1])
+    if isinstance(example_inputs, (tuple, list)):
+        return tuple(example_inputs), {}
+    return (example_inputs,), {}
+
+
+def _capture_rng_state(cuda_devices: Sequence[int]) -> tuple[Any, Tensor, dict[int, Tensor]]:
+    import random as _random
+
+    py_state = _random.getstate()
+    cpu_state = torch.random.get_rng_state()
+    cuda_states: dict[int, Tensor] = {}
+    if cuda_devices and torch.cuda.is_available():
+        for dev in cuda_devices:
+            cuda_states[dev] = torch.cuda.get_rng_state(dev)
+    return py_state, cpu_state, cuda_states
+
+
+def _restore_rng_state(state: tuple[Any, Tensor, dict[int, Tensor]]) -> None:
+    import random as _random
+
+    py_state, cpu_state, cuda_states = state
+    _random.setstate(py_state)
+    torch.random.set_rng_state(cpu_state)
+    for dev, st in cuda_states.items():
+        torch.cuda.set_rng_state(st, dev)
+
+
 def _make_noncontig_offset_view(t: Tensor) -> Tensor:
-    """Return a value-identical view with storage_offset >= 1 and non-contiguous stride."""
+    """Return a value-identical view with storage_offset >= 1 and non-contiguous stride (incl. 1D)."""
     if t.numel() == 0 or t.dim() == 0:
         return t.detach().clone().requires_grad_(t.requires_grad)
+    if t.dim() == 1:
+        n = int(t.shape[0])
+        backing = torch.empty(2 * n + 1, dtype=t.dtype, device=t.device)
+        view = backing[1::2][:n]
+        with torch.no_grad():
+            view.copy_(t.detach())
+        return view.detach().requires_grad_(t.requires_grad)
     padded_shape = tuple(int(s) + (1 if i == t.dim() - 1 else 0) for i, s in enumerate(t.shape))
     total_padded = 1
     for d in padded_shape:
@@ -1057,20 +1125,62 @@ def _make_noncontig_offset_view(t: Tensor) -> Tensor:
     return view.detach().requires_grad_(t.requires_grad)
 
 
-def _derive_stress_inputs(supplied: tuple[Any, ...]) -> list[tuple[str, tuple[Any, ...]]]:
-    """Derive deterministic layout-stress input suites preserving logical values and object ties."""
-    cases: list[tuple[str, tuple[Any, ...]]] = [("original", supplied)]
-    flat = _flatten_tensors(supplied, path="in")
+def _derive_stress_inputs(
+    args: tuple[Any, ...], kwargs: dict[str, Any]
+) -> list[tuple[str, tuple[tuple[Any, ...], dict[str, Any]]]]:
+    """Derive deterministic layout-stress input suites preserving logical values, object ties,
+    and shared-storage aliasing across distinct input views."""
+    base_pair = (args, kwargs)
+    cases: list[tuple[str, tuple[tuple[Any, ...], dict[str, Any]]]] = [("original", base_pair)]
+    flat = _flatten_tensors(base_pair, path="in")
     if not flat:
         return cases
 
-    # 1) Non-contiguous + storage_offset >= 1 view (preserves identical object references)
+    # Detect backing storages shared by >1 distinct tensor object so stress transforms
+    # never break caller-supplied view aliasing across separate inputs.
+    storage_obj_ids: dict[tuple[int, int], set[int]] = {}
+    for _, t in flat:
+        try:
+            st = t.untyped_storage()
+            s_ptr, s_nb = int(st.data_ptr()), int(st.nbytes())
+            if s_ptr != 0 and s_nb > 0:
+                storage_obj_ids.setdefault((s_ptr, s_nb), set()).add(id(t))
+        except (RuntimeError, NotImplementedError):
+            pass
+    shared_storages = {k for k, ids in storage_obj_ids.items() if len(ids) > 1}
+
+    def _storage_key(t: Tensor) -> tuple[int, int] | None:
+        try:
+            st = t.untyped_storage()
+            s_ptr, s_nb = int(st.data_ptr()), int(st.nbytes())
+            if s_ptr != 0 and s_nb > 0:
+                return (s_ptr, s_nb)
+        except (RuntimeError, NotImplementedError):
+            pass
+        return None
+
+    # 1) Non-contiguous + storage_offset >= 1 view
     memo_nc: dict[int, Any] = {}
+    shared_nc_backing: dict[tuple[int, int], tuple[Any, int]] = {}
 
     def _to_nc(x: Any) -> Any:
         if isinstance(x, Tensor):
             if id(x) not in memo_nc:
-                memo_nc[id(x)] = _make_noncontig_offset_view(x)
+                sk = _storage_key(x)
+                if sk is not None and sk in shared_storages:
+                    if sk not in shared_nc_backing:
+                        src_st = x.untyped_storage()
+                        elem_b = max(1, x.element_size())
+                        padded = torch.empty(int(src_st.nbytes()) + elem_b, dtype=torch.uint8, device=x.device)
+                        padded[elem_b:].copy_(torch.empty(0, dtype=torch.uint8, device=x.device).set_(src_st))
+                        shared_nc_backing[sk] = (padded.untyped_storage(), elem_b)
+                    dst_st, pad_b = shared_nc_backing[sk]
+                    extra_elems = pad_b // max(1, x.element_size())
+                    v = torch.empty(0, dtype=x.dtype, device=x.device)
+                    v.set_(dst_st, x.storage_offset() + extra_elems, x.size(), x.stride())
+                    memo_nc[id(x)] = v.detach().requires_grad_(x.requires_grad)
+                else:
+                    memo_nc[id(x)] = _make_noncontig_offset_view(x)
             return memo_nc[id(x)]
         if isinstance(x, tuple):
             return tuple(_to_nc(v) for v in x)
@@ -1081,20 +1191,32 @@ def _derive_stress_inputs(supplied: tuple[Any, ...]) -> list[tuple[str, tuple[An
         return copy.deepcopy(x)
 
     if any(t.dim() >= 1 and t.numel() > 0 for _, t in flat):
-        cases.append(("noncontig_offset", tuple(_to_nc(v) for v in supplied)))
+        cases.append(("noncontig_offset", (_to_nc(args), _to_nc(kwargs))))
 
-    # 2) 4D channels_last stress layout when any 4D tensor has spatial/channel extent > 1
+    # 2) 4D channels_last stress layout when any unshared 4D tensor has spatial/channel extent > 1
     has_4d = any(
-        t.dim() == 4 and t.numel() > 0 and int(t.shape[1]) > 1 and int(t.shape[2]) * int(t.shape[3]) > 1
+        t.dim() == 4
+        and t.numel() > 0
+        and int(t.shape[1]) > 1
+        and int(t.shape[2]) * int(t.shape[3]) > 1
+        and (_storage_key(t) not in shared_storages)
         for _, t in flat
     )
     if has_4d:
         memo_cl: dict[int, Any] = {}
+        shared_cl_backing: dict[tuple[int, int], Any] = {}
 
         def _to_cl(x: Any) -> Any:
             if isinstance(x, Tensor):
                 if id(x) not in memo_cl:
-                    if x.dim() == 4 and x.numel() > 0:
+                    sk = _storage_key(x)
+                    if sk is not None and sk in shared_storages:
+                        if sk not in shared_cl_backing:
+                            shared_cl_backing[sk] = x.untyped_storage().clone()
+                        v = torch.empty(0, dtype=x.dtype, device=x.device)
+                        v.set_(shared_cl_backing[sk], x.storage_offset(), x.size(), x.stride())
+                        memo_cl[id(x)] = v.detach().requires_grad_(x.requires_grad)
+                    elif x.dim() == 4 and x.numel() > 0:
                         memo_cl[id(x)] = (
                             x.detach()
                             .to(memory_format=torch.channels_last)
@@ -1111,38 +1233,54 @@ def _derive_stress_inputs(supplied: tuple[Any, ...]) -> list[tuple[str, tuple[An
                 return {k: _to_cl(v) for k, v in x.items()}
             return copy.deepcopy(x)
 
-        cases.append(("channels_last", tuple(_to_cl(v) for v in supplied)))
+        cases.append(("channels_last", (_to_cl(args), _to_cl(kwargs))))
 
     return cases
 
 
 def _enable_float_input_grads(obj: Any) -> list[tuple[str, Tensor]]:
-    """Mark every floating-point leaf tensor in cloned inputs `requires_grad_(True)`."""
+    """Mark every floating-point or complex leaf tensor in cloned inputs `requires_grad_(True)`."""
     leaves: list[tuple[str, Tensor]] = []
     seen: set[int] = set()
     for path, t in _flatten_tensors(obj, path="in"):
         if id(t) in seen:
             continue
         seen.add(id(t))
-        if t.is_floating_point():
+        if t.is_floating_point() or t.is_complex():
             t.requires_grad_(True)
             leaves.append((path, t))
     return leaves
 
 
+def _differentiable_scalar_probes(out: Any) -> list[tuple[str, Tensor]]:
+    """Build distinct deterministic real scalar projections for each differentiable output.
+
+    Using per-output VJP probes (and distinct non-collinear cosine weights per output index)
+    prevents Jacobian swaps across equal-shaped outputs from canceling out.
+    """
+    probes: list[tuple[str, Tensor]] = []
+    for out_idx, (path, t) in enumerate(_flatten_tensors(out, path="out")):
+        if (t.is_floating_point() or t.is_complex()) and t.requires_grad and t.numel() > 0:
+            real_view = torch.view_as_real(t) if t.is_complex() else t
+            idx_vec = torch.arange(real_view.numel(), device=real_view.device, dtype=torch.float64)
+            weights = torch.cos((out_idx + 1) * 1.37 + idx_vec * 0.73 + 0.19) + 1.25
+            probe = weights.to(dtype=real_view.dtype).reshape(real_view.shape)
+            probes.append((path, (real_view * probe).sum()))
+    if len(probes) > 8:
+        acc = probes[0][1]
+        for _, item in probes[1:]:
+            acc = acc + item
+        return [("combined", acc)]
+    return probes
+
+
 def _weighted_scalar_loss(out: Any) -> Tensor | None:
-    """Build a deterministic non-uniform scalar projection so swapped outputs cannot cancel."""
-    terms: list[Tensor] = []
-    for _, t in _flatten_tensors(out, path="out"):
-        if t.is_floating_point() and t.requires_grad and t.numel() > 0:
-            probe = torch.linspace(
-                0.5, 1.5, t.numel(), device=t.device, dtype=t.dtype
-            ).reshape(t.shape)
-            terms.append((t * probe).sum())
-    if not terms:
+    """Backward-compatible single scalar projection helper using distinct per-output weights."""
+    probes = _differentiable_scalar_probes(out)
+    if not probes:
         return None
-    acc = terms[0]
-    for item in terms[1:]:
+    acc = probes[0][1]
+    for _, item in probes[1:]:
         acc = acc + item
     return acc
 
@@ -1179,6 +1317,9 @@ def _classify_failures(
     if chk in (
         "state_version_delta",
         "state_value_drift",
+        "state_presence_drift",
+        "input_version_delta",
+        "input_value_drift",
         "initial_state_drift",
         "caller_state_version",
         "caller_state_value",
@@ -1212,7 +1353,8 @@ def _classify_failures(
 def _try_localize_first_op(
     reference: Any,
     candidate: Any,
-    supplied: tuple[Any, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
     *,
     rtol: float,
     atol: float,
@@ -1222,10 +1364,13 @@ def _try_localize_first_op(
     if not (isinstance(reference, nn.Module) and isinstance(candidate, nn.Module)):
         return None
     try:
-        from proofline.experiments.error_locator import locate_numerical_error
+        from proofline.experiments.error_locator import locate_operator_error
 
-        inp = supplied[0] if len(supplied) == 1 else supplied
-        rep = locate_numerical_error(
+        if kwargs:
+            inp: Any = (args, kwargs) if args else kwargs
+        else:
+            inp = args[0] if len(args) == 1 else args
+        rep = locate_operator_error(
             reference,
             candidate,
             inp,
@@ -1243,6 +1388,8 @@ def _try_localize_first_op(
             culprit = sm.get("primary_culprit_op")
             if isinstance(culprit, Mapping) and culprit.get("path"):
                 return str(culprit["path"])
+            if isinstance(sm.get("first_divergence_layer"), str) and sm["first_divergence_layer"]:
+                return str(sm["first_divergence_layer"])
     except Exception:
         return None
     return None
@@ -1278,10 +1425,12 @@ def verify_model_equivalence(
     if num_calls < 1:
         raise ValueError(f"num_calls must be >= 1, got {num_calls}")
 
-    supplied: tuple[Any, ...] = (
-        tuple(example_inputs) if isinstance(example_inputs, (tuple, list)) else (example_inputs,)
+    base_args, base_kwargs = _split_call_inputs(example_inputs)
+    layout_suites = (
+        _derive_stress_inputs(base_args, base_kwargs)
+        if stress_layouts
+        else [("original", (base_args, base_kwargs))]
     )
-    layout_suites = _derive_stress_inputs(supplied) if stress_layouts else [("original", supplied)]
     failures: list[FxEquivalenceFailure] = []
     fwd_diffs: list[float] = []
     grad_diffs: list[float] = []
@@ -1290,7 +1439,7 @@ def verify_model_equivalence(
     matched_exception_calls = 0
     first_matched_exc: tuple[str, Exception] | None = None
 
-    for layout_name, layout_inputs in layout_suites:
+    for layout_name, (layout_args, layout_kwargs) in layout_suites:
         ref = copy.deepcopy(reference)
         cand = copy.deepcopy(candidate)
         if isinstance(ref, nn.Module):
@@ -1316,17 +1465,43 @@ def verify_model_equivalence(
                             )
                         )
 
+        cuda_devs: list[int] = sorted(
+            {
+                t.get_device()
+                for _, t in _flatten_tensors((layout_args, layout_kwargs), path="in")
+                if t.is_cuda
+            }
+            | (
+                {p.get_device() for p in ref.parameters() if p.is_cuda}
+                if isinstance(ref, nn.Module)
+                else set()
+            )
+            | (
+                {p.get_device() for p in cand.parameters() if p.is_cuda}
+                if isinstance(cand, nn.Module)
+                else set()
+            )
+        )
+
         for call_idx in range(num_calls):
-            ref_inputs = _clone_arg(layout_inputs)
-            cand_inputs = _clone_arg(layout_inputs)
-            ref_in_leaves = _enable_float_input_grads(ref_inputs) if check_backward else []
-            cand_in_leaves = _enable_float_input_grads(cand_inputs) if check_backward else []
+            ref_args, ref_kwargs = _clone_arg((layout_args, layout_kwargs))
+            cand_args, cand_kwargs = _clone_arg((layout_args, layout_kwargs))
+            ref_in_leaves = _enable_float_input_grads((ref_args, ref_kwargs)) if check_backward else []
+            cand_in_leaves = _enable_float_input_grads((cand_args, cand_kwargs)) if check_backward else []
             if check_backward:
                 if isinstance(ref, nn.Module):
                     ref.zero_grad(set_to_none=True)
                 if isinstance(cand, nn.Module):
                     cand.zero_grad(set_to_none=True)
 
+            ref_in_pre = [
+                (p, t, int(t._version))
+                for p, t in _flatten_tensors((ref_args, ref_kwargs), path="in")
+            ]
+            cand_in_pre = [
+                (p, t, int(t._version))
+                for p, t in _flatten_tensors((cand_args, cand_kwargs), path="in")
+            ]
             ref_state_pre = _snapshot_state(ref)
             cand_state_pre = _snapshot_state(cand)
 
@@ -1335,16 +1510,18 @@ def verify_model_equivalence(
             ref_out: Any = None
             cand_out: Any = None
 
+            rng_pre = _capture_rng_state(cuda_devs)
             ctx_ref = torch.enable_grad() if check_backward else torch.no_grad()
             with ctx_ref:
                 try:
-                    ref_out = ref(*ref_inputs)
+                    ref_out = ref(*ref_args, **ref_kwargs)
                 except Exception as exc:
                     ref_err = exc
+            _restore_rng_state(rng_pre)
             ctx_cand = torch.enable_grad() if check_backward else torch.no_grad()
             with ctx_cand:
                 try:
-                    cand_out = cand(*cand_inputs)
+                    cand_out = cand(*cand_args, **cand_kwargs)
                 except Exception as exc:
                     cand_err = exc
 
@@ -1398,11 +1575,40 @@ def verify_model_equivalence(
                 nonfinite_flag=nonfinite_flag,
             )
 
+            # Check caller-observable input mutations (e.g. candidate doing x.zero_() in place).
+            if check_state_parity and len(ref_in_pre) == len(cand_in_pre):
+                for (ip, rt, rv0), (_, ct, cv0) in zip(ref_in_pre, cand_in_pre, strict=True):
+                    rd = int(rt._version) - rv0
+                    cd = int(ct._version) - cv0
+                    if rd != cd:
+                        failures.append(
+                            FxEquivalenceFailure(
+                                call_idx,
+                                "input_version_delta",
+                                f"{ip} input _version delta mismatch: ref=+{rd}, cand=+{cd}",
+                                layout_name,
+                            )
+                        )
+                    if rt.shape == ct.shape and rt.dtype == ct.dtype:
+                        try:
+                            torch.testing.assert_close(
+                                ct.detach(), rt.detach(), rtol=rtol, atol=atol, equal_nan=True
+                            )
+                        except AssertionError:
+                            failures.append(
+                                FxEquivalenceFailure(
+                                    call_idx,
+                                    "input_value_drift",
+                                    f"{ip} input tensor values diverged after forward call {call_idx}",
+                                    layout_name,
+                                )
+                            )
+
             if check_data_ptr_independence:
                 ref_tensors = _flatten_tensors(ref_out)
                 cand_tensors = _flatten_tensors(cand_out)
-                ref_in_tensors = _flatten_tensors(ref_inputs, path="in")
-                cand_in_tensors = _flatten_tensors(cand_inputs, path="in")
+                ref_in_tensors = _flatten_tensors((ref_args, ref_kwargs), path="in")
+                cand_in_tensors = _flatten_tensors((cand_args, cand_kwargs), path="in")
                 if len(ref_tensors) == len(cand_tensors):
                     n_t = len(ref_tensors)
                     for i in range(n_t):
@@ -1469,81 +1675,73 @@ def verify_model_equivalence(
                                     )
 
             if check_backward:
-                ref_loss = _weighted_scalar_loss(ref_out)
-                cand_loss = _weighted_scalar_loss(cand_out)
-                if (ref_loss is None) != (cand_loss is None):
-                    failures.append(
-                        FxEquivalenceFailure(
-                            call_idx,
-                            "grad_missing",
-                            f"differentiable output mismatch: ref_has_grad={ref_loss is not None}, "
-                            f"cand_has_grad={cand_loss is not None}",
-                            layout_name,
-                        )
-                    )
-                elif ref_loss is not None and cand_loss is not None:
-                    ref_bwd_err: Exception | None = None
-                    cand_bwd_err: Exception | None = None
-                    try:
-                        ref_loss.backward()
-                    except Exception as exc:
-                        ref_bwd_err = exc
-                    try:
-                        cand_loss.backward()
-                    except Exception as exc:
-                        cand_bwd_err = exc
-                    if ref_bwd_err is not None or cand_bwd_err is not None:
-                        if type(ref_bwd_err) is not type(cand_bwd_err):
-                            failures.append(
-                                FxEquivalenceFailure(
-                                    call_idx,
-                                    "backward_exception",
-                                    f"backward exception mismatch: ref={type(ref_bwd_err).__name__ if ref_bwd_err else None}, "
-                                    f"cand={type(cand_bwd_err).__name__ if cand_bwd_err else None}",
-                                    layout_name,
-                                )
+                with torch.enable_grad():
+                    ref_probes = _differentiable_scalar_probes(ref_out)
+                    cand_probes = _differentiable_scalar_probes(cand_out)
+                    if len(ref_probes) != len(cand_probes):
+                        failures.append(
+                            FxEquivalenceFailure(
+                                call_idx,
+                                "grad_missing",
+                                f"differentiable output count mismatch: ref={len(ref_probes)}, cand={len(cand_probes)}",
+                                layout_name,
                             )
-                    else:
-                        # 1) Input gradients
-                        for (ip, rt), (_, ct) in zip(ref_in_leaves, cand_in_leaves, strict=True):
-                            rg, cg = rt.grad, ct.grad
-                            if rg is None and cg is None:
-                                continue
-                            if rg is None and cg is not None:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx, "grad_unexpected", f"{ip}.grad: unexpected gradient on candidate", layout_name
-                                    )
-                                )
-                                continue
-                            if rg is not None and cg is None:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx, "grad_missing", f"{ip}.grad: missing gradient on candidate", layout_name
-                                    )
-                                )
-                                continue
-                            assert rg is not None and cg is not None
-                            gdiff, gnf = _safe_max_abs_diff(rg, cg)
-                            if gdiff is not None:
-                                grad_diffs.append(gdiff)
-                            if gnf:
-                                nonfinite_flag[0] = True
-                            try:
-                                torch.testing.assert_close(cg, rg, rtol=rtol, atol=atol, equal_nan=True)
-                            except AssertionError as exc:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx, "grad_value", f"{ip}.grad: {str(exc).splitlines()[0]}", layout_name
-                                    )
-                                )
-                        # 2) Shared named parameter gradients
+                        )
+                    elif ref_probes:
+                        shared_param_names: list[str] = []
+                        ref_params_map: dict[str, Tensor] = {}
+                        cand_params_map: dict[str, Tensor] = {}
                         if isinstance(ref, nn.Module) and isinstance(cand, nn.Module):
-                            ref_params = dict(ref.named_parameters())
-                            cand_params = dict(cand.named_parameters())
-                            for pname in sorted(set(ref_params.keys()) & set(cand_params.keys())):
-                                rg = ref_params[pname].grad
-                                cg = cand_params[pname].grad
+                            ref_params_map = dict(ref.named_parameters())
+                            cand_params_map = dict(cand.named_parameters())
+                            shared_param_names = sorted(
+                                set(ref_params_map.keys()) & set(cand_params_map.keys())
+                            )
+                        ref_targets = [t for _, t in ref_in_leaves] + [
+                            ref_params_map[n] for n in shared_param_names
+                        ]
+                        cand_targets = [t for _, t in cand_in_leaves] + [
+                            cand_params_map[n] for n in shared_param_names
+                        ]
+                        target_labels = [f"{p}.grad" for p, _ in ref_in_leaves] + [
+                            f"param:{n}.grad" for n in shared_param_names
+                        ]
+                        n_probes = len(ref_probes)
+                        for p_idx, ((r_lbl, r_loss), (_, c_loss)) in enumerate(
+                            zip(ref_probes, cand_probes, strict=True)
+                        ):
+                            retain = p_idx < n_probes - 1
+                            ref_bwd_err: Exception | None = None
+                            cand_bwd_err: Exception | None = None
+                            ref_grads: tuple[Tensor | None, ...] = ()
+                            cand_grads: tuple[Tensor | None, ...] = ()
+                            try:
+                                if ref_targets:
+                                    ref_grads = torch.autograd.grad(
+                                        r_loss, ref_targets, retain_graph=retain, allow_unused=True
+                                    )
+                            except Exception as exc:
+                                ref_bwd_err = exc
+                            try:
+                                if cand_targets:
+                                    cand_grads = torch.autograd.grad(
+                                        c_loss, cand_targets, retain_graph=retain, allow_unused=True
+                                    )
+                            except Exception as exc:
+                                cand_bwd_err = exc
+                            if ref_bwd_err is not None or cand_bwd_err is not None:
+                                if type(ref_bwd_err) is not type(cand_bwd_err) or not allow_all_exceptions:
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "backward_exception",
+                                            f"[{r_lbl}] backward error: ref={type(ref_bwd_err).__name__ if ref_bwd_err else None} ({ref_bwd_err}), "
+                                            f"cand={type(cand_bwd_err).__name__ if cand_bwd_err else None} ({cand_bwd_err})",
+                                            layout_name,
+                                        )
+                                    )
+                                continue
+                            for t_lbl, rg, cg in zip(target_labels, ref_grads, cand_grads, strict=True):
                                 if rg is None and cg is None:
                                     continue
                                 if (rg is None) != (cg is None):
@@ -1551,48 +1749,88 @@ def verify_model_equivalence(
                                         FxEquivalenceFailure(
                                             call_idx,
                                             "grad_missing" if cg is None else "grad_unexpected",
-                                            f"param:{pname}.grad presence mismatch (ref={rg is not None}, cand={cg is not None})",
+                                            f"[{r_lbl}] {t_lbl}: presence mismatch (ref={rg is not None}, cand={cg is not None})",
                                             layout_name,
                                         )
                                     )
                                     continue
                                 assert rg is not None and cg is not None
-                                if rg.shape == cg.shape and rg.dtype == cg.dtype:
-                                    gdiff, gnf = _safe_max_abs_diff(rg, cg)
-                                    if gdiff is not None:
-                                        grad_diffs.append(gdiff)
-                                    if gnf:
-                                        nonfinite_flag[0] = True
-                                    try:
-                                        torch.testing.assert_close(cg, rg, rtol=rtol, atol=atol, equal_nan=True)
-                                    except AssertionError as exc:
-                                        failures.append(
-                                            FxEquivalenceFailure(
-                                                call_idx,
-                                                "grad_value",
-                                                f"param:{pname}.grad: {str(exc).splitlines()[0]}",
-                                                layout_name,
-                                            )
+                                if rg.dtype != cg.dtype:
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "grad_dtype",
+                                            f"[{r_lbl}] {t_lbl}: expected grad dtype {rg.dtype}, got {cg.dtype}",
+                                            layout_name,
                                         )
+                                    )
+                                    continue
+                                if rg.shape != cg.shape:
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "grad_shape",
+                                            f"[{r_lbl}] {t_lbl}: expected grad shape {tuple(rg.shape)}, got {tuple(cg.shape)}",
+                                            layout_name,
+                                        )
+                                    )
+                                    continue
+                                gdiff, gnf = _safe_max_abs_diff(rg, cg)
+                                if gdiff is not None:
+                                    grad_diffs.append(gdiff)
+                                if gnf:
+                                    nonfinite_flag[0] = True
+                                try:
+                                    torch.testing.assert_close(cg, rg, rtol=rtol, atol=atol, equal_nan=True)
+                                except AssertionError as exc:
+                                    failures.append(
+                                        FxEquivalenceFailure(
+                                            call_idx,
+                                            "grad_value",
+                                            f"[{r_lbl}] {t_lbl}: {str(exc).splitlines()[0]}",
+                                            layout_name,
+                                        )
+                                    )
 
             if check_state_parity:
                 ref_state_post = _snapshot_state(ref)
                 cand_state_post = _snapshot_state(cand)
-                for key in shared_state_keys:
-                    r_pre_v = ref_state_pre[key][1]
-                    c_pre_v = cand_state_pre[key][1]
-                    r_post_val, r_post_v = ref_state_post[key]
-                    c_post_val, c_post_v = cand_state_post[key]
-                    if (r_post_v - r_pre_v) != (c_post_v - c_pre_v):
+                post_keys = sorted(
+                    set(shared_state_keys) | (set(ref_state_post.keys()) & set(cand_state_post.keys()))
+                )
+                for key in post_keys:
+                    r_post = ref_state_post.get(key)
+                    c_post = cand_state_post.get(key)
+                    if r_post is None and c_post is None:
+                        continue
+                    if (r_post is None) != (c_post is None):
                         failures.append(
                             FxEquivalenceFailure(
                                 call_idx,
-                                "state_version_delta",
-                                f"{key} _version delta mismatch: ref=+{r_post_v - r_pre_v}, "
-                                f"cand=+{c_post_v - c_pre_v}",
+                                "state_presence_drift",
+                                f"{key} presence mismatch after call {call_idx}: "
+                                f"ref={'present' if r_post is not None else 'None'}, "
+                                f"cand={'present' if c_post is not None else 'None'}",
                                 layout_name,
                             )
                         )
+                        continue
+                    assert r_post is not None and c_post is not None
+                    r_post_val, r_post_v = r_post
+                    c_post_val, c_post_v = c_post
+                    r_pre = ref_state_pre.get(key)
+                    c_pre = cand_state_pre.get(key)
+                    if r_pre is not None and c_pre is not None:
+                        if (r_post_v - r_pre[1]) != (c_post_v - c_pre[1]):
+                            failures.append(
+                                FxEquivalenceFailure(
+                                    call_idx,
+                                    "state_version_delta",
+                                    f"{key} _version delta mismatch: ref=+{r_post_v - r_pre[1]}, "
+                                    f"cand=+{c_post_v - c_pre[1]}",
+                                    layout_name,
+                                )
+                            )
                     if r_post_val.shape == c_post_val.shape and r_post_val.dtype == c_post_val.dtype:
                         try:
                             torch.testing.assert_close(
@@ -1622,7 +1860,7 @@ def verify_model_equivalence(
     first_div_op: str | None = None
     if failures and localize_on_fail and any(f.check == "value" for f in failures):
         first_div_op = _try_localize_first_op(
-            reference, candidate, supplied, rtol=rtol, atol=atol, eval_mode=eval_mode
+            reference, candidate, base_args, base_kwargs, rtol=rtol, atol=atol, eval_mode=eval_mode
         )
     verdict, suggested_action = _classify_failures(failures, first_diverging_op=first_div_op)
     max_fwd = max(fwd_diffs) if fwd_diffs else None
@@ -1659,6 +1897,7 @@ def verify_fx_equivalence(
     check_backward: bool = False,
     stress_layouts: bool = False,
     localize_on_fail: bool = False,
+    allow_all_exceptions: bool = True,
 ) -> FxEquivalenceReport:
     """Differentially verify `optimize_fx_module(model, example_inputs)` across `num_calls` runs."""
     from proofline.compiler.fx_rewrites import optimize_fx_module
@@ -1757,7 +1996,7 @@ def verify_fx_equivalence(
         stress_layouts=stress_layouts,
         eval_mode=True,
         localize_on_fail=localize_on_fail,
-        allow_all_exceptions=True,
+        allow_all_exceptions=allow_all_exceptions,
     )
     all_failures = tuple(failures) + mrep.failures
     verdict, action = _classify_failures(all_failures, first_diverging_op=mrep.first_diverging_op)

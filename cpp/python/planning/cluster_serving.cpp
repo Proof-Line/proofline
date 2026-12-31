@@ -194,6 +194,7 @@ request(py::handle s) {
         read<bool>(s, "chunked"),
         demand(s.attr("demand")),
         policy(s.attr("policy")),
+        py::hasattr(s, "resident_extra_bytes") ? read<double>(s, "resident_extra_bytes") : 0.0,
     };
 }
 } // namespace

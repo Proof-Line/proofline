@@ -147,6 +147,7 @@ class ServingStudy:
     chunked: bool
     demand: Demand
     policy: profiles.Serving
+    resident_extra_bytes: float = 0.0
 
 
 def _throughput(row: serving.Throughput) -> dict[str, Any]:
@@ -425,6 +426,7 @@ def analyze_cluster_inference(
             chunked=chunked_prefill,
             demand=demand,
             policy=policy,
+            resident_extra_bytes=rank.resident_extra_bytes,
         )
         plan: serving.Plan = serving.plan(study)
         requests: serving.Traffic = plan.traffic

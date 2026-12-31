@@ -81,7 +81,7 @@ struct Residency {
     Count
     batch_limit(Count tp, Count ep) const {
         const Count ranks = std::max(tp, ep);
-        const double weights = r.backbone_bytes / tp + r.expert_bytes / ranks;
+        const double weights = (r.backbone_bytes + r.resident_extra_bytes) / tp + r.expert_bytes / ranks;
         const double remaining = std::max(0.0, usable - weights) * ranks;
         if (remaining < kv)
             return 0;
@@ -100,7 +100,8 @@ struct Residency {
     minimum_group() const {
         Count group = 1;
         while (group < r.world_size
-               && r.backbone_bytes + r.expert_bytes + kv * group > usable * group) {
+               && r.backbone_bytes + r.resident_extra_bytes + r.expert_bytes + kv * group
+                      > usable * group) {
             if (group > std::numeric_limits<Count>::max() / 2)
                 return r.world_size;
             group *= 2;

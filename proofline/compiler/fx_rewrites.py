@@ -755,13 +755,22 @@ def optimize_fx_module(
                 inputs = (torch.zeros(*example_input, dtype=torch.float32),)
             _propagate_shapes(gm, inputs)
     stats = _materialize(gm, _plan(gm, policy, semantics))
-    if verify and supplied and all(torch.is_tensor(x) for x in supplied):
+    if verify:
         from proofline.compiler.op_contract_probe import verify_model_equivalence
+
+        verify_inputs: Any
+        if supplied and all(torch.is_tensor(x) for x in supplied):
+            verify_inputs = supplied
+        elif supplied and all(isinstance(x, int) and not isinstance(x, bool) for x in supplied):
+            gen = torch.Generator().manual_seed(0)
+            verify_inputs = (torch.randn(*supplied, generator=gen, dtype=torch.float32),)
+        else:
+            verify_inputs = example_input
 
         rep = verify_model_equivalence(
             model,
             gm,
-            supplied,
+            verify_inputs,
             num_calls=2,
             check_strides=True,
             check_data_ptr_independence=True,
@@ -779,13 +788,24 @@ def optimize_fx_module(
                 semantics="exact",
                 verify=True,
             )
-            stats_exact["verification_fallback"] = 1
+            stats_exact["verification_fallback"] = max(1, int(stats_exact.get("verification_fallback", 0)))
             return gm_exact, stats_exact
         else:
-            # Conservative fallback: return untouched traced snapshot with 0 rewrites.
-            untouched = _trace_snapshot(model)
+            # Conservative fallback: return an untraced deep copy of the original model
+            # (never re-tracing a potentially divergent FX graph) and verify it too.
+            untouched = copy.deepcopy(model)
+            fb_rep = verify_model_equivalence(
+                model,
+                untouched,
+                verify_inputs,
+                num_calls=2,
+                check_strides=True,
+                check_data_ptr_independence=True,
+                check_state_parity=True,
+                eval_mode=True,
+            )
             zero_stats = dict.fromkeys(stats, 0)
-            zero_stats["verification_passed"] = 1
+            zero_stats["verification_passed"] = 1 if fb_rep.passed else 0
             zero_stats["verification_fallback"] = 2
             return untouched, zero_stats
     return gm, stats
