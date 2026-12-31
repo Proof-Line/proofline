@@ -353,7 +353,12 @@ evaluation copy (`promoted=false`, `kept_original_reason=fx_effect_barrier`)
 and recurrence detection declines classification. A pure-looking graph is
 not sufficient. On isolated CPU FP32 examples, the source must leave
 inputs, reachable module state and default Python and Torch RNGs unchanged.
-The final candidate must pass the same check. These checks run even with
+The final candidate must pass the same check. If FP32 conversion changes
+an input, parameter or buffer dtype, discovery also compares the source
+forward with its unoptimized trace on CPU at the supplied dtypes. Without
+this separate check, casting both sides can hide the same branch or
+write. This does not certify the optimized candidate in other precisions.
+These checks run even with
 `verify_numeric=False`: a write can leave the first output identical.
 This is a check of the supplied example, not a guarantee for every path.
 This does not disable

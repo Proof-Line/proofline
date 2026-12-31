@@ -65,6 +65,16 @@ def _cpu_trace(model: Any, example_input: Any) -> tuple[Any, Any, tuple[Any, ...
     if pure:
         pure, reference = _pure_call(original, args)
     if pure:
+        # Casting both sides to FP32 can hide the same branch or write.
+        # Compare source and trace *at* the supplied dtypes as well, not
+        # the rounded FP32 result against a higher-precision result.
+        if any(
+            torch.is_tensor(t) and t.is_floating_point() and t.dtype != torch.float32
+            for t in (*raw, *model.parameters(), *model.buffers())
+        ):
+            _check_capture(
+                _cpu_state(model, raw, fp32=False), graph, _detach_inputs(raw, cpu=True),
+            )
         _check_capture(original, graph, args)
         _propagate_shapes(graph, args)
     return original, graph, args, pure, reference

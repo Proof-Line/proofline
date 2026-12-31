@@ -112,6 +112,54 @@ def test_fx_pass_program_controls_real_model_lowering() -> None:
         torch.testing.assert_close(optimized(sample), model(sample), rtol=1e-4, atol=1e-4)
 
 
+@pytest.mark.parametrize("entry", ["discovery", "unchecked", "recurrence"])
+@pytest.mark.parametrize("place", ["input", "state", "write"])
+def test_fp32_probe_cannot_hide_a_source_branch(entry: str, place: str) -> None:
+    import torch
+    from torch import fx, nn
+
+    from proofline import detect_recurrence_semiring_in_module
+
+    class Conditional(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cell", torch.zeros(1, dtype=torch.float64 if place == "state" else torch.float32))
+
+        def forward(self, x):
+            value = self.cell if place == "state" else x
+            out = x + 2
+            if torch.is_tensor(value) and value.dtype == torch.float64:
+                if place == "write":
+                    self.cell.add_(1)
+                else:
+                    return x + 1
+            return out
+
+    model = Conditional()
+    x = torch.zeros(1, 2, dtype=torch.float32 if place == "state" else torch.float64)
+    with pytest.raises(fx.proxy.TraceError, match="FX capture changed"):
+        if entry == "recurrence":
+            detect_recurrence_semiring_in_module(model, x, "h100")
+        else:
+            discover_fx_rewrites(model, x, "h100", verify_numeric=entry == "discovery")
+    assert not x.any() and not model.cell.any() and model.cell._version == 0
+    assert model(x).eq(2 if place == "write" else 1).all()
+
+
+def test_fx_discovery_keeps_a_dtype_independent_program() -> None:
+    import torch
+    from torch import nn
+
+    class Simple(nn.Module):
+        def forward(self, x):
+            return x + 2
+
+    x = torch.zeros(1, 2, dtype=torch.float64)
+    graph, report = discover_fx_rewrites(Simple(), x, "h100")
+    assert report["promoted"] and report["numerical_parity"]["passed"]
+    assert torch.equal(graph(x), Simple()(x))
+
+
 @pytest.mark.parametrize("verify", [True, False])
 def test_fx_discovery_never_freezes_a_buffer_update(verify: bool) -> None:
     import torch
