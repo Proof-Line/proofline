@@ -566,7 +566,11 @@ on the module; their internal updates cannot be checked and the worker
 rejects them before timing.
 FX and the exported worker share copying rules: a snapshot that retains
 caller storage, a mutable container or a source submodule is rejected
-before execution. Copies and checks are outside the timing interval.
+before execution. This includes state retained by a method receiver
+(such as a saved `list.pop` or `tensor.copy_`) or a partial application.
+Plain Python functions supplied directly as operators are trusted code;
+do not use their closures as private mutable state. Copies and checks
+are outside the timing interval.
 A failure or exception has no usable timing; keep the diagnostic rather
 than inventing a latency. Use `cases=[tail_args]`
 for extra shapes and `input_factory=lambda seed: ...` for independent input

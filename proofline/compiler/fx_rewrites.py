@@ -19,7 +19,7 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
-from proofline._tensor_snapshot import _copy_module, _copy_operands, _ModuleState
+from proofline._tensor_snapshot import _copy_callable, _copy_operands, _ModuleState
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
 from proofline.graph.aten import _iter_tensors
@@ -327,7 +327,7 @@ def _copy_state(model: _Module) -> _Module:
     # child hooks can run on a probe with a closure shared by the caller.
     if any(_has_custom_call(mod) for mod in model.modules()):
         raise fx.proxy.TraceError("Cannot isolate FX capture of custom module calls or hooks")
-    return _copy_module(model, error=fx.proxy.TraceError)
+    return _copy_callable(model, error=fx.proxy.TraceError)
 
 
 class _CaptureRegistry(dict):

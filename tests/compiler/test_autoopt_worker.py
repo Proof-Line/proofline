@@ -229,6 +229,42 @@ def test_worker_does_not_time_hidden_mutable_module_state(bench, kind):
     assert row["parity_checks"] == 0 and "opaque" in row["failure"]
 
 
+@pytest.mark.parametrize("reference", [True, False])
+@pytest.mark.parametrize("binding", ["direct", "bound", "partial", "receiver", "tensor"])
+def test_worker_isolates_callable_receivers(bench, reference, binding):
+    from functools import partial
+
+    history = [3, 2, 1] * 3
+    buf = torch.zeros(1)
+
+    class Operator(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.take = history.pop
+
+        def forward(self, x):
+            self.take()
+            return x
+
+    op = Operator()
+    fn = {"direct": op, "bound": op.forward, "partial": partial(op),
+          "receiver": buf.copy_, "tensor": partial(buf.copy_)}[binding]
+    clean = torch.nn.Identity()
+    pair = (fn, clean) if reference else (clean, fn)
+    result = bench(*pair, (torch.ones(1),))
+    assert history == [3, 2, 1] * 3 and buf.item() == 0 and buf._version == 0
+    assert not result["parity_passed"] and not result["speedup_valid"]
+    assert result["measured_us"] is None and result["parity_checks"] == 0
+    assert "snapshot" in result["failure"]
+
+
+def test_worker_allows_pure_partial(bench):
+    from functools import partial
+
+    result = bench(torch.sin, partial(torch.sin), (torch.ones(1),))
+    assert result["parity_passed"] and result["measured_us"] > 0
+
+
 def test_worker_allows_read_only_nested_module_state(bench):
     class Scale(torch.nn.Module):
         def __init__(self):

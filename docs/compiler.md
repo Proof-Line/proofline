@@ -166,7 +166,11 @@ an earlier read observes. Capture rejects assignments to registered
 buffers, parameters and submodules, including non-persistent and nested
 state. It checks ordinary Python attributes and slots, and follows nested
 dictionaries, sequences, sets and deques, including cycles and shared
-children. Read-only configuration is fine. A persistent change like
+children. A stored callable may refer back to the caller: for example,
+copying `self.take = self.history.pop` does not rebind the built-in method
+to the private list. Capture checks receivers, partial arguments and
+stored function captures before tracing and rejects shared mutable state.
+Read-only configuration is fine. A persistent change like
 `self.state["count"] += 1` would run only at trace time and is rejected
 even if the first output matches or numerical verification is disabled.
 A private iterator, random generator or opaque mutable payload (for

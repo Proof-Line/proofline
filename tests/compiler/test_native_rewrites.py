@@ -386,6 +386,111 @@ def test_buffer_shape_branch_keeps_per_call_updates(semantics: str) -> None:
     assert [restored(x).item() for _ in range(2)] == [3, 4]
 
 
+class _StoredPop(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.history = [3, 2, 1]
+        self.take = self.history.pop
+
+    def forward(self, x):
+        return x + self.take()
+
+
+@pytest.mark.parametrize(("entry", "verify"), [
+    ("exact", True), ("algebraic", True), ("recurrence", True),
+    ("discovery", True), ("discovery", False), ("forge", True), ("forge", False),
+])
+def test_stored_builtin_cannot_consume_the_callers_state(entry: str, verify: bool) -> None:
+    from proofline.compiler.fx_triton_codegen import lower_fx_module_to_triton
+    from proofline.discovery.fx import (
+        detect_recurrence_semiring_in_module,
+        discover_fx_rewrites,
+    )
+
+    model = _StoredPop()
+    x = torch.zeros(4, 8)
+    with pytest.raises(fx.proxy.TraceError, match="snapshot"):
+        if entry == "discovery":
+            discover_fx_rewrites(model, x, "h100", verify_numeric=verify)
+        elif entry == "recurrence":
+            detect_recurrence_semiring_in_module(model, x, "h100")
+        elif entry == "forge":
+            lower_fx_module_to_triton(model, x, "h100", verify_cpu=verify)
+        else:
+            optimize_fx_module(model, x, semantics=entry)
+    assert model.take.__self__ is model.history and model.history == [3, 2, 1]
+    assert [model(x)[0, 0].item() for _ in range(3)] == [1, 2, 3]
+    assert not x.any()
+
+
+@pytest.mark.parametrize("wrapper", [
+    "nested", "partial", "factory", "closure", "default", "tensor", "method", "attr",
+])
+def test_callable_captures_are_part_of_the_snapshot(wrapper: str) -> None:
+    from collections import defaultdict
+    from functools import partial
+
+    values = deque([1, 2, 3])
+    tensor = torch.zeros(1)
+
+    class Hidden(nn.Module):
+        def __init__(self):
+            super().__init__()
+            if wrapper == "method":
+                from types import MethodType
+
+                self.take = MethodType(lambda owner: values.popleft(), self)
+            elif wrapper == "attr":
+                def read():
+                    return 1
+
+                read.pop = values.popleft
+                self.take = read
+            elif wrapper == "partial":
+                self.take = partial(values.popleft)
+            elif wrapper == "factory":
+                self.table = defaultdict(values.popleft)
+            elif wrapper == "closure":
+                self.take = lambda: values.popleft()
+            elif wrapper == "default":
+                self.take = lambda get=values.popleft: get()
+            elif wrapper == "tensor":
+                self.take = tensor.zero_
+            else:
+                self.ops = ({"take": values.popleft},)
+
+        def forward(self, x):
+            if wrapper == "attr":
+                return x + self.take.pop()
+            if wrapper == "nested":
+                return x + self.ops[0]["take"]()
+            if wrapper == "factory":
+                return x + self.table["n"]
+            return x + self.take()
+
+    with pytest.raises(fx.proxy.TraceError, match="snapshot"):
+        optimize_fx_module(Hidden(), torch.zeros(1))
+    assert list(values) == [1, 2, 3] and tensor._version == 0
+
+
+def test_unbound_builtin_and_pure_partial_remain_traceable() -> None:
+    from functools import partial
+
+    class Pure(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.operation = partial(torch.add, alpha=2)
+            self.activation = torch.relu
+            self.size = len
+
+        def forward(self, x):
+            return self.activation(self.operation(x, self.size((0, 1))))
+
+    x = torch.tensor([-7., 2.])
+    graph, _ = optimize_fx_module(Pure(), x)
+    torch.testing.assert_close(graph(x), Pure()(x))
+
+
 class _DictCounter(nn.Module):
     def __init__(self):
         super().__init__()

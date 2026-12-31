@@ -5,11 +5,12 @@ import math
 import random
 import statistics
 import time
+import types
 from contextlib import nullcontext
 
 import torch
 
-from proofline._tensor_snapshot import _copy_module, _copy_operands, _ModuleState
+from proofline._tensor_snapshot import _copy_callable, _copy_operands, _ModuleState
 
 
 def _bootstrap_ci95(samples):
@@ -44,20 +45,25 @@ def _unchanged(before):
 
 
 def _owner(fn):
-    obj = fn if isinstance(fn, torch.nn.Module) else getattr(fn, "__self__", None)
-    return obj if isinstance(obj, torch.nn.Module) else None
+    # A standalone Python function is trusted code. Other callables can
+    # own mutable state, including partials and tensor-bound built-ins.
+    if isinstance(fn, types.FunctionType):
+        return None
+    if isinstance(fn, types.MethodType) and isinstance(fn.__self__, torch.nn.Module):
+        return fn.__self__
+    return fn
 
 
 def _copy_operator(fn):
     owner = _owner(fn)
     if owner is None:
         return copy.deepcopy(fn)
-    snapshot = _copy_module(owner)
+    snapshot = _copy_callable(owner)
     if owner is fn:
         return snapshot
     method = copy.deepcopy(fn, {id(owner): snapshot})
     if _owner(method) is not snapshot:
-        raise ValueError("Cannot isolate bound module method")
+        raise ValueError("Cannot isolate bound method")
     return method
 
 

@@ -14,7 +14,7 @@ from typing import Any, TypeVar
 import torch
 from torch import nn
 
-_Module = TypeVar("_Module", bound=nn.Module)
+_Callable = TypeVar("_Callable", bound=collections.abc.Callable)
 
 
 _NN_INTERNAL_DICT_KEYS = frozenset(
@@ -193,11 +193,16 @@ def _is_exact_immutable_scalar(val: Any) -> bool:
 
 _SEQUENCES = (list, tuple, set, frozenset, collections.deque)
 _CONTAINERS = (dict, *_SEQUENCES, bytearray, collections.OrderedDict)
-_STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace)
+_STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace, functools.partial)
 
 
 def _members(obj: Any) -> Iterator[tuple[str, Any]]:
     """Ordered edges, including keys. Never ask user objects for equality or repr."""
+    if isinstance(obj, functools.partial):
+        for name in ("func", "args", "keywords"):
+            yield name, vars(functools.partial)[name].__get__(obj)
+    if isinstance(obj, collections.defaultdict):
+        yield "default_factory", collections.defaultdict.default_factory.__get__(obj)
     if isinstance(obj, dict):
         for key, value in _static_dict_items(obj):
             yield "<key>", key
@@ -221,7 +226,7 @@ class _ModuleState:
     also prevents object id reuse from hiding a replacement.
     """
 
-    def __init__(self, root: nn.Module, *, error: type[Exception] = ValueError) -> None:
+    def __init__(self, root: Any, *, error: type[Exception] = ValueError) -> None:
         self.tensors: dict[int, tuple[str, torch.Tensor]] = {}
         self.owners: set[Any] = set()
         self.bindings: list[tuple[str, Any, tuple[tuple[str, Any], ...]]] = []
@@ -236,10 +241,26 @@ class _ModuleState:
                 self.tensors[id(obj)] = path, obj
                 self.owners.add(_storage_key(obj))
                 continue
-            # Don't follow code, classes or FX's IR back into the interpreter.
-            if _is_exact_immutable_scalar(obj) or isinstance(
-                obj, (type, Enum, types.FunctionType, types.BuiltinFunctionType, torch.fx.Graph)
-            ):
+            # deepcopy treats a built-in method as atomic, even when its
+            # receiver is a mutable list or tensor. Follow the receiver on
+            # both sides of the copy so the overlap check sees that edge.
+            if isinstance(obj, (types.BuiltinFunctionType, types.MethodType, types.MethodWrapperType)):
+                if isinstance(obj, types.MethodType):
+                    todo.append((f"{path}.__func__", obj.__func__))
+                receiver = obj.__self__
+                if not isinstance(receiver, types.ModuleType):
+                    todo.append((f"{path}.__self__", receiver))
+                continue
+            if isinstance(obj, types.FunctionType):
+                # Functions held as state are shared too. Even a closure
+                # containing only an int can rebind its nonlocal cell.
+                self.owners.update(id(cell) for cell in obj.__closure__ or ())
+                if obj.__dict__:
+                    todo.append((f"{path}.__dict__", obj.__dict__))
+                todo.append((f"{path}.__defaults__", obj.__defaults__))
+                todo.append((f"{path}.__kwdefaults__", obj.__kwdefaults__))
+                continue
+            if _is_exact_immutable_scalar(obj) or isinstance(obj, (type, Enum, torch.fx.Graph)):
                 continue
             if isinstance(obj, slice):
                 todo.extend((path, item) for item in (obj.start, obj.stop, obj.step))
@@ -284,7 +305,7 @@ def _parameter_memo(tensors: Iterable[Any]) -> dict[int, Any]:
     return memo
 
 
-def _copy_module(model: _Module, *, error: type[Exception] = ValueError) -> _Module:
+def _copy_callable(model: _Callable, *, error: type[Exception] = ValueError) -> _Callable:
     source = _ModuleState(model, error=error)
     snapshot = copy.deepcopy(model, _parameter_memo(value for _, value in source.tensors.values()))
     # Even a new top-level object may retain a child, container or tensor view.
