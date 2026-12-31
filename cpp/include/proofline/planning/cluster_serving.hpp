@@ -60,6 +60,7 @@ struct Request {
     bool layerwise, chunked;
     Demand demand;
     Policy policy;
+    double resident_extra_bytes{};
 };
 
 struct Traffic {

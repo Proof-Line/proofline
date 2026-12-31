@@ -99,6 +99,7 @@ def _replay_split(fp: dict[str, Any], sigma: float) -> dict[str, Any]:
         score_scale=signature["score_scale"],
         input_bound=sigma,
         approx_exp=signature["approx_exp"],
+        value_dtype=fp.get("dtype"),
     )
     result: Bound = partials.aggregate
     if fp["kind"] == "lse_reduce" and result.domain_valid and not result.may_overflow:

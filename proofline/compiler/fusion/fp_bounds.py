@@ -160,6 +160,7 @@ def _attach_split_bounds(
         input_bound=input_bound,
         approx_exp=approx_exp,
         score_scale=score_scale,
+        value_dtype=dtype,
     )
     aggregate: Bound = partials.aggregate
     valid: bool = issue is None and aggregate.domain_valid and not aggregate.may_overflow

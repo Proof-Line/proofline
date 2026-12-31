@@ -81,7 +81,8 @@ report(
     std::uint64_t writers,
     std::optional<std::uint64_t> head_dimension,
     std::optional<double> score_scale,
-    const Format& auxiliary
+    const Format& auxiliary,
+    std::optional<Format> value_format
 ) {
     const Request request{
         parse_pattern(kind),
@@ -93,7 +94,8 @@ report(
         writers,
         head_dimension,
         score_scale,
-        auxiliary
+        auxiliary,
+        std::move(value_format)
     };
     Study study;
     {
@@ -204,7 +206,8 @@ bind_roundoff(py::module_& module) {
         py::arg("writers"),
         py::arg("head_dimension"),
         py::arg("score_scale"),
-        py::arg("auxiliary")
+        py::arg("auxiliary"),
+        py::arg("value_format") = std::nullopt
     );
     module.def(
         "split_attention",
@@ -213,9 +216,10 @@ bind_roundoff(py::module_& module) {
            double bound,
            bool approximate,
            std::optional<double> scale,
-           const Format& accumulator) {
+           const Format& accumulator,
+           std::optional<Format> value_format) {
             return split_attention(
-                {length, head_dimension, bound, approximate, scale},
+                {length, head_dimension, bound, approximate, scale, std::move(value_format)},
                 accumulator
             );
         },
@@ -225,6 +229,7 @@ bind_roundoff(py::module_& module) {
         py::arg("approximate"),
         py::arg("score_scale"),
         py::arg("accumulator"),
+        py::arg("value_format") = std::nullopt,
         py::call_guard<py::gil_scoped_release>()
     );
     module.def(

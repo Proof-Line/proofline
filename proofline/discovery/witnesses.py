@@ -187,11 +187,99 @@ def _run_pure_python_schwartz_zippel(preset: str, *, seed: int = 42) -> dict[str
     return {"verified": True, "witness": "analytic_identity"}
 
 
+def _nd_shape(x: Any) -> tuple[int, ...]:
+    shp: list[int] = []
+    cur = x
+    while isinstance(cur, list):
+        shp.append(len(cur))
+        cur = cur[0] if cur else None
+    return tuple(shp)
+
+
+def _nd_bcast_binary(a: Any, b: Any, fn: Any) -> Any:
+    sa, sb = _nd_shape(a), _nd_shape(b)
+    if not sa and not sb:
+        return fn(a, b)
+    ra, rb = len(sa), len(sb)
+    if ra < rb:
+        for _ in range(rb - ra):
+            a = [a]
+        sa = (1,) * (rb - ra) + sa
+    elif rb < ra:
+        for _ in range(ra - rb):
+            b = [b]
+        sb = (1,) * (ra - rb) + sb
+    da, db = sa[0], sb[0]
+    if da == db:
+        return [_nd_bcast_binary(a[i], b[i], fn) for i in range(da)]
+    if da == 1:
+        return [_nd_bcast_binary(a[0], b[i], fn) for i in range(db)]
+    if db == 1:
+        return [_nd_bcast_binary(a[i], b[0], fn) for i in range(da)]
+    raise ValueError(f"Incompatible broadcast shapes {sa} and {sb}")
+
+
+def _nd_apply_2d(x: Any, fn2d: Any) -> Any:
+    sh = _nd_shape(x)
+    if len(sh) == 2:
+        return fn2d(x)
+    if len(sh) > 2:
+        return [_nd_apply_2d(sub, fn2d) for sub in x]
+    raise ValueError(f"Expected rank >= 2 tensor, got shape {sh}")
+
+
+def _nd_matmul(a: Any, b: Any, mm2d: Any) -> Any:
+    sa, sb = _nd_shape(a), _nd_shape(b)
+    if len(sa) == 1:
+        # Match registered row-bias shape (..., 1, N) when multiplying 1D beta @ W.
+        a = [a]
+        sa = (1, sa[0])
+    if len(sb) == 1:
+        b = [[v] for v in b]
+        sb = (sb[0], 1)
+    if len(sa) == 2 and len(sb) == 2:
+        return mm2d(a, b)
+    ra, rb = len(sa), len(sb)
+    if ra < rb:
+        for _ in range(rb - ra):
+            a = [a]
+        sa = (1,) * (rb - ra) + sa
+    elif rb < ra:
+        for _ in range(ra - rb):
+            b = [b]
+        sb = (1,) * (ra - rb) + sb
+    da, db = sa[0], sb[0]
+    if da == db:
+        return [_nd_matmul(a[i], b[i], mm2d) for i in range(da)]
+    if da == 1:
+        return [_nd_matmul(a[0], b[i], mm2d) for i in range(db)]
+    if db == 1:
+        return [_nd_matmul(a[i], b[0], mm2d) for i in range(da)]
+    raise ValueError(f"Incompatible batched matmul shapes {sa} and {sb}")
+
+
+def _nd_max_diff(a: Any, b: Any) -> float:
+    sa, sb = _nd_shape(a), _nd_shape(b)
+    if sa != sb:
+        raise ValueError(f"Output shape mismatch: {sa} vs {sb}")
+    if not sa:
+        return abs(float(a) - float(b))
+    return max(_nd_max_diff(a[i], b[i]) for i in range(sa[0]))
+
+
+def _nd_random(shape: tuple[int, ...], rng: random.Random, lo: float, hi: float) -> Any:
+    if not shape:
+        return rng.uniform(lo, hi)
+    return [_nd_random(shape[1:], rng, lo, hi) for _ in range(shape[0])]
+
+
 def _eval_enode_concrete(
     cid: int,
     node_map: list[ENode],
     env: Mapping[str, Any],
     memo: dict[int, Any],
+    *,
+    shapes: list[tuple[int, ...]] | None = None,
 ) -> Any:
     """Evaluate a pure-Python small-matrix witness on an extracted E-Graph DAG (zero NumPy)."""
     r = cid
@@ -209,77 +297,82 @@ def _eval_enode_concrete(
     if n.op in ("var", "param", "scalar"):
         val = env[n.attr_dict()["name"]]
     elif n.op == "transpose":
-        val = _tr(_eval_enode_concrete(n.children[0], node_map, env, memo))
+        val = _nd_apply_2d(_eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes), _tr)
     elif n.op == "matmul":
-        a = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        b = _eval_enode_concrete(n.children[1], node_map, env, memo)
-        a_2d = a if (isinstance(a, list) and a and isinstance(a[0], list)) else [a]
-        b_2d = b if (isinstance(b, list) and b and isinstance(b[0], list)) else [[v] for v in b]
-        val = _mm(a_2d, b_2d)
+        a = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        b = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
+        val = _nd_matmul(a, b, _mm)
     elif n.op == "add":
-        a = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        b = _eval_enode_concrete(n.children[1], node_map, env, memo)
-        if isinstance(a, list) and a and isinstance(a[0], list):
-            val = [[a[i][j] + b[i][j] for j in range(len(a[0]))] for i in range(len(a))]
-        else:
-            val = [a[i] + b[i] for i in range(len(a))]
+        a = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        b = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
+        val = _nd_bcast_binary(a, b, lambda u, v: u + v)
     elif n.op == "bias_add":
-        a = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        b = _eval_enode_concrete(n.children[1], node_map, env, memo)
-        brow = b[0] if (isinstance(b, list) and b and isinstance(b[0], list)) else b
-        val = [[a[i][j] + brow[j] for j in range(len(a[0]))] for i in range(len(a))]
+        a = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        b = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
+        if shapes is not None and len(shapes[n.children[1]]) != len(_nd_shape(b)):
+            raise ValueError(
+                f"bias_add rhs shape mismatch: registered {shapes[n.children[1]]} vs actual {_nd_shape(b)}"
+            )
+        val = _nd_bcast_binary(a, b, lambda u, v: u + v)
     elif n.op == "scale":
-        s = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        a = _eval_enode_concrete(n.children[1], node_map, env, memo)
-        if isinstance(s, list):
-            sf = float(s[0][0] if isinstance(s[0], list) else s[0])
-        else:
-            sf = float(s)
-        if isinstance(a, list) and a and isinstance(a[0], list):
-            val = [[v * sf for v in row] for row in a]
-        else:
-            val = [v * sf for v in a]
+        s = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        a = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
+        cur = s
+        while isinstance(cur, list):
+            cur = cur[0]
+        sf = float(cur)
+        val = _nd_bcast_binary(a, sf, lambda u, v: u * v)
     elif n.op == "scale_rows":
-        g = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        w = _eval_enode_concrete(n.children[1], node_map, env, memo)
+        g = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        w = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
         gvec = g[0] if isinstance(g[0], list) else g
-        val = [[w[i][j] * gvec[i] for j in range(len(w[0]))] for i in range(len(w))]
+        val = _nd_apply_2d(w, lambda mat: [[mat[i][j] * gvec[i] for j in range(len(mat[0]))] for i in range(len(mat))])
     elif n.op == "rmsnorm":
-        x = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        unit = []
-        for row in x:
-            rstd = 1.0 / math.sqrt(sum(v * v for v in row) / len(row) + 1e-6)
-            unit.append([v * rstd for v in row])
+        x = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        def _rms_2d(mat: list[list[float]]) -> list[list[float]]:
+            unit = []
+            for row in mat:
+                rstd = 1.0 / math.sqrt(sum(v * v for v in row) / len(row) + 1e-6)
+                unit.append([v * rstd for v in row])
+            return unit
+        unit_nd = _nd_apply_2d(x, _rms_2d)
         if len(n.children) == 2:
-            g = _eval_enode_concrete(n.children[1], node_map, env, memo)
+            g = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
             gvec = g[0] if isinstance(g[0], list) else g
-            val = [[row[j] * gvec[j] for j in range(len(row))] for row in unit]
+            val = _nd_bcast_binary(unit_nd, gvec, lambda u, v: u * v)
         else:
-            val = unit
+            val = unit_nd
     elif n.op == "layernorm":
-        x = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        unit = []
-        for row in x:
-            mu = sum(row) / len(row)
-            var = sum((v - mu) ** 2 for v in row) / len(row)
-            rstd = 1.0 / math.sqrt(var + 1e-5)
-            unit.append([(v - mu) * rstd for v in row])
+        x = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        def _ln_2d(mat: list[list[float]]) -> list[list[float]]:
+            unit = []
+            for row in mat:
+                mu = sum(row) / len(row)
+                var = sum((v - mu) ** 2 for v in row) / len(row)
+                rstd = 1.0 / math.sqrt(var + 1e-5)
+                unit.append([(v - mu) * rstd for v in row])
+            return unit
+        unit_nd = _nd_apply_2d(x, _ln_2d)
         if len(n.children) == 3:
-            g = _eval_enode_concrete(n.children[1], node_map, env, memo)
-            bt = _eval_enode_concrete(n.children[2], node_map, env, memo)
+            g = _eval_enode_concrete(n.children[1], node_map, env, memo, shapes=shapes)
+            bt = _eval_enode_concrete(n.children[2], node_map, env, memo, shapes=shapes)
             gvec = g[0] if isinstance(g[0], list) else g
             bvec = bt[0] if isinstance(bt[0], list) else bt
-            val = [[row[j] * gvec[j] + bvec[j] for j in range(len(row))] for row in unit]
+            scaled = _nd_bcast_binary(unit_nd, gvec, lambda u, v: u * v)
+            val = _nd_bcast_binary(scaled, bvec, lambda u, v: u + v)
         else:
-            val = unit
+            val = unit_nd
     elif n.op == "softmax":
-        x = _eval_enode_concrete(n.children[0], node_map, env, memo)
-        val = []
-        for row in x:
-            mx = max(row)
-            ex = [math.exp(v - mx) for v in row]
-            s = sum(ex)
-            val.append([v / s for v in ex])
+        x = _eval_enode_concrete(n.children[0], node_map, env, memo, shapes=shapes)
+        def _sm_2d(mat: list[list[float]]) -> list[list[float]]:
+            out = []
+            for row in mat:
+                mx = max(row)
+                ex = [math.exp(v - mx) for v in row]
+                s = sum(ex)
+                out.append([v / s for v in ex])
+            return out
+        val = _nd_apply_2d(x, _sm_2d)
     else:
         raise ValueError(f"Concrete witness unsupported for op {n.op!r}")
     memo[r] = val
@@ -293,31 +386,29 @@ def check_extraction(
 ) -> dict[str, Any]:
     """Evaluate the same symbolic inputs under both DAGs; labels are display-only."""
     rng = random.Random(101)
+    max_rank = max((len(spec["shape"]) for spec in tensors.values()), default=0)
     unique_dims = sorted({int(d) for spec in tensors.values() for d in spec["shape"] if int(d) > 1})
-    dim_map = {d: (2 + (idx % 4)) for idx, d in enumerate(unique_dims)}
+    dim_mod = 2 if max_rank >= 4 else 4
+    dim_map = {d: (2 + (idx % dim_mod)) for idx, d in enumerate(unique_dims)}
     dim_map[1] = 1
     env: dict[str, Any] = {}
     for sym, spec in tensors.items():
         sh = tuple(dim_map[int(d)] for d in spec["shape"])
-        if len(sh) == 1:
-            env[sym] = [rng.uniform(0.4, 1.2) for _ in range(sh[0])]
-        elif len(sh) == 2:
-            env[sym] = [[rng.uniform(-0.6, 0.6) for _ in range(sh[1])] for _ in range(sh[0])]
-        else:
+        vol = math.prod(sh)
+        if vol > 4096:
             env = {}
             break
+        if len(sh) == 1:
+            env[sym] = _nd_random(sh, rng, 0.4, 1.2)
+        else:
+            env[sym] = _nd_random(sh, rng, -0.6, 0.6)
     if env:
         try:
-            y_ref = _eval_enode_concrete(original.root, original.nodes, env, {})
-            y_opt = _eval_enode_concrete(selected.root, selected.nodes, env, {})
-            if isinstance(y_ref, list) and y_ref and isinstance(y_ref[0], list):
-                err = max(
-                    abs(y_ref[i][j] - y_opt[i][j]) for i in range(len(y_ref)) for j in range(len(y_ref[0]))
-                )
-            elif isinstance(y_ref, list):
-                err = max(abs(y_ref[i] - y_opt[i]) for i in range(len(y_ref)))
-            else:
-                err = abs(float(y_ref) - float(y_opt))
+            orig_shapes = [m.shape for m in original.metadata]
+            sel_shapes = [m.shape for m in selected.metadata]
+            y_ref = _eval_enode_concrete(original.root, original.nodes, env, {}, shapes=orig_shapes)
+            y_opt = _eval_enode_concrete(selected.root, selected.nodes, env, {}, shapes=sel_shapes)
+            err = _nd_max_diff(y_ref, y_opt)
             return {
                 "verified": bool(err < 1e-11),
                 "max_abs_diff_fp64": float(f"{err:.3e}"),

@@ -89,4 +89,38 @@ main() {
         (void)eq::discover(invalid, policy, target, budget, true, 20);
         assert(false);
     } catch (const std::invalid_argument&) {}
+
+    // Regression: batched LayerNorm(X, gamma, beta) @ W affine absorption must preserve
+    // W's batch prefix and insert a singleton row dim (e.g. {2, 1, 1}, never {1, 1}).
+    eq::SearchPolicy ln_policy = policy;
+    ln_policy.rewrites.rules = {"absorb_affine"};
+    const eq::Formula zero("zero", {}, std::vector<Instruction>{{"literal", 0}});
+    const eq::Formula ln_work(
+        "affine",
+        {"affine"},
+        std::vector<Instruction>{{"load", 0}, {"literal", 9}, {"*", 0}, {"literal", 1}, {"+", 0}}
+    );
+    ln_policy.costs.emplace("layernorm", eq::OperatorCost{"direct", {"affine"}, {}, ln_work, one, one});
+    ln_policy.costs.emplace("scale_rows", eq::OperatorCost{"direct", {}, {}, one, one, one});
+    ln_policy.costs.emplace("bias_add", eq::OperatorCost{"direct", {}, {}, zero, zero, zero});
+    ln_policy.amplification.emplace("layernorm_affine_absorb", stable);
+    const eq::TensorExpression batched_ln{
+        {{{"var", {}, "X"}, {2, 2, 2}, false},
+         {{"param", {}, "g"}, {2}, true},
+         {{"param", {}, "b"}, {2}, true},
+         {{"param", {}, "W"}, {2, 2, 1}, true},
+         {{"layernorm", {0, 1, 2}}, {2, 2, 2}, false},
+         {{"matmul", {4, 3}}, {2, 2, 1}, false}},
+        5
+    };
+    const eq::Discovery ln_res = eq::discover(batched_ln, ln_policy, target, budget, true, 200);
+    bool saw_bias = false;
+    for (const auto& v : ln_res.selected.values) {
+        if (v.term.op == "bias_add") {
+            const auto& bias_val = ln_res.selected.values.at(v.term.inputs.at(1));
+            assert((bias_val.shape == eq::Shape{2, 1, 1}));
+            saw_bias = true;
+        }
+    }
+    assert(saw_bias);
 }

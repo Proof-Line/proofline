@@ -73,6 +73,30 @@ heads(const Shape& shape) {
     return product_of(std::span(shape).first(shape.size() - 2));
 }
 
+std::span<const Id>
+prefix_of(const Shape& shape) {
+    return std::span(shape).first(shape.size() >= 2 ? shape.size() - 2 : 0);
+}
+
+std::optional<Shape>
+broadcast_dims(std::span<const Id> a, std::span<const Id> b) {
+    const std::size_t na = a.size();
+    const std::size_t nb = b.size();
+    const std::size_t n = std::max(na, nb);
+    Shape out(n, 1);
+    for (std::size_t i = 0; i < n; ++i) {
+        const Id da = i < na ? a[na - 1 - i] : 1;
+        const Id db = i < nb ? b[nb - 1 - i] : 1;
+        if (da == db || db == 1)
+            out[n - 1 - i] = da;
+        else if (da == 1)
+            out[n - 1 - i] = db;
+        else
+            return {};
+    }
+    return out;
+}
+
 void
 unique_push(Ids& ids, Id id) {
     if (std::ranges::find(ids, id) == ids.end())
@@ -132,14 +156,32 @@ public:
             || p[p.size() - 2] != nq
             || p.back() != nk)
             return;
+        const auto qk_prefix = broadcast_dims(prefix_of(q), prefix_of(kt));
+        if (!qk_prefix)
+            return;
+        const auto p_pref = prefix_of(p);
+        const auto p_compat = broadcast_dims(*qk_prefix, p_pref);
+        if (!p_compat || p_compat->size() != p_pref.size()
+            || !std::equal(p_compat->begin(), p_compat->end(), p_pref.begin()))
+            return;
+        const auto out_prefix = broadcast_dims(p_pref, prefix_of(v));
+        if (!out_prefix)
+            return;
 
         match.query = q;
         match.key = kt;
         std::swap(match.key.back(), match.key[kt.size() - 2]);
         match.value = v;
-        match.batch = q.size() >= 4 ? product_of(std::span(q).first(q.size() - 3)) : 1;
-        match.heads = heads(q);
-        match.queries_per_batch = q.size() >= 4 ? q[q.size() - 3] : match.heads;
+        match.output = *out_prefix;
+        match.output.push_back(nq);
+        match.output.push_back(dv);
+        const Id score_heads = heads(p);
+        const Id out_heads = product_of(*out_prefix);
+        match.batch = out_prefix->size() >= 2
+                          ? product_of(std::span(*out_prefix).first(out_prefix->size() - 1))
+                          : 1;
+        match.heads = out_heads;
+        match.queries_per_batch = out_prefix->size() >= 2 ? out_prefix->back() : out_heads;
         match.key_heads = heads(kt);
         match.value_heads = heads(v);
         match.keys_per_batch = kt.size() >= 4 ? kt[kt.size() - 3] : match.key_heads;
@@ -153,7 +195,7 @@ public:
         match.query_gradient = query.operands[0].gradient.value_or(true);
         match.key_gradient = query.operands[1].gradient.value_or(true);
         match.value_gradient = value.operands[1].gradient.value_or(true);
-        match.score_bytes = static_cast<double>(match.heads) * nq * nk * bytes;
+        match.score_bytes = static_cast<double>(score_heads) * nq * nk * bytes;
 
         const Id inferred =
             query.inferred_heads == value.inferred_heads ? query.inferred_heads.value_or(0) : 0;
@@ -208,10 +250,10 @@ public:
             double traffic = 0.;
             for (const Id member : result.members)
                 traffic += facts_.at(member).traffic;
-            const double elements = static_cast<double>(match.heads) * nq * dk
+            const double elements = static_cast<double>(heads(result.query)) * nq * dk
                                     + static_cast<double>(result.key_heads) * nk * dk
                                     + static_cast<double>(result.value_heads) * nk * dv
-                                    + static_cast<double>(match.heads) * nq * dv;
+                                    + static_cast<double>(result.heads) * nq * dv;
             result.eliminated_bytes = std::max(0., traffic - elements * bytes);
             results.push_back(std::move(result));
         };

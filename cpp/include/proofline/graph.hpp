@@ -364,7 +364,8 @@ sdpa_active_counts(double n_q, double n_k, bool causal, bool bottom_right = fals
     bool g_input = false,
     bool g_weight = false,
     double active_spatial_pairs = 0.,
-    double active_kernel_vol = 0.
+    double active_kernel_vol = 0.,
+    double active_spatial_in = 0.
 ) noexcept;
 
 [[nodiscard]] double hbl_f_seg_exact(const HblContractionDesc& desc, double L) noexcept;

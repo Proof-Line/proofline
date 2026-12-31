@@ -945,6 +945,7 @@ def _eval_named_fp_pattern(
     *,
     head_dim: int | None = None,
     score_scale: float | None = None,
+    value_dtype: str | None = None,
 ) -> tuple[_FPResult, list[dict[str, Any]]]:
     """Submit one closed transfer program; raw DAG literals stay exact above."""
     result: Bound
@@ -960,6 +961,7 @@ def _eval_named_fp_pattern(
         head_dim,
         score_scale,
         _binary_format("fp32" if approx_exp else accum_dtype),
+        _binary_format(value_dtype) if value_dtype is not None else None,
     )
     return _host_bound(result), trace
 
@@ -971,6 +973,7 @@ def split_attention_bounds(
     input_bound: float,
     approx_exp: bool,
     score_scale: float | None,
+    value_dtype: str | None = None,
 ) -> SplitAttentionBounds:
     """One FP32-output flash-decoding window with at least one active key."""
     return roundoff.split_attention(
@@ -980,6 +983,7 @@ def split_attention_bounds(
         approx_exp,
         score_scale,
         _binary_format("fp32"),
+        _binary_format(value_dtype) if value_dtype is not None else None,
     )
 
 
@@ -1002,11 +1006,13 @@ def infer_fp_error_bound(
     spec_tol: dict[str, Any] | None = None,
     head_dim: int | None = None,
     score_scale: float | None = None,
+    value_dtype: str | None = None,
 ) -> dict[str, Any]:
     """Infer sound inductive floating-point round-off bounds (TensorLean Section 4.4, Eqs. 1-7 & Tables 2-3)."""
     policy: AnalysisPolicy = FP_ANALYSIS["default"]
     dt: str = policy.dtype if dtype is None else _normalize_fp_dtype(dtype, "dtype")
     acc_dt: str = policy.accum_dtype if accum_dtype is None else _normalize_fp_dtype(accum_dtype, "accum_dtype")
+    val_dt: str | None = None if value_dtype is None else _normalize_fp_dtype(value_dtype, "value_dtype")
     if reduction_len is None:
         reduction_len = policy.reduction_len
     if input_bound is None:
@@ -1030,7 +1036,16 @@ def infer_fp_error_bound(
     if isinstance(kind_or_ops, str):
         kind_label = kind_or_ops.strip().lower()
         final_st, trace = _eval_named_fp_pattern(
-            kind_label, dt, acc_dt, red_len, in_bnd, approx_exp, n_atom, head_dim=h_dim, score_scale=sc_scale
+            kind_label,
+            dt,
+            acc_dt,
+            red_len,
+            in_bnd,
+            approx_exp,
+            n_atom,
+            head_dim=h_dim,
+            score_scale=sc_scale,
+            value_dtype=val_dt,
         )
     elif isinstance(kind_or_ops, list):
         if not kind_or_ops:

@@ -35,4 +35,15 @@ main() {
     const StageTraffic second = account_stages(strided, outputs);
     assert(second.cache_hits[1] == 4 && second.reads[0] == 14 && second.reads[1] == 16);
     assert(second.unique_parameters == 16 && second.max_reuse == 2);
+
+    // Regression: reading the same strided parameter view (e.g. W[::2], 512 fp32 = 2048 B
+    // out of 4096 B backing storage) twice in one stage must count 2048 B, never 4096 B.
+    const std::array dup_view{
+        StageRead{0, 2048, OperandRead{11, 4096, {}, true, {}, 99}},
+        StageRead{0, 2048, OperandRead{11, 4096, {}, true, {}, 99}},
+    };
+    const std::array<StorageBytes, 1> single_out{{{{12, 256}}}};
+    const StageTraffic third = account_stages(dup_view, single_out);
+    assert(third.reads[0] == 2048 && third.unique_parameters == 2048);
+    assert(third.external_inputs.at(11) == 2048);
 }

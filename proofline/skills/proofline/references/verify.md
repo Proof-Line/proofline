@@ -1,0 +1,45 @@
+# Verify models, FX rewrites, op contracts, and certificates
+
+Use `proofline verify` (or MCP `proofline_verify`) as a zero-GPU soundness
+oracle before benchmarking or merging any optimization.
+
+## 1. Differentially verify any two PyTorch models
+
+Compare a baseline model against an agent-edited candidate across multiple
+calls, layout stress cases (`noncontig_offset`, 4D `channels_last`), optional
+backward gradients, stride/contiguity, output/input storage aliasing, and
+parameter/buffer `_version` state:
+
+```sh
+proofline verify model base.py:Block cand.py:Block --input 4,64 --backward --stress-layouts --localize --json
+```
+
+Inspect `verdict` (`PASS`, `VALUE_DRIFT`, `GRAD_DRIFT`,
+`STRIDE_OR_LAYOUT_DRIFT`, `ALIASING_DRIFT`, `STATE_DRIFT`,
+`EXCEPTION_MISMATCH`), `first_diverging_op`, `first_failure`, and
+`suggested_action`.
+
+## 2. Self-check FX rewrites on one model
+
+```sh
+proofline verify fx model.py:Block --input 4,64 --semantics algebraic --stress-layouts --json
+```
+
+## 3. Probe live PyTorch operator contracts
+
+Verify Proofline's static `_PURE`, `_VIEWS`, and contiguous-output tables
+against the currently installed PyTorch build (2D layouts + 4D `channels_last`):
+
+```sh
+proofline verify ops --json
+```
+
+## 4. Zero-trust verify a `pcc-v1` lower-bound certificate
+
+```sh
+proofline verify cert bound_cert.json --lean --json
+```
+
+Omit `--lean` for pure-Python exact-rational verification without a Lean 4
+toolchain. In MCP, call `proofline_verify` with `action` set to `"model"`,
+`"fx"`, `"ops"`, or `"cert"`.

@@ -36,6 +36,12 @@ main() {
     assert(size->evaluate(std::array{0., 1.}) == 0);
     assert(possible->evaluate(std::array{0., 1.}) == 1);
     assert(possible->evaluate(std::array{3., 2.}) == 0);
+    const auto exp_pred = dimension_expression("expandable(n, m)");
+    assert(exp_pred);
+    assert(exp_pred->evaluate(std::array{1., 3.}) == 1);
+    assert(exp_pred->evaluate(std::array{3., 3.}) == 1);
+    assert(exp_pred->evaluate(std::array{2., 3.}) == 0);
+    assert(exp_pred->evaluate(std::array{3., 1.}) == 0);
     assert(!dimension_expression("..."));
     assert(!dimension_expression("hidden()"));
     assert(!dimension_expression("B*"));

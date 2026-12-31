@@ -54,8 +54,23 @@ exclusion(const TimingAudit& audit) noexcept {
     return audit.random_state_restored ? Exclusion::None : Exclusion::RandomState;
 }
 
+namespace {
+bool
+ordered_finite(const Bounds& interval) noexcept {
+    return std::isfinite(interval.front())
+           && std::isfinite(interval.back())
+           && interval.front() <= interval.back();
+}
+} // namespace
+
 Verdict
 interpret(const Confidence& confidence) noexcept {
+    if (!ordered_finite(confidence.speedup)
+        || !ordered_finite(confidence.mean_delta)
+        || !std::isfinite(confidence.sign_p)
+        || confidence.sign_p < 0.
+        || confidence.sign_p > 1.)
+        return Verdict::InvalidTiming;
     // Median ratio and sign dominance address distinct hypotheses. Preserve
     // opposing mean evidence even when the sign test is inconclusive.
     if (confidence.conflicting)
@@ -96,12 +111,22 @@ timing(const Study& study) {
         || c.positive > study.pairs / 2
         || c.negative > study.pairs / 2 - c.positive)
         throw std::invalid_argument("inconsistent sign evidence in paired assessment");
+    if (!ordered_finite(c.speedup) || !ordered_finite(c.mean_delta))
+        throw std::invalid_argument("invalid confidence interval in paired assessment");
     return interpret(c);
 }
 } // namespace
 
 Decision
 assess_pair(const Study& study) {
+    if (study.regression) {
+        if (!std::isfinite(study.regression->point))
+            throw std::invalid_argument("non-finite regression point in paired assessment");
+        if (study.regression->interval && !ordered_finite(*study.regression->interval))
+            throw std::invalid_argument("invalid regression interval in paired assessment");
+    }
+    if (study.max_regression && !std::isfinite(*study.max_regression))
+        throw std::invalid_argument("non-finite max_regression in paired assessment");
     Decision decision{};
     const Verdict performance = timing(study);
     decision.performance = performance;

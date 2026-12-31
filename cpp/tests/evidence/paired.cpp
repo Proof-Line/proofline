@@ -56,4 +56,36 @@ main() {
     assert(assess_pair(study).tier == Tier::InvalidTiming);
     study.origin.parity = Parity::Failed;
     assert(assess_pair(study).verdict == Verdict::ParityFailed);
+
+    // Regression: inverted or non-finite speedup/regression intervals must be rejected.
+    const Confidence inverted_ci{{1.1, 0.9}, {-12., -7.}, Signs{6, 0}.probability(), 6, 0};
+    assert(interpret(inverted_ci) == Verdict::InvalidTiming);
+    Study bad_ci{
+        {verified, true, Binding::Both},
+        12,
+        Regression{-10., Bounds{-11., -8.}},
+        inverted_ci,
+        0.
+    };
+    bool threw_ci = false;
+    try {
+        (void)assess_pair(bad_ci);
+    } catch (const std::invalid_argument&) {
+        threw_ci = true;
+    }
+    assert(threw_ci);
+    Study bad_reg{
+        {verified, true, Binding::Both},
+        12,
+        Regression{-10., Bounds{-8., -11.}},
+        Confidence{{1.08, 1.12}, {-12., -7.}, Signs{6, 0}.probability(), 6, 0},
+        0.
+    };
+    bool threw_reg = false;
+    try {
+        (void)assess_pair(bad_reg);
+    } catch (const std::invalid_argument&) {
+        threw_reg = true;
+    }
+    assert(threw_reg);
 }

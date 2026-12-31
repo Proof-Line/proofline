@@ -70,6 +70,7 @@ struct Request {
     std::optional<std::uint64_t> head_dimension;
     std::optional<double> score_scale;
     Format auxiliary{Format::binary32()}; // hardware approximation precision
+    std::optional<Format> value_format{}; // PV operand storage precision (defaults to output)
 };
 
 struct Step {
@@ -119,6 +120,7 @@ struct AttentionWindow {
     double input_bound;
     bool approximate{};
     std::optional<double> score_scale;
+    std::optional<Format> value_format{};
 };
 
 struct SplitAttentionBounds {

@@ -30,7 +30,13 @@ def _poll_site(ins: dict[str, Any], labels: dict[str, int]) -> PollSite:
         src: str = operands[1].strip()
         invert: bool = opcode.startswith("not.pred") != src.startswith("!")
         return PollSite(PollKind.COPY, first, src.removeprefix("!").strip(), invert)
-    return _OTHER if family == "other" else _EXCLUDED
+    if family == "other":
+        if first.startswith("%p") and (
+            opcode.startswith(("setp", "selp.pred", "and.pred", "or.pred", "xor.pred", "cnot.pred"))
+        ):
+            return PollSite(PollKind.OTHER, first)
+        return _OTHER
+    return _EXCLUDED
 
 
 def _ancestors(parents: list[int | None]) -> dict[int, set[int]]:

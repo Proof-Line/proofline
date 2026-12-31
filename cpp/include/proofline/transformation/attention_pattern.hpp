@@ -46,7 +46,7 @@ struct Pattern {
     Id anchor{};
     Ids prescale, score;
     Ids query_inputs, key_inputs, value_inputs, mask_inputs;
-    Shape query, key, value, bias_shape;
+    Shape query, key, value, output, bias_shape;
     Id batch{}, heads{}, key_heads{}, value_heads{}, kv_heads{};
     Id queries_per_batch{}, keys_per_batch{}, values_per_batch{}, kv_per_batch{};
     bool causal{}, bias{}, mask{}, mask_gradient{}, softcap{}, alias_qk{};

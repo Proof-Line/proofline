@@ -230,10 +230,12 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "compiler.op_contract_probe": (
         "FxEquivalenceFailure",
         "FxEquivalenceReport",
+        "ModelEquivalenceReport",
         "OpContractReport",
         "OpContractViolation",
         "probe_torch_op_contracts",
         "verify_fx_equivalence",
+        "verify_model_equivalence",
     ),
     "compiler.fx_triton_codegen": (
         "format_fx_codegen_report",

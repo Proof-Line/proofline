@@ -689,6 +689,9 @@ class OptimizationSession(SessionStore):
         stat_dist = bool(pc.get("statistically_distinguishable") is True)
         parity_checked = bool(parity.get("checked") is True)
         parity_passed: bool | None = bool(parity.get("passed") is True) if parity_checked else None
+        dyn_ver: Mapping[str, object] = as_mapping(bench_rep.get("dynamic_verification"))
+        if dyn_ver and dyn_ver.get("passed") is False:
+            parity_passed = False
 
         incumbent, best_ci = read_incumbent(self.state)
         numeric_ci: tuple[float, float] | None = (
@@ -1168,10 +1171,71 @@ class OptimizationSession(SessionStore):
             "baseline": bench_rep.get("baseline"), "candidate": bench_rep.get("candidate"),
             "phase_scope": "fwd", "seed": seed,
         }
-        # Step 4: Automatic error localization when parity gate fails
+        # Step 4: Dynamic multi-call state & backward verification gate + automatic error localization
         err_loc_sum: dict[str, Any] | None = None
         par_rep: Mapping[str, object] = as_mapping(bench_rep.get("parity"))
-        if bench_rep.get("ok") and par_rep.get("checked") is True and par_rep.get("passed") is False:
+        if (
+            bench_rep.get("ok")
+            and check_parity
+            and par_rep.get("checked") is True
+            and par_rep.get("passed") is True
+            and isinstance(reference, RuntimeCall)
+            and isinstance(implementation, RuntimeCall)
+        ):
+            from torch import nn as _torch_nn
+
+            if isinstance(reference.model, _torch_nn.Module) and isinstance(
+                implementation.model, _torch_nn.Module
+            ):
+                try:
+                    from proofline.compiler.op_contract_probe import verify_model_equivalence
+
+                    is_train_mode = not bool(cfg["eval_mode"])
+                    eff_rtol = (
+                        float(rtol)
+                        if rtol is not None
+                        else float(par_rep.get("rtol") if isinstance(par_rep.get("rtol"), (int, float)) else 1e-3)
+                    )
+                    eff_atol = (
+                        float(atol)
+                        if atol is not None
+                        else float(par_rep.get("atol") if isinstance(par_rep.get("atol"), (int, float)) else 1e-3)
+                    )
+                    dyn_rep = verify_model_equivalence(
+                        reference.model,
+                        implementation.model,
+                        reference.inputs,
+                        num_calls=2,
+                        rtol=eff_rtol,
+                        atol=eff_atol,
+                        check_strides=False,
+                        check_data_ptr_independence=False,
+                        check_state_parity=True,
+                        check_backward=is_train_mode,
+                        stress_layouts=False,
+                        eval_mode=not is_train_mode,
+                        localize_on_fail=False,
+                    )
+                    dyn_diag = dyn_rep.to_agent_dict()
+                    bench_rep["dynamic_verification"] = dyn_diag
+                    if not dyn_rep.passed:
+                        err_loc_sum = {
+                            "summary": dyn_diag,
+                            "recommendations": [dyn_rep.suggested_action],
+                        }
+                except Exception as exc:
+                    dyn_err = {
+                        "passed": False,
+                        "verdict": "VERIFICATION_ERROR",
+                        "detail": f"{type(exc).__name__}: {exc}",
+                        "suggested_action": "Dynamic verification raised an unexpected error; inspect model state or inputs before promoting candidate.",
+                    }
+                    bench_rep["dynamic_verification"] = dyn_err
+                    err_loc_sum = {
+                        "summary": dyn_err,
+                        "recommendations": [dyn_err["suggested_action"]],
+                    }
+        if bench_rep.get("ok") and par_rep.get("checked") is True and par_rep.get("passed") is False and err_loc_sum is None:
             try:
                 el = locate_error_ir(reference, implementation, **runtime_options, ptx_source=ptx_source)
                 err_loc_sum = {

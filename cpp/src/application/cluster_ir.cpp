@@ -46,6 +46,15 @@ project(
     const double head = architecture.embedding.vocabulary * mixer.width;
     const double tables = architecture.embedding.tied ? head : 2 * head;
     const double routed = moe * architecture.routed_moe_params;
+    const double vision = architecture.embedding.vision_params;
+    const double resident_aux = architecture.embedding.resident_aux_params;
+    const double resident_mtp = architecture.embedding.resident_mtp_params;
+    const double non_expert_width = precision.non_expert_bytes > precision.weight_bytes
+                                        ? precision.non_expert_bytes
+                                        : precision.weight_bytes;
+    const double aux_width = precision.non_expert_bytes > 0.
+                                 ? precision.non_expert_bytes
+                                 : precision.weight_bytes;
     const auto full = static_cast<fleet::Count>(mixer.global_layers + mixer.sliding_layers);
     const double vocab_delta =
         inference::vocabulary_delta(head, architecture.embedding.tied, precision);
@@ -65,7 +74,7 @@ project(
          backbone / layers,
          tables,
          backbone + moe * selected + head,
-         backbone + routed + tables,
+         backbone + routed + tables + vision + resident_aux + resident_mtp,
          precision.weight_bytes,
          precision.activation_bytes},
         {static_cast<fleet::Count>(device.sms),
@@ -74,10 +83,13 @@ project(
          offer.machine.launch_seconds,
          offer.usable_bytes,
          std::max(min_host_gbs, device.host_bandwidth / 1e9)},
-        (backbone + tables) * precision.weight_bytes + vocab_delta,
+        backbone * non_expert_width + tables * precision.weight_bytes + vocab_delta,
         routed * precision.weight_bytes,
         std::max<fleet::Count>(1, full) * mixer.kv_elements * precision.kv_bytes,
         target.revision(),
+        vision * non_expert_width
+            + resident_aux * aux_width
+            + resident_mtp * precision.weight_bytes,
     };
 }
 } // namespace proofline::application::cluster

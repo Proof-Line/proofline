@@ -480,6 +480,23 @@ def _convolution(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
         # Exact in-bounds (non-padded) spatial (output, kernel-tap) pair count and active tap count.
         active_pairs = 1
         active_k_vol = 1
+        active_sp_in = 1
+
+        def _merge_interval_len(intervals: list[tuple[int, int]]) -> int:
+            if not intervals:
+                return 0
+            intervals.sort()
+            total_len = 0
+            cur_lo, cur_hi = intervals[0]
+            for lo_i, hi_i in intervals[1:]:
+                if lo_i <= cur_hi:
+                    if hi_i > cur_hi:
+                        cur_hi = hi_i
+                else:
+                    total_len += cur_hi - cur_lo
+                    cur_lo, cur_hi = lo_i, hi_i
+            return total_len + (cur_hi - cur_lo)
+
         for d_idx in range(sp_ndim):
             in_d = int(x.shape[2 + d_idx])
             out_d = int(ot.shape[2 + d_idx])
@@ -490,6 +507,9 @@ def _convolution(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
             axis_pairs = 0
             axis_taps = 0
             if not transposed:
+                # Group active input indices i = o*s_d - p_d + k_i*dil_d by residue class mod s_d
+                # to count distinct accessed input positions in O(k_d log k_d) even for huge in_d.
+                by_residue: dict[int, list[tuple[int, int]]] = {}
                 for k_i in range(k_d):
                     # 0 <= o * s_d - p_d + k_i * dil_d < in_d
                     lo_num = p_d - k_i * dil_d
@@ -500,7 +520,13 @@ def _convolution(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
                     axis_pairs += cnt
                     if cnt > 0:
                         axis_taps += 1
+                        i_first = o_lo * s_d - p_d + k_i * dil_d
+                        res = i_first % s_d
+                        q_lo = i_first // s_d
+                        by_residue.setdefault(res, []).append((q_lo, q_lo + cnt))
+                axis_in = sum(_merge_interval_len(iv) for iv in by_residue.values())
             else:
+                in_intervals: list[tuple[int, int]] = []
                 for k_i in range(k_d):
                     # 0 <= i * s_d - p_d + k_i * dil_d < out_d
                     lo_num = p_d - k_i * dil_d
@@ -511,8 +537,11 @@ def _convolution(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
                     axis_pairs += cnt
                     if cnt > 0:
                         axis_taps += 1
+                        in_intervals.append((i_lo, i_hi))
+                axis_in = _merge_interval_len(in_intervals)
             active_pairs *= axis_pairs
             active_k_vol *= max(1, axis_taps)
+            active_sp_in *= axis_in
         conv_attrs: dict[str, Any] = {
             "batch": int(x.shape[0]),
             "c_in": c_in_v,
@@ -524,6 +553,7 @@ def _convolution(trace: _DAGTraceMeter, call: Packet, node: OpNode) -> None:
             "spatial_in": sp_in,
             "active_spatial_pairs": active_pairs,
             "active_kernel_vol": active_k_vol,
+            "active_spatial_in": active_sp_in,
             "b_x": float(x.element_size()),
             "b_w": float(w.element_size()),
             "b_y": float(ot.element_size()),

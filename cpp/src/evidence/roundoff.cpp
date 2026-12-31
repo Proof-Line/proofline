@@ -101,9 +101,16 @@ rounded(const Format& format, const Envelope& raw, double ulps = 1.) {
     return {format.name, Envelope{raw.lo, raw.hi, absolute, relative}};
 }
 
+bool
+same_representation(const Format& a, const Format& b) noexcept {
+    return a.significand_bits == b.significand_bits
+           && a.min_normal_exponent == b.min_normal_exponent
+           && a.maximum == b.maximum;
+}
+
 Bound
 convert(const Bound& value, const Format& source, const Format& destination) {
-    if (value.failure() || source.name == destination.name)
+    if (value.failure())
         return value;
     if (destination.covers(source))
         return {destination.name, *value.envelope()};
@@ -392,6 +399,8 @@ public:
         validate(acc);
         validate(request.output);
         validate(work);
+        if (request.value_format)
+            validate(*request.value_format);
         if (!length || !request.atomic_writers || !request.head_dimension.value_or(1))
             throw std::invalid_argument("Lengths and writer counts must be positive");
         if (!(b >= 0. && std::isfinite(b) && std::isfinite(request.score_scale.value_or(1.))))
@@ -403,15 +412,25 @@ public:
         const auto theta = accumulation_factor(width, acc.unit());
         if (!theta)
             return invalid(acc, "QK^T dot product overflows for d_head=" + to_string(width));
-        const double m = b * b * static_cast<double>(width) * scale;
+        // Emitted attention computes unscaled QK^T in accumulator precision
+        // before applying score_scale; check unscaled overflow first so
+        // (inf * scale) or (inf - inf = NaN) is never certified finite.
+        const double m_raw = b * b * static_cast<double>(width);
+        const double raw_err = *theta * m_raw + static_cast<double>(width) * acc.subnormal_floor();
+        const Bound unscaled = rounded(acc, {-m_raw, m_raw, raw_err, 0.}, 0.);
+        if (unscaled.failure())
+            return record("qk_dot_d" + to_string(width), unscaled);
+        const double m = m_raw * scale;
+        const double scaled_err =
+            (1. + acc.unit()) * raw_err * scale + (scale == 0. ? 0. : acc.subnormal_floor());
         return record(
             "qk_dot_d" + to_string(width),
             rounded(
                 acc,
                 {-m,
                  m,
-                 *theta * m + static_cast<double>(width) * acc.subnormal_floor(),
-                 acc.unit()},
+                 scaled_err,
+                 scale == 0. ? 0. : acc.unit()},
                 0.
             )
         );
@@ -426,10 +445,19 @@ public:
         const Bound p = exponent({-2. * logits.hi, 0., shift, u});
         if (p.failure())
             return p;
+        // FlashAttention casts probability tile P to V's storage dtype before
+        // PV accumulation (e.g. tl.dot(p.to(v.dtype), v, ...)), while LSE/l_i
+        // stays in accumulator precision. Propagate that narrowing error.
+        const Format& pv_format = request.value_format.value_or(request.output);
+        const Bound p_pv = pv_format.covers(acc)
+                               ? p
+                               : record("cvt_pv_" + pv_format.name, convert(p, acc, pv_format));
+        if (p_pv.failure())
+            return p_pv;
         const auto theta = accumulation_factor(length, u);
         if (!theta)
             return invalid(acc, "PV accumulation overflows for n_kv=" + to_string(length));
-        const Envelope& probability = *p.envelope();
+        const Envelope& probability = *p_pv.envelope();
         const double absolute = probability.error() * b * n + *theta * b + n * floor;
         const double relative = probability.relative + *theta + u;
         return record(
@@ -466,7 +494,8 @@ public:
                 "atomic_add_x" + to_string(request.atomic_writers),
                 sum_writers(*out.envelope(), request.atomic_writers, acc)
             );
-        if (out.envelope() && acc.name != request.output.name)
+        if (out.envelope()
+            && (acc.name != request.output.name || !same_representation(acc, request.output)))
             out = record("cvt_out_" + request.output.name, convert(out, acc, request.output));
         return {std::move(out), std::move(trace)};
     }
@@ -602,9 +631,20 @@ assess(const Bound& result, const Tolerance& tolerance, bool proved_inexact) {
 
 SplitAttentionBounds
 split_attention(const AttentionWindow& window, const Format& acc) {
-    const auto [keys, width, b, approximate, scale] = window;
-    const Request
-        request{Pattern::FlashAttention, acc, acc, keys, b, approximate, 1, width, scale, acc};
+    const auto [keys, width, b, approximate, scale, value_format] = window;
+    const Request request{
+        Pattern::FlashAttention,
+        acc,
+        acc,
+        keys,
+        b,
+        approximate,
+        1,
+        width,
+        scale,
+        acc,
+        value_format
+    };
     Model model(request);
     const double effective = std::abs(scale.value_or(1. / std::sqrt(static_cast<double>(width))));
     const Bound score = model.score(width, effective);

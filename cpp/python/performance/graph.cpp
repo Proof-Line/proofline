@@ -248,7 +248,8 @@ attach_contraction(
             node.costs.gradient_input,
             get_bool("weight_requires_grad", node.costs.gradient_parameter),
             get_double("active_spatial_pairs", 0.0),
-            get_double("active_kernel_vol", 0.0)
+            get_double("active_kernel_vol", 0.0),
+            get_double("active_spatial_in", 0.0)
         );
     } else if (kind == "fft" && attrs.contains("fft_n") && attrs.contains("fft_batch")) {
         node.costs.contraction = graph::FftDesc{
@@ -865,7 +866,8 @@ bind_graph(py::module_& m) {
         py::arg("g_input") = false,
         py::arg("g_weight") = false,
         py::arg("active_spatial_pairs") = 0.0,
-        py::arg("active_kernel_vol") = 0.0
+        py::arg("active_kernel_vol") = 0.0,
+        py::arg("active_spatial_in") = 0.0
     );
     m.def("hbl_f_seg_exact", &hbl_f_seg_exact, py::arg("desc"), py::arg("L"));
     m.def(

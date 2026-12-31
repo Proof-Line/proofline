@@ -50,6 +50,7 @@ def estimate(
     head_dimension: int | None,
     score_scale: float | None,
     auxiliary: Format,
+    value_format: Format | None = ...,
 ) -> tuple[Bound, list[dict[str, Any]]]: ...
 def split_attention(
     length: int,
@@ -58,6 +59,7 @@ def split_attention(
     approximate: bool,
     score_scale: float | None,
     accumulator: Format,
+    value_format: Format | None = ...,
 ) -> SplitAttentionBounds: ...
 def merge_attention(
     partials: SplitAttentionBounds,

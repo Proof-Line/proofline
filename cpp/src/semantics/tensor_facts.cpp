@@ -1217,8 +1217,15 @@ derive(const Term& term, Inputs operands, const Member* member) {
                     if (i < offset)
                         return result;
                     (*dims)[i] = shape[i - offset];
-                } else if (i >= offset && shape[i - offset] != "1")
-                    require_equal(result, shape[i - offset], (*dims)[i]);
+                } else if (i >= offset && shape[i - offset] != "1" && shape[i - offset] != (*dims)[i]) {
+                    const auto concrete_src = number<std::size_t>(shape[i - offset]);
+                    if (concrete_src || (*dims)[i] == "1")
+                        require_equal(result, shape[i - offset], (*dims)[i]);
+                    else
+                        result.constraints.push_back(
+                            "expandable(" + shape[i - offset] + ", " + (*dims)[i] + ")"
+                        );
+                }
             }
             result.type.shape = std::move(dims);
             result.type.layout = "strided";
