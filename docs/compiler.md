@@ -180,7 +180,12 @@ Discovery and Forge decline a CPU probe if device or FP32 conversion would
 split aliases or change view geometry. Live capture accepts trainable parameters but rejects existing
 `.grad` on model tensors, inputs and their view bases **before** making
 snapshots. Otherwise both sides of a verification could lose the same
-gradient. Use a separate model with empty gradients for inference. FX
+gradient. Use a separate model with empty gradients for inference.
+Use ordinary tensors created outside `torch.inference_mode()` for both
+state and inputs. Inference tensors have no version counter, and copying
+them as ordinary tensors can reverse a `torch.is_inference` branch. Live
+capture refuses them before tracing. `torch.no_grad()` does not give
+ordinary tensors this restriction. FX
 also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`
 or `._base`: neither autograd history nor the identity of optional
 attributes is part of a detached inference snapshot. Probes retain the

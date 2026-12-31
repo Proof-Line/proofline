@@ -92,6 +92,8 @@ def _call(fn, inputs, device, timed, flush):
         or not torch.isfinite(out).all().item()
     ):
         raise ValueError("expected a finite tensor result on the input device")
+    if torch.is_inference(out):
+        raise ValueError("Cannot freeze an inference tensor result")
     # Freeze even a view of a reusable output buffer before the other call.
     return out.detach().clone(), elapsed, before.unchanged()
 

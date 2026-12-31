@@ -236,6 +236,11 @@ def _tensor_attributes(t: torch.Tensor, error: type[Exception] = ValueError) -> 
     """Parameter reconstruction and detach need not preserve Python payloads."""
     persistent = None
     for cur in _view_chain(t):
+        # An ordinary clone can change torch.is_inference() on both
+        # sides of a comparison. Keeping the bit instead would leave
+        # mutation checks without a version counter.
+        if torch.is_inference(cur):
+            raise error("Cannot snapshot an inference tensor")
         attrs = _static_instance_dict(cur)
         if not attrs:
             continue

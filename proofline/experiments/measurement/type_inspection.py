@@ -428,9 +428,9 @@ def _has_custom_copy_protocol(obj: Any, _seen: set[int] | None = None) -> bool:
             return True
         if _object_has_custom_instance_attrs_or_slots(obj):
             return True
-        if _tensor_or_base_has_grad(obj):
-            return True
-        return False
+        # Copying an inference tensor to an ordinary tensor would
+        # change observable state before the first reference forward.
+        return torch.is_inference(obj) or _tensor_or_base_has_grad(obj)
     if isinstance(obj, functools.partial):
         # Explicitly unsupported for isolated cloning
         return True

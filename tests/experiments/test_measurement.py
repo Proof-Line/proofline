@@ -26,6 +26,38 @@ from proofline.experiments.measurement.statistics import _regression_interval
 from proofline.experiments.policy import MeasurementPolicy, measurements, tolerances
 
 
+@pytest.mark.parametrize("place", ["input", "buffer"])
+@pytest.mark.parametrize("diagnostic", [True, False])
+def test_paired_evidence_cannot_normalize_inference_tensors(place: str, diagnostic: bool) -> None:
+    from proofline.experiments.error_locator import locate_operator_error
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            return x + 1 if torch.is_inference(x if self.cell is None else self.cell) else x + 2
+
+    class Wrong(torch.nn.Module):
+        def forward(self, x):
+            return x + 2
+
+    ref, wrong = Conditional(), Wrong()
+    with torch.inference_mode():
+        t = torch.zeros(1, 2)
+    ref.register_buffer("cell", t if place == "buffer" else None)
+    x = t if place == "input" else torch.zeros_like(t)
+    assert ref(x).eq(1).all() and wrong(x).eq(2).all()
+    if diagnostic:
+        with pytest.raises(ValueError, match="inference tensor|Cannot safely isolate module"):
+            locate_operator_error(ref, wrong, (x,), backend="cpu", dtype="fp32")
+    elif place == "input":
+        with pytest.raises(ValueError, match="inference tensor"):
+            benchmark_pair(ref, wrong, (x,), backend="cpu", dtype="fp32", warmup=1, iters=3)
+    else:
+        report = benchmark_pair(ref, wrong, (x,), backend="cpu", dtype="fp32", warmup=1, iters=3)
+        assert not report["ok"] and not report["gate_passed"] and report["evidence_tier"] == "UNAVAILABLE"
+        assert "UNISOLATED_REFUSED_MUTATION" in report["reason"]
+    assert torch.is_inference(t) and not t.any()
+
+
 @pytest.mark.parametrize(("blocks", "seed"), [(6, 34), (8, 77), (150, 88)])
 def test_resampling_keeps_order_balanced_blocks_and_python_rng(
     blocks: int, seed: int

@@ -780,6 +780,36 @@ def test_verifier_uses_source_input_flag_not_detach_default() -> None:
     assert torch.equal(graph(sample.detach()), Flag()(sample.detach()))
 
 
+@_LIVE_ENTRIES
+@pytest.mark.parametrize("place", ["input", "buffer", "parameter", "nested"])
+def test_live_capture_refuses_inference_tensors_before_copy(place: str, entry: str, verify: bool) -> None:
+    calls = []
+
+    class Conditional(nn.Module):
+        def forward(self, x):
+            calls.append(1)
+            t = x if place == "input" else self.cell if place != "nested" else self.cache[0]
+            return x + 1 if torch.is_tensor(t) and torch.is_inference(t) else x + 2
+
+    model = Conditional()
+    with torch.inference_mode():
+        t = torch.zeros(1, 2)
+        if place == "parameter":
+            t = nn.Parameter(t, requires_grad=False)
+            model.cell = t
+        elif place == "buffer":
+            model.register_buffer("cell", t)
+        elif place == "nested":
+            model.cache = [t]
+    x = t if place == "input" else torch.zeros_like(t)
+    assert model(x).eq(1).all()
+    calls.clear()
+    with pytest.raises(fx.proxy.TraceError, match="inference tensor"):
+        _capture_entry(model, x, entry, verify)
+    assert not calls and not x.any() and torch.is_inference(t)
+    assert model(x).eq(1).all()
+
+
 class _GradBias(nn.Module):
     def __init__(self):
         super().__init__()

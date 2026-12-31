@@ -201,6 +201,8 @@ def _validate_supported_input_graph(
             raise ValueError(
                 f"Custom Tensor/Parameter subclass {type(val).__qualname__!r} is not supported in example_input."
             )
+        if torch.is_inference(val):
+            raise ValueError("Cannot snapshot an inference tensor in example_input.")
         if val.layout != torch.strided:
             raise ValueError(f"Unsupported non-strided tensor layout {val.layout} in example_input.")
         if val.grad is not None:

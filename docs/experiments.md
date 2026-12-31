@@ -18,6 +18,9 @@ The runtime owns weights, mutable state, shared tensor storage and the actual
 execution backend. The paired protocol resolves the backend and preserves
 aliases and input layouts while isolating trials. A measurement-only request
 never adds a predictive forward pass to a stateful callable.
+For both measurements and diagnostics, provide ordinary inputs and module
+state, not tensors created in inference mode. A private clone could lose
+the inference flag and change both implementations before comparison.
 
 For a live selector, pass `--constraints` or `--gpu` to also model a target.
 Python callers can use `target=machine` on either live API. The prediction

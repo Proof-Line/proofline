@@ -738,7 +738,7 @@ class _CallableClone:
         if _has_custom_copy_protocol(t):
             raise ValueError(
                 f"Cannot safely isolate tensor of type {_safe_type_name(t)!r}: "
-                "custom tensor subclass, custom tensor attributes/slots, or non-None .grad"
+                "inference tensor, custom tensor subclass, custom tensor attributes/slots, or non-None .grad"
             )
         self.keepalive.append(t)
         was_req = bool(t.requires_grad)

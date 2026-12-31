@@ -415,6 +415,35 @@ def test_worker_input_alias_cannot_disappear_across_snapshots(bench, binding, wh
     assert not x.any()
 
 
+@pytest.mark.parametrize("place", ["input", "cases", "factory", "state", "output"])
+@pytest.mark.parametrize("reference", [True, False])
+def test_worker_refuses_inference_tensors(bench, place, reference):
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            if place == "output":
+                with torch.inference_mode():
+                    return x + 2
+            t = self.cell if place == "state" else x
+            return x + 1 if torch.is_inference(t) else x + 2
+
+    with torch.inference_mode():
+        t = torch.zeros(1, 2)
+    model = Conditional()
+    if place == "state":
+        model.register_buffer("cell", t)
+    plain = torch.zeros_like(t)
+    pair = (model, lambda x: x + 2)
+    options = {"cases": [(t,)]} if place == "cases" else {}
+    if place == "factory":
+        options = {"input_factory": lambda seed: (t,)}
+    row = bench(*(pair if reference else pair[::-1]), (t if place == "input" else plain,), **options)
+    assert not row["parity_passed"] and not row["speedup_valid"]
+    assert "inference tensor" in row["failure"] and row["measured_us"] is None
+    assert row["parity_checks"] == {"cases": 2, "factory": 1}.get(place, 0)
+    assert torch.is_inference(t) and not t.any() and plain._version == 0
+    assert bench(torch.sin, torch.sin, (plain,))["parity_passed"]
+
+
 @pytest.mark.parametrize("where", ["module", "operand", "base", "assign_module", "assign_operand"])
 def test_worker_refuses_gradient_state_even_for_equal_outputs(bench, where):
     class Op(torch.nn.Module):
