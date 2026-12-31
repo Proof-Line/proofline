@@ -566,6 +566,8 @@ Do not store Enum members or Enum types in operator state. They can
 share writable attributes with the original even after a deep copy.
 For a fixed mode, store its plain scalar value instead. Put tensor or
 container state on the instance, not in shared class defaults.
+The same rule applies to helper instances and method argument defaults.
+Writable class objects are not private state either.
 Do not store iterators, private random generators or opaque mutable objects
 on the module; their internal updates cannot be checked and the worker
 rejects them before timing.

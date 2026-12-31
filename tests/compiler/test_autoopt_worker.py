@@ -416,6 +416,43 @@ def test_worker_input_alias_cannot_disappear_across_snapshots(bench, binding, wh
 
 
 @pytest.mark.parametrize("reference", [True, False])
+@pytest.mark.parametrize("kind", ["object", "class", "default", "method", "dunder"])
+def test_worker_rejects_shared_class_payloads(bench, reference, kind):
+    class State:
+        calls = 0
+
+    state = State()
+    history = []
+
+    class Counter(torch.nn.Module):
+        def forward(self, x, count=state if kind == "default" else None):
+            if kind == "method":
+                self.note(1)
+            elif kind == "dunder":
+                self.__cache__.append(1)
+            elif count is not None:
+                count.calls += 1
+            else:
+                self.state.calls += 1
+            return x + 1
+
+    model = Counter()
+    if kind == "object":
+        Counter.state = state
+    elif kind == "class":
+        model.state = State
+    elif kind == "method":
+        Counter.note = history.append
+    elif kind == "dunder":
+        Counter.__cache__ = history
+    pair = (model.forward, lambda x: x + 1)
+    row = bench(*(pair if reference else pair[::-1]), (torch.zeros(2),))
+    assert not row["parity_passed"] and "class" in row["failure"]
+    assert row["measured_us"] is None and not row["parity_checks"]
+    assert state.calls == State.calls == 0 and not history
+
+
+@pytest.mark.parametrize("reference", [True, False])
 def test_worker_refuses_shared_class_storage(bench, reference):
     class Counter(torch.nn.Module):
         counters = {"n": 0}

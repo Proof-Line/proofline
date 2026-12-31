@@ -781,6 +781,45 @@ def test_verifier_uses_source_input_flag_not_detach_default() -> None:
 
 
 @_LIVE_ENTRIES
+@pytest.mark.parametrize("kind", ["object", "class", "factory", "method", "generator"])
+def test_shared_class_payloads_never_execute(kind: str, entry: str, verify: bool) -> None:
+    class State:
+        calls = 0
+
+    state = State()
+    history: list[int] = []
+    rng = torch.Generator().manual_seed(17)
+    before = rng.get_state()
+
+    class Observer(nn.Module):
+        def forward(self, x):
+            if kind == "method":
+                self.note(1)
+            elif kind == "generator":
+                self.rng.manual_seed(42)
+            else:
+                self.state.calls += 1
+            return x + 1
+
+    model = Observer()
+    if kind == "object":
+        Observer.state = state
+    elif kind == "class":
+        model.state = State
+    elif kind == "factory":
+        Observer.state = State
+    elif kind == "method":
+        Observer.note = history.append
+    else:
+        Observer.rng = rng
+    x = torch.zeros(1, 2)
+    with pytest.raises(fx.proxy.TraceError, match="class"):
+        _capture_entry(model, x, entry, verify)
+    assert state.calls == State.calls == 0 and not history
+    assert torch.equal(rng.get_state(), before) and not x.any() and not x._version
+
+
+@_LIVE_ENTRIES
 @pytest.mark.parametrize("place", ["list", "tensor", "tuple"])
 def test_module_cannot_inherit_shared_class_storage(place: str, entry: str, verify: bool) -> None:
     class Parent(nn.Module):

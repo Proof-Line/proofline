@@ -196,7 +196,6 @@ def _is_exact_immutable_scalar(val: Any) -> bool:
 _SEQUENCES = (list, tuple, set, frozenset, collections.deque)
 _CONTAINERS = (dict, *_SEQUENCES, bytearray, collections.OrderedDict)
 _STATE_TYPES = (nn.Module, *_CONTAINERS, types.SimpleNamespace, functools.partial)
-_SHARED_DEFAULT_TYPES = (*_STATE_TYPES, torch.Tensor)
 
 
 def _members(obj: Any) -> Iterator[tuple[str, Any]]:
@@ -298,13 +297,27 @@ class _SnapshotReads(torch.overrides.TorchFunctionMode):
         return func(*args, **(kwargs or {}))
 
 
+def _immutable_type(cls: type) -> bool:
+    # CPython Py_TPFLAGS_IMMUTABLETYPE. A user class is itself a writable
+    # object, even when all its current attributes are plain scalars.
+    return bool(type.__getattribute__(cls, "__flags__") & (1 << 8))
+
+
 def _check_class_defaults(cls: type, error: type[Exception]) -> None:
-    """Look at shared data, without binding methods or invoking descriptors."""
+    """Class data and function defaults are shared, not deep-copied."""
     seen: set[int] = set()
     for name, default in type.__getattribute__(cls, "__dict__").items():
-        # Class construction metadata such as __annotations__ and Torch's
-        # __constants__ list are not module state.
-        if name.startswith("__") and name.endswith("__"):
+        # Class construction metadata and FX's generated call wrapper
+        # aren't instance data. Don't bind methods or invoke descriptors.
+        if name in {
+            "__annotations__", "__slots__", "__slotnames__", "__constants__", "__jit_unused_properties__",
+            "__orig_bases__", "__parameters__", "__type_params__", "__dataclass_fields__",
+            "__dataclass_params__", "__new__",
+        }:
+            continue
+        if (cls is nn.Module and name == "T_destination") or (
+            name == "_wrapped_call" and issubclass(cls, torch.fx.GraphModule)
+        ):
             continue
         todo = [default]
         while todo:
@@ -315,9 +328,29 @@ def _check_class_defaults(cls: type, error: type[Exception]) -> None:
             kind = type(value)
             if issubclass(kind, (Enum, EnumMeta)):
                 raise error(f"Cannot isolate shared Enum class default: {name}")
+            if _is_exact_immutable_scalar(value):
+                continue
             if kind is tuple or kind is frozenset or kind is torch.Size:
                 todo.extend(_static_seq_iter(value))
-            elif issubclass(kind, _SHARED_DEFAULT_TYPES):
+            elif kind is types.FunctionType:
+                todo.extend(value.__defaults__ or ())
+                todo.extend((value.__kwdefaults__ or {}).values())
+            elif kind in (staticmethod, classmethod):
+                todo.append(value.__func__)
+            elif kind is property:
+                todo.extend((value.fget, value.fset, value.fdel))
+            elif kind in (
+                types.MemberDescriptorType, types.GetSetDescriptorType, types.MethodDescriptorType,
+                types.ClassMethodDescriptorType, types.WrapperDescriptorType,
+            ):
+                continue
+            elif kind is types.BuiltinFunctionType and (
+                value.__self__ is None or isinstance(value.__self__, types.ModuleType)
+            ):
+                continue
+            elif issubclass(kind, type) and _immutable_type(value):
+                continue
+            else:
                 raise error(f"Cannot isolate mutable class default: {name}")
 
 
@@ -390,7 +423,14 @@ class _ModuleState:
                 todo.append((f"{path}.__defaults__", obj.__defaults__))
                 todo.append((f"{path}.__kwdefaults__", obj.__kwdefaults__))
                 continue
-            if isinstance(obj, (type, torch.fx.Graph)):
+            if isinstance(obj, type):
+                # FX records the tracer implementation as code metadata.
+                if not _immutable_type(obj) and not (
+                    path.rsplit(".", 1)[-1] == "_tracer_cls" and issubclass(obj, torch.fx.Tracer)
+                ):
+                    raise error(f"Cannot isolate shared class object at {path}")
+                continue
+            if isinstance(obj, torch.fx.Graph):
                 continue
             if isinstance(obj, slice):
                 todo.extend((path, item) for item in (obj.start, obj.stop, obj.step))
