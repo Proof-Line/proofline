@@ -557,7 +557,9 @@ def test_autoloop_record_external_bench_is_idempotent(tmp_path: Path) -> None:
     assert r_dup2["replayed"] is True
     assert len(sess.state["history"]) == hist_len
     assert len(sess.state["calibrator"]["samples"]) == cal_len
-    assert sess.diagnose()["stopping_decision"]["reason"] != "PATIENCE_EXHAUSTED"
+    stop_dec = sess.diagnose()["stopping_decision"]
+    assert stop_dec["no_gain_streak"] == 1
+    assert "PATIENCE" not in str(stop_dec["stop_reason"]).upper()
 
     # A genuinely distinct report for the same candidate appends normally.
     rep_new = build_report("same_cand", [100.0] * 40, [99.5] * 40)
