@@ -45,9 +45,10 @@ adjudicate(const Incumbent& incumbent, const Measurement& trial) {
     const double threshold = competing ? std::max(incumbent.speedup, incumbent.upper_bound) : 1.;
     const bool separated = (result.interval && result.interval->first > threshold)
                            || (!competing && trial.distinguishable && discount >= 1. - 1e-12);
-    result.verdict = faster && separated && result.speedup && *result.speedup > incumbent.speedup
-                         ? Verdict::Promote
-                         : Verdict::Retain;
+    result.verdict =
+        trial.speedup_valid && faster && separated && result.speedup && *result.speedup > incumbent.speedup
+            ? Verdict::Promote
+            : Verdict::Retain;
     return result;
 }
 

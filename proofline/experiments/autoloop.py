@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import math
 import time
 from pathlib import Path
@@ -603,8 +605,41 @@ class OptimizationSession(SessionStore):
         error_localization_summary: Mapping[str, Any] | None = None,
         runtime_workload: Mapping[str, Any] | None = None,
         evidence: Mapping[str, Any] | None = None,
+        notes_explicit: bool = False,
     ) -> dict[str, Any]:
         from proofline.experiments.measurement.validation import validate_bench_report
+
+        rep_fp: str | None = None
+        if require_workload_binding:
+            rep_payload: str = json.dumps(
+                {
+                    "candidate_id": candidate_id,
+                    "bench_report": _sanitize_json(dict(bench_rep)),
+                },
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            rep_fp = hashlib.sha256(rep_payload.encode("utf-8")).hexdigest()
+            for existing in self.state.get("history") or []:
+                if isinstance(existing, dict) and existing.get("report_fingerprint") == rep_fp:
+                    if notes_explicit and existing.get("notes") != notes:
+                        existing["notes"] = notes
+                        self._save()
+                    cal_existing: OnlineResidualCalibrator = self._calibrator()
+                    diag_existing: dict[str, Any] = (
+                        copy.deepcopy(self.state["latest_diagnosis"])
+                        if isinstance(self.state.get("latest_diagnosis"), Mapping)
+                        else self.diagnose(gpu_override=expected_device_override)
+                    )
+                    return {
+                        "record": copy.deepcopy(existing),
+                        "replayed": True,
+                        "best_candidate": copy.deepcopy(self.state["best_candidate"]),
+                        "calibrator": copy.deepcopy(cal_existing.fit_parameters()),
+                        "stopping_decision": copy.deepcopy(diag_existing["stopping_decision"]),
+                        "next_actions": copy.deepcopy((diag_existing.get("next_actions") or [])[:3]),
+                    }
 
         cfg = self.state["config"]
         baseline: dict[str, Any] = self.state["baseline"]
@@ -683,10 +718,17 @@ class OptimizationSession(SessionStore):
         base_med_us: float | None = _measured_median_us(bench_rep, "baseline")
         cand_med_us: float | None = _measured_median_us(bench_rep, "candidate")
         sp_med = _opt_finite_nonneg(pc.get("speedup_median_x_raw", pc.get("speedup_median_x")))
-        interval: object = pc.get("speedup_ci95_x")
+        interval: object = pc.get("speedup_ci95_x_raw")
+        if not (isinstance(interval, list) and len(interval) == 2):
+            interval = pc.get("speedup_ci95_x")
         sp_ci: list[object] | None = list(interval) if isinstance(interval, list) else None
         timing_valid = bool(pc.get("timing_valid") is True)
         stat_dist = bool(pc.get("statistically_distinguishable") is True)
+        perf_verdict = str(bench_rep.get("performance_verdict") or "").strip().upper()
+        speedup_valid = (
+            bench_rep.get("speedup_valid") is not False
+            and perf_verdict != "CONFLICTING_METRICS"
+        )
         parity_checked = bool(parity.get("checked") is True)
         parity_passed: bool | None = bool(parity.get("passed") is True) if parity_checked else None
         dyn_ver: Mapping[str, object] = as_mapping(bench_rep.get("dynamic_verification"))
@@ -703,6 +745,7 @@ class OptimizationSession(SessionStore):
             bench_rep.get("ok") is True and val_ok and timing_valid,
             bool(require_workload_binding), parity_passed, stat_dist,
             base_med_us, cand_med_us, sp_med, numeric_ci,
+            speedup_valid=speedup_valid,
         )
         decision: loop.Judgment = loop.adjudicate(incumbent, pair)
         eff_sp_med: float | None = decision.speedup
@@ -799,12 +842,21 @@ class OptimizationSession(SessionStore):
                 }
             else:
                 status = "ACCEPTED_NO_SIGNIFICANT_GAIN"
-                detail = (
-                    f"Measured {eff_sp_med:.3f}x vs session baseline (95% CI={eff_sp_ci}, distinguishable={stat_dist}) "
-                    f"did not significantly beat current best {incumbent.speedup:.3f}x (CI95={best_ci})"
-                    if eff_sp_med is not None
-                    else "No measurable speedup over current best"
-                )
+                if not speedup_valid:
+                    verdict_note = f" (performance_verdict={perf_verdict})" if perf_verdict else ""
+                    detail = (
+                        f"Measured {eff_sp_med:.3f}x vs session baseline (95% CI={eff_sp_ci}) "
+                        f"was not promoted because speedup_valid=False{verdict_note}"
+                        if eff_sp_med is not None
+                        else f"Measurement was not promoted because speedup_valid=False{verdict_note}"
+                    )
+                else:
+                    detail = (
+                        f"Measured {eff_sp_med:.3f}x vs session baseline (95% CI={eff_sp_ci}, distinguishable={stat_dist}) "
+                        f"did not significantly beat current best {incumbent.speedup:.3f}x (CI95={best_ci})"
+                        if eff_sp_med is not None
+                        else "No measurable speedup over current best"
+                    )
 
         self.state["calibrator"] = cal.to_dict()
         rec = {
@@ -821,9 +873,11 @@ class OptimizationSession(SessionStore):
             "speedup_vs_baseline_x": round(eff_sp_med, 4) if eff_sp_med is not None else None,
             "speedup_ci95_x": list(eff_sp_ci) if eff_sp_ci is not None else None,
             "statistically_distinguishable": stat_dist,
+            "speedup_valid": speedup_valid,
             "parity_passed": parity_passed,
             "timing_valid": timing_valid,
             "evidence_tier": val_tier,
+            **({"report_fingerprint": rep_fp} if rep_fp is not None else {}),
             "hardware_evidence": _sanitize_json(dict(hw_evidence_summary)) if hw_evidence_summary else None,
             "error_localization": _sanitize_json(dict(error_localization_summary)) if error_localization_summary else None,
         }
@@ -1291,6 +1345,7 @@ class OptimizationSession(SessionStore):
         cid = candidate_id.strip()
         if not isinstance(bench_report, Mapping):
             raise TypeError("bench_report must be a mapping")
+        notes_explicit: bool = notes is not None
         notes = option("notes", notes)
         cfg = self.state["config"]
         pat_sig = _candidate_pattern_signature({"id": cid, "kind": "external", "tags": list(tags)}, dtype=str(cfg["dtype"]))
@@ -1303,6 +1358,7 @@ class OptimizationSession(SessionStore):
             tags=tags,
             notes=notes,
             require_workload_binding=True,
+            notes_explicit=notes_explicit,
         )
 
     def summary(self) -> dict[str, Any]:

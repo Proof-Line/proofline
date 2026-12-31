@@ -368,6 +368,7 @@ class OperatorOptSession:
         instance_us: Mapping[str, float] | None = None,
         ci_half_width_us: float | None = None,
         heldout_us: Mapping[str, float] | None = None,
+        ref_median_us: float | None = None,
     ) -> dict[str, Any]:
         cid: str = str(candidate_id).strip()
         if cid not in self.state["candidates"]:
@@ -388,6 +389,7 @@ class OperatorOptSession:
             "instance_us": instance_us,
             "ci_half_width_us": ci_half_width_us,
             "heldout_us": heldout_us,
+            "ref_median_us": ref_median_us,
         }
         receipt: dict[str, Any] = self._observe([row], legacy_id=cid)["receipts"][0]
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
@@ -456,9 +458,22 @@ class OperatorOptSession:
             cid: str = row.key.candidate_id
             passed: bool = row.parity_passed
             blocked: bool
+            evidence_id: str = row.identity()
+            ci_hw: float = row.ci_half_width_us
             if cid in snapshot.recorded:
-                blocked = bool(snapshot.recorded[cid].get("ptx_blocked"))
-                passed = snapshot.recorded[cid]["parity_passed"]
+                prior: Mapping[str, Any] = snapshot.recorded[cid]
+                blocked = bool(prior.get("ptx_blocked"))
+                passed = prior["parity_passed"]
+                # Preserve exact retry idempotency for sessions persisted before
+                # measured_ci95_us and ref_median_us were digested into evidence_id.
+                if (
+                    "ref_median_us" not in prior
+                    and (not row.ci_from_interval or "ci_half_width_us" not in prior)
+                    and prior.get("evidence_id") == row.legacy_identity()
+                ):
+                    evidence_id = row.legacy_identity()
+                    if row.ci_from_interval:
+                        ci_hw = 0.0
             elif cid in snapshot.keys:
                 if cid not in mutations:
                     evidence: dict[str, Any] = dict(row.evidence)
@@ -487,9 +502,9 @@ class OperatorOptSession:
                     row.measured_us,
                     passed,
                     blocked,
-                    row.identity(),
+                    evidence_id,
                     sorted(row.instance_us.items()),
-                    row.ci_half_width_us,
+                    ci_hw,
                     float(row.max_abs_diff or 0.0),
                 )
             )
@@ -563,6 +578,8 @@ class OperatorOptSession:
             cand["instance_us"] = dict(row.instance_us)
         if row.heldout_us:
             cand["heldout_us"] = dict(row.heldout_us)
+        if row.ref_median_us is not None:
+            cand["ref_median_us"] = row.ref_median_us
         state["candidates"][cid] = cand
         cand_feats: tuple[float, float, float, float] | None = _extract_physical_features(cand)
         is_noisy: bool = bool(decision.noisy_skip)
@@ -588,6 +605,8 @@ class OperatorOptSession:
             trial_entry["heldout_us"] = dict(row.heldout_us)
         if row.ci_half_width_us > 0.0:
             trial_entry["ci_half_width_us"] = row.ci_half_width_us
+        if row.ref_median_us is not None:
+            trial_entry["ref_median_us"] = row.ref_median_us
         if cand_feats is not None:
             _attach_physical_features(trial_entry, *cand_feats)
         state["trials"].append(trial_entry)
@@ -649,6 +668,21 @@ class OperatorOptSession:
         ]
         base_us: float = float(self.state["baseline_wall_us"])
         best_us: float | None = self.state.get("best_measured_us")
+        best_ref_us: float | None = (
+            float(best_cand["ref_median_us"])
+            if best_cand and best_cand.get("ref_median_us") is not None
+            else None
+        )
+        pred_speedup: float | None = (
+            round(base_us / float(best_us), 4)
+            if (best_us and float(best_us) > 0)
+            else None
+        )
+        meas_speedup: float | None = (
+            round(best_ref_us / float(best_us), 4)
+            if (best_ref_us and best_ref_us > 0 and best_us and float(best_us) > 0)
+            else None
+        )
         return {
             "kind": "operator_autoopt_status",
             **identity(self.state),
@@ -663,9 +697,17 @@ class OperatorOptSession:
             "baseline_wall_us": base_us,
             "best_candidate_id": best_id,
             "best_measured_us": best_us,
-            "best_speedup_vs_baseline_x": round(base_us / float(best_us), 4)
-            if (best_us and float(best_us) > 0)
-            else None,
+            "best_measured_ref_us": best_ref_us,
+            "best_speedup_vs_measured_ref_x": meas_speedup,
+            "best_speedup_vs_predicted_baseline_x": pred_speedup,
+            "best_speedup_baseline_source": (
+                "measured_ref"
+                if meas_speedup is not None
+                else ("modeled_eager" if pred_speedup is not None else None)
+            ),
+            "best_speedup_vs_baseline_x": (
+                meas_speedup if meas_speedup is not None else pred_speedup
+            ),
             "best_efficiency": float(self.state["best_efficiency"]),
             "calibration": self.state["calibration"],
             "pareto_frontier": self.state.get("pareto_frontier")

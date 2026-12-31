@@ -166,6 +166,7 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
         },
         "cpu_avx512",
         dtype="fp32",
+        max_rel_noise=0.0,
     )
     trial: dict[str, Any] = next(
         trial

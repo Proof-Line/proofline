@@ -4,6 +4,7 @@
 #include "train_regions.hpp"
 
 #include <algorithm>
+#include <set>
 
 namespace proofline::transformation::deploy {
 namespace {
@@ -14,12 +15,40 @@ using semantics::Term;
 
 // Hooks observe the module call itself. Replaying a child would run them
 // twice, and iterating a Sequential would bypass its container hooks.
-constexpr std::string_view runtime =
+constexpr std::string_view runtime_body =
     R"PY(from torch.utils.checkpoint import checkpoint as @P@rematerialize
+
+
+def @P@matches_class(cls, spec):
+    mod, qual = spec
+    if mod is None:
+        return cls.__module__ == __name__ and cls.__qualname__ == qual
+    if mod == 'torch.nn':
+        return cls.__module__.startswith('torch.nn.') and cls.__qualname__ == qual
+    return (cls.__module__ == mod or cls.__module__.endswith('.' + mod)) and cls.__qualname__ == qual
+
+
+def @P@has_replay_hazard(owner, expected=None):
+    if expected is not None and not @P@matches_class(type(owner), expected):
+        return True
+    for module in owner.modules():
+        cls = type(module)
+        if not (cls.__module__.startswith('torch.nn.')
+                or any(@P@matches_class(cls, spec) for spec in @P@verified_classes)):
+            return True
+        if (any(buf is not None for buf in module._buffers.values())
+                or vars(module).get('inplace')
+                or getattr(module, 'has_uninitialized_params', lambda: False)()):
+            return True
+    return False
 
 
 def @P@can_replay(owner):
     if not owner.training or not @P@torch.is_grad_enabled():
+        return False
+    if (getattr(@P@torch._C, '_len_torch_dispatch_stack', lambda: 0)()
+            or getattr(@P@torch.overrides, '_is_torch_function_mode_enabled', lambda: False)()
+            or getattr(@P@torch.autograd.forward_ad, '_current_level', -1) >= 0):
         return False
     registry = @P@torch.nn.modules.module
     if (registry._global_forward_hooks or registry._global_forward_pre_hooks
@@ -30,9 +59,29 @@ def @P@can_replay(owner):
                     or 'forward' in vars(module)) for module in owner.modules())
 )PY";
 
-constexpr std::string_view explicit_runtime = R"PY(def @P@checkpoint(owner, fn, *args):
+constexpr std::string_view explicit_runtime = R"PY(def @P@member(owner, path):
+    obj = owner
+    for part in path.split('.'):
+        if part.isdigit() and isinstance(obj, (@P@torch.nn.Sequential, @P@torch.nn.ModuleList)):
+            obj = obj[int(part)]
+        elif isinstance(obj, @P@torch.nn.ModuleDict):
+            obj = obj[part]
+        else:
+            obj = getattr(obj, part)
+    return obj
+
+
+def @P@checkpoint(owner, fn, checks, *args):
     if @P@can_replay(owner):
-        return @P@rematerialize(fn, *args, use_reentrant=False, preserve_rng_state=True)
+        try:
+            safe = not any(
+                @P@has_replay_hazard(@P@member(owner, path), expected)
+                for path, expected in checks
+            )
+        except (AttributeError, IndexError, KeyError, TypeError):
+            safe = False
+        if safe:
+            return @P@rematerialize(fn, *args, use_reentrant=False, preserve_rng_state=True)
     return fn(*args)
 )PY";
 
@@ -44,11 +93,21 @@ constexpr std::string_view container_runtime = R"PY(def @P@apply(steps, x):
     return x
 
 
-def @P@run(owner, stages, x, spans):
-    if not owner.training or not all(
+def @P@run(owner, stages, x, spans, expected=None):
+    can_run = owner.training and all(
         len(layers) == depth and @P@can_replay(layers)
         and (mode == 'loop' or type(layers) is @P@torch.nn.Sequential)
         for layers, depth, mode, _, _, _ in stages
+    )
+    steps = tuple((layer, args, kwargs) for layers, _, _, _, args, kwargs in stages
+                  for layer in layers) if can_run else ()
+    if not can_run or any(
+        @P@has_replay_hazard(
+            steps[idx][0],
+            None if expected is None or idx >= len(expected) else expected[idx],
+        )
+        for start, stop in spans
+        for idx in range(start, stop)
     ):
         for layers, _, mode, keyword, args, kwargs in stages:
             if mode == 'loop':
@@ -58,8 +117,6 @@ def @P@run(owner, stages, x, spans):
                 invoke = layers.forward if mode == 'forward' else layers
                 x = invoke(input=x) if keyword else invoke(x)
         return x
-    steps = tuple((layer, args, kwargs) for layers, _, _, _, args, kwargs in stages
-                  for layer in layers)
     cursor = 0
     for start, stop in spans:
         x = @P@apply(steps[cursor:start], x)
@@ -72,6 +129,20 @@ def @P@run(owner, stages, x, spans):
 Helper
 helper(const Context& ctx, std::size_t file, std::string key, std::string_view code) {
     return {file, std::move(key), syntax::prefixed(code, ctx.prefix(file))};
+}
+
+Helper
+runtime_helper(const Context& ctx, std::size_t file) {
+    std::set<std::string> specs;
+    for (const auto& model : ctx.program.models)
+        if (auto spec = tm::class_spec(ctx, file, model.symbol))
+            specs.insert(std::move(*spec));
+    std::string code = "@P@verified_classes = (";
+    for (const std::string& spec : specs)
+        code += spec + ", ";
+    code += ")\n\n";
+    code.append(runtime_body);
+    return helper(ctx, file, "activation", code);
 }
 
 struct Container {
@@ -314,6 +385,28 @@ chain(const Context& ctx, const Function& fn, const tm::Cut& cut) {
             start = tail.kind == "Return" ? "return " : destination(last, tail) + " = ";
         }
     }
+    const auto& owner_cls = semantics::receiver_type(fn);
+    const auto& frame = ctx.facts_for(fn);
+    std::string expected = "(";
+    for (const Container& container : stages) {
+        const Term& term = *terms.at(container.use->site);
+        const auto member_key = semantics::option(term, "member");
+        const auto group =
+            member_key.empty()
+                ? std::optional<semantics::Member>{}
+                : semantics::workload::resolve(ctx.declarations(), owner_cls, member_key, frame);
+        const auto slots =
+            group ? semantics::workload::children(ctx.declarations(), owner_cls, *group, frame)
+                  : std::nullopt;
+        if (slots && slots->size() == container.use->depth) {
+            for (const semantics::Member& slot : *slots)
+                expected += tm::class_spec(ctx, span.file, slot.target).value_or("None") + ", ";
+        } else {
+            for (std::size_t k = 0; k < container.use->depth; ++k)
+                expected += "None, ";
+        }
+    }
+    expected += ")";
     region.anchor = span;
     start += ctx.prefix(span.file)
              + "run("
@@ -323,14 +416,16 @@ chain(const Context& ctx, const Function& fn, const tm::Cut& cut) {
              + "), "
              + first.state
              + ", (";
-    region.render = [span, start](const tm::Schedule& schedule, Alternative& alt) {
+    region.render = [span, start, expected = std::move(expected)](
+                        const tm::Schedule& schedule, Alternative& alt
+                    ) {
         std::string call = start;
         for (const auto [begin, stop] : schedule.segments) {
             if (begin != schedule.segments.front().begin)
                 call += " ";
             call += "(" + std::to_string(begin) + ", " + std::to_string(stop) + "),";
         }
-        alt.edits.push_back({span, call + "))"});
+        alt.edits.push_back({span, call + "), " + expected + ")"});
         return true;
     };
     return region;
@@ -357,7 +452,7 @@ family(const Context& ctx, const tm::Cut& cut) {
     for (std::size_t j = 0; j < cut.visits.size(); ++j)
         result.activation_uses.push_back({calls[j].edge, {cut.visits[j].front()}});
     const std::size_t file = region->anchor.file;
-    const Helper base = helper(ctx, file, "activation", runtime);
+    const Helper base = runtime_helper(ctx, file);
     const Helper kind = cut.stacks.empty()
                             ? helper(ctx, file, "activation.explicit", explicit_runtime)
                             : helper(ctx, file, "activation.container", container_runtime);

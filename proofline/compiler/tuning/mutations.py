@@ -306,7 +306,14 @@ def prepare_mutation(
             )
         elif action == Action.SWIZZLE:
             mutated_cfg["swizzle_xor"] = True
-            applied_changes.append("enabled CuTe XOR SMEM swizzle / +8 bank padding")
+            if str(mutated_cfg.get("backend", "triton")).strip().lower() == "triton":
+                applied_changes.append(
+                    "enabled grouped L2 CTA tile swizzling (Triton manages SMEM bank swizzle internally)"
+                )
+            else:
+                applied_changes.append(
+                    "enabled CuTe XOR SMEM swizzle / +8 bank padding"
+                )
         elif action == Action.PIPELINE:
             mutated_cfg["num_stages"] = step.after.stages
             applied_changes.append(

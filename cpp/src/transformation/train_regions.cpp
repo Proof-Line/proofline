@@ -1,7 +1,9 @@
 #include "train_regions.hpp"
+#include "proofline/semantics/operators.hpp"
 #include "source_syntax.hpp"
 
 #include <algorithm>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -27,7 +29,20 @@ struct Step {
     std::string_view target;
     std::vector<std::string_view> reads;
     std::vector<const Term*> terms;
+    std::vector<std::pair<std::string, std::string>> modules;
 };
+
+std::string
+py_quote(std::string_view text) {
+    std::string out = "'";
+    for (const char ch : text) {
+        if (ch == '\\' || ch == '\'')
+            out.push_back('\\');
+        out.push_back(ch);
+    }
+    out.push_back('\'');
+    return out;
+}
 
 bool
 expression(const Node* node) {
@@ -186,7 +201,15 @@ struct Source {
             inner = nullptr;
         }
         out.helpers.push_back({start.file, name, "def " + name + "(" + signature + "):\n" + body});
-        return prefix + "checkpoint(" + owner + ", " + name + arguments + ")";
+        std::set<std::pair<std::string, std::string>> checked;
+        for (const Step& step : selected)
+            for (const auto& entry : step.modules)
+                checked.insert(entry);
+        std::string checks = "(";
+        for (const auto& [path, spec] : checked)
+            checks += "(" + py_quote(path) + ", " + spec + "), ";
+        checks += ")";
+        return prefix + "checkpoint(" + owner + ", " + name + ", " + checks + arguments + ")";
     }
 
     bool
@@ -353,7 +376,25 @@ private:
         SourceSpan anchor = steps[begin].statement->location;
         anchor.end = last;
         source.steps.reserve(end - begin);
+        const std::string& owner_cls = semantics::receiver_type(fn);
+        const auto& frame = ctx.facts_for(fn);
         for (Step& step : steps.subspan(begin, end - begin)) {
+            for (const Term* term : step.terms) {
+                if (term->op != "call_module")
+                    continue;
+                const auto member_name = semantics::option(*term, "member");
+                if (member_name.empty())
+                    continue;
+                const auto resolved = semantics::workload::resolve(
+                    ctx.declarations(), owner_cls, member_name, frame
+                );
+                const std::string spec =
+                    resolved
+                        ? class_spec(ctx, step.statement->location.file, resolved->target)
+                              .value_or("None")
+                        : "None";
+                step.modules.emplace_back(std::string(member_name), spec);
+            }
             step.terms.clear();
             source.steps.push_back(std::move(step));
         }
@@ -367,6 +408,38 @@ private:
 };
 
 } // namespace
+
+std::optional<std::string>
+class_spec(const Context& ctx, std::size_t file, std::string_view target) {
+    if (target.empty())
+        return {};
+    for (const auto& model : ctx.program.models) {
+        if (model.symbol != target)
+            continue;
+        if (model.location.known() && model.location.file < ctx.files.size()) {
+            const std::string_view mod = ctx.files[model.location.file].module;
+            if (!mod.empty() && target.starts_with(mod) && target.size() > mod.size()
+                && target[mod.size()] == '.') {
+                const std::string_view qual = target.substr(mod.size() + 1);
+                if (model.location.file == file)
+                    return "(None, " + py_quote(qual) + ")";
+                return "(" + py_quote(mod) + ", " + py_quote(qual) + ")";
+            }
+        }
+        const auto dot = target.rfind('.');
+        if (dot != std::string_view::npos)
+            return "(" + py_quote(target.substr(0, dot)) + ", " + py_quote(target.substr(dot + 1))
+                   + ")";
+        return "(None, " + py_quote(target) + ")";
+    }
+    if (!semantics::module_op(target).empty()) {
+        const auto dot = target.rfind('.');
+        const std::string_view name =
+            dot == std::string_view::npos ? target : target.substr(dot + 1);
+        return "('torch.nn', " + py_quote(name) + ")";
+    }
+    return {};
+}
 
 std::optional<Region>
 explicit_region(const Context& ctx, const Function& fn, const Cut& cut) {

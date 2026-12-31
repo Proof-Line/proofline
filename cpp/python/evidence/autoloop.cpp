@@ -28,7 +28,8 @@ bind_autoloop(py::module_& m) {
                 Metric,
                 Metric,
                 Metric,
-                std::optional<Interval>
+                std::optional<Interval>,
+                bool
             >(),
             py::arg("verified_timing"),
             py::arg("require_parity"),
@@ -37,7 +38,8 @@ bind_autoloop(py::module_& m) {
             py::arg("baseline_us"),
             py::arg("candidate_us"),
             py::arg("speedup"),
-            py::arg("interval")
+            py::arg("interval"),
+            py::arg("speedup_valid") = true
         );
     py::enum_<Verdict>(m, "Verdict")
         .value("INVALID", Verdict::Invalid)

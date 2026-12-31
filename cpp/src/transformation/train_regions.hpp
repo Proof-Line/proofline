@@ -14,6 +14,9 @@ struct Region {
     std::function<bool(const Schedule&, deploy::Alternative&)> render;
 };
 
+[[nodiscard]] std::optional<std::string>
+class_spec(const deploy::Context&, std::size_t file, std::string_view target);
+
 [[nodiscard]] std::optional<Region>
 explicit_region(const deploy::Context&, const semantics::Function&, const Cut&);
 
