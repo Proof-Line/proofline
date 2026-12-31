@@ -295,6 +295,30 @@ An implementation with a recorded counterexample is held out of both
 rankings for investigation; this is not a claim it failed on other devices.
 Neither ranking authorizes deployment.
 
+### Where does the CPU estimate come from?
+
+```python
+probe = run.profile_cpu(gemm_n=128)
+for key in run.ids:
+    if run.inspect(key).backend == "pytorch_eager":
+        print(run.estimate(key, profile_id=probe["profile_id"]))
+```
+
+This is an explicit experiment costing one trial. It runs the existing
+hardware calibrator in the CPU trial's Torch modes. The profile retains
+the actual environment, GEMM rates by dtype, copy bandwidth, eager
+dispatch proxy and observed spreads. It is not the target preset, even
+when the preset names a CPU. For dense Torch contractions the local
+estimate reuses the existing work and traffic per step. The native
+roofline prices each call with the measured rates and reports which
+term binds. It does not borrow target latency, workspace or hourly price.
+These rates are proxies, not measurements of `einsum` itself.
+
+Only subsequent trials in the same observed environment refer to this
+profile. Changing the thread count, for example, leaves the trial
+unprofiled. A new probe starts another pricing context; previous records
+and target `estimate()` and `compare()` results stay intact.
+
 ### Choose a next experiment under a budget
 
 ```python

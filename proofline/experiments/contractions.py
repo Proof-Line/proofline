@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from time import perf_counter_ns
 from types import ModuleType
@@ -20,7 +22,7 @@ from proofline.experiments.measurement.snapshots import (
 )
 from proofline.experiments.measurement.statistics import _summarize_samples
 from proofline.experiments.measurement.workload import _parse_bench_dtype_strict
-from proofline.optimization.candidate import OptimizationCandidate
+from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
 
 
 @dataclass(frozen=True, slots=True)
@@ -48,25 +50,56 @@ def _tensor(tensor: torch.Tensor) -> dict[str, Any]:
     }
 
 
-def run_tree(
-    module: ModuleType,
-    candidate: OptimizationCandidate,
-    trial: CpuTrial,
-) -> OptimizationCandidate:
-    """Evaluate the actual named entry. No caller tensor or callable is copied."""
+@contextmanager
+def _cpu_scope() -> Iterator[None]:
+    """Machine probes and trials must see the same Torch execution modes."""
     with (
         torch.inference_mode(False),
         torch.no_grad(),
         torch.autocast("cpu", enabled=False),
         torch.random.fork_rng(devices=[]),
     ):
-        return _evaluate(module, candidate, trial)
+        yield
+
+
+def probe_cpu(gemm_n: int) -> FrozenFacts:
+    """Use the hardware calibrator, never the study target or a guessed CPU ISA."""
+    from proofline.hardware.measure_machine import measure
+
+    with _cpu_scope():
+        environment = cpu_environment()
+        rates = measure("cpu", n=gemm_n)
+        if environment != cpu_environment() or rates["backend"] != "cpu":
+            raise RuntimeError("CPU calibration environment changed")
+    facts = {"environment": environment, "gemm_n": gemm_n, "rates": rates}
+    return FrozenFacts({"profile_id": revision("cpu-profile", facts), **facts})
+
+
+def run_tree(
+    module: ModuleType,
+    candidate: OptimizationCandidate,
+    trial: CpuTrial,
+    *,
+    profile: FrozenFacts | None = None,
+) -> OptimizationCandidate:
+    """Evaluate the actual named entry. No caller tensor or callable is copied."""
+    with _cpu_scope():
+        environment = cpu_environment()
+        snapshot = profile.to_dict() if profile is not None else {}
+        profile_id = (
+            snapshot.get("profile_id")
+            if environment == snapshot.get("environment")
+            else None
+        )
+        return _evaluate(module, candidate, trial, environment, profile_id)
 
 
 def _evaluate(
     module: ModuleType,
     candidate: OptimizationCandidate,
     trial: CpuTrial,
+    environment: dict[str, Any],
+    profile_id: str | None,
 ) -> OptimizationCandidate:
     if not candidate.entry_point:
         raise ValueError("A trial needs an entry point")
@@ -82,7 +115,8 @@ def _evaluate(
         raise RuntimeError("The contraction reference changed inputs or RNG")
     contract = candidate.problem.semantics
     context = {
-        "environment": cpu_environment(),
+        "environment": environment,
+        "profile_id": profile_id,
         "generator": "torch.randn",
         "trial": asdict(trial),
         "inputs": [_tensor(arg) for arg in args],

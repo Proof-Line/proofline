@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
     from proofline.host.study import OptimizationStudy, ProposalSource
     from proofline.host.workload import WorkloadAxes
-    from proofline.optimization.candidate import OptimizationCandidate
+    from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
 
 
 class OptimizationResearch:
@@ -40,6 +40,8 @@ class OptimizationResearch:
         self._gpu = study.engine.device.vendor != "cpu"
         self._reserved: set[str] = set()
         self._used = 0
+        self._profiles: dict[str, FrozenFacts] = {}
+        self._active_profile: FrozenFacts | None = None
         self._offers = {item.revision: item for item in offers}
         if len({item.comparison_revision for item in offers}) > 1:
             raise ValueError("The proposed work boundaries differ")
@@ -74,11 +76,34 @@ class OptimizationResearch:
         self._offers[result.revision] = result
         return result
 
-    def estimate(self, candidate_id: str) -> dict[str, Any]:
-        """Screen the existing schedule estimate against this problem's objective."""
-        from proofline.host.research_reports import estimate
+    def estimate(
+        self, candidate_id: str, *, profile_id: str | None = None
+    ) -> dict[str, Any]:
+        """Read the original target price or reprice demand on a measured local CPU."""
+        from proofline.host.research_reports import cpu_estimate, estimate
 
-        return estimate(self.inspect(candidate_id), self._hourly_usd)
+        candidate = self.inspect(candidate_id)
+        if profile_id is None:
+            return estimate(candidate, self._hourly_usd)
+        if profile_id not in self._profiles:
+            raise ValueError("Unknown CPU profile in this study")
+        return cpu_estimate(candidate, self._profiles[profile_id])
+
+    def profile_cpu(self, *, gemm_n: int) -> dict[str, Any]:
+        """Spend a local trial to measure rates for subsequent CPU experiments."""
+        from proofline.config import use_config
+        from proofline.experiments.contractions import probe_cpu
+
+        n = strict_int(gemm_n, "gemm_n", min_val=1)
+        if not any(cpu_entry(item) for item in self._offers.values()):
+            raise ValueError("No supported local CPU entry in this study")
+        self._start_local()
+        with use_config(self._config):
+            profile = probe_cpu(n)
+        report = profile.to_dict()
+        self._profiles[report["profile_id"]] = profile
+        self._active_profile = profile
+        return report
 
     def compare(self, *, context_revision: str | None = None) -> dict[str, Any]:
         """Rank the model shortlist or timings from one explicit CPU sample context."""
@@ -126,6 +151,10 @@ class OptimizationResearch:
         """Count started executions in this session, including failed attempts."""
         return self._used
 
+    def _start_local(self) -> None:
+        self._remaining = self._remaining.debit(LOCAL)
+        self._used += 1
+
     def verify(self, candidate_id: str, *, seed: int = 0) -> OptimizationCandidate:
         """Check a fresh CPU sample without recording timing."""
         return self._trial(candidate_id, seed, 0, 0)
@@ -146,10 +175,9 @@ class OptimizationResearch:
         if not cpu_entry(candidate):
             raise ValueError("Local execution requires a generated Torch contraction")
         trial = CpuTrial(seed, warmup, iters)
-        self._remaining = self._remaining.debit(LOCAL)
-        self._used += 1
+        self._start_local()
         with _generated_module(candidate) as module:
-            updated = run_tree(module, candidate, trial)
+            updated = run_tree(module, candidate, trial, profile=self._active_profile)
         self._offers[candidate_id] = updated
         return updated
 

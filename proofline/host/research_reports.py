@@ -6,7 +6,11 @@ from collections.abc import Sequence
 from typing import Any
 
 from proofline._revision import revision
-from proofline.optimization.candidate import OptimizationCandidate, ScopedEvidence
+from proofline.optimization.candidate import (
+    FrozenFacts,
+    OptimizationCandidate,
+    ScopedEvidence,
+)
 from proofline.optimization.objectives import EntryCost, rank_entries
 from proofline.optimization.problem import OptimizationProblem
 
@@ -47,6 +51,50 @@ def estimate(candidate: OptimizationCandidate, hourly_usd: float | None) -> Reco
             if k in facts
         },
     }
+
+
+def cpu_estimate(candidate: OptimizationCandidate, profile: FrozenFacts) -> Record:
+    """Reuse the per-step demands, not the target's rates, price or workspace."""
+    import torch
+
+    from proofline._native import hardware
+    from proofline._utils import strict_float
+    from proofline.experiments.measurement.workload import _parse_bench_dtype_strict
+    from proofline.host.experiment_plan import cpu_entry
+
+    if not cpu_entry(candidate):
+        raise ValueError("No local CPU model for this entry")
+    dtype, key = _parse_bench_dtype_strict(candidate.precision)
+    operands = candidate.boundary.to_dict()["operands"]
+    width = torch.finfo(dtype).bits // 8
+    if any(op["element_bytes"] != width for op in operands):
+        raise ValueError("The target operand widths differ from the CPU sample")
+    probe = profile.to_dict()
+    rates = probe["rates"]
+    throughput, bandwidth, launch = (
+        strict_float(rates.get(field), field, exclusive_min=0.0)
+        for field in (f"F_{key}", "BW", "tau_eager")
+    )
+    evidence = _price(candidate)
+    steps = evidence.details.to_dict()["steps"]
+    # Every generated Torch step calls einsum, including output permutations.
+    demands = [(s["flops"], s["hbm_bytes"], 1, throughput) for s in steps]
+    prices = hardware.rank(demands, bandwidth, launch)
+    terms = [
+        {"step": index, "binding": binding, "us": seconds * 1e6}
+        for index, seconds, binding, _ in sorted(prices)
+    ]
+    cost = EntryCost(latency_us=sum(term["us"] for term in terms))
+    result = {
+        "candidate_id": candidate.revision,
+        "profile_id": probe["profile_id"],
+        "basis": "cpu_estimate",
+        "model": "eager_contraction_roofline",
+        "demand_evidence_id": evidence.revision,
+        "steps": terms,
+        **cost.assess(candidate.problem),
+    }
+    return {"estimate_id": revision("cpu-estimate", result), **result}
 
 
 def _checks(candidate: OptimizationCandidate) -> list[ScopedEvidence]:
