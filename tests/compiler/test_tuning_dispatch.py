@@ -331,6 +331,84 @@ def test_diagnostic_checks_cannot_be_hidden_by_a_positive_header(tmp_path: Path,
         restored.export_winner(tmp_path / "blocked.py")
 
 
+@pytest.mark.parametrize("field", [
+    "nonfinite_mismatch_count", "nan_count", "inf_count", "ref_nan_count", "ref_inf_count",
+    "n_fail_finite", "ref_finite_cand_nonfinite_count", "fraction_failing",
+])
+def test_positive_diagnostic_cannot_hide_failed_elements(tmp_path: Path, field: str) -> None:
+    from proofline.kernel_forge import forge_iterate
+
+    witness = {"passed": True, field: 0.25 if field == "fraction_failing" else 1}
+    report: dict[str, Any] = {"passed": True, "tolerances": {"atol": 0.001, "rtol": 0.001}}
+    if field in {"nonfinite_mismatch_count", "nan_count", "inf_count"}:
+        report["summary"] = {"vs_fp32_ref": witness}
+    else:
+        report["output_leaf_witnesses"] = [witness]
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    result = session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=report)
+    assert not result["promoted"] and not result["trial"]["parity_passed"]
+    assert not session.state["calibration"]["ratios"]
+    assert OperatorOptSession.load(path).export_dispatch_table()["fallback"] is None
+    assert forge_iterate(10.0, "h100", measured_us=10.0, error_report=report)["verdict"] == "FIX_CORRECTNESS_FIRST"
+
+
+def test_positive_parity_cannot_hide_failed_checks(tmp_path: Path) -> None:
+    from proofline.compiler.tuning.session import _ledger_id
+
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    row = {"trial_key": key, "measured_us": 1.0, "parity_passed": True}
+    parity = {"checked": True, "passed": True}
+    before = path.read_bytes()
+    for bad in (
+        {"nonfinite_mismatch_count": 1}, {"n_fail_finite": 1}, {"fraction_failing": 0.25},
+        {"output_alias_consistent": False}, {"output_storage_alias_consistent": False},
+        {"has_nan_or_inf": True}, {"diff_overflow": True}, {"failure": "bad result"},
+        {"candidate_mutates_input": True}, {"baseline_mutates_input": True}, {"parity_checked": False},
+    ):
+        for fields in (bad, {"parity": {**parity, **bad}}):
+            with pytest.raises(ValueError):
+                session.observe([{**row, **fields}])
+    for name in ("same_dtype", "post_warmup_parity", "timing_output_parity", "input_side_effect_parity"):
+        with pytest.raises(ValueError):
+            session.observe([{**row, "parity": {**parity, name: {"passed": False}}}])
+    assert path.read_bytes() == before and not session.state["calibration"]["ratios"]
+    assert session.observe([{**row, "parity": parity}])["receipts"][0]["promoted"]
+    session.state["trials"][0]["parity"]["n_fail_finite"] = 1
+    session.state["ledger_id"] = _ledger_id(session.state)
+    path.write_text(json.dumps(session.state))
+    with pytest.raises(ValueError):
+        OperatorOptSession.load(path)
+    with pytest.raises(ValueError):
+        session.export_winner(tmp_path / "blocked.py")
+
+
+@pytest.mark.parametrize("complex_value", [False, True])
+def test_passing_diagnostic_must_agree_with_displayed_tensor_values(tmp_path: Path, complex_value: bool) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    witness = {
+        "kind": "tensor", "passed": True, "max_abs_diff": 1.0, "max_norm_violation": 0.5,
+        "ref_value": {"real": 0.0, "imag": 0.0} if complex_value else 0.0,
+        "cand_value": {"real": 0.0, "imag": 1.0} if complex_value else 1.0,
+    }
+    report = {
+        "passed": True, "tolerances": {"atol": 0.0, "rtol": 0.01},
+        "worst_output_witness": witness,
+    }
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="witness"):
+        session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=report)
+    assert path.read_bytes() == before
+    witness["ref_value"] = {"real": 0.0, "imag": 200.0} if complex_value else 200.0
+    witness["cand_value"] = {"real": 0.0, "imag": 201.0} if complex_value else 201.0
+    assert session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=report)["promoted"]
+
+
 def test_error_report_cannot_relax_pinned_tolerances(tmp_path: Path) -> None:
     import torch
 
@@ -402,14 +480,15 @@ def test_error_report_cannot_relax_pinned_tolerances(tmp_path: Path) -> None:
         restored.export_winner(tmp_path / "blocked.py")
 
 
-def test_previous_ledger_without_diagnostic_provenance_is_quarantined(tmp_path: Path) -> None:
+@pytest.mark.parametrize("version", [2, 3])
+def test_previous_ledger_without_diagnostic_provenance_is_quarantined(tmp_path: Path, version: int) -> None:
     path = tmp_path / "session.json"
     session = _create(path)
     key = session.next_batch(1)[0]["trial_key"]
     observation = {"trial_key": key, "measured_us": 1.0, "parity_passed": True}
     assert session.observe([observation])["receipts"][0]["promoted"]
     state = json.loads(path.read_text())
-    state["evidence_version"] = 2  # v2 kept only a digest of optional diagnostic attachments
+    state["evidence_version"] = version  # earlier ledgers lack complete diagnostic checks
     path.write_text(json.dumps(state))
     legacy = OperatorOptSession.load(path)
     assert legacy.state["unverified_trials"] == state["trials"]
@@ -524,6 +603,40 @@ def test_worker_mixed_tolerance_is_elementwise_even_at_zero(tmp_path: Path) -> N
     assert not failed["parity_passed"] and failed["measured_us"] is None
     exact = bench(torch.mm, torch.mm, args, rtol=0, atol=0, warmup=0, iters=3)
     assert exact["parity_passed"] and exact["max_norm_violation"] == 0
+
+
+def test_matching_input_writes_are_not_pure_operator_evidence(tmp_path: Path) -> None:
+    import torch
+
+    from proofline.experiments.bench import benchmark_pair
+    from proofline.experiments.measurement.validation import validate_bench_report
+
+    class Writer(torch.nn.Module):
+        def forward(self, x, y):
+            result = x @ y
+            x.add_(1)
+            return result
+
+    path = tmp_path / "session.json"
+    session = OperatorOptSession.create(
+        path, {"mode": "einsum", "equation": "ij,jk->ik", "dim_sizes": {"i": 8, "j": 4, "k": 8}},
+        "cpu_avx512", dtype="fp32",
+    )
+    key = session.next_batch(1)[0]["trial_key"]
+    x = torch.ones(8, 4)
+    report = benchmark_pair(
+        Writer(), Writer(), (x, torch.ones(4, 8)), backend="cpu", dtype="fp32", warmup=3,
+        iters=40, flush_l2=False, label_candidate=f"{key['candidate_id']}@{key['revision']}",
+    )
+    # The general benchmark can compare equivalent stateful functions.
+    assert validate_bench_report(report, expected_device="cpu", expected_dtype="fp32")[:2] == (True, "MEASURED")
+    assert report["parity"]["candidate_mutates_input"] and report["parity"]["baseline_mutates_input"]
+    assert x._version == 0
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="bench_report"):
+        session.record_trial(key["candidate_id"], report["candidate_us"]["median_us_raw"],
+                             parity_passed=True, bench_report={**report, "trial_key": key})
+    assert path.read_bytes() == before and not session.state["calibration"]["ratios"]
 
 
 def test_paired_evidence_must_replay_and_identify_the_trial(tmp_path: Path) -> None:

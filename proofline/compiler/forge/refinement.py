@@ -39,21 +39,50 @@ def _evidence_section(report: Mapping[str, Any], key: str) -> Mapping[str, Any]:
     return section if isinstance(section, Mapping) else {}
 
 
-def benchmark_blocked(report: Mapping[str, Any]) -> bool:
-    """Negative or incomplete reported checks override a separate pass bit."""
-    if any(report.get(k, True) is not True for k in (
+def _failed_check(check: Mapping[str, Any]) -> bool:
+    # A failing element, lost alias or write is decisive even if the
+    # producer supplied a successful aggregate. Zero counts are optional
+    # for legacy assertions; null, malformed or nonzero counts are not zero.
+    if any(check.get(k, True) is not True for k in (
         "ok", "parity_passed", "parity_checked", "speedup_valid", "checked", "passed",
+        "output_alias_consistent", "output_storage_alias_consistent", "output_precision_verified",
     )):
         return True
-    if report.get("parity_status", "PASSED") != "PASSED":
+    if any(check.get(k, False) is not False for k in (
+        "has_nan_or_inf", "diff_overflow", "baseline_fp32_drift", "baseline_mutates_input", "candidate_mutates_input",
+    )):
         return True
-    if str(report.get("verdict", "")).upper() in ("PARITY_FAILED", "FAILED", "SKIPPED"):
+    if any(_reading(check[k]) != 0 for k in (
+        "nan_count", "inf_count", "ref_nan_count", "ref_inf_count", "nonfinite_mismatch_count",
+        "ref_finite_cand_nonfinite_count", "n_fail_finite", "fraction_failing",
+    ) if k in check):
+        return True
+    return (
+        "failure" in check or check.get("parity_status", "PASSED") != "PASSED"
+        or str(check.get("verdict", "")).upper() in ("PARITY_FAILED", "FAILED", "SKIPPED")
+    )
+
+
+def benchmark_blocked(report: Mapping[str, Any]) -> bool:
+    """Check reported output and purity failures, not the performance verdict."""
+    if _failed_check(report):
         return True
     if "parity" not in report:
         return False
-    check = _evidence_section(report, "parity")
-    return (check.get("checked") is not True or check.get("passed") is not True
-            or check.get("status", "PASSED") != "PASSED")
+    parity = _evidence_section(report, "parity")
+    if (
+        parity.get("checked") is not True or parity.get("passed") is not True
+        or parity.get("status", "PASSED") != "PASSED" or _failed_check(parity)
+    ):
+        return True
+    for name in (
+        "same_dtype", "fp32_reference", "post_warmup_parity", "timing_output_parity", "input_side_effect_parity",
+    ):
+        if name in parity:
+            check = _evidence_section(parity, name)
+            if check.get("passed") is not True or _failed_check(check):
+                return True
+    return False
 
 
 def diagnostic_witnesses(report: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
@@ -86,7 +115,6 @@ def diagnostic_failure(report: Mapping[str, Any]) -> str | None:
         (report.get("passed") is not True and not any(causes))
         or benchmark_blocked(report)
         or benchmark_blocked(summary)
-        or report.get("failure")
         or any(summary.get(k, True) is not True for k in (
             "deterministic", "baseline_deterministic", "baseline_low_deterministic",
             "cand_fp32_deterministic", "fp32_promotion_passed",

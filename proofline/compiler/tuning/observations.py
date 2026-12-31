@@ -114,6 +114,39 @@ def _check_errors(row: Mapping[str, Any], rtol: float, atol: float) -> None:
                 raise ValueError("max_norm_violation conflicts with max_rel_diff")
 
 
+def _check_tensor_witness(source: Mapping[str, Any], rtol: float, atol: float) -> None:
+    """Recheck a displayed tensor element, not a pair of unrelated global maxima."""
+    from fractions import Fraction
+
+    from proofline.experiments.errors.scalars import _exact_fraction_tol_check_complex
+
+    ref, cand = source.get("ref_value"), source.get("cand_value")
+    if source.get("kind") != "tensor" or (ref is None and cand is None):
+        return  # empty tensor or summary without an element
+
+    def number(value: Any) -> Fraction:
+        # The locator encodes wide tensor integers as decimal strings.
+        if isinstance(value, str) and len(value) <= 21 and value.removeprefix("-").isdecimal():
+            return Fraction(int(value))
+        if isinstance(value, (float, int)) and math.isfinite(value):
+            return Fraction(value)
+        raise ValueError("Invalid tensor value in error_report witness")
+
+    def parts(value: Any) -> tuple[Fraction, Fraction]:
+        if isinstance(value, Mapping):
+            return number(value.get("real")), number(value.get("imag"))
+        return number(value), Fraction(0)
+
+    failed, absolute, _, _ = _exact_fraction_tol_check_complex(
+        *parts(ref), *parts(cand), Fraction(atol), Fraction(rtol),
+    )
+    if failed:
+        raise ValueError("error_report witness exceeds its declared tolerances")
+    maximum = strict_float(source.get("max_abs_diff", absolute), "max_abs_diff", min_val=0.0)
+    if absolute > maximum and not math.isclose(absolute, maximum, rel_tol=1e-15):
+        raise ValueError("error_report witness exceeds max_abs_diff")
+
+
 def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, float] | None:
     """Bind a successful error localization independently of worker tolerances."""
     from proofline.compiler.forge.refinement import diagnostic_witnesses
@@ -151,6 +184,7 @@ def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, f
     # Unlike the worker, locate-error can report a null relative error at
     # zero. Only the absolute and normalized metrics share its convention.
     for source in sources:
+        _check_tensor_witness(source, **tolerances)
         _check_errors(
             {k: source[k] for k in ("max_abs_diff", "max_norm_violation") if k in source},
             **tolerances,
@@ -160,18 +194,24 @@ def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, f
 
 def check_parity_evidence(state: Mapping[str, Any], rows: Iterable[Mapping[str, Any]]) -> None:
     """Apply the same session limits before observation and on ledger replay."""
+    from proofline.compiler.forge.refinement import benchmark_blocked
+
     limits = None
     metrics = ("rtol", "atol", "max_rel_diff", "max_norm_violation", "parity", "worker_protocol")
     for row in rows:
+        if row["parity_passed"] and benchmark_blocked(row):
+            raise ValueError("Passed trial conflicts with failed parity evidence")
         diagnostic = row.get("diagnostic_tolerances")
         if "diagnostic_tolerances" in row and (
             not isinstance(diagnostic, Mapping) or diagnostic.keys() != {"rtol", "atol"}
         ):
             raise ValueError("Malformed error_report tolerances in measurement ledger")
         paired = row.get("paired_tolerances")
-        if row["parity_passed"] and row.get("evidence_kind") == "paired_report":
-            if not isinstance(paired, Mapping) or paired.keys() != {"rtol", "atol"}:
-                raise ValueError("Missing paired report tolerances; remeasure in a new session")
+        if (
+            row["parity_passed"] and row.get("evidence_kind") == "paired_report"
+            and (not isinstance(paired, Mapping) or paired.keys() != {"rtol", "atol"})
+        ):
+            raise ValueError("Missing paired report tolerances; remeasure in a new session")
         if not paired and not diagnostic and row.get("max_abs_diff") is None and not any(k in row for k in metrics):
             continue
         if limits is None:
@@ -211,7 +251,7 @@ def _worker_evidence(
         if source is not row and "trial_key" in source and key_fields(_key(source)) != key_fields(key):
             raise ValueError("Conflicting trial_key in attached evidence")
 
-    if passed and (benchmark_blocked(row) or "failure" in row):
+    if passed and benchmark_blocked(row):
         raise ValueError("parity_passed conflicts with unchecked or failed worker evidence")
     for name in ("rtol", "atol", "max_rel_diff"):
         if name in row:
@@ -258,8 +298,10 @@ def _worker_evidence(
         ok, tier, reason = validate_bench_report(
             dict(report), expected_device=expected_device, expected_dtype=query.dtype
         )
-        if not ok or tier != "MEASURED" or benchmark_blocked(report):
+        if not ok or tier != "MEASURED":
             raise ValueError(f"Unverified or contradictory bench_report: {reason}")
+        if benchmark_blocked(report):
+            raise ValueError("bench_report conflicts with pure operator parity")
         if "trial_key" not in report:
             raise ValueError("bench_report must carry the proposal trial_key")
         if report["label_candidate"] != f"{key.candidate_id}@{key.revision}":

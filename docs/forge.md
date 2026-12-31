@@ -663,9 +663,10 @@ if observations:
 ```
 
 The ledger distinguishes `worker_assertion`, `worker_checks` and `paired_report`.
-Before ledger version 3 a trial could carry only a digest of an attached
-diagnostic. The digest cannot establish which tolerances were used.
-Resuming a version 2 or older session archives its prior observations
+Earlier ledgers did not preserve enough information to recheck every
+attachment: version 2 lacked diagnostic tolerances and version 3 could
+still mask failing elements or input writes behind a positive verdict.
+Resuming a pre-v4 session archives its prior observations
 as `unverified_trials` and requeues the candidates. The old winner, calibration
 and dispatch decisions are not carried forward. Re-export the worker and
 remeasure. Loading a current ledger replays the native decisions; proposal
@@ -703,8 +704,12 @@ numerical, launch and microarchitecture findings and emits explicit schedule
 moves. The adapter maps those decisions to source and report messages.
 Parity failures from diagnostics override an optimistic worker flag.
 Forge and AutoOpt check the reported precision comparisons, output witnesses,
-determinism and all supplied root-cause labels. A positive summary cannot
-hide a failed check. Such a trial can guide a correctness repair but never
+determinism and all supplied root-cause labels. Nonzero failure counts,
+nonfinite outputs and inconsistent aliases override a pass flag. AutoOpt
+also rechecks displayed tensor values against diagnostic tolerances.
+A general `benchmark_pair` comparison may establish equivalent input
+mutations, but two writers are not a pure operator measurement.
+A failed diagnosis can guide a correctness repair but never
 enters calibration or wins. See the [native replay](../cpp/tests/kernels/tuning.cpp)
 and [transport and checkpoint scenarios](../tests/compiler/test_tuning_dispatch.py).
 
