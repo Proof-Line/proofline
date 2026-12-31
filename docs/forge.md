@@ -590,7 +590,9 @@ An empty hook registry is fine for ordinary arithmetic, but do not
 inspect it or register new hooks during a trial.
 Use ordinary tensors, not inference tensors, for all input cases, module
 state and results. A frozen copy could change `torch.is_inference` and
-cannot validate the original mutation semantics.
+cannot validate the original mutation semantics. Provide materialized
+tensors, not custom subclasses, copy-on-write clones, functional or
+functorch wrappers, or implicit zero tensors without backing bytes.
 Keep Python configuration on the module. Custom attributes attached
 to tensors or their underlying storage can disappear on copy and are
 not supported. This includes writing such attributes during a trial.

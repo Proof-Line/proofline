@@ -936,6 +936,70 @@ def test_live_capture_refuses_inference_tensors_before_copy(place: str, entry: s
     assert model(x).eq(1).all()
 
 
+@pytest.fixture(params=[
+    "functional",
+    *(["copy_on_write"] if hasattr(torch, "_lazy_clone") and hasattr(torch._C, "_is_cow_tensor") else []),
+    *(["zero"] if hasattr(torch, "_efficientzerotensor") else []),
+])
+def unmaterialized(request):
+    # Some wrappers have a storage object but no readable byte allocation;
+    # even *asking* for a data pointer can materialize a lazy clone.
+    base = torch.zeros(1, 2)
+    if request.param == "copy_on_write":
+        t = torch._lazy_clone(base)
+        yield t, "copy-on-write"
+        assert torch._C._is_cow_tensor(t) and torch._C._is_cow_tensor(base)
+    elif request.param == "zero":
+        t = torch._efficientzerotensor(base.shape)
+        yield t, "zero tensor"
+        assert torch._is_zerotensor(t)
+    else:
+        t = torch._to_functional_tensor(base)
+        yield t, "functional"
+        assert torch._is_functional_tensor(t)
+    assert not base.any() and not t._version
+
+
+@_LIVE_ENTRIES
+@pytest.mark.parametrize("buffer", [False, True])
+def test_unmaterialized_backing_precedes_capture(unmaterialized, entry: str, verify: bool, buffer: bool) -> None:
+    calls = []
+
+    class Read(nn.Module):
+        def forward(self, x):
+            calls.append(1)
+            return x + 1
+
+    t, reason = unmaterialized
+    model = Read()
+    model.register_buffer("cell", t if buffer else None)
+    with pytest.raises(fx.proxy.TraceError, match=reason):
+        _capture_entry(model, torch.zeros(1, 2) if buffer else t, entry, verify)
+    assert not calls
+
+
+@pytest.mark.parametrize("buffer", [False, True])
+@pytest.mark.parametrize("diagnostic", [False, True])
+def test_unmaterialized_backing_precedes_fingerprints(unmaterialized, buffer: bool, diagnostic: bool) -> None:
+    from proofline.experiments.bench import benchmark_pair
+    from proofline.experiments.error_locator import locate_operator_error
+
+    t, reason = unmaterialized
+    ref, candidate = nn.Identity(), nn.Identity()
+    if buffer:
+        candidate.register_buffer("cell", t)
+    x = torch.zeros(1, 2) if buffer else t
+    if diagnostic:
+        with pytest.raises(ValueError, match=reason + "|Cannot safely isolate module"):
+            locate_operator_error(ref, candidate, x, backend="cpu", dtype="fp32")
+    elif buffer:
+        result = benchmark_pair(ref, candidate, x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+        assert not result["ok"] and not result["gate_passed"] and reason in result["reason"]
+    else:
+        with pytest.raises(ValueError, match=reason):
+            benchmark_pair(ref, candidate, x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+
+
 @_LIVE_ENTRIES
 @pytest.mark.parametrize("place", ["input", "parameter", "nested", "buffer"])
 def test_storage_payload_precedes_capture(place: str, entry: str, verify: bool) -> None:

@@ -240,8 +240,21 @@ def _grad_dtype_override(t: torch.Tensor) -> tuple[torch.dtype | None, ...]:
 def _snapshot_issue(t: torch.Tensor, *, capture_grad_dtype: bool = False) -> str | None:
     """State outside Tensor.__dict__ that a private copy cannot reproduce."""
     for cur in _view_chain(t):
+        # Reject dispatch wrappers before touching storage or asking for
+        # addresses. Functional and zero tensors may have no readable
+        # backing bytes; mutable data_ptr() materializes a lazy clone.
+        if type(cur) is not torch.Tensor and type(cur) is not nn.Parameter:
+            return "a custom tensor subclass"
         if torch.is_inference(cur):
             return "an inference tensor"
+        if torch._is_functional_tensor(cur):
+            return "a functional tensor"
+        if torch._C._functorch.is_functorch_wrapped_tensor(cur):
+            return "a functorch transform wrapper"
+        if torch._is_zerotensor(cur):
+            return "an unmaterialized zero tensor"
+        if cur.layout == torch.strided and hasattr(torch._C, "_is_cow_tensor") and torch._C._is_cow_tensor(cur):
+            return "a copy-on-write tensor"
         # A plain Tensor and a byte-identical copy can still differ on
         # attributes of the storage shared by every one of its views.
         storage = _storage_key(cur)
@@ -430,9 +443,9 @@ class _ModuleState:
             path, obj = todo.pop()
             if isinstance(obj, torch.Tensor):
                 if id(obj) not in self.tensors:
+                    _tensor_attributes(obj, error)
                     if _tensor_or_base_has_grad(obj):
                         raise error(f"Cannot snapshot accumulated .grad at {path}")
-                    _tensor_attributes(obj, error)
                     self.bindings.append((path, obj, tuple(_members(obj))))
                 self.tensor_edges.append((path, obj))
                 self.tensors.setdefault(id(obj), (path, obj))
@@ -541,9 +554,10 @@ def _storage_bytes(storage: torch.UntypedStorage) -> torch.Tensor:
 
 
 def _stamp(t: torch.Tensor) -> tuple[Any, ...]:
+    attributes = _tensor_attributes(t)
     return (
         t._version, id(t.untyped_storage()), t.data_ptr(), t.shape, t.stride(), t.storage_offset(),
-        t.dtype, t.device, t.requires_grad, _tensor_or_base_has_grad(t), _tensor_attributes(t),
+        t.dtype, t.device, t.requires_grad, _tensor_or_base_has_grad(t), attributes,
         t.is_conj(), t.is_neg(),
     )
 
@@ -688,7 +702,7 @@ def _operand_tensors(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     for i, t in enumerate(args):
         if isinstance(t, torch.Tensor):
+            _tensor_attributes(t, error)
             if _tensor_or_base_has_grad(t):
                 raise error(f"Cannot snapshot accumulated .grad at input {i}")
-            _tensor_attributes(t, error)
             yield str(i), t

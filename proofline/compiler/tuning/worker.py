@@ -97,13 +97,11 @@ def _call(fn, inputs, device, timed, flush, originals):
         or (gpu_rng is not None and not torch.equal(gpu_rng, torch.cuda.get_rng_state(device)))
     ):
         raise ValueError("operator mutated default RNG state")
-    if (
-        not torch.is_tensor(out)
-        or out.device != device
-        or not torch.isfinite(out).all().item()
-    ):
+    if not torch.is_tensor(out):
         raise ValueError("expected a finite tensor result on the input device")
     _tensor_attributes(out)
+    if out.device != device or not torch.isfinite(out).all().item():
+        raise ValueError("expected a finite tensor result on the input device")
     # Freeze even a view of a reusable output buffer before the other call.
     return out.detach().clone(), elapsed, before.unchanged()
 

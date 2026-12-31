@@ -197,6 +197,10 @@ initial version counter is part of a detached inference snapshot.
 Live validation also rejects raw storage handles and queries about
 allocation properties such as `is_shared()` and `is_pinned()`. Copying
 preserves tensor values and storage ties, not the backing allocator.
+Supply materialized tensors, not custom subclasses, functional or
+functorch wrappers, implicit zero tensors or lazy copy-on-write clones.
+Some wrappers have no readable storage; requesting a mutable pointer
+can itself change a lazy clone before any operation runs.
 The eager probe checks history and view reads even when a Python branch
 like `torch.is_tensor(x)` bypasses the tracing proxy. Probes retain the
 `requires_grad` flag, Parameter type and Buffer registration without

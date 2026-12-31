@@ -7,6 +7,7 @@ from typing import Any, Callable
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _snapshot_issue
 from proofline.config import effective_settings
 from proofline.experiments.measurement.aliases import (
     _collect_module_alias_topology as _collect_module_alias_topology,
@@ -428,6 +429,17 @@ def _measure(
         raise ValueError("benchmark_pair requires materialized weights (not meta tensors).")
     # Validate input graph (cycles, container subclasses, overlapping external buffers) BEFORE workload fingerprinting.
     _validate_supported_input_graph(example_input)
+    # Fingerprints and cross-boundary alias checks can touch pointers
+    # even before either module is prepared for its first forward.
+    for t in _collect_all_reachable_tensors((baseline, candidate)):
+        if issue := _snapshot_issue(t):
+            return {
+                "ok": False,
+                "reason": f"UNISOLATED_REFUSED_MUTATION: Cannot snapshot {issue}",
+                "target_isolation": "UNISOLATED_CALLABLE",
+                "evidence_tier": "UNAVAILABLE",
+                "gate_passed": False,
+            }
 
     device: Device | dict[str, Any] = resolve_device(backend, allow_shared_b)
     if isinstance(device, dict):

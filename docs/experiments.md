@@ -36,6 +36,9 @@ Do not branch on allocation details such as shared memory, pinning or
 raw storage resizability. Validation rejects these observations when
 the original backing cannot be established. This does not exclude
 ordinary tensor operations on inputs borrowed from external buffers.
+Use materialized tensors. The paired runner checks for copy-on-write
+clones and unsupported wrappers before fingerprinting their storage:
+even inspecting addresses can change a lazy clone.
 
 For a live selector, pass `--constraints` or `--gpu` to also model a target.
 Python callers can use `target=machine` on either live API. The prediction

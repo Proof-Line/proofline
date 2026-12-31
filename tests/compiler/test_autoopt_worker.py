@@ -573,6 +573,30 @@ def test_worker_refuses_inference_tensors(bench, place, reference):
     assert bench(torch.sin, torch.sin, (plain,))["parity_passed"]
 
 
+@pytest.mark.parametrize("place", ["input", "module", "output"])
+@pytest.mark.parametrize("reason,make", [
+    ("functional", torch._to_functional_tensor),
+    *([("copy-on-write", torch._lazy_clone)] if hasattr(torch, "_lazy_clone") and hasattr(torch._C, "_is_cow_tensor") else []),
+])
+def test_worker_refuses_unmaterialized_backing(bench, place, reason, make):
+    class Op(torch.nn.Module):
+        def forward(self, x):
+            return make(x) if place == "output" else x.clone()
+
+    base = torch.zeros(1, 2)
+    t = make(base)
+    model = Op()
+    if place == "module":
+        model.register_buffer("cell", t)
+    row = bench(torch.clone, model, (t if place == "input" else torch.zeros_like(base),))
+    assert not row["parity_passed"] and not row["parity_checks"] and reason in row["failure"]
+    assert row["measured_us"] is None and not base.any() and not t._version
+    if reason == "copy-on-write":
+        assert torch._C._is_cow_tensor(t) and torch._C._is_cow_tensor(base)
+    else:
+        assert torch._is_functional_tensor(t)
+
+
 @pytest.mark.parametrize("where", ["input", "buffer", "cases", "factory", "result", "write", "checkpoint"])
 @pytest.mark.parametrize("reference", [True, False])
 def test_worker_refuses_storage_payload(bench, where, reference):
