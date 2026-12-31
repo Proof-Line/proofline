@@ -44,7 +44,7 @@ jobs:
         shell: pwsh
         run: |
           curl.exe -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.ps1 -o elan-init.ps1
-          .\elan-init.ps1 -y --default-toolchain leanprover/lean4:v4.34.1
+          .\elan-init.ps1 -NoPrompt $true -DefaultToolchain leanprover/lean4:v4.34.1
           Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.elan\bin"
       - name: Build, axiom-audit, and self-test zero-dep proofline-tcb binary
         run: python tools/build_lean_tcb.py
