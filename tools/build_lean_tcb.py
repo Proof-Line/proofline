@@ -150,7 +150,7 @@ def build_tcb(output: Path, *, check_axioms: bool = True, selftest: bool = True)
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="proofline_tcb_build_") as td:
         work = Path(td)
-        for name in ("DagTcb.lean", "DagTcbCli.lean", "CheckAxioms.lean", "win_binmode.c"):
+        for name in ("DagTcb.lean", "DagTcbCli.lean", "CheckAxioms.lean"):
             shutil.copy2(TCB_SRC_DIR / name, work / name)
 
         env = os.environ.copy()
@@ -176,8 +176,6 @@ def build_tcb(output: Path, *, check_axioms: bool = True, selftest: bool = True)
         elif sys.platform == "darwin":
             link_cmd.extend(["-Wl,-dead_strip"])
         link_cmd.extend([str(work / "DagTcb.c"), str(work / "DagTcbCli.c")])
-        if sys.platform == "win32":
-            link_cmd.append(str(work / "win_binmode.c"))
         link_cmd.extend(["-o", str(output)])
         _run(link_cmd, cwd=work, env=env)
 
