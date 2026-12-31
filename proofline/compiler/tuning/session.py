@@ -508,7 +508,10 @@ class OperatorOptSession:
                 for row in observations
             ]
             check_parity_evidence(state, (
-                {**row.details, "max_abs_diff": row.max_abs_diff, "parity_passed": row.parity_passed}
+                {
+                    **row.details, "measured_us": row.measured_us,
+                    "max_abs_diff": row.max_abs_diff, "parity_passed": row.parity_passed,
+                }
                 for row in rows
             ))
             return self._commit_batch(state, snapshot, rows, query)

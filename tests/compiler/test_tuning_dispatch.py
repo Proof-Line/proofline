@@ -504,6 +504,39 @@ def test_previous_ledger_without_diagnostic_provenance_is_quarantined(tmp_path: 
     assert legacy.observe([{**observation, "trial_key": proposal["trial_key"]}])["receipts"][0]["promoted"]
 
 
+@pytest.mark.parametrize("fragment", [
+    {"worker_spec": {}}, {"worker_dtype": "fp32"}, {"timed_pairs": 0}, {"speedup_vs_ref_x": -1},
+    {"parity": {"same_dtype": {"passed": True, "max_norm_violation": 2}}},
+    {"parity": {"fp32_reference": {"passed": True, "status": "FAILED"}}},
+    {"parity": {"timing_output_parity": {"passed": True, "n_iters_checked": 0}}},
+    {"parity": {"baseline_low_vs_fp32": {"passed": False}}},
+])
+def test_detached_checks_are_not_worker_assertions(tmp_path: Path, fragment) -> None:
+    from proofline.compiler.tuning.session import _ledger_id
+
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    row = {"trial_key": key, "measured_us": 1.0, "parity_passed": True}
+    if "parity" in fragment:
+        fragment = {"parity": {"checked": True, "passed": True, **fragment["parity"]}}
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        session.observe([{**row, **fragment}])
+    assert path.read_bytes() == before and not session.state["calibration"]["ratios"]
+    assert session.export_dispatch_table()["fallback"] is None
+
+    # A worker assertion without producer-specific fragments remains valid.
+    assert session.observe([row])["receipts"][0]["promoted"]
+    session.state["trials"][0].update(fragment)
+    session.state["ledger_id"] = _ledger_id(session.state)
+    path.write_text(json.dumps(session.state))
+    with pytest.raises(ValueError):
+        OperatorOptSession.load(path)
+    with pytest.raises(ValueError):
+        session.export_winner(tmp_path / "blocked.py")
+
+
 def _worker_row(session: OperatorOptSession) -> dict[str, Any]:
     trial = session.next_batch(1)[0]
     return {

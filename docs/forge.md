@@ -598,7 +598,10 @@ remeasure if an older operator could have those effects.
 Use at least three timing pairs. Overrides may tighten but not loosen the
 session tolerances. Preserve the full worker row: its protocol version,
 specification, target precision, check count, median, speedup and interval
-are cross-checked at submission. Do not submit a failed call with a null
+are cross-checked at submission and replay. A partial protocol row (even
+just a stray worker spec, dtype or timing count) cannot fall back to an
+assertion. Put structured parity checks in the complete `bench_report`,
+not a detached `parity` section. Do not submit a failed call with a null
 latency as a measurement.
 
 For floating outputs the worker checks each error against

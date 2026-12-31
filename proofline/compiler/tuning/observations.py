@@ -65,11 +65,15 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
     return out
 
 
-_WORKER_FIELDS = (
+_PROTOCOL_FIELDS = (
     "worker_protocol", "worker_spec", "worker_dtype", "timed_pairs",
+    "parity_checks", "ref_median_us", "speedup_vs_ref_x",
+)
+_WORKER_FIELDS = (
+    *_PROTOCOL_FIELDS,
     "measurement_device", "measurement_device_name", "measurement_dtype",
-    "parity_status", "parity_checks", "parity_checked", "parity", "speedup_valid",
-    "ref_median_us", "speedup_vs_ref_x", "rtol", "atol", "max_rel_diff", "max_norm_violation", "failure",
+    "parity_status", "parity_checked", "parity", "speedup_valid",
+    "rtol", "atol", "max_rel_diff", "max_norm_violation", "failure",
 )
 
 
@@ -192,6 +196,40 @@ def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, f
     return tolerances
 
 
+def _check_worker_header(state: Mapping[str, Any], row: Mapping[str, Any]) -> None:
+    """A fragment of either measurement protocol is not a standalone assertion."""
+    from proofline.hardware.formats import _dtype_key
+
+    parity = row.get("parity")
+    if isinstance(parity, Mapping) and any(
+        isinstance(v, (Mapping, list, tuple)) for v in parity.values()
+    ):
+        # Only a complete report can replay the producer's coverage, reference
+        # precision and per-leaf error conventions. A flat assertion is separate.
+        raise ValueError("Attach structured parity checks in a complete bench_report")
+    if not any(k in row for k in _PROTOCOL_FIELDS):
+        return
+    if type(row.get("worker_protocol")) is not int or row["worker_protocol"] != 2:
+        raise ValueError("Worker protocol mismatch; regenerate the harness")
+    if _digest(row.get("worker_spec")) != _digest(state["spec"]):
+        raise ValueError("Worker specification mismatch; regenerate the harness")
+    if not row.get("worker_dtype") or _dtype_key(row["worker_dtype"]) != _dtype_key(state["dtype"]):
+        raise ValueError("Worker target dtype mismatch")
+    pairs = strict_int(row.get("timed_pairs"), "timed_pairs", min_val=3, max_val=5000)
+    strict_int(row.get("parity_checks"), "parity_checks", min_val=pairs + 2)
+    if any(k not in row for k in (
+        "measurement_device", "measured_ci95_us", "parity_status", "speedup_valid",
+        "rtol", "atol", "max_abs_diff", "max_rel_diff",
+    )):
+        raise ValueError("Incomplete AutoOpt worker evidence")
+    baseline = strict_float(row.get("ref_median_us"), "ref_median_us", exclusive_min=0.0)
+    speedup = strict_float(row.get("speedup_vs_ref_x"), "speedup_vs_ref_x", exclusive_min=0.0)
+    measured = strict_float(row.get("measured_us"), "measured_us", exclusive_min=0.0)
+    _confidence(row, measured)
+    if not math.isclose(baseline / measured, speedup, rel_tol=1e-12):
+        raise ValueError("Worker speedup conflicts with measured_us")
+
+
 def check_parity_evidence(state: Mapping[str, Any], rows: Iterable[Mapping[str, Any]]) -> None:
     """Apply the same session limits before observation and on ledger replay."""
     from proofline.compiler.forge.refinement import benchmark_blocked
@@ -199,6 +237,7 @@ def check_parity_evidence(state: Mapping[str, Any], rows: Iterable[Mapping[str, 
     limits = None
     metrics = ("rtol", "atol", "max_rel_diff", "max_norm_violation", "parity", "worker_protocol")
     for row in rows:
+        _check_worker_header(state, row)
         if row["parity_passed"] and benchmark_blocked(row):
             raise ValueError("Passed trial conflicts with failed parity evidence")
         diagnostic = row.get("diagnostic_tolerances")
@@ -256,22 +295,6 @@ def _worker_evidence(
     for name in ("rtol", "atol", "max_rel_diff"):
         if name in row:
             strict_float(row[name], name, min_val=0.0)
-    if "worker_protocol" in row or "parity_checks" in row or "ref_median_us" in row:
-        if row.get("worker_protocol") != 2 or _digest(row.get("worker_spec")) != _digest(query.spec):
-            raise ValueError("Worker protocol or specification mismatch; regenerate the harness")
-        if not row.get("worker_dtype") or _dtype_key(row["worker_dtype"]) != _dtype_key(query.dtype):
-            raise ValueError("Worker target dtype mismatch")
-        pairs = strict_int(row.get("timed_pairs"), "timed_pairs", min_val=3, max_val=5000)
-        strict_int(row.get("parity_checks"), "parity_checks", min_val=pairs + 2)
-        if any(k not in row for k in (
-            "measurement_device", "measured_ci95_us", "parity_status", "speedup_valid",
-            "rtol", "atol", "max_abs_diff", "max_rel_diff",
-        )):
-            raise ValueError("Incomplete AutoOpt worker evidence")
-        baseline = strict_float(row.get("ref_median_us"), "ref_median_us", exclusive_min=0.0)
-        speedup = strict_float(row.get("speedup_vs_ref_x"), "speedup_vs_ref_x", exclusive_min=0.0)
-        if not math.isclose(baseline / measured, speedup, rel_tol=1e-12):
-            raise ValueError("Worker speedup conflicts with measured_us")
 
     device = query.target.gpu
     expected_device = "cpu" if device.vendor == "cpu" else device.name
@@ -369,6 +392,8 @@ class Measurement:
 
             interval = _bootstrap_ci95(report["raw_samples_us"]["candidate"])
             if "measured_ci95_us" not in row:
+                if "worker_protocol" in row:
+                    raise ValueError("Incomplete AutoOpt worker evidence")
                 row = {**row, "measured_ci95_us": interval}
         else:
             interval = None
