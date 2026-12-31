@@ -20,9 +20,13 @@ from proofline.optimization.problem import (
 )
 
 if TYPE_CHECKING:
+    from proofline.host.research import OptimizationResearch
     from proofline.optimization.candidate import OptimizationCandidate
     from proofline.sdk import Engine
     from proofline.semantics import RegionExecution
+
+
+ProposalSource = Literal["kernel", "einsum"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,7 +185,7 @@ class OptimizationStudy:
         self,
         axes: WorkloadAxes | None = None,
         *,
-        via: Literal["kernel", "einsum"] = "kernel",
+        via: ProposalSource = "kernel",
     ) -> tuple[OptimizationCandidate, ...]:
         """Rank one work boundary: the root kernel or its prepared contraction."""
         from proofline.host.proposals import contraction_candidates, kernel_offers
@@ -198,6 +202,14 @@ class OptimizationStudy:
                     self.problem, report, self.engine.constraints, limit
                 )
         raise ValueError(f"Unknown proposal source: {via!r}")
+
+    def research(
+        self, axes: WorkloadAxes | None = None, *, via: ProposalSource = "kernel"
+    ) -> OptimizationResearch:
+        """Keep a ranked proposal set and acquire more evidence by ID."""
+        from proofline.host.research import OptimizationResearch
+
+        return OptimizationResearch(self, axes, via)
 
     def _candidate_limit(self) -> int:
         limit = self.engine.config.effective_settings("autoopt")["max_candidates"]

@@ -177,6 +177,31 @@ comparison revisions. `candidate.boundary.to_dict()` lists exactly which
 operands the generated contraction takes. A packed storage model can still
 be analyzed without a corresponding dense PyTorch implementation.
 
+### Check a predicted resource against a real build
+
+Use a local research session to keep one set of offers and inspect by
+ID without repeating the search. This example needs the optional Triton
+compiler with offline CUDA support but no CUDA device.
+
+```python
+small = model.bind(inputs=["x=129,17:fp16", "weight=17,67:fp16"])
+run = pl.Engine("h100").study(small, region=0).research(via="einsum")
+key = next(k for k in run.ids if run.inspect(k).backend == "triton")
+result = run.inspect_build(key)
+for item in result.evidence:
+    if item.kind in ("estimate", "compiled"):
+        print(item.kind, item.details.to_dict())
+```
+
+For this tile the estimate includes 6 KiB of input stages. A Triton 3.8
+SM90 build reported 16 KiB of shared storage. Both records remain visible:
+the compiler can need additional storage. The build identifies the device
+body, generic pointer and i32 signature, constants, options, compiler
+version and hashes of the resulting PTX and cubin. It neither loads the
+binary on a device nor establishes which specialization a runtime would
+pick. This inspector currently handles the strict matrix trial on NVIDIA
+targets. No ID from a different catalog or caller-supplied source is loaded.
+
 ### Can two operations run at the same time?
 
 ```python

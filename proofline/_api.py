@@ -22,6 +22,7 @@ EXPORTS: dict[str, tuple[str, ...]] = {
     "host.interchange": ("compile_interchange_ir",),
     "host.workload": ("WorkloadAxes",),
     "host.study": ("OptimizationStudy", "SiteCase"),
+    "host.research": ("OptimizationResearch",),
     "optimization.candidate": ("FrozenFacts", "OptimizationCandidate", "ScopedEvidence"),
     "optimization.problem": (
         "ObservationContract",

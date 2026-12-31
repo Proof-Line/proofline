@@ -11,6 +11,7 @@ from proofline.host.ir import workload_revision as workload_revision
 from proofline.host.kernels import forge_ir as forge_ir
 from proofline.host.kernels import schedule_ir as schedule_ir
 from proofline.host.planning import plan_model as plan_model
+from proofline.host.research import OptimizationResearch as OptimizationResearch
 from proofline.host.serving import ServingPlan as ServingPlan
 from proofline.host.study import OptimizationStudy as OptimizationStudy
 from proofline.host.study import SiteCase as SiteCase
