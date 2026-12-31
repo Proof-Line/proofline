@@ -189,7 +189,8 @@ ordinary tensors this restriction. FX
 also declines reads of `.grad`, `.grad_fn`, `.is_leaf`, `.retains_grad`
 or `._base`: neither autograd history nor the identity of optional
 attributes is part of a detached inference snapshot. Probes retain the
-`requires_grad` flag without retaining autograd history. Do not branch on
+`requires_grad` flag, Parameter type and Buffer registration without
+retaining autograd history. Do not branch on
 symbolic metadata with Python identity tests such as
 `x.dtype is torch.float32`. They bypass FX. Capture rejects metadata
 reads with no recorded consumer, even if the read was just redundant.

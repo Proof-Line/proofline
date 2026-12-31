@@ -906,6 +906,35 @@ def test_missing_gradient_is_not_a_symbolic_tensor(attr: str) -> None:
         optimize_fx_module(Read(), x)
 
 
+@_LIVE_ENTRIES
+def test_detach_does_not_disguise_parameter_inputs(entry: str, verify: bool) -> None:
+    class ByType(nn.Module):
+        def forward(self, x):
+            return x + 1 if isinstance(x, nn.Parameter) else x + 2
+
+    x = nn.Parameter(torch.zeros(1, 2), requires_grad=False)
+    assert ByType()(x).eq(1).all()
+    with pytest.raises((fx.proxy.TraceError, ValueError), match="FX capture changed"):
+        _capture_entry(ByType(), x, entry, verify)
+    assert not x.any() and x._version == 0
+
+
+def test_detached_tensor_registration_is_preserved() -> None:
+    from proofline.compiler.fx_rewrites import _detach_inputs
+
+    param = nn.Parameter(torch.ones(2, dtype=torch.float64))
+    p, q = _detach_inputs((param, param), cpu=True, fp32=True)
+    assert type(p) is nn.Parameter and p is q and p is not param
+    assert p.requires_grad and p.dtype == torch.float32 and param.dtype == torch.float64
+    graph, _ = optimize_fx_module(nn.Identity(), param)
+    assert graph(param) is param
+    if hasattr(nn, "Buffer"):
+        buf = nn.Buffer(param.detach(), persistent=False)
+        (b,) = _detach_inputs((buf,), cpu=True, fp32=True)
+        assert isinstance(b, nn.Buffer) and not b.persistent
+        assert b is not buf and b.dtype == torch.float32 and buf.dtype == torch.float64
+
+
 def test_nonleaf_attached_gradient_checked_even_without_retain_grad() -> None:
     import warnings
 

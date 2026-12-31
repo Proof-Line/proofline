@@ -25,6 +25,7 @@ from proofline._tensor_snapshot import (
     _copy_operands,
     _ModuleState,
     _operand_tensors,
+    _tensor_attributes,
     _tensor_or_base_has_grad,
 )
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
@@ -369,8 +370,14 @@ def _detach_inputs(
             value = value.cpu()
         if fp32 and value.is_floating_point():
             value = value.float()
-        # Detach the autograd history, not the observable leaf flag.
-        memo[id(t)] = value.requires_grad_(t.requires_grad)
+        # Detach autograd history, not the observable registration. A
+        # Python isinstance branch can distinguish a Parameter from its data.
+        value.requires_grad_(t.requires_grad)
+        if type(t) is nn.Parameter:
+            value = nn.Parameter(value, requires_grad=t.requires_grad)
+        elif (persistent := _tensor_attributes(t)) is not None and hasattr(nn, "Buffer"):
+            value = nn.Buffer(value, persistent=persistent)
+        memo[id(t)] = value
     result = tuple(memo.get(id(t), t) for t in inputs)
     _check_views(
         tensors, _operand_tensors(result, error=fx.proxy.TraceError),
