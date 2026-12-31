@@ -88,6 +88,49 @@ different configured defaults. For a cached decoder invocation, using
 bind the semantic arguments on the model first. [Compose an extra transfer
 stage](program.md#price-a-saved-invocation) after the generated `ir_done` join.
 
+## Carry one site through an optimization study
+
+Use a study when several operations should answer questions about the same
+site. Start with the projection and engine from the example above.
+
+```python
+prefill = pl.WorkloadAxes(prompt_len=256)
+decode = pl.WorkloadAxes(prompt_len=1, context_len=4096)
+study = engine.study(
+    model, region="matmul", domain=[prefill, decode],
+    semantics=pl.ObservationContract(rtol=1e-5),
+    objective="latency_us",
+    limits=pl.OptimizationLimits(max_workspace_bytes=0),
+    budget=pl.SearchBudget(max_candidates=3, gpu_seconds=0),
+)
+discovery = study.discover(prefill)
+schedule = study.schedule(prefill)
+kernel = study.forge(prefill)
+portfolio = study.autoopt(prefill)
+assert {report["workload_revision"] for report in
+        (discovery, schedule, kernel, portfolio)} == {study.case(prefill).workload_revision}
+assert study.schedule(decode)["region"]["dimensions"]["m"] == 1
+```
+
+The study resolves the site's precision once: explicit override, engine
+dtype, linked preference, then the pinned analysis default. The returned
+reports keep their own scope. Discovery can include upstream expressions;
+a schedule describes just the root kernel. A common key identifies the
+question, **not** an equivalence between those answers.
+
+The host retains the actual program and machine. The portable
+`study.problem` references them by revision, including each workload in the
+domain. Different bindings, precision, hardware, semantics, objectives or
+hard limits make different problems. Changing only the search budget
+changes `search_revision`, not `revision`. Neither ID attests to a run.
+A finite list of shapes does not enumerate all possible tensor values.
+
+These four calls are individual planning queries. The workspace limit
+constrains supported solvers and the candidate limit caps the AutoOpt
+shortlist. Returning a plan does not certify a tolerance, latency target
+or global optimum, run a benchmark, or install a replacement. The full
+[design and migration](optimization-engine.md) separates those decisions.
+
 ## Keep existing calls, reuse the observation
 
 The original Python calls, CLI selectors and MCP requests are frontends to

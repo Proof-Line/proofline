@@ -677,6 +677,13 @@ from proofline.host.kernels import forge_ir as forge_ir
 from proofline.host.kernels import schedule_ir as schedule_ir
 from proofline.host.planning import plan_model as plan_model
 from proofline.host.serving import ServingPlan as ServingPlan
+from proofline.host.study import OptimizationStudy as OptimizationStudy
+from proofline.host.study import SiteCase as SiteCase
+from proofline.host.workload import WorkloadAxes as WorkloadAxes
+from proofline.optimization.problem import ObservationContract as ObservationContract
+from proofline.optimization.problem import OptimizationLimits as OptimizationLimits
+from proofline.optimization.problem import OptimizationProblem as OptimizationProblem
+from proofline.optimization.problem import SearchBudget as SearchBudget
 from proofline.presentation.ecosystem import (
     analyze_inductor_gap as analyze_inductor_gap,
 )
@@ -830,6 +837,7 @@ from . import fleet as fleet
 from . import graph as graph
 from . import hardware as hardware
 from . import host as host
+from . import optimization as optimization
 from . import presentation as presentation
 from . import scheduling as scheduling
 from . import sdk as sdk

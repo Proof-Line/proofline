@@ -82,6 +82,16 @@ def _imports(path: Path) -> Iterator[tuple[int, str]]:
                 yield node.lineno, alias.name
 
 
+def test_optimization_contracts_are_independent_of_hosts_and_solvers() -> None:
+    package = ROOT / "proofline/optimization"
+    for path in package.rglob("*.py"):
+        for line, name in _imports(path):
+            if name.startswith("proofline."):
+                assert name.split(".", 2)[1] in {
+                    "optimization", "_api", "_revision", "_utils",
+                }, f"{path.relative_to(ROOT)}:{line} imports {name}"
+
+
 def test_python_host_is_independent_of_command_adapters() -> None:
     package: Path = ROOT / "proofline"
     for area in ("host", "compiler", "export", "sdk.py"):
