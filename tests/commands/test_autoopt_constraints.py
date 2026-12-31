@@ -425,8 +425,13 @@ def test_dual_ir_plan_mutate_and_resume(tmp_path: Path, snapshot: Record) -> Non
         ]
         == 0
     )
+    before = session.state_path.read_bytes()
     session.state["spec"]["n"] += 1
-    session.save()
+    with pytest.raises(ValueError, match="region"):
+        session.save()
+    assert session.state_path.read_bytes() == before
+    # Simulate out-of-band corruption independently of the checked save path.
+    session.state_path.write_text(json.dumps(session.state), encoding="utf-8")
     with pytest.raises(ValueError, match="region"):
         OperatorOptSession.load(tmp_path / "run.json")
 

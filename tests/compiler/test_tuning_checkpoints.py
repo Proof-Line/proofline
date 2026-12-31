@@ -1,4 +1,4 @@
-"""No legacy checkpoint can silently promote or route old worker observations."""
+"""Only replayable trials can determine a winner, route or calibration."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import pytest
 import proofline as pl
 
 
-def _study(path: Path) -> pl.OperatorOptSession:
+def _study(path: Path, machine: str = "cpu_avx512") -> pl.OperatorOptSession:
     return pl.OperatorOptSession.create(
         path,
         {
@@ -20,14 +20,14 @@ def _study(path: Path) -> pl.OperatorOptSession:
             "equation": "ab,bc->ac",
             "dim_sizes": {"a": 3, "b": 5, "c": 7},
         },
-        "cpu_avx512",
+        machine,
         dtype="fp32",
         max_rel_noise=0,
     )
 
 
 @pytest.mark.parametrize(
-    "missing", ["worker_protocol", "evidence_version", "parity_contract"]
+    "missing", ["worker_protocol", "evidence_version", "parity_contract", "claim"]
 )
 def test_retirement_removes_all_decisions_until_remeasurement(
     tmp_path: Path, missing: str
@@ -45,7 +45,10 @@ def test_retirement_removes_all_decisions_until_remeasurement(
     assert session.observe([row])["receipts"][0]["promoted"]
     assert session.export_dispatch_table()["routes"]["short"]
     old = json.loads(path.read_text())
-    del old[missing]
+    if missing == "claim":
+        del old["trials"][0]["claim"]
+    else:
+        del old[missing]
     # Neither the old worker nor old source may become a fresh issued program.
     old["bench_harness_code"] = "raise RuntimeError('retired harness')"
     old["candidates"][trial["candidate_id"]]["code"] = (
@@ -95,6 +98,20 @@ def test_retirement_removes_all_decisions_until_remeasurement(
     winner = pl.OperatorOptSession.load(path).export_winner(tmp_path / "new.py")
     assert winner["entry_point"] == fresh["config"]["entry_point"]
     assert Path(winner["path"]).read_text() == fresh["code"]
+
+
+def test_summary_only_version_requires_new_evidence(tmp_path: Path):
+    path = tmp_path / "session.json"
+    session = _study(path)
+    session.record_trial(session.next_batch(1)[0]["candidate_id"], 1, parity_passed=True)
+    old = json.loads(path.read_text())
+    old["evidence_version"] = 1
+    del old["trials"][0]["claim"]
+    path.write_text(json.dumps(old))
+    resumed = pl.OperatorOptSession.load(path)
+    assert resumed.status()["stop_status"] == "REISSUE_REQUIRED"
+    assert resumed.state["quarantine"] == old
+    assert not resumed.export_dispatch_table()["routes"]
 
 
 def test_cached_decisions_cannot_overrule_the_native_ledger(tmp_path: Path):
@@ -164,6 +181,87 @@ def test_changed_measured_implementation_cannot_be_exported(tmp_path: Path):
     assert not out.exists()
     path.write_text(json.dumps(session.state))
     with pytest.raises(ValueError, match="stale"):
+        pl.OperatorOptSession.load(path)
+
+
+def test_diagnostic_veto_is_replayed_from_the_original_claim(tmp_path: Path):
+    path = tmp_path / "session.json"
+    # PTX diagnostics require a GPU profile. These are reported samples, not GPU timings.
+    session = _study(path, "h100")
+    a, b = session.next_batch(2)
+    report = {"summary": {"primary_root_cause": "TF32_MANTISSA_TRUNCATION"}}
+    rows = [
+        {
+            "trial_key": a["trial_key"],
+            "measured_us": 2,
+            "parity_passed": True,
+            "error_report": report,
+        },
+        {
+            "trial_key": b["trial_key"],
+            "measured_us": 1,
+            "parity_passed": True,
+            "ptx_source": "this is not a kernel",
+        },
+    ]
+    assert session.observe(rows)["accepted"] == 2
+    restored = pl.OperatorOptSession.load(path)
+    assert restored.observe(rows)["accepted"] == 0
+    assert restored.export_dispatch_table()["fallback"] is None
+    assert not restored.status()["calibration"]["ratios"]
+    assert restored.state["trials"][0]["claim"]["parity_passed"]
+    assert not restored.state["trials"][0]["parity_passed"]
+    assert restored.state["trials"][1]["ptx_blocked"]
+
+    original = path.read_bytes()
+    for i, name, value in (
+        (0, "parity_passed", True),
+        (1, "ptx_blocked", False),
+        (1, "measured_us", 0.5),
+        (1, "error_report", {"passed": False}),
+    ):
+        edited = json.loads(original)
+        edited["trials"][i][name] = value
+        path.write_text(json.dumps(edited))
+        with pytest.raises(ValueError, match="conflicts"):
+            pl.OperatorOptSession.load(path)
+
+
+def test_replay_is_atomic_for_out_of_order_or_duplicate_trials(tmp_path: Path):
+    path = tmp_path / "session.json"
+    session = _study(path)
+    session.observe(
+        [
+            {"trial_key": trial["trial_key"], "measured_us": 5, "parity_passed": True}
+            for trial in session.next_batch(2)
+        ]
+    )
+    saved = path.read_bytes()
+    a, b = session.state["trials"]
+    for invalid in ([b, a], [a, a]):
+        session.state["trials"] = invalid
+        invalid[0]["promoted"] = "unreviewed"
+        for action in (session.save, session.export_dispatch_table, session.status):
+            with pytest.raises(ValueError, match="order or duplicate"):
+                action()
+            assert invalid[0]["promoted"] == "unreviewed"
+            assert path.read_bytes() == saved
+
+
+def test_reload_replays_raw_worker_checks_not_just_ids(tmp_path: Path):
+    path = tmp_path / "session.json"
+    session = _study(path)
+    trial = session.next_batch(1)[0]
+    worker = tmp_path / "worker.py"
+    worker.write_text(session.worker_source())
+    row = runpy.run_path(str(worker))["benchmark_trial"](
+        trial["trial_key"], seed=8, warmup=2, iters=3
+    )
+    assert session.observe([row])["accepted"] == 1
+    saved = json.loads(path.read_text())
+    saved["trials"][0]["execution"]["window"]["checks"] -= 1
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="Incomplete parity window"):
         pl.OperatorOptSession.load(path)
 
 

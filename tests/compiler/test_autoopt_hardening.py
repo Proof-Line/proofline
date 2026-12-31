@@ -280,7 +280,7 @@ def test_status_labels_modeled_baseline_when_ref_median_absent(tmp_path: Path) -
 
 
 def test_legacy_session_retries_worker_json_without_conflict(tmp_path: Path) -> None:
-    """Sessions persisted on v3.0.0 before measured_ci95_us/ref_median_us digestion retry cleanly."""
+    """A legacy summary with an intact current input claim can still be retried."""
     pytest.importorskip("proofline._native.constraints")
     from proofline import OperatorOptSession
     from proofline.compiler.tuning.observations import Measurement
@@ -305,8 +305,8 @@ def test_legacy_session_retries_worker_json_without_conflict(tmp_path: Path) -> 
     assert first["accepted"] == 1
     orig_round = first["receipts"][0]["round"]
 
-    # Rewrite persisted trial to the exact pre-PR39 (v3.0.0) shape: no
-    # ci_half_width_us/ref_median_us fields and legacy evidence_id digest.
+    # Project the old summary without removing the original keyed claim.
+    # Actual pre-contract files without one require a new trial.
     state = json.loads(path.read_text(encoding="utf-8"))
     legacy_id = Measurement.read(worker_json).legacy_identity()
     state["trials"][0].pop("ci_half_width_us", None)
@@ -316,6 +316,8 @@ def test_legacy_session_retries_worker_json_without_conflict(tmp_path: Path) -> 
     path.write_text(json.dumps(state), encoding="utf-8")
 
     reloaded = OperatorOptSession.load(path)
+    assert reloaded.state["trials"][0]["ci_half_width_us"] == 1.0
+    assert reloaded.state["trials"][0]["ref_median_us"] == 250.0
     retry = reloaded.observe([worker_json])
     assert retry["accepted"] == 0
     assert retry["receipts"][0]["replayed"] is True

@@ -22,7 +22,8 @@ from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
 )
-from proofline.compiler.tuning.mutations import Mutation, prepare_mutation
+from proofline.compiler.tuning.ledger import Snapshot, project_candidate, trial_facts
+from proofline.compiler.tuning.mutations import Mutation, parity_failed, prepare_mutation
 from proofline.compiler.tuning.neighbors import (
     generate_merged_candidates,
     generate_neighbors,
@@ -30,7 +31,6 @@ from proofline.compiler.tuning.neighbors import (
 from proofline.compiler.tuning.observations import (
     Measurement,
     Pending,
-    Snapshot,
     key_fields,
 )
 from proofline.compiler.tuning.portfolio import _portfolio
@@ -213,10 +213,18 @@ class OperatorOptSession:
             return
         with _trial_environment(self._checkpoint()) as query:
             validate_replay(self.state, query.target)
+            saved = self.state["quarantine"] if self._retired else self.state
+            opened = open_checkpoint(saved)
+            self._retired = opened is not saved
             if self._retired:
-                self.state = open_checkpoint(self.state["quarantine"])
+                self.state = opened
             else:
-                Snapshot(self.state).restore()
+                # Stage the projection: a bad late receipt must not partially
+                # rewrite earlier trials or the public measurement domain.
+                state = dict(self.state)
+                state["trials"] = [dict(t) for t in self.state["trials"]]
+                Snapshot(state, query).restore()
+                self.state = state
         self._projected = json_digest(self.state)
 
     def _commit(self, state: dict[str, Any]) -> None:
@@ -239,10 +247,12 @@ class OperatorOptSession:
 
     def worker_source(self) -> str:
         """Return the current harness, never code retired with an old ledger."""
+        self._refresh()
         self._require_active()
         return self.state["bench_harness_code"]
 
     def save(self) -> None:
+        self._refresh()
         self._require_active()
         self._commit(self.state)
 
@@ -399,7 +409,7 @@ class OperatorOptSession:
         return {
             "kind": "operator_autoopt_trial_result",
             **identity(self.state),
-            "trial": trial,
+            "trial": {k: v for k, v in trial.items() if k != "claim"},
             "promoted": receipt["promoted"],
             "noisy_skip": receipt["noisy_skip"],
             "best_candidate_id": self.state["best_candidate_id"],
@@ -429,7 +439,7 @@ class OperatorOptSession:
         self._require_active()
         state: dict[str, Any] = self._checkpoint()
         with _trial_environment(state) as query:
-            snapshot: Snapshot = Snapshot(state)
+            snapshot: Snapshot = Snapshot(state, query)
             if legacy_id is not None:
                 observations = [
                     {
@@ -437,21 +447,7 @@ class OperatorOptSession:
                         "trial_key": key_fields(snapshot.keys[legacy_id]),
                     }
                 ]
-            heldout_names: frozenset[str] = frozenset(
-                str(s["name"]).strip()
-                for s in (state.get("heldout_shapes") or [])
-                if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
-            )
-            rows = [
-                Measurement.read(
-                    row,
-                    heldout_names=heldout_names,
-                    attribution=query.identity,
-                    contract=state.get("parity_contract"),
-                    programs=snapshot.programs,
-                )
-                for row in observations
-            ]
+            rows = [snapshot.read(row) for row in observations]
             for row in rows:
                 bind_measurement_domain(state, row.execution)
             return self._commit_batch(state, snapshot, rows, query)
@@ -467,23 +463,10 @@ class OperatorOptSession:
             cid: str = row.key.candidate_id
             passed: bool = row.parity_passed
             blocked: bool
-            evidence_id: str = row.identity()
-            ci_hw: float = row.ci_half_width_us
             if cid in snapshot.recorded:
-                prior: Mapping[str, Any] = snapshot.recorded[cid]
-                blocked = bool(prior.get("ptx_blocked"))
+                prior = snapshot.recorded[cid]
+                blocked = prior["ptx_blocked"]
                 passed = prior["parity_passed"]
-                # Preserve exact retry idempotency for sessions persisted before
-                # measured_ci95_us and ref_median_us were digested into evidence_id.
-                if (
-                    row.execution is None
-                    and "ref_median_us" not in prior
-                    and (not row.ci_from_interval or "ci_half_width_us" not in prior)
-                    and prior.get("evidence_id") == row.legacy_identity()
-                ):
-                    evidence_id = row.legacy_identity()
-                    if row.ci_from_interval:
-                        ci_hw = 0.0
             elif cid in snapshot.keys:
                 if cid not in mutations:
                     evidence: dict[str, Any] = dict(row.evidence)
@@ -503,21 +486,10 @@ class OperatorOptSession:
                         **evidence,
                     )
                 blocked = mutations[cid].decision.blocked_by_ptx
-                passed = passed and not mutations[cid].parity_failed
+                passed = passed and not parity_failed(mutations[cid].decision)
             else:
                 blocked = False  # The session validates candidate and revision together.
-            batch.append(
-                tuning.Observation(
-                    row.key,
-                    row.measured_us,
-                    passed,
-                    blocked,
-                    evidence_id,
-                    sorted(row.instance_us.items()),
-                    ci_hw,
-                    float(row.max_abs_diff or 0.0),
-                )
-            )
+            batch.append(row.native(passed, blocked))
 
         decisions: list[tuning.Receipt] = snapshot.session.observe(batch)
         accepted: int = sum(not d.replayed for d in decisions)
@@ -566,51 +538,18 @@ class OperatorOptSession:
         mut: dict[str, Any],
     ) -> None:
         cid: str = row.key.candidate_id
-        cand: dict[str, Any] = state["candidates"][cid].copy()
-        cand.update(
-            status="measured",
-            measured_us=row.measured_us,
-            parity_passed=item.parity_passed,
-            noisy_skip=bool(decision.noisy_skip),
-        )
-        if row.instance_us:
-            cand["instance_us"] = dict(row.instance_us)
-        if row.heldout_us:
-            cand["heldout_us"] = dict(row.heldout_us)
-        if row.ref_median_us is not None:
-            cand["ref_median_us"] = row.ref_median_us
-        state["candidates"][cid] = cand
-        cand_feats: tuple[float, float, float, float] | None = _extract_physical_features(cand)
         is_noisy: bool = bool(decision.noisy_skip)
-        trial_entry: dict[str, Any] = {
-            **identity(state),
+        trial_entry = {
+            **trial_facts(state, row, item),
             "round": decision.round,
-            "candidate_id": cid,
-            "trial_key": key_fields(row.key),
-            "evidence_id": item.evidence_id,
-            "predicted_wall_us": float(cand["predicted_wall_us"]),
-            "measured_us": row.measured_us,
-            "parity_passed": item.parity_passed,
-            "ptx_blocked": item.ptx_blocked,
             "noisy_skip": is_noisy,
-            "max_abs_diff": row.max_abs_diff,
             "promoted": decision.promoted,
             "mutation_verdict": "NOISY_SKIP" if is_noisy else mut["verdict"],
             "applied_changes": [] if is_noisy else mut["applied_changes"],
         }
-        if row.execution is not None:
-            trial_entry["execution"] = row.execution
-        if row.instance_us:
-            trial_entry["instance_us"] = dict(row.instance_us)
-        if row.heldout_us:
-            trial_entry["heldout_us"] = dict(row.heldout_us)
-        if row.ci_half_width_us > 0.0:
-            trial_entry["ci_half_width_us"] = row.ci_half_width_us
-        if row.ref_median_us is not None:
-            trial_entry["ref_median_us"] = row.ref_median_us
-        if cand_feats is not None:
-            _attach_physical_features(trial_entry, *cand_feats)
         state["trials"].append(trial_entry)
+        cand = project_candidate(state["candidates"][cid], trial_entry)
+        state["candidates"][cid] = cand
 
         # Spawn concrete next-round mutated candidate if novel, non-noisy, and not stopping
         spawned_id: str | None = None
@@ -655,7 +594,7 @@ class OperatorOptSession:
                 m_feats: tuple[float, float, float, float] | None = _extract_physical_features(mut)
                 if m_feats is not None:
                     _attach_physical_features(spawned_cand, *m_feats)
-                elif cand_feats is not None:
+                elif (cand_feats := _extract_physical_features(cand)) is not None:
                     _attach_physical_features(spawned_cand, *cand_feats)
                 state["candidates"][spawned_id] = spawned_cand
 

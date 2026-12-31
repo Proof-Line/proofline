@@ -608,8 +608,8 @@ an explicit boolean `parity_passed`. On the CLI supply exactly one of
 time must now provide the actual check result. A reported pass is a worker
 claim, not proof that the implementation is safe to install.
 
-Sessions without a current evidence version, worker protocol or keyed
-history open with `stop_status="REISSUE_REQUIRED"`. Inspection leaves the
+Sessions without a current evidence version (v2), worker protocol or
+replayable keyed claims open with `stop_status="REISSUE_REQUIRED"`. Inspection leaves the
 file untouched. Historical times cannot set a winner, calibration or
 routes, and the old harness cannot be exported. Request a new batch to
 replan from the saved problem and issue fresh keys and a new worker.
@@ -617,8 +617,14 @@ The previous checkpoint remains under `state["quarantine"]` for audit.
 Remeasure; do not transplant an old result onto a new key. On reload the
 native ledger reconstructs promotion, stop status, calibration and routes
 from the trial sequence rather than trusting the cached winner or frontier.
-A changed implementation no longer matches its saved trial. A newer,
-unknown protocol requires a reader that understands it.
+The session retains each input claim (including submitted diagnostic reports
+and PTX) separately from its effective verdict. Public state edits are
+checked on save as well as on reload. Treat checkpoint files as
+private experiment artifacts. Replay checks the raw timings and diagnostics
+again without executing submitted code. Inconsistent trials or changed
+implementations are errors, not corrected by trusting a stored pass flag.
+This detects inconsistent records, not fabrication of an entire file.
+A newer, unknown protocol requires a reader that understands it.
 
 New sessions pin the resolved `parity_contract` in the proposal and the
 trial revision. A successful report cannot relax either tolerance. Use

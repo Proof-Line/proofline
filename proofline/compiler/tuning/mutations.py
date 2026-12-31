@@ -81,12 +81,10 @@ class Mutation:
     decision: Plan
     report: dict[str, Any]
 
-    @property
-    def parity_failed(self) -> bool:
-        return any(
-            step.action in (Action.NUMERICS, Action.LOCATE)
-            for step in self.decision.steps
-        )
+
+def parity_failed(decision: Plan) -> bool:
+    """The same correctness actions veto a new measurement and its replay."""
+    return any(step.action in (Action.NUMERICS, Action.LOCATE) for step in decision.steps)
 
 
 def _bound_row(
@@ -149,7 +147,7 @@ def _row_feedback(
     proposed["max_regs_per_thread"] = original_budget
     changes: list[str] = []
     actions: set[Action] = {step.action for step in decision.steps}
-    parity: bool = bool(actions & {Action.NUMERICS, Action.LOCATE})
+    parity: bool = parity_failed(decision)
     if parity:
         if proposed.get("fast_math_sfu") or not proposed.get("fp32_accum", True):
             proposed.update(fp32_accum=True, fast_math_sfu=False)

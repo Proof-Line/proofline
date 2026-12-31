@@ -39,6 +39,9 @@ and an explicit `parity_passed` boolean in Python or MCP. If no comparison
 was made, do not submit a passing trial.
 For `REISSUE_REQUIRED`, request a new batch, export the new harness
 and remeasure. Old results are quarantined, not calibration data.
+Keep the checkpoint private: it contains the original reports, including
+any submitted PTX. Reload rechecks these claims before rebuilding decisions.
+If a claim conflicts with the saved trial, do not edit the verdict to match.
 Review `accepted` and `status.stop_status` after observation. Request
 another batch only for `CONTINUE` with pending work. Check
 `best_candidate_id` and `winning_code_available` before export. Without

@@ -16,7 +16,7 @@ from proofline.compiler.tuning.worker_protocol import WORKER_PROTOCOL
 from proofline.config import use_config
 
 Record = dict[str, Any]
-EVIDENCE_VERSION = 1
+EVIDENCE_VERSION = 2
 
 
 def empty_results() -> Record:
@@ -97,7 +97,11 @@ def open_checkpoint(saved: Record) -> Record:
         and saved.get("session_id")
         and saved.get("parity_contract")
         and "tuning_policy" in saved
-        and all("trial_key" in t and "evidence_id" in t for t in saved["trials"])
+        and all(
+            isinstance(t, dict)
+            and {"candidate_id", "trial_key", "evidence_id", "claim"} <= t.keys()
+            for t in saved["trials"]
+        )
     ):
         return saved
 

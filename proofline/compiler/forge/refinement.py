@@ -457,13 +457,13 @@ def review_fixed(
     target: ConstraintIR,
     *,
     measured_us: float | None,
-    ptx_source: str | None,
-    ptxas_log: str | None,
-    ncu_csv: Any,
-    sass_dump: Any,
-    error_report: Mapping[str, Any] | None,
-    bench_report: Mapping[str, Any] | None,
-    schedule_hint: Mapping[str, Any] | None,
+    ptx_source: str | None = None,
+    ptxas_log: str | None = None,
+    ncu_csv: Any = None,
+    sass_dump: Any = None,
+    error_report: Mapping[str, Any] | None = None,
+    bench_report: Mapping[str, Any] | None = None,
+    schedule_hint: Mapping[str, Any] | None = None,
 ) -> tuple[refinement.Plan, dict[str, Any]]:
     """Apply the same diagnostic gates without inventing a kernel launch or edit."""
     if measured_us is not None:
