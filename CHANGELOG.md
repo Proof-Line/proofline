@@ -6,11 +6,12 @@ All notable changes to Proofline are documented here.
 
 ### Reliability and migration
 
-- Operator AutoOpt records require explicit parity. Ledger v7 checks diagnostic
+- Operator AutoOpt records require explicit parity. Ledger v8 checks diagnostic
   tolerances, output witnesses, failure counts and input writes, and rejects
-  incomplete measurement protocols. Re-export protocol 4 workers: older
-  snapshots could lose tensor or allocation flags or share mutable Enum
-  and class state. In-flight keys are replaced. Observations from v6 and earlier remain
+  incomplete measurement protocols. Re-export protocol 5 workers: older
+  snapshots could lose forward AD tangents, tensor hooks, storage attributes
+  or allocation flags, or share mutable Enum and class state. In-flight
+  keys are replaced. Observations from v7 and earlier remain
   inspectable but must be remeasured before promotion. Dispatch and calibration
   check identities, numerical evidence and timing uncertainty; see [Forge](docs/forge.md).
 - Preserve mutable module state, layout and storage observations through FX

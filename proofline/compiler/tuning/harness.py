@@ -11,7 +11,7 @@ from typing import Any
 from proofline.compiler.forge.policy import harness_parameters
 from proofline.config import effective_settings
 
-WORKER_PROTOCOL = 4
+WORKER_PROTOCOL = 5
 
 
 def emit_operator_bench_harness(
