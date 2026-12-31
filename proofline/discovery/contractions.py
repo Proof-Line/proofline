@@ -499,7 +499,6 @@ def solve_einsum_and_hbl_io(
                 len(lhs_ops),
                 hw_opt["steps"],
                 hbl["forge_tile_hint"],
-                speedup=report["speedup_vs_lr_x"],
                 policy=ALGEBRA["hbl"],
             )
         )

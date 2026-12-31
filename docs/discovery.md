@@ -347,6 +347,22 @@ producer becomes an input boundary rather than a guessed algebraic rewrite.
 Live FX discovery and recurrence tracing keep their model factories;
 all discovery actions accept a saved physical target.
 
+A generated einsum module has two boundaries:
+
+- `run_optimal_einsum(*operands)` implements the complete selected tree in
+  PyTorch. The inputs are the prepared operands of the equation.
+- `launch_hbl_dominant_contraction(...)` takes **only** the operands of the
+  reported `dominant_contraction`. A two-dimensional launch is appropriate
+  for `mk,kn->mn`, but not for `mk,kn->nm`, which also transposes the output.
+  The launcher uses the actual PyTorch equation when the matrix path is
+  unavailable. The latter path targets contiguous FP16/BF16 CUDA matrices
+  in inference mode.
+
+`matrix_kernel_scope` says whether the matrix body covers the
+`full_contraction`, just a `dominant_step`, or is a `template_only` hint.
+Tile sizes are rounded suggestions, not a guarantee of resource feasibility.
+A successful AST parse checks syntax, not numerical equivalence.
+
 In Python, call `Engine(machine).discover(subject, action="einsum", region=1)`
 or `discover_ir(subject, machine, ...)`. The MCP tool `proofline_discover`
 takes `ir` and `constraints` as inline objects; supply `entry`, `inputs`,
