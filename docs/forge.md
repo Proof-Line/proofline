@@ -635,6 +635,13 @@ the paired speedup and delta intervals estimate different quantities.
 Unchecked, contradictory, unbound or mismatched measurements cannot promote.
 CPU worker timings cannot be submitted as measurements of a GPU target.
 
+An `error_report` from `locate_operator_error` is a diagnostic, not a
+timing. Its dtype must match the proposal when supplied. For a passing
+numerical report, set `rtol` and `atol` at or below the session limits.
+A tighter outer worker claim cannot override a looser diagnostic. The
+comparison and FP32 promotion must agree on tolerances; the ledger keeps
+that pair for replay. Failed reports can still guide repairs.
+
 For a bounded family study, include `max_workspace_bytes` in the operator
 specification. The allowance follows the session through discovery,
 feedback, merges and retries. A child trial can tighten that allowance.
@@ -656,11 +663,13 @@ if observations:
 ```
 
 The ledger distinguishes `worker_assertion`, `worker_checks` and `paired_report`.
-Resuming an older session with implicit parity archives its prior observations
+Before ledger version 3 a trial could carry only a digest of an attached
+diagnostic. The digest cannot establish which tolerances were used.
+Resuming a version 2 or older session archives its prior observations
 as `unverified_trials` and requeues the candidates. The old winner, calibration
 and dispatch decisions are not carried forward. Re-export the worker and
 remeasure. Loading a current ledger replays the native decisions; proposal
-and export also check for changes to measured code or evidence. Fingerprints
+and export also check for changes to measured code, the pinned worker or evidence. Fingerprints
 detect drift, not deliberate forgery. Use trusted workers and state files.
 
 Use one coordinator per state file and fan out its batch to workers.

@@ -331,6 +331,100 @@ def test_diagnostic_checks_cannot_be_hidden_by_a_positive_header(tmp_path: Path,
         restored.export_winner(tmp_path / "blocked.py")
 
 
+def test_error_report_cannot_relax_pinned_tolerances(tmp_path: Path) -> None:
+    import torch
+
+    from proofline import locate_operator_error
+    from proofline.compiler.tuning.session import _ledger_id
+
+    class Shift(torch.nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    def diagnostic(candidate, atol):
+        return locate_operator_error(
+            torch.nn.Identity(), candidate, torch.zeros(4), dtype="bf16",
+            backend="cpu", rtol=0.0, atol=atol,
+        )
+
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    row = {"trial_key": key, "measured_us": 1.0, "parity_passed": True}
+    loose = diagnostic(Shift(), 2.0)
+    assert loose["passed"] and not diagnostic(Shift(), 0.01)["passed"]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="atol"):
+        session.record_trial(key["candidate_id"], 1.0, parity_passed=True, error_report=loose)
+    with pytest.raises(ValueError, match="atol"):
+        dispatch("proofline_autoopt", {
+            "action": "observe", "state_path": str(path), "observations": [{**row, "error_report": loose}],
+        })
+    data = tmp_path / "loose.json"
+    data.write_text(json.dumps([{**row, "error_report": loose}]))
+    with pytest.raises(ValueError, match="atol"):
+        _cmd_autoopt(["observe", "--state", str(path), "--observations", str(data), "--json"])
+
+    good = diagnostic(torch.nn.Identity(), 0.001)
+    for invalid in (
+        {**good, "dtype": "fp32"},
+        {**good, "tolerances": None},
+        {**good, "tolerances": {"atol": 0}},
+        {k: v for k, v in good.items() if k != "tolerances"},
+        {**good, "summary": {**good["summary"], "fp32_promotion_tolerances": loose["tolerances"]}},
+        {**good, "worst_output_witness": loose["worst_output_witness"]},
+        {**loose, "tolerances": good["tolerances"],
+         "summary": {**loose["summary"], "fp32_promotion_tolerances": good["tolerances"]}},
+        {"passed": True, "rtol": 0.0, "atol": 0.0, "max_abs_diff": 1.0},
+    ):
+        with pytest.raises(ValueError):
+            session.observe([{**row, "error_report": invalid}])
+    assert path.read_bytes() == before and not session.state["calibration"]["ratios"]
+    assert session.export_dispatch_table()["fallback"] is None
+    valid = {**row, "error_report": good}
+    assert session.observe([valid])["receipts"][0]["promoted"]
+    restored = OperatorOptSession.load(path)
+    assert not restored.observe([valid])["accepted"]
+    current = restored.state["bench_harness_code"]
+    assert "atol=0.01" in current
+    restored.state["bench_harness_code"] = current.replace("atol=0.01", "atol=2.0")
+    with pytest.raises(ValueError, match="ledger"):
+        restored.export_dispatch_table()
+    restored.state["bench_harness_code"] = current
+    trial = restored.state["trials"][0]
+    assert trial["diagnostic_tolerances"] == good["tolerances"]
+    trial["diagnostic_tolerances"]["atol"] = 2.0
+    restored.state["ledger_id"] = _ledger_id(restored.state)
+    path.write_text(json.dumps(restored.state))
+    with pytest.raises(ValueError, match="atol"):
+        OperatorOptSession.load(path)
+    with pytest.raises(ValueError, match="atol"):
+        restored.export_winner(tmp_path / "blocked.py")
+
+
+def test_previous_ledger_without_diagnostic_provenance_is_quarantined(tmp_path: Path) -> None:
+    path = tmp_path / "session.json"
+    session = _create(path)
+    key = session.next_batch(1)[0]["trial_key"]
+    observation = {"trial_key": key, "measured_us": 1.0, "parity_passed": True}
+    assert session.observe([observation])["receipts"][0]["promoted"]
+    state = json.loads(path.read_text())
+    state["evidence_version"] = 2  # v2 kept only a digest of optional diagnostic attachments
+    path.write_text(json.dumps(state))
+    legacy = OperatorOptSession.load(path)
+    assert legacy.state["unverified_trials"] == state["trials"]
+    assert not legacy.state["trials"] and legacy.status()["best_candidate_id"] is None
+    assert not legacy.state["calibration"]["ratios"]
+    assert legacy.export_dispatch_table()["fallback"] is None
+    with pytest.raises(ValueError, match="No parity-verified"):
+        legacy.export_winner(tmp_path / "blocked.py")
+    proposal = legacy.next_batch(1)[0]
+    assert proposal["trial_key"]["session_id"] != key["session_id"]
+    with pytest.raises(ValueError, match="another tuning session"):
+        legacy.observe([observation])
+    assert legacy.observe([{**observation, "trial_key": proposal["trial_key"]}])["receipts"][0]["promoted"]
+
+
 def _worker_row(session: OperatorOptSession) -> dict[str, Any]:
     trial = session.next_batch(1)[0]
     return {

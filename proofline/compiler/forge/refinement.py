@@ -56,19 +56,23 @@ def benchmark_blocked(report: Mapping[str, Any]) -> bool:
             or check.get("status", "PASSED") != "PASSED")
 
 
-def _failed_witness(witness: object) -> bool:
-    if not isinstance(witness, Mapping) or witness.get("passed") is not True or benchmark_blocked(witness):
-        return True
-    violation = _reading(witness.get("max_norm_violation", 0))
-    return violation is None or not 0 <= violation <= 1
+def diagnostic_witnesses(report: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
+    """Collect output comparisons, not intermediate layers whose errors can cancel."""
+    summary = _evidence_section(report, "summary")
+    rows = [summary[k] for k in ("vs_fp32_ref", "vs_same_dtype") if k in summary]
+    for prefix in ("", "same_dtype_"):
+        worst = report.get(prefix + "worst_output_witness")
+        leaves = report.get(prefix + "output_leaf_witnesses", ())
+        if not isinstance(leaves, (list, tuple)):
+            return None
+        if worst is not None:
+            rows.append(worst)
+        rows.extend(leaves)
+    return rows if all(isinstance(row, Mapping) for row in rows) else None
 
 
 def diagnostic_failure(report: Mapping[str, Any]) -> str | None:
-    """Resolve legacy labels and the actual comparisons from locate_operator_error.
-
-    A successful header is not a substitute for a failed replay or leaf.
-    Intermediate layer differences, unlike output comparisons, can cancel.
-    """
+    """Resolve legacy labels and the actual comparisons from locate_operator_error."""
     summary = report.get("summary", {})
     if not isinstance(summary, Mapping):
         return "UNKNOWN"
@@ -90,16 +94,16 @@ def diagnostic_failure(report: Mapping[str, Any]) -> str | None:
         or any(summary.get(k, False) is not False for k in (
             "candidate_stateful_across_calls", "baseline_stateful_across_calls", "shared_nonfinite_detected",
         ))
-        or any(_failed_witness(summary[k]) for k in ("vs_fp32_ref", "vs_same_dtype") if k in summary)
     ):
         return "UNKNOWN"
-    for prefix in ("", "same_dtype_"):
-        worst = report.get(prefix + "worst_output_witness")
-        leaves = report.get(prefix + "output_leaf_witnesses", ())
+    witnesses = diagnostic_witnesses(report)
+    if witnesses is None:
+        return "UNKNOWN"
+    for witness in witnesses:
+        violation = _reading(witness.get("max_norm_violation", 0))
         if (
-            (worst is not None and _failed_witness(worst))
-            or not isinstance(leaves, (list, tuple))
-            or any(_failed_witness(leaf) for leaf in leaves)
+            witness.get("passed") is not True or benchmark_blocked(witness)
+            or violation is None or not 0 <= violation <= 1
         ):
             return "UNKNOWN"
     return None

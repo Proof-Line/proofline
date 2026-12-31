@@ -103,6 +103,9 @@ def _trial_environment(state: Mapping[str, Any]) -> Iterator[TuningQuery]:
             yield TuningQuery.project(state["spec"], target, state["dtype"], attribution=identity(state))
 
 
+_EVIDENCE_VERSION = 3
+
+
 def _empty_progress() -> dict[str, Any]:
     return {
         "round": 0,
@@ -146,7 +149,8 @@ def _ledger_id(state: Mapping[str, Any]) -> str:
     # Pending proposals can be extended without rewriting measurement history.
     return _digest((
         {k: state.get(k) for k in (
-            "session_id", "spec", "trial_spec", "dtype", "gpu", "gpu_dict", "constraint_ir",
+            "evidence_version", "bench_harness_code", "session_id", "spec", "trial_spec",
+            "dtype", "gpu", "gpu_dict", "constraint_ir",
             "tuning_policy", "max_rel_noise", "model_floor_us", "target_efficiency",
             "max_rounds", "patience", "eval_shapes", "heldout_shapes", *_empty_progress(),
         )},
@@ -156,7 +160,7 @@ def _ledger_id(state: Mapping[str, Any]) -> str:
 
 
 def _check_ledger(state: Mapping[str, Any]) -> None:
-    if state.get("evidence_version") != 2:
+    if state.get("evidence_version") != _EVIDENCE_VERSION:
         raise ValueError("Unsupported AutoOpt evidence version")
     if not state["trials"]:
         if any(state.get(k) != v for k, v in _empty_progress().items()) or "ledger_id" in state:
@@ -179,7 +183,7 @@ def _upgrade_legacy(state: dict[str, Any]) -> None:
         # Do not replay a response from the pre-quarantine campaign.
         state.pop("session_id", None)
     state.pop("ledger_id", None)
-    state.update(_empty_progress(), evidence_version=2)
+    state.update(_empty_progress(), evidence_version=_EVIDENCE_VERSION)
     state["bench_harness_code"] = upgrade_harness(state, identity(state))
 
 
@@ -246,7 +250,7 @@ class OperatorOptSession:
             "target_efficiency": float(target_efficiency),
             "max_rounds": _strict_int(max_rounds, "max_rounds", min_val=1, max_val=200),
             "patience": _strict_int(patience, "patience", min_val=1, max_val=50),
-            "evidence_version": 2,
+            "evidence_version": _EVIDENCE_VERSION,
             **_empty_progress(),
             "accuracy_pareto_summary": plan["accuracy_pareto_summary"],
             "candidates": {
@@ -290,7 +294,9 @@ class OperatorOptSession:
         if "semantic_ir" in data or "semantic_revision" in data:
             with _trial_environment(data) as query:
                 validate_replay(data, query.target)
-        if "evidence_version" not in data:
+        # v2 hashed diagnostics without retaining their presence or
+        # tolerances. No old winner can be cleared by replaying that hash.
+        if "evidence_version" not in data or data["evidence_version"] == 2:
             _upgrade_legacy(data)
         _check_ledger(data)
         if data["trials"]:

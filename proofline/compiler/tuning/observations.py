@@ -114,20 +114,69 @@ def _check_errors(row: Mapping[str, Any], rtol: float, atol: float) -> None:
                 raise ValueError("max_norm_violation conflicts with max_rel_diff")
 
 
+def _diagnostic_tolerances(report: Mapping[str, Any], dtype: str) -> dict[str, float] | None:
+    """Bind a successful error localization independently of worker tolerances."""
+    from proofline.compiler.forge.refinement import diagnostic_witnesses
+    from proofline.hardware.formats import _dtype_key
+
+    if "dtype" in report and _dtype_key(report["dtype"]) != _dtype_key(dtype):
+        raise ValueError("error_report dtype conflicts with the pinned operator")
+    summary = report.get("summary", {})
+    witnesses = diagnostic_witnesses(report)
+    if witnesses is None:
+        raise ValueError("Malformed error_report output witnesses")
+    if "fp32_promotion_max_abs_diff" in summary:
+        witnesses.append({"max_abs_diff": summary["fp32_promotion_max_abs_diff"]})
+    if witnesses and "tolerances" not in report:
+        raise ValueError("Missing error_report tolerances")
+    sources = [report, summary, *witnesses]
+    fields = ("rtol", "atol")
+    declared = [source["tolerances"] for source in sources if "tolerances" in source]
+    if "fp32_promotion_tolerances" in summary:
+        declared.append(summary["fp32_promotion_tolerances"])
+    declared.extend(source for source in sources if any(k in source for k in fields))
+    if not declared:
+        if any("max_abs_diff" in s or "max_norm_violation" in s for s in sources):
+            raise ValueError("Missing error_report tolerances")
+        return None  # legacy pass label, not a numerical witness
+    tolerances = None
+    for item in declared:
+        if not isinstance(item, Mapping) or not all(k in item for k in fields):
+            raise ValueError("Malformed error_report tolerances")
+        pair = {k: strict_float(item.get(k), k, min_val=0.0) for k in fields}
+        if tolerances is not None and pair != tolerances:
+            raise ValueError("Conflicting error_report tolerances")
+        tolerances = pair
+    assert tolerances is not None
+    # Unlike the worker, locate-error can report a null relative error at
+    # zero. Only the absolute and normalized metrics share its convention.
+    for source in sources:
+        _check_errors(
+            {k: source[k] for k in ("max_abs_diff", "max_norm_violation") if k in source},
+            **tolerances,
+        )
+    return tolerances
+
+
 def check_parity_evidence(state: Mapping[str, Any], rows: Iterable[Mapping[str, Any]]) -> None:
     """Apply the same session limits before observation and on ledger replay."""
     limits = None
     metrics = ("rtol", "atol", "max_rel_diff", "max_norm_violation", "parity", "worker_protocol")
     for row in rows:
+        diagnostic = row.get("diagnostic_tolerances")
+        if "diagnostic_tolerances" in row and (
+            not isinstance(diagnostic, Mapping) or diagnostic.keys() != {"rtol", "atol"}
+        ):
+            raise ValueError("Malformed error_report tolerances in measurement ledger")
         paired = row.get("paired_tolerances")
         if row["parity_passed"] and row.get("evidence_kind") == "paired_report":
             if not isinstance(paired, Mapping) or paired.keys() != {"rtol", "atol"}:
                 raise ValueError("Missing paired report tolerances; remeasure in a new session")
-        if not paired and row.get("max_abs_diff") is None and not any(k in row for k in metrics):
+        if not paired and not diagnostic and row.get("max_abs_diff") is None and not any(k in row for k in metrics):
             continue
         if limits is None:
             limits = worker_defaults(state)
-        for source in (row, row.get("parity"), paired):
+        for source in (row, row.get("parity"), paired, diagnostic):
             if not isinstance(source, Mapping):
                 continue
             tolerances = {}
@@ -145,7 +194,10 @@ def _worker_evidence(
     row: Mapping[str, Any], query: TuningQuery, key: tuning.TrialKey, measured: float, passed: bool,
 ) -> dict[str, Any]:
     """Validate supplied evidence independently of the worker's pass assertion."""
-    from proofline.compiler.forge.refinement import benchmark_blocked
+    from proofline.compiler.forge.refinement import (
+        benchmark_blocked,
+        diagnostic_failure,
+    )
     from proofline.hardware.formats import _dtype_key
 
     details = {k: row[k] for k in _WORKER_FIELDS if k in row}
@@ -192,6 +244,12 @@ def _worker_evidence(
                 or not row.get("measurement_dtype")
                 or _dtype_key(row["measurement_dtype"]) != _dtype_key(query.dtype)):
             raise ValueError("Worker measurement device or dtype conflicts with the pinned operator")
+
+    diagnostic = row.get("error_report")
+    if passed and isinstance(diagnostic, Mapping) and diagnostic_failure(diagnostic) is None:
+        pinned = _diagnostic_tolerances(diagnostic, query.dtype)
+        if pinned is not None:
+            details["diagnostic_tolerances"] = pinned
 
     report = row.get("bench_report")
     if passed and isinstance(report, Mapping):
