@@ -15,6 +15,7 @@ from proofline.graph.trace import (
     require_complete_dag,
 )
 
+from .execution import RegionExecution, StorageLifetime, plan_execution
 from .ir import Instruction
 
 if TYPE_CHECKING:
@@ -25,9 +26,12 @@ __all__ = [
     "Instruction",
     "Operation",
     "Region",
+    "RegionExecution",
+    "StorageLifetime",
     "capture_dag",
     "capture_fx",
     "capture_nodes",
+    "plan_execution",
 ]
 
 

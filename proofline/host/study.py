@@ -21,6 +21,7 @@ from proofline.optimization.problem import (
 
 if TYPE_CHECKING:
     from proofline.sdk import Engine
+    from proofline.semantics import RegionExecution
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +127,20 @@ class OptimizationStudy:
             if result.get(key) != value:
                 raise ValueError(f"Study handoff changed {key}")
         return {**result, "problem_revision": self.problem.revision}
+
+    def execution(
+        self,
+        axes: WorkloadAxes | None = None,
+        *,
+        waves: Sequence[Sequence[int]] | None = None,
+    ) -> RegionExecution:
+        """Inspect or check the enclosing graph, not just the selected kernel."""
+        from proofline.semantics import capture_dag, plan_execution
+
+        case = self.case(axes)
+        with use_config(self.engine.config):
+            graph = self.program.dag(case.dtype, **case.axes.options())
+        return plan_execution(capture_dag(graph), waves)
 
     def discover(
         self, axes: WorkloadAxes | None = None, *, action: str = "egraph"

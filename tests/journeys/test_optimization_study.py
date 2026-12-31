@@ -48,6 +48,18 @@ def test_one_precision_and_one_workspace_limit_across_handoffs(model) -> None:
     assert 0 < plan["n_surviving"] <= 2
 
 
+def test_study_checks_the_enclosing_graph_including_the_epilogue(model) -> None:
+    study = pl.Engine("h100").study(
+        model, region="matmul", domain=[pl.WorkloadAxes(prompt_len=256)]
+    )
+    execution = study.execution()
+    assert execution.waves == ((0,), (1,))
+    assert execution.region.at(0).shape == [256, 64]
+    assert execution.region.at(1).name == "relu"
+    with pytest.raises(ValueError, match="must follow"):
+        study.execution(waves=[[0, 1]])
+
+
 def test_domain_and_machine_identity_do_not_depend_on_case_order(model) -> None:
     small, large = pl.WorkloadAxes(prompt_len=3), pl.WorkloadAxes(prompt_len=64)
     engine = pl.Engine("h100", "bf16")

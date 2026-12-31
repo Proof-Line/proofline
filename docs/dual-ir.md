@@ -131,6 +131,31 @@ shortlist. Returning a plan does not certify a tolerance, latency target
 or global optimum, run a benchmark, or install a replacement. The full
 [design and migration](optimization-engine.md) separates those decisions.
 
+### Can two operations run at the same time?
+
+```python
+plan = study.execution(prefill)
+print(plan.waves)      # ((0,), (1,)): matmul, then relu
+print(plan.lifetimes)  # the product lives through wave 1
+study.execution(prefill, waves=[[0], [1]])  # check a proposed order
+```
+
+Here the graph around the selected site matters. A wave is a set of
+operations allowed to overlap; a synchronization separates successive
+waves. Putting the producer and consumer in the same wave fails. This
+does not rule out a **fused** implementation with its own internal order.
+The graph says nothing about whether the hardware is able to overlap
+all of the independent work.
+
+`proofline.semantics.plan_execution(region)` also accepts a captured FX
+region. On an observed program use `CapturedProgram.execution()` and check
+`plan.region.assumptions` before reusing the result. Only live values and
+effects participate. Lifetimes use inclusive wave indices; the exit is at
+`len(plan.waves)`. Views with the same storage share an interval. A write,
+host call, random draw or opaque operation fences preceding work even if its
+result is discarded. These are logical lifetimes of **recorded** values,
+not device allocations or a proof that the capture is complete.
+
 ## Keep existing calls, reuse the observation
 
 The original Python calls, CLI selectors and MCP requests are frontends to

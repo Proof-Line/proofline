@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     from proofline.host.ir import BoundTarget, SemanticInput
     from proofline.host.serving import ServingPlan
     from proofline.host.study import OptimizationStudy
+    from proofline.semantics import RegionExecution
     from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
     from proofline.serving.models import LLMConfig
 
@@ -1049,6 +1050,14 @@ class CapturedProgram:
 
         region: Region = capture_dag(self._projected)
         return region
+
+    def execution(
+        self, *, waves: Sequence[Sequence[int]] | None = None
+    ) -> RegionExecution:
+        """Inspect parallelism and lifetimes on the captured path."""
+        from proofline.semantics import plan_execution
+
+        return plan_execution(self.region, waves)
 
     @cached_property
     def bounds(self) -> CompiledDAG:
