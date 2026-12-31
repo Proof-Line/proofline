@@ -683,6 +683,11 @@ from proofline.host.serving import ServingPlan as ServingPlan
 from proofline.host.study import OptimizationStudy as OptimizationStudy
 from proofline.host.study import SiteCase as SiteCase
 from proofline.host.workload import WorkloadAxes as WorkloadAxes
+from proofline.optimization.candidate import FrozenFacts as FrozenFacts
+from proofline.optimization.candidate import (
+    OptimizationCandidate as OptimizationCandidate,
+)
+from proofline.optimization.candidate import ScopedEvidence as ScopedEvidence
 from proofline.optimization.problem import ObservationContract as ObservationContract
 from proofline.optimization.problem import OptimizationLimits as OptimizationLimits
 from proofline.optimization.problem import OptimizationProblem as OptimizationProblem

@@ -131,6 +131,36 @@ shortlist. Returning a plan does not certify a tolerance, latency target
 or global optimum, run a benchmark, or install a replacement. The full
 [design and migration](optimization-engine.md) separates those decisions.
 
+### What survives a change of implementation?
+
+```python
+choices = study.propose(prefill)
+for choice in choices:
+    price = next(e for e in choice.evidence if e.claim == "cost")
+    print(choice.origin, choice.entry_point, price.kind,
+          price.details.to_dict()["latency_us"], choice.open_questions)
+```
+
+`propose` adapts the ranked portfolio, not a second scheduling decision.
+The original source and entry travel together. For the projection these
+offers cover the standalone matrix operation, **not** its downstream
+ReLU. Compare `comparison_revision` before comparing costs. A baseline
+without a bound entry has no `implementation_revision`.
+
+A candidate has three subjects. An algebraic claim concerns its algorithm.
+A model predicts cost for a schedule on one machine. A source audit, build
+or run concerns the implementation. `choice.variant(source=new_source)`
+retains the parent ID and the unchanged schedule's estimate, not checks of
+the old code. Editing the schedule also drops the old prediction. Updating
+evidence alone does not rename a candidate.
+
+A record can be inspected without treating it as deployment authority.
+For example, `record` can preserve an external report with its own context.
+A toolchain, sample set or measurement window must be identified when
+recording a build, sample or measurement. `evidence.matches(choice,
+context_revision=...)` checks identity, not the truth of the report.
+See [invalidation examples](../tests/journeys/test_candidate_evidence.py).
+
 ### Can two operations run at the same time?
 
 ```python

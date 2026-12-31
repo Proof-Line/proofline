@@ -20,6 +20,7 @@ from proofline.optimization.problem import (
 )
 
 if TYPE_CHECKING:
+    from proofline.optimization.candidate import OptimizationCandidate
     from proofline.sdk import Engine
     from proofline.semantics import RegionExecution
 
@@ -169,6 +170,14 @@ class OptimizationStudy:
             max_workspace_bytes=self.problem.limits.max_workspace_bytes,
         )
         return self._report(case, result)
+
+    def propose(
+        self, axes: WorkloadAxes | None = None
+    ) -> tuple[OptimizationCandidate, ...]:
+        """Return the ranked standalone implementations with scoped evidence."""
+        from proofline.host.proposals import kernel_offers
+
+        return kernel_offers(self.problem, self.autoopt(axes))
 
     def autoopt(self, axes: WorkloadAxes | None = None) -> dict[str, Any]:
         """Respect both the study budget and the local portfolio limit."""
