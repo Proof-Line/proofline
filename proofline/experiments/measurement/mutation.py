@@ -9,6 +9,7 @@ from typing import Any
 import torch
 import torch.nn as nn
 
+from proofline._tensor_snapshot import _snapshot_issue
 from proofline.experiments.measurement.comparison import (
     _other_attrs_equal,
     _tensors_bit_identical,
@@ -96,6 +97,8 @@ def _tensor_snapshot_mutated(
     """Compare a single live tensor against its own snapshot WITHOUT graph-global alias_id ordering (verifies full storage capacity/SHA-256 + custom Python attrs)."""
     if not torch.is_tensor(after_t):
         return True
+    if issue := _snapshot_issue(after_t):
+        raise ValueError(f"Cannot compare mutated input with {issue}")
     oid = id(after_t)
     if check_real_identity and oid != b_snap_t["real_obj_id"]:
         return True
@@ -248,6 +251,8 @@ def _input_mutated(
     if kind == "tensor":
         if not torch.is_tensor(after_obj):
             return _ret_memo(True)
+        if issue := _snapshot_issue(after_obj):
+            raise ValueError(f"Cannot compare mutated input with {issue}")
         st_k = _storage_identity_key(after_obj) or ("fallback", oid, str(after_obj.device))
         if st_k not in seen_st:
             seen_st[st_k] = len(seen_st)

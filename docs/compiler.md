@@ -220,7 +220,9 @@ possible input, future state, Python branch or external side effect.
 As with shape propagation, only run trusted models.
 
 Keep custom Python
-attributes on the module, not the tensor. Tensor snapshots allow standard
+attributes on the module, not the tensor or its underlying storage. A
+byte-for-byte copy does not preserve attributes on a storage object.
+Tensor snapshots allow standard
 `nn.Buffer` registration flags but refuse arbitrary attached state.
 Keep Enum members and Enum classes out of the copied state, including
 class defaults. Deep copying a member returns the same singleton, so even

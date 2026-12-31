@@ -26,6 +26,8 @@ overrides are also unsupported in inputs and model state. The paired
 output comparison records any explicit gradient dtype override separately
 from the accumulated gradient. Use plain primals and hook-free state.
 An empty hook registry need not be removed from a loaded checkpoint.
+Do not attach Python attributes to storage objects: they are not part
+of the allocation's bytes and can disappear on both sides of a comparison.
 Initial validation also rejects reliance on a tensor's absolute version
 counter or autograd history, which the private copies do not reproduce.
 This read check does not instrument timed calls. The paired copier can

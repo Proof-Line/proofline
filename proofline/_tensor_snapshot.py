@@ -242,6 +242,13 @@ def _snapshot_issue(t: torch.Tensor, *, capture_grad_dtype: bool = False) -> str
     for cur in _view_chain(t):
         if torch.is_inference(cur):
             return "an inference tensor"
+        # A plain Tensor and a byte-identical copy can still differ on
+        # attributes of the storage shared by every one of its views.
+        storage = _storage_key(cur)
+        if isinstance(storage, torch.UntypedStorage):
+            attrs = _static_instance_dict(storage)
+            if attrs is not None and dict.__len__(attrs):
+                return "custom storage attributes"
         # Inference mode can hide even an existing tangent from unpack_dual.
         # Probe the original, including its view base, before detach or cast.
         with torch.inference_mode(False), torch.no_grad():

@@ -937,6 +937,39 @@ def test_live_capture_refuses_inference_tensors_before_copy(place: str, entry: s
 
 
 @_LIVE_ENTRIES
+@pytest.mark.parametrize("place", ["input", "parameter", "nested", "buffer"])
+def test_storage_payload_precedes_capture(place: str, entry: str, verify: bool) -> None:
+    calls = []
+
+    class Conditional(nn.Module):
+        def forward(self, x):
+            calls.append(1)
+            t = x if place == "input" else self.cache[0] if place == "nested" else self.cell
+            hit = torch.is_tensor(t) and getattr(t.untyped_storage(), "marker", None) is not None
+            return x + 1 if hit else x + 2
+
+    model = Conditional()
+    base = torch.zeros(4)
+    t = base[1:3]
+    if place == "parameter":
+        model.cell = nn.Parameter(t)
+    elif place == "nested":
+        model.cache = [t]
+    elif place == "buffer":
+        model.register_buffer("cell", t)
+    s = base.untyped_storage()
+    payload = []
+    s.marker = payload
+    x = t if place == "input" else torch.zeros_like(t)
+    assert model(x).eq(1).all()
+    calls.clear()
+    with pytest.raises(fx.proxy.TraceError, match="storage attributes"):
+        _capture_entry(model, x, entry, verify)
+    assert not calls and not base.any() and not x.any() and not base._version
+    assert t.untyped_storage() is s and s.marker is payload and not payload
+
+
+@_LIVE_ENTRIES
 @pytest.mark.parametrize("state", ["input", "buffer", "nested"])
 @pytest.mark.parametrize("kind", ["dual", "hook", "post_hook"])
 def test_autograd_payload_precedes_live_capture(kind: str, state: str, entry: str, verify: bool) -> None:

@@ -739,7 +739,7 @@ class _CallableClone:
             raise ValueError(
                 f"Cannot safely isolate tensor of type {_safe_type_name(t)!r}: "
                 "inference tensor, unsupported autograd state (forward AD, hooks, grad_dtype or non-None .grad), "
-                "custom tensor subclass or custom tensor attributes/slots"
+                "custom tensor subclass, storage attributes or custom tensor attributes/slots"
             )
         self.keepalive.append(t)
         was_req = bool(t.requires_grad)

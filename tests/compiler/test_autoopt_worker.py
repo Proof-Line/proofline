@@ -573,6 +573,43 @@ def test_worker_refuses_inference_tensors(bench, place, reference):
     assert bench(torch.sin, torch.sin, (plain,))["parity_passed"]
 
 
+@pytest.mark.parametrize("where", ["input", "buffer", "cases", "factory", "result", "write", "checkpoint"])
+@pytest.mark.parametrize("reference", [True, False])
+def test_worker_refuses_storage_payload(bench, where, reference):
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            if where == "write":
+                x.untyped_storage().marker = 1
+            if where == "result":
+                result = x.clone()
+                result.untyped_storage().marker = 1
+                return result
+            value = self.cell if where == "buffer" else x
+            hit = getattr(value.untyped_storage(), attr, None) is not None
+            return x + int(hit and where != "write")
+
+    attr = "_checkpoint_offset" if where == "checkpoint" else "marker"
+    model = Conditional()
+    x = torch.zeros(4)
+    s = x.untyped_storage()
+    payload = 123 if where == "checkpoint" else []
+    if where not in ("result", "write"):
+        setattr(s, attr, payload)
+    if where == "buffer":
+        model.register_buffer("cell", x[1:3])
+    plain = torch.zeros(2)
+    args = (x[1:3] if where in ("input", "checkpoint", "write", "result") else plain,)
+    options = {"cases": [(x[1:3],)]} if where == "cases" else {}
+    if where == "factory":
+        options = {"input_factory": lambda seed: (x[1:3],)}
+    pair = (model, torch.clone)
+    row = bench(*(pair if reference else pair[::-1]), args, **options)
+    assert not row["parity_passed"] and not row["speedup_valid"] and "storage attributes" in row["failure"]
+    assert row["measured_us"] is None and row["parity_checks"] == {"cases": 2, "factory": 1}.get(where, 0)
+    assert not x._version and not x.any() and not plain.any() and x.untyped_storage() is s
+    assert getattr(s, attr, None) is (None if where in ("result", "write") else payload)
+
+
 @pytest.mark.parametrize("kind", ["dual", "hook", "post_hook"])
 @pytest.mark.parametrize("place", ["input", "state", "factory", "cases", "result"])
 @pytest.mark.parametrize("reference", [True, False])

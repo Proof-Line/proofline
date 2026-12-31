@@ -57,6 +57,41 @@ def test_paired_allocation_observations_cannot_flip_on_both_sides(
     assert t.is_shared() == shared and not t.any() and not x.any() and not t._version
 
 
+@pytest.mark.parametrize("diagnostic", [True, False])
+@pytest.mark.parametrize("where", ["input", "buffer", "write"])
+def test_paired_storage_payload_cannot_disappear(diagnostic: bool, where: str) -> None:
+    from proofline.experiments.error_locator import locate_operator_error
+
+    class Conditional(torch.nn.Module):
+        def forward(self, x):
+            value = x if self.cell is None else self.cell
+            return x + int("marker" in value.untyped_storage().__dict__)
+
+    def write_marker(x):
+        x.untyped_storage().marker = 1
+        return x.clone()
+
+    ref = Conditional()
+    t = torch.zeros(2)
+    s = t.untyped_storage()
+    if where != "write":
+        s.marker = 1
+    ref.register_buffer("cell", t if where == "buffer" else None)
+    x = torch.zeros_like(t) if where == "buffer" else t
+    op = write_marker if where == "write" else ref
+    if diagnostic:
+        with pytest.raises(ValueError, match="storage attributes|untyped_storage|Cannot safely isolate"):
+            locate_operator_error(op, torch.nn.Identity(), x, backend="cpu", dtype="fp32")
+    elif where == "buffer":
+        result = benchmark_pair(ref, torch.nn.Identity(), x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+        assert not result["ok"] and not result["gate_passed"] and result["evidence_tier"] == "UNAVAILABLE"
+    else:
+        with pytest.raises(ValueError, match="storage attributes"):
+            benchmark_pair(op, torch.nn.Identity(), x, backend="cpu", dtype="fp32", warmup=1, iters=3)
+    assert not x.any() and not t._version and t.untyped_storage() is s
+    assert getattr(s, "marker", None) == (None if where == "write" else 1)
+
+
 def test_paired_autograd_payload_survives_output_freeze() -> None:
     from proofline.experiments.bench import _compare_output_trees, _freeze_to_cpu
 

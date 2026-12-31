@@ -592,7 +592,8 @@ Use ordinary tensors, not inference tensors, for all input cases, module
 state and results. A frozen copy could change `torch.is_inference` and
 cannot validate the original mutation semantics.
 Keep Python configuration on the module. Custom attributes attached
-directly to tensors can disappear on copy, and are not supported.
+to tensors or their underlying storage can disappear on copy and are
+not supported. This includes writing such attributes during a trial.
 The check covers a method receiver
 (such as a saved `list.pop` or `tensor.copy_`) or a partial application.
 Plain Python functions supplied directly as operators are trusted code;
