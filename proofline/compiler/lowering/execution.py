@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import os
 import platform
+import sys
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any
 
 from proofline._revision import revision
@@ -12,7 +14,8 @@ from proofline._utils import sanitize_json
 from proofline.host.models import generated_module
 from proofline.optimization.candidate import FrozenFacts, ScopedEvidence
 
-from .parity import sample_fields, verify_bound_entry
+from .launch_trace import LaunchTrace
+from .parity import ENTRY_CALLS, sample_fields, verify_bound_entry
 from .patterns import _extract_sample_args
 
 if TYPE_CHECKING:
@@ -25,7 +28,6 @@ _ENTRY = "run_fused_module"
 
 def _environment(inputs: tuple[Any, ...]) -> dict[str, Any]:
     import torch
-    import triton
 
     from proofline.experiments.measurement.samples import cpu_environment
 
@@ -50,8 +52,8 @@ def _environment(inputs: tuple[Any, ...]) -> dict[str, Any]:
         }
     return {
         **env,
-        "triton": str(triton.__version__),
-        "interpreter": os.environ.get("TRITON_INTERPRET") == "1",
+        "triton": getattr(sys.modules.get("triton"), "__version__", None),
+        "interpreter_requested": os.environ.get("TRITON_INTERPRET") == "1",
         "mode": "eval_no_grad",
     }
 
@@ -74,45 +76,50 @@ def check_generated_entry(
     model = invocation.precision_subject
     digest = hashlib.sha256(source.encode()).hexdigest()
     implementation = revision("stitched-entry", (_ENTRY, digest, constraint_revision))
-    routes: list[dict[str, str]] = []
-    with torch.no_grad(), generated_module(source, _ENTRY) as module:
+    trace = LaunchTrace(kernel_ids)
+    with torch.no_grad(), ExitStack() as loader:
+        check: dict[str, Any]
+        load_error: str | None = None
+        try:
+            module = loader.enter_context(generated_module(source, _ENTRY))
+        except (ImportError, OSError, SyntaxError, ValueError) as exc:
+            # A missing dependency or invalid artifact supplies no sample.
+            # Do not catch snapshot or comparison errors as load failures.
+            module = None
+            load_error = type(exc).__name__
         context = {
             "workload_revision": invocation.identity["workload_revision"],
             "sample_revision": tensor_sample_revision(model, inputs),
             "environment": _environment((*inputs, *bindings(model).values())),
+            "num_calls": ENTRY_CALLS,
             "atol": contract.atol,
             "rtol": contract.rtol,
         }
+        if module is None:
+            check = {
+                "verdict": "ENTRY_LOAD_FAILED",
+                "checked_calls": 0,
+                "first_failure": {"check": "load", "type": load_error},
+            }
+            failure = matched = False
+        else:
+            report = verify_bound_entry(
+                model,
+                inputs,
+                trace.observe(module),
+                atol=contract.atol,
+                rtol=contract.rtol,
+            )
+            check = sample_fields(report)
+            matched = check.pop("verified")
+            failure = not report.passed and report.verdict != "ALL_CALLS_RAISED"
+            if report.failures:
+                # The detailed oracle can contain exception text or scalar
+                # values from a private sample. Keep the failing location only.
+                check["first_failure"].pop("detail")
 
-        def run(private: Any, *args: Any) -> Any:
-            call: dict[str, str] = {}
-            routes.append(call)
-            return module.run_fused_module(private, *args, _routes=call)
-
-        report = verify_bound_entry(
-            model, inputs, run, atol=contract.atol, rtol=contract.rtol
-        )
-
-    # A successful framework path is useful evidence about the entry but
-    # cannot discharge the obligation to run the generated kernels.
-    launched = any("triton" in call.values() for call in routes)
-    covered = (
-        bool(kernel_ids)
-        and len(routes) == report.num_calls
-        and all(call.get(key) == "triton" for call in routes for key in kernel_ids)
-    )
-    if launched:
-        # The launcher accepts CPU only in interpreter mode, otherwise CUDA/ROCm.
-        basis = (
-            "triton_cpu_interpreter"
-            if context["environment"]["interpreter"]
-            else "triton_gpu"
-        )
-    else:
-        basis = "framework_only"
-
-    check = sample_fields(report)
-    matched = check.pop("verified")
+    dispatch = trace.summary(ENTRY_CALLS)
+    covered = dispatch["all_kernels_exercised"]
     if matched and not covered:
         check["verdict"] = "INCOMPLETE_KERNEL_COVERAGE"
     verified = matched and covered
@@ -120,18 +127,14 @@ def check_generated_entry(
         **check,
         **context,
         "scope": "eager_to_generated_entry",
-        "basis": basis,
-        "executed_generated_code": bool(routes),
+        **dispatch,
         "entry_point": _ENTRY,
         "source_sha256": digest,
         "constraint_revision": constraint_revision,
-        "routes": routes,
         "entry_matched": matched,
-        "all_kernels_exercised": covered,
         "verified": verified,
         "deployment_authorized": False,
     }
-    failure = not report.passed and report.verdict != "ALL_CALLS_RAISED"
     evidence = ScopedEvidence(
         stage="implementation",
         subject_revision=implementation,

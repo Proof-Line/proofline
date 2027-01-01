@@ -227,7 +227,17 @@ these as private experimental records, not authentication or reusable
 authorization. The two sides start from independent copies and preserve
 state between calls. Inspect `details.entry_matched` separately from
 `all_kernels_exercised`: a successful fallback or partial kernel coverage
-leaves the fused implementation `unknown`. A `sample` requires at least
+leaves the fused implementation `unknown`. The verifier observes the
+actual Triton launches in its private module, checking runner
+type and operand device. `kernel_calls` records them in order with their
+zero-based call index and completion status. The GPU check synchronizes
+the issuing stream, so it is unsuitable for timing. A launcher that merely
+returns a value is `unobserved`. `basis` distinguishes an unloaded entry
+(`not_executed`), whole-module delegation (`eager_only`) and group replay
+(`framework_only`) from the CPU interpreter and GPU paths.
+`entry_exceptions` records types, not private exception messages.
+
+A `sample` requires at least
 one emitted kernel, every such kernel on both calls, and full end-to-end
 parity. Preserved framework operations are included in that comparison.
 There is no claim about the correctness of every internal intermediate.

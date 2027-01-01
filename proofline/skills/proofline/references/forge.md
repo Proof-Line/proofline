@@ -52,7 +52,8 @@ Passing a state mapping requests graph replay, not the original Python call.
 For a trusted local model and Triton installation, request actual execution
 with `pl.lower_fx_module_to_triton(model, x, check_entry=pl.ObservationContract())`.
 Read `generated_execution.kind` and `details`: compare `entry_matched` with
-`all_kernels_exercised`, inspect per-call `routes` and `first_failure`.
+`all_kernels_exercised`, inspect per-call `routes`, actual `kernel_calls`,
+`entry_exceptions` and `first_failure`.
 A framework-only pass leaves kernel parity unknown. A
 `triton_cpu_interpreter` sample is not a GPU result or deployment authority.
 

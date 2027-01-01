@@ -63,6 +63,69 @@ def test_replayed_graph_without_kernels_is_not_a_triton_sample():
     assert all(set(routes.values()) == {"reference"} for routes in details["routes"])
 
 
+def test_entry_delegation_is_not_group_replay():
+    pytest.importorskip("triton")
+
+    class Configured(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = [2]  # No portable binding for a mutable Python option.
+
+        def forward(self, x):
+            return x + self.config[0]
+
+    result = pl.lower_fx_module_to_triton(
+        Configured(), torch.ones(4), check_entry=pl.ObservationContract()
+    )
+    assert result["module_signature"] is None
+    evidence = _execution(result)
+    assert evidence["kind"] == "unknown"
+    details = evidence["details"]
+    assert details["basis"] == "eager_only"
+    assert details["routes"] == [{"module": "eager"}] * 2
+    assert details["entry_matched"] and not details["kernel_calls"]
+
+
+def test_no_coverage_for_a_launcher_that_returns_without_dispatch(monkeypatch):
+    pytest.importorskip("triton")
+    from proofline.host import models
+
+    load = models.load_source_file
+
+    def bypass(path):
+        module = load(path)
+        module.launch_k0_fused_pointwise_dag = lambda x, **_: (x + 1) - x
+        return module
+
+    monkeypatch.setattr(models, "load_source_file", bypass)
+    result = pl.lower_fx_module_to_triton(
+        RoundTrip(), torch.ones(4), check_entry=pl.ObservationContract()
+    )
+    evidence = _execution(result)
+    details = evidence["details"]
+    assert evidence["kind"] == "unknown"
+    assert details["entry_matched"] and not details["all_kernels_exercised"]
+    assert details["basis"] == "unobserved"
+    assert details["routes"] == [{"k0_fused_pointwise_dag": "unobserved"}] * 2
+    assert not details["kernel_calls"]
+
+
+def test_an_unloadable_implementation_has_no_sample(monkeypatch):
+    from proofline.host import models
+
+    monkeypatch.setattr(models, "load_source_file", lambda _: None)
+    result = pl.lower_fx_module_to_triton(
+        RoundTrip(), torch.ones(4), check_entry=pl.ObservationContract()
+    )
+    evidence = result["generated_execution"]
+    assert evidence["kind"] == "unknown"
+    details = evidence["details"]
+    assert details["basis"] == "not_executed"
+    assert details["verdict"] == "ENTRY_LOAD_FAILED"
+    assert not details["executed_generated_code"] and not details["verified"]
+    assert details["checked_calls"] == 0 and not details["kernel_calls"]
+
+
 def _interpreted_checks():
     class Stateful(nn.Module):
         def __init__(self):
@@ -91,6 +154,11 @@ def _interpreted_checks():
     details = record["details"]
     assert details["basis"] == "triton_cpu_interpreter"
     assert details["all_kernels_exercised"] and details["verified"]
+    assert [k["call_index"] for k in details["kernel_calls"]] == [0, 1]
+    for event in details["kernel_calls"]:
+        assert event["backend"] == "triton_cpu_interpreter"
+        assert event["kernel_id"] == "k3_fused_pointwise_dag"
+        assert event["status"] == "completed"
     for routes in details["routes"]:
         assert list(routes.values()).count("triton") == 1
         assert list(routes.values()).count("reference") == 3
@@ -141,6 +209,7 @@ def _interpreted_checks():
         assert issued["kernels"][0]["fx_nodes"] == ["add", "sub"]
 
     _check_fused_boundaries()
+    _check_late_failure()
 
     # Reproduce the old emitter, which let FP32 registers carry the low bit
     # across addition and subtraction. Run the resulting kernel, not a mock.
@@ -177,6 +246,39 @@ def _check_missing_rounding(rounding, original):
     assert relaxed["details"]["sample_revision"] == detail["sample_revision"]
     assert len({item["context_revision"] for item in (matched, relaxed, failure)}) == 3
     assert _execution(rounding(2048)) == failure
+
+
+def _check_late_failure():
+    from proofline.host.models import load_source_file
+
+    def delayed(path):
+        module = load_source_file(path)
+        launch = module.launch_k0_fused_pointwise_dag
+        done = False
+
+        def fail_second(*args, **kwargs):
+            nonlocal done
+            if done:
+                raise RuntimeError("private message")
+            done = True
+            return launch(*args, **kwargs)
+
+        module.launch_k0_fused_pointwise_dag = fail_second
+        return module
+
+    with patch("proofline.host.models.load_source_file", side_effect=delayed):
+        result = pl.lower_fx_module_to_triton(
+            RoundTrip(), torch.ones(4), check_entry=pl.ObservationContract()
+        )
+    evidence = result["generated_execution"]
+    assert evidence["kind"] == "counterexample"
+    details = evidence["details"]
+    assert details["checked_calls"] == 1
+    assert details["entry_exceptions"] == [{"call_index": 1, "type": "RuntimeError"}]
+    assert details["first_failure"]["check"] == "unexpected_exception"
+    assert len(details["kernel_calls"]) == 1
+    assert not details["verified"] and not details["all_kernels_exercised"]
+    assert "private message" not in json.dumps(evidence)
 
 
 def _check_fused_boundaries():

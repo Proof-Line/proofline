@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 Groups = Sequence[Mapping[str, Any]]
 _ATOL = 1e-5
+ENTRY_CALLS = 2
 
 
 def verify_bound_entry(
@@ -43,7 +44,7 @@ def verify_bound_entry(
             return self.subject(*args)
 
     return verify_model_equivalence(
-        Bound(False), Bound(True), inputs, atol=atol, rtol=rtol
+        Bound(False), Bound(True), inputs, num_calls=ENTRY_CALLS, atol=atol, rtol=rtol
     )
 
 
