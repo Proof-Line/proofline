@@ -24,12 +24,18 @@ from __future__ import annotations
 import copy
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
+
+from proofline.experiments.measurement.inputs import _validate_supported_input_graph
+from proofline.experiments.measurement.oracle import (
+    snapshot_arguments as _clone_arg,
+    snapshot_call,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -798,62 +804,6 @@ def probe_torch_op_contracts(
 # ============================================================================
 
 
-def _clone_arg(arg: Any) -> Any:
-    """Clone nested inputs while preserving object identity (`a is b`), shared
-    underlying storage aliasing across views, exact strides, and `storage_offset`."""
-    obj_memo: dict[int, Any] = {}
-    storage_memo: dict[tuple[int, int], Any] = {}
-
-    def _clone_tensor_view(t: Tensor) -> Tensor:
-        obj_id = id(t)
-        if obj_id in obj_memo:
-            return obj_memo[obj_id]
-        try:
-            src_storage = t.untyped_storage()
-            s_ptr = int(src_storage.data_ptr())
-            s_nbytes = int(src_storage.nbytes())
-            if s_ptr != 0 and s_nbytes > 0:
-                s_key = (s_ptr, s_nbytes)
-                if s_key not in storage_memo:
-                    storage_memo[s_key] = src_storage.clone()
-                dst_storage = storage_memo[s_key]
-            else:
-                dst_storage = src_storage.clone()
-            cloned = torch.empty(0, dtype=t.dtype, device=t.device)
-            cloned.set_(dst_storage, t.storage_offset(), t.size(), t.stride())
-            cloned = cloned.detach().requires_grad_(t.requires_grad)
-        except (RuntimeError, NotImplementedError):
-            cloned = t.detach().clone().requires_grad_(t.requires_grad)
-        obj_memo[obj_id] = cloned
-        return cloned
-
-    def _walk(x: Any) -> Any:
-        if isinstance(x, Tensor):
-            return _clone_tensor_view(x)
-        x_id = id(x)
-        if x_id in obj_memo:
-            return obj_memo[x_id]
-        if isinstance(x, tuple):
-            res = tuple(_walk(item) for item in x)
-            obj_memo[x_id] = res
-            return res
-        if isinstance(x, list):
-            res_l: list[Any] = []
-            obj_memo[x_id] = res_l
-            for item in x:
-                res_l.append(_walk(item))
-            return res_l
-        if isinstance(x, dict):
-            res_d: dict[Any, Any] = {}
-            obj_memo[x_id] = res_d
-            for k, v in x.items():
-                res_d[k] = _walk(v)
-            return res_d
-        return copy.deepcopy(x)
-
-    return _walk(arg)
-
-
 def _flatten_tensors(obj: Any, path: str = "out") -> list[tuple[str, Tensor]]:
     if isinstance(obj, Tensor):
         return [(path, obj)]
@@ -1161,7 +1111,7 @@ def _derive_stress_inputs(
 
     # 1) Non-contiguous + storage_offset >= 1 view
     memo_nc: dict[int, Any] = {}
-    shared_nc_backing: dict[tuple[int, int], tuple[Any, int]] = {}
+    shared_nc_backing: dict[tuple[int, int], Tensor] = {}
 
     def _to_nc(x: Any) -> Any:
         if isinstance(x, Tensor):
@@ -1171,14 +1121,14 @@ def _derive_stress_inputs(
                     if sk not in shared_nc_backing:
                         src_st = x.untyped_storage()
                         elem_b = max(1, x.element_size())
-                        padded = torch.empty(int(src_st.nbytes()) + elem_b, dtype=torch.uint8, device=x.device)
+                        padded = torch.zeros(int(src_st.nbytes()) + elem_b, dtype=torch.uint8, device=x.device)
                         padded[elem_b:].copy_(torch.empty(0, dtype=torch.uint8, device=x.device).set_(src_st))
-                        shared_nc_backing[sk] = (padded.untyped_storage(), elem_b)
-                    dst_st, pad_b = shared_nc_backing[sk]
-                    extra_elems = pad_b // max(1, x.element_size())
-                    v = torch.empty(0, dtype=x.dtype, device=x.device)
-                    v.set_(dst_st, x.storage_offset() + extra_elems, x.size(), x.stride())
-                    memo_nc[id(x)] = v.detach().requires_grad_(x.requires_grad)
+                        shared_nc_backing[sk] = padded.view(x.dtype)
+                    owner = shared_nc_backing[sk]
+                    if owner.dtype != x.dtype:
+                        raise ValueError("Layout stress needs one dtype per shared storage")
+                    v = owner.as_strided(x.size(), x.stride(), x.storage_offset() + 1)
+                    memo_nc[id(x)] = v.requires_grad_(x.requires_grad)
                 else:
                     memo_nc[id(x)] = _make_noncontig_offset_view(x)
             return memo_nc[id(x)]
@@ -1204,18 +1154,15 @@ def _derive_stress_inputs(
     )
     if has_4d:
         memo_cl: dict[int, Any] = {}
-        shared_cl_backing: dict[tuple[int, int], Any] = {}
 
         def _to_cl(x: Any) -> Any:
             if isinstance(x, Tensor):
                 if id(x) not in memo_cl:
                     sk = _storage_key(x)
                     if sk is not None and sk in shared_storages:
-                        if sk not in shared_cl_backing:
-                            shared_cl_backing[sk] = x.untyped_storage().clone()
-                        v = torch.empty(0, dtype=x.dtype, device=x.device)
-                        v.set_(shared_cl_backing[sk], x.storage_offset(), x.size(), x.stride())
-                        memo_cl[id(x)] = v.detach().requires_grad_(x.requires_grad)
+                        # Only unshared inputs change layout. The frame
+                        # snapshot will make these views private together.
+                        memo_cl[id(x)] = x
                     elif x.dim() == 4 and x.numel() > 0:
                         memo_cl[id(x)] = (
                             x.detach()
@@ -1395,6 +1342,7 @@ def _try_localize_first_op(
     return None
 
 
+@torch.inference_mode(False)
 def verify_model_equivalence(
     reference: Callable[..., Any],
     candidate: Callable[..., Any],
@@ -1412,7 +1360,7 @@ def verify_model_equivalence(
     localize_on_fail: bool = False,
     allow_all_exceptions: bool = False,
 ) -> ModelEquivalenceReport:
-    """Differentially verify ANY candidate PyTorch module/callable against a reference.
+    """Differentially verify trusted local PyTorch code with self-contained state.
 
     Designed as a zero-GPU, deterministic oracle for coding agents and compiler passes:
       1. Preserves input object identity `(z, z)`, shared storage views, strides, and `storage_offset`.
@@ -1425,6 +1373,7 @@ def verify_model_equivalence(
     if num_calls < 1:
         raise ValueError(f"num_calls must be >= 1, got {num_calls}")
 
+    _validate_supported_input_graph(example_inputs)
     base_args, base_kwargs = _split_call_inputs(example_inputs)
     layout_suites = (
         _derive_stress_inputs(base_args, base_kwargs)
@@ -1440,8 +1389,8 @@ def verify_model_equivalence(
     first_matched_exc: tuple[str, Exception] | None = None
 
     for layout_name, (layout_args, layout_kwargs) in layout_suites:
-        ref = copy.deepcopy(reference)
-        cand = copy.deepcopy(candidate)
+        ref, (ref_args, ref_kwargs) = snapshot_call(reference, (layout_args, layout_kwargs))
+        cand, (cand_args, cand_kwargs) = snapshot_call(candidate, (layout_args, layout_kwargs))
         if isinstance(ref, nn.Module):
             ref.train(not eval_mode)
         if isinstance(cand, nn.Module):
@@ -1484,8 +1433,6 @@ def verify_model_equivalence(
         )
 
         for call_idx in range(num_calls):
-            ref_args, ref_kwargs = _clone_arg((layout_args, layout_kwargs))
-            cand_args, cand_kwargs = _clone_arg((layout_args, layout_kwargs))
             ref_in_leaves = _enable_float_input_grads((ref_args, ref_kwargs)) if check_backward else []
             cand_in_leaves = _enable_float_input_grads((cand_args, cand_kwargs)) if check_backward else []
             if check_backward:
@@ -1882,6 +1829,7 @@ def verify_model_equivalence(
     )
 
 
+@torch.inference_mode(False)
 def verify_fx_equivalence(
     model: nn.Module,
     example_inputs: Any,
@@ -1910,7 +1858,7 @@ def verify_fx_equivalence(
     )
     failures: list[FxEquivalenceFailure] = []
 
-    ref = copy.deepcopy(model).eval()
+    ref, ref_args = snapshot_call(model, supplied)
     before_model_state = _snapshot_state(model)
 
     opt_exc: Exception | None = None
@@ -1946,7 +1894,8 @@ def verify_fx_equivalence(
     if opt_exc is not None or opt is None:
         ref_exc: Exception | None = None
         try:
-            ref(*_clone_arg(supplied))
+            ref.eval()
+            ref(*ref_args)
         except Exception as exc:
             ref_exc = exc
         compile_exc_matched = False
@@ -1983,7 +1932,7 @@ def verify_fx_equivalence(
         )
 
     mrep = verify_model_equivalence(
-        ref,
+        model,
         opt,
         supplied,
         num_calls=num_calls,

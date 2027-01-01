@@ -11,6 +11,8 @@ import proofline as pl
 
 
 def _check(api, ref, cand, x, *, target=None):
+    if api == "oracle":
+        return pl.verify_model_equivalence(ref, cand, x).passed
     options = {"backend": "cpu", "dtype": "fp32", "target": target}
     if api == "paired":
         report = pl.benchmark_pair(
@@ -36,7 +38,7 @@ class _Add(nn.Module):
         return x + self.delta
 
 
-@pytest.mark.parametrize("api", ["paired", "locator"])
+@pytest.mark.parametrize("api", ["paired", "locator", "oracle"])
 @pytest.mark.parametrize("offset", [0, 4])
 @pytest.mark.parametrize("writes", [0, 3])
 def test_a_real_external_allocation_does_not_turn_into_a_fresh_torch_owner(
@@ -70,7 +72,7 @@ class _ReadBuffer(nn.Module):
         )
 
 
-@pytest.mark.parametrize("api", ["paired", "locator"])
+@pytest.mark.parametrize("api", ["paired", "locator", "oracle"])
 def test_isolation_keeps_buffer_allocation_and_version_before_the_first_call(api):
     values = torch.frombuffer(bytearray(36), dtype=torch.float32, offset=4)
     values.fill_(2).add_(1)
@@ -124,7 +126,7 @@ class _Unreachable(nn.Module):
         raise AssertionError("an unsupported sample reached the model")
 
 
-@pytest.mark.parametrize("api", ["paired", "locator"])
+@pytest.mark.parametrize("api", ["paired", "locator", "oracle"])
 def test_refuse_unrepresentable_input_or_base_before_execution(api):
     m = _Unreachable()
 
@@ -156,8 +158,16 @@ def test_refuse_unrepresentable_input_or_base_before_execution(api):
         assert x._version == 0 and x.grad is None
 
 
-@pytest.mark.parametrize("api", ["paired", "locator"])
-@pytest.mark.parametrize("target", [None, "h100"])
+@pytest.mark.parametrize(
+    "api,target",
+    [
+        ("paired", None),
+        ("locator", None),
+        ("paired", "h100"),
+        ("locator", "h100"),
+        ("oracle", None),
+    ],
+)
 @pytest.mark.parametrize("as_buffer", [False, True])
 def test_cow_is_not_materialized_even_to_predict_or_check_overlap(
     api, target, as_buffer
@@ -177,7 +187,7 @@ def test_cow_is_not_materialized_even_to_predict_or_check_overlap(
     assert owner._version == lazy._version == 0
 
 
-@pytest.mark.parametrize("api", ["paired", "locator"])
+@pytest.mark.parametrize("api", ["paired", "locator", "oracle"])
 def test_plain_parameter_and_lazy_complex_inputs_still_work(api):
     assert _check(api, nn.Identity(), nn.Identity(), nn.Parameter(torch.ones(4)))
     x = torch.tensor([2 + 3j, 4 + 5j])

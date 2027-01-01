@@ -19,6 +19,13 @@ Inspect `verdict` (`PASS`, `VALUE_DRIFT`, `GRAD_DRIFT`,
 `EXCEPTION_MISMATCH`), `first_diverging_op`, `first_failure`, and
 `suggested_action`.
 
+Each layout starts with two private copies of the complete call. Repeated
+calls reuse each side's inputs as well as its module, so writes on call 1
+are visible on call 2. Use trusted, self-contained models, not global state or
+I/O. A snapshot refusal means **unknown**, not a numerical mismatch. Do not
+detach, cast or clone an unsupported operand to manufacture a passing sample.
+A pass covers the checked bindings and calls, not all future inputs or states.
+
 ## 2. Self-check FX rewrites on one model
 
 ```sh
