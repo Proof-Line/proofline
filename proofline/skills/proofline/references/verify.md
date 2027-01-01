@@ -21,8 +21,10 @@ Inspect `verdict` (`PASS`, `VALUE_DRIFT`, `GRAD_DRIFT`,
 
 Each layout starts with two private copies of the complete call. Repeated
 calls reuse each side's inputs as well as its module, so writes on call 1
-are visible on call 2. Use trusted, self-contained models, not global state or
-I/O. A snapshot refusal means **unknown**, not a numerical mismatch. Do not
+are visible on call 2. The oracle replays and compares ambient Python,
+NumPy and Torch streams after each forward and gradient probe, including
+exception paths. Use trusted, self-contained models, not custom generators,
+external mutable state or I/O. A snapshot refusal means **unknown**, not a numerical mismatch. Do not
 detach, cast or clone an unsupported operand to manufacture a passing sample.
 A pass covers the checked bindings and calls, not all future inputs or states.
 

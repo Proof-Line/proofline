@@ -25,6 +25,7 @@ import copy
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 import torch
@@ -36,6 +37,7 @@ from proofline.experiments.measurement.oracle import (
     snapshot_arguments as _clone_arg,
     snapshot_call,
 )
+from proofline.experiments.measurement.runtime import preserve_rng, rng_signature
 
 
 @dataclass(frozen=True, slots=True)
@@ -1029,26 +1031,43 @@ def _split_call_inputs(example_inputs: Any) -> tuple[tuple[Any, ...], dict[str, 
     return (example_inputs,), {}
 
 
-def _capture_rng_state(cuda_devices: Sequence[int]) -> tuple[Any, Tensor, dict[int, Tensor]]:
-    import random as _random
-
-    py_state = _random.getstate()
-    cpu_state = torch.random.get_rng_state()
-    cuda_states: dict[int, Tensor] = {}
-    if cuda_devices and torch.cuda.is_available():
-        for dev in cuda_devices:
-            cuda_states[dev] = torch.cuda.get_rng_state(dev)
-    return py_state, cpu_state, cuda_states
+_Result = tuple[Any, Exception | None]
 
 
-def _restore_rng_state(state: tuple[Any, Tensor, dict[int, Tensor]]) -> None:
-    import random as _random
+def _invoke(fn: Callable[[], Any]) -> _Result:
+    try:
+        return fn(), None
+    except Exception as exc:
+        return None, exc
 
-    py_state, cpu_state, cuda_states = state
-    _random.setstate(py_state)
-    torch.random.set_rng_state(cpu_state)
-    for dev, st in cuda_states.items():
-        torch.cuda.set_rng_state(st, dev)
+
+def _run_pair(
+    reference: Callable[[], Any],
+    candidate: Callable[[], Any],
+    failures: list[FxEquivalenceFailure],
+    call: int,
+    layout: str,
+    phase: str,
+) -> tuple[_Result, _Result]:
+    # Replay the same starting state, then advance the sequence only once.
+    # An exception can consume randomness just as a successful call can.
+    with preserve_rng():
+        ref = _invoke(reference)
+        expected = rng_signature()
+    cand = _invoke(candidate)
+    actual = rng_signature()
+    for stream in sorted(expected.keys() | actual.keys()):
+        if expected.get(stream) != actual.get(stream):
+            failures.append(FxEquivalenceFailure(
+                call, "rng_state", f"{stream} RNG differs after {phase}", layout
+            ))
+    return ref, cand
+
+
+def _gradients(loss: Tensor, targets: list[Tensor], retain: bool) -> tuple[Tensor | None, ...]:
+    if not targets:
+        return ()
+    return torch.autograd.grad(loss, targets, retain_graph=retain, allow_unused=True)
 
 
 def _make_noncontig_offset_view(t: Tensor) -> Tensor:
@@ -1275,6 +1294,8 @@ def _classify_failures(
             "STATE_DRIFT",
             f"Parameter/buffer state drifted across calls ({first.detail}); avoid baking or mutating shared weights/buffers during compilation or tracing.",
         )
+    if chk == "rng_state":
+        return "STATE_DRIFT", f"{first.detail}; preserve the random stream for subsequent calls."
     if chk == "all_calls_raised":
         return (
             "ALL_CALLS_RAISED",
@@ -1343,6 +1364,7 @@ def _try_localize_first_op(
 
 
 @torch.inference_mode(False)
+@preserve_rng()
 def verify_model_equivalence(
     reference: Callable[..., Any],
     candidate: Callable[..., Any],
@@ -1414,24 +1436,6 @@ def verify_model_equivalence(
                             )
                         )
 
-        cuda_devs: list[int] = sorted(
-            {
-                t.get_device()
-                for _, t in _flatten_tensors((layout_args, layout_kwargs), path="in")
-                if t.is_cuda
-            }
-            | (
-                {p.get_device() for p in ref.parameters() if p.is_cuda}
-                if isinstance(ref, nn.Module)
-                else set()
-            )
-            | (
-                {p.get_device() for p in cand.parameters() if p.is_cuda}
-                if isinstance(cand, nn.Module)
-                else set()
-            )
-        )
-
         for call_idx in range(num_calls):
             ref_in_leaves = _enable_float_input_grads((ref_args, ref_kwargs)) if check_backward else []
             cand_in_leaves = _enable_float_input_grads((cand_args, cand_kwargs)) if check_backward else []
@@ -1452,25 +1456,12 @@ def verify_model_equivalence(
             ref_state_pre = _snapshot_state(ref)
             cand_state_pre = _snapshot_state(cand)
 
-            ref_err: Exception | None = None
-            cand_err: Exception | None = None
-            ref_out: Any = None
-            cand_out: Any = None
-
-            rng_pre = _capture_rng_state(cuda_devs)
-            ctx_ref = torch.enable_grad() if check_backward else torch.no_grad()
-            with ctx_ref:
-                try:
-                    ref_out = ref(*ref_args, **ref_kwargs)
-                except Exception as exc:
-                    ref_err = exc
-            _restore_rng_state(rng_pre)
-            ctx_cand = torch.enable_grad() if check_backward else torch.no_grad()
-            with ctx_cand:
-                try:
-                    cand_out = cand(*cand_args, **cand_kwargs)
-                except Exception as exc:
-                    cand_err = exc
+            with torch.set_grad_enabled(check_backward):
+                (ref_out, ref_err), (cand_out, cand_err) = _run_pair(
+                    partial(ref, *ref_args, **ref_kwargs),
+                    partial(cand, *cand_args, **cand_kwargs),
+                    failures, call_idx, layout_name, "forward",
+                )
 
             if ref_err is not None or cand_err is not None:
                 if ref_err is None:
@@ -1658,24 +1649,11 @@ def verify_model_equivalence(
                             zip(ref_probes, cand_probes, strict=True)
                         ):
                             retain = p_idx < n_probes - 1
-                            ref_bwd_err: Exception | None = None
-                            cand_bwd_err: Exception | None = None
-                            ref_grads: tuple[Tensor | None, ...] = ()
-                            cand_grads: tuple[Tensor | None, ...] = ()
-                            try:
-                                if ref_targets:
-                                    ref_grads = torch.autograd.grad(
-                                        r_loss, ref_targets, retain_graph=retain, allow_unused=True
-                                    )
-                            except Exception as exc:
-                                ref_bwd_err = exc
-                            try:
-                                if cand_targets:
-                                    cand_grads = torch.autograd.grad(
-                                        c_loss, cand_targets, retain_graph=retain, allow_unused=True
-                                    )
-                            except Exception as exc:
-                                cand_bwd_err = exc
+                            (ref_grads, ref_bwd_err), (cand_grads, cand_bwd_err) = _run_pair(
+                                partial(_gradients, r_loss, ref_targets, retain),
+                                partial(_gradients, c_loss, cand_targets, retain),
+                                failures, call_idx, layout_name, f"backward [{r_lbl}]",
+                            )
                             if ref_bwd_err is not None or cand_bwd_err is not None:
                                 if type(ref_bwd_err) is not type(cand_bwd_err) or not allow_all_exceptions:
                                     failures.append(
@@ -1830,6 +1808,7 @@ def verify_model_equivalence(
 
 
 @torch.inference_mode(False)
+@preserve_rng()
 def verify_fx_equivalence(
     model: nn.Module,
     example_inputs: Any,

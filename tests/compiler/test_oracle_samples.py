@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 import torch
 from torch import nn
@@ -68,3 +70,69 @@ def test_oracles_check_sources_before_stress_generation_or_tracing(api, source):
             pl.verify_model_equivalence(m, nn.Identity(), x, stress_layouts=True)
     assert torch._C._is_cow_tensor(owner) and torch._C._is_cow_tensor(lazy)
     assert owner._version == lazy._version == 0
+
+
+@pytest.mark.parametrize("stream", ["python", "numpy", "torch"])
+@pytest.mark.parametrize("raises", [True, False])
+def test_random_state_is_observable_even_without_a_returned_value(stream, raises):
+    np = pytest.importorskip("numpy")
+    draw = {
+        "python": random.random,
+        "numpy": np.random.random,
+        "torch": lambda: torch.rand(1),
+    }[stream]
+
+    class Draw(nn.Module):
+        def __init__(self, consume):
+            super().__init__()
+            self.consume = consume
+
+        def forward(self, x):
+            if self.consume:
+                draw()
+            if raises:
+                raise ValueError("same error")
+            return x + 0
+
+    x = torch.ones(2)
+    py, numpy, cpu = random.getstate(), np.random.get_state(), torch.get_rng_state()
+    expected = draw()
+    random.setstate(py)
+    np.random.set_state(numpy)
+    torch.set_rng_state(cpu)
+    options = dict(num_calls=3, allow_all_exceptions=True)
+    assert pl.verify_model_equivalence(Draw(True), Draw(True), x, **options).passed
+    r = pl.verify_model_equivalence(Draw(True), Draw(False), x, **options)
+    assert not r.passed and r.verdict == "STATE_DRIFT"
+    assert r.failures[0].check == "rng_state"
+    assert draw() == expected
+
+
+def test_backward_random_effects_are_paired_separately():
+    class RandomGradient(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, x):
+            return x * 2
+
+        @staticmethod
+        def backward(ctx, grad):
+            torch.rand(1)
+            return 2 * grad
+
+    class Double(nn.Module):
+        def forward(self, x):
+            return x * 2
+
+    class RandomDouble(nn.Module):
+        def forward(self, x):
+            return RandomGradient.apply(x)
+
+    x = torch.ones(2)
+    before = torch.get_rng_state()
+    good = pl.verify_model_equivalence(
+        RandomDouble(), RandomDouble(), x, check_backward=True
+    )
+    assert good.passed
+    bad = pl.verify_model_equivalence(RandomDouble(), Double(), x, check_backward=True)
+    assert not bad.passed and bad.failures[0].check == "rng_state"
+    assert torch.equal(before, torch.get_rng_state())

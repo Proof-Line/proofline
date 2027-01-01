@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import random
 import sys
+from collections.abc import Iterator
 from typing import Any
 
 import torch
@@ -345,6 +346,34 @@ def _isolated_rng_context(
             except Exception:
                 if tracker is not None:
                     tracker["rng_restore_failed"] = True
+
+
+@contextlib.contextmanager
+def preserve_rng() -> Iterator[None]:
+    """Fork the ambient streams without reseeding or changing the device."""
+    tracker: dict[str, Any] = {}
+    with _isolated_rng_context(torch.device("cpu"), 0, tracker=tracker):
+        yield
+    if any(tracker.values()):
+        raise RuntimeError(f"Could not isolate random state: {sorted(tracker)}")
+
+
+def rng_signature() -> dict[str, Any]:
+    """Comparable states, without drawing a sample or initializing CUDA."""
+    states: dict[str, Any] = {
+        "python": random.getstate(),
+        "cpu": bytes(torch.get_rng_state().tolist()),
+    }
+    if torch.cuda.is_initialized():
+        for i, gen in enumerate(torch.cuda.default_generators):
+            states[f"cuda:{i}"] = bytes(gen.get_state().tolist())
+    if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+        states["mps"] = bytes(torch.mps.get_rng_state().tolist())
+    np = sys.modules.get("numpy")
+    if np is not None and hasattr(np, "random"):
+        algorithm, keys, *rest = np.random.get_state()
+        states["numpy"] = algorithm, keys.tobytes(), *rest
+    return states
 
 
 @contextlib.contextmanager
