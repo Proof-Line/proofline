@@ -348,6 +348,9 @@ throughput), and cost is the model time at the target's hourly rate. An
 unknown workspace is not zero, even if a tree has no intermediate outputs.
 A geometry-only price is not a complete implementation price. Missing
 objective or required limit data leave a row visible but unranked.
+Contraction estimates use the native floating-point price, not the displayed
+decimal. A 1027 × 1027 FP32 product on the H100 model costs about 32.334528 µs;
+it exceeds a 32.33451 µs limit even if the text report prints 32.3345 µs.
 
 Supply an exact CPU trial context to compare measured entries instead.
 The median is over all timed calls in distinct retained windows of that

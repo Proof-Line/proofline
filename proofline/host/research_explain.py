@@ -49,8 +49,7 @@ def _sensitivity(
         )
 
     baseline = total_us(peak, bandwidth, dispatch)
-    # Native contraction reports display totals to four decimal places.
-    if not math.isclose(price["latency_us"], baseline, rel_tol=1e-12, abs_tol=0.00005):
+    if not math.isclose(price["latency_us"], baseline, rel_tol=1e-12):
         raise ValueError("Sensitivity assumptions do not reproduce the issued price")
     effects = {
         "compute": total_us(peak / 2, bandwidth, dispatch) - baseline,

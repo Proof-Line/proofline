@@ -280,6 +280,32 @@ def test_model_comparison_preserves_ties_prices_and_unknown_workspace() -> None:
     )
 
 
+@pytest.mark.parametrize("m", [1024, 1027])
+def test_contraction_latency_limits_use_the_native_price(m: int) -> None:
+    from math import nextafter
+
+    engine = pl.Engine("h100", "fp32")
+    subject = _model().bind(inputs=[f"x={m},{m}:fp32", f"weight={m},{m}:fp32"])
+    # A single compute-bound step. Four-place display rounding goes up
+    # at 1024 and down at 1027. Neither should change a hard decision.
+    raw = 2 * m**3 / engine.device.peak_flops("fp32") * 1e6
+    assert (round(raw, 4) > raw) == (m == 1024)
+    for cap, allowed in ((raw, True), (nextafter(raw, 0), False)):
+        study = engine.study(
+            subject, region=0, limits=pl.OptimizationLimits(max_latency_us=cap)
+        )
+        run = study.research(via="einsum", search_frontier=True)
+        expected = [] if allowed else ["latency_above_limit"]
+        assert run.ids and bool(run.compare()["ranked_ids"]) is allowed
+        assert bool(run.propose()["proposed"]) is allowed
+        for key in run.ids:
+            row = run.estimate(key)
+            assert row["latency_us"] == raw
+            assert row["exclusions"] == expected
+            assert run.explain(key)["latency_us"] == raw
+        assert run.trials_used == 0
+
+
 def test_compare_requires_one_exact_trial_context_and_never_borrows_a_price(
     tmp_path: Path,
 ):
@@ -424,7 +450,7 @@ def test_sensitivity_uses_the_actual_demand(m, k, binding):
     report = run.explain(run.ids[0])
     assert report["assumptions"]["most_sensitive"] == [binding]
     stress = report["assumptions"]["extra_us_if_twice_as_slow"]
-    assert stress[binding] == pytest.approx(report["latency_us"], abs=0.00005)
+    assert stress[binding] == report["latency_us"]
     assert not run.trials_used
 
 

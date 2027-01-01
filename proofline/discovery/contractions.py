@@ -385,9 +385,9 @@ def _evaluate_projection(
             "hbm_ai_ceiling_flop_per_byte": round(hbm_ai_ceiling, 4),
             "provably_memory_bound_by_hbl": bool(hbm_ai_ceiling < gpu_ridge),
             "binding_wall": study.binding,
-            "fused_roofline_floor_us": round(study.floor_seconds * 1e6, 4),
-            "fused_compute_us": round(study.compute_seconds * 1e6, 4),
-            "fused_hbm_us": round(study.memory_seconds * 1e6, 4),
+            "fused_roofline_floor_us": study.floor_seconds * 1e6,
+            "fused_compute_us": study.compute_seconds * 1e6,
+            "fused_hbm_us": study.memory_seconds * 1e6,
             "smem_traffic_lower_bound_mb": round(smem_lb_bytes / 1e6, 4),
             "hbm_traffic_lower_bound_mb": round(hbm_lb_bytes / 1e6, 4),
             "forge_tile_hint": {
@@ -434,7 +434,7 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
                 "temporary_bytes": step.temporary_bytes,
                 "flops": cost.work,
                 "hbm_bytes": cost.traffic,
-                "wall_us": round(cost.wall_us, 4),
+                "wall_us": cost.wall_us,
             }
         )
         names.append(result)
@@ -443,7 +443,7 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
         "steps": steps,
         "total_flops": plan.total.work,
         "total_hbm_bytes": plan.total.traffic,
-        "total_wall_us": round(plan.total.wall_us, 4),
+        "total_wall_us": plan.total.wall_us,
         "peak_intermediate_bytes": round(plan.intermediate_bytes),
         "peak_live_intermediate_bytes": plan.peak_live_bytes,
         "peak_live_step": plan.peak_live_step,

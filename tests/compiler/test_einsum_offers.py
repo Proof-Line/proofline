@@ -60,6 +60,34 @@ def test_partial_work_never_competes_with_a_whole_tree(equation: str) -> None:
     assert template["code"] is None
 
 
+def test_einsum_prices_retain_native_precision_through_selection() -> None:
+    m = 1027
+    spec = _spec("mk,kn->mn")
+    spec["dim_sizes"] = dict.fromkeys("mkn", m)
+    raw = 2 * m**3 / pl.GPU_PRESETS["h100"].peak_flops("fp32") * 1e6
+    assert raw != round(raw, 4)
+    study = pl.solve_einsum_and_hbl_io(
+        spec["equation"],
+        spec["dim_sizes"],
+        "h100",
+        dtype="fp32",
+        dispatch="eager",
+        search_frontier=True,
+    )
+    for path in (
+        study["left_to_right_baseline"],
+        study["hardware_optimal_tree"],
+        study["flop_optimal_tree"],
+        *study["binary_frontier"]["paths"],
+    ):
+        assert path["total_wall_us"] == path["steps"][0]["wall_us"] == raw
+    assert study["hbl_multilevel_bound"]["fused_roofline_floor_us"] == raw
+    plan = pl.auto_optimize_operator(spec, "h100", dtype="fp32")
+    assert plan["predicted_best_wall_us"] == plan["baseline_wall_us"] == raw
+    assert plan["model_floor_us"] == raw
+    assert all(c["predicted_wall_us"] == raw for c in plan["surviving_candidates"])
+
+
 def test_packed_projection_is_not_a_dense_torch_implementation() -> None:
     spec = _spec("mk,kn->mn")
     report = pl.solve_einsum_and_hbl_io(
