@@ -249,6 +249,15 @@ tie break avoids materializing the 25,740-byte outer product `ijkl` when
 `jl` needs only 220 bytes. This does not establish a runtime speedup.
 The left fold remains a separate baseline.
 
+The model takes the maximum of compute, transfer and dispatch time **at
+each step**, then adds those charges. At fixed rates it accumulates the
+work from compute-bound steps, the bytes from bandwidth-bound steps and
+the launches from dispatch-bound steps before converting each subtotal
+to microseconds. Two bandwidth-bound steps moving 434 + 312 bytes thus
+cost the same as 684 + 62 bytes. Rounding each quotient before addition
+can spuriously reverse a tie. These are floating-point estimates, not
+exact arithmetic or measurements.
+
 For memory, `peak_intermediate_bytes` retains its original meaning: the
 largest single factor, rounded to bytes. `peak_live_intermediate_bytes`
 counts **simultaneous** logical temporaries in the emitted order. Each

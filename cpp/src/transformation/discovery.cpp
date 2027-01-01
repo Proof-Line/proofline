@@ -52,19 +52,36 @@ latency_key(const Cost& cost) {
 // public Cost of a child would round them away. Fold replay uses the
 // same accumulator for the emitted step order.
 struct Total {
-    foundation::CompensatedSum work, traffic, wall_us;
+    foundation::CompensatedSum work, traffic;
+    roofline::SerialDemand active;
+    const Machine* machine{}; // All nonempty totals belong to one Contractions instance.
 
     Total() = default;
 
-    explicit Total(Cost step) {
-        work.add(step.work);
-        traffic.add(step.traffic);
-        wall_us.add(step.wall_us);
+    Total(const Machine& rates, double flops, double bytes)
+        : machine(&rates) {
+        work.add(flops);
+        traffic.add(bytes);
+        const auto bound = roofline::evaluate(
+            flops,
+            bytes,
+            1,
+            rates.throughput,
+            rates.bandwidth,
+            rates.step_seconds
+        );
+        active.add(bound, flops, bytes, 1);
     }
 
     Cost
     value() const {
-        return {work.value(), traffic.value(), wall_us.value()};
+        if (!machine)
+            return {};
+        const auto us =
+            active.microseconds(machine->throughput, machine->bandwidth, machine->step_seconds);
+        if (!std::isfinite(us) || !std::isfinite(work.value()) || !std::isfinite(traffic.value()))
+            throw std::overflow_error("Non-finite contraction cost");
+        return {work.value(), traffic.value(), us};
     }
 
     auto
@@ -74,9 +91,11 @@ struct Total {
 
     friend Total
     operator+(Total a, const Total& b) {
+        if (!a.machine)
+            return b;
         a.work.add(b.work);
         a.traffic.add(b.traffic);
-        a.wall_us.add(b.wall_us);
+        a.active.add(b.active);
         return a;
     }
 };
@@ -147,29 +166,17 @@ class Contractions {
         return result;
     }
 
-    Cost
-    cost(double work, double traffic) const {
-        const auto bound = roofline::evaluate(
-            work,
-            traffic,
-            1,
-            machine.throughput,
-            machine.bandwidth,
-            machine.step_seconds
-        );
-        return {work, traffic, bound.seconds * 1e6};
-    }
-
-    Cost
+    Total
     pair(const Tensor& a, const Tensor& b, const Tensor& out) const {
         const Axes axes = a.axes | b.axes;
-        return cost(elements(axes) * (axes == out.axes ? 1 : 2), a.bytes + b.bytes + out.bytes);
+        const double work = elements(axes) * (axes == out.axes ? 1 : 2);
+        return {machine, work, a.bytes + b.bytes + out.bytes};
     }
 
     struct Selection {
         std::size_t lhs, rhs;
         Tensor result;
-        Cost cost;
+        Total total;
     };
 
     Selection
@@ -208,8 +215,8 @@ class Contractions {
                 const auto trial = evaluate(i, j);
                 // Greedy work search retains its first minimum.
                 const bool better = *greedy == Objective::Work
-                                        ? trial.cost.work < best.cost.work
-                                        : improves(trial.cost, best.cost, *greedy);
+                                        ? trial.total.work.value() < best.total.work.value()
+                                        : trial.total < best.total;
                 if (better)
                     best = trial;
             }
@@ -269,7 +276,7 @@ class Contractions {
             const std::string name = last ? target.order : project(result.axes, a.order + b.order);
             record(
                 path,
-                {lhs, rhs, name, pair(a, b, result), last ? 0 : result.bytes},
+                {lhs, rhs, name, pair(a, b, result).value(), last ? 0 : result.bytes},
                 a.axes | b.axes
             );
         }
@@ -365,8 +372,8 @@ public:
             if (std::has_single_bit(set)) {
                 const Tensor& original = inputs[std::countr_zero(set)];
                 if (original.axes != sub.axes || original.order.size() != sub.order.size()) {
-                    const Cost unary = cost(elements(original.axes), original.bytes + sub.bytes);
-                    cell.optima.fill({Total{unary}, 0});
+                    const Total unary{machine, elements(original.axes), original.bytes + sub.bytes};
+                    cell.optima.fill({unary, 0});
                 } else {
                     sub = original;
                 }
@@ -376,7 +383,7 @@ public:
             splits(set, [&](Subset left, Subset right) {
                 const Cell& a = table[left];
                 const Cell& b = table[right];
-                const Total local{pair(a.tensor, b.tensor, sub)};
+                const Total local = pair(a.tensor, b.tensor, sub);
                 for (std::size_t i = 0; i != cell.optima.size(); ++i) {
                     const Total total = a.optima[i].total + b.optima[i].total + local;
                     State& best = cell.optima[i];
@@ -419,7 +426,7 @@ public:
             choices.clear();
             splits(set, [&](Subset left, Subset right) {
                 const auto a = table[left], b = table[right];
-                const Total local{pair(factors[left], factors[right], factors[set])};
+                const Total local = pair(factors[left], factors[right], factors[set]);
                 // Only logical factors are budgeted, not kernel workspace.
                 const auto price = std::pair{local, 0.};
                 pf::join(choices, arena, a, b, bytes, price);
@@ -451,7 +458,8 @@ public:
             throw std::invalid_argument("Expected a complete binary contraction order");
         Path path;
         if (inputs.size() == 1) {
-            path.total = cost(elements(inputs[0].axes), inputs[0].bytes + target.bytes);
+            const Total unary{machine, elements(inputs[0].axes), inputs[0].bytes + target.bytes};
+            path.total = unary.value();
             record(path, {0, std::nullopt, target.order, path.total}, inputs[0].axes);
             return path;
         }
@@ -477,10 +485,10 @@ public:
                     throw std::invalid_argument("Invalid contraction output order");
                 result.order = requested;
             }
-            total = total + Total{best};
+            total = total + best;
             record(
                 path,
-                {a.id, b.id, result.order, best, last ? 0 : result.bytes},
+                {a.id, b.id, result.order, best.value(), last ? 0 : result.bytes},
                 a.tensor.axes | b.tensor.axes
             );
             const std::size_t id = inputs.size() + path.steps.size() - 1;

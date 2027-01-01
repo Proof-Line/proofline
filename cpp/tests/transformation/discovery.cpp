@@ -33,6 +33,28 @@ test_fractional_launch_floor() {
 }
 
 void
+test_partitioned_memory_time() {
+    using namespace proofline::discovery;
+    const std::vector<std::string> terms{"a", "cdi", "jbi"};
+    const std::unordered_map<char, double>
+        dims{{'a', 19}, {'b', 4}, {'c', 8}, {'d', 8}, {'i', 3}, {'j', 3}};
+    const Machine machine{4, 275e6, 15.3e6, 3.8e-6};
+    const std::vector<double> widths{2, 2, 8};
+    // Both steps bind on bandwidth. 434+312 and 684+62 bytes must be
+    // charged identically, even when the four individual quotients round.
+    const auto price = [&](std::size_t i, std::size_t j, std::size_t k) {
+        return price_joins(terms, "j", dims, machine, widths, {{i, j, {}}, {3, k, {}}}).total;
+    };
+    const Cost first = price(0, 1, 2);
+    const Cost second = price(1, 2, 0);
+    require(first.traffic == 746 && second.traffic == 746, "expected equal byte demand");
+    require(first.wall_us == second.wall_us, "partition changed bandwidth price");
+    const auto paths = binary_frontier(terms, "j", dims, machine, widths);
+    require(paths.size() == 1 && paths.front().total.work == 4722, "lost work tie-break");
+    require(paths.front().total.wall_us == 746 / machine.bandwidth * 1e6, "memory total");
+}
+
+void
 test_binary_frontier(proofline::discovery::Machine eager) {
     using namespace proofline::discovery;
     // The same lowest-traffic split can fit a smaller budget by computing
@@ -113,6 +135,7 @@ main() {
     require(right.peak_live_bytes == 480 && right.peak_live_step == 1, "late release");
     test_binary_frontier(eager);
     test_fractional_launch_floor();
+    test_partitioned_memory_time();
     const auto diagonal = contract({"ii", "ij", "jk"}, "k", dims, device, true);
     require(diagonal[1].steps.front().cost.work == 3, "missing diagonal cost");
     const auto hyper = contract({"i", "i", "i"}, "", dims, device, false);

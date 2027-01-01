@@ -41,10 +41,10 @@ RatePlan::evaluate(const Channels& channels, double base) const {
 
 std::string_view
 binding(const roofline::Bound& bound) noexcept {
-    if (bound.seconds == bound.compute) {
+    const auto resource = bound.binding();
+    if (resource == roofline::Resource::Compute)
         return "compute";
-    }
-    return bound.seconds == bound.memory ? "memory" : "serial";
+    return resource == roofline::Resource::Memory ? "memory" : "serial";
 }
 
 roofline::Bound
