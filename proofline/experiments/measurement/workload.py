@@ -92,9 +92,14 @@ def _factory_signature(factory: Any) -> Any:
     return ["obj", type(factory).__module__, type(factory).__qualname__, attrs_sig]
 
 
+def _signature_dtype(tensor: torch.Tensor, canonical: str | None) -> str:
+    """Native observations keep the actual dtype, projections can name a common one."""
+    return canonical if canonical is not None and tensor.is_floating_point() else str(tensor.dtype)
+
+
 def _canonical_elem_sort_key(
     v: Any,
-    dtype_canon: str,
+    dtype_canon: str | None,
     include_layout: bool,
     active: set[int],
     sort_memo: dict[int, str],
@@ -107,7 +112,7 @@ def _canonical_elem_sort_key(
             return f"c:{struct.pack('!dd', v.real, v.imag).hex()}"
         return f"s:{type(v).__name__}:{v!r}"
     if torch.is_tensor(v):
-        dt_n = dtype_canon if v.is_floating_point() else str(v.dtype)
+        dt_n = _signature_dtype(v, dtype_canon)
         return f"t:{tuple(v.shape)}:{dt_n}:{int(v.is_conj())}:{int(v.is_neg())}:{bool(v.requires_grad)}"
     oid = id(v)
     if oid in active:
@@ -175,7 +180,7 @@ def _canonical_elem_sort_key(
 
 def _canonical_input_signature(
     obj: Any,
-    dtype_canon: str,
+    dtype_canon: str | None,
     include_layout: bool,
     _seen_obj: dict[int, int] | None = None,
     _seen_st: dict[tuple[Any, ...], int] | None = None,
@@ -198,7 +203,7 @@ def _canonical_input_signature(
         return seen_obj[oid_x]
 
     if torch.is_tensor(obj):
-        dt_norm = dtype_canon if obj.is_floating_point() else str(obj.dtype)
+        dt_norm = _signature_dtype(obj, dtype_canon)
         sig: dict[str, Any] = {
             "t": "tensor",
             "shape": list(obj.shape),
@@ -231,7 +236,7 @@ def _canonical_input_signature(
                 sig["base_shape"] = list(ob.shape)
                 sig["base_stride"] = list(ob.stride())
                 sig["base_offset"] = int(ob.storage_offset())
-                sig["base_dtype"] = dtype_canon if ob.is_floating_point() else str(ob.dtype)
+                sig["base_dtype"] = _signature_dtype(ob, dtype_canon)
                 sig["base_is_parameter"] = bool(type(ob) is nn.Parameter)
                 sig["base_requires_grad"] = bool(ob.requires_grad)
                 sig["base_is_conj"] = bool(ob.is_conj())

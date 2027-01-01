@@ -85,6 +85,45 @@ def test_call_snapshot_preserves_bindings_across_inputs_and_state():
     assert not pl.verify_model_equivalence(ref, Expected(), (value, value[:])).passed
 
 
+def test_sample_revision_binds_contents_aliases_versions_and_random_streams():
+    from proofline.experiments.measurement.oracle import snapshot_call, tensor_sample_revision
+    from proofline.experiments.measurement.runtime import preserve_rng
+
+    owner = torch.arange(8.0)
+    x = owner[1:]
+    model = _Tied(owner)
+    sample = tensor_sample_revision(model, (x, x))
+    assert tensor_sample_revision(*snapshot_call(model, (x, x))) == sample
+    assert tensor_sample_revision(model, (x, x[:])) != sample
+    assert tensor_sample_revision(_Tied(owner.clone()), (x, x)) != sample
+    assert tensor_sample_revision(model, (x.double(), x.double())) != sample
+    assert owner._version == 0 and owner.untyped_storage().resizable()
+    with preserve_rng():
+        torch.rand(1)
+        assert tensor_sample_revision(model, (x, x)) != sample
+    assert tensor_sample_revision(model, (x, x)) == sample
+    owner.add_(0)
+    assert tensor_sample_revision(model, (x, x)) != sample
+
+    # Same visible values, layout and version, different hidden bytes.
+    other = torch.tensor([-1.0, *range(1, 8)])
+    a, b = torch.arange(8.0)[1:], other[1:]
+    assert torch.equal(a, b) and a._version == b._version
+    assert tensor_sample_revision(None, (a,)) != tensor_sample_revision(None, (b,))
+
+
+def test_sample_revision_validates_all_backings_before_reading_any_address():
+    from proofline.experiments.measurement.oracle import tensor_sample_revision
+
+    if not hasattr(torch, "_lazy_clone") or not hasattr(torch._C, "_is_cow_tensor"):
+        pytest.skip("COW unavailable")
+    owner = torch.arange(4.0)
+    data = torch._lazy_clone(owner)
+    with pytest.raises(ValueError, match="materialized storage"):
+        tensor_sample_revision(_Tied(data), (owner,))
+    assert torch._C._is_cow_tensor(owner) and torch._C._is_cow_tensor(data)
+
+
 def test_cpu_projection_casts_an_entire_call_graph_together():
     from proofline.experiments.measurement.oracle import project_cpu_fp32
 

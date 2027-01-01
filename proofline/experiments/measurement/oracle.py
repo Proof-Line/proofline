@@ -53,6 +53,62 @@ def _state(target: Any) -> Any:
 
 
 @torch.inference_mode(False)
+@torch.no_grad()
+def tensor_sample_revision(target: Any, inputs: tuple[torch.Tensor, ...]) -> str:
+    """Identify one native tensor sample, not a workload or deployment domain.
+
+    Hash the full backing of each allocation once. Keep only the digest,
+    never argument contents, absolute addresses or random generator states.
+    This covers tensor inputs and registered bindings, not arbitrary Python.
+    """
+    from proofline._revision import revision
+
+    from .oracle_effects import bindings
+    from .runtime import rng_signature
+    from .snapshots import _storage_raw_sha256
+    from .workload import _canonical_input_signature
+
+    if _has_custom_metaclass_getattribute(type(target)):
+        raise ValueError("Cannot inspect a custom metaclass")
+    if not all(
+        type(t) is torch.Tensor or type(t) is torch.nn.Parameter for t in inputs
+    ):
+        raise ValueError("Expected ordinary tensor arguments")
+    state = bindings(target)
+    names = sorted(state)
+    tensors = (*inputs, *(state[name] for name in names))
+    snapshot_sources(tensors)  # Before storage hashes or alignment checks.
+    if any(t.is_meta for t in tensors):
+        raise ValueError("A sample identity requires materialized tensor values")
+    layout = _canonical_input_signature(tensors, None, include_layout=True)
+    allocations = {}
+    versions = []
+    for tensor, item in zip(tensors, layout["items"], strict=True):
+        key = item["storage_alias_id"]
+        if key not in allocations:
+            storage = tensor.untyped_storage()
+            allocations[key] = (
+                str(tensor.device),
+                storage.data_ptr() % 64,
+                storage.resizable(),
+                tensor.is_pinned(),
+                _storage_raw_sha256(storage),
+            )
+        versions.append(tensor._version)
+
+    return revision(
+        "tensor-sample",
+        {
+            "bindings": names,
+            "layout": layout,
+            "versions": versions,
+            "allocations": allocations,
+            "rng": repr(rng_signature()),
+        },
+    )
+
+
+@torch.inference_mode(False)
 def snapshot_call(target: _Target, inputs: _Arguments) -> tuple[_Target, _Arguments]:
     """Copy one side as a unit: an argument can be a view of module state."""
     return _copy_call(target, inputs, cpu_fp32=False)
