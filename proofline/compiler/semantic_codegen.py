@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from proofline.host.workload import WorkloadAxes
+from proofline.optimization.problem import ObservationContract
 
 if TYPE_CHECKING:
     from proofline.compiler.fx_triton_codegen import LiveModule
@@ -634,36 +635,52 @@ def _reference(tape: Execution, target: ConstraintIR, dtype: str) -> str:
     )
 
 
-def _dispatch(tape: Execution) -> str:
-    # Generated launchers specialize on linked shapes. Keep imports lazy so
-    # a package also runs on CPU hosts and preserves autograd via PyTorch.
-    signature: tuple[tuple[Shape, str], ...] = tuple(
+def _dispatch(
+    tape: Execution,
+    target: ConstraintIR,
+    kernels: tuple[str, ...],
+    contract: ObservationContract,
+) -> str:
+    """Bundle the checked selector without importing Torch during compilation."""
+    from pathlib import Path
+
+    from proofline.compiler.lowering.launcher import guard_source
+    from proofline.compiler.portable import inline_imports
+
+    root = Path(__file__).parent
+    measurement = root.parent / "experiments/measurement"
+    selector = inline_imports(
+        root / "lowering/checked.py",
+        {
+            "proofline.experiments.measurement.operands": measurement / "operands.py",
+            "proofline.experiments.measurement.values": measurement / "values.py",
+        },
+    )
+    signature = tuple(
         (node.shape, node.dtype)
         for node in tape.nodes
         if node.op in ("placeholder", "get_attr")
     )
     return f"""
 
+{guard_source()}
+{selector}
+
 _reference = run_fused_module
-_signature = {signature!r}
+
+
+def run_with_decision(model, *args):
+    expected = _reference(model, *args)
+    return select_result(
+        expected, model, args, package=__package__, guard=_pl_launchable,
+        signature={signature!r}, vendor={target.architecture_facts()["vendor"]!r},
+        names={tuple(tape.state)!r}, kernels={kernels!r},
+        atol={contract.atol!r}, rtol={contract.rtol!r},
+    )
 
 
 def run_fused_module(model, *args):
-    tensors = args + tuple(_get_attr(model, name) for name in {tuple(tape.state)!r})
-    if tensors and len(tensors) == len(_signature) and all(
-        x.is_cuda and x.device == tensors[0].device
-        and tuple(x.shape) == shape and str(x.dtype) == dtype
-        and not (torch.is_grad_enabled() and x.requires_grad)
-        for x, (shape, dtype) in zip(tensors, _signature)
-    ):
-        try:
-            from ._triton import run_fused_module as accelerated
-        except ModuleNotFoundError as issue:
-            if issue.name != "triton":
-                raise
-        else:
-            return accelerated(model, *args)
-    return _reference(model, *args)
+    return run_with_decision(model, *args)[0]
 """
 
 
@@ -717,6 +734,7 @@ def lower_semantic_to_triton(
     fuse_fp8_epilogue: bool = False,
     verify_cpu: bool = True,
     package_semantics: str | None = None,
+    package_contract: ObservationContract = ObservationContract(),
     batch_size: int = 1,
     prompt_len: int = 1,
     context_len: int | None = None,
@@ -773,6 +791,9 @@ def lower_semantic_to_triton(
             verify=entry.verify,
         )
         result.update(entry.identity)
+        kernel_ids = tuple(
+            k["kernel_id"] for k in result["kernels"] if k["pattern"] != "unfused_fallback"
+        )
         if isinstance(subject, LiveModule):
             if subject.check_entry is not None:
                 from proofline.compiler.lowering.execution import check_generated_entry
@@ -781,23 +802,23 @@ def lower_semantic_to_triton(
                     entry, subject.check_entry,
                     source=result["combined_code"],
                     constraint_revision=cap.revision(),
-                    kernel_ids=tuple(
-                        k["kernel_id"] for k in result["kernels"]
-                        if k["pattern"] != "unfused_fallback"
-                    ),
+                    kernel_ids=kernel_ids,
                 ))
             return result
         assert tape is not None
         if package_semantics is not None:
-            # Fused epilogues can change rounding relative to eager execution.
-            # Keep candidate kernels available for inspection in exact packages.
-            accelerated: bool = package_semantics == "numerical" and bool(
-                result["summary"]["n_triton_kernels"]
-            )
-            result["runtime"] = "guarded_triton" if accelerated else "torch"
-            result["entry_code"] = _reference(tape, cap, entry.dtype) + (
-                _dispatch(tape) if accelerated else ""
-            )
+            result["entry_code"] = _reference(tape, cap, entry.dtype)
+            result["runtime"] = "torch"
+            if package_semantics == "numerical" and kernel_ids:
+                result["runtime"] = "guarded_triton"
+                result["replacement"] = {
+                    "mode": "check_each_call",
+                    "reference": "linked_torch",
+                    "decision_entry": "run_with_decision",
+                    "atol": package_contract.atol,
+                    "rtol": package_contract.rtol,
+                }
+                result["entry_code"] += _dispatch(tape, cap, kernel_ids, package_contract)
         parity: Record = result["cpu_semantic_parity"]
         result["provenance"] = "SEMANTIC_IR+TRITON_CODEGEN"
         if not parity.get("skipped"):

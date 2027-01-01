@@ -19,6 +19,7 @@ from proofline.config.export import CHOICES
 from proofline.host.documents import write_report
 from proofline.host.ir import BoundTarget, SemanticInput, physical
 from proofline.host.workload import WorkloadAxes
+from proofline.optimization.problem import ObservationContract
 from proofline.source import from_ir
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ def _package(
     workload: WorkloadAxes,
     semantics: str,
     revision: str,
+    observation: ObservationContract,
 ) -> Record:
     from proofline.compiler.semantic_codegen import (
         lower_semantic_to_python,
@@ -96,6 +98,7 @@ def _package(
             dtype=dtype,
             verify_cpu=False,
             package_semantics=semantics,
+            package_contract=observation,
             **workload.resolved(),
         )
         sources["_triton.py"] = report.pop("combined_code")
@@ -360,6 +363,7 @@ def _compile(
             workload,
             policy["semantics"],
             revision,
+            ObservationContract(atol=policy["atol"], rtol=policy["rtol"]),
         )
     if emit_kernels is not None:
         planned["kernels"] = _kernels(
@@ -391,7 +395,9 @@ def compile_ir(
 
     Pass a SemanticInput to supply linkage facts. With project_root, emit_source
     and emit_patch publish the native source plan. With just emit_source the
-    package accepts state explicitly. emit_kernels writes a site-indexed bundle.
+    package accepts state explicitly. Numerical Triton packages check the
+    actual result against the linked Torch program at the configured atol
+    and rtol on each eligible call. emit_kernels writes a site-indexed bundle.
     """
     subject: SemanticInput = SemanticInput.coerce(model)
     policy: Record = effective_settings("compile")

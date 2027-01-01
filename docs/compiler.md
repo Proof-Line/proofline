@@ -83,11 +83,11 @@ plan uses the lexical program so untaken branches survive publication.
   shapes, formats and buffers. Weights stay external; shared storage needs one
   binding. The package expects unpacked tensors of the indicated PyTorch
   types. For a packed physical layout such as W4A16, `dtype` names the
-  modeled format while `reference_dtype` gives the floating execution type. Python uses PyTorch operations. `--backend triton` and `auto` also
-  emit `_triton.py`. Under `--semantics numerical`, eligible CUDA tensors
-  with the linked shapes and dtypes run fused kernels. CPU calls, gradients,
-  missing Triton, and signatures outside the specialization use the PyTorch
-  implementation. Exact and algebraic packages retain eager rounding.
+  modeled format while `reference_dtype` gives the floating execution type.
+  Python uses PyTorch operations. `--backend triton` and `auto` also emit
+  `_triton.py`. Exact and algebraic packages retain eager rounding. With
+  `--semantics numerical` and a generated kernel, the package
+  [checks the result of every invocation](#checked-numerical-packages).
 * **Kernel starters:** `--emit-kernels DIR` writes Triton sources, or CUDA
   with `--backend cuda`. `kernels.json` maps each selected implementation
   to every site ID, source term and visit count. Check each schedule's
@@ -104,6 +104,40 @@ proofline compile --from ir build/projection.json --constraints build/machine.js
   --entry Projection --input x=256,16:fp32 --semantics algebraic \
   --objective memory --project-root examples --emit-source build/edited --emit-patch build/edits.patch
 ```
+
+### Checked numerical packages
+
+The reference is the **linked tensor program**, not the original Python
+implementation. The detached compiler does not execute either path:
+`compile_contract.parity.status` stays `unmeasured`. When the manifest says
+`replacement.mode = check_each_call`, import the package and call
+`result, decision = package.run_with_decision(state, *args)` to see which
+result the ordinary `run_fused_module` entry would return.
+
+1. Evaluate the reference once on the caller's arguments. Its exceptions
+   propagate. Do not repeat custom mapping reads or module attribute accesses.
+2. For eligible inputs, execute the generated entry on one private copy of
+   the arguments and lifted state together. Check for writes, changed bindings,
+   Torch CPU/operand-device RNG changes and group fallback. A candidate exception
+   or failed check returns the already computed reference, not a retry.
+3. Require one independent dense result with matching device, dtype, shape,
+   layout and version. For floating outputs require finite pointwise
+   `abs(actual - reference) <= atol + rtol * abs(reference)` in double precision;
+   integers and Booleans must match exactly. Both limits are fixed at export.
+   For example, with `--atol 0 --rtol 0.125`, 1.125 is admissible for a
+   reference of 1, but 1.140625 is not. A reference of 0 admits no error.
+
+The checked path is for sequential, read-only calls with a plain dict or
+OrderedDict of state tensors, dense linked shapes and a common dtype, on the
+current target-vendor CUDA device or the explicit Triton CPU interpreter.
+It uses the standalone worker's private snapshot domain (ordinary tensors,
+owners at version 0 or 1, including compatible views). Other calls, including
+autograd, inference tensors, tuple or view results and missing Triton, retain
+the reference. The selector does not coordinate concurrent writers or RNG
+users. `checked:generated` describes this result only; `reference:*` explains
+a decline. Neither is kernel coverage evidence, deployment authorization or a
+speedup claim: checking includes both computations, copies and synchronization.
+Calling the private `_triton.py` directly bypasses this check.
 
 ## Inspect and materialize an FX plan
 
