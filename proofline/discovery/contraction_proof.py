@@ -10,6 +10,40 @@ from typing import Any
 from proofline._revision import revision
 
 
+def logical_tree(
+    steps: Sequence[Mapping[str, Any]],
+) -> tuple[list[dict[str, Any]], list[int]]:
+    """Split a checked, single-use path into a logical tree and evaluation order.
+
+    Number operations in left-to-right postorder, irrespective of which
+    branch ran first. Keep operand roles and axis order. The inverse map
+    lists those operation numbers in the actual execution sequence.
+    """
+    producers = {step["out_var"]: step for step in steps}
+    pending = ["out"]
+    reverse_postorder = []
+    while pending:
+        step = producers.pop(pending.pop())
+        reverse_postorder.append(step)
+        pending.extend(key for key in step["inputs"] if key in producers)
+
+    ordered = list(reversed(reverse_postorder))
+    positions = {step["out_var"]: i for i, step in enumerate(ordered)}
+    # Rename temporaries by position, never by the order of allocation.
+    labels = {name: f"tmp_{i}" for name, i in positions.items()}
+    labels["out"] = "out"
+    tree = [
+        {
+            "inputs": [labels.get(key, key) for key in step["inputs"]],
+            "pair": step["pair"],
+            "out": step["out"],
+            "out_var": labels[step["out_var"]],
+        }
+        for step in ordered
+    ]
+    return tree, [positions[step["out_var"]] for step in steps]
+
+
 def verify_contraction_tree(
     equation: str, steps: Sequence[Mapping[str, Any]]
 ) -> dict[str, Any]:

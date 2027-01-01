@@ -178,12 +178,19 @@ def _bind_contraction(
     *,
     parents: tuple[str, ...] = (),
 ) -> OptimizationCandidate:
-    certificate = row["algebraic_certificate"]
-    # Prices are observations about this derivation, not part of its identity.
-    steps = [
-        {key: step[key] for key in ("inputs", "pair", "out", "out_var")}
-        for step in row["cost_basis"]["steps"]
-    ]
+    from proofline.discovery.contraction_proof import (
+        logical_tree,
+        verify_contraction_tree,
+    )
+
+    steps, order = logical_tree(row["cost_basis"]["steps"])
+    certificate = verify_contraction_tree(boundary.to_dict()["equation"], steps)
+    path = row["algebraic_certificate"]["tree_revision"]
+    if path != certificate["tree_revision"]:
+        # Preserve the IDs of paths already in logical order. Only the
+        # schedule identifies which interleaving of the branches was priced.
+        config = {**row["config"], "path_revision": path, "evaluation_order": order}
+        row = {**row, "config": config}
     conditions = ("prepared_operands",)
     if row["backend"] == "triton":
         conditions += ("cuda_or_hip", "contiguous", "inference_mode", "no_autocast")
@@ -230,10 +237,10 @@ def transform_contraction(
         # An existing counterexample must not disappear under a new parent ID.
         tree_id = path["algebraic_certificate"]["tree_revision"]
         for item in offers.values():
-            if (
-                item.backend == "pytorch_eager"
-                and item.derivation.to_dict()["tree_revision"] == tree_id
-            ):
+            if item.backend != "pytorch_eager":
+                continue
+            path_id = item.schedule.to_dict().get("path_revision")
+            if (path_id or item.derivation.to_dict()["tree_revision"]) == tree_id:
                 return item
         if len(offers) >= limit:
             raise ValueError("Candidate budget exhausted")

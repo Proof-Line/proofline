@@ -207,6 +207,15 @@ tree returns that candidate, including any counterexample. The candidate
 limit covers the original shortlist **and** added trees. These are
 caller-proposed orders, not discoveries attributed to the optimizer.
 
+Independent branches can run in a different order without changing the
+arithmetic. The derivation numbers steps in logical left-to-right postorder.
+When the execution path differs, `candidate.schedule.to_dict()` includes
+`evaluation_order` (those zero-based step numbers in execution order) and
+`path_revision` (the checked sequence). Prices and calls follow that path.
+Two schedules can share the same sum proof, but not implementation samples,
+timings or storage peaks. Swapping the logical operands of a join changes
+the derivation.
+
 For dimensions `m=9, k=11, l=13, n=5` the changed tree reduces model work
 from 3,744 to 2,420 FLOP and the largest intermediate from 468 to 220 bytes.
 Both estimates are still 20 µs on the H100 model: two eager dispatches
