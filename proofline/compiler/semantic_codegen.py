@@ -499,7 +499,7 @@ def _program(tape: Execution) -> KernelProgram:
 
 
 def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
-    from proofline.compiler.lowering.parity import _verify_group_sequence
+    from proofline.compiler.lowering.parity import verify_synthetic_groups
 
     try:
         import torch
@@ -516,8 +516,7 @@ def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
     rng: Any = torch.Generator(device="cpu").manual_seed(0)
     args: list[Any] = []
     state: Record = {}
-    env: dict[_Value, Any] = {}
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
         for node in tape.nodes:
             if node.op not in ("placeholder", "get_attr"):
                 continue
@@ -529,21 +528,19 @@ def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
                 "i64",
                 "i32",
             ):
-                tensor: Any = torch.zeros(node.shape, dtype=torch.long)
+                tensor: Any = torch.zeros(node.shape, dtype=torch.long, device="cpu")
             elif node.dtype.removeprefix("torch.") == "bool":
-                tensor = torch.ones(node.shape, dtype=torch.bool)
+                tensor = torch.ones(node.shape, dtype=torch.bool, device="cpu")
             else:
                 tensor = torch.randn(
-                    node.shape, generator=rng, dtype=torch.float32
+                    node.shape, generator=rng, dtype=torch.float32, device="cpu"
                 ).mul_(0.1)
-            env[node] = tensor
             if node.op == "placeholder":
                 args.append(tensor)
             else:
                 state[node.target] = tensor
-        reference: Any = tape.run(state, *args)
-        result: Record = _verify_group_sequence(tape.nodes, groups, env, reference)
-    result.update(basis="synthetic_fp32_inputs_and_state", seed=0)
+        result = verify_synthetic_groups(tape, groups, state, tuple(args))
+    result["seed"] = 0
     return result
 
 

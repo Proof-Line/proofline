@@ -132,10 +132,19 @@ report carries the linked program's original revision. Compare the resulting
 kernels by their dispatch geometry and workload, not by equating revisions
 from two different source dialects.
 
-The optional `cpu_semantic_parity` check simulates the selected groups in
-PyTorch FP32. It does not run `run_fused_module` or check the emitted
-kernels at the target precision. Use the same evaluation-mode bindings
-when testing the generated entry. Neither sample authorizes deployment.
+The optional `cpu_semantic_parity` check interprets the selected groups in
+PyTorch FP32. Live calls project the entire binding graph together, while
+detached programs use seeded synthetic inputs and state. Each side gets
+its own frame for two consecutive calls. The oracle checks nested outputs,
+aliases, layouts, writes and random streams. For example, dropping
+`x.add_(0)` can fail with `STATE_DRIFT` even when `max_abs_diff` is zero.
+`n_groups_verified` counts non-view groups in a passing sequence, not
+individual proofs of intermediate results.
+
+This check does not run `run_fused_module`, simulate FP8 quantization or
+check emitted kernels at target precision. Use the same evaluation-mode
+bindings when testing the generated entry. Neither sample authorizes
+deployment.
 
 ## Native launch application
 

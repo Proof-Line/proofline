@@ -37,7 +37,9 @@ multiple measured candidates.
 Choose `forge fx-codegen` for a traceable PyTorch inference graph.
 For a live module, inspect `capture` first: even `--no-verify-cpu` requires
 a checked eager-to-FX sample. `cpu_semantic_parity` checks a PyTorch
-simulation, not the generated entry. Compare `run_fused_module` separately
+simulation, not the generated entry. Inspect `basis`, `checked_calls` and
+`first_failure`; missing writes or random draws can fail with zero output
+error. Compare `run_fused_module` separately
 with the evaluation-mode original at the intended input and state bindings.
 
 For editable

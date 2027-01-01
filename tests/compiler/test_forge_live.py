@@ -101,4 +101,86 @@ def test_inference_capture_keeps_the_caller_out_of_all_probes(verify, monkeypatc
     assert capture["input_dtypes"] == ["torch.float64"]
     assert capture["mode"] == "eval_no_grad" and capture["checked_calls"] == 2
     assert not report["deployment_authorized"]
-    assert report["cpu_semantic_parity"].get("skipped", False) is not verify
+    parity = report["cpu_semantic_parity"]
+    assert parity.get("skipped", False) is not verify
+    if verify:
+        assert parity["verified"] and parity["checked_calls"] == 2
+        assert parity["basis"] == "live_cpu_fp32_projection"
+        assert not parity["executed_generated_code"]
+
+
+@pytest.mark.parametrize("dropped", ["rand_like", "add_"])
+def test_parity_detects_omitted_effects_without_value_drift(dropped, monkeypatch):
+    from proofline.compiler import fx_triton_codegen as forge
+
+    class Effects(nn.Module):
+        def forward(self, x):
+            torch.rand_like(x)
+            x.add_(0)
+            return {"value": x + 1, "alias": (x,)}
+
+    partition = forge.partition_program
+
+    def broken(program):
+        return [
+            group for group in partition(program) if group["out_node"].name != dropped
+        ]
+
+    monkeypatch.setattr(forge, "partition_program", broken)
+    x = torch.ones(2, 4)
+    rng = torch.get_rng_state()
+    result = lower(Effects(), x, dtype="fp32")
+    parity = result["cpu_semantic_parity"]
+    assert not parity["verified"]
+    assert parity["verdict"] == "STATE_DRIFT" and parity["max_abs_diff"] == 0
+    assert parity["n_groups_verified"] == 0
+    assert result["provenance"] == "FX_TRITON_CODEGEN+CPU_PARITY_FAILED"
+    assert x._version == 0 and torch.equal(torch.get_rng_state(), rng)
+
+
+def test_parity_measures_a_later_mismatch_on_the_same_private_frame(monkeypatch):
+    from proofline.compiler import fx_triton_codegen as forge
+
+    class Update(nn.Module):
+        def forward(self, x):
+            x.add_(1)
+            return x + 1
+
+    partition = forge.partition_program
+
+    def wrong_operation(program):
+        groups = partition(program)
+        output = groups[-1]
+        desc = output["pw_descs"][output["out_node"]]
+        desc.update(op="mul", rhs=2)
+        return groups
+
+    monkeypatch.setattr(forge, "partition_program", wrong_operation)
+    x = torch.zeros(4)
+    parity = lower(Update(), x)["cpu_semantic_parity"]
+    assert not parity["verified"]
+    assert parity["first_failure"]["call_index"] == 1
+    assert parity["max_abs_diff"] == 1
+    assert parity["rms_rel_err"] == pytest.approx(1 / 13**0.5)
+    assert x._version == 0 and x.eq(0).all()
+
+
+def test_projected_group_execution_keeps_overlaps_and_registered_writes():
+    class Write(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("step", torch.zeros(1, dtype=torch.float64))
+
+        def forward(self, a, b):
+            a.add_(1)
+            self.step.add_(1)
+            return b + self.step, (a, b)
+
+    x = torch.zeros(12, dtype=torch.float64)
+    model = Write()
+    result = lower(model, (x[:8], x[4:]))
+    parity = result["cpu_semantic_parity"]
+    assert parity["verified"] and parity["max_abs_diff"] == 0
+    assert parity["checked_calls"] == 2
+    assert x.eq(0).all() and model.step.eq(0).all()
+    assert x._version == model.step._version == 0
