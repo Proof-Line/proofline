@@ -1683,7 +1683,7 @@ def verify_fx_equivalence(
     allow_all_exceptions: bool = True,
 ) -> FxEquivalenceReport:
     """Differentially verify `optimize_fx_module(model, example_inputs)` across `num_calls` runs."""
-    from proofline.compiler.fx_capture import _check_scope
+    from proofline.compiler.fx_capture import _check_scope, _trace_snapshot
     from proofline.compiler.fx_rewrites import optimize_fx_module
 
     if num_calls < 1:
@@ -1768,6 +1768,26 @@ def verify_fx_equivalence(
             failures=tuple(failures),
             verdict=verdict,
             suggested_action=action,
+        )
+
+    if allow_all_exceptions and stats.get("capture_exception_only"):
+        # Exception parity is a diagnostic request, not a usable capture.
+        # Replay the unedited graph, never the returned eager fallback.
+        with preserve_rng(), torch.no_grad():
+            opt = _trace_snapshot(model)
+    elif stats.get("capture_refuted") or stats.get("capture_unknown"):
+        refuted = bool(stats.get("capture_refuted"))
+        reason = "capture_refuted" if refuted else "capture_unknown"
+        failure = FxEquivalenceFailure(-1, reason, "No faithful FX graph for this sample")
+        return FxEquivalenceReport(
+            passed=False,
+            semantics=semantics,
+            num_calls=num_calls,
+            checked_calls=stats["capture_checked_calls"],
+            stats=stats,
+            failures=(*failures, failure),
+            verdict="CAPTURE_DRIFT" if refuted else "CAPTURE_UNKNOWN",
+            suggested_action="Inspect eager vs. initial FX behavior before attempting any rewrite.",
         )
 
     mrep = verify_model_equivalence(

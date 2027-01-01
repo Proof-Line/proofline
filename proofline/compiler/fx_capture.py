@@ -3,22 +3,26 @@
 from __future__ import annotations
 
 import dis
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Literal
 
 import torch
 from torch import fx, nn
 from torch.fx.passes.shape_prop import ShapeProp
 
+from proofline._revision import revision
 from proofline.experiments.measurement.code_inspection import _class_has_unisolated_state
 from proofline.experiments.measurement.copy_policy import (
     _HOOK_DICT_ATTRS,
     _has_global_nn_module_hooks,
 )
+from proofline.experiments.measurement.inputs import _validate_supported_input_graph
 from proofline.experiments.measurement.inspection import (
     _static_module_registry,
     _static_named_modules,
 )
 from proofline.experiments.measurement.oracle import snapshot_call
+from proofline.experiments.measurement.runtime import preserve_rng
 from proofline.experiments.measurement.type_inspection import (
     _has_custom_metaclass_getattribute,
     _static_cls_attr,
@@ -200,6 +204,58 @@ def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
     return fx.GraphModule(snapshot, graph)
 
 
+@dataclass(frozen=True, slots=True)
+class Capture:
+    """A failed capture has no graph for a solver or code generator to use."""
+
+    kind: Literal["refuted", "unknown", "sampled"]
+    checked_calls: int
+    reason: str
+    graph: fx.GraphModule | None = None
+
+    def require_graph(self) -> fx.GraphModule:
+        if self.graph is None:
+            raise ValueError(f"Eager-to-FX capture {self.kind}: {self.reason}")
+        return self.graph
+
+
+@torch.inference_mode(False)
+@torch.no_grad()
+@preserve_rng()
+def check_capture(model: nn.Module, inputs: tuple[Any, ...]) -> Capture:
+    """Compare eager with the untouched graph, before even a no-op plan.
+
+    This is a two-call observation on the supplied bindings, not a proof
+    for different values, layouts, states or for a lowered implementation.
+    """
+    from proofline.compiler.op_contract_probe import verify_model_equivalence
+
+    _validate_supported_input_graph(inputs)
+    with preserve_rng():
+        gm = _trace_snapshot(model)
+    report = verify_model_equivalence(model, gm, inputs, num_calls=2, rtol=0, atol=0)
+    count = report.checked_calls
+    if not report.passed and report.verdict != "ALL_CALLS_RAISED":
+        return Capture("refuted", count, report.failures[0].detail)
+    if report.verdict == "ALL_CALLS_RAISED":
+        return Capture("unknown", count, "exception_only")
+    if count != report.num_calls or report.nonfinite_detected:
+        return Capture("unknown", count, "incomplete or non-finite sample")
+
+    gm.meta["proofline_capture"] = {
+        "scope": "eager_to_fx",
+        "kind": "sampled",
+        "initial_code_revision": revision("fx-forward", gm.code),
+        "checked_calls": count,
+        "mode": "eval_no_grad",
+        "rtol": 0,
+        "atol": 0,
+        "deployment_authorized": False,
+    }
+    return Capture("sampled", count, "matched", gm)
+
+
+@preserve_rng()
 def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
     # A shape probe must NEVER mutate any parameter or buffer of `gm`
     # (for example, nn.Embedding(max_norm=...) renormalizes weight in place).

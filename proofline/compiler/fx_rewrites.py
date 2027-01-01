@@ -15,11 +15,11 @@ from proofline._native.rewrites import Action, Kind
 from proofline.compiler.fx_capture import (
     _evaluation_copy,
     _propagate_shapes,
-    _trace_snapshot,
+    _trace_snapshot as _trace_snapshot,
+    check_capture,
 )
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
-from proofline.experiments.measurement.inputs import _validate_supported_input_graph
 from proofline.experiments.measurement.runtime import preserve_rng
 from proofline.semantics import Effect, Region, capture_fx
 
@@ -461,20 +461,22 @@ def _pack(gm: fx.GraphModule, calls: list[fx.Node], number: int) -> list[fx.Node
         return items
 
 
+_COUNTER: dict[Action, str] = {
+    Action.FOLD: "eval_bn_folded",
+    Action.SUBSTITUTE: "zero_identity_eliminated",
+    Action.ZERO: "zero_identity_eliminated",
+    Action.REUSE: "cse_eliminated",
+    Action.REASSOCIATE: "reassociated_matmul_chains",
+    Action.PACK: "fused_shared_input_linear_groups",
+}
+
+
 def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
     values: list[fx.Node] = list(gm.graph.nodes)
     effects: set[fx.Node] = {values[i] for i in plan.effects}
-    counter: dict[Action, str] = {
-        Action.FOLD: "eval_bn_folded",
-        Action.SUBSTITUTE: "zero_identity_eliminated",
-        Action.ZERO: "zero_identity_eliminated",
-        Action.REUSE: "cse_eliminated",
-        Action.REASSOCIATE: "reassociated_matmul_chains",
-        Action.PACK: "fused_shared_input_linear_groups",
-    }
-    stats: dict[str, int] = dict.fromkeys(counter.values(), 0)
+    stats: dict[str, int] = dict.fromkeys(_COUNTER.values(), 0)
     for edit in plan.edits:
-        key: str = counter[edit.action]
+        key: str = _COUNTER[edit.action]
         number: int = stats[key]
         stats[key] += 1
         members: list[int] = edit.members
@@ -542,8 +544,6 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
 
 
 def _input_contiguity_flags(supplied: tuple[Any, ...], placeholder_count: int) -> list[bool] | None:
-    if supplied and all(isinstance(x, int) and not isinstance(x, bool) for x in supplied):
-        return [True] * placeholder_count
     if supplied and all(torch.is_tensor(x) for x in supplied) and len(supplied) == placeholder_count:
         return [bool(x.is_contiguous()) for x in supplied]
     return None
@@ -559,14 +559,14 @@ def optimize_fx_module(
     semantics: str = "algebraic",
     verify: bool = False,
     tcb: str = "auto",
-) -> tuple[fx.GraphModule, dict[str, int]]:
+) -> tuple[nn.Module, dict[str, int]]:
     """Return a detached evaluation snapshot and per-pass rewrite counts.
 
     Algebraic identities assume ordinary finite tensors. Shape-dependent
     choices specialize to the supplied example, as in the original FX API.
     Use semantics="exact" for pure expression reuse alone.
-    Pass `verify=True` to run the dynamic multi-call differential oracle
-    automatically and fall back `algebraic -> exact -> untouched` on drift.
+    The eager-to-FX sample is mandatory. Pass `verify=True` for a separate
+    post-rewrite sample and fall back `algebraic -> exact -> eager` on drift.
     `tcb` controls the Lean 4 DAG TCB static gate (`"auto"`, `"required"`, `"off"`).
     """
     if tcb not in ("auto", "required", "off"):
@@ -575,24 +575,32 @@ def optimize_fx_module(
     supplied: tuple[Any, ...] = (
         tuple(example_input) if isinstance(example_input, (tuple, list)) else (example_input,)
     )
-    _validate_supported_input_graph(supplied)
-    gm: fx.GraphModule = _trace_snapshot(model)
+    if supplied and all(type(x) is int for x in supplied):
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        supplied = (torch.randn(supplied, generator=gen, device="cpu", dtype=torch.float32),)
+    capture = check_capture(model, supplied)
+    gm = capture.graph
+    if gm is None:
+        # The fault predates planning. Retrying another rewrite policy
+        # or certifying an unchanged graph cannot repair it.
+        fallback = dict.fromkeys(_COUNTER.values(), 0)
+        fallback.update({
+            "capture_checked_calls": capture.checked_calls,
+            f"capture_{capture.kind}": 1,
+            "verification_fallback": 2,
+            "verification_passed": 0,
+        })
+        if capture.reason == "exception_only":
+            fallback["capture_exception_only"] = 1
+        return _evaluation_copy(model), fallback
+
     placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
-    if supplied and all(isinstance(x, int) for x in supplied):
-        for ph in placeholders:
-            ph.meta["proofline_input_pure"] = True
-    else:
-        for ph, arg in zip(placeholders, supplied):
-            ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
+    for ph, arg in zip(placeholders, supplied):
+        ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
     if semantics != "exact" and policy.enabled.intersection(
         {"identities", "matrix_chain", "eval_batch_norm"}
     ):
-        inputs: tuple[torch.Tensor, ...]
-        if supplied and all(torch.is_tensor(x) for x in supplied):
-            inputs = supplied
-        else:
-            inputs = (torch.zeros(*example_input, dtype=torch.float32),)
-        _propagate_shapes(gm, inputs)
+        _propagate_shapes(gm, supplied)
     orig_tcb_snapshot: tuple[str, str, str] | None = None
     in_contig = _input_contiguity_flags(supplied, len(placeholders))
     if tcb != "off":
@@ -662,39 +670,24 @@ def optimize_fx_module(
             return gm_exact, stats_exact
         untouched = _evaluation_copy(model)
         zero_stats = dict.fromkeys(stats, 0)
+        zero_stats["capture_checked_calls"] = capture.checked_calls
         zero_stats["tcb_verified"] = 0
         zero_stats["tcb_fallback"] = 2
         if verify:
-            zero_stats["verification_passed"] = 1
+            zero_stats["verification_passed"] = 0
             zero_stats["verification_fallback"] = 2
         return untouched, zero_stats
 
-    if (verify or tcb == "required") and tcb_verified_flag is not None:
-        stats["tcb_verified"] = tcb_verified_flag
+    if verify or tcb == "required":
+        stats["capture_checked_calls"] = capture.checked_calls
+        if tcb_verified_flag is not None:
+            stats["tcb_verified"] = tcb_verified_flag
 
     if verify:
         from proofline.compiler.op_contract_probe import verify_model_equivalence
 
-        verify_inputs: Any
-        if supplied and all(torch.is_tensor(x) for x in supplied):
-            verify_inputs = supplied
-        elif supplied and all(isinstance(x, int) and not isinstance(x, bool) for x in supplied):
-            gen = torch.Generator().manual_seed(0)
-            verify_inputs = (torch.randn(*supplied, generator=gen, dtype=torch.float32),)
-        else:
-            verify_inputs = example_input
-
-        rep = verify_model_equivalence(
-            model,
-            gm,
-            verify_inputs,
-            num_calls=2,
-            check_strides=True,
-            check_data_ptr_independence=True,
-            check_state_parity=True,
-            eval_mode=True,
-        )
-        if rep.passed:
+        rep = verify_model_equivalence(model, gm, supplied)
+        if rep.passed and rep.checked_calls == rep.num_calls and not rep.nonfinite_detected:
             stats["verification_passed"] = 1
             stats["verification_fallback"] = 0
         elif semantics != "exact":
@@ -709,21 +702,11 @@ def optimize_fx_module(
             stats_exact["verification_fallback"] = max(1, int(stats_exact.get("verification_fallback", 0)))
             return gm_exact, stats_exact
         else:
-            # Conservative fallback: return an untraced deep copy of the original model
-            # (never re-tracing a potentially divergent FX graph) and verify it too.
-            untouched = _evaluation_copy(model)
-            fb_rep = verify_model_equivalence(
-                model,
-                untouched,
-                verify_inputs,
-                num_calls=2,
-                check_strides=True,
-                check_data_ptr_independence=True,
-                check_state_parity=True,
-                eval_mode=True,
-            )
-            zero_stats = dict.fromkeys(stats, 0)
-            zero_stats["verification_passed"] = 1 if fb_rep.passed else 0
-            zero_stats["verification_fallback"] = 2
-            return untouched, zero_stats
+            zero_stats = dict.fromkeys(_COUNTER.values(), 0)
+            zero_stats.update({
+                "capture_checked_calls": capture.checked_calls,
+                "verification_passed": 0,
+                "verification_fallback": 2,
+            })
+            return _evaluation_copy(model), zero_stats
     return gm, stats

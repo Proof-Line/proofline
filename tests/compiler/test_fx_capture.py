@@ -91,3 +91,70 @@ def test_reject_non_local_state_before_tracing_either_branch(check):
     with pytest.raises(ValueError, match="isolate"):
         check(model, torch.zeros(4))
     assert not events
+
+
+class _LostWrite(nn.Module):
+    def forward(self, x):
+        if torch.is_tensor(x):
+            x.add_(1)
+        return x + 2
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+@pytest.mark.parametrize("verify", [False, True])
+def test_failed_capture_never_reaches_planning_or_becomes_its_own_reference(
+    monkeypatch, semantics, verify
+):
+    from proofline.compiler import fx_rewrites
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("a failed eager-to-FX check cannot enter the rewrite solver")
+
+    monkeypatch.setattr(fx_rewrites, "_plan", forbidden)
+    model = _LostWrite()
+    x = torch.zeros(2)
+    assert torch.fx.symbolic_trace(model)(x).eq(2).all()
+    opt, stats = optimize_fx_module(
+        model, x, semantics=semantics, verify=verify, tcb="required"
+    )
+    assert not isinstance(opt, torch.fx.GraphModule)
+    assert opt is not model and x._version == 0 and x.eq(0).all()
+    assert stats["capture_refuted"] == 1 and stats["verification_fallback"] == 2
+    assert not stats.get("tcb_verified") and not stats.get("verification_passed")
+    assert opt(x).eq(3).all() and x._version == 1
+    assert opt(x).eq(4).all() and x._version == 2
+
+
+def test_capture_diagnosis_does_not_compare_the_reference_with_its_fallback():
+    r = verify_fx_equivalence(_LostWrite(), torch.zeros(2))
+    assert not r.passed and r.verdict == "CAPTURE_DRIFT"
+    assert r.failures[0].check == "capture_refuted"
+
+
+def test_observed_capture_is_not_a_rewrite_proof():
+    class Repeat(nn.Module):
+        def forward(self, x):
+            return torch.sin(x) + torch.sin(x)
+
+    x = torch.randn(4)
+    opt, stats = optimize_fx_module(
+        Repeat(), x, semantics="exact", verify=True, tcb="off"
+    )
+    assert isinstance(opt, torch.fx.GraphModule) and stats["cse_eliminated"] == 1
+    assert stats["verification_passed"] == 1 and "tcb_verified" not in stats
+    evidence = opt.meta["proofline_capture"]
+    assert evidence["kind"] == "sampled" and evidence["scope"] == "eager_to_fx"
+    assert evidence["checked_calls"] == 2 and evidence["deployment_authorized"] is False
+    assert stats["capture_checked_calls"] == 2
+    assert torch.equal(opt(x), Repeat()(x))
+
+
+def test_tolerance_cannot_excuse_drift_before_rewriting():
+    class Tiny(nn.Module):
+        def forward(self, x):
+            return x + (1e-7 if torch.is_tensor(x) else 0.0)
+
+    x = torch.zeros(4)
+    opt, stats = optimize_fx_module(Tiny(), x, verify=True)
+    assert torch.equal(opt(x), Tiny()(x))
+    assert stats["capture_refuted"] == 1

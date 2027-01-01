@@ -37,6 +37,12 @@ A pass covers the checked bindings and calls, not all future inputs or states.
 proofline verify fx model.py:Block --input 4,64 --semantics algebraic --stress-layouts --json
 ```
 
+Check `CAPTURE_DRIFT` or `CAPTURE_UNKNOWN` before investigating rewrites.
+`optimize_fx_module` always samples eager versus the initial FX graph.
+An eager fallback is not a passing graph. Explicit exception-only parity
+does not supply a successful execution sample. The optional final numerical
+check and Lean graph checker answer different questions.
+
 FX tracing and its diagnostic retry require already constructed,
 self-contained modules. Remove global hooks, external writable caches or
 stateful closures from the experiment first. A refusal is not a matching

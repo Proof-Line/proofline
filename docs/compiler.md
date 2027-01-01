@@ -142,6 +142,22 @@ tolerance evidence collected separately. An FX result is a detached,
 shape-specific evaluation snapshot. Use the [source exporter](source-export.md)
 for runtime specialization and a loadable replacement with live parameters.
 
+Before planning, `optimize_fx_module` compares the original evaluation program
+against the **unmodified** FX graph on two consecutive private calls, with no
+numerical tolerance. This check runs even with `verify=False` or `tcb="off"`.
+For example, a Python `if torch.is_tensor(x): x.add_(1)` can disappear during
+symbolic tracing. Proving an identity rewrite on that graph would not recover
+the lost write. On drift or an inconclusive sample the optimizer returns an
+untraced evaluation copy (`verification_fallback=2`, `verification_passed=0`);
+if the original state cannot be isolated it refuses the input instead.
+
+A successful graph carries `graph_module.meta["proofline_capture"]` describing
+the **initial** forward source and the sample window. The code revision does not
+identify parameter bytes, runtime inputs or later edits. `verify=True` requests
+a separate eager-versus-final observation. `tcb_verified` concerns the
+supported graph rewrite only. None of these results alone authorizes replacing
+the live Python program on other arguments or future states.
+
 For native callers, `transformation::rewrites::plan_rewrites` operates on a
 single region and its traits in topological order. Operator signatures intern
 the operator and literal argument structure; value IDs are compared separately
