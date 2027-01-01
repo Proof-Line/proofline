@@ -1,5 +1,7 @@
 """CPU probe, local roofline and feedback never replace a target prediction."""
 
+import math
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -56,21 +58,30 @@ def test_actual_cpu_probe_is_a_separate_pricing_domain(tmp_path):
     local = run.estimate(b, profile_id=probe["profile_id"])
     assert local["basis"] == "cpu_estimate"
     assert local["latency_us"] > 0 and local["cost_usd"] is None
-    assert local["latency_us"] == sum(s["us"] for s in local["steps"])
-    assert local["steps"][0]["binding"] in {"compute", "memory", "serial"}
     rates = probe["rates"]
-    # The raw CPU price uses only the measured rates and the step demand.
     cost = next(e for e in run.inspect(b).evidence if e.claim == "cost")
     demand = cost.details.to_dict()["steps"]
-    assert local["latency_us"] == pytest.approx(
-        sum(
-            max(
-                s["flops"] / rates["F_fp32"],
-                s["hbm_bytes"] / rates["BW"],
-                rates["tau_eager"],
-            )
-            * 1e6
-            for s in demand
+    # Check every standalone time, then price only the demand that binds.
+    work = traffic = launches = 0
+    for i, (step, row) in enumerate(zip(demand, local["steps"], strict=True)):
+        times = {
+            "compute": step["flops"] / rates["F_fp32"],
+            "memory": step["hbm_bytes"] / rates["BW"],
+            "serial": rates["tau_eager"],
+        }
+        binding = max(times, key=times.__getitem__)
+        assert row == {"step": i, "binding": binding, "us": times[binding] * 1e6}
+        if binding == "compute":
+            work += step["flops"]
+        elif binding == "memory":
+            traffic += step["hbm_bytes"]
+        else:
+            launches += 1
+    assert local["latency_us"] == math.fsum(
+        (
+            work / rates["F_fp32"] * 1e6,
+            traffic / rates["BW"] * 1e6,
+            launches * (rates["tau_eager"] * 1e6),
         )
     )
     rates["tau_eager"] = 1000
@@ -84,6 +95,42 @@ def test_actual_cpu_probe_is_a_separate_pricing_domain(tmp_path):
     assert run.compare() == target
     with pytest.raises(ValueError, match="Trial budget"):
         run.profile_cpu(gemm_n=128)
+
+
+@pytest.mark.parametrize(("bandwidth", "allowed"), [(1e9, True), (3.7e9, False)])
+def test_identical_rates_give_identical_limits_and_sensitivity(
+    tmp_path, monkeypatch, bandwidth, allowed
+):
+    from proofline.hardware import measure_machine
+
+    # With these rates the two divisions round in opposite directions
+    # relative to pricing the full 1436 + 908 bytes at once.
+    raw = 2344 / bandwidth * 1e6
+    limit = raw if allowed else math.nextafter(raw, 0)
+    rates = {"BW": bandwidth, "tau_eager": 1e-7, "F_fp32": 1e12}
+    target = replace(pl.GPU_PRESETS["h100"], **rates)
+    run = _run(tmp_path, device=target, max_latency_us=limit)
+    key = next(
+        k for k in run.ids if run.inspect(k).origin == "einsum_left_to_right_baseline"
+    )
+
+    def probe(device, *, n):
+        return {"backend": "cpu", **rates}
+
+    monkeypatch.setattr(measure_machine, "measure", probe)
+    profile_id = run.profile_cpu(gemm_n=128)["profile_id"]
+    local = run.estimate(key, profile_id=profile_id)
+    assert [s["binding"] for s in local["steps"]] == ["memory", "memory"]
+    assert local["latency_us"] == run.estimate(key)["latency_us"] == raw
+    expected = [] if allowed else ["latency_above_limit"]
+    for profile in (None, profile_id):
+        card = run.explain(key, profile_id=profile)
+        assert card["exclusions"] == expected
+        assert card["assumptions"]["extra_us_if_twice_as_slow"] == {
+            "bandwidth": raw,
+            "compute": 0,
+            "dispatch": 0,
+        }
 
 
 def test_a_probe_does_not_apply_to_another_thread_count(tmp_path, monkeypatch):

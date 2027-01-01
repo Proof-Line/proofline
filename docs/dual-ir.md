@@ -378,7 +378,12 @@ dispatch proxy and observed spreads. It is not the target preset, even
 when the preset names a CPU. For dense Torch contractions the local
 estimate reuses the existing work and traffic per step. The native
 roofline prices each call with the measured rates and reports which
-term binds. It does not borrow target latency, workspace or hourly price.
+term binds. As in [contraction search](discovery.md), the total prices
+the combined demand of the steps bound by each resource. Use that total,
+not a sum of the individually converted step times: at 1 GB/s, two memory
+steps of 1,436 and 908 bytes fit a 2.344 µs cap exactly in this model.
+The local model counts one eager dispatch per emitted Torch call, including
+final views. It does not borrow target latency, workspace or hourly price.
 These rates are proxies, not measurements of `einsum` itself.
 
 Only subsequent trials in the same observed environment refer to this

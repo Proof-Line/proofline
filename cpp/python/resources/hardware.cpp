@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 
 #include <tuple>
+#include <utility>
 
 namespace py = pybind11;
 
@@ -58,6 +59,25 @@ bind_hardware(py::module_& m) {
                 );
             }
             return output;
+        },
+        py::call_guard<py::gil_scoped_release>()
+    );
+    m.def(
+        "price_sequence_us",
+        [](const std::vector<std::array<double, 3>>& rows,
+           double throughput,
+           double bandwidth,
+           double step_seconds) {
+            std::vector<SerialStep> steps;
+            steps.reserve(rows.size());
+            for (const auto& [work, traffic, launches] : rows)
+                steps.push_back({work, traffic, launches});
+            const auto price = price_sequence(steps, throughput, bandwidth, step_seconds);
+            std::vector<std::pair<double, std::string_view>> terms;
+            terms.reserve(rows.size());
+            for (const auto& bound : price.steps)
+                terms.emplace_back(bound.seconds * 1e6, binding(bound));
+            return std::pair{price.total_us, std::move(terms)};
         },
         py::call_guard<py::gil_scoped_release>()
     );

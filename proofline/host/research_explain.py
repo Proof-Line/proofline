@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
-import math
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import hardware
 from proofline._revision import revision
 from proofline.compiler.forge.einsum import MATRIX_ENTRY
 from proofline.host.experiment_plan import cpu_entry
-from proofline.host.research_reports import _checks, _price
+from proofline.host.research_reports import _checks, _price, _serial_demands
 from proofline.optimization.candidate import OptimizationCandidate, ScopedEvidence
 
 if TYPE_CHECKING:
@@ -39,17 +38,13 @@ def _sensitivity(
         peak = profile.peak_flops(candidate.precision)
         bandwidth, dispatch = profile.bandwidth(), profile.eager_seconds()
 
-    # The local eager model charges every emitted Torch call, including views.
-    demands = [
-        (s["flops"], s["hbm_bytes"], 1 if local else s["modeled_launches"])
-        for s in steps
-    ]
+    demands = _serial_demands(steps, local=local)
 
     def total_us(f: float, bw: float, launch: float) -> float:
-        return sum(hardware.score(*s, f, bw, launch) * 1e6 for s in demands)
+        return hardware.price_sequence_us(demands, f, bw, launch)[0]
 
     baseline = total_us(peak, bandwidth, dispatch)
-    if not math.isclose(price["latency_us"], baseline, rel_tol=1e-12):
+    if price["latency_us"] != baseline:
         raise ValueError("Sensitivity assumptions do not reproduce the issued price")
     effects = {
         "compute": total_us(peak / 2, bandwidth, dispatch) - baseline,

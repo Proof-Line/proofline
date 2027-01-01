@@ -80,6 +80,35 @@ rank(std::span<const Demand> demands, double bandwidth, double step_seconds) {
     return ranked;
 }
 
+SerialPrice
+price_sequence(
+    std::span<const SerialStep> steps,
+    double throughput,
+    double bandwidth,
+    double step_seconds
+) {
+    const auto positive = [](double n) { return std::isfinite(n) && n > 0; };
+    const auto nonnegative = [](double n) { return std::isfinite(n) && n >= 0; };
+    if (!positive(throughput) || !positive(bandwidth) || !nonnegative(step_seconds))
+        throw std::invalid_argument("Expected finite positive rates and nonnegative dispatch time");
+
+    roofline::SerialDemand active;
+    SerialPrice price{};
+    price.steps.reserve(steps.size());
+    for (const auto& [work, traffic, launches] : steps) {
+        if (!nonnegative(work) || !nonnegative(traffic) || !nonnegative(launches))
+            throw std::invalid_argument("Expected finite nonnegative serial demands");
+        const auto bound =
+            roofline::evaluate(work, traffic, launches, throughput, bandwidth, step_seconds);
+        active.add(bound, work, traffic, launches);
+        price.steps.push_back(bound);
+    }
+    price.total_us = active.microseconds(throughput, bandwidth, step_seconds);
+    if (!std::isfinite(price.total_us))
+        throw std::overflow_error("Non-finite serial price");
+    return price;
+}
+
 DispatchCost
 fit_dispatch(std::span<const double> counts, std::span<const double> residuals, double prior) {
     if (counts.size() != residuals.size()) {

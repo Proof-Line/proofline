@@ -73,6 +73,16 @@ def estimate(candidate: OptimizationCandidate, hourly_usd: float | None) -> Reco
     }
 
 
+def _serial_demands(
+    steps: Sequence[Record], *, local: bool
+) -> list[tuple[float, float, int]]:
+    # Every generated Torch step calls einsum, even a zero-charge target view.
+    return [
+        (s["flops"], s["hbm_bytes"], 1 if local else s["modeled_launches"])
+        for s in steps
+    ]
+
+
 def cpu_estimate(candidate: OptimizationCandidate, profile: FrozenFacts) -> Record:
     """Reuse the per-step demands, not the target's rates, price or workspace."""
     import torch
@@ -97,15 +107,13 @@ def cpu_estimate(candidate: OptimizationCandidate, profile: FrozenFacts) -> Reco
     )
     evidence = _price(candidate)
     facts = evidence.details.to_dict()
-    steps = facts["steps"]
-    # Every generated Torch step calls einsum, including output permutations.
-    demands = [(s["flops"], s["hbm_bytes"], 1, throughput) for s in steps]
-    prices = hardware.rank(demands, bandwidth, launch)
+    demands = _serial_demands(facts["steps"], local=True)
+    total, prices = hardware.price_sequence_us(demands, throughput, bandwidth, launch)
     terms = [
-        {"step": index, "binding": binding, "us": seconds * 1e6}
-        for index, seconds, binding, _ in sorted(prices)
+        {"step": index, "binding": binding, "us": us}
+        for index, (us, binding) in enumerate(prices)
     ]
-    cost = EntryCost(latency_us=sum(term["us"] for term in terms))
+    cost = EntryCost(latency_us=total)
     result = {
         "candidate_id": candidate.revision,
         "profile_id": probe["profile_id"],
