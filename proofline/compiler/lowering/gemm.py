@@ -20,6 +20,7 @@ from proofline.compiler.lowering.expressions import (
 )
 from proofline.compiler.lowering.patterns import _node_tensor_meta
 from proofline.config import current_config
+from proofline.compiler.lowering.launcher import TensorPort, epilogue_inputs, tensor_parameters
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 
@@ -157,15 +158,7 @@ def _emit_gemm_epilogue_kernel(
         dot_prec = ", input_precision='ieee'"
 
     has_bias = g["bias_kind"] is not None
-    # Deduplicate external epilogue tensor inputs
-    ext_tensors: list[tuple[Any, str, str]] = []  # (fx_node, bcast_kind, param_name)
-    ext_node_to_param: dict[Any, tuple[str, str]] = {}
-    for st in ep_steps:
-        en = st["ext_node"]
-        if en is not None and en not in ext_node_to_param:
-            pname = f"ep{len(ext_tensors)}"
-            ext_tensors.append((en, st["ext_bcast"], pname))
-            ext_node_to_param[en] = (pname, st["ext_bcast"])
+    ext_tensors, ext_node_to_param = epilogue_inputs(ep_steps)
 
     # Build kernel signature
     sig_ptrs = ["a_ptr", "b_ptr"]
@@ -259,11 +252,15 @@ def _emit_gemm_epilogue_kernel(
     runner_cls = f"{kernel_id.title().replace('_', '')}GraphRunner"
 
     # Launcher signature
-    l_args = ["a: torch.Tensor", "b: torch.Tensor"]
+    weight_shape = (g["n"], g["k"]) if g["transpose_b"] else (g["k"], g["n"])
+    ports = [
+        TensorPort.value("a", g["a_node"]),
+        TensorPort.bound("b", g, weight_shape),
+    ]
     if has_bias:
-        l_args.append("bias: torch.Tensor")
-    for _, _, pname in ext_tensors:
-        l_args.append(f"{pname}: torch.Tensor")
+        ports.append(TensorPort.bound("bias", g, (g["n"],)))
+    ports.extend(TensorPort.value(name, node) for node, _, name in ext_tensors)
+    l_args = tensor_parameters(ports)
     if fp8_ep:
         l_args.append("return_fp8: bool = False")
 
@@ -431,7 +428,6 @@ def _emit_gemm_epilogue_kernel(
         "standalone_code": standalone_code,
         "kernel_and_launcher_code": kernel_body_str + "\n" + launcher_str,
         "launcher_name": lfn,
-        "ext_tensors": ext_tensors,
-        "has_bias": has_bias,
-        "fp8_epilogue": fp8_ep,
+        "ports": ports,
+        "outputs": [group["out_node"]],
     }

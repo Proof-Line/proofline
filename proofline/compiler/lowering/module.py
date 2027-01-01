@@ -1,4 +1,4 @@
-"""Module for fx_triton_codegen."""
+"""Stitch ordered launcher calls and original framework expressions."""
 
 from __future__ import annotations
 
@@ -12,6 +12,21 @@ from proofline.compiler.lowering.types import _safe_ident
 from proofline.hardware.constraints import ConstraintIR
 
 
+def _value(obj: Any, names: Mapping[Any, str]) -> str:
+    """Render graph references and literals in an argument or the returned tree."""
+    if hasattr(obj, "all_input_nodes"):
+        return names[obj]
+    if isinstance(obj, tuple):
+        elements = ", ".join(_value(x, names) for x in obj)
+        return f"({elements},)" if len(obj) == 1 else f"({elements})"
+    if isinstance(obj, list):
+        return "[" + ", ".join(_value(x, names) for x in obj) + "]"
+    if isinstance(obj, dict):
+        pairs = (f"{_format_py_literal(k)}: {_value(v, names)}" for k, v in obj.items())
+        return "{" + ", ".join(pairs) + "}"
+    return _format_py_literal(obj)
+
+
 def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     """Render a valid Python expression reproducing a single FX `unfused_fallback` node."""
     if hasattr(node, "render"):
@@ -20,17 +35,7 @@ def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     import torch.nn.functional as F
 
     def _fmt(obj: Any) -> str:
-        if hasattr(obj, "all_input_nodes"):
-            return var_map[obj]
-        if isinstance(obj, tuple):
-            if len(obj) == 1:
-                return f"({_fmt(obj[0])},)"
-            return "(" + ", ".join(_fmt(x) for x in obj) + ")"
-        if isinstance(obj, list):
-            return "[" + ", ".join(_fmt(x) for x in obj) + "]"
-        if isinstance(obj, dict):
-            return "{" + ", ".join(f"{_format_py_literal(k)}: {_fmt(v)}" for k, v in obj.items()) + "}"
-        return _format_py_literal(obj)
+        return _value(obj, var_map)
 
     def _fmt_call_args(args: Sequence[Any], kwargs: Mapping[str, Any]) -> str:
         parts = [_fmt(a) for a in args]
@@ -115,96 +120,34 @@ def _emit_combined_module(
 
     kernel_sections: list[str] = []
 
-    for g, em in zip(groups, emitted):
-        pat = g["pattern"]
-        if pat == "fused_gemm_epilogue":
-            kernel_sections.append(em["kernel_and_launcher_code"])
-            gi = g["gemm"]
-            a_var = var_map[gi["a_node"]]
-            if gi["b_kind"] == "module_weight":
-                b_expr = f"_get_attr(model, {gi['b_target']!r})"
-            else:
-                b_expr = var_map[gi["b_node"]]
-            call_args = [a_var, b_expr]
-            if gi["bias_kind"] == "module_bias":
-                call_args.append(f"_get_attr(model, {gi['bias_target']!r})")
-            elif gi["bias_kind"] == "node":
-                call_args.append(var_map[gi["bias_node"]])
-            for en, _, _ in em["ext_tensors"]:
-                call_args.append(var_map[en])
-            out_v = _safe_ident(g["out_node"].name, prefix="v_")
-            var_map[g["out_node"]] = out_v
-            orchestrator_lines.append(
-                f"    {out_v} = {em['launcher_name']}({', '.join(call_args)}, _defer=True)"
-            )
-            orchestrator_lines.append(f"    if {out_v} is None:")
-            for operation in g["nodes"]:
-                result: str = _safe_ident(operation.name, prefix="v_")
-                fallback: str = _emit_fx_expr_for_node(operation, var_map)
-                var_map[operation] = result
-                orchestrator_lines.append(f"        {result} = {fallback}")
-
-        elif pat == "fused_rowwise_reduction":
-            kernel_sections.append(em["kernel_and_launcher_code"])
-            r = g["reduction"]
-            if em["has_res"]:
-                call_args = [var_map[g["residual_lhs"]], var_map[g["residual_rhs"]]]
-            else:
-                call_args = [var_map[r["x_node"]]]
-            if em["has_w"]:
-                call_args.append(
-                    f"_get_attr(model, {r['weight_target']!r})" if r["weight_kind"] == "module_attr" else var_map[r["weight_node"]]
-                )
-            if em["has_b"]:
-                call_args.append(
-                    f"_get_attr(model, {r['bias_target']!r})" if r["bias_kind"] == "module_attr" else var_map[r["bias_node"]]
-                )
-            for en, _, _ in em["ext_tensors"]:
-                call_args.append(var_map[en])
-            if r["red_kind"] != "softmax":
-                call_args.append(f"eps={float(r['eps'])!r}")
-            out_v = _safe_ident(g["out_node"].name, prefix="v_")
-            var_map[g["out_node"]] = out_v
-            if em["save_res"]:
-                res_v = _safe_ident(g["residual_node"].name, prefix="v_")
-                var_map[g["residual_node"]] = res_v
-                orchestrator_lines.append(f"    {out_v}, {res_v} = {em['launcher_name']}({', '.join(call_args)})")
-            else:
-                orchestrator_lines.append(f"    {out_v} = {em['launcher_name']}({', '.join(call_args)})")
-
-        elif pat == "fused_pointwise_dag":
-            kernel_sections.append(em["kernel_and_launcher_code"])
-            call_args = [var_map[inp] for inp, _ in em["ext_inputs"]]
-            out_vars: list[str] = []
-            for on in em["out_nodes"]:
-                ov = _safe_ident(on.name, prefix="v_")
-                var_map[on] = ov
-                out_vars.append(ov)
-            lhs = out_vars[0] if len(out_vars) == 1 else ", ".join(out_vars)
-            orchestrator_lines.append(f"    {lhs} = {em['launcher_name']}({', '.join(call_args)})")
-
-        else:
-            node = g["node"]
-            ov = _safe_ident(node.name, prefix="v_")
-            var_map[node] = ov
+    for group, kernel in zip(groups, emitted, strict=True):
+        pattern = group["pattern"]
+        if pattern == "unfused_fallback":
+            node = group["node"]
+            result = _safe_ident(node.name)
             expr = _emit_fx_expr_for_node(node, var_map)
-            orchestrator_lines.append(f"    {ov} = {expr}  # unfused_fallback")
+            var_map[node] = result
+            orchestrator_lines.append(f"    {result} = {expr}  # unfused_fallback")
+            continue
 
-    def _fmt_out(obj: Any) -> str:
-        if hasattr(obj, "all_input_nodes"):
-            return var_map[obj]
-        if isinstance(obj, tuple):
-            if len(obj) == 1:
-                return f"({_fmt_out(obj[0])},)"
-            return "(" + ", ".join(_fmt_out(x) for x in obj) + ")"
-        if isinstance(obj, list):
-            return "[" + ", ".join(_fmt_out(x) for x in obj) + "]"
-        if isinstance(obj, dict):
-            return "{" + ", ".join(f"{_format_py_literal(k)}: {_fmt_out(v)}" for k, v in obj.items()) + "}"
-        return _format_py_literal(obj)
+        kernel_sections.append(kernel["kernel_and_launcher_code"])
+        arguments = [port.argument(var_map) for port in kernel["ports"]]
+        if pattern == "fused_gemm_epilogue":
+            arguments.append("_defer=True")
+        for node in kernel["outputs"]:
+            var_map[node] = _safe_ident(node.name)
+        lhs = ", ".join(var_map[node] for node in kernel["outputs"])
+        call = f"{kernel['launcher_name']}({', '.join(arguments)})"
+        orchestrator_lines.append(f"    {lhs} = {call}")
+        if pattern == "fused_gemm_epilogue":
+            orchestrator_lines.append(f"    if {lhs} is None:")
+            for node in group["nodes"]:
+                expr = _emit_fx_expr_for_node(node, var_map)
+                var_map[node] = _safe_ident(node.name)
+                orchestrator_lines.append(f"        {var_map[node]} = {expr}")
 
     if out_fx is not None and len(out_fx.args) > 0:
-        orchestrator_lines.append(f"    return {_fmt_out(out_fx.args[0])}")
+        orchestrator_lines.append(f"    return {_value(out_fx.args[0], var_map)}")
     else:
         orchestrator_lines.append("    return None")
 

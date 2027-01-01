@@ -7,6 +7,7 @@ from typing import Any
 
 from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
+from proofline.compiler.lowering.launcher import TensorPort, epilogue_inputs, tensor_parameters
 from proofline.hardware.constraints import ConstraintIR
 
 
@@ -30,14 +31,7 @@ def _emit_rowwise_reduction_kernel(
 
     block_n, num_warps = group["launch"]
 
-    ext_tensors: list[tuple[Any, str, str]] = []
-    ext_node_to_param: dict[Any, tuple[str, str]] = {}
-    for st in ep_steps:
-        en = st["ext_node"]
-        if en is not None and en not in ext_node_to_param:
-            pname = f"ep{len(ext_tensors)}"
-            ext_tensors.append((en, st["ext_bcast"], pname))
-            ext_node_to_param[en] = (pname, st["ext_bcast"])
+    ext_tensors, ext_node_to_param = epilogue_inputs(ep_steps)
 
     sig_ptrs = ["x_ptr"]
     if has_res:
@@ -248,15 +242,19 @@ def _emit_rowwise_reduction_kernel(
     )
 
     # Launcher
-    l_args = ["x: torch.Tensor"]
     if has_res:
-        l_args.append("residual: torch.Tensor")
+        ports = [
+            TensorPort.value("x", group["residual_lhs"]),
+            TensorPort.value("residual", group["residual_rhs"]),
+        ]
+    else:
+        ports = [TensorPort.value("x", r["x_node"])]
     if has_w:
-        l_args.append("weight: torch.Tensor")
+        ports.append(TensorPort.bound("weight", r, (hidden_dim,)))
     if has_b:
-        l_args.append("bias: torch.Tensor")
-    for _, _, pname in ext_tensors:
-        l_args.append(f"{pname}: torch.Tensor")
+        ports.append(TensorPort.bound("bias", r, (hidden_dim,)))
+    ports.extend(TensorPort.value(name, node) for node, _, name in ext_tensors)
+    l_args = tensor_parameters(ports)
     if red_kind != "softmax":
         l_args.append(f"eps: float = {eps_val!r}")
 
@@ -323,9 +321,6 @@ def _emit_rowwise_reduction_kernel(
         "standalone_code": header + kernel_str + "\n" + launcher_str,
         "kernel_and_launcher_code": kernel_str + "\n" + launcher_str,
         "launcher_name": lfn,
-        "ext_tensors": ext_tensors,
-        "has_res": has_res,
-        "save_res": save_res,
-        "has_w": has_w,
-        "has_b": has_b,
+        "ports": ports,
+        "outputs": [group["out_node"], group["residual_node"]] if save_res else [group["out_node"]],
     }

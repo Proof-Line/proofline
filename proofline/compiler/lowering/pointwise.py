@@ -8,6 +8,7 @@ from typing import Any
 from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
 from proofline.compiler.lowering.types import _safe_ident
+from proofline.compiler.lowering.launcher import TensorPort, tensor_parameters
 from proofline.hardware.constraints import ConstraintIR
 
 
@@ -30,15 +31,15 @@ def _emit_pointwise_dag_kernel(
 
     in_var_map: dict[Any, str] = {}
     sig_in_ptrs: list[str] = []
-    l_in_args: list[str] = []
+    ports: list[TensorPort] = []
     load_lines: list[str] = []
 
     for i, (inp, bcast) in enumerate(ext_inputs):
         pname = f"in{i}"
+        ports.append(TensorPort.value(pname, inp))
         vname = f"v_{pname}"
         in_var_map[inp] = vname
         sig_in_ptrs.append(f"{pname}_ptr")
-        l_in_args.append(f"{pname}: torch.Tensor")
         if bcast == "same":
             load_lines.append(f"    {vname} = tl.load({pname}_ptr + offs, mask=mask, other=0.0).to(tl.float32)")
         elif bcast == "last_dim":
@@ -133,7 +134,7 @@ def _emit_pointwise_dag_kernel(
     else:
         l_body.append("    return (" + ", ".join(call_out) + ")")
 
-    launcher_str = f"def {lfn}({', '.join(l_in_args)}):\n" + "\n".join(l_body) + "\n"
+    launcher_str = f"def {lfn}({', '.join(tensor_parameters(ports))}):\n" + "\n".join(l_body) + "\n"
     header = (
         f'"""Proofline FX->Triton Fused Pointwise DAG ({kernel_id} | ops={len(ordered)} | shape={shape} | arch={cap.arch})."""\n'
         "import torch\n"
@@ -144,6 +145,6 @@ def _emit_pointwise_dag_kernel(
         "standalone_code": header + kernel_str + "\n" + launcher_str,
         "kernel_and_launcher_code": kernel_str + "\n" + launcher_str,
         "launcher_name": lfn,
-        "ext_inputs": ext_inputs,
-        "out_nodes": out_nodes,
+        "ports": ports,
+        "outputs": out_nodes,
     }
