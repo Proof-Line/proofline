@@ -20,7 +20,12 @@ from proofline.compiler.lowering.expressions import (
 )
 from proofline.compiler.lowering.patterns import _node_tensor_meta
 from proofline.config import current_config
-from proofline.compiler.lowering.launcher import TensorPort, epilogue_inputs, tensor_parameters
+from proofline.compiler.lowering.launcher import (
+    TensorPort,
+    emit_launcher,
+    epilogue_inputs,
+    guard_source,
+)
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 
@@ -260,19 +265,8 @@ def _emit_gemm_epilogue_kernel(
     if has_bias:
         ports.append(TensorPort.bound("bias", g, (g["n"],)))
     ports.extend(TensorPort.value(name, node) for node, _, name in ext_tensors)
-    l_args = tensor_parameters(ports)
-    if fp8_ep:
-        l_args.append("return_fp8: bool = False")
-
-    l_args.append("*, _defer: bool = False")
-    # Reject unexpected pointer types before allocating outputs or invoking
-    # Triton. The stitched runner can execute the original FX calls in place.
-    accepted: str = ", ".join(launches)
+    options = ["return_fp8: bool = False"] if fp8_ep else []
     l_body: list[str] = [
-        f"    if a.dtype is not b.dtype or a.dtype not in ({accepted},):",
-        "        if _defer:",
-        "            return None",
-        f"        raise ValueError('Expected matching GEMM input tensors: {accepted}')",
         "    orig_batch = a.shape[:-1]",
         "    K = a.shape[-1]",
         "    a_2d = a.reshape(-1, K).contiguous()",
@@ -415,7 +409,7 @@ def _emit_gemm_epilogue_kernel(
         + "\n"
     )
 
-    launcher_str = f"def {lfn}({', '.join(l_args)}):\n" + "\n".join(l_body) + "\n"
+    launcher_str = emit_launcher(lfn, ports, l_body, cap, dtypes=tuple(launches), options=options)
     header = (
         f'"""Proofline FX->Triton Fused GEMM+Epilogue ({kernel_id} | {g["m"]}x{g["n"]}x{g["k"]} | '
         f'arch={cap.arch} | dtype={eff_dtype} | quant={qmode} | epilogue={ep_names})."""\n'
@@ -423,7 +417,7 @@ def _emit_gemm_epilogue_kernel(
         "import triton\n"
         "import triton.language as tl\n\n"
     )
-    standalone_code = header + kernel_body_str + "\n" + launcher_str + "\n" + _emit_cuda_graph_runner(runner_cls)
+    standalone_code = header + guard_source() + kernel_body_str + "\n" + launcher_str + "\n" + _emit_cuda_graph_runner(runner_cls)
     return {
         "standalone_code": standalone_code,
         "kernel_and_launcher_code": kernel_body_str + "\n" + launcher_str,

@@ -14,13 +14,13 @@ import textwrap
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from functools import cache
-from importlib.resources import files
 from typing import Any
 
 import torch
 from torch import nn
 
 from proofline.compiler import source_plans as plans
+from proofline.compiler.portable import portable_helpers
 from proofline.compiler.rewrite_policy import resolve_rewrite_policy
 from proofline.compiler.specialization._dispatch import _pl_member
 from proofline.export import _patterns as patterns
@@ -55,13 +55,7 @@ def _helper_definitions() -> dict[str, str]:
         ("proofline.compiler.specialization", "_dispatch.py"),
         ("proofline.export", "_portable.py"),
     ):
-        text: str = files(package).joinpath(filename).read_text(encoding="utf-8")
-        lines: list[str] = text.splitlines(keepends=True)
-        for node in ast.parse(text).body:
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("_pl_"):
-                definitions[node.name] = "".join(
-                    lines[node.lineno - 1 : node.end_lineno]
-                ).rstrip()
+        definitions.update(portable_helpers(package, filename))
     return definitions
 
 

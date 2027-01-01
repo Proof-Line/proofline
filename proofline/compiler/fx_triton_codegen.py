@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from proofline._native.codegen import (
+    MAX_ELEMENTS,
     fx_target_restriction,
 )
 from proofline._utils import sanitize_json as _sanitize_json
@@ -96,6 +97,13 @@ def _bind_launch(group: dict[str, Any], constraints: ConstraintIR) -> None:
     # batched Linear on some Torch versions. Only group exits must expose it.
     if any(node.meta.get("proofline_is_view") for node in group["out_nodes"]):
         raise ValueError("A dense output allocation cannot preserve a sampled view")
+    # Geometry is pinned at every launcher port. Bound reads and writes,
+    # including an outer-product output larger than either operand.
+    for node in group["nodes"]:
+        for value in (node, *node.all_input_nodes):
+            shape, _ = _node_tensor_meta(value)
+            if shape is None or not 0 < _prod(shape) <= MAX_ELEMENTS:
+                raise ValueError("Group outside the dense i32 indexing domain")
     precision: dict[str, Any] = group["precision"]
     product: bool = pattern == "fused_gemm_epilogue"
     restriction: str = fx_target_restriction(

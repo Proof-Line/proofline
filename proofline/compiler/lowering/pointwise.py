@@ -8,7 +8,7 @@ from typing import Any
 from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
 from proofline.compiler.lowering.types import _safe_ident
-from proofline.compiler.lowering.launcher import TensorPort, tensor_parameters
+from proofline.compiler.lowering.launcher import TensorPort, emit_launcher, guard_source
 from proofline.hardware.constraints import ConstraintIR
 
 
@@ -134,7 +134,7 @@ def _emit_pointwise_dag_kernel(
     else:
         l_body.append("    return (" + ", ".join(call_out) + ")")
 
-    launcher_str = f"def {lfn}({', '.join(tensor_parameters(ports))}):\n" + "\n".join(l_body) + "\n"
+    launcher_str = emit_launcher(lfn, ports, l_body, cap)
     header = (
         f'"""Proofline FX->Triton Fused Pointwise DAG ({kernel_id} | ops={len(ordered)} | shape={shape} | arch={cap.arch})."""\n'
         "import torch\n"
@@ -142,7 +142,7 @@ def _emit_pointwise_dag_kernel(
         "import triton.language as tl\n\n"
     )
     return {
-        "standalone_code": header + kernel_str + "\n" + launcher_str,
+        "standalone_code": header + guard_source() + kernel_str + "\n" + launcher_str,
         "kernel_and_launcher_code": kernel_str + "\n" + launcher_str,
         "launcher_name": lfn,
         "ports": ports,

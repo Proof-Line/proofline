@@ -7,7 +7,12 @@ from typing import Any
 
 from proofline.compiler.forge.common import _register_option
 from proofline.compiler.lowering.expressions import _triton_pointwise_expr
-from proofline.compiler.lowering.launcher import TensorPort, epilogue_inputs, tensor_parameters
+from proofline.compiler.lowering.launcher import (
+    TensorPort,
+    emit_launcher,
+    epilogue_inputs,
+    guard_source,
+)
 from proofline.hardware.constraints import ConstraintIR
 
 
@@ -254,9 +259,7 @@ def _emit_rowwise_reduction_kernel(
     if has_b:
         ports.append(TensorPort.bound("bias", r, (hidden_dim,)))
     ports.extend(TensorPort.value(name, node) for node, _, name in ext_tensors)
-    l_args = tensor_parameters(ports)
-    if red_kind != "softmax":
-        l_args.append(f"eps: float = {eps_val!r}")
+    options = [f"eps: float = {eps_val!r}"] if red_kind != "softmax" else []
 
     l_body = [
         "    orig_shape = x.shape",
@@ -309,7 +312,7 @@ def _emit_rowwise_reduction_kernel(
     )
     l_body.append("    return y, res_out" if save_res else "    return y")
 
-    launcher_str = f"def {lfn}({', '.join(l_args)}):\n" + "\n".join(l_body) + "\n"
+    launcher_str = emit_launcher(lfn, ports, l_body, cap, options=options)
     header = (
         f'"""Proofline FX->Triton Fused Rowwise Reduction ({kernel_id} | {red_kind} | '
         f'N={hidden_dim} | residual={has_res} | fast_math_sfu={fast_sfu} | arch={cap.arch})."""\n'
@@ -318,7 +321,7 @@ def _emit_rowwise_reduction_kernel(
         "import triton.language as tl\n\n"
     )
     return {
-        "standalone_code": header + kernel_str + "\n" + launcher_str,
+        "standalone_code": header + guard_source() + kernel_str + "\n" + launcher_str,
         "kernel_and_launcher_code": kernel_str + "\n" + launcher_str,
         "launcher_name": lfn,
         "ports": ports,

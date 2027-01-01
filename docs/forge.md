@@ -152,7 +152,19 @@ require a common FP16, BF16 or FP32 tensor dtype. For example, projecting
 justify lowering an FP64 add to this kernel. Check `fallback_reason` and
 `sample_dispatch` per group; other legal operations can still fuse.
 
-This check does not run `run_fused_module`, simulate FP8 quantization or
+Each emitted launcher also checks the **actual** operands, including
+weights, bias and epilogue inputs. It requires the linked shapes, standard
+dense strides, one supported dtype and one device. Read-only inputs can
+overlap or have nonzero storage offsets. Autocast, forward AD, inputs
+needing autograd and nonstandard dispatch are outside this ABI. The
+standalone launcher raises `ValueError` on a miss. The stitched entry
+instead executes the original operations for that group, without restarting
+prior groups. For example, changing a bias shape from `[4]` to `[2, 4]`
+must not reuse a four-element broadcast. Without `TRITON_INTERPRET=1` set
+before import, CPU calls take the framework path. A static
+`sample_dispatch` describes a plan, not which path ran.
+
+The CPU simulation does not run `run_fused_module`, simulate FP8 quantization or
 check emitted kernels at target precision. Use the same evaluation-mode
 bindings when testing the generated entry. Neither sample authorizes
 deployment.

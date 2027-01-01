@@ -41,6 +41,10 @@ simulation, not the generated entry. Inspect `basis`, `checked_calls` and
 `first_failure`; missing writes or random draws can fail with zero output
 error. Compare `run_fused_module` separately
 with the evaluation-mode original at the intended input and state bindings.
+A stitched group can fall back to PyTorch at call time, including on
+changed broadcast shapes, mixed operand dtypes, layouts, AD or autocast.
+Use the standalone launcher to require its specific kernel; it rejects a
+domain miss instead. A planned `sample_dispatch` is not a record of execution.
 
 For editable
 model source preserving Python branches, read `proofline skill compile`.

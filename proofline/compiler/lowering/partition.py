@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
+from proofline.compiler.lowering.launcher import VECTOR_DTYPES, _pl_dense_strides
 from proofline.compiler.lowering.patterns import (
     Expression,
     _broadcast_kind,
@@ -227,19 +228,17 @@ def _output_restriction(
     parents = [program.region.at(i) for i in op.inputs]
     if any(parent.storage == op.storage for parent in parents):
         return "A fresh allocation cannot preserve this input alias"
-    if op.strides is not None and op.shape is not None:
-        expected = 1
-        for extent, stride in zip(
-            reversed(op.shape), reversed(op.strides), strict=True
-        ):
-            if stride != expected:
-                return "A dense allocation cannot preserve these output strides"
-            expected *= max(1, extent)
+    if (
+        op.strides is not None
+        and op.shape is not None
+        and not _pl_dense_strides(op.shape, op.strides)
+    ):
+        return "A dense allocation cannot preserve these output strides"
     if "a_node" in desc:
         # GEMM has its own pointer-domain checks and typed dispatch.
         return None
     dtype = op.dtype.removeprefix("torch.")
-    if dtype not in {"float16", "bfloat16", "float32"} or any(
+    if f"torch.{dtype}" not in VECTOR_DTYPES or any(
         parent.dtype.removeprefix("torch.") != dtype for parent in parents
     ):
         return (

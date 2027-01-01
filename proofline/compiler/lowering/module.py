@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.lowering.expressions import _emit_cuda_graph_runner
+from proofline.compiler.lowering.launcher import guard_source
 from proofline.compiler.lowering.patterns import _format_py_literal
 from proofline.compiler.lowering.types import _safe_ident
 from proofline.hardware.constraints import ConstraintIR
@@ -132,19 +133,17 @@ def _emit_combined_module(
 
         kernel_sections.append(kernel["kernel_and_launcher_code"])
         arguments = [port.argument(var_map) for port in kernel["ports"]]
-        if pattern == "fused_gemm_epilogue":
-            arguments.append("_defer=True")
-        for node in kernel["outputs"]:
-            var_map[node] = _safe_ident(node.name)
-        lhs = ", ".join(var_map[node] for node in kernel["outputs"])
+        arguments.append("_defer=True")
         call = f"{kernel['launcher_name']}({', '.join(arguments)})"
-        orchestrator_lines.append(f"    {lhs} = {call}")
-        if pattern == "fused_gemm_epilogue":
-            orchestrator_lines.append(f"    if {lhs} is None:")
-            for node in group["nodes"]:
-                expr = _emit_fx_expr_for_node(node, var_map)
-                var_map[node] = _safe_ident(node.name)
-                orchestrator_lines.append(f"        {var_map[node]} = {expr}")
+        orchestrator_lines.append(f"    _result = {call}")
+        orchestrator_lines.append("    if _result is None:")
+        for node in group["nodes"]:
+            expr = _emit_fx_expr_for_node(node, var_map)
+            var_map[node] = _safe_ident(node.name)
+            orchestrator_lines.append(f"        {var_map[node]} = {expr}")
+        lhs = ", ".join(var_map[node] for node in kernel["outputs"])
+        orchestrator_lines.append("    else:")
+        orchestrator_lines.append(f"        {lhs} = _result")
 
     if out_fx is not None and len(out_fx.args) > 0:
         orchestrator_lines.append(f"    return {_value(out_fx.args[0], var_map)}")
@@ -173,6 +172,7 @@ def _emit_combined_module(
         f'HBM={summary["unfused_hbm_mb"]:.4f}->{summary["fused_hbm_mb"]:.4f} MB ({summary["hbm_reduction_x"]:.2f}x)."""\n'
         + imports
         + "import triton\nimport triton.language as tl\n\n"
+        + guard_source()
         + _emit_cuda_graph_runner("FusedModuleGraphRunner")
         + "\n"
     )

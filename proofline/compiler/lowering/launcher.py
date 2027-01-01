@@ -4,7 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import cache
 from typing import Any
+
+from proofline.compiler.portable import portable_helpers
+from proofline.hardware.constraints import ConstraintIR
 
 from .patterns import _node_tensor_meta
 
@@ -40,8 +44,64 @@ class TensorPort:
         return names[self.node]
 
 
-def tensor_parameters(ports: Sequence[TensorPort]) -> list[str]:
-    return [f"{port.name}: torch.Tensor" for port in ports]
+VECTOR_DTYPES = ("torch.float16", "torch.bfloat16", "torch.float32")
+
+
+def _pl_dense_strides(shape: tuple[int, ...], strides: tuple[int, ...]) -> bool:
+    # is_contiguous() ignores singleton strides, which a vector operation
+    # can preserve in its result. A dense slice can start at a nonzero offset.
+    stride = 1
+    for extent, actual in zip(reversed(shape), reversed(strides), strict=True):
+        if actual != stride:
+            return False
+        stride *= max(1, extent)
+    return True
+
+
+@cache
+def guard_source() -> str:
+    """Share the source compiler's guard against AD, autocast and overrides."""
+    dispatch = portable_helpers("proofline.compiler.specialization", "_dispatch.py")
+    runtime = portable_helpers(__package__, "_runtime.py")
+    return (
+        "\n\n\n".join(
+            (
+                "import os\n_pl_torch = torch",
+                dispatch["_pl_execution_mode"],
+                portable_helpers(__package__, "launcher.py")["_pl_dense_strides"],
+                runtime["_pl_dense_operand"],
+                runtime["_pl_launchable"],
+            )
+        )
+        + "\n\n\n"
+    )
+
+
+def emit_launcher(
+    name: str,
+    ports: Sequence[TensorPort],
+    body: Sequence[str],
+    target: ConstraintIR,
+    *,
+    dtypes: Sequence[str] = VECTOR_DTYPES,
+    options: Sequence[str] = (),
+) -> str:
+    """A standalone call rejects an ABI miss; a stitched caller can defer."""
+    parameters = [f"{port.name}: torch.Tensor" for port in ports]
+    parameters.extend(options)
+    parameters.append("*, _defer: bool = False")
+    values = ", ".join(port.name for port in ports)
+    shapes = tuple(port.shape for port in ports)
+    vendor = target.architecture_facts()["vendor"]
+    lines = [
+        f"def {name}({', '.join(parameters)}):",
+        f"    if not _pl_launchable({shapes!r}, {tuple(dtypes)!r}, {vendor!r}, {values}):",
+        "        if _defer:",
+        "            return None",
+        f"        raise ValueError('Outside the launch domain for {name}')",
+        *body,
+    ]
+    return "\n".join(lines) + "\n"
 
 
 def epilogue_inputs(
