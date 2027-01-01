@@ -61,6 +61,7 @@ def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     sources = {
         "proofline.experiments.measurement.operands": measurement / "operands.py",
         "proofline.experiments.measurement.samples": measurement / "samples.py",
+        "proofline.experiments.measurement.values": measurement / "values.py",
         ".worker_protocol": root / "worker_protocol.py",
     }
     for node in reversed(ast.parse(body).body):

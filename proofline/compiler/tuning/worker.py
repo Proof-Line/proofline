@@ -14,12 +14,13 @@ from proofline.experiments.measurement.samples import (
 )
 
 from proofline.experiments.measurement.operands import (
+    ReadOnlyInputs,
     _ordinary_dispatch,
     _ordinary_tensor,
-    _owner,
     _sample_inputs,
     _UnsupportedSample,
 )
+from proofline.experiments.measurement.values import pointwise_errors
 from .worker_protocol import (
     ERROR_METRICS,
     GENERATED,
@@ -28,39 +29,6 @@ from .worker_protocol import (
     _check_window,
     timing_summary,
 )
-
-
-def _input_state(args):
-    # The owner includes bytes outside each view. Versions additionally
-    # catch write-and-restore and same-value writes invisible in the bytes.
-    metadata = []
-    contents = {}
-    for tensor in args:
-        owner = _owner(tensor)
-        metadata.append(
-            (
-                id(owner),
-                owner.untyped_storage(),
-                owner.data_ptr(),
-                owner.shape,
-                owner.stride(),
-                tensor.storage_offset(),
-                tensor.shape,
-                tensor.stride(),
-                tensor.dtype,
-                tensor._version,
-                owner._version,
-            )
-        )
-        contents[id(owner)] = owner.view(-1).view(torch.uint8)
-    return metadata, contents
-
-
-def _rng(device):
-    states = [torch.get_rng_state()]
-    if device.type == "cuda":
-        states.append(torch.cuda.get_rng_state(device))
-    return states
 
 
 class _Call(NamedTuple):
@@ -74,9 +42,7 @@ class _Call(NamedTuple):
 def _invoke(fn, args, timed, flush):
     """Time only the call. Snapshot its output before calling the other side."""
     device = args[0].device
-    before, raw = _input_state(args)
-    saved = [bytes_.clone() for bytes_ in raw.values()]
-    rng = _rng(device)
+    inputs = ReadOnlyInputs(args)
     elapsed = None
     if not timed:
         out = fn(*args)
@@ -95,11 +61,7 @@ def _invoke(fn, args, timed, flush):
         out = fn(*args)
         elapsed = (time.perf_counter_ns() - start) / 1000.0
 
-    after, raw = _input_state(args)
-    changed = before != after or any(
-        not torch.equal(a, b) for a, b in zip(saved, raw.values(), strict=True)
-    )
-    drew = any(not torch.equal(a, b) for a, b in zip(rng, _rng(device), strict=True))
+    changed, drew = inputs.changes()
     _ordinary_tensor(out)
     if out.device != device:
         raise _UnsupportedSample("Output escaped the operand device")
@@ -116,26 +78,15 @@ def _invoke(fn, args, timed, flush):
 
 def _compare(ref, cand, rtol, atol, window, check):
     """Check all values. Keep at most one attaining pair per window maximum."""
-    if ref.shape != cand.shape or ref.dtype != cand.dtype:
-        return "Output shape or dtype mismatch", None, None
-    if not ref.numel():
-        return None, 0.0, 0.0
-    if not (ref.is_floating_point() or ref.is_complex()):
-        if torch.equal(ref, cand):
-            return None, 0.0, 0.0
-        return "Exact output mismatch", None, None
-    dtype = torch.complex128 if ref.is_complex() else torch.float64
-    expected = ref.to(dtype)
-    error = (cand.to(dtype) - expected).abs()
-    scale = expected.abs()
+    reason, values = pointwise_errors(ref, cand, rtol, atol)
+    if values is None:
+        return (reason, None, None) if reason else (None, 0.0, 0.0)
+    error, scale, allowed = values
     relative = error / scale.clamp_min(RELATIVE_FLOOR)
-    allowed = atol + rtol * scale
-    if not all(
-        torch.isfinite(x).all().item() for x in (error, scale, relative, allowed)
-    ):
+    if not torch.isfinite(relative).all().item():
         return "Nonfinite output, error or tolerance", None, None
-    if not (error <= allowed).all().item():
-        return "Output outside tolerance", error.max().item(), relative.max().item()
+    if reason:
+        return reason, error.max().item(), relative.max().item()
 
     # Zero allowance implies zero error here. The three maxima need not be
     # attained at the same output coordinate or on the same invocation.

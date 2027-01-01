@@ -203,3 +203,55 @@ def _sample_inputs(inputs):
                 tensor.shape, tensor.stride(), tensor.storage_offset()
             )
     return tuple(copies[id(tensor)] for tensor in inputs)
+
+
+def _input_state(args):
+    # The owner includes bytes outside each view. Versions additionally
+    # catch write-and-restore and same-value writes invisible in the bytes.
+    metadata = []
+    contents = {}
+    for tensor in args:
+        owner = _owner(tensor)
+        metadata.append(
+            (
+                id(owner),
+                owner.untyped_storage(),
+                owner.data_ptr(),
+                owner.shape,
+                owner.stride(),
+                tensor.storage_offset(),
+                tensor.shape,
+                tensor.stride(),
+                tensor.dtype,
+                tensor._version,
+                owner._version,
+            )
+        )
+        contents[id(owner)] = owner.view(-1).view(torch.uint8)
+    return metadata, contents
+
+
+def _rng(device):
+    states = [torch.get_rng_state()]
+    if device.type == "cuda":
+        states.append(torch.cuda.get_rng_state(device))
+    return states
+
+
+class ReadOnlyInputs:
+    """Check the entire operand graph and Torch streams around one pure call."""
+
+    def __init__(self, args):
+        self.args = args
+        self.before, raw = _input_state(args)
+        self.saved = [data.clone() for data in raw.values()]
+        self.rng = _rng(args[0].device)
+
+    def changes(self):
+        after, raw = _input_state(self.args)
+        changed = self.before != after or any(
+            not torch.equal(a, b) for a, b in zip(self.saved, raw.values(), strict=True)
+        )
+        current = _rng(self.args[0].device)
+        drew = any(not torch.equal(a, b) for a, b in zip(self.rng, current, strict=True))
+        return changed, drew
