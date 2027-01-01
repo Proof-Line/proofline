@@ -155,7 +155,15 @@ def contraction_candidates(
 
     with physical(machine) as target:
         offers, _ = solved_offers(report, target)
-        selected, rejected = rank_offers(offers, target.gpu, limit)
+        eligible, blocked = [], []
+        for row in offers:
+            peak = row["cost_basis"]["peak_live_intermediate_bytes"]
+            reason = problem.limits.live_intermediate_exclusion(peak)
+            if reason:
+                blocked.append({**row, "prune_reasons": [reason]})
+            else:
+                eligible.append(row)
+        selected, rejected = rank_offers(eligible, target.gpu, limit)
 
     boundary = FrozenFacts(
         {
@@ -174,22 +182,37 @@ def contraction_candidates(
         )
         for row in selected
     )
-    if "binary_frontier" not in report:
+    cap = problem.limits.max_live_intermediate_bytes
+    frontier = report.get("binary_frontier")
+    if frontier is None and cap is None:
         return Shortlist(candidates)
-    search = _frontier_summary(
-        report["binary_frontier"], limit, selected, rejected, candidates
-    )
-    return Shortlist(candidates, search)
+    summary = _frontier_summary(frontier, selected, rejected + blocked, candidates)
+    summary["candidate_limit"] = limit
+    if cap is not None:
+        summary["max_live_intermediate_bytes"] = cap
+        summary["storage_exclusions"] = [
+            {
+                "origin": row["candidate_id"],
+                "path_revision": row["algebraic_certificate"]["tree_revision"],
+                "peak_live_intermediate_bytes": row["cost_basis"][
+                    "peak_live_intermediate_bytes"
+                ],
+                "exclusions": row["prune_reasons"],
+            }
+            for row in blocked
+        ]
+    return Shortlist(candidates, FrozenFacts(summary))
 
 
 def _frontier_summary(
-    frontier: Record,
-    limit: int,
+    frontier: Record | None,
     selected: Sequence[Record],
     rejected: Sequence[Record],
     candidates: Sequence[OptimizationCandidate],
-) -> FrozenFacts:
+) -> dict[str, Any]:
     """Keep solver coverage separate from the executable shortlist."""
+    if frontier is None:
+        return {"stop": "disabled", "complete": False, "paths": []}
     issued = {}
     for row, item in zip(selected, candidates, strict=True):
         if item.backend == "pytorch_eager":
@@ -214,7 +237,7 @@ def _frontier_summary(
                 "exclusions": [] if key in issued else exclusions[key],
             }
         )
-    return FrozenFacts({**frontier, "paths": points, "candidate_limit": limit})
+    return {**frontier, "paths": points}
 
 
 def _bind_contraction(
@@ -281,6 +304,10 @@ def transform_contraction(
         raise ValueError("Join edits require a prepared contraction")
     with physical(machine) as target:
         path = price_contraction_order(boundary, parent.precision, target, joins)
+        peak = path["peak_live_intermediate_bytes"]
+        reason = parent.problem.limits.live_intermediate_exclusion(peak)
+        if reason:
+            raise ValueError(f"Rejected contraction: {reason}")
         # One prepared boundary, one eager implementation per prescribed path.
         # An existing counterexample must not disappear under a new parent ID.
         tree_id = path["algebraic_certificate"]["tree_revision"]

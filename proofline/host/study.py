@@ -206,6 +206,11 @@ class OptimizationStudy:
         if via == "kernel":
             if search_frontier:
                 raise ValueError("search_frontier requires via='einsum'")
+            if self.problem.limits.max_live_intermediate_bytes is not None:
+                raise ValueError(
+                    "max_live_intermediate_bytes requires via='einsum'; "
+                    "the kernel portfolio has no logical intermediate schedule"
+                )
             return Shortlist(kernel_offers(self.problem, self.autoopt(axes)))
         if via == "einsum":
             limit = self._candidate_limit()

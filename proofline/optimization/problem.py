@@ -29,16 +29,26 @@ class OptimizationLimits:
 
     max_workspace_bytes: int | None = None
     max_latency_us: float | None = None
+    max_live_intermediate_bytes: int | None = None
 
     def __post_init__(self) -> None:
-        if self.max_workspace_bytes is not None:
-            size = strict_int(
-                self.max_workspace_bytes, "max_workspace_bytes", min_val=0
-            )
-            object.__setattr__(self, "max_workspace_bytes", size)
+        for name in ("max_workspace_bytes", "max_live_intermediate_bytes"):
+            size = getattr(self, name)
+            if size is not None:
+                object.__setattr__(self, name, strict_int(size, name, min_val=0))
         if self.max_latency_us is not None:
             time = strict_float(self.max_latency_us, "max_latency_us", min_val=0)
             object.__setattr__(self, "max_latency_us", time)
+
+    def live_intermediate_exclusion(self, peak_bytes: float | None) -> str | None:
+        """Screen the logical schedule, independent of any runtime workspace."""
+        limit = self.max_live_intermediate_bytes
+        if limit is None:
+            return None
+        if peak_bytes is None:
+            return "live_intermediate_unknown"
+        strict_float(peak_bytes, "logical_peak_bytes", min_val=0)
+        return "live_intermediate_above_limit" if peak_bytes > limit else None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -101,6 +111,10 @@ class OptimizationProblem:
     @property
     def revision(self) -> str:
         """A budget change affects search, not what constitutes a solution."""
+        limits = asdict(self.limits)
+        # Preserve the existing problem wire identity unless the cap is set.
+        if self.limits.max_live_intermediate_bytes is None:
+            del limits["max_live_intermediate_bytes"]
         return revision(
             "problem",
             {
@@ -109,7 +123,7 @@ class OptimizationProblem:
                 "machine": self.constraint_revision,
                 "semantics": asdict(self.semantics),
                 "objective": self.objective,
-                "limits": asdict(self.limits),
+                "limits": limits,
             },
         )
 

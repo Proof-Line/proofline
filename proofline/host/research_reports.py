@@ -26,6 +26,20 @@ def _price(candidate: OptimizationCandidate) -> ScopedEvidence:
     return price
 
 
+def assess_entry(
+    candidate: OptimizationCandidate, cost: EntryCost, facts: Record | None = None
+) -> Record:
+    """Apply one structural constraint across otherwise separate price domains."""
+    problem = candidate.problem
+    if problem.limits.max_live_intermediate_bytes is None:
+        return cost.assess(problem)
+    if facts is None:
+        facts = _price(candidate).details.to_dict()
+    return cost.assess(
+        problem, logical_peak_bytes=facts.get("peak_live_intermediate_bytes")
+    )
+
+
 def estimate(candidate: OptimizationCandidate, hourly_usd: float | None) -> Record:
     """The solver's own work and resource estimates, not facts about a built kernel."""
     evidence = _price(candidate)
@@ -35,7 +49,7 @@ def estimate(candidate: OptimizationCandidate, hourly_usd: float | None) -> Reco
         workspace_bytes=facts["workspace_bytes"],
         hourly_usd=hourly_usd,
     )
-    report = cost.assess(candidate.problem)
+    report = assess_entry(candidate, cost, facts)
     if facts["estimate_scope"] == "geometry_only":
         report["exclusions"].append("geometry_only")
     return {
@@ -82,7 +96,8 @@ def cpu_estimate(candidate: OptimizationCandidate, profile: FrozenFacts) -> Reco
         for field in (f"F_{key}", "BW", "tau_eager")
     )
     evidence = _price(candidate)
-    steps = evidence.details.to_dict()["steps"]
+    facts = evidence.details.to_dict()
+    steps = facts["steps"]
     # Every generated Torch step calls einsum, including output permutations.
     demands = [(s["flops"], s["hbm_bytes"], 1, throughput) for s in steps]
     prices = hardware.rank(demands, bandwidth, launch)
@@ -103,7 +118,7 @@ def cpu_estimate(candidate: OptimizationCandidate, profile: FrozenFacts) -> Reco
             "dispatch_s": launch,
         },
         "steps": terms,
-        **cost.assess(candidate.problem),
+        **assess_entry(candidate, cost, facts),
     }
     return {"estimate_id": revision("cpu-estimate", result), **result}
 
@@ -137,7 +152,7 @@ def _observed(candidate: OptimizationCandidate, context: str) -> Record:
         latency_us=_summarize_samples(times)["median_us_raw"] if times else None,
         worst_us=max(times) if times else None,
     )
-    report = cost.assess(candidate.problem)
+    report = assess_entry(candidate, cost)
     relative_iqr = None
     if not times:
         report["exclusions"].append("no_timing_in_context")

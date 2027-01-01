@@ -28,7 +28,9 @@ class EntryCost:
         ):
             raise ValueError("The worst call must cover the reported latency")
 
-    def assess(self, problem: OptimizationProblem) -> dict[str, Any]:
+    def assess(
+        self, problem: OptimizationProblem, *, logical_peak_bytes: float | None = None
+    ) -> dict[str, Any]:
         """Rank by typical time, but never hide a limit violation in its median."""
         time = self.latency_us
         values = {
@@ -54,10 +56,21 @@ class EntryCost:
             elif value > limit:
                 reasons.append(f"{name}_above_limit")
         score = values[problem.objective]
+        # A static schedule property, not a measured cost or an allocator bound.
+        schedule = {}
+        if problem.limits.max_live_intermediate_bytes is not None:
+            schedule["logical_storage"] = {
+                "peak_bytes": logical_peak_bytes,
+                "limit_bytes": problem.limits.max_live_intermediate_bytes,
+            }
+            reason = problem.limits.live_intermediate_exclusion(logical_peak_bytes)
+            if reason:
+                reasons.append(reason)
         if score is None:
             reasons.append("objective_unknown")
         return {
             **values,
+            **schedule,
             "hourly_usd": self.hourly_usd,
             "worst_us": self.worst_us,
             "objective_value": score,

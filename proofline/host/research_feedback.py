@@ -9,7 +9,7 @@ from typing import Any
 from proofline._revision import revision
 from proofline.experiments.optimization.residuals import OnlineResidualCalibrator
 from proofline.host.experiment_plan import cpu_entry
-from proofline.host.research_reports import cpu_estimate
+from proofline.host.research_reports import assess_entry, cpu_estimate
 from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
 from proofline.optimization.objectives import EntryCost, rank_entries
 from proofline.optimization.problem import OptimizationProblem
@@ -124,7 +124,8 @@ def learn(
         model_id, state = _fit(group, {**scope, "bindings": list(bindings)})
         models[model_id] = state
         for row in group:
-            row.update(EntryCost(latency_us=row["latency_us"]).assess(problem))
+            candidate = offers[row["candidate_id"]]
+            row.update(assess_entry(candidate, EntryCost(latency_us=row["latency_us"])))
             # An optimistic forecast cannot clear an observed violation.
             for blocker in ("counterexample_on_record", "latency_above_limit"):
                 if (

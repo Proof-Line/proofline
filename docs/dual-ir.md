@@ -208,6 +208,30 @@ For tied model prices the best frontier score gets priority. A path with
 plans remain available and the frontier is explicitly incomplete. With
 the option off, the original search and ranking are unchanged.
 
+#### Which path fits a logical storage cap?
+
+Set `limits=pl.OptimizationLimits(max_live_intermediate_bytes=216)` and
+`budget=pl.SearchBudget(max_candidates=1)` in the five-matrix study above.
+With the frontier enabled, the 244-byte path is excluded **before**
+the one candidate slot is allocated. The 216-byte path then beats the
+196-byte path on modeled traffic. At a cap of 196 bytes only the new path
+fits. At 195 bytes none of the searched paths fit; this is not a proof
+that no other algorithm can fit.
+
+The cap alone does not request exponential search. Without the opt-in it
+screens just the ordinary offers. Check `run.search_summary` for
+`storage_exclusions` and the search stop reason. A caller-supplied join
+order must meet the same cap before admission. Direct kernel proposals
+lack a logical factor schedule and cannot answer that constraint. The
+individual discovery, scheduling, Forge and AutoOpt diagnostics are not
+screened shortlists.
+
+`logical_storage` in a comparison is a property of the issued schedule,
+also when comparing measured times. It excludes prepared inputs and the
+final result. It neither measures memory nor supplies missing library
+workspace: `max_workspace_bytes` remains an independent requirement.
+A zero logical cap allows a two-input matrix product with no temporary.
+
 ### Propose a different contraction order
 
 For a linked three-matrix chain `mk,kl,ln->mn` the inputs have IDs 0, 1 and

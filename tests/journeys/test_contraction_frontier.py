@@ -166,6 +166,93 @@ def test_search_scope_is_not_the_shortlist_budget(tmp_path):
     assert stopped.ids == limited.research(via="einsum").ids
 
 
+def _capped(chain, cap, *, candidates=1, workspace=None):
+    return pl.Engine("h100", "fp32").study(
+        chain,
+        region=3,
+        semantics=pl.ObservationContract(atol=1e-3),
+        limits=pl.OptimizationLimits(
+            max_live_intermediate_bytes=cap, max_workspace_bytes=workspace
+        ),
+        budget=pl.SearchBudget(max_candidates=candidates, max_trials=2),
+    )
+
+
+@pytest.mark.parametrize(
+    ("cap", "winner"), [(195, None), (196, 196), (215, 196), (216, 216), (244, 244)]
+)
+def test_live_cap_precedes_candidate_budget(tmp_path, cap, winner):
+    study = _capped(_chain(tmp_path), cap)
+    run = study.research(via="einsum", search_frontier=True)
+    assert run.search_summary["max_live_intermediate_bytes"] == cap
+    assert run.search_summary["complete"]
+    for path in run.search_summary["paths"]:
+        peak = path["peak_live_intermediate_bytes"]
+        if peak > cap:
+            assert path["exclusions"] == ["live_intermediate_above_limit"]
+        elif peak != winner:
+            assert path["exclusions"] == ["candidate_budget"]
+        else:
+            assert not path["exclusions"]
+            assert run.ids == (path["candidate_id"],)
+    if winner is None:
+        assert not run.ids and not run.compare()["ranked_ids"]
+        assert run.propose()["stop_reason"] == "no_eligible_experiment"
+        return
+    (key,) = run.ids
+    assert run.estimate(key)["peak_live_intermediate_bytes"] == winner
+    assert run.explain(key)["max_live_intermediate_bytes"] == cap
+    assert run.propose()["proposed"][0]["candidate_id"] == key
+
+
+def test_live_limit_binds_edits_but_does_not_implicitly_expand_search(tmp_path):
+    chain = _chain(tmp_path)
+    study = _capped(chain, 196, candidates=3)
+    default = study.research(via="einsum")
+    assert not default.ids and default.search_summary["stop"] == "disabled"
+    assert len(default.search_summary["storage_exclusions"]) == 2
+    with pytest.raises(ValueError, match="max_live_intermediate_bytes"):
+        study.propose()
+    run = study.research(via="einsum", search_frontier=True)
+    (key,) = run.ids
+    with pytest.raises(ValueError, match="live_intermediate_above_limit"):
+        run.transform(key, joins=[(0, 1), (5, 2), (6, 3), (7, 4)])
+    assert run.ids == (key,) and not run.trials_used
+    # The same tree with right branch first can meet 768 but not 767.
+    branch = _chain(tmp_path, (16, 16, 2, 9, 64, 32))
+    right = _capped(branch, 768).research(via="einsum", search_frontier=True)
+    assert right.estimate(right.ids[0])["peak_live_intermediate_bytes"] == 768
+    assert not _capped(branch, 767).propose(via="einsum", search_frontier=True)
+
+
+def test_static_peak_is_not_measured_workspace_or_a_target_price(tmp_path):
+    chain = _chain(tmp_path)
+    run = _capped(chain, 196).research(via="einsum", search_frontier=True)
+    (key,) = run.ids
+    probe = run.profile_cpu(gemm_n=128)
+    sample = run.execute(key, seed=27, warmup=1, iters=7)
+    timing = sample.evidence[-1]
+    assert timing.kind == "measured_cpu"
+    ctx = timing.context_revision
+    assert "peak_live_intermediate_bytes" not in timing.details.to_dict()
+    for row in (
+        run.estimate(key, profile_id=probe["profile_id"]),
+        run.compare(context_revision=ctx)["rows"][0],
+        run.learn(context_revision=ctx)["rows"][0],
+    ):
+        assert row["logical_storage"] == {"peak_bytes": 196, "limit_bytes": 196}
+        assert row["workspace_bytes"] is None and row["hourly_usd"] is None
+        assert not row["exclusions"]
+    strict = _capped(chain, 196, workspace=196).research(
+        via="einsum", search_frontier=True
+    )
+    (other,) = strict.ids
+    assert strict.estimate(other)["exclusions"] == ["workspace_unknown"]
+    assert not strict.propose()["proposed"]
+    assert strict.inspect(other).schedule_revision == sample.schedule_revision
+    assert strict.inspect(other).comparison_revision != sample.comparison_revision
+
+
 def test_frontier_paths_are_not_duplicate_portfolio_configs(tmp_path):
     path = tmp_path / "six.py"
     path.write_text(
@@ -195,3 +282,14 @@ class Six(torch.nn.Module):
     ]
     assert {run.inspect(k).origin for k in run.ids} == {"einsum_binary_frontier"}
     assert len({run.inspect(k).source for k in run.ids}) == 4
+    # Even a complete search and four sum proofs do not establish zero
+    # floating-point error. The reference's own association may vary.
+    failures = set()
+    for key in run.ids:
+        result = run.execute(key, seed=27, warmup=1, iters=2)
+        if result.evidence[-1].kind == "counterexample":
+            failures.add(key)
+            assert not any(x.kind == "measured_cpu" for x in result.evidence)
+    assert failures and failures.isdisjoint(run.compare()["ranked_ids"])
+    excluded = run.propose()["excluded"]
+    assert all("counterexample_on_record" in excluded[k] for k in failures)

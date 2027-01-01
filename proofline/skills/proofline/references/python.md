@@ -105,6 +105,10 @@ For linked matrix chains, use `study.research(via="einsum", search_frontier=True
 to search branch order too. Read `run.search_summary["stop"]` and the
 `candidate_id` of each retained path; a missing ID means that point did
 not enter the shortlist. Check the actual entry before trusting its numbers.
+Use `limits=pl.OptimizationLimits(max_live_intermediate_bytes=cap)` in the
+study to screen paths **before** spending candidate slots. This limits
+logical temporaries, not workspace or actual allocations. It does not
+by itself enable frontier search.
 
 For a different contraction order, inspect `run.inspect(key).boundary`
 first. In a **three**-input chain, `run.transform(key, joins=[(1, 2), (0, 3)])`

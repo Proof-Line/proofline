@@ -151,4 +151,7 @@ def explain(
         "next": action,
         "deployment_authorized": False,
     }
+    if "logical_storage" in price:
+        card["peak_live_intermediate_bytes"] = price["logical_storage"]["peak_bytes"]
+        card["max_live_intermediate_bytes"] = price["logical_storage"]["limit_bytes"]
     return {"explanation_id": revision("explanation", card), **card}

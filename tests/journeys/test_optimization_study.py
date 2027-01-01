@@ -153,12 +153,49 @@ def test_repricing_search_preserves_problem_but_changing_requirements_does_not(
     for alternative in (
         replace(problem, objective="cost_usd"),
         replace(problem, limits=pl.OptimizationLimits(max_latency_us=1)),
+        replace(problem, limits=pl.OptimizationLimits(max_live_intermediate_bytes=0)),
         replace(problem, semantics=pl.ObservationContract(rtol=1e-5)),
         engine.study(model, dtype="bf16", region=0).problem,
         engine.study(model, region=1).problem,
         pl.Engine("h200").study(model, region=0).problem,
     ):
         assert alternative.revision != problem.revision
+
+
+def test_zero_logical_cap_allows_a_direct_matrix_product(model):
+    study = pl.Engine("h100").study(
+        model, region=0, limits=pl.OptimizationLimits(max_live_intermediate_bytes=0)
+    )
+    run = study.research(via="einsum", search_frontier=True)
+    assert run.ids and not run.search_summary["storage_exclusions"]
+    for key in run.ids:
+        price = run.estimate(key)
+        assert price["logical_storage"] == {"peak_bytes": 0, "limit_bytes": 0}
+        assert price["workspace_bytes"] is None
+
+
+def test_logical_peak_limit_is_additive_and_needs_its_own_evidence():
+    from proofline.optimization.objectives import EntryCost
+
+    problem = pl.OptimizationProblem(
+        program_revision="model", domain=("case",), constraint_revision="cpu"
+    )
+    # The optional cap must not rename existing problems or research IDs.
+    assert problem.revision == (
+        "problem-v1:31da3842d65ca12260e9057209d23ffc16476a0abe096d0f70b2a1674ada68c9"
+    )
+    for bad in (True, -1, 1.5, float("inf")):
+        with pytest.raises(ValueError, match="max_live_intermediate_bytes"):
+            pl.OptimizationLimits(max_live_intermediate_bytes=bad)
+    cap = pl.OptimizationLimits(max_live_intermediate_bytes=0)
+    bounded = replace(problem, limits=cap)
+    assert bounded.revision != problem.revision
+    cost = EntryCost(latency_us=4, workspace_bytes=0)
+    assert cost.assess(bounded)["exclusions"] == ["live_intermediate_unknown"]
+    assert not cost.assess(bounded, logical_peak_bytes=0)["exclusions"]
+    assert cost.assess(bounded, logical_peak_bytes=1)["exclusions"] == [
+        "live_intermediate_above_limit"
+    ]
 
 
 @pytest.mark.parametrize(
