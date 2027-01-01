@@ -118,7 +118,9 @@ as an edit. The system checks the order and emits its own entry.
 With Torch on the analysis host, `probe = run.profile_cpu(gemm_n=128)`
 spends one trial. Use `run.propose()` to preview an experiment. Call
 `run.execute(key, seed=27, warmup=3, iters=31)` for local CPU evidence.
-Take `context = run.explain(key)["context_revision"]`. For that context:
+Take `context = run.explain(key)["context_revision"]`. If a check failed,
+inspect its evidence before changing tolerances: input mutations and
+output aliases can fail even when all values match. For that context:
 
 - `run.compare(context_revision=context)` ranks actual observations.
 - `run.learn(context_revision=context)` prices paths with eligible local

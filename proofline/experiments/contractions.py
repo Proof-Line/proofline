@@ -13,13 +13,14 @@ import torch
 
 from proofline._revision import revision
 from proofline._utils import strict_int
-from proofline.experiments.measurement.mutation import _input_mutated
+from proofline.experiments.measurement.operands import (
+    ReadOnlyInputs,
+    _ordinary_dispatch,
+    output_aliases,
+)
 from proofline.experiments.measurement.parity import _compare_output_trees
 from proofline.experiments.measurement.samples import cpu_environment, cpu_operands
-from proofline.experiments.measurement.snapshots import (
-    _snapshot_input_state,
-    _tensor_content_sha256,
-)
+from proofline.experiments.measurement.snapshots import _tensor_content_sha256
 from proofline.experiments.measurement.statistics import _summarize_samples
 from proofline.experiments.measurement.workload import _parse_bench_dtype_strict
 from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
@@ -110,16 +111,17 @@ def _evaluate(
 ) -> OptimizationCandidate:
     if not candidate.entry_point:
         raise ValueError("A trial needs an entry point")
+    _ordinary_dispatch()
     boundary = candidate.boundary.to_dict()
     dtype, _ = _parse_bench_dtype_strict(candidate.precision)
     args = cpu_operands((op["shape"] for op in boundary["operands"]), dtype, trial.seed)
-    before = _snapshot_input_state(args)
-    state = torch.get_rng_state()
+    inputs = ReadOnlyInputs(args)
     # Use the original equation, not either emitted sequence of steps.
     # Keep the returned view: cloning just the reference changes its alias contract.
     expected = torch.einsum(boundary["equation"], *args)
-    if _input_mutated(before, args) or not torch.equal(state, torch.get_rng_state()):
+    if any(inputs.changes()):
         raise RuntimeError("The contraction reference changed inputs or RNG")
+    expected_aliases = output_aliases(expected, args)
     contract = candidate.problem.semantics
     context = {
         "environment": environment,
@@ -146,9 +148,9 @@ def _evaluate(
             require_dtype_match=True,
             expected_device=torch.device("cpu"),
         )
-        changed = _input_mutated(before, args)
-        drew = not torch.equal(state, torch.get_rng_state())
-        passed = parity["passed"] and not changed and not drew
+        changed, drew = inputs.changes()
+        aliases_match = output_aliases(output, args) == expected_aliases
+        passed = parity["passed"] and aliases_match and not changed and not drew
         if not passed:
             break
         if call > trial.warmup:
@@ -164,6 +166,7 @@ def _evaluate(
             "calls_checked": call + 1,
             "last_output": _tensor(output),
             "last_comparison": parity,
+            "output_aliases_match": aliases_match,
             "inputs_changed": changed,
             "rng_changed": drew,
         },

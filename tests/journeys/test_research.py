@@ -499,6 +499,49 @@ def test_a_nonfinite_pointwise_budget_cannot_issue_a_timing(tmp_path):
     assert not any(item.kind == "measured_cpu" for item in result.evidence)
 
 
+@pytest.mark.parametrize("fault", ["return_input", "view_input", "freeze_storage"])
+def test_value_tolerance_does_not_waive_the_operand_contract(fault, monkeypatch):
+    from proofline.host import models
+
+    study = pl.Engine("h100", "fp32").study(
+        _model().bind(inputs=["x=8,4:fp32", "weight=4,4:fp32"]),
+        region=0,
+        semantics=pl.ObservationContract(atol=1e6),
+    )
+    run = study.research(via="einsum")
+    key = next(k for k in run.ids if run.inspect(k).backend == "pytorch_eager")
+    load = models.load_source_file
+
+    def instrument(path):
+        module = load(path)
+        name = run.inspect(key).entry_point
+        entry = getattr(module, name)
+
+        def faulty(x, w):
+            out = entry(x, w)
+            if fault == "return_input":
+                return x
+            if fault == "view_input":
+                return x.view_as(out)
+            x.numpy()
+            return out
+
+        setattr(module, name, faulty)
+        return module
+
+    monkeypatch.setattr(models, "load_source_file", instrument)
+    result = run.execute(key, seed=11, warmup=0, iters=1)
+    check = result.evidence[-1]
+    assert check.kind == "counterexample"
+    details = check.details.to_dict()
+    # Returning x itself can also violate the reference's output view kind.
+    assert details["calls_checked"] == 1
+    assert details["last_comparison"]["max_norm_violation"] < 1
+    assert details["inputs_changed"] is (fault == "freeze_storage")
+    assert details["output_aliases_match"] is (fault == "freeze_storage")
+    assert not any(item.kind == "measured_cpu" for item in result.evidence)
+
+
 def test_a_late_error_discards_the_whole_window(tmp_path: Path, monkeypatch) -> None:
     from proofline.host import models
 

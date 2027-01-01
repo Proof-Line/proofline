@@ -322,8 +322,10 @@ started call to `verify` or `execute`, including failures. Local CPU calls
 spend no GPU seconds or external service fees.
 
 `execute` checks a preflight, each warmup and each timed entry call on the
-same inputs. Input storage/version and CPU RNG checks, reference generation
-and comparisons are outside the clock. A mismatch ends the trial and keeps
+same inputs. Input storage (including resizability), versions, CPU RNG
+and output/input aliases are checked outside the clock. Even two distinct
+storage objects can cover the same bytes. A numerical tolerance does not
+waive these checks. A mismatch ends the trial and keeps
 a counterexample instead of a partial timing. Inspect the context for the
 seed, input and reference digests, environment, tolerances and timing window.
 Two successful CPU windows are exploratory observations, not a paired

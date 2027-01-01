@@ -205,6 +205,39 @@ def _sample_inputs(inputs):
     return tuple(copies[id(tensor)] for tensor in inputs)
 
 
+def overlap_offset(left, right):
+    """Relative byte origin of overlapping, already validated tensor stores."""
+    a = left.untyped_storage()
+    b = right.untyped_storage()
+    if a.device != b.device or not a.nbytes() or not b.nbytes():
+        return None
+    offset = a.data_ptr() - b.data_ptr()
+    return offset if -a.nbytes() < offset < b.nbytes() else None
+
+
+def output_aliases(out, args):
+    """Compare input ties across independent runs, not absolute addresses."""
+    _ordinary_tensor(out)
+    if out.device != args[0].device:
+        raise _UnsupportedSample("Output escaped the operand device")
+    aliases = []
+    for arg in args:
+        offset = overlap_offset(out, arg)
+        if offset is None:
+            aliases.append(None)
+        else:
+            aliases.append(
+                (
+                    out is arg,
+                    out.untyped_storage() is arg.untyped_storage(),
+                    offset,
+                    out.storage_offset(),
+                    out.stride(),
+                )
+            )
+    return tuple(aliases)
+
+
 def _input_state(args):
     # The owner includes bytes outside each view. Versions additionally
     # catch write-and-restore and same-value writes invisible in the bytes.

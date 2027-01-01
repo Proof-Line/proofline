@@ -16,7 +16,7 @@ from proofline.experiments.measurement.samples import (
 from proofline.experiments.measurement.operands import (
     ReadOnlyInputs,
     _ordinary_dispatch,
-    _ordinary_tensor,
+    output_aliases,
     _sample_inputs,
     _UnsupportedSample,
 )
@@ -62,18 +62,8 @@ def _invoke(fn, args, timed, flush):
         elapsed = (time.perf_counter_ns() - start) / 1000.0
 
     changed, drew = inputs.changes()
-    _ordinary_tensor(out)
-    if out.device != device:
-        raise _UnsupportedSample("Output escaped the operand device")
-    aliases = [
-        (out is arg, out.untyped_storage() is arg.untyped_storage()) for arg in args
-    ]
-    layout = (
-        (out.storage_offset(), out.stride())
-        if any(shared for _, shared in aliases)
-        else None
-    )
-    return _Call(out.clone(), (aliases, layout), changed, drew, elapsed)
+    aliases = output_aliases(out, args)
+    return _Call(out.clone(), aliases, changed, drew, elapsed)
 
 
 def _compare(ref, cand, rtol, atol, window, check):

@@ -150,6 +150,22 @@ def test_state_checks_cover_either_side_even_when_values_match(bench, side, effe
     assert torch.equal(rng, torch.get_rng_state())
 
 
+def test_distinct_storage_wrapper_over_the_same_bytes_is_still_an_alias(bench):
+    pytest.importorskip("numpy")
+    x = torch.frombuffer(bytearray(32), dtype=torch.float32)
+
+    def rewrap(tensor):
+        other = torch.from_numpy(tensor.numpy())
+        assert other.untyped_storage() is not tensor.untyped_storage()
+        assert other.data_ptr() == tensor.data_ptr()
+        return other
+
+    report = bench(torch.clone, rewrap, (x,))
+    assert report["failure"] == "Output/input alias mismatch"
+    assert report["measured_us"] is None
+    assert bench(rewrap, rewrap, (x,))["parity_passed"]
+
+
 def test_read_only_includes_storage_resizability(bench):
     pytest.importorskip("numpy")
     x = torch.ones(4)

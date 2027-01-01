@@ -12,6 +12,7 @@ import torch
 
 from proofline.experiments.measurement.operands import (
     ReadOnlyInputs,
+    overlap_offset,
     _owner,
     _sample_inputs,
     _UnsupportedSample,
@@ -23,14 +24,7 @@ def _fresh_result(value, operands):
     """A single independent dense output, not a view or caller-owned storage."""
     if _owner(value) is not value or value.device != operands[0].device:
         return False
-    # Different storage objects may cover overlapping external byte ranges.
-    start = value.data_ptr()
-    end = start + value.untyped_storage().nbytes()
-    for x in operands:
-        storage = x.untyped_storage()
-        if start < storage.data_ptr() + storage.nbytes() and storage.data_ptr() < end:
-            return False
-    return True
+    return all(overlap_offset(value, x) is None for x in operands)
 
 
 def _layout(value):
