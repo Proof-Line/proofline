@@ -37,6 +37,7 @@ from proofline.experiments.measurement.oracle import (
     snapshot_arguments as _clone_arg,
     snapshot_call,
 )
+from proofline.experiments.measurement.oracle_effects import CallEffects, alias_drift, bindings
 from proofline.experiments.measurement.runtime import preserve_rng, rng_signature
 
 
@@ -888,7 +889,11 @@ def _compare_outputs(
                 )
             )
             return
-        if check_strides and expected.numel() > 0:
+        if check_strides:
+            if expected.storage_offset() != actual.storage_offset():
+                failures.append(FxEquivalenceFailure(
+                    call_index, "stride", f"{path}: storage offset differs", layout
+                ))
             if expected.is_contiguous() != actual.is_contiguous():
                 failures.append(
                     FxEquivalenceFailure(
@@ -1004,14 +1009,7 @@ def _compare_outputs(
 
 
 def _snapshot_state(module: Any) -> dict[str, tuple[Tensor, int]]:
-    if not isinstance(module, nn.Module):
-        return {}
-    snap: dict[str, tuple[Tensor, int]] = {}
-    for name, p in module.named_parameters():
-        snap[f"param:{name}"] = (p.detach().clone(), int(p._version))
-    for name, b in module.named_buffers():
-        snap[f"buffer:{name}"] = (b.detach().clone(), int(b._version))
-    return snap
+    return {k: (t.detach().clone(), int(t._version)) for k, t in bindings(module).items()}
 
 
 def _split_call_inputs(example_inputs: Any) -> tuple[tuple[Any, ...], dict[str, Any]]:
@@ -1272,6 +1270,7 @@ def _classify_failures(
         )
     if chk in (
         "data_ptr_aliasing",
+        "object_aliasing",
         "storage_aliasing",
         "input_output_storage_aliasing",
         "input_output_data_ptr_aliasing",
@@ -1418,14 +1417,10 @@ def verify_model_equivalence(
         if isinstance(cand, nn.Module):
             cand.train(not eval_mode)
 
-        before_ref_state = _snapshot_state(ref)
-        before_cand_state = _snapshot_state(cand)
-        shared_state_keys = sorted(set(before_ref_state.keys()) & set(before_cand_state.keys()))
-
         if check_state_parity and layout_name == "original":
-            for key in shared_state_keys:
-                r_val, _ = before_ref_state[key]
-                c_val, _ = before_cand_state[key]
+            ref_state, cand_state = bindings(ref), bindings(cand)
+            for key in sorted(ref_state.keys() & cand_state.keys()):
+                r_val, c_val = ref_state[key], cand_state[key]
                 if r_val.shape == c_val.shape and r_val.dtype == c_val.dtype:
                     try:
                         torch.testing.assert_close(c_val, r_val, rtol=rtol, atol=atol, equal_nan=True)
@@ -1445,16 +1440,10 @@ def verify_model_equivalence(
                 if isinstance(cand, nn.Module):
                     cand.zero_grad(set_to_none=True)
 
-            ref_in_pre = [
-                (p, t, int(t._version))
-                for p, t in _flatten_tensors((ref_args, ref_kwargs), path="in")
-            ]
-            cand_in_pre = [
-                (p, t, int(t._version))
-                for p, t in _flatten_tensors((cand_args, cand_kwargs), path="in")
-            ]
-            ref_state_pre = _snapshot_state(ref)
-            cand_state_pre = _snapshot_state(cand)
+            if check_state_parity:
+                common = bindings(ref).keys() & bindings(cand).keys()
+                ref_effects = CallEffects(ref, (ref_args, ref_kwargs), common)
+                cand_effects = CallEffects(cand, (cand_args, cand_kwargs), common)
 
             with torch.set_grad_enabled(check_backward):
                 (ref_out, ref_err), (cand_out, cand_err) = _run_pair(
@@ -1462,6 +1451,10 @@ def verify_model_equivalence(
                     partial(cand, *cand_args, **cand_kwargs),
                     failures, call_idx, layout_name, "forward",
                 )
+
+            if check_state_parity:
+                for check, detail in ref_effects.compare(cand_effects):
+                    failures.append(FxEquivalenceFailure(call_idx, check, detail, layout_name))
 
             if ref_err is not None or cand_err is not None:
                 if ref_err is None:
@@ -1513,104 +1506,17 @@ def verify_model_equivalence(
                 nonfinite_flag=nonfinite_flag,
             )
 
-            # Check caller-observable input mutations (e.g. candidate doing x.zero_() in place).
-            if check_state_parity and len(ref_in_pre) == len(cand_in_pre):
-                for (ip, rt, rv0), (_, ct, cv0) in zip(ref_in_pre, cand_in_pre, strict=True):
-                    rd = int(rt._version) - rv0
-                    cd = int(ct._version) - cv0
-                    if rd != cd:
-                        failures.append(
-                            FxEquivalenceFailure(
-                                call_idx,
-                                "input_version_delta",
-                                f"{ip} input _version delta mismatch: ref=+{rd}, cand=+{cd}",
-                                layout_name,
-                            )
-                        )
-                    if rt.shape == ct.shape and rt.dtype == ct.dtype:
-                        try:
-                            torch.testing.assert_close(
-                                ct.detach(), rt.detach(), rtol=rtol, atol=atol, equal_nan=True
-                            )
-                        except AssertionError:
-                            failures.append(
-                                FxEquivalenceFailure(
-                                    call_idx,
-                                    "input_value_drift",
-                                    f"{ip} input tensor values diverged after forward call {call_idx}",
-                                    layout_name,
-                                )
-                            )
-
             if check_data_ptr_independence:
-                ref_tensors = _flatten_tensors(ref_out)
-                cand_tensors = _flatten_tensors(cand_out)
-                ref_in_tensors = _flatten_tensors((ref_args, ref_kwargs), path="in")
-                cand_in_tensors = _flatten_tensors((cand_args, cand_kwargs), path="in")
-                if len(ref_tensors) == len(cand_tensors):
-                    n_t = len(ref_tensors)
-                    for i in range(n_t):
-                        ri_path, ri = ref_tensors[i]
-                        _, ci = cand_tensors[i]
-                        if ri.numel() == 0:
-                            continue
-                        for j in range(i + 1, n_t):
-                            rj_path, rj = ref_tensors[j]
-                            _, cj = cand_tensors[j]
-                            if rj.numel() == 0:
-                                continue
-                            ref_same_ptr = ri.data_ptr() == rj.data_ptr()
-                            cand_same_ptr = ci.data_ptr() == cj.data_ptr()
-                            if ref_same_ptr != cand_same_ptr:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx,
-                                        "data_ptr_aliasing",
-                                        f"aliasing mismatch between {ri_path} and {rj_path}: "
-                                        f"ref={ref_same_ptr}, cand={cand_same_ptr}",
-                                        layout_name,
-                                    )
-                                )
-                            ref_same_st = _same_storage_region(ri, rj)
-                            cand_same_st = _same_storage_region(ci, cj)
-                            if ref_same_st != cand_same_st:
-                                failures.append(
-                                    FxEquivalenceFailure(
-                                        call_idx,
-                                        "storage_aliasing",
-                                        f"storage aliasing mismatch between {ri_path} and {rj_path}: "
-                                        f"ref={ref_same_st}, cand={cand_same_st}",
-                                        layout_name,
-                                    )
-                                )
-                        if len(ref_in_tensors) == len(cand_in_tensors):
-                            for (rin_path, rin), (_, cin) in zip(ref_in_tensors, cand_in_tensors, strict=True):
-                                if rin.numel() == 0:
-                                    continue
-                                ref_oi_st = _same_storage_region(ri, rin)
-                                cand_oi_st = _same_storage_region(ci, cin)
-                                if ref_oi_st != cand_oi_st:
-                                    failures.append(
-                                        FxEquivalenceFailure(
-                                            call_idx,
-                                            "input_output_storage_aliasing",
-                                            f"input/output storage aliasing mismatch between {ri_path} and {rin_path}: "
-                                            f"ref={ref_oi_st}, cand={cand_oi_st}",
-                                            layout_name,
-                                        )
-                                    )
-                                ref_oi_ptr = ri.data_ptr() == rin.data_ptr()
-                                cand_oi_ptr = ci.data_ptr() == cin.data_ptr()
-                                if ref_oi_ptr != cand_oi_ptr:
-                                    failures.append(
-                                        FxEquivalenceFailure(
-                                            call_idx,
-                                            "input_output_data_ptr_aliasing",
-                                            f"input/output data_ptr aliasing mismatch between {ri_path} and {rin_path}: "
-                                            f"ref={ref_oi_ptr}, cand={cand_oi_ptr}",
-                                            layout_name,
-                                        )
-                                    )
+                ref_state, cand_state = bindings(ref), bindings(cand)
+                names = sorted(ref_state.keys() & cand_state.keys())
+                alias = alias_drift(
+                    _flatten_tensors((ref_args, ref_kwargs), "in")
+                    + [(k, ref_state[k]) for k in names] + _flatten_tensors(ref_out),
+                    _flatten_tensors((cand_args, cand_kwargs), "in")
+                    + [(k, cand_state[k]) for k in names] + _flatten_tensors(cand_out),
+                )
+                if alias:
+                    failures.append(FxEquivalenceFailure(call_idx, *alias, layout_name))
 
             if check_backward:
                 with torch.enable_grad():
@@ -1717,59 +1623,9 @@ def verify_model_equivalence(
                                         )
                                     )
 
-            if check_state_parity:
-                ref_state_post = _snapshot_state(ref)
-                cand_state_post = _snapshot_state(cand)
-                post_keys = sorted(
-                    set(shared_state_keys) | (set(ref_state_post.keys()) & set(cand_state_post.keys()))
-                )
-                for key in post_keys:
-                    r_post = ref_state_post.get(key)
-                    c_post = cand_state_post.get(key)
-                    if r_post is None and c_post is None:
-                        continue
-                    if (r_post is None) != (c_post is None):
-                        failures.append(
-                            FxEquivalenceFailure(
-                                call_idx,
-                                "state_presence_drift",
-                                f"{key} presence mismatch after call {call_idx}: "
-                                f"ref={'present' if r_post is not None else 'None'}, "
-                                f"cand={'present' if c_post is not None else 'None'}",
-                                layout_name,
-                            )
-                        )
-                        continue
-                    assert r_post is not None and c_post is not None
-                    r_post_val, r_post_v = r_post
-                    c_post_val, c_post_v = c_post
-                    r_pre = ref_state_pre.get(key)
-                    c_pre = cand_state_pre.get(key)
-                    if r_pre is not None and c_pre is not None:
-                        if (r_post_v - r_pre[1]) != (c_post_v - c_pre[1]):
-                            failures.append(
-                                FxEquivalenceFailure(
-                                    call_idx,
-                                    "state_version_delta",
-                                    f"{key} _version delta mismatch: ref=+{r_post_v - r_pre[1]}, "
-                                    f"cand=+{c_post_v - c_pre[1]}",
-                                    layout_name,
-                                )
-                            )
-                    if r_post_val.shape == c_post_val.shape and r_post_val.dtype == c_post_val.dtype:
-                        try:
-                            torch.testing.assert_close(
-                                c_post_val, r_post_val, rtol=rtol, atol=atol, equal_nan=True
-                            )
-                        except AssertionError:
-                            failures.append(
-                                FxEquivalenceFailure(
-                                    call_idx,
-                                    "state_value_drift",
-                                    f"{key} values diverged after call {call_idx}",
-                                    layout_name,
-                                )
-                            )
+                if check_state_parity:
+                    for check, detail in ref_effects.compare(cand_effects):
+                        failures.append(FxEquivalenceFailure(call_idx, check, detail, layout_name))
 
     if not failures and checked_calls == 0 and matched_exception_calls > 0 and not allow_all_exceptions:
         lay, exc_obj = first_matched_exc if first_matched_exc is not None else ("original", RuntimeError("unknown"))

@@ -179,9 +179,12 @@ class _StorageRecord:
 def _post_call_input_continuity_bundle(
     before_snap: dict[str, Any],
     after_obj: Any,
-    dtype_canon: str,
+    dtype_canon: str | None,
 ) -> tuple[dict[str, Any], Any]:
     """Build O(nodes) canonical before->after identity continuity signature AND frozen post-call tree + full post-call mutated storage views (including hidden storage slices, hidden `_base` live metadata, deque/set/frozenset, ALL caller-held original tensors AND popped mutable containers/leaves + tensor/container custom attrs)."""
+    def _dtype(dt: torch.dtype) -> str:
+        return dtype_canon if dtype_canon is not None and dt.is_floating_point else str(dt)
+
     before_obj_map, before_st_map, orig_tensors, orig_mutables = _collect_before_identity_maps(before_snap)
     before_st_info: dict[tuple[Any, ...], tuple[int, str]] = {}
     before_st_recs: dict[int, _StorageRecord] = {}
@@ -246,7 +249,7 @@ def _post_call_input_continuity_bundle(
             return None
         return {
             "shape": list(ob.shape),
-            "dtype": dtype_canon if ob.is_floating_point() else str(ob.dtype),
+            "dtype": _dtype(ob.dtype),
             "stride": list(ob.stride()),
             "offset": int(ob.storage_offset()),
             "is_conj": bool(ob.is_conj()),
@@ -281,7 +284,7 @@ def _post_call_input_continuity_bundle(
                 return {"t": "alias_ref", "obj_origin": _obj_origin(x, False)}
             active.add(oid)
             try:
-                dt_norm = dtype_canon if x.is_floating_point() else str(x.dtype)
+                dt_norm = _dtype(x.dtype)
                 eb_x = max(1, int(x.element_size()))
                 nb_x = int(x.untyped_storage().nbytes())
                 res_t = {
@@ -473,7 +476,7 @@ def _post_call_input_continuity_bundle(
             {
                 "before_alias_id": aid,
                 "shape": list(orig_t.shape),
-                "dtype": dtype_canon if orig_t.is_floating_point() else str(orig_t.dtype),
+                "dtype": _dtype(orig_t.dtype),
                 "stride": list(orig_t.stride()),
                 "offset": int(orig_t.storage_offset()),
                 "storage_cap": (nb_ot // eb_ot) if orig_t.is_floating_point() else [nb_ot // eb_ot, nb_ot % eb_ot],
@@ -585,7 +588,7 @@ def _post_call_input_continuity_bundle(
                         "storage_mutated": bool(st_mutated),
                         "mode": "typed_full_storage",
                         "n_elem": int(n_el_s),
-                        "dtype": dtype_canon if dt_s.is_floating_point else str(dt_s),
+                        "dtype": _dtype(dt_s),
                         "raw_sha256": sha_s,
                     }
                 )
@@ -625,6 +628,12 @@ def _post_call_input_continuity_bundle(
         "orig_mutables": orig_mutable_sigs,
         "storages": storage_sigs,
     }
+    if dtype_canon is None:
+        # A native differential check also observes distinct numbers of
+        # writes with identical final bytes, even on a popped tensor.
+        continuity_sig["versions"] = [
+            tensor._version for _, tensor in orig_tensors.values()
+        ]
     nd_base_frozen: list[Any] = []
     nd_base_seen_ids: set[int] = set()
     for x_nd in _collect_all_reachable_ndarrays(
