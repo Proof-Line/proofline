@@ -85,6 +85,25 @@ def test_call_snapshot_preserves_bindings_across_inputs_and_state():
     assert not pl.verify_model_equivalence(ref, Expected(), (value, value[:])).passed
 
 
+def test_cpu_projection_casts_an_entire_call_graph_together():
+    from proofline.experiments.measurement.oracle import project_cpu_fp32
+
+    owner = torch.arange(12, dtype=torch.float64).add_(0)
+    x = owner[2::2]
+    model = _Tied(owner)
+    private, (a, b) = project_cpu_fp32(model, (x, x))
+    assert a is b and a._base is private.data
+    assert a.dtype == torch.float32 and a.storage_offset() == x.storage_offset()
+    assert a.stride() == x.stride() and a._version == x._version
+    private.data.add_(1)
+    assert torch.equal(a, x.float() + 1)
+    assert private.data._version == a._version == x._version + 1
+    assert owner.dtype == torch.float64 and model.data is owner
+    raw = torch.ones(4, dtype=torch.float64)
+    with pytest.raises(ValueError, match="cast|mixed-dtype|shared|sharing"):
+        project_cpu_fp32(nn.Identity(), (raw, raw.view(torch.int64)))
+
+
 def test_a_call_sequence_reuses_each_sides_private_input():
     class Update(nn.Module):
         def forward(self, x):

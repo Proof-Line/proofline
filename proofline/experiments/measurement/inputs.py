@@ -65,14 +65,24 @@ def snapshot_sources(obj: Any) -> list[torch.Tensor]:
     return tensors
 
 
-def tensor_copy_memo(tensors: list[torch.Tensor]) -> dict[int, torch.Tensor]:
-    """Seed deepcopy with one faithful snapshot of a module's tensor graph.
+def tensor_copy_memo(
+    tensors: list[torch.Tensor], *, cpu_fp32: bool = False
+) -> dict[int, torch.Tensor]:
+    """Seed deepcopy with a joint snapshot or explicit CPU projection.
 
     A normal deepcopy of a Parameter or buffer can lose its owner, change
     the allocation, or reset the version before any comparison takes place.
     """
     _validate_supported_input_graph(tensors)
-    copies = _clone_graph(tensors)
+    if cpu_fp32:
+        if any(t.is_meta for t in tensors):
+            raise ValueError("Cannot project a meta tensor without sample data")
+        # Share the measurement cast path, but never synthesize missing values.
+        copies = _materialize_seeded_graph(
+            tensors, torch.device("cpu"), torch.float32, torch.Generator(device="cpu")
+        )
+    else:
+        copies = _clone_graph(tensors)
     return {id(t): c for t, c in zip(tensors, copies, strict=True)}
 
 

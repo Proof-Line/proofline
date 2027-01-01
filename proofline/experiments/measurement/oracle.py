@@ -1,7 +1,8 @@
 """Private call frames for differential verification and FX capture.
 
-Unlike a benchmark, the oracle does not move, cast, or reset state between
-calls. Trusted local code must keep mutable state in the frame, not globals.
+The oracle does not move, cast, or reset state between calls. A CPU FP32
+projection defines a separate experiment, never the original sample.
+Trusted local code must keep mutable state in the frame, not globals.
 """
 
 from __future__ import annotations
@@ -54,12 +55,24 @@ def _state(target: Any) -> Any:
 @torch.inference_mode(False)
 def snapshot_call(target: _Target, inputs: _Arguments) -> tuple[_Target, _Arguments]:
     """Copy one side as a unit: an argument can be a view of module state."""
+    return _copy_call(target, inputs, cpu_fp32=False)
+
+
+@torch.inference_mode(False)
+def project_cpu_fp32(target: _Target, inputs: _Arguments) -> tuple[_Target, _Arguments]:
+    """Build a CPU simulation frame, not evidence of the original precision."""
+    return _copy_call(target, inputs, cpu_fp32=True)
+
+
+def _copy_call(
+    target: _Target, inputs: _Arguments, *, cpu_fp32: bool
+) -> tuple[_Target, _Arguments]:
     state = _state(target)
     if _has_custom_copy_protocol(state):
         raise ValueError("Cannot snapshot custom copy behavior or unsupported state")
     _validate_supported_input_graph(inputs)
     frame = (state, inputs)
-    memo = tensor_copy_memo(snapshot_sources(frame))
+    memo = tensor_copy_memo(snapshot_sources(frame), cpu_fp32=cpu_fp32)
     module, arguments = copy.deepcopy((target, inputs), memo)
     if isinstance(target, torch.nn.Module):
         if not _verify_input_clone_disjoint(frame, (_state(module), arguments)):
