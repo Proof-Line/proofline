@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 
@@ -39,6 +39,44 @@ def _emit_cuda_graph_runner(class_name: str = "FusedModuleGraphRunner") -> str:
         "        g.replay()\n"
         "        return static_out\n"
     )
+
+
+def emit_epilogue(
+    steps: Sequence[Mapping[str, Any]],
+    arguments: Mapping[Any, tuple[str, str]],
+    *,
+    value: str,
+    load: Callable[[str, str], str],
+    fast_math_sfu: bool,
+    indent: str,
+) -> list[str]:
+    """Chain pointwise steps in registers, loading each side input at first use.
+
+    Only the load expression depends on whether this is a row or a matrix tile.
+    In particular a scalar on the left is not interchangeable with one on the right.
+    """
+    lines: list[str] = []
+    loaded: set[str] = set()
+    for step in steps:
+        desc = step["desc"]
+        side = step["cur_side"]
+        lhs, rhs = value, None
+        if side == "both":
+            rhs = value
+        elif side != "only":
+            node = step["ext_node"]
+            if node is None:
+                other = repr(float(step["scalar_val"]))
+            else:
+                name, broadcast = arguments[node]
+                other = f"v_{name}"
+                if name not in loaded:
+                    lines.append(f"{indent}{other} = {load(name, broadcast)}")
+                    loaded.add(name)
+            lhs, rhs = (value, other) if side == "lhs" else (other, value)
+        expr = _triton_pointwise_expr(desc, lhs, rhs, fast_math_sfu=fast_math_sfu)
+        lines.append(f"{indent}{value} = {expr}  # fused {desc['op']}")
+    return lines
 
 
 def _triton_pointwise_expr(

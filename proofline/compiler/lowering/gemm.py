@@ -16,7 +16,7 @@ from proofline.compiler.forge.common import _register_option
 from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.compiler.lowering.expressions import (
     _emit_cuda_graph_runner,
-    _triton_pointwise_expr,
+    emit_epilogue,
 )
 from proofline.compiler.lowering.patterns import _node_tensor_meta
 from proofline.config import current_config
@@ -195,44 +195,22 @@ def _emit_gemm_epilogue_kernel(
         if not fp32_accum:
             ep_body.append("    acc = acc.to(EP_TYPE)")
 
-    loaded_ext: set[str] = set()
-    for st in ep_steps:
-        en = st["ext_node"]
-        ext_var = None
-        if en is not None:
-            pname, bcast = ext_node_to_param[en]
-            ext_var = f"v_{pname}"
-            if pname not in loaded_ext:
-                loaded_ext.add(pname)
-                if bcast == "same":
-                    ep_body.append(
-                        f"    {ext_var} = tl.load({pname}_ptr + offs_m[:, None] * stride_{pname}_m "
-                        f"+ offs_n[None, :] * stride_{pname}_n, mask=c_mask, other=0.0).to(EP_TYPE)"
-                    )
-                elif bcast == "last_dim":
-                    ep_body.append(
-                        f"    {ext_var} = tl.load({pname}_ptr + offs_n, mask=n_mask, other=0.0).to(EP_TYPE)[None, :]"
-                    )
-                elif bcast == "row":
-                    ep_body.append(
-                        f"    {ext_var} = tl.load({pname}_ptr + offs_m, mask=m_mask, other=0.0).to(EP_TYPE)[:, None]"
-                    )
-                else:
-                    ep_body.append(f"    {ext_var} = tl.load({pname}_ptr).to(EP_TYPE)")
+    def load_side(name: str, broadcast: str) -> str:
+        if broadcast == "same":
+            return (
+                f"tl.load({name}_ptr + offs_m[:, None] * stride_{name}_m "
+                f"+ offs_n[None, :] * stride_{name}_n, mask=c_mask, other=0.0).to(EP_TYPE)"
+            )
+        if broadcast == "last_dim":
+            return f"tl.load({name}_ptr + offs_n, mask=n_mask, other=0.0).to(EP_TYPE)[None, :]"
+        if broadcast == "row":
+            return f"tl.load({name}_ptr + offs_m, mask=m_mask, other=0.0).to(EP_TYPE)[:, None]"
+        return f"tl.load({name}_ptr).to(EP_TYPE)"
 
-        desc = st["desc"]
-        if desc["kind"] == "binary":
-            if st["cur_side"] == "both":
-                expr = _triton_pointwise_expr(desc, "acc", "acc", fast_math_sfu=fast_sfu)
-            elif st["cur_side"] == "lhs":
-                rhs_e = ext_var if ext_var is not None else repr(float(st["scalar_val"]))
-                expr = _triton_pointwise_expr(desc, "acc", rhs_e, fast_math_sfu=fast_sfu)
-            else:
-                lhs_e = ext_var if ext_var is not None else repr(float(st["scalar_val"]))
-                expr = _triton_pointwise_expr(desc, lhs_e, "acc", fast_math_sfu=fast_sfu)
-        else:
-            expr = _triton_pointwise_expr(desc, "acc", fast_math_sfu=fast_sfu)
-        ep_body.append(f"    acc = {expr}  # fused {desc['op']}")
+    ep_body.extend(emit_epilogue(
+        ep_steps, ext_node_to_param, value="acc", load=load_side,
+        fast_math_sfu=fast_sfu, indent="    ",
+    ))
 
     # Store block (standard vs fused blockwise 1x128 FP8 scale+clamp+cast)
     store_lines: list[str] = []
