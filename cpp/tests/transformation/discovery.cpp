@@ -10,6 +10,42 @@ require(bool ok, const char* message) {
         throw std::runtime_error(message);
     }
 }
+
+void
+test_binary_frontier(proofline::discovery::Machine eager) {
+    using namespace proofline::discovery;
+    // The same lowest-traffic split can fit a smaller budget by computing
+    // cd,de,ef first. Operand order at the root must still be ac,cf.
+    const std::vector<std::string> operands{"ab", "bc", "cd", "de", "ef"};
+    const std::unordered_map<char, double>
+        schedule{{'a', 16}, {'b', 16}, {'c', 2}, {'d', 9}, {'e', 64}, {'f', 32}};
+    const auto fixed = contract(operands, "af", schedule, eager, true)[2];
+    const auto reordered = binary_frontier(operands, "af", schedule, eager);
+    require(reordered.size() == 1, "dominated execution order");
+    const auto& best = reordered.front();
+    require(fixed.peak_live_bytes == 896 && best.peak_live_bytes == 768, "right branch first");
+    require(best.total.traffic == fixed.total.traffic, "changed materialization");
+    require(best.steps.front().lhs == 2 && best.steps.back().lhs == 7, "swapped operand roles");
+
+    // Three different optima at three storage caps, at the same launch floor.
+    const std::unordered_map<char, double>
+        dims{{'a', 3}, {'b', 9}, {'c', 7}, {'d', 11}, {'e', 4}, {'f', 3}};
+    const auto frontier = binary_frontier(operands, "af", dims, eager);
+    require(frontier.size() == 3, "lost interior trade-off");
+    for (std::size_t i = 0; i < frontier.size(); ++i) {
+        const auto& path = frontier[i];
+        require(path.peak_live_bytes == std::array{196, 216, 244}[i], "wrong storage cap");
+        require(path.total.traffic == std::array{1488, 1456, 1416}[i], "wrong traffic");
+        require(path.total.work == std::array{1288, 1176, 1234}[i], "wrong work");
+        require(path.total.wall_us == 40, "wrong launch floor");
+    }
+
+    // With compute instead of dispatch binding, 1234 FLOP at 244 bytes
+    // is dominated by 1176 FLOP at 216 bytes, despite lower traffic.
+    const Machine compute{4, 1048576, 1e12, 0};
+    const auto limited = binary_frontier(operands, "af", dims, compute);
+    require(limited.size() == 2 && limited.back().total.work == 1176, "ignored hardware rates");
+}
 } // namespace
 
 int
@@ -54,6 +90,7 @@ main() {
     require(left.intermediate_bytes == 260 && right.intermediate_bytes == 260, "largest factor");
     require(left.peak_live_bytes == 520 && left.peak_live_step == 2, "missing live sibling");
     require(right.peak_live_bytes == 480 && right.peak_live_step == 1, "late release");
+    test_binary_frontier(eager);
     const auto diagonal = contract({"ii", "ij", "jk"}, "k", dims, device, true);
     require(diagonal[1].steps.front().cost.work == 3, "missing diagonal cost");
     const auto hyper = contract({"i", "i", "i"}, "", dims, device, false);

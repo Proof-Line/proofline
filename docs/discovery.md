@@ -273,6 +273,25 @@ also exposes search-policy choices and
 [alternative greedy objectives](https://arxiv.org/abs/2405.09644) can
 change the selected contraction order.
 
+The native `discovery::binary_frontier` adds an opt-in search over binary
+trees and depth-first execution orders. Instead of keeping one cheapest
+tree per subset, it keeps each improvement in (time, traffic, FLOP) as
+the allowable live peak grows. For a join with the left branch first,
+the peak is the largest of:
+
+- the left peak;
+- the left result plus the right peak;
+- both results plus the new temporary.
+
+The reverse schedule exchanges the branches **without** exchanging the
+operands at the join. The two child frontiers are swept at their storage
+breakpoints, using the same engine as ordered matrix chains. Here each
+step consumes two factors; any private or repeated indices on a leaf are
+handled at its first join, not by separate unary steps. The frontier
+includes outer products, but not interleaved subtrees, fusion, recomputation
+or arbitrary layouts. The operand cutoff matters: each subset can now have
+multiple states. Each returned order is replayed as a prescribed path.
+
 The [projection LP](../cpp/include/proofline/projection_lp.hpp) maximizes
 the sum of tile exponents subject to tensor projection capacities. It uses
 a fraction-free dictionary of nonbasic columns, with one common denominator.

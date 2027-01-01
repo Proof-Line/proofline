@@ -16,12 +16,15 @@ struct Range {
     double output{};
 };
 
+enum class Order { LeftFirst, RightFirst };
+
 // Score must be additive and ordered, with a zero default value.
 template <class Score>
 struct State {
     double peak{};
     Score score{};
-    Index left{}, right{};
+    Index first{}, second{}; // Evaluation order, not operand order.
+    Order order{Order::LeftFirst};
 };
 
 // Increasing peak, strictly decreasing score. Ties keep the earlier split.
@@ -57,9 +60,12 @@ join(
     Range left,
     Range right,
     double output,
-    std::pair<Score, double> price
+    std::pair<Score, double> price,
+    Order order = Order::LeftFirst
 ) {
     const auto& [score, workspace] = price;
+    if (order == Order::RightFirst)
+        std::swap(left, right);
     Index l = left.begin, r = right.begin;
     double peak = std::max(
         {arena[l].peak,
@@ -67,14 +73,14 @@ join(
          left.output + right.output + output + workspace}
     );
     // At a fixed parent budget each child independently chooses its fastest
-    // affordable state. Keep the left result alive throughout the right child.
+    // affordable state. Keep the first result alive throughout the second child.
     // Sweep their breakpoints once instead of enumerating all pairs.
     for (;;) {
         while (l + 1 < left.end && arena[l + 1].peak <= peak)
             ++l;
         while (r + 1 < right.end && left.output + arena[r + 1].peak <= peak)
             ++r;
-        offer(frontier, {peak, arena[l].score + arena[r].score + score, l, r});
+        offer(frontier, {peak, arena[l].score + arena[r].score + score, l, r, order});
         if (l + 1 == left.end && r + 1 == right.end)
             return;
         constexpr double infinity = std::numeric_limits<double>::infinity();
@@ -104,14 +110,16 @@ schedule(const std::vector<State<Score>>& arena, Index factors, Index root) {
         if (node < factors) {
             slots.push_back(node);
         } else if (emit) {
-            const Index right = slots.back();
+            const Index second = slots.back();
             slots.pop_back();
-            steps.emplace_back(slots.back(), right);
+            auto& [lhs, rhs] = steps.emplace_back(slots.back(), second);
+            if (arena[node].order == Order::RightFirst)
+                std::swap(lhs, rhs);
             slots.back() = factors + steps.size() - 1;
         } else {
             pending.push_back({node, true});
-            pending.push_back({arena[node].right, false});
-            pending.push_back({arena[node].left, false});
+            pending.push_back({arena[node].second, false});
+            pending.push_back({arena[node].first, false});
         }
     }
     return steps;

@@ -78,6 +78,17 @@ Path price_joins(
     const std::vector<Join>& joins
 );
 
+// Nondominated logical peak vs (time, traffic, work) in increasing peak
+// order. All binary splits, both depth-first schedules, no unary preprocessing.
+// As for exact contract(), callers must bound the operand count before use.
+std::vector<Path> binary_frontier(
+    const std::vector<std::string>& operands,
+    const std::string& output,
+    const std::unordered_map<char, double>& dimensions,
+    Machine machine,
+    std::span<const double> operand_bytes = {}
+);
+
 // Balance an optimal log-tile vector while respecting projected memory budgets.
 std::vector<double> balance_tiles(
     std::vector<double> tiles,

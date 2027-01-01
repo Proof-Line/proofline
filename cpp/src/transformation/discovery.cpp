@@ -1,4 +1,5 @@
 #include "proofline/discovery.hpp"
+#include "product_frontier.hpp"
 #include "proofline/liveness.hpp"
 #include "proofline/roofline.hpp"
 
@@ -6,6 +7,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <compare>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -53,16 +55,41 @@ operator+(Cost a, Cost b) {
     return {a.work + b.work, a.traffic + b.traffic, a.wall_us + b.wall_us};
 }
 
+// A launch floor often makes many trees indistinguishable by time.
+// Keep traffic and work additive, just like the primary objective.
+struct Latency {
+    Cost cost;
+
+    auto
+    operator<=>(const Latency& other) const {
+        const Cost& b = other.cost;
+        return std::tie(cost.wall_us, cost.traffic, cost.work)
+               <=> std::tie(b.wall_us, b.traffic, b.work);
+    }
+
+    Latency
+    operator+(const Latency& other) const {
+        return {cost + other.cost};
+    }
+};
+
 bool
 improves(const Cost& trial, const Cost& incumbent, Objective objective) {
-    if (objective == Objective::Latency) {
-        // A launch floor often makes many trees indistinguishable by time.
-        // Keep traffic and work additive, just like the primary objective.
-        return std::tie(trial.wall_us, trial.traffic, trial.work)
-               < std::tie(incumbent.wall_us, incumbent.traffic, incumbent.work);
-    }
+    if (objective == Objective::Latency)
+        return Latency{trial} < Latency{incumbent};
     return trial.work < incumbent.work
            || (trial.work == incumbent.work && trial.wall_us < incumbent.wall_us);
+}
+
+// Fix the lowest operand on the left. Descending submask order is
+// the final tie break for identical objective tuples.
+template <class Visit>
+void
+splits(Subset set, Visit visit) {
+    const Subset first = set & (~set + 1);
+    for (Subset left = (set - 1) & set; left != 0; left = (left - 1) & set)
+        if (left & first)
+            visit(left, set ^ left);
 }
 
 class Contractions {
@@ -234,6 +261,29 @@ class Contractions {
         return inputs.size() + path.steps.size() - 1;
     }
 
+    std::vector<Axes>
+    referenced_axes() const {
+        if (inputs.size() >= std::numeric_limits<Subset>::digits) {
+            throw std::length_error("Too many operands for subset DP; lower exact_operand_limit");
+        }
+        const Subset all = (Subset{1} << inputs.size()) - 1;
+        std::vector<Axes> referenced(all + 1);
+        for (Subset set = 1; set <= all; ++set) {
+            const Subset first = set & (~set + 1);
+            referenced[set] = referenced[set ^ first] | inputs[std::countr_zero(set)].axes;
+        }
+        return referenced;
+    }
+
+    // Subproducts expose exactly the axes needed by the complement or
+    // target. Binary-only search keeps original leaves until their join.
+    Tensor
+    subproduct(Subset set, std::span<const Axes> referenced) const {
+        const Subset all = referenced.size() - 1;
+        const Axes live = referenced[set] & (target.axes | referenced[all ^ set]);
+        return {live, elements(live) * machine.element_bytes, project(live, order)};
+    }
+
 public:
     Contractions(
         const std::vector<std::string>& operands,
@@ -290,28 +340,16 @@ public:
 
     std::array<Path, 2>
     exact() const {
-        if (inputs.size() >= std::numeric_limits<Subset>::digits) {
-            throw std::length_error("Too many operands for subset DP; lower exact_operand_limit");
-        }
-        const Subset all = (Subset{1} << inputs.size()) - 1;
-        std::vector<Axes> referenced(all + 1);
-        for (Subset set = 1; set <= all; ++set) {
-            const Subset first = set & (~set + 1);
-            referenced[set] = referenced[set ^ first] | inputs[std::countr_zero(set)].axes;
-        }
-        // Every contraction of a subset has the same live axes: those referenced
-        // by the result or by its complement. Compute once, not once per split.
+        const auto referenced = referenced_axes();
+        const Subset all = referenced.size() - 1;
         std::vector<Cell> table(all + 1);
         for (Subset set = 1; set <= all; ++set) {
             Cell& cell = table[set];
+            cell.tensor = subproduct(set, referenced);
             Tensor& sub = cell.tensor;
-            const Axes live = referenced[set] & (target.axes | referenced[all ^ set]);
-            sub.axes = live;
-            sub.bytes = elements(live) * machine.element_bytes;
-            sub.order = project(live, order);
             if (std::has_single_bit(set)) {
                 const Tensor& original = inputs[std::countr_zero(set)];
-                if (original.axes != live || original.order.size() != sub.order.size()) {
+                if (original.axes != sub.axes || original.order.size() != sub.order.size()) {
                     const Cost unary = cost(elements(original.axes), original.bytes + sub.bytes);
                     cell.optima.fill({unary, 0});
                 } else {
@@ -320,15 +358,9 @@ public:
                 continue;
             }
 
-            // Fix the lowest operand on the left. Use descending submask
-            // order as the final tie break for identical objective tuples.
-            const Subset first = set & (~set + 1);
-            for (Subset left = (set - 1) & set; left != 0; left = (left - 1) & set) {
-                if ((left & first) == 0) {
-                    continue;
-                }
+            splits(set, [&](Subset left, Subset right) {
                 const Cell& a = table[left];
-                const Cell& b = table[set ^ left];
+                const Cell& b = table[right];
                 const Cost local = pair(a.tensor, b.tensor, sub);
                 for (std::size_t i = 0; i != cell.optima.size(); ++i) {
                     const Cost total = a.optima[i].cost + b.optima[i].cost + local;
@@ -337,13 +369,59 @@ public:
                         best = {total, left};
                     }
                 }
-            }
+            });
         }
         std::array<Path, 2> paths;
         for (std::size_t i = 0; i < paths.size(); ++i) {
             paths[i].total = table[all].optima[i].cost;
             reconstruct(paths[i], table, all, i);
             measure_peak(paths[i]);
+        }
+        return paths;
+    }
+
+    std::vector<Path>
+    frontier() const {
+        namespace pf = transformation::product_frontier;
+        if (inputs.size() < 2)
+            throw std::invalid_argument("A binary frontier requires at least two operands");
+
+        const auto referenced = referenced_axes();
+        const Subset all = referenced.size() - 1;
+        std::vector<Tensor> factors(all + 1);
+        std::vector<pf::Range> table(all + 1);
+        std::vector<pf::State<Latency>> arena(inputs.size()), choices;
+        for (Subset set = 1; set <= all; ++set) {
+            if (std::has_single_bit(set)) {
+                const std::size_t id = std::countr_zero(set);
+                factors[set] = inputs[id];
+                table[set] = {id, id + 1, 0};
+                continue;
+            }
+            factors[set] = subproduct(set, referenced);
+            const double bytes = set == all ? 0 : factors[set].bytes;
+            choices.clear();
+            splits(set, [&](Subset left, Subset right) {
+                const auto a = table[left], b = table[right];
+                const Latency time{pair(factors[left], factors[right], factors[set])};
+                // Only logical factors are budgeted, not kernel workspace.
+                const auto price = std::pair{time, 0.};
+                pf::join(choices, arena, a, b, bytes, price);
+                if (a.output && b.output)
+                    pf::join(choices, arena, a, b, bytes, price, pf::Order::RightFirst);
+            });
+            table[set] = {arena.size(), arena.size() + choices.size(), bytes};
+            arena.insert(arena.end(), choices.begin(), choices.end());
+        }
+
+        // Rebind the winning schedules through the same live-factor check,
+        // axis ordering and cost replay as a hand-specified plan.
+        std::vector<Path> paths;
+        for (std::size_t i = table[all].begin; i < table[all].end; ++i) {
+            std::vector<Join> joins;
+            for (const auto& [a, b] : pf::schedule(arena, inputs.size(), i))
+                joins.push_back({a, b, std::nullopt});
+            paths.push_back(fold(std::nullopt, std::span<const Join>(joins)));
         }
         return paths;
     }
@@ -449,6 +527,17 @@ price_joins(
 ) {
     const Contractions problem(operands, output, dimensions, machine, operand_bytes);
     return problem.fold(std::nullopt, std::span<const Join>(joins));
+}
+
+std::vector<Path>
+binary_frontier(
+    const std::vector<std::string>& operands,
+    const std::string& output,
+    const std::unordered_map<char, double>& dimensions,
+    Machine machine,
+    std::span<const double> operand_bytes
+) {
+    return Contractions(operands, output, dimensions, machine, operand_bytes).frontier();
 }
 
 std::vector<double>
