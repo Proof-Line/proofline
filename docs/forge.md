@@ -740,6 +740,21 @@ trial, not independently verified execution.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 
+A `semiring` proposal is a cost recipe (`backend="model"`,
+`requires_external_implementation=true`). Serial launch choices, synchronized
+prefix scans and chunkwise updates are distinct hypotheses. Infeasible
+schedules and failed composition samples cannot consume a parallel trial
+slot. Unknown register demand and occupancy stay unknown. The workload
+includes the resolved dimensions, even when omitted from the original spec.
+
+Discovery can separately emit a chunkwise SSD prototype. Its Torch helper
+uses doubling offsets (Hillis–Steele), not the priced work-efficient
+Blelloch algorithm. Nor does a persistent normalization loop implement a
+generic nonlinear recurrence. A reported recipe can win a comparison and
+appear in a dispatch table, but has no winner source to export. Earlier
+scan catalogs that assigned source or a backend to the wrong algorithm
+require reissue, even if they already have a v3 worker revision.
+
 For manual reporting, `session.record_trial` and MCP `record` also require
 an explicit boolean `parity_passed`. On the CLI supply exactly one of
 `--parity-passed` and `--parity-failed`. Older calls that supplied only a

@@ -122,7 +122,12 @@ def project_spec(
     elif mode == "egraph" and "expr" not in result:
         result.setdefault("preset", defaults["preset"])
     elif mode == "semiring":
-        result.setdefault("kind", defaults["kind"])
+        from proofline.discovery.recurrence import recurrence_operator
+
+        recurrence = recurrence_operator(
+            result.get("kind", defaults["kind"]), result, resolve("discover")
+        )
+        return recurrence, {"mode": result["mode"], "kind": recurrence.family}
     controls: dict[str, Any] = {"mode": result.pop("mode")}
     return Operator(mode, result), controls
 

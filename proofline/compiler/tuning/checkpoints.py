@@ -11,6 +11,7 @@ from proofline._utils import strict_int
 from proofline.compiler.tuning.execution import issue_programs, worker_revision
 from proofline.compiler.tuning.observations import Pending
 from proofline.compiler.tuning.portfolio import _portfolio
+from proofline.compiler.tuning.recipes import current_recipes
 from proofline.compiler.tuning.semantic import TuningQuery
 from proofline.compiler.tuning.worker_protocol import WORKER_PROTOCOL
 from proofline.config import use_config
@@ -100,6 +101,7 @@ def open_checkpoint(saved: Record) -> Record:
         and saved.get("worker_revision")
         and saved.get("parity_contract")
         and "tuning_policy" in saved
+        and current_recipes(saved)
         and all(
             isinstance(t, dict)
             and {"candidate_id", "trial_key", "evidence_id", "claim"} <= t.keys()

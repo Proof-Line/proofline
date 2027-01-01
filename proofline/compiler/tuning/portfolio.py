@@ -11,7 +11,6 @@ from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
-from proofline.compiler.kernel_forge import scaffold_operator
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _decompose_family_features,
@@ -37,7 +36,6 @@ from proofline.compiler.tuning.search import (
 from proofline.compiler.tuning.semantic import TuningQuery, tuning_query
 from proofline.config import effective_settings
 from proofline.discovery.alg_discover import (
-    analyze_semiring_and_recurrence,
     check_algebraic_stability,
     discover_egraph_from_expr,
     discover_egraph_rewrites,
@@ -49,7 +47,7 @@ from proofline.hardware.arch_specs import (
 )
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
-from proofline.host.operators import Operator, family_operator
+from proofline.host.operators import Operator
 
 if TYPE_CHECKING:
     from proofline.host.ir import SemanticInput
@@ -98,8 +96,10 @@ def _select_portfolio(
         _Offer(
             row["config_signature"],
             float(row[score]),
-            float(row["smem_kb"]) * 1024.0,
-            int(row["regs_per_thread"]),
+            # Modeled recipes have no compiled registers or occupancy. Only
+            # project declared demands into native upper-bound checks.
+            0.0 if row["backend"] == "model" and row["smem_kb"] is None else float(row["smem_kb"]) * 1024.0,
+            0 if row["backend"] == "model" else int(row["regs_per_thread"]),
             int(row["config"].get("num_warps") or 4) if row["backend"] in ("triton", "cuda", "external") else None,
             neighbors or bool(row.get("ast_valid", True)),
             neighbors or (row.get("stability") or {}).get("stable") is not False,
@@ -133,7 +133,7 @@ def rank_offers(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Complete the cost features and apply one native selection to a fresh catalog."""
     for row in candidates:
-        if _extract_physical_features(row) is None:
+        if row["backend"] != "model" and _extract_physical_features(row) is None:
             _attach_physical_features(
                 row,
                 *_decompose_generic_features(
@@ -695,122 +695,16 @@ def _portfolio(
             )
 
     else:  # semiring
-        s_kind = str(spec_clean["kind"])
-        s_kw = {k: v for k, v in spec_clean.items() if k in ("batch", "seq_len", "hidden_dim", "state_dim", "op_kind")}
-        sem_rep = analyze_semiring_and_recurrence(s_kind, query.target, dtype=dtype, emit_scaffold=True, **s_kw)
-        discovery = sem_rep
-        if sem_rep["kind"] == "semiring_online_monoid":
-            baseline_wall_us = float(sem_rep["naive_wall_us"])
-            model_floor_us = float(sem_rep["online_wall_us"])
-            candidates_raw.append(
-                {
-                    "candidate_id": f"monoid_{sem_rep['op_kind']}_naive",
-                    "strategy": "multi_pass_naive",
-                    "backend": "pytorch_eager",
-                    "launch_mode": "eager_triton_python",
-                    "predicted_wall_us": baseline_wall_us,
-                    "smem_kb": 0.0,
-                    "regs_per_thread": 32,
-                    "stability": check_algebraic_stability("direct", stab_dtype),
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": "multi_pass_naive", "launch_mode": "eager_triton_python"},
-                    "code": None,
-                }
-            )
-            candidates_raw.append(
-                {
-                    "candidate_id": f"monoid_{sem_rep['op_kind']}_online_single_pass",
-                    "strategy": "online_associative_monoid",
-                    "backend": "triton",
-                    "launch_mode": "cuda_graph_capture",
-                    "predicted_wall_us": model_floor_us,
-                    "smem_kb": 16.0,
-                    "regs_per_thread": 48,
-                    "stability": sem_rep["stability"],
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": "online_associative_monoid", "launch_mode": "cuda_graph_capture", "fp32_accum": True},
-                    "code": None,
-                }
-            )
-        elif not sem_rep["associative"]:
-            lp_nl = sem_rep["launch_plan"]
-            reg_nl = {r["regime"]: float(r["total_wall_us"]) for r in lp_nl["regimes"]}
-            baseline_wall_us = reg_nl["eager_triton_python"]
-            model_floor_us = float(lp_nl["recommended_wall_us"])
-            recurrence: Operator = family_operator(
-                "recurrent_megakernel",
-                {
-                    "recurrent_steps": min(256, max(2, int(spec_clean.get("seq_len", 8)))),
-                    "hidden_dim": int(spec_clean.get("hidden_dim", 512)),
-                },
-                effective_settings("forge"),
-            )
-            sc_nl = scaffold_operator(recurrence, query.target.constraints, dtype=dtype)
-            candidates_raw.append(
-                {
-                    "candidate_id": "nonlinear_seq_eager",
-                    "strategy": "sequential_eager",
-                    "backend": "pytorch_eager",
-                    "launch_mode": "eager_triton_python",
-                    "predicted_wall_us": baseline_wall_us,
-                    "smem_kb": 0.0,
-                    "regs_per_thread": 32,
-                    "stability": check_algebraic_stability("direct", stab_dtype),
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": "sequential_eager", "launch_mode": "eager_triton_python"},
-                    "code": None,
-                }
-            )
-            if sc_nl["launch_plan"] is not None:
-                candidates_raw.append(
-                    {
-                        "candidate_id": "nonlinear_persistent_megakernel",
-                        "strategy": "persistent_megakernel",
-                        "backend": "triton",
-                        "launch_mode": str(lp_nl["recommended_regime"]),
-                        "predicted_wall_us": model_floor_us,
-                        "smem_kb": 32.0,
-                        "regs_per_thread": 64,
-                        "stability": check_algebraic_stability("direct", stab_dtype),
-                        "ast_valid": bool(sc_nl["static_audit"]["ast_syntax_valid"]),
-                        "static_audit": sc_nl["static_audit"],
-                        "config": {"strategy": "persistent_megakernel", "launch_mode": str(lp_nl["recommended_regime"]), "fp32_accum": True},
-                        "code": sc_nl["code"],
-                    }
-                )
-        else:
-            alg_map = {a["algorithm"]: a for a in sem_rep["algorithms"]}
-            baseline_wall_us = float(alg_map["sequential_eager"]["wall_us"])
-            rec_alg = str(sem_rep["recommended_algorithm"])
-            model_floor_us = float(alg_map[rec_alg]["wall_us"])
-            for alg_info in sem_rep["algorithms"]:
-                aid = str(alg_info["algorithm"])
-                is_ssd = aid.startswith("chunkwise_ssd")
-                is_bl = aid.startswith("blelloch")
-                sem_backend = "triton" if (is_ssd or is_bl) else "pytorch_eager"
-                sem_launch = "cuda_graph_capture" if is_ssd else ("persistent_megakernel" if "megakernel" in aid else "eager_triton_python")
-                candidates_raw.append(
-                    {
-                        "candidate_id": f"semiring_{aid}",
-                        "strategy": aid,
-                        "backend": sem_backend,
-                        "launch_mode": sem_launch,
-                        "predicted_wall_us": float(alg_info["wall_us"]),
-                        "smem_kb": 48.0 if is_ssd else 16.0,
-                        "regs_per_thread": 64 if is_ssd else 48,
-                        "stability": sem_rep["stability"],
-                        "ast_valid": True,
-                        "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                        "config": {"strategy": aid, "backend": sem_backend, "launch_mode": sem_launch, "optimal_chunk_size": sem_rep["optimal_chunk_size"] if is_ssd else None, "fp32_accum": True},
-                        "code": sem_rep["code"] if (is_ssd or is_bl) else None,
-                    }
-                )
+        from proofline.compiler.tuning.semiring import recurrence_offers
+
+        discovery, baseline_wall_us, candidates_raw, templates = recurrence_offers(query)
 
     surviving, pruned = rank_offers(candidates_raw, dev, max_cands)
     pruned.extend(templates)
+    if mode == "semiring":
+        # The discovery estimate may describe a parallel recipe excluded by
+        # this experiment's numerical checks. Never use it to stop early.
+        model_floor_us = surviving[0]["predicted_wall_us"] if surviving else baseline_wall_us
 
     wire_spec: dict[str, Any] = query.spec
     harness = emit_operator_bench_harness(

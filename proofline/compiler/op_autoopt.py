@@ -81,11 +81,14 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
             )
         lines.append(f"  Candidates  : {report['n_surviving']} surviving, {report['n_pruned']} pruned on CPU")
         for c in report["surviving_candidates"]:
+            scratch = "unknown" if c["smem_kb"] is None else f"{c['smem_kb']:>5.1f} KB"
+            registers = "unknown" if c["regs_per_thread"] is None else str(c["regs_per_thread"])
             lines.append(
-                f"    + {c['candidate_id']:<34} wall={c['predicted_wall_us']:>8.3f} us | smem={c['smem_kb']:>5.1f} KB | regs={c['regs_per_thread']:<3} | launch={c['launch_mode']}"
+                f"    + {c['candidate_id']:<34} wall={c['predicted_wall_us']:>8.3f} us | "
+                f"smem={scratch} | regs={registers:<3} | launch={c['launch_mode']}"
             )
         if any(c.get("requires_external_implementation") for c in report["surviving_candidates"]):
-            lines.append("  External    : bind your packed kernel to the modeled schedule before timing.")
+            lines.append("  External    : bind a user-supplied implementation to the modeled schedule before timing.")
         for p in report["pruned_candidates"][:4]:
             lines.append(f"    - {p['candidate_id']:<34} PRUNED: {', '.join(p.get('prune_reasons', []))}")
         return "\n".join(lines)
@@ -97,7 +100,7 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
             f"  Best        : id={report['best_candidate_id']} | measured={report['best_measured_us']} us | eff={report['best_efficiency']*100:.1f}% of floor ({report['model_floor_us']} us)"
         )
         if report.get("external_candidate_ids"):
-            lines.append("  External    : packed schedules require a user-supplied implementation.")
+            lines.append("  External    : external schedules require a user-supplied implementation.")
         cal = report.get("calibration") or {}
         lines.append(
             f"  Calibration : model={cal.get('model_type', 'scalar_median')} | scale={cal.get('scale_factor')}x | LOO_MAPE={cal.get('loo_mape_pct')}% | pending={report['n_candidates_pending']}"
