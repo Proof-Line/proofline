@@ -53,6 +53,27 @@ main() {
     assert(mixed.baseline.traffic == 1.5);
     assert(mixed.candidate.traffic == 0.75);
 
+    // Transposing a runtime product cannot repack its activation. Nor
+    // can adding a T(T(.)) alternative change the chosen producer's width.
+    packed.rewrites.rules = {"transpose_matmul"};
+    const eq::TensorExpression views{
+        {{{"var", {}, "X"}, {8, 8}, false},
+         {{"param", {}, "A"}, {8, 8}, true},
+         {{"param", {}, "B"}, {8, 8}, true},
+         {{"transpose", {2}}, {8, 8}, true},
+         {{"matmul", {1, 3}}, {8, 8}, true},
+         {{"transpose", {4}}, {8, 8}, true},
+         {{"transpose", {5}}, {8, 8}, true},
+         {{"matmul", {0, 6}}, {8, 8}, false}},
+        7
+    };
+    const auto run = eq::discover(views, packed, target, budget, false, 200, 0.75);
+    assert(run.baseline.traffic == 0.75 + target.element_bytes);
+    assert(run.candidate.traffic == run.baseline.traffic);
+    assert(run.joint.cycles > 0);
+    const auto folded = eq::discover(views, packed, target, budget, true, 200, 0.75);
+    assert(folded.baseline.traffic == 0.75 && folded.candidate.traffic == 0.75);
+
     const eq::Discovery training = eq::discover(chain, policy, target, budget, false, 200);
     assert(training.candidate.work == 2 * 256 * 16 * 16);
     assert(training.candidate.kernels == 2);

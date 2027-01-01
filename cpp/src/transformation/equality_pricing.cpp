@@ -56,21 +56,9 @@ accumulate(Assessment& total, const Assessment& item) {
 
 } // namespace
 
-double
-CostModel::width(const EquivalenceClass& group) const {
-    if (!group.constant)
-        return target.element_bytes;
-    // Precomputed weights are read in their physical storage format.
-    // During training, materialized intermediates are activations.
-    if (precompute || std::ranges::any_of(group.nodes, [](const Term& term) {
-            return term.op == "param" || term.op == "transpose";
-        }))
-        return weight_bytes;
-    return target.element_bytes;
-}
-
-Assessment
-CostModel::price(const EGraph& graph, Id id, const Term& term) const {
+TermCost
+CostModel::prepare(const EGraph& graph, Id id, const Term& term) const {
+    TermCost node;
     const auto& group = graph[id];
     const Shape& shape = group.shape;
     const std::string& op = term.op;
@@ -78,8 +66,14 @@ CostModel::price(const EGraph& graph, Id id, const Term& term) const {
         precompute
         && group.constant
         && (op == "matmul" || op == "add" || op == "scale" || op == "scale_rows" || op == "concat");
-    if (op == "var" || op == "param" || op == "scalar" || op == "transpose" || folded)
-        return {0, 0, 0, 0, stability("direct", budget)};
+    if (op == "var" || op == "param" || op == "scalar" || op == "transpose" || folded) {
+        if (op == "transpose")
+            node.output = TermCost::Output::View;
+        else if (folded || (group.constant && (op == "param" || (precompute && op == "scalar"))))
+            node.output = TermCost::Output::Weight;
+        node.item.stability = stability("direct", budget);
+        return node;
+    }
 
     const OperatorCost& recipe = policy.costs.at(op);
     const std::string& algorithm = term.algorithm.empty() ? recipe.algorithm : term.algorithm;
@@ -88,10 +82,6 @@ CostModel::price(const EGraph& graph, Id id, const Term& term) const {
     values["out"] = volume(shape);
     values["width"] = shape.back();
     values["item"] = target.element_bytes;
-    if (!term.inputs.empty())
-        values["lhs_item"] = width(graph[term.inputs.front()]);
-    if (term.inputs.size() > 1)
-        values["rhs_item"] = width(graph[term.inputs[1]]);
     if (op == "matmul" || op == "strassen_matmul") {
         const Shape& lhs = graph[term.inputs[0]].shape;
         const Shape& rhs = graph[term.inputs[1]].shape;
@@ -128,20 +118,45 @@ CostModel::price(const EGraph& graph, Id id, const Term& term) const {
     } else if (op.starts_with("variance_") && term.attributes.contains("mean_to_std_ratio")) {
         scope.mean_to_std = values.at("mean_to_std_ratio");
     }
-    std::vector<double> frame;
-    frame.reserve(recipe.inputs.size() + recipe.bindings.size());
-    for (const std::string& name : recipe.inputs)
-        frame.push_back(values.at(name));
-    for (const Formula& binding : recipe.bindings)
+    node.recipe = &recipe;
+    node.item.stability = stability(algorithm, scope);
+    node.frame.reserve(recipe.inputs.size() + recipe.bindings.size());
+    node.frame.resize(recipe.inputs.size());
+    for (Id i = 0; i < recipe.inputs.size(); ++i) {
+        const auto& name = recipe.inputs[i];
+        if (name == "lhs_item")
+            node.lhs_slot = i;
+        else if (name == "rhs_item")
+            node.rhs_slot = i;
+        else
+            node.frame[i] = values.at(name);
+    }
+    return node;
+}
+
+const Assessment&
+TermCost::bind(Ports ports) {
+    if (!recipe || bound == ports)
+        return item;
+    if (lhs_slot)
+        frame[*lhs_slot] = ports.lhs_item;
+    if (rhs_slot)
+        frame[*rhs_slot] = ports.rhs_item;
+    frame.resize(recipe->inputs.size());
+    for (const Formula& binding : recipe->bindings)
         frame.push_back(binding.evaluate(frame));
-    const double work = recipe.work.evaluate(frame);
-    const double traffic = recipe.traffic.evaluate(frame);
-    const double kernels = recipe.kernels.evaluate(frame);
-    if (!(work >= 0 && traffic >= 0 && kernels >= 0 && kernels == std::floor(kernels)))
+    item.work = recipe->work.evaluate(frame);
+    item.traffic = recipe->traffic.evaluate(frame);
+    item.kernels = recipe->kernels.evaluate(frame);
+    if (!(item.work >= 0
+          && item.traffic >= 0
+          && item.kernels >= 0
+          && item.kernels == std::floor(item.kernels)))
         throw std::invalid_argument(
-            algorithm + ": expected nonnegative costs and whole kernel count"
+            item.stability.algorithm + ": expected nonnegative costs and whole kernel count"
         );
-    return {work, traffic, kernels, 0, stability(algorithm, scope)};
+    bound = ports;
+    return item;
 }
 
 Stability
@@ -152,24 +167,46 @@ CostModel::stability(const std::string& algorithm, const ErrorBudget& scope) con
 }
 
 DagPricing::DagPricing(const EGraph& graph, const CostModel& model)
-    : costs_(graph.size()),
+    : graph_(graph),
+      costs_(graph.size()),
+      widths_(graph.size()),
       model_(model) {
     for (Id id = 0; id < graph.size(); ++id)
         for (const auto& term : graph[id].nodes)
-            costs_[id].push_back(model.price(graph, id, term));
+            costs_[id].push_back(model.prepare(graph, id, term));
 }
 
 bool
 DagPricing::stable(Id id, Id index) const {
-    return costs_[id][index].stability.stable;
+    return costs_[id][index].item.stability.stable;
 }
 
 Assessment
-DagPricing::evaluate(const Assignment& order) const {
-    Assessment cost{};
-    for (const auto& [id, index] : order)
-        accumulate(cost, costs_[id][index]);
+DagPricing::evaluate(const Assignment& order) {
     const auto& target = model_.target;
+    Assessment cost{};
+    for (const auto& [id, index] : order) {
+        const auto& inputs = graph_[id].nodes[index].inputs;
+        Ports ports{};
+        if (!inputs.empty())
+            ports.lhs_item = widths_[inputs.front()];
+        if (inputs.size() > 1)
+            ports.rhs_item = widths_[inputs[1]];
+
+        auto& node = costs_[id][index];
+        switch (node.output) {
+        case TermCost::Output::Activation:
+            widths_[id] = target.element_bytes;
+            break;
+        case TermCost::Output::Weight:
+            widths_[id] = model_.weight_bytes;
+            break;
+        case TermCost::Output::View:
+            widths_[id] = ports.lhs_item;
+            break;
+        }
+        accumulate(cost, node.bind(ports));
+    }
     if (cost.kernels == 0)
         return cost;
     const double body =

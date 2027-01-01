@@ -8,6 +8,25 @@ namespace proofline::transformation::equality::detail {
 
 using Assignment = std::vector<std::pair<Id, Id>>; // postorder (class, chosen term)
 
+struct Ports {
+    double lhs_item{}, rhs_item{};
+    bool operator==(const Ports&) const = default;
+};
+
+// Compile shape-dependent facts once. Operand widths depend on the chosen
+// producers and are bound only when walking a complete postorder.
+struct TermCost {
+    enum class Output { Activation, Weight, View };
+    Output output{Output::Activation};
+    Assessment item{};
+    const OperatorCost* recipe{};
+    std::vector<double> frame;
+    std::optional<Id> lhs_slot, rhs_slot;
+    std::optional<Ports> bound;
+
+    [[nodiscard]] const Assessment& bind(Ports ports);
+};
+
 struct CostModel {
     const SearchPolicy& policy;
     const Target& target;
@@ -15,10 +34,9 @@ struct CostModel {
     bool precompute;
     double weight_bytes;
 
-    [[nodiscard]] Assessment price(const EGraph& graph, Id id, const Term& term) const;
+    [[nodiscard]] TermCost prepare(const EGraph& graph, Id id, const Term& term) const;
 
 private:
-    [[nodiscard]] double width(const EquivalenceClass& group) const;
     [[nodiscard]] Stability stability(const std::string& algorithm, const ErrorBudget& scope) const;
 };
 
@@ -28,10 +46,12 @@ class DagPricing {
 public:
     DagPricing(const EGraph& graph, const CostModel& model);
     [[nodiscard]] bool stable(Id id, Id index) const;
-    [[nodiscard]] Assessment evaluate(const Assignment& order) const;
+    [[nodiscard]] Assessment evaluate(const Assignment& order);
 
 private:
-    std::vector<std::vector<Assessment>> costs_;
+    const EGraph& graph_;
+    std::vector<std::vector<TermCost>> costs_;
+    std::vector<double> widths_;
     const CostModel& model_;
 };
 

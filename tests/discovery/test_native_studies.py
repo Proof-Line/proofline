@@ -54,6 +54,37 @@ def test_view_and_opaque_recipe_keep_their_cost_boundaries() -> None:
         assert graph["terms"][graph["root"]]["attributes"]["mean_to_std_ratio"] == 1234
 
 
+def test_views_read_the_storage_of_the_chosen_producer() -> None:
+    tensors = {key: {"shape": [8, 8], "const": key != "X"} for key in "XAB"}
+    for fold, expected in ((False, 576), (True, 288)):
+        for expr in ("X @ (A @ B).T", "X @ (B.T @ A.T)", "X @ (B.T @ A.T).T.T"):
+            result = discover_egraph_from_expr(
+                expr, tensors, "h100", dtype="w4a16", eval_mode=fold
+            )
+            # Runtime: read A, B once (2 * 32 B), write and read the product,
+            # read X, write the output (4 * 128 B). Inference: one packed
+            # product plus X and the final result (32 + 2 * 128 B).
+            assert result["baseline"]["hbm_bytes"] == expected
+            assert result["discovered"]["hbm_bytes"] == expected
+            assert result["extraction_witness"]["verified"]
+
+
+def test_a_transpose_does_not_buy_an_artificially_cheaper_sibling() -> None:
+    tensors = {
+        "A": {"shape": [7, 64]},
+        "B": {"shape": [64, 384], "const": True},
+        "C": {"shape": [384, 64], "const": True},
+    }
+    result = discover_egraph_from_expr(
+        "((A @ B) @ C).T", tensors, "mi300x", dtype="w4a16", eval_mode=False
+    )
+    # A @ B produces 7*384 activations; B @ C would produce 64*64.
+    # Both must pay two bytes per element on *both* write and reread.
+    assert result["egraph_stats"]["joint_search"]["complete"]
+    assert result["discovered"]["hbm_bytes"] == 37120
+    assert result["discovered"]["flops"] == 688128
+
+
 def test_precision_failure_keeps_the_original_witness_and_reason() -> None:
     report: dict[str, Any] = discover_egraph_from_expr(
         "(X @ A) @ B",

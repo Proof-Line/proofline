@@ -511,7 +511,15 @@ own expression, preset or equation instead of `ir`.
 Linked algebra distinguishes activation bytes from bytes per stored weight.
 In the e-graph cost catalog, `item` is the activation width, while
 `lhs_item` and `rhs_item` follow the operands of product and add terms.
-Precomputed constants use the target's storage width. If a packed codec
+Precomputed constants use the target's storage width. Views inherit the
+storage of their selected producer, not another term in its equivalence
+class. For 8×8 matrices with 0.5-byte weights and 2-byte activations,
+`X @ (A @ B).T` reads two 32-byte weights, writes and rereads a 128-byte
+product, reads X and writes the result: **576 bytes** without folding.
+With frozen weights the product is prepared once; the call transfers
+**288 bytes**. Neither case includes a repacking kernel.
+
+If a packed codec
 has no binary roundoff model, `arithmetic_dtype` names the trace format used
 to assess arithmetic after dequantization. `stability_scope` then reads
 `activation_arithmetic_only`: the numerical witness compares the two
