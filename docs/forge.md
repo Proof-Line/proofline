@@ -248,8 +248,12 @@ The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives
 a resolved launch target and calibration policy. `plan_launch` owns the six
 execution regimes, including capture and synchronization eligibility, the
 shared-memory and register union of a persistent kernel, and the return on
-launch versus inner-kernel optimization. It ranks feasible estimates at the
-published nanosecond resolution in protocol order. `compare_stacks` compares
+launch versus inner-kernel optimization. The schedule's `est_effective_us`
+and the launch plan retain floating-point estimates through selection.
+Only exact ties use protocol order. Previously two feasible times that
+rounded to the same nanosecond could tie, and a launch tax just below
+20% could trip the 20% threshold. This is a change to model decisions,
+not a claim of subnanosecond measurement accuracy. `compare_stacks` compares
 host/backend implementations of the same chain, respecting static-shape,
 CPU and dependent-launch restrictions. Its stable order indexes the input
 catalog, including infeasible rows. The [adapter](../proofline/compiler/forge/launches.py)

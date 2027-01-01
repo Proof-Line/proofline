@@ -317,7 +317,7 @@ def scaffold_operator(
                 "recurrent_steps": st,
                 "num_rows": nr,
                 "hidden_dim": hd,
-                "est_effective_us": round(step_us * st, 3),
+                "est_effective_us": step_us * st,
             }
 
     # Launch estimates describe the solver's selected schedule. Editing a
@@ -503,10 +503,7 @@ def scaffold_operator(
             "recurrent_megakernel": "PersistentRecurrentLoop",
         }
         smem_u = float(best["shared_bytes"]) / 1024
-        time_us: float = (
-            float(best["estimated_seconds"]) * 1e6
-            if "estimated_seconds" in best and family == "reduction" else float(best["est_effective_us"])
-        )
+        time_us: float = float(best["est_effective_us"])
         report["launch_plan"] = plan_launch_strategy(
             step_us if family == "recurrent_megakernel" else time_us / n_chain,
             target,

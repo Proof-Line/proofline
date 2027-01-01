@@ -83,9 +83,7 @@ def test_row_neighbors_reprice_real_ownership_after_reload(
         )
         chain: Record = direct["launch_plan"]
         assert row["launch_mode"] == cfg["launch_mode"] == chain["recommended_regime"]
-        assert row["predicted_wall_us"] == pytest.approx(
-            chain["recommended_wall_us"], abs=0.0001
-        )
+        assert row["predicted_wall_us"] == chain["recommended_wall_us"]
         assert row["smem_kb"] * 1024 == direct["schedule_summary"]["shared_bytes"]
         if cfg["split_row"] == 1:
             assert (
@@ -164,6 +162,7 @@ def test_feedback_switches_row_chain_and_applies_register_evidence(
     )
     assert repair["mutated_config"]["launch_mode"] == "cuda_graph_capture"
     assert repair["schedule_summary"]["workspace_bytes"] == 0
+    assert repair["predicted_wall_us"] == repair["launch_plan"]["recommended_wall_us"]
     assert "split_k" not in repair["mutated_config"]
     wave: Record = mutate_kernel_from_evidence(
         _SPEC,

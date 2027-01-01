@@ -449,7 +449,7 @@ def prepare_mutation(
 
     res.update(
         applied_changes=applied_changes,
-        predicted_wall_us=round(mutated_pred_us, 4),
+        predicted_wall_us=mutated_pred_us,
         code=mutated_code,
     )
     if mutated_smem_kb is not None:

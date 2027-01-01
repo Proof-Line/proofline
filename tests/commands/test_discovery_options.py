@@ -192,8 +192,16 @@ def test_joint_extraction_replays_across_interfaces(
     assert joint["scored"] == joint["trials"] == min(9, trials)
     assert stats["selection_source"] == ("joint" if trials else "local")
     assert report["numerical_equivalence_witness"]["verified"] is True
-    assert report["baseline"]["wall_us"] == 8.011
-    assert report["discovered"]["wall_us"] == (6.755 if trials else 8.011)
+
+    # Both DAGs are bandwidth-bound on this preset. Price the body and
+    # the PDL chain, without rounding either to the printed nanoseconds.
+    def pdl_us(traffic: int, kernels: int) -> float:
+        per_kernel = traffic / 3350e9 * 1e6 / kernels
+        return kernels * per_kernel + (1 + (kernels - 1) * (0.25 + 0.4 * 2))
+
+    baseline = pdl_us(5_898_240, 6)
+    assert report["baseline"]["wall_us"] == baseline
+    assert report["discovered"]["wall_us"] == (pdl_us(5_210_112, 5) if trials else baseline)
     if trials:
         assert report["discovered"]["kernels"] == 5
         terms = report["selected_dag"]["terms"]

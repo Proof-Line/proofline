@@ -44,7 +44,7 @@ r = discover_egraph_from_expr(
     {s: {"shape": [512 if s == "A" else 384, 384], "const": False} for s in "ABCD"},
     "h100", dtype="bf16",
 )
-print(r["baseline"]["wall_us"], r["discovered"]["wall_us"])  # 8.011, 6.755
+print(f"{r['baseline']['wall_us']:.3f} → {r['discovered']['wall_us']:.3f} µs")  # 8.011 → 6.755 µs
 print(r["egraph_stats"]["joint_search"])
 ```
 

@@ -391,7 +391,7 @@ def _materialize_candidate(
         "strategy": strategy,
         "backend": eff_backend,
         "launch_mode": str(cfg.get("launch_mode") or lp["recommended_regime"]),
-        "predicted_wall_us": round(pred_wall, 4),
+        "predicted_wall_us": pred_wall,
         "smem_kb": smem_kb,
         **_workspace_fields(sc, spec, cfg),
         "regs_per_thread": regs,

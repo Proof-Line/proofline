@@ -306,6 +306,29 @@ def test_contraction_latency_limits_use_the_native_price(m: int) -> None:
         assert run.trials_used == 0
 
 
+@pytest.mark.parametrize(("size", "dispatch_us"), [(1024, 1.0), (1027, 2.05)])
+def test_kernel_limit_tracks_the_full_schedule_and_launch_price(size, dispatch_us):
+    from math import nextafter
+
+    engine = pl.Engine("h100", "fp32")
+    subject = _model().bind(
+        inputs=[f"x={size},{size}:fp32", f"weight={size},{size}:fp32"]
+    )
+    scaffold = engine.study(subject, region=0).forge(backend="triton")
+    # One graph launch, or graph + a node step and PDL drain for split K.
+    raw = scaffold["schedule_summary"]["est_effective_us"] + dispatch_us
+    assert raw != round(raw, 3)
+    assert scaffold["launch_plan"]["recommended_wall_us"] == raw
+    origin = "gemm_triton_" + scaffold["launch_plan"]["recommended_regime"]
+    for cap, allowed in ((raw, True), (nextafter(raw, 0), False)):
+        run = engine.study(
+            subject, region=0, limits=pl.OptimizationLimits(max_latency_us=cap)
+        ).research()
+        key = next(k for k in run.ids if run.inspect(k).origin == origin)
+        assert run.estimate(key)["latency_us"] == raw
+        assert (key in run.compare()["ranked_ids"]) is allowed
+
+
 def test_compare_requires_one_exact_trial_context_and_never_borrows_a_price(
     tmp_path: Path,
 ):

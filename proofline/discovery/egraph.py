@@ -165,16 +165,16 @@ def _rejections(result: equality.Discovery, budget: equality.ErrorBudget) -> lis
     for item in result.rejected:
         assessment: equality.Assessment = item.assessment
         if not item.unstable:
-            display: tuple[str, float] = (item.op, round(assessment.wall_us, 3))
-            if display in shown:
+            key = (item.op, assessment.wall_us)
+            if key in shown:
                 continue
-            shown.add(display)
+            shown.add(key)
         rejected.append(
             {
                 "op": item.op,
                 "algorithm": assessment.stability.algorithm,
                 "reason": "REJECTED_NUMERICAL_INSTABILITY" if item.unstable else "REJECTED_HARDWARE_SLOWER",
-                "wall_us_if_used": round(assessment.wall_us, 4),
+                "wall_us_if_used": assessment.wall_us,
                 "flops_if_used": assessment.work,
                 "stability": _stability_report(assessment.stability, budget),
             }
@@ -405,14 +405,14 @@ def evaluate_expression(
             "flops": base.work,
             "hbm_bytes": base.traffic,
             "kernels": int(base.kernels),
-            "wall_us": round(base.wall_us, 4),
+            "wall_us": base.wall_us,
         },
         "discovered": {
             "expression": selected.render(eval_mode),
             "flops": opt.work,
             "hbm_bytes": opt.traffic,
             "kernels": int(opt.kernels),
-            "wall_us": round(opt.wall_us, 4),
+            "wall_us": opt.wall_us,
             "stability": _stability_report(opt.stability, budget),
         },
         "speedup_x": round(base.wall_us / max(opt.wall_us, 1e-9), 4),

@@ -431,7 +431,7 @@ def _solve_fused_reduction_schedule_impl(
             "active_ctas_per_sm": c.ctas if cap.occupancy_model_supported else None,
             "occupancy_limiter": c.limiter(limits),
             "next_reg_cliff_down": c.cliff or None,
-            "est_effective_us": round(c.seconds * 1e6, 3),
+            "est_effective_us": c.seconds * 1e6,
             "binding": resources[c.binding],
         }
 

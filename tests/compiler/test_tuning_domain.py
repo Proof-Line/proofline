@@ -164,9 +164,7 @@ def test_moe_histogram_owns_emitted_panels_and_active_weight_traffic() -> None:
             "moe", device, dtype="bf16", backend="triton", **shape
         )
         assert seed["code"] == scaffold["code"]
-        assert seed["predicted_wall_us"] == pytest.approx(
-            scaffold["launch_plan"]["recommended_wall_us"], abs=0.0001
-        )
+        assert seed["predicted_wall_us"] == scaffold["launch_plan"]["recommended_wall_us"]
         assert seed["requested_max_regs"] is None
         traffic.append(seed["t_memory_us"])
         work.append(seed["t_compute_us"])

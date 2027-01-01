@@ -1,4 +1,3 @@
-#include <proofline/decimal.hpp>
 #include <proofline/kernels/dispatch.hpp>
 
 #include <algorithm>
@@ -50,7 +49,6 @@ validate_chain(double count, double kernel_us) {
 
 LaunchPlan
 plan_launch(const LaunchTarget& target, const LaunchPolicy& policy, const LaunchRequest& work) {
-    using decimal::round_scaled;
     validate_chain(work.count, work.kernel_us);
     const Barrier graph = work.host_sync         ? Barrier::HostSync
                           : target.graph_capture ? Barrier::None
@@ -87,23 +85,16 @@ plan_launch(const LaunchTarget& target, const LaunchPolicy& policy, const Launch
     const auto times = launch::chains(work.kernel_us, work.count, costs);
     const launch::Timing& base = times.front();
     LaunchPlan plan{};
-    plan.body_us = round_scaled(base.body, 1000.);
+    plan.body_us = base.body;
     for (std::size_t i = 0; i < times.size(); ++i) {
         const launch::Timing& time = times[i];
         const double denom = std::max(time.wall, 1e-9);
         const double tax = time.wall > 0. ? time.overhead / denom * 100. : 0.;
         const double speedup = time.wall > 0. ? base.wall / denom : 1.;
         RegimeEstimate& row = plan.regimes[i];
-        row = {
-            static_cast<Regime>(i),
-            barriers[i],
-            round_scaled(time.wall, 1000.),
-            round_scaled(time.overhead, 1000.),
-            round_scaled(tax, 100.),
-            round_scaled(speedup, 1000.)
-        };
-        // The published launch policy breaks ties at nanosecond resolution
-        // in regime order. Keep the same choice for native callers and reports.
+        row = {static_cast<Regime>(i), barriers[i], time.wall, time.overhead, tax, speedup};
+        // Only an exact tie keeps the earlier feasible regime. The same
+        // unformatted times feed the ROI decision and downstream budgets.
         if (row.barrier == Barrier::None && row.wall_us < plan.recommended().wall_us)
             plan.best = i;
     }
@@ -115,8 +106,8 @@ plan_launch(const LaunchTarget& target, const LaunchPolicy& policy, const Launch
                     : eager_tax >= policy.joint_tax_pct          ? Priority::Joint
                                                                  : Priority::Kernel;
     plan.launch_dominates = eager_tax >= policy.launch_tax_pct;
-    plan.kernel_gain_pct = round_scaled(kernel_gain, 100.);
-    plan.launch_gain_pct = round_scaled(launch_gain, 100.);
+    plan.kernel_gain_pct = kernel_gain;
+    plan.launch_gain_pct = launch_gain;
     return plan;
 }
 
