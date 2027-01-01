@@ -216,6 +216,13 @@ def test_joint_extraction_replays_across_interfaces(
 
     baseline = pdl_us(5_898_240, 6)
     assert report["baseline"]["wall_us"] == baseline
+    assert report["baseline"]["stability"]["stable"]
+    assert report["baseline"]["launch_mode"] == "pdl_cuda_graph_chain"
+    for price in (report["baseline"], report["discovered"]):
+        assert price["wall_us"] == (
+            price["modeled_kernel_us"] * price["kernels"] + price["launch_overhead_us"]
+        )
+    assert len([t for t in report["baseline_dag"]["terms"] if t["op"] == "matmul"]) == 4
     assert report["discovered"]["wall_us"] == (pdl_us(5_210_112, 5) if trials else baseline)
     if trials:
         assert report["discovered"]["kernels"] == 5

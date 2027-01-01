@@ -9,7 +9,7 @@ from proofline._compat import publish_records
 from proofline._native import equality
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
-from proofline.compiler.forge.launches import _launch_inputs
+from proofline.compiler.forge.launches import _launch_inputs, regime_name
 from proofline.config import current_config, effective_settings, settings
 from proofline.discovery.policies import (
     ALGEBRA,
@@ -157,6 +157,23 @@ def _search_policy() -> equality.SearchPolicy:
     policy: dict[str, Any] = dict(ALGEBRA["egraph"])
     policy["enabled_rules"] = set(policy["enabled_rules"])
     return equality.SearchPolicy(policy, dict(COSTS), dict(AMPLIFICATION))
+
+
+def _assessment(
+    cost: equality.Assessment, budget: equality.ErrorBudget, expression: str
+) -> dict[str, Any]:
+    """A uniform chain estimated from aggregate DAG demand, not emitted kernels."""
+    return {
+        "expression": expression,
+        "flops": cost.work,
+        "hbm_bytes": cost.traffic,
+        "kernels": int(cost.kernels),
+        "wall_us": cost.wall_us,
+        "launch_mode": regime_name(cost.regime) if cost.regime is not None else None,
+        "modeled_kernel_us": cost.kernel_us if cost.regime is not None else None,
+        "launch_overhead_us": cost.launch_overhead_us,
+        "stability": _stability_report(cost.stability, budget),
+    }
 
 
 def _rejections(result: equality.Discovery, budget: equality.ErrorBudget) -> list[dict[str, Any]]:
@@ -359,13 +376,8 @@ def evaluate_expression(
         "arithmetic_dtype": arithmetic,
         "stability_scope": "activation_arithmetic_only" if surrogate else "binary_arithmetic",
         "preset": "semantic_ir" if source_text is None else preset or "custom_expr",
-        "selected_dag": {
-            "root": result.root,
-            "terms": [
-                {"op": op, "inputs": list(children), "symbol": symbol, "shape": list(shape), "constant": constant}
-                for op, children, symbol, shape, constant in result.terms
-            ],
-        },
+        "baseline_dag": result.baseline_dag,
+        "selected_dag": result.selected_dag,
         "symbols": {
             name: {"label": spec.get("label", name), "shape": list(spec["shape"]),
                    "const": bool(spec.get("const", False))}
@@ -400,28 +412,13 @@ def evaluate_expression(
                 "timeout_ms": policy["joint_timeout_ms"],
             },
         },
-        "baseline": {
-            "expression": original.render(eval_mode),
-            "flops": base.work,
-            "hbm_bytes": base.traffic,
-            "kernels": int(base.kernels),
-            "wall_us": base.wall_us,
-        },
-        "discovered": {
-            "expression": selected.render(eval_mode),
-            "flops": opt.work,
-            "hbm_bytes": opt.traffic,
-            "kernels": int(opt.kernels),
-            "wall_us": opt.wall_us,
-            "stability": _stability_report(opt.stability, budget),
-        },
+        "baseline": _assessment(base, budget, original.render(eval_mode)),
+        "discovered": _assessment(opt, budget, selected.render(eval_mode)),
         "speedup_x": round(base.wall_us / max(opt.wall_us, 1e-9), 4),
         "flop_reduction_x": round(base.work / max(opt.work, 1.0), 4),
         "hbm_reduction_x": round(base.traffic / max(opt.traffic, 1.0), 4),
         "rewrite_improved": bool(
-            opt.wall_us < base.wall_us - 1e-6
-            or opt.work < base.work - 1.0
-            or opt.traffic < base.traffic - 1.0
+            opt.wall_us < base.wall_us or opt.work < base.work or opt.traffic < base.traffic
         ),
         "rejected_candidates": _rejections(result, budget),
         "numerical_equivalence_witness": witness,

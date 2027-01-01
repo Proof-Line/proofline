@@ -38,6 +38,9 @@ class Assessment:
     traffic: float
     kernels: float
     wall_us: float
+    kernel_us: float
+    launch_overhead_us: float
+    regime: int | None
     stability: Stability
 
 class Rejected:
@@ -62,6 +65,8 @@ class Discovery:
     retained_input: bool
     candidate: Assessment
     baseline: Assessment
+    baseline_dag: dict[str, Any]
+    selected_dag: dict[str, Any]
     rejected: list[Rejected]
     classes: int
     nodes: int

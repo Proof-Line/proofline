@@ -57,6 +57,29 @@ main() {
     assert(training.candidate.work == 2 * 256 * 16 * 16);
     assert(training.candidate.kernels == 2);
 
+    // The smaller intermediate costs 0.0000000005 us less despite doing
+    // three more scalar multiplies. A rounded tie would choose the slower DAG.
+    eq::SearchPolicy precise = policy;
+    precise.rewrites.min_launch_us = 1e-12;
+    auto& product = precise.costs.at("matmul");
+    product.inputs.emplace_back("out");
+    product.traffic = eq::Formula("out", product.inputs, std::vector<Instruction>{{"load", 3}});
+    eq::Target fast = target;
+    fast.throughput = 1e18;
+    fast.bandwidth = 2e15;
+    const eq::TensorExpression small{
+        {{{"var", {}, "X"}, {3, 2}, false},
+         {{"var", {}, "A"}, {2, 3}, false},
+         {{"var", {}, "B"}, {3, 5}, false},
+         {{"matmul", {1, 2}}, {2, 5}, false},
+         {{"matmul", {0, 3}}, {3, 5}, false}},
+        4
+    };
+    const auto distinct = eq::discover(small, precise, fast, budget, false, 100);
+    assert(distinct.candidate.wall_us < distinct.baseline.wall_us);
+    assert(distinct.candidate.work == 63 && distinct.baseline.work == 60);
+    assert(distinct.candidate.traffic == 24 && distinct.baseline.traffic == 25);
+
     // A strict storage-sensitive budget rejects the cheaper parameter fold.
     policy.amplification.emplace("mla_weight_absorption", eq::Amplification{ten, one, {}, true});
     const eq::Discovery restricted = eq::discover(chain, policy, target, budget, true, 200);

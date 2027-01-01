@@ -11,6 +11,29 @@ namespace py = pybind11;
 namespace {
 using namespace proofline::transformation::equality;
 
+py::dict
+dag(const TensorExpression& expression) {
+    py::list terms;
+    for (const Value& value : expression.values) {
+        const Term& term = value.term;
+        py::dict item;
+        item["op"] = term.op;
+        item["inputs"] = term.inputs;
+        item["symbol"] = term.symbol;
+        item["shape"] = value.shape;
+        item["constant"] = value.constant;
+        if (!term.algorithm.empty())
+            item["algorithm"] = term.algorithm;
+        if (!term.attributes.empty())
+            item["attributes"] = term.attributes;
+        terms.append(item);
+    }
+    py::dict result;
+    result["root"] = expression.root;
+    result["terms"] = terms;
+    return result;
+}
+
 Amplification
 amplification(py::handle row) {
     return {
@@ -107,6 +130,16 @@ bind_equality(py::module_& m) {
         .def_readonly("traffic", &Assessment::traffic)
         .def_readonly("kernels", &Assessment::kernels)
         .def_readonly("wall_us", &Assessment::wall_us)
+        .def_readonly("kernel_us", &Assessment::kernel_us)
+        .def_readonly("launch_overhead_us", &Assessment::launch_overhead_us)
+        .def_property_readonly(
+            "regime",
+            [](const Assessment& a) -> std::optional<int> {
+                if (!a.regime)
+                    return std::nullopt;
+                return static_cast<int>(*a.regime);
+            }
+        )
         .def_readonly("stability", &Assessment::stability);
     py::class_<Rejected>(m, "Rejected")
         .def_readonly("op", &Rejected::op)
@@ -131,6 +164,11 @@ bind_equality(py::module_& m) {
         .def_readonly("retained_input", &Discovery::retained_input)
         .def_readonly("candidate", &Discovery::candidate)
         .def_readonly("baseline", &Discovery::baseline)
+        .def_property_readonly(
+            "baseline_dag",
+            [](const Discovery& d) { return dag(d.baseline_dag); }
+        )
+        .def_property_readonly("selected_dag", [](const Discovery& d) { return dag(d.selected); })
         .def_readonly("rejected", &Discovery::rejected)
         .def_readonly("classes", &Discovery::classes)
         .def_readonly("nodes", &Discovery::nodes)

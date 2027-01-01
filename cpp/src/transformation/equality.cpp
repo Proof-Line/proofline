@@ -10,6 +10,7 @@
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <tuple>
 
 namespace proofline::transformation::equality {
 
@@ -147,18 +148,21 @@ public:
         return {work, traffic, kernels, 0, stability(algorithm, scope)};
     }
 
-    double
-    wall(const Assessment& cost) const {
+    void
+    quote(Assessment& cost) const {
         if (cost.kernels == 0)
-            return 0;
+            return;
         const double body =
             roofline::evaluate(cost.work, cost.traffic, 0, target.throughput, target.bandwidth, 0)
                 .seconds
             * 1e6;
-        const double each = std::max(body / cost.kernels, policy.rewrites.min_launch_us);
-        return kernels::plan_launch(target.launch, target.policy, {each, cost.kernels})
-            .recommended()
-            .wall_us;
+        cost.kernel_us = std::max(body / cost.kernels, policy.rewrites.min_launch_us);
+        const auto choice =
+            kernels::plan_launch(target.launch, target.policy, {cost.kernel_us, cost.kernels})
+                .recommended();
+        cost.regime = choice.regime;
+        cost.launch_overhead_us = choice.overhead_us;
+        cost.wall_us = choice.wall_us;
     }
 
 private:
@@ -184,38 +188,57 @@ accumulate(Assessment& total, const Assessment& item) {
         total.stability = item.stability;
 }
 
-// The input program is already topologically ordered, but may contain unused
-// declarations. Account only for distinct ancestors of its requested output.
-Assessment
-baseline(const Pricing& pricing) {
-    const EGraph& graph = pricing.graph;
-    std::vector<Id> stack{graph.root()};
-    std::vector<bool> seen(graph.size());
-    Assessment total{};
-    while (!stack.empty()) {
-        const Id id = stack.back();
-        stack.pop_back();
-        if (seen[id])
-            continue;
-        seen[id] = true;
-        const Term& term = graph[id].nodes.front();
-        accumulate(total, pricing.price(id, term));
-        stack.insert(stack.end(), term.inputs.begin(), term.inputs.end());
-    }
-    total.wall_us = pricing.wall(total);
-    return total;
-}
-
 struct Choice {
     Id index;
     Assessment total;
     std::vector<std::pair<Id, Id>> dependencies;
 };
 
+TensorExpression
+materialize(const EGraph& graph, const Choice& selection) {
+    TensorExpression output;
+    std::vector<Id> slots(graph.size());
+    for (const auto& [id, chosen] : selection.dependencies) {
+        const EquivalenceClass& group = graph[id];
+        Term term = group.nodes[chosen];
+        for (Id& operand : term.inputs)
+            operand = slots[operand];
+        slots[id] = output.values.size();
+        output.values.push_back({std::move(term), group.shape, group.constant});
+    }
+    output.root = slots[graph.root()];
+    return output;
+}
+
+// Snapshot the interned DAG before any rewrites. Source occurrences can
+// already share an identical term; unused declarations are not charged.
+Choice
+baseline(const Pricing& pricing) {
+    const EGraph& graph = pricing.graph;
+    Choice result{};
+    std::vector<std::pair<Id, Id>> stack{{graph.root(), 0}};
+    std::vector<bool> seen(graph.size());
+    while (!stack.empty()) {
+        auto& [id, next] = stack.back();
+        const Term& term = graph[id].nodes.front();
+        if (next < term.inputs.size()) {
+            const Id child = term.inputs[next++];
+            if (!seen[child])
+                stack.emplace_back(child, 0);
+        } else {
+            seen[id] = true;
+            result.dependencies.emplace_back(id, 0);
+            accumulate(result.total, pricing.price(id, term));
+            stack.pop_back();
+        }
+    }
+    pricing.quote(result.total);
+    return result;
+}
+
 bool
 improves(const Assessment& a, const Assessment& b) {
-    return a.wall_us < b.wall_us - 1e-9
-           || (std::abs(a.wall_us - b.wall_us) <= 1e-9 && a.work < b.work - 1e-6);
+    return std::tie(a.wall_us, a.work) < std::tie(b.wall_us, b.work);
 }
 
 class Extraction {
@@ -265,7 +288,7 @@ public:
         const Choice& selection = *best_[root];
         if (!result.baseline.stability.stable || !improves(result.baseline, selection.total)) {
             result.candidate = selection.total;
-            result.selected = materialize(selection);
+            result.selected = materialize(graph_, selection);
             result.retained_input = false;
         }
         const auto& nodes = graph_[root].nodes;
@@ -287,7 +310,7 @@ private:
     std::optional<Choice>
     evaluate(Id id, Id index) {
         const Term& term = graph_[id].nodes[index];
-        Choice current{index, costs_[id][index], {}};
+        Choice current{index, {}, {}};
         ++generation_;
         // A later relaxation may change a child's current best term without
         // improving the entire parent. Freeze each candidate's full choice
@@ -310,7 +333,8 @@ private:
             }
         }
         current.dependencies.emplace_back(id, index);
-        current.total.wall_us = pricing_.wall(current.total);
+        accumulate(current.total, costs_[id][index]);
+        pricing_.quote(current.total);
         return current;
     }
 
@@ -428,7 +452,7 @@ private:
             if (stack.empty()) {
                 ++stats.scored;
                 trial.index = trial.dependencies.back().second;
-                trial.total.wall_us = pricing_.wall(trial.total);
+                pricing_.quote(trial.total);
                 if (!winner || improves(trial.total, winner->total)) {
                     winner = trial;
                     stats.improved_local = true;
@@ -448,22 +472,6 @@ private:
                 return;
             }
         }
-    }
-
-    TensorExpression
-    materialize(const Choice& selection) const {
-        TensorExpression output;
-        std::vector<Id> slots(graph_.size());
-        for (const auto& [id, chosen] : selection.dependencies) {
-            const EquivalenceClass& group = graph_[id];
-            Term term = group.nodes[chosen];
-            for (Id& operand : term.inputs)
-                operand = slots[operand];
-            slots[id] = output.values.size();
-            output.values.push_back({std::move(term), group.shape, group.constant});
-        }
-        output.root = slots[graph_.root()];
-        return output;
     }
 
     const Pricing& pricing_;
@@ -516,11 +524,13 @@ discover(
     EGraph graph(expression, max_nodes);
     Pricing pricing{graph, policy, target, budget, precompute_constants, weight_bytes};
     Discovery result{};
-    result.baseline = baseline(pricing);
+    const Choice input = baseline(pricing);
+    result.baseline = input.total;
+    result.baseline_dag = materialize(graph, input);
     // If every candidate violates the precision budget, return the actual
     // reference, including its worst failing verdict, as diagnostic evidence.
     result.candidate = result.baseline;
-    result.selected = expression;
+    result.selected = result.baseline_dag;
     result.applications = graph.saturate(policy.rewrites, precompute_constants);
     const detail::Statistics counts = graph.stats();
     result.classes = counts.classes;

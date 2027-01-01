@@ -33,6 +33,25 @@ def test_search_replays_the_selected_shape_and_prices_shared_terms_once() -> Non
     assert study["baseline"]["flops"] == 2 * 256 * 16 * 256 + 256**2
     assert study["discovered"]["kernels"] == 2
     assert study["baseline"]["expression"] == study["discovered"]["expression"]
+    # Both prices already account for the shared X @ A, not two eager calls.
+    reference = study["baseline_dag"]
+    assert reference == study["selected_dag"]
+    assert len(reference["terms"]) == 4  # unused B was not charged
+    root = reference["terms"][reference["root"]]
+    assert root["inputs"] == [2, 2]
+
+
+def test_view_and_opaque_recipe_keep_their_cost_boundaries() -> None:
+    view = discover_egraph_from_expr("X.T", {"X": {"shape": [3, 5]}}, "h100")
+    for price in (view["baseline"], view["discovered"]):
+        assert price["kernels"] == price["wall_us"] == 0
+        assert price["launch_mode"] is None and price["modeled_kernel_us"] is None
+    from proofline import discover_egraph_rewrites
+
+    var = discover_egraph_rewrites("variance_stability", "h100", mean_to_std_ratio=1234)
+    for key in ("baseline_dag", "selected_dag"):
+        graph = var[key]
+        assert graph["terms"][graph["root"]]["attributes"]["mean_to_std_ratio"] == 1234
 
 
 def test_precision_failure_keeps_the_original_witness_and_reason() -> None:

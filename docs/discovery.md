@@ -19,12 +19,24 @@ budget, merges, and extraction. In each round it collects equations before
 restoring congruence, following the [rebuilding principle](https://arxiv.org/abs/2004.03082).
 A selected DAG has fresh, topological value IDs. The extraction freezes
 the chosen node for each dependency so shared terms are charged once and
-the host evaluates the same DAG that was priced.
+the host evaluates the same DAG that was priced. `baseline_dag` freezes
+the reachable input **after** interning identical terms but before any
+rewrite. In `X @ W + X @ W` both edges already read one matrix product;
+the baseline is not a literal count of eager Python calls. `selected_dag`
+freezes the result. Term IDs are local to each DAG. Use their operand
+links, symbols, shapes, attributes and algorithm tags rather than parsing
+a formatted expression.
+
+Both assessments report the selected launch mode and overhead. This
+model forms a roofline from **aggregate** work and traffic, splits it
+evenly into `kernels` bodies (subject to the minimum body time), and prices
+the uniform chain. It does not predict individual kernel durations.
+No launch mode or duration is assigned to a view-only DAG.
 
 The [extractor](../cpp/src/transformation/equality.cpp) compares stable
 choices by the wall time returned by the [kernel launch
-planner](../cpp/include/proofline/kernels/dispatch.hpp), then work (ties
-within 1e-9 µs and 1e-6 FLOP respectively). It first computes local DAGs per
+planner](../cpp/include/proofline/kernels/dispatch.hpp), then by work only
+on an exact time tie. It first computes local DAGs per
 class. Then it searches **joint** assignments from the root, favoring choices
 that expose shared work. Each reachable class chooses exactly one node;
 cycles and unstable nodes are excluded. The worst reachable per-operation

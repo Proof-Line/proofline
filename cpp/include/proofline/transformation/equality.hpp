@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -116,6 +117,8 @@ struct Target {
 struct Assessment {
     double work{}, traffic{}, kernels{}, wall_us{};
     Stability stability;
+    std::optional<kernels::Regime> regime{};
+    double kernel_us{}, launch_overhead_us{};
 };
 
 enum class Rejection { Unstable, Slower };
@@ -128,6 +131,7 @@ struct Rejected {
 
 struct Discovery {
     TensorExpression selected;
+    TensorExpression baseline_dag;
     Assessment baseline, candidate;
     std::vector<Rejected> rejected;
     std::size_t classes{}, nodes{}, applications{};
