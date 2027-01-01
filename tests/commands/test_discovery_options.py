@@ -102,6 +102,45 @@ def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFi
         assert cleared["hbl_multilevel_bound"]["atomic_dims"] == []
 
 
+def test_einsum_memory_frontier_is_opt_in_and_honors_the_search_cutoff(capsys) -> None:
+    from proofline import solve_einsum_and_hbl_io, verify_contraction_tree
+
+    equation = "ab,bc,cd,de,ef->af"
+    dims = dict(zip("abcdef", (3, 9, 7, 11, 4, 3), strict=True))
+    argv = (
+        "discover", "einsum", equation, "--dims", "a=3,b=9,c=7,d=11,e=4,f=3",
+        "--gpu", "h100", "--dtype", "fp32", "--frontier",
+    )
+    spec = dict(equation=equation, dim_sizes=dims, gpu="h100", dtype="fp32")
+    args = {"action": "einsum", **spec, "search_frontier": True}
+    jsonschema.validate(args, discover.description()["inputSchema"])
+    with pytest.raises(ValueError, match="search_frontier"):
+        solve_einsum_and_hbl_io(**spec, search_frontier=1)
+    with pytest.raises(ValueError, match="boolean"):
+        dispatch("proofline_discover", args | {"search_frontier": None})
+    for limit, stop in [(4, "operand_limit"), (5, "exhausted")]:
+        with use_config({"catalogs": {"algebra": {"hbl": {"exact_operand_limit": limit}}}}):
+            original = solve_einsum_and_hbl_io(**spec)
+            report = solve_einsum_and_hbl_io(**spec, search_frontier=True)
+            assert report == dispatch("proofline_discover", args)
+            assert _request(capsys, *argv) == json.loads(json.dumps(report))
+            frontier = report.pop("binary_frontier")
+            assert report == original
+            assert frontier["stop"] == stop and frontier["operand_limit"] == limit
+            assert frontier["complete"] is (limit == 5)
+            paths = frontier["paths"]
+            if limit == 4:
+                assert paths == [] and report["hardware_optimal_tree"]["steps"]
+                continue
+            assert [p["peak_live_intermediate_bytes"] for p in paths] == [196, 216, 244]
+            assert [p["total_hbm_bytes"] for p in paths] == [1488, 1456, 1416]
+            for path in paths:
+                proof = verify_contraction_tree(equation, path["steps"])
+                assert path["algebraic_certificate"] == proof
+    main(list(argv))
+    assert "196 B" in capsys.readouterr().out
+
+
 def test_einsum_emits_the_same_solved_plan_on_all_surfaces(tmp_path, capsys) -> None:
     from proofline import solve_einsum_and_hbl_io, synthesize_einsum_kernel
 

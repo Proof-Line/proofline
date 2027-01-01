@@ -136,6 +136,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Independently cross-check HBL alpha via Z3",
     )
     pi.add_argument(
+        "--frontier",
+        action="store_true",
+        help="Explore modeled cost versus live intermediate bytes for binary trees",
+    )
+    pi.add_argument(
         "--out", default=None, help="Optional path to emit runnable optimal Einsum + HBL Triton module"
     )
     pi.add_argument("--json", action="store_true")
@@ -287,7 +292,12 @@ def _linked(a: argparse.Namespace, subject: SemanticInput) -> dict[str, Any]:
             eval_mode=a.eval_mode, verify_numeric=a.verify, max_rel_error_budget=a.max_rel_err
         )
     elif a.action == "einsum":
-        options.update(atomic_dims=a.atomic_dims, verify_z3=a.verify_z3, emit_code=bool(a.out))
+        options.update(
+            atomic_dims=a.atomic_dims,
+            verify_z3=a.verify_z3,
+            emit_code=bool(a.out),
+            search_frontier=a.frontier,
+        )
     elif a.action == "monoid":
         options.update(_monoid_options(a))
     elif a.out or a.emit_scaffold is True:
@@ -356,6 +366,7 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
             atomic_dims=a.atomic_dims,
             verify_z3=a.verify_z3,
             emit_code=bool(a.out),
+            search_frontier=a.frontier,
         )
         if a.out:
             with open(a.out, "w", encoding="utf-8") as fh:

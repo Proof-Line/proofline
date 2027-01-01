@@ -101,12 +101,14 @@ def _analyze_projection(
     joint: bool,
     dispatch: Dispatch = "graph",
     operand_bytes: Sequence[float] = (),
-) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
+    search_frontier: bool = False,
+) -> tuple[dict[str, Any], list[str], projection_study.Study]:
     """Resolve the target once and render the complete native study; Z3 is independent."""
     with study_target(gpu) as device:
         return _evaluate_projection(
             equation, dim_sizes, device, dtype, atomic_dims, verify_z3,
             joint=joint, dispatch=dispatch, operand_bytes=operand_bytes,
+            search_frontier=search_frontier,
         )
 
 
@@ -131,7 +133,8 @@ def _evaluate_projection(
     joint: bool,
     dispatch: Dispatch,
     operand_bytes: Sequence[float],
-) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
+    search_frontier: bool,
+) -> tuple[dict[str, Any], list[str], projection_study.Study]:
     policy: Mapping[str, Any] = ALGEBRA["hbl"]
     dev: GPU = device.gpu
     cap = get_arch_capability(dev)
@@ -179,6 +182,7 @@ def _evaluate_projection(
         policy["tile_tolerance"],
         policy["exact_operand_limit"] if joint else None,
         operand_bytes,
+        search_frontier,
     )
     free_indices: str = study.free_axes
     total_flops: float = study.work
@@ -395,7 +399,7 @@ def _evaluate_projection(
             "z3_certificate": z3_cert,
         },
         lhs_ops,
-        study.paths,
+        study,
     )
 
 
@@ -454,6 +458,24 @@ def _checked_path(equation: str, operands: Sequence[str], plan: discovery.Path) 
     return path
 
 
+def _frontier_report(
+    equation: str, operands: Sequence[str], plans: list[discovery.Path] | None
+) -> dict[str, Any]:
+    """Describe the searched space separately from each path's algebraic proof."""
+    stop = "exhausted"
+    if plans is None:
+        stop = "not_binary" if len(operands) < 2 else "operand_limit"
+    return {
+        "scope": "depth_first_binary",
+        "operand_limit": ALGEBRA["hbl"]["exact_operand_limit"],
+        "complete": plans is not None,
+        "stop": stop,
+        "budget_axis": "peak_live_intermediate_bytes",
+        "score_order": ["total_wall_us", "total_hbm_bytes", "total_flops"],
+        "paths": [_checked_path(equation, operands, plan) for plan in plans or ()],
+    }
+
+
 def price_contraction_order(
     boundary: Mapping[str, Any],
     dtype: str,
@@ -496,12 +518,15 @@ def solve_einsum_and_hbl_io(
     operand_bytes: Sequence[float] = (),
     emit_code: bool = False,
     dispatch: Dispatch = "graph",
+    search_frontier: bool = False,
 ) -> dict[str, Any]:
     """Jointly optimize generalized Einsum contraction tree & prove multi-level HBL I/O lower bounds.
 
     operand_bytes supplies one physical width per prepared input. Intermediate
     results use the activation width; an empty sequence uses uniform storage.
     Set emit_code to lower the selected tree without another search.
+    Set search_frontier to explore the trade-off between logical live
+    intermediates and modeled cost over depth-first binary trees.
     Use dispatch="eager" for ordinary calls instead of graph replay. The
     launch cost participates in tree selection, not just the final report.
 
@@ -512,12 +537,15 @@ def solve_einsum_and_hbl_io(
       4. Single-kernel fused HBL/Shearer lower bound (zero intermediate HBM materialization).
     """
     emit_code = strict_bool(emit_code, "emit_code")
+    search_frontier = strict_bool(search_frontier, "search_frontier")
     if dispatch not in ("graph", "eager"):
         raise ValueError("dispatch must be 'graph' or 'eager'")
-    hbl, lhs_ops, plans = _analyze_projection(
+    hbl, lhs_ops, study = _analyze_projection(
         equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3,
         joint=True, dispatch=dispatch, operand_bytes=operand_bytes,
+        search_frontier=search_frontier,
     )
+    plans = study.paths
     assert plans is not None
     lr: dict[str, Any]
     flop_opt: dict[str, Any]
@@ -549,6 +577,8 @@ def solve_einsum_and_hbl_io(
         "hbl_multilevel_bound": hbl,
         "forge_tile_hint": hbl["forge_tile_hint"],
     }
+    if search_frontier:
+        report["binary_frontier"] = _frontier_report(equation, lhs_ops, study.binary_frontier)
     if emit_code:
         from proofline.compiler.forge.einsum import emit_einsum
 

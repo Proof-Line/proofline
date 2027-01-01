@@ -83,6 +83,7 @@ def _search(
     verify_z3: bool | None = None,
     emit_code: bool = False,
     dispatch: Dispatch = "graph",
+    search_frontier: bool = False,
 ) -> Report:
     from proofline.discovery.egraph import evaluate_expression
 
@@ -113,6 +114,7 @@ def _search(
             operand_bytes=widths,
             emit_code=emit_code,
             dispatch=dispatch,
+            search_frontier=search_frontier,
         )
         # The contraction ABI consumes materialized operands, including
         # transposed linear weights and any upstream non-product subgraphs.
@@ -226,7 +228,9 @@ def discover_ir(
         options
     ):
         raise ValueError("Expression search options apply to egraph and expr only")
-    if action in ("egraph", "expr") and {"atomic_dims", "verify_z3", "emit_code", "dispatch"}.intersection(options):
+    if action in ("egraph", "expr") and {
+        "atomic_dims", "verify_z3", "emit_code", "dispatch", "search_frontier"
+    }.intersection(options):
         raise ValueError("Contraction options apply to einsum only")
     axes: Report = WorkloadAxes(batch_size, prompt_len, context_len).options()
     with study_target(target) as device:

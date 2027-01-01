@@ -18,6 +18,12 @@ accounts for traffic and launch costs. Even a large FLOP saving can tie
 on latency. Check the search scope: above the configured exact operand
 limit the planner uses greedy selection.
 
+For a memory trade-off, add `--frontier` (SDK/MCP: `search_frontier`).
+Read `binary_frontier.stop` before using `paths`: only `exhausted`
+covers the depth-first binary search space. Pick the last path within
+the logical peak cap; other execution orders and library memory are
+outside this comparison.
+
 Use `hbl_multilevel_bound` for communication limits. Read
 `proofline skill schedule` to tile the chosen contraction steps. The
 final product above has M=2048, N=32, K=32.

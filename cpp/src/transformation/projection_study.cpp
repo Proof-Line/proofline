@@ -235,15 +235,25 @@ evaluate(
     result.binding = bound.serial == bound.seconds   ? Binding::Launch
                      : bound.memory == bound.seconds ? Binding::Memory
                                                      : Binding::Compute;
-    if (search.exact_operand_limit)
+    if (search.exact_operand_limit) {
+        const bool exact = input.operands.size() <= *search.exact_operand_limit;
         result.paths = discovery::contract_with_widths(
             input.operands,
             input.output,
             input.dimensions,
             machine,
-            input.operands.size() <= *search.exact_operand_limit,
+            exact,
             operand_bytes
         );
+        if (search.search_frontier && exact && input.operands.size() >= 2)
+            result.binary_frontier = discovery::binary_frontier(
+                input.operands,
+                input.output,
+                input.dimensions,
+                machine,
+                operand_bytes
+            );
+    }
     return result;
 }
 } // namespace proofline::transformation::projection::detail

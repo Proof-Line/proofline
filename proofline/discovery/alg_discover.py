@@ -97,6 +97,15 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         lines.append(f"  HBL Dual   : alpha={hbl['asymptotic_hbl_exponent_alpha']} ({hbl['strong_duality_certificate']}) | tile_exponents={hbl['asymptotic_dual_tile_exponents']}")
         lines.append(f"  LR Tree    : {lr['total_wall_us']:.3f} us | {lr['total_flops']/1e6:.2f} MFLOP | {lr['total_hbm_bytes']/1e6:.2f} MB | tw={lr['treewidth']}")
         lines.append(f"  HW Tree    : {hw['total_wall_us']:.3f} us | {hw['total_flops']/1e6:.2f} MFLOP | {hw['total_hbm_bytes']/1e6:.2f} MB | tw={hw['treewidth']} ({report['speedup_x'] if 'speedup_x' in report else report['speedup_vs_lr_x']:.2f}x vs LR)")
+        if "binary_frontier" in report:
+            frontier = report["binary_frontier"]
+            lines.append(f"  Binary frontier: {frontier['stop']} (depth first, live factors only)")
+            for path in frontier["paths"]:
+                lines.append(
+                    f"    {path['peak_live_intermediate_bytes']:g} B live | "
+                    f"{path['total_wall_us']:.4f} us | {path['total_hbm_bytes']:g} B traffic | "
+                    f"{path['total_flops']:g} FLOP"
+                )
         for lv_name in ("registers_sm", "smem_sm", "l2_to_hbm"):
             lv = hbl["memory_levels"][lv_name]
             lines.append(f"  {lv_name:<12}: Q_HBL >= {lv['q_hbl_lower_bound_mb']:.3f} MB ({lv['io_amplification_vs_compulsory_x']:.2f}x comp) | opt_tiles={lv['optimal_tile_sizes']}")

@@ -187,6 +187,7 @@ def description() -> dict[str, Any]:
         },
         "verify_z3": _b(default=api["verify_z3"]),
         "emit_code": _b(),
+        "search_frontier": _b(default=False),
         "expression": _ns(),
         "tensors": _OBJ,
         "kind": _s(enum=list(SEMIRING_KINDS)),
@@ -245,7 +246,10 @@ def description() -> dict[str, Any]:
                 _branch(
                     "einsum",
                     properties,
-                    ["equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3", "emit_code"],
+                    [
+                        "equation", "dim_sizes", "gpu", "dtype", "atomic_dims",
+                        "verify_z3", "emit_code", "search_frontier",
+                    ],
                     req=["equation", "dim_sizes"],
                 ),
                 _branch(
@@ -380,6 +384,7 @@ def _einsum(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
         atomic_dims=_atomic_dims(args),
         emit_code=_req_strict_bool(args, "emit_code", False),
+        search_frontier=_req_strict_bool(args, "search_frontier", False),
         verify_z3=_opt_strict_bool(args, "verify_z3"),
     )
 
@@ -484,6 +489,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
             "split_axis",
             "emit_backward_remat",
             "emit_code",
+            "search_frontier",
         ):
             if key in options:
                 options[key] = _req_strict_bool(args, key, False)

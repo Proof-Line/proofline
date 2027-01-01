@@ -178,6 +178,26 @@ def test_liveness_counts_unary_factors_but_not_a_permuted_final_result() -> None
     assert permuted["peak_live_intermediate_bytes"] == 36
 
 
+def test_binary_frontier_does_not_add_unary_reductions_or_include_views() -> None:
+    sizes = {"i": 3, "j": 4, "k": 7}
+    unary = solve_einsum_and_hbl_io("ii->i", sizes, "h100", search_frontier=True)
+    assert unary["binary_frontier"]["stop"] == "not_binary"
+    assert not unary["binary_frontier"]["complete"]
+    result = solve_einsum_and_hbl_io(
+        "ii,ij,jk->k", sizes, "h100", dtype="fp32",
+        operand_bytes=[1, 2, 4], search_frontier=True,
+    )
+    assert len(result["hardware_optimal_tree"]["steps"]) == 3
+    for path in result["binary_frontier"]["paths"]:
+        assert len(path["steps"]) == 2
+        assert all(len(s["inputs"]) == 2 for s in path["steps"])
+        # Rectangular backing of ii, all prepared inputs, final output,
+        # one write and one read of the intermediate in activation precision.
+        assert path["total_hbm_bytes"] == (
+            9 + 12 * 2 + 28 * 4 + 7 * 4 + 2 * path["peak_live_intermediate_bytes"]
+        )
+
+
 def test_infeasible_zero_cost_chunk_remains_diagnostic_only() -> None:
     with use_config(
         {

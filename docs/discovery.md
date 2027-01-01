@@ -292,6 +292,23 @@ includes outer products, but not interleaved subtrees, fusion, recomputation
 or arbitrary layouts. The operand cutoff matters: each subset can now have
 multiple states. Each returned order is replayed as a prescribed path.
 
+Request `search_frontier=True` in Python or `"search_frontier": true`
+in the MCP `einsum` action. Both literal equations and linked programs
+use the same solver. For example:
+
+```bash
+proofline discover einsum 'ab,bc,cd,de,ef->af' --dims a=3,b=9,c=7,d=11,e=4,f=3 --dtype fp32 --gpu h100 --frontier --json
+```
+
+Read `binary_frontier.paths` in increasing peak order. Here 196, 216
+and 244 bytes buy 1,488, 1,456 and 1,416 bytes of modeled traffic,
+respectively, at the same launch floor. The score compares time before
+rounding for display. Each path carries its own algebraic certificate.
+`complete` covers only this binary search space. A unary input
+(`not_binary`) or exceeded cutoff (`operand_limit`) leaves this list empty
+without removing the usual plans. `--out` still emits the baseline and
+hardware-optimal runners, not every frontier point.
+
 The [projection LP](../cpp/include/proofline/projection_lp.hpp) maximizes
 the sum of tile exponents subject to tensor projection capacities. It uses
 a fraction-free dictionary of nonbasic columns, with one common denominator.
