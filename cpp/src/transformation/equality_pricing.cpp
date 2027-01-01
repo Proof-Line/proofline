@@ -190,7 +190,7 @@ DagPricing::stable(Id id, Id index) const {
 }
 
 Assessment
-DagPricing::evaluate(const Assignment& order) {
+DagPricing::evaluate(const Assignment& order, std::span<const std::uint8_t> fuse) {
     // Count uses in this assignment only. A child priced in isolation may
     // have a second consumer when we reach the common parent.
     for (const auto& [id, index] : order) {
@@ -209,24 +209,32 @@ DagPricing::evaluate(const Assignment& order) {
             ports.lhs_item = outputs_[inputs.front()].item_bytes;
         if (inputs.size() > 1)
             ports.rhs_item = outputs_[inputs[1]].item_bytes;
-        if (term.op == "bias_add" && model_.precompute && graph_[inputs[1]].constant)
-            ports.fused = outputs_[inputs[0]].can_fuse_bias;
-
         auto& node = costs_[id][index];
+        const bool eligible = term.op == "bias_add"
+                              && node.fused_slot
+                              && model_.precompute
+                              && graph_[inputs[1]].constant
+                              && outputs_[inputs[0]].can_fuse_bias;
+        if (eligible)
+            ports.fused = fuse.empty() ? outputs_[inputs[0]].uses == 1 : fuse[steps_.size()] != 0;
         const Assessment& item = node.bind(ports);
         Output& out = outputs_[id];
         observe_stability(cost, item);
         out.slot = steps_.size();
         out.item_bytes = node.action == Action::View ? ports.lhs_item : node.element_bytes;
-        out.can_fuse_bias = term.op == "matmul" && item.kernels == 1 && out.uses == 1;
-        Step step{node.action, out.item_bytes, item.work, item.traffic, item.kernels};
-        if (ports.fused && node.fused_slot && !item.kernels) {
-            Step& product = steps_[outputs_[inputs[0]].slot];
+        out.can_fuse_bias = term.op == "matmul" && item.kernels == 1;
+        Step step{node.action, out.item_bytes, item.work, item.traffic, item.kernels, eligible};
+        if (ports.fused) {
+            auto& source = outputs_[inputs[0]];
+            Step& product = steps_[source.slot];
             step.action = Action::Epilogue;
             step.work += product.work;
             step.traffic += product.traffic;
             step.kernels += product.kernels;
-            product = {Action::Inline, product.element_bytes};
+            // Each epilogue evaluates the product. Elide its original
+            // computation only when *all* uses were redirected.
+            if (--source.uses == 0)
+                product = {Action::Inline, product.element_bytes};
         }
         steps_.push_back(step);
     }

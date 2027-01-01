@@ -2,11 +2,17 @@
 
 #include "equivalence.hpp"
 
+#include <tuple>
 #include <utility>
 
 namespace proofline::transformation::equality::detail {
 
 using Assignment = std::vector<std::pair<Id, Id>>; // postorder (class, chosen term)
+
+[[nodiscard]] inline bool
+improves(const Assessment& a, const Assessment& b) {
+    return std::tie(a.wall_us, a.work) < std::tie(b.wall_us, b.work);
+}
 
 struct Ports {
     double lhs_item{}, rhs_item{};
@@ -48,7 +54,9 @@ class DagPricing {
 public:
     DagPricing(const EGraph& graph, const CostModel& model);
     [[nodiscard]] bool stable(Id id, Id index) const;
-    [[nodiscard]] Assessment evaluate(const Assignment& order);
+    // Empty mask: materialize shared products, fuse eligible single uses.
+    [[nodiscard]] Assessment
+    evaluate(const Assignment& order, std::span<const std::uint8_t> fuse = {});
 
 private:
     const EGraph& graph_;

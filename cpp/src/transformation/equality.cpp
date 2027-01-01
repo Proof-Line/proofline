@@ -1,11 +1,9 @@
-#include "equality_pricing.hpp"
+#include "equality_schedules.hpp"
 
 #include <algorithm>
-#include <chrono>
 #include <optional>
 #include <set>
 #include <stdexcept>
-#include <tuple>
 
 namespace proofline::transformation::equality {
 namespace {
@@ -13,6 +11,8 @@ using detail::CostModel;
 using detail::DagPricing;
 using detail::EGraph;
 using detail::EquivalenceClass;
+using detail::improves;
+using detail::ScheduleSearch;
 
 struct Choice {
     Id index;
@@ -60,11 +60,6 @@ baseline(const EGraph& graph, const CostModel& model) {
     return result;
 }
 
-bool
-improves(const Assessment& a, const Assessment& b) {
-    return std::tie(a.wall_us, a.work) < std::tie(b.wall_us, b.work);
-}
-
 class Extraction {
 public:
     Extraction(const EGraph& graph, const CostModel& model)
@@ -100,9 +95,12 @@ public:
             if (!changed)
                 break;
         }
-        if (result.nodes > result.classes)
-            joint_search(result.joint);
         const Id root = graph_.root();
+        ScheduleSearch schedules(pricing_, policy_.joint, result.joint);
+        if (best_[root])
+            schedules.start(best_[root]->dependencies, best_[root]->total);
+        if (result.nodes > result.classes)
+            joint_search(result.joint, schedules);
         if (!best_[root])
             return;
         const Choice& selection = *best_[root];
@@ -159,18 +157,12 @@ private:
     // classes. The local solution remains an incumbent, never a constraint.
     // A class is assigned once on first visit; subsequent uses share it.
     void
-    joint_search(JointStats& stats) {
+    joint_search(JointStats& stats, ScheduleSearch& schedules) {
         const JointLimits& limits = policy_.joint;
         if (!limits.trials) {
             stats.stop = JointStop::Disabled;
             return;
         }
-        using Clock = std::chrono::steady_clock;
-        const auto start = Clock::now();
-        const auto expired = [&] {
-            const std::chrono::duration<double, std::milli> elapsed = Clock::now() - start;
-            return elapsed.count() >= limits.timeout_ms;
-        };
         const Id n = graph_.size();
         std::vector<Id> parent(n, n);
         std::vector<bool> shared(n);
@@ -220,7 +212,7 @@ private:
                 stats.stop = JointStop::TrialLimit;
                 return;
             }
-            if (expired()) {
+            if (schedules.expired()) {
                 stats.stop = JointStop::Deadline;
                 return;
             }
@@ -235,7 +227,7 @@ private:
                     stats.stop = JointStop::VisitLimit;
                     return;
                 }
-                if (++stats.visits % 128 == 0 && expired()) {
+                if (++stats.visits % 128 == 0 && schedules.expired()) {
                     stats.stop = JointStop::Deadline;
                     return;
                 }
@@ -268,6 +260,7 @@ private:
                 ++stats.scored;
                 trial.index = trial.dependencies.back().second;
                 trial.total = pricing_.evaluate(trial.dependencies);
+                schedules.refine(trial.dependencies, trial.total);
                 if (!winner || improves(trial.total, winner->total)) {
                     winner = trial;
                     stats.improved_local = true;

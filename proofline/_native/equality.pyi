@@ -35,6 +35,7 @@ def assess(
 
 class Assessment:
     steps: list[dict[str, Any]]
+    rescheduled: bool
     work: float
     traffic: float
     kernels: float
@@ -57,6 +58,9 @@ class JointStats:
     cycles: int
     peak_depth: int
     improved_local: bool
+    schedule_trials: int
+    schedule_limit: bool
+    schedule_deadline: bool
 
 class Discovery:
     joint: JointStats

@@ -632,6 +632,7 @@ def _portfolio(
         wire_spec["max_rel_error_budget"] = discovery["baseline"]["stability"]["max_rel_error_budget"]
         summary = {
             "joint_search": discovery["egraph_stats"]["joint_search"],
+            "schedule_search": discovery["egraph_stats"]["schedule_search"],
             "extraction_witness": discovery["extraction_witness"],
             "numerical_equivalence_witness": discovery["numerical_equivalence_witness"],
         }

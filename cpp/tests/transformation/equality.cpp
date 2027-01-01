@@ -139,32 +139,7 @@ main() {
     assert(guarded.candidate.kernels == 4);
     joint_cases::check(policy, target, budget, eq::Amplification{ten, one, {}, true});
 
-    // The same bias term can have a single-use product locally and a shared
-    // one in the full assignment. Rebind the formula, including its cache key.
-    eq::SearchPolicy epilogue = policy;
-    const eq::Formula split(
-        "1 - fused",
-        {"fused"},
-        std::vector<Instruction>{{"literal", 1}, {"load", 0}, {"-", 0}}
-    );
-    epilogue.costs.emplace(
-        "bias_add",
-        eq::OperatorCost{"direct", {"fused"}, {}, one, split, split}
-    );
-    eq::TensorExpression biased{
-        {{{"var", {}, "X"}, {4, 4}, false},
-         {{"param", {}, "W"}, {4, 4}, true},
-         {{"matmul", {0, 1}}, {4, 4}, false},
-         {{"param", {}, "b"}, {4}, true},
-         {{"bias_add", {2, 3}}, {4, 4}, false},
-         {{"add", {2, 4}}, {4, 4}, false}},
-        4
-    };
-    const auto single = eq::discover(biased, epilogue, target, budget, true, 200);
-    assert(single.baseline.kernels == 1 && single.candidate.kernels == 1);
-    biased.root = 5;
-    const auto both = eq::discover(biased, epilogue, target, budget, true, 200);
-    assert(both.baseline.kernels == 3 && both.candidate.kernels == 3);
+    joint_cases::check_schedules(policy, target, budget, one);
 
     const eq::Discovery capped = eq::discover(chain, policy, target, budget, true, 5);
     assert(capped.applications == 0 && capped.nodes == 5 && capped.classes == 5);

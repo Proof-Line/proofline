@@ -35,9 +35,12 @@ check parity at the requested precision before adopting an alternative.
 Inspect `egraph_stats.joint_search`: complete extraction covers the
 generated graph only. Check saturation and node limits separately.
 Compare `baseline_dag` and `selected_dag` before attributing a launch
-saving to fusion. The model can fold a constant bias into a single-use
-matrix product in evaluation mode, not into an input or a shared product.
-This is a pricing assumption, not evidence of a fused implementation.
+saving to fusion. By default only a single-use matrix product can absorb
+a frozen bias. Set `catalogs.algebra.egraph.max_schedule_trials` above
+zero to compare storing and recomputing products for those epilogues.
+Read `egraph_stats.schedule_search` separately from DAG coverage. Check
+`discovered.steps` even if the DAG did not change: each `epilogue` pays
+for its own product. This models a schedule, not a fused implementation.
 Use `extraction_witness` for the selected DAG on reduced synthetic
 inputs. A null verdict is unknown. Never transfer a `preset_example`
 from `numerical_equivalence_witness` to the selected algorithm or kernel.

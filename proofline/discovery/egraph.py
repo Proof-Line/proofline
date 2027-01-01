@@ -182,6 +182,28 @@ def _assessment(
     }
 
 
+def _schedule_search(result: equality.Discovery, limit: int) -> dict[str, Any]:
+    joint = result.joint
+    if not limit:
+        stop = "disabled"
+    elif joint.schedule_limit:
+        stop = "trial_limit"
+    elif joint.schedule_deadline:
+        stop = "deadline"
+    elif joint.stop not in ("unique", "exhausted"):
+        stop = "assignment_incomplete"
+    else:
+        stop = "exhausted"
+    return {
+        "scope": "matmul_bias_placements_in_generated_graph",
+        "max_trials": limit,
+        "trials": joint.schedule_trials,
+        "stop": stop,
+        "complete": stop == "exhausted",
+        "selected_alternative": result.candidate.rescheduled,
+    }
+
+
 def _rejections(result: equality.Discovery, budget: equality.ErrorBudget) -> list[dict[str, Any]]:
     rejected: list[dict[str, Any]] = []
     shown: set[tuple[str, float]] = set()
@@ -431,6 +453,7 @@ def evaluate_expression(
             "node_limit_hit": result.node_limit_hit,
             "saturation_fixed_point": result.fixed_point,
             "selection_source": "input" if result.retained_input else "joint" if joint.improved_local else "local",
+            "schedule_search": _schedule_search(result, policy["max_schedule_trials"]),
             "joint_search": {
                 "scope": "stable_acyclic_dags_in_generated_graph",
                 "complete": joint.stop in ("unique", "exhausted"),

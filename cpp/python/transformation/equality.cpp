@@ -59,6 +59,8 @@ compile_policy(py::dict rules, py::dict costs, py::dict models) {
     };
     if (rules.contains("max_joint_trials"))
         policy.joint.trials = rules["max_joint_trials"].cast<std::size_t>();
+    if (rules.contains("max_schedule_trials"))
+        policy.joint.schedule_trials = rules["max_schedule_trials"].cast<std::size_t>();
     if (rules.contains("max_joint_visits"))
         policy.joint.visits = rules["max_joint_visits"].cast<std::size_t>();
     if (rules.contains("joint_timeout_ms"))
@@ -110,6 +112,7 @@ steps(const Assessment& cost) {
         py::dict row;
         row["action"] = label(step.action);
         row["element_bytes"] = step.element_bytes;
+        row["epilogue_available"] = step.epilogue_available;
         row["flops"] = step.work;
         row["hbm_bytes"] = step.traffic;
         row["kernels"] = py::int_(py::float_(step.kernels));
@@ -161,6 +164,7 @@ bind_equality(py::module_& m) {
     );
     py::class_<Assessment>(m, "Assessment")
         .def_property_readonly("steps", &steps)
+        .def_readonly("rescheduled", &Assessment::rescheduled)
         .def_readonly("work", &Assessment::work)
         .def_readonly("traffic", &Assessment::traffic)
         .def_readonly("kernels", &Assessment::kernels)
@@ -190,7 +194,10 @@ bind_equality(py::module_& m) {
         .def_readonly("visits", &JointStats::visits)
         .def_readonly("cycles", &JointStats::cycles)
         .def_readonly("peak_depth", &JointStats::peak_depth)
-        .def_readonly("improved_local", &JointStats::improved_local);
+        .def_readonly("improved_local", &JointStats::improved_local)
+        .def_readonly("schedule_trials", &JointStats::schedule_trials)
+        .def_readonly("schedule_limit", &JointStats::schedule_limit)
+        .def_readonly("schedule_deadline", &JointStats::schedule_deadline);
     py::class_<Discovery>(m, "Discovery")
         .def_readonly("joint", &Discovery::joint)
         .def_readonly("rounds", &Discovery::rounds)

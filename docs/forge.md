@@ -753,6 +753,9 @@ The same mathematical DAG need not imply the same physical schedule.
 `config.actions` pins one action per DAG term, in term order;
 `cost_basis.steps` attributes the demands to those actions. Reissue saved
 E-Graph sessions from before this distinction, including empty catalogs.
+With [placement search](discovery.md#save-or-recompute-a-shared-product)
+enabled, storing a shared result and recomputing it in two epilogues can
+legitimately have the same `path_revision` but different trial keys.
 
 Only distinct complete plans compete for trial slots. Rejection diagnostics
 without an extracted graph have no trial price. An unstable graph or failed

@@ -44,6 +44,10 @@ def _discover(query: TuningQuery, verify_numeric: bool, limit: float | None) -> 
     )
 
 
+def _actions(cost: Record) -> list[str]:
+    return [step["action"] for step in cost["steps"]]
+
+
 def _offer(report: Record, *, reference: bool) -> Record:
     dag = report["baseline_dag" if reference else "selected_dag"]
     cost = report["baseline" if reference else "discovered"]
@@ -54,7 +58,7 @@ def _offer(report: Record, *, reference: bool) -> Record:
     if not reference:
         if witness["verified"] is False:
             reasons.append("IDENTITY_SAMPLE_FAILED")
-        if dag == report["baseline_dag"]:
+        if dag == report["baseline_dag"] and _actions(cost) == _actions(report["baseline"]):
             reasons.append("DUPLICATE_CONFIG")
     basis = {
         "model": "uniform_dag_chain",
@@ -77,6 +81,7 @@ def _offer(report: Record, *, reference: bool) -> Record:
     if not reference:
         basis["extraction_witness"] = witness
         basis["joint_search"] = report["egraph_stats"]["joint_search"]
+        basis["schedule_search"] = report["egraph_stats"]["schedule_search"]
     return recipe(
         "egraph_baseline" if reference else "egraph_discovered_optimal",
         "baseline_expression" if reference else "egraph_extracted",
@@ -86,7 +91,7 @@ def _offer(report: Record, *, reference: bool) -> Record:
         basis,
         coordinates={
             "dag": dag,
-            "actions": [step["action"] for step in cost["steps"]],
+            "actions": _actions(cost),
             "eval_mode": report["eval_mode"],
             "path_revision": dag["revision"],
             "arithmetic_dtype": report["arithmetic_dtype"],

@@ -43,7 +43,7 @@ step uses the operator's configured formula. An `inline` product has
 no separate write; the consuming `epilogue` includes the full product
 cost. The width on a view or inline step is not an allocation size.
 
-The default `bias_add` recipe charges one pass over the matrix plus the
+By default, the `bias_add` recipe charges one pass over the matrix plus the
 actual bias elements, including distinct prepared rows in batched affine
 absorption. With frozen weights it can put one constant bias in the
 epilogue of a direct, single-kernel matrix product **only if that product
@@ -105,7 +105,45 @@ when the requested kernel size is 7 and the search considers FFT. Its
 success says nothing about the FFT path. For a literal tensor expression
 the legacy field reports the extraction sample itself.
 
-`egraph_stats` distinguishes two budgets:
+### Save or recompute a shared product
+
+The default schedule computes each selected product once. To search
+physical alternatives **within** the algebraic search, set a positive
+`catalogs.algebra.egraph.max_schedule_trials` (default 0):
+
+```python
+import proofline as pl
+
+tensors = {
+    "X": {"shape": [512, 4]},
+    "W": {"shape": [4, 512], "const": True},
+    "b": {"shape": [512], "const": True},
+    "c": {"shape": [512], "const": True},
+}
+with pl.use_config({"catalogs": {"algebra": {"egraph": {"max_schedule_trials": 3}}}}):
+    result = pl.discover_egraph_from_expr(
+        "((W.T @ X.T).T + b) + ((W.T @ X.T).T + c)", tensors, "h100", dtype="bf16",
+    )
+print(result["egraph_stats"]["schedule_search"])
+```
+
+Changing the product orientation alone doesn't remove either bias pass.
+But it exposes two direct epilogues on `X @ W`. The H100 model prefers
+computing that product twice: **2,883,584 → 4,980,736 FLOP** in exchange
+for **4,204,544 → 2,639,872 bytes** and four kernels becoming three.
+For 4096×4096 square products it prefers storing the shared result.
+These are estimates, not GPU observations.
+
+An `epilogue_available` step can be a standalone add or a fused product
+and bias. Every fused use pays for its own product, including its input
+reads. If even one use needs the raw product, that original materialization
+also stays. This is not arbitrary recomputation of entire subgraphs.
+For the same DAG, different `steps` can win without changing the tensor
+identity sample. The sample does **not** check a physical schedule.
+
+### Search coverage
+
+`egraph_stats` distinguishes three budgets:
 
 - `max_iterations` and the applicable node limit bound generation.
   `node_limit_hit` means a new term was refused, not just that capacity
@@ -126,6 +164,15 @@ the legacy field reports the extraction sample itself.
   expressions, numerical equivalence, or performance on a device.
   `disabled`, `trial_limit`, `visit_limit`, and `deadline` give no such
   coverage claim. Rejection diagnostics are representative, not a census.
+- `max_schedule_trials` counts **extra model evaluations** across the
+  local incumbent and subsequent distinct assignments, not calls on
+  hardware. For each DAG the default competes without spending this
+  budget. The search tries all eligible edges fused first, then the
+  remaining masks, skipping the default. It shares the joint deadline.
+  `schedule_search.complete` requires both full assignment coverage and
+  exhaustion of these masks. A disabled search, `trial_limit`, `deadline`,
+  or `assignment_incomplete` leaves a fully priced incumbent, not a claim
+  of optimality. This coverage is independent of saturation.
 
 The [scan application](../cpp/include/proofline/transformation/scans.hpp)
 prices serial launch regimes, a Blelloch scan and chunked implementations in

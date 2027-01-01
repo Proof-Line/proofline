@@ -60,6 +60,63 @@ oracle(
 }
 
 inline void
+check_schedules(
+    eq::SearchPolicy epilogue,
+    const eq::Target& target,
+    const eq::ErrorBudget& budget,
+    const eq::Formula& one
+) {
+    // The same bias term can have a single-use product locally and a shared
+    // one in the full assignment. Rebind the formula, including its cache key.
+    using proofline::expression::Instruction;
+    const eq::Formula split(
+        "1 - fused",
+        {"fused"},
+        std::vector<Instruction>{{"literal", 1}, {"load", 0}, {"-", 0}}
+    );
+    epilogue.costs.emplace(
+        "bias_add",
+        eq::OperatorCost{"direct", {"fused"}, {}, one, split, split}
+    );
+    eq::TensorExpression biased{
+        {{{"var", {}, "X"}, {4, 4}, false},
+         {{"param", {}, "W"}, {4, 4}, true},
+         {{"matmul", {0, 1}}, {4, 4}, false},
+         {{"param", {}, "b"}, {4}, true},
+         {{"bias_add", {2, 3}}, {4, 4}, false},
+         {{"add", {2, 4}}, {4, 4}, false}},
+        4
+    };
+    const auto single = eq::discover(biased, epilogue, target, budget, true, 200);
+    assert(single.baseline.kernels == 1 && single.candidate.kernels == 1);
+    biased.root = 5;
+    const auto both = eq::discover(biased, epilogue, target, budget, true, 200);
+    assert(both.baseline.kernels == 3 && both.candidate.kernels == 3);
+
+    biased.values.pop_back();
+    biased.values.push_back({{"param", {}, "c"}, {4}, true});
+    biased.values.push_back({{"bias_add", {2, 5}}, {4, 4}, false});
+    biased.values.push_back({{"add", {4, 6}}, {4, 4}, false});
+    biased.root = 7;
+    epilogue.joint.schedule_trials = 1;
+    const auto partial = eq::discover(biased, epilogue, target, budget, true, 200);
+    assert(partial.joint.schedule_trials == 1 && partial.joint.schedule_limit);
+    assert(partial.baseline.kernels == 4 && partial.candidate.kernels == 3);
+    assert(partial.candidate.rescheduled && partial.candidate.work == partial.baseline.work + 64);
+    assert(partial.candidate.steps[2].action == eq::Action::Inline);
+    assert(partial.candidate.steps[4].action == eq::Action::Epilogue);
+    assert(partial.candidate.steps[6].action == eq::Action::Epilogue);
+    epilogue.joint.schedule_trials = 3;
+    const auto full = eq::discover(biased, epilogue, target, budget, true, 200);
+    assert(full.joint.schedule_trials == 3 && !full.joint.schedule_limit);
+    assert(full.candidate.wall_us == partial.candidate.wall_us);
+    epilogue.joint.timeout_ms = 0;
+    const auto timeout = eq::discover(biased, epilogue, target, budget, true, 200);
+    assert(timeout.joint.schedule_deadline && !timeout.joint.schedule_trials);
+    assert(timeout.candidate.wall_us == timeout.baseline.wall_us);
+}
+
+inline void
 check(
     eq::SearchPolicy policy,
     const eq::Target& target,

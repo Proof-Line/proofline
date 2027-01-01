@@ -201,6 +201,30 @@ def test_bias_launches_follow_the_complete_assignment_on_both_wires(capsys) -> N
     assert report["baseline"]["hbm_bytes"] - report["discovered"]["hbm_bytes"] == 2 * 32 * 8 * 2
 
 
+def test_joint_placement_changes_both_the_product_and_its_uses(capsys) -> None:
+    from proofline import format_discover_report
+
+    expr = "((W.T @ X.T).T + b) + ((W.T @ X.T).T + c)"
+    tensors = {
+        "X": {"shape": [512, 4]}, "W": {"shape": [4, 512], "const": True},
+        "b": {"shape": [512], "const": True}, "c": {"shape": [512], "const": True},
+    }
+    with use_config({"catalogs": {"algebra": {"egraph": {"max_schedule_trials": 3}}}}):
+        report = _request(
+            capsys, "discover", "expr", expr, "--tensors", json.dumps(tensors),
+            "--gpu", "h100", "--dtype", "bf16",
+        )
+        assert report == dispatch("proofline_discover", {
+            "action": "expr", "expression": expr, "tensors": tensors, "gpu": "h100", "dtype": "bf16"
+        })
+    assert report["egraph_stats"]["selection_source"] == "joint"
+    assert report["egraph_stats"]["schedule_search"]["selected_alternative"]
+    assert "exhausted (3 extra schedules)" in format_discover_report(report)
+    assert report["baseline"]["hbm_bytes"] == 4_204_544
+    assert report["discovered"]["hbm_bytes"] == 2_639_872
+    assert report["discovered"]["flops"] == 4_980_736
+
+
 @pytest.mark.parametrize("trials, stop", [(0, "disabled"), (1, "trial_limit"), (512, "exhausted")])
 def test_joint_extraction_replays_across_interfaces(
     capsys: pytest.CaptureFixture[str], trials: int, stop: str

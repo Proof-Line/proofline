@@ -10,7 +10,8 @@ proofline_service(transformation checkpoints)
 proofline_service(transformation dispatch_source NO_BINDING)
 proofline_service(transformation edit_policy)
 proofline_service(transformation equality
-  SOURCES src/transformation/equivalence.cpp src/transformation/equality_pricing.cpp)
+  SOURCES src/transformation/equivalence.cpp src/transformation/equality_pricing.cpp
+          src/transformation/equality_schedules.cpp)
 proofline_service(transformation fx_partition)
 proofline_service(transformation gguf_advice)
 proofline_service(transformation gradient_advice)

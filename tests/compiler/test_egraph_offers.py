@@ -123,6 +123,38 @@ def test_a_saved_dag_without_its_schedule_must_be_reissued(tmp_path):
     assert restored.next_batch()[0]["config"]["actions"] == row["config"]["actions"]
 
 
+def test_two_schedules_of_one_dag_have_distinct_trial_bindings(tmp_path):
+    spec = {
+        "mode": "egraph",
+        "expr": "(X @ W + b) + (X @ W + c)",
+        "tensors": {
+            "X": {"shape": [64, 64]},
+            "W": {"shape": [64, 64], "const": True},
+            "b": {"shape": [64], "const": True},
+            "c": {"shape": [64], "const": True},
+        },
+    }
+    with use_config({"catalogs": {"algebra": {"egraph": {"max_schedule_trials": 3}}}}):
+        plan = pl.auto_optimize_operator(spec, "h100", dtype="bf16")
+        session = pl.OperatorOptSession.create(
+            tmp_path / "same.json", spec, "h100", dtype="bf16"
+        )
+    assert plan["discovery_summary"]["schedule_search"]["complete"]
+    fast, base = session.next_batch(8)
+    assert fast["config"]["dag"] == base["config"]["dag"]
+    assert fast["config"]["actions"].count("epilogue") == 2
+    assert base["config"]["actions"].count("epilogue") == 0
+    assert fast["config_signature"] != base["config_signature"]
+    assert fast["predicted_wall_us"] < base["predicted_wall_us"]
+    assert fast["cost_basis"]["flops"] > base["cost_basis"]["flops"]
+    assert session.record_trial(fast["candidate_id"], 100, parity_passed=True)[
+        "promoted"
+    ]
+    restored = pl.OperatorOptSession.load(session.state_path)
+    route = restored.export_dispatch_table()["routes"]["default"]
+    assert route["config"] == fast["config"]
+
+
 def test_same_dag_is_not_a_second_trial_and_labels_are_not_operator_ids():
     spec = {
         "mode": "egraph",

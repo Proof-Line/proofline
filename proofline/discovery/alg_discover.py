@@ -77,6 +77,12 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
                 f"  Joint DAG  : {st['selection_source']} / {joint['stop']} ({joint['scored']} priced, "
                 f"{joint['trials']} trials); saturation fixed point={st['saturation_fixed_point']}"
             )
+        schedule = st.get("schedule_search")
+        if schedule and schedule["max_trials"]:
+            lines.append(
+                f"  Placement  : {schedule['stop']} ({schedule['trials']} extra schedules); "
+                f"rescheduled={schedule['selected_alternative']}"
+            )
         lines.append(f"  Baseline   : {b['expression']} -> {b['wall_us']:.3f} us | {b['flops']/1e6:.2f} MFLOP | {b['hbm_bytes']/1e6:.2f} MB | {b['kernels']} kernels")
         lines.append(f"  Discovered : {d['expression']} -> {d['wall_us']:.3f} us | {d['flops']/1e6:.2f} MFLOP | {d['hbm_bytes']/1e6:.2f} MB | {d['kernels']} kernels")
         lines.append(f"  Gain       : {report['speedup_x']:.2f}x wall | {report['flop_reduction_x']:.2f}x FLOPs | {report['hbm_reduction_x']:.2f}x HBM | stable={d['stability']['stable']}")
