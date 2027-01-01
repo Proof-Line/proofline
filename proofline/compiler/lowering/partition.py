@@ -86,11 +86,17 @@ def _materialize(
 
     anchor: Node = nodes[group.anchor]
     if group.role == Role.REFERENCE:
-        return reference_group(anchor)
+        result = reference_group(anchor)
+        desc = descriptors.get(anchor, {})
+        if "fallback_reason" in desc:
+            result["fallback_reason"] = desc["fallback_reason"]
+        if desc.get("op") == "identity":
+            result["is_view"] = True
+        return result
     members: list[Node] = [nodes[i] for i in group.members]
     member_set: set[Node] = set(members)
     outputs: list[Node] = [nodes[i] for i in group.outputs]
-    result: Descriptor = {
+    result = {
         "nodes": members,
         "node_set": member_set,
         "out_nodes": outputs,
@@ -208,6 +214,40 @@ def _partition_fx_graph(gm: Any) -> list[Descriptor]:
     return partition_program(KernelProgram.capture(gm))
 
 
+def _output_restriction(
+    program: KernelProgram, index: int, desc: Descriptor
+) -> str | None:
+    """All current fused exits allocate fresh dense tensors.
+
+    Only the dot emitter has typed alternatives to FP32 register math.
+    Row and pointwise launchers store through an input's pointer type;
+    they cannot reproduce independent output promotion or integer math.
+    """
+    op = program.region.at(index)
+    parents = [program.region.at(i) for i in op.inputs]
+    if any(parent.storage == op.storage for parent in parents):
+        return "A fresh allocation cannot preserve this input alias"
+    if op.strides is not None and op.shape is not None:
+        expected = 1
+        for extent, stride in zip(
+            reversed(op.shape), reversed(op.strides), strict=True
+        ):
+            if stride != expected:
+                return "A dense allocation cannot preserve these output strides"
+            expected *= max(1, extent)
+    if "a_node" in desc:
+        # GEMM has its own pointer-domain checks and typed dispatch.
+        return None
+    dtype = op.dtype.removeprefix("torch.")
+    if dtype not in {"float16", "bfloat16", "float32"} or any(
+        parent.dtype.removeprefix("torch.") != dtype for parent in parents
+    ):
+        return (
+            f"Vector launch requires a shared FP16/BF16/FP32 dtype, got output {dtype}"
+        )
+    return None
+
+
 def partition_program(program: KernelProgram) -> list[Descriptor]:
     """Bind the same native capabilities for lifted semantic and live FX values."""
     from proofline._native.fx_partition import Capability, Role, partition
@@ -231,6 +271,11 @@ def partition_program(program: KernelProgram) -> list[Descriptor]:
             capabilities.append(Capability(ordinal, Role.REFERENCE))
             continue
         descriptors[node] = desc
+        reason = _output_restriction(program, ordinal, desc)
+        if reason:
+            desc["fallback_reason"] = reason
+            capabilities.append(Capability(ordinal, Role.REFERENCE))
+            continue
         if "a_node" in desc:
             capabilities.append(Capability(ordinal, Role.PRODUCT))
             continue

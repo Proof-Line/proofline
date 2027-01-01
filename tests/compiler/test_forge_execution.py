@@ -11,6 +11,52 @@ from torch import nn
 from proofline import lower_fx_module_to_triton as lower
 
 
+@pytest.mark.parametrize("verify", [True, False])
+def test_only_fresh_dense_floating_results_use_the_vector_launcher(tmp_path, verify):
+    import runpy
+
+    pytest.importorskip("triton")
+
+    class Add(nn.Module):
+        def forward(self, x):
+            return x + 1
+
+    model = Add().eval()
+    for x, reason in [
+        (torch.tensor([2**60]), "dtype"),
+        (torch.tensor([2**30], dtype=torch.float64), "dtype"),
+        (torch.arange(8.0).view(2, 4).T, "strides"),
+    ]:
+        report = lower(model, x, dtype="fp32", verify_cpu=verify)
+        (kernel,) = report["kernels"]
+        assert kernel["sample_dispatch"]["route"] == "reference"
+        assert reason in kernel["fallback_reason"]
+        if verify:
+            assert report["cpu_semantic_parity"]["verified"]
+        # Run the exported reference branch; no GPU or interpreter required.
+        path = tmp_path / "fallback.py"
+        path.write_text(report["combined_code"], encoding="utf-8")
+        result = runpy.run_path(str(path))["run_fused_module"](model, x)
+        torch.testing.assert_close(result, model(x), check_stride=True, atol=0, rtol=0)
+
+
+def test_forwarding_an_input_does_not_prevent_an_independent_fusion():
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.same = nn.Identity()
+
+        def forward(self, x):
+            return self.same(x), torch.relu(x + 1)
+
+    report = lower(Block(), torch.ones(2, 4), dtype="fp32")
+    by_pattern = {k["pattern"]: k for k in report["kernels"]}
+    assert "alias" in by_pattern["unfused_fallback"]["fallback_reason"]
+    assert by_pattern["fused_pointwise_dag"]["fx_nodes"] == ["add", "relu"]
+    assert report["fused_kernels"] == 1 and report["unfused_kernels"] == 2
+    assert report["cpu_semantic_parity"]["verified"]
+
+
 def test_stitched_product_and_saved_residual_own_their_outputs(tmp_path):
     pytest.importorskip("triton", minversion="3.3")
 

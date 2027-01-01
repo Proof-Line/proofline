@@ -141,6 +141,14 @@ aliases, layouts, writes and random streams. For example, dropping
 `n_groups_verified` counts non-view groups in a passing sequence, not
 individual proofs of intermediate results.
 
+Pointwise and row kernels allocate fresh, dense results and use FP32
+register arithmetic. When a recorded output aliases an operand or requires
+different strides, the operation stays in PyTorch. Vector operations also
+require a common FP16, BF16 or FP32 tensor dtype. For example, projecting
+`2**30 + 1` into FP32 loses the low bit; a passing FP32 comparison cannot
+justify lowering an FP64 add to this kernel. Check `fallback_reason` and
+`sample_dispatch` per group; other legal operations can still fuse.
+
 This check does not run `run_fused_module`, simulate FP8 quantization or
 check emitted kernels at target precision. Use the same evaluation-mode
 bindings when testing the generated entry. Neither sample authorizes
