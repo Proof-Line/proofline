@@ -58,12 +58,15 @@ bind_discovery(py::module_& m) {
         .def_readonly("lhs", &Step::lhs)
         .def_readonly("rhs", &Step::rhs)
         .def_readonly("output", &Step::output)
-        .def_readonly("cost", &Step::cost);
+        .def_readonly("cost", &Step::cost)
+        .def_readonly("temporary_bytes", &Step::temporary_bytes);
     py::class_<Path>(m, "Path")
         .def_readonly("steps", &Path::steps)
         .def_readonly("total", &Path::total)
         .def_readonly("intermediate_bytes", &Path::intermediate_bytes)
-        .def_readonly("width", &Path::width);
+        .def_readonly("width", &Path::width)
+        .def_readonly("peak_live_bytes", &Path::peak_live_bytes)
+        .def_readonly("peak_live_step", &Path::peak_live_step);
     m.def(
         "contract",
         &contract,

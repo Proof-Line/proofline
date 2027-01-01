@@ -9,7 +9,9 @@ proofline discover einsum 'ab,bc,cd->ad' --dims a=2048,b=32,c=2048,d=32 --gpu h1
 
 Compare `left_to_right_baseline`, `flop_optimal_tree` and
 `hardware_optimal_tree`. Read each tree's `steps`, `total_flops`,
-`peak_intermediate_bytes` and `total_wall_us`. Contracting `bc,cd->bd`
+`peak_live_intermediate_bytes` and `total_wall_us`. The legacy
+`peak_intermediate_bytes` is the largest single factor. Neither number
+bounds library workspace. Contracting `bc,cd->bd`
 first creates a 32x32 intermediate instead of 2048x2048. Here the work
 drops 64x; `speedup_vs_lr_x` compares **modeled time**, which also
 accounts for traffic and launch costs. Even a large FLOP saving can tie

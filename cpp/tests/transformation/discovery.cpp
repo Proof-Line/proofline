@@ -36,6 +36,24 @@ main() {
         require(choice.total.work == 2420, "unnecessary work at the launch floor");
         require(choice.intermediate_bytes == 220, "unexpected intermediate");
     }
+    // Same binary tree, same launches, two execution orders. Producing
+    // ac first keeps 40 bytes live during the 220 + 260 byte right branch.
+    const auto branch = [&](const std::vector<Join>& joins) {
+        return price_joins(
+            {"ab", "bc", "cd", "de", "ef"},
+            "af",
+            {{'a', 2}, {'b', 3}, {'c', 5}, {'d', 7}, {'e', 11}, {'f', 13}},
+            eager,
+            {},
+            joins
+        );
+    };
+    const auto left = branch({{0, 1, {}}, {2, 3, {}}, {6, 4, {}}, {5, 7, {}}});
+    const auto right = branch({{2, 3, {}}, {5, 4, {}}, {0, 1, {}}, {7, 6, {}}});
+    require(left.total.traffic == right.total.traffic, "evaluation order changed traffic");
+    require(left.intermediate_bytes == 260 && right.intermediate_bytes == 260, "largest factor");
+    require(left.peak_live_bytes == 520 && left.peak_live_step == 2, "missing live sibling");
+    require(right.peak_live_bytes == 480 && right.peak_live_step == 1, "late release");
     const auto diagonal = contract({"ii", "ij", "jk"}, "k", dims, device, true);
     require(diagonal[1].steps.front().cost.work == 3, "missing diagonal cost");
     const auto hyper = contract({"i", "i", "i"}, "", dims, device, false);

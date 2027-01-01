@@ -249,6 +249,20 @@ tie break avoids materializing the 25,740-byte outer product `ijkl` when
 `jl` needs only 220 bytes. This does not establish a runtime speedup.
 The left fold remains a separate baseline.
 
+For memory, `peak_intermediate_bytes` retains its original meaning: the
+largest single factor, rounded to bytes. `peak_live_intermediate_bytes`
+counts **simultaneous** logical temporaries in the emitted order. Each
+step materializes its `temporary_bytes` before dropping consumed inputs.
+`peak_live_step` is the first zero-based peak, or null if no temporary is
+needed. A final permutation shares the result, so neither counts as a
+temporary. For a left fold of `ab,bc,cd,de,ef,fg->ag` with extents
+2, 3, 5, 7, 11, 13, 17 in FP32, the largest factor is 104 bytes, but
+producing it still requires the previous 88-byte factor: the peak is
+192 bytes. The generated runner drops spent factors at their last use.
+This is a materialization model, **not** allocator usage or a bound on
+library workspace. Views, autograd, and library-internal buffers can all
+change physical memory use.
+
 The default exhaustive cutoff is ten inputs; change
 `catalogs.algebra.hbl.exact_operand_limit` to trade exponential search time
 for plan quality. Exhaustive search includes outer products and uses

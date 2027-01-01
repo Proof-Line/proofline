@@ -28,13 +28,16 @@ struct Step {
     std::optional<std::size_t> rhs;
     std::string output;
     Cost cost;
+    double temporary_bytes{}; // Materialized factor, excluding output and its final view.
 };
 
 struct Path {
     std::vector<Step> steps;
     Cost total;
-    double intermediate_bytes{};
+    double intermediate_bytes{}; // Largest single temporary (legacy metric).
     int width{};
+    double peak_live_bytes{}; // Simultaneous logical temporaries, not library workspace.
+    std::optional<std::size_t> peak_live_step;
 };
 
 // Returns the left fold, least arithmetic, and least latency paths. The caller

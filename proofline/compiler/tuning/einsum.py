@@ -69,6 +69,8 @@ def _offer(
             "flops": path["total_flops"],
             "hbm_bytes": path["total_hbm_bytes"],
             "peak_intermediate_bytes": path["peak_intermediate_bytes"],
+            "peak_live_intermediate_bytes": path["peak_live_intermediate_bytes"],
+            "peak_live_step": path["peak_live_step"],
         },
         "predicted_wall_us": path["total_wall_us"],
         # Library calls do not declare their internal CTA resources.

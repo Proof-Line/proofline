@@ -182,6 +182,8 @@ def test_prescribed_order_uses_the_same_cost_model_and_a_fresh_body(
     assert estimate["latency_us"] == original["latency_us"] == 20
     assert estimate["flops"] == 2 * (5 * 13 * 11 + 5 * 11 * 9)
     assert estimate["peak_intermediate_bytes"] == 5 * 11 * 4
+    assert estimate["peak_live_intermediate_bytes"] == 5 * 11 * 4
+    assert estimate["peak_live_step"] == 0 and estimate["workspace_bytes"] is None
     assert estimate["flops"] < original["flops"]
     assert run.propose()["proposed"][0]["candidate_id"] in (other, child.revision)
     observed = run.execute(child.revision, seed=27, warmup=1, iters=3)
@@ -254,6 +256,7 @@ def test_model_comparison_preserves_ties_prices_and_unknown_workspace() -> None:
     assert row["throughput_per_s"] == 1e6 / row["latency_us"]
     assert row["flops"] == 2 * 129 * 17 * 67
     assert row["workspace_bytes"] is None and row["peak_intermediate_bytes"] == 0
+    assert row["peak_live_intermediate_bytes"] == 0 and row["peak_live_step"] is None
     assert run.compare() == result
 
     strict = engine.study(

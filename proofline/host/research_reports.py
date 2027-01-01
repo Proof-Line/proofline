@@ -47,7 +47,13 @@ def estimate(candidate: OptimizationCandidate, hourly_usd: float | None) -> Reco
         **report,
         **{
             k: facts[k]
-            for k in ("flops", "hbm_bytes", "peak_intermediate_bytes")
+            for k in (
+                "flops",
+                "hbm_bytes",
+                "peak_intermediate_bytes",
+                "peak_live_intermediate_bytes",
+                "peak_live_step",
+            )
             if k in facts
         },
     }

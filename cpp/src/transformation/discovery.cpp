@@ -1,4 +1,5 @@
 #include "proofline/discovery.hpp"
+#include "proofline/liveness.hpp"
 #include "proofline/roofline.hpp"
 
 #include <algorithm>
@@ -172,10 +173,28 @@ class Contractions {
     }
 
     void
-    record(Path& path, Step step, Axes axes, double scratch) const {
+    record(Path& path, Step step, Axes axes) const {
         path.width = std::max(path.width, std::popcount(axes) - 1);
-        path.intermediate_bytes = std::max(path.intermediate_bytes, scratch);
+        path.intermediate_bytes = std::max(path.intermediate_bytes, step.temporary_bytes);
         path.steps.push_back(std::move(step));
+    }
+
+    void
+    measure_peak(Path& path) const {
+        // Reuse the DAG last-use rule on the emitted schedule. Only steps
+        // allocate temporaries; the prepared operands are outside this cut.
+        std::vector<liveness::Allocation> nodes;
+        nodes.reserve(path.steps.size());
+        for (const Step& step : path.steps) {
+            const auto index = static_cast<graph::Id>(nodes.size());
+            nodes.push_back({index, {}, step.temporary_bytes, false, false});
+            for (const auto id : {std::optional{step.lhs}, step.rhs})
+                if (id && *id >= inputs.size())
+                    nodes.back().parents.push_back(static_cast<graph::Id>(*id - inputs.size()));
+        }
+        const auto peak = liveness::peak_live(nodes, {});
+        path.peak_live_bytes = peak.bytes;
+        path.peak_live_step = peak.node;
     }
 
     std::size_t
@@ -195,9 +214,8 @@ class Contractions {
             }
             record(
                 path,
-                {id, std::nullopt, result.order, state.cost},
-                inputs[id].axes,
-                result.bytes
+                {id, std::nullopt, result.order, state.cost, result.bytes},
+                inputs[id].axes
             );
         } else {
             const Subset right = set ^ state.left;
@@ -209,9 +227,8 @@ class Contractions {
             const std::string name = last ? target.order : project(result.axes, a.order + b.order);
             record(
                 path,
-                {lhs, rhs, name, pair(a, b, result)},
-                a.axes | b.axes,
-                last ? 0 : result.bytes
+                {lhs, rhs, name, pair(a, b, result), last ? 0 : result.bytes},
+                a.axes | b.axes
             );
         }
         return inputs.size() + path.steps.size() - 1;
@@ -326,6 +343,7 @@ public:
         for (std::size_t i = 0; i < paths.size(); ++i) {
             paths[i].total = table[all].optima[i].cost;
             reconstruct(paths[i], table, all, i);
+            measure_peak(paths[i]);
         }
         return paths;
     }
@@ -340,7 +358,7 @@ public:
         Path path;
         if (inputs.size() == 1) {
             path.total = cost(elements(inputs[0].axes), inputs[0].bytes + target.bytes);
-            record(path, {0, std::nullopt, target.order, path.total}, inputs[0].axes, 0);
+            record(path, {0, std::nullopt, target.order, path.total}, inputs[0].axes);
             return path;
         }
 
@@ -367,9 +385,8 @@ public:
             path.total = path.total + best;
             record(
                 path,
-                {a.id, b.id, result.order, best},
-                a.tensor.axes | b.tensor.axes,
-                last ? 0 : result.bytes
+                {a.id, b.id, result.order, best, last ? 0 : result.bytes},
+                a.tensor.axes | b.tensor.axes
             );
             const std::size_t id = inputs.size() + path.steps.size() - 1;
             active.erase(active.begin() + std::max(lhs, rhs));
@@ -383,6 +400,7 @@ public:
         if (active.front().tensor.order != target.order) {
             path.steps.push_back({active.front().id, std::nullopt, target.order, {}});
         }
+        measure_peak(path);
         return path;
     }
 };

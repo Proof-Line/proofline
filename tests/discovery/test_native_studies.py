@@ -147,6 +147,37 @@ def test_projection_and_joint_contraction_share_the_same_evidence() -> None:
         )
 
 
+def test_contraction_peak_includes_the_inputs_of_a_materializing_step() -> None:
+    plan = solve_einsum_and_hbl_io(
+        "ab,bc,cd,de,ef,fg->ag",
+        dict(zip("abcdefg", (2, 3, 5, 7, 11, 13, 17), strict=True)),
+        "h100",
+        dtype="fp32",
+        operand_bytes=[1, 2, 4, 1, 2, 4],
+    )
+    tree = plan["left_to_right_baseline"]
+    assert tree["peak_intermediate_bytes"] == 104  # largest single factor
+    assert tree["peak_live_intermediate_bytes"] == 88 + 104
+    assert tree["peak_live_step"] == 3
+    assert [s["temporary_bytes"] for s in tree["steps"]] == [40, 56, 88, 104, 0]
+
+
+def test_liveness_counts_unary_factors_but_not_a_permuted_final_result() -> None:
+    diagonal = solve_einsum_and_hbl_io(
+        "ii,ij,jk->k", dict.fromkeys("ijk", 3), "h100", dtype="fp32"
+    )["hardware_optimal_tree"]
+    assert [s["temporary_bytes"] for s in diagonal["steps"]] == [12, 12, 0]
+    assert diagonal["peak_live_intermediate_bytes"] == 24
+
+    with use_config({"catalogs": {"algebra": {"hbl": {"exact_operand_limit": 2}}}}):
+        permuted = solve_einsum_and_hbl_io(
+            "ab,bc,cd->ad", dict.fromkeys("abcd", 3), "h100", dtype="fp32"
+        )["hardware_optimal_tree"]
+    assert permuted["steps"][-1]["pair"] == ("da",)
+    assert [s["temporary_bytes"] for s in permuted["steps"]] == [36, 0, 0]
+    assert permuted["peak_live_intermediate_bytes"] == 36
+
+
 def test_infeasible_zero_cost_chunk_remains_diagnostic_only() -> None:
     with use_config(
         {

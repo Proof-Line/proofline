@@ -427,6 +427,7 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
                 "inputs": tuple(names[i] for i in ids),
                 "out": step.output,
                 "out_var": result,
+                "temporary_bytes": step.temporary_bytes,
                 "flops": cost.work,
                 "hbm_bytes": cost.traffic,
                 "wall_us": round(cost.wall_us, 4),
@@ -440,6 +441,8 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
         "total_hbm_bytes": plan.total.traffic,
         "total_wall_us": round(plan.total.wall_us, 4),
         "peak_intermediate_bytes": round(plan.intermediate_bytes),
+        "peak_live_intermediate_bytes": plan.peak_live_bytes,
+        "peak_live_step": plan.peak_live_step,
         "treewidth": plan.width,
     }
 
