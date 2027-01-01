@@ -180,6 +180,49 @@ check emitted kernels at target precision. Use the same evaluation-mode
 bindings when testing the generated entry. Neither sample authorizes
 deployment.
 
+### Run the stitched entry on the original precision
+
+For a **trusted local** model, supply an explicit `ObservationContract`
+to opt into running the freshly generated Python entry. This requires
+Triton. To reproduce the following counterexample without a GPU, start
+Python with `TRITON_INTERPRET=1` **before** importing Triton.
+
+```python
+import torch
+import proofline as pl
+
+class RoundTrip(torch.nn.Module):
+    def forward(self, x):
+        return (x + 1) - x
+
+x = torch.full((8,), 2048, dtype=torch.float16)
+result = pl.lower_fx_module_to_triton(
+    RoundTrip(), x, "h100", dtype="fp16", check_entry=pl.ObservationContract()
+)
+record = result["generated_execution"]
+print(record["kind"], record["details"]["routes"])
+```
+
+Eager FP16 rounds the first addition back to 2048 and returns zero.
+In the CPU FP32 simulation both programs return one. Running the generated
+kernel in the Triton CPU interpreter gives one against the **original**
+zero: `counterexample`, maximum error 1. With FP16 inputs of one the same
+implementation passes this two-call sample. Neither run measures an H100.
+
+`check_entry` is independent of `verify_cpu` and defaults to no execution.
+The SDK accepts no report, file or replacement function for this check.
+The implementation ID binds source bytes, entry and target. The context
+binds the workload, local runtime, tolerances and a digest of tensor
+bindings, complete storage, versions and ambient random streams. Treat
+these as private experimental records, not authentication or reusable
+authorization. The two sides start from independent copies and preserve
+state between calls. Inspect `details.entry_matched` separately from
+`all_kernels_exercised`: a successful fallback or partial kernel coverage
+leaves the fused implementation `unknown`. A `sample` requires at least
+one emitted kernel, every such kernel on both calls, and full end-to-end
+parity. Preserved framework operations are included in that comparison.
+There is no claim about the correctness of every internal intermediate.
+
 ## Native launch application
 
 The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives

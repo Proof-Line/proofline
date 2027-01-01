@@ -773,8 +773,21 @@ def lower_semantic_to_triton(
             verify=entry.verify,
         )
         result.update(entry.identity)
-        if tape is None:
+        if isinstance(subject, LiveModule):
+            if subject.check_entry is not None:
+                from proofline.compiler.lowering.execution import check_generated_entry
+
+                result.update(check_generated_entry(
+                    entry, subject.check_entry,
+                    source=result["combined_code"],
+                    constraint_revision=cap.revision(),
+                    kernel_ids=tuple(
+                        k["kernel_id"] for k in result["kernels"]
+                        if k["pattern"] != "unfused_fallback"
+                    ),
+                ))
             return result
+        assert tape is not None
         if package_semantics is not None:
             # Fused epilogues can change rounding relative to eager execution.
             # Keep candidate kernels available for inspection in exact packages.

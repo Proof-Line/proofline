@@ -49,8 +49,14 @@ Pass the live model in evaluation mode: hooks, changed module options or
 broken ties make the entry delegate to the original before any group runs.
 Passing a state mapping requests graph replay, not the original Python call.
 
-For editable
-model source preserving Python branches, read `proofline skill compile`.
+For a trusted local model and Triton installation, request actual execution
+with `pl.lower_fx_module_to_triton(model, x, check_entry=pl.ObservationContract())`.
+Read `generated_execution.kind` and `details`: compare `entry_matched` with
+`all_kernels_exercised`, inspect per-call `routes` and `first_failure`.
+A framework-only pass leaves kernel parity unknown. A
+`triton_cpu_interpreter` sample is not a GPU result or deployment authority.
+
+For editable model source preserving Python branches, read `proofline skill compile`.
 For hand-tuned multi-vendor / multi-generation CUDA, HIP, Metal, or TPU
 micro-kernels (`forge microkernel` and `forge audit-kernel`), read
 `proofline skill microkernel`.

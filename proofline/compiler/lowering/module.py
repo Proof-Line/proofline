@@ -126,9 +126,13 @@ def _emit_combined_module(
         var_map[ph] = vn
         arg_names.append(vn)
 
-    description: str = "Execute the linked tensor program." if summary is None else "Execute the full FX module through Proofline fused Triton kernels + preserved fallbacks."
-    orchestrator_lines: list[str] = [
-        f"def run_fused_module(model: torch.nn.Module | Mapping, {', '.join(arg_names)}):" if arg_names else "def run_fused_module(model: torch.nn.Module | Mapping):",
+    parameters = ["model: torch.nn.Module | Mapping", *arg_names]
+    description = "Execute the linked tensor program."
+    if summary is not None:
+        parameters.append("*, _routes=None")
+        description = "Execute the stitched program and optionally record each group route."
+    orchestrator_lines = [
+        f"def run_fused_module({', '.join(parameters)}):",
         f'    """{description}"""',
     ]
     if module_signature is not None:
@@ -139,6 +143,8 @@ def _emit_combined_module(
             "        _pl_execution_mode()",
             f"        or _pl_module_signature(model) != {module_signature!r}",
             "    ):",
+            "        if _routes is not None:",
+            "            _routes['module'] = 'eager'",
             f"        return model({', '.join(arg_names)})",
         ])
     for ga in get_attrs:
@@ -156,6 +162,11 @@ def _emit_combined_module(
             expr = _emit_fx_expr_for_node(node, var_map)
             var_map[node] = result
             orchestrator_lines.append(f"    {result} = {expr}  # unfused_fallback")
+            if summary is not None:
+                orchestrator_lines.extend([
+                    "    if _routes is not None:",
+                    f"        _routes[{kernel['kernel_id']!r}] = 'reference'",
+                ])
             continue
 
         kernel_sections.append(kernel["kernel_and_launcher_code"])
@@ -171,6 +182,10 @@ def _emit_combined_module(
         lhs = ", ".join(var_map[node] for node in kernel["outputs"])
         orchestrator_lines.append("    else:")
         orchestrator_lines.append(f"        {lhs} = _result")
+        orchestrator_lines.extend([
+            "    if _routes is not None:",
+            f"        _routes[{kernel['kernel_id']!r}] = 'reference' if _result is None else 'triton'",
+        ])
 
     if out_fx is not None and len(out_fx.args) > 0:
         orchestrator_lines.append(f"    return {_value(out_fx.args[0], var_map)}")

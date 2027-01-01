@@ -59,6 +59,7 @@ from proofline.compiler.lowering.types import (
 from proofline.config import effective_settings
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.optimization.problem import ObservationContract
 from proofline.scheduling.defaults import kernel_target
 
 
@@ -178,6 +179,7 @@ def lower_fx_module_to_triton(
     max_rel_error: float | None = None,
     fuse_fp8_epilogue: bool = False,
     verify_cpu: bool = True,
+    check_entry: ObservationContract | None = None,
 ) -> dict[str, Any]:
     """Trace an FX-compatible PyTorch `nn.Module`, partition into fused Triton kernels, and verify on CPU.
 
@@ -202,6 +204,10 @@ def lower_fx_module_to_triton(
     verify_cpu : bool
         Request a separate CPU FP32 simulation of the selected groups, not a Triton run.
         Capture is always checked on the original evaluation bindings.
+    check_entry : ObservationContract | None
+        Opt in to running the emitted entry from this trusted live model twice
+        on private evaluation bindings. Requires Triton. Inspect generated_execution
+        for kernel coverage separately from group simulation and eager fallback.
     """
     from proofline.host.kernels import forge_ir
 
@@ -209,7 +215,7 @@ def lower_fx_module_to_triton(
         effective_settings("forge")["fx_gpu"] if gpu is None else gpu, caller="fx_triton_codegen"
     )
     return forge_ir(
-        None, cap, "fx_codegen", live=LiveModule(model, sample_input),
+        None, cap, "fx_codegen", live=LiveModule(model, sample_input, check_entry),
         dtype=dtype, mixed_precision_plan=mixed_precision_plan, max_rel_error=max_rel_error,
         fuse_fp8_epilogue=fuse_fp8_epilogue, verify_cpu=verify_cpu,
     )
@@ -219,6 +225,11 @@ def lower_fx_module_to_triton(
 class LiveModule:
     model: Any
     sample_input: Any
+    check_entry: ObservationContract | None = None
+
+    def __post_init__(self) -> None:
+        if self.check_entry is not None and not isinstance(self.check_entry, ObservationContract):
+            raise TypeError("check_entry requires an ObservationContract")
 
 
 @dataclass(frozen=True, slots=True)
@@ -434,7 +445,7 @@ def _lower_partition(
         total_fused_k += f_k
 
         out_sh, _ = _node_tensor_meta(g["out_node"])
-        emitted_records.append(em)
+        emitted_records.append({**em, "kernel_id": kid})
         kernel_entries.append(
             {
                 "kernel_id": kid,
@@ -558,6 +569,14 @@ def format_fx_codegen_report(report: Mapping[str, Any]) -> str:
             f"  CPU Semantic Parity: {status} "
             f"(max_abs_diff={p.get('max_abs_diff')}, rms_rel_err={p.get('rms_rel_err')}, "
             f"groups={p.get('n_groups_verified', 0)})"
+        )
+    execution = report.get("generated_execution")
+    if execution:
+        details = execution["details"]
+        lines.append(
+            f"  Generated entry: {execution['kind']} ({details['basis']}, "
+            f"{details['verdict']}, calls={details['checked_calls']}, "
+            f"all kernels exercised={details['all_kernels_exercised']})"
         )
     kernels = report.get("kernels") or []
     if kernels:

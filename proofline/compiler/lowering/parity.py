@@ -47,14 +47,10 @@ def verify_bound_entry(
     )
 
 
-def _summary(
-    report: ModelEquivalenceReport, groups: Groups, basis: str
-) -> dict[str, Any]:
+def sample_fields(report: ModelEquivalenceReport) -> dict[str, Any]:
+    """Use the same numerical and effect criteria, regardless of execution basis."""
     passed = report.complete_sample and report.max_fwd_abs_diff is not None
     return {
-        "scope": "cpu_fp32_group_simulation",
-        "basis": basis,
-        "executed_generated_code": False,
         "verified": passed,
         "verdict": "INCOMPLETE_SAMPLE"
         if report.passed and not passed
@@ -62,11 +58,25 @@ def _summary(
         "first_failure": report.failures[0].to_dict() if report.failures else None,
         "checked_calls": report.checked_calls,
         "nonfinite_detected": report.nonfinite_detected,
-        "atol": _ATOL,
-        "rtol": 0.0,
         "max_abs_diff": report.max_fwd_abs_diff,
         "rms_rel_err": report.rms_fwd_rel_err,
-        "n_groups_verified": sum(not g.get("is_view") for g in groups) if passed else 0,
+    }
+
+
+def _summary(
+    report: ModelEquivalenceReport, groups: Groups, basis: str
+) -> dict[str, Any]:
+    check = sample_fields(report)
+    return {
+        **check,
+        "scope": "cpu_fp32_group_simulation",
+        "basis": basis,
+        "executed_generated_code": False,
+        "atol": _ATOL,
+        "rtol": 0.0,
+        "n_groups_verified": (
+            sum(not g.get("is_view") for g in groups) if check["verified"] else 0
+        ),
     }
 
 
