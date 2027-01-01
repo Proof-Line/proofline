@@ -7,6 +7,7 @@ from typing import Any
 from proofline.compiler.tuning.search import _config_signature
 
 Record = dict[str, Any]
+DAG_SCHEDULE_VERSION = 1
 
 
 def recipe(
@@ -47,10 +48,30 @@ def recipe(
     }
 
 
+def _scheduled_graph(row: Record) -> bool:
+    config = row["config"]
+    basis = row.get("cost_basis")
+    dag = config.get("dag")
+    if not isinstance(basis, dict) or not isinstance(dag, dict):
+        return False
+    steps = basis.get("steps")
+    terms = dag.get("terms")
+    return (
+        isinstance(steps, list)
+        and isinstance(terms, list)
+        and 0 < len(steps) == len(terms)
+        and all(isinstance(s, dict) and isinstance(s.get("action"), str) for s in steps)
+        and config.get("actions") == [s["action"] for s in steps]
+    )
+
+
 def current_recipes(state: Record) -> bool:
     """Older catalogs could issue a different computation as a recipe's winner."""
-    if str(state["spec"].get("mode")).strip().lower() not in ("semiring", "egraph"):
+    mode = str(state["spec"].get("mode")).strip().lower()
+    if mode not in ("semiring", "egraph"):
         return True
+    if mode == "egraph" and state.get("egraph_schedule_version") != DAG_SCHEDULE_VERSION:
+        return False
     return all(
         row.get("backend") == "model"
         and row.get("requires_external_implementation") is True
@@ -60,5 +81,6 @@ def current_recipes(state: Record) -> bool:
         and row["config"].get("backend") == "model"
         and not row["config"].get("entry_point")
         and row["config"].get("requires_external_implementation") is True
+        and (mode != "egraph" or _scheduled_graph(row))
         for row in state["candidates"].values()
     )

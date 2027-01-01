@@ -35,6 +35,14 @@ evenly into `kernels` bodies (subject to the minimum body time), and prices
 the uniform chain. It does not predict individual kernel durations.
 No launch mode or duration is assigned to a view-only DAG.
 
+Read `baseline.steps[i]` alongside `baseline_dag.terms[i]`, and
+`discovered.steps[i]` alongside `selected_dag.terms[i]`. Each step gives
+the element width, work, traffic and modeled kernel count. An `input`,
+`view` or offline `precompute` costs no per-call kernel. A `compute`
+step uses the operator's configured formula. An `inline` product has
+no separate write; the consuming `epilogue` includes the full product
+cost. The width on a view or inline step is not an allocation size.
+
 The default `bias_add` recipe charges one pass over the matrix plus the
 actual bias elements, including distinct prepared rows in batched affine
 absorption. With frozen weights it can put one constant bias in the

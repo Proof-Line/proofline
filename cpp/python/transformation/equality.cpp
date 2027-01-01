@@ -85,6 +85,40 @@ compile_policy(py::dict rules, py::dict costs, py::dict models) {
 }
 
 const char*
+label(Action action) {
+    switch (action) {
+    case Action::Input:
+        return "input";
+    case Action::Precompute:
+        return "precompute";
+    case Action::View:
+        return "view";
+    case Action::Compute:
+        return "compute";
+    case Action::Inline:
+        return "inline";
+    case Action::Epilogue:
+        return "epilogue";
+    }
+    throw std::logic_error("Unknown execution action");
+}
+
+py::list
+steps(const Assessment& cost) {
+    py::list result;
+    for (const Step& step : cost.steps) {
+        py::dict row;
+        row["action"] = label(step.action);
+        row["element_bytes"] = step.element_bytes;
+        row["flops"] = step.work;
+        row["hbm_bytes"] = step.traffic;
+        row["kernels"] = py::int_(py::float_(step.kernels));
+        result.append(row);
+    }
+    return result;
+}
+
+const char*
 label(JointStop stop) {
     switch (stop) {
     case JointStop::Unique:
@@ -126,6 +160,7 @@ bind_equality(py::module_& m) {
            double leaf_size) { return amplification(model).assess(algorithm, budget, leaf_size); }
     );
     py::class_<Assessment>(m, "Assessment")
+        .def_property_readonly("steps", &steps)
         .def_readonly("work", &Assessment::work)
         .def_readonly("traffic", &Assessment::traffic)
         .def_readonly("kernels", &Assessment::kernels)

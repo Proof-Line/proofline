@@ -114,11 +114,22 @@ struct Target {
     kernels::LaunchPolicy policy;
 };
 
+// Term-aligned physical choices, separate from mathematical DAG identity.
+// An inlined product is charged at the consuming epilogue, not at its slot.
+enum class Action { Input, Precompute, View, Compute, Inline, Epilogue };
+
+struct Step {
+    Action action;
+    double element_bytes;
+    double work{}, traffic{}, kernels{};
+};
+
 struct Assessment {
     double work{}, traffic{}, kernels{}, wall_us{};
     Stability stability;
     std::optional<kernels::Regime> regime{};
     double kernel_us{}, launch_overhead_us{};
+    std::vector<Step> steps{}; // populated for complete schedules
 };
 
 enum class Rejection { Unstable, Slower };

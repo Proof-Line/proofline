@@ -17,8 +17,8 @@ struct Ports {
 // Compile shape-dependent facts once. Operand widths depend on the chosen
 // producers and are bound only when walking a complete postorder.
 struct TermCost {
-    enum class Output { Activation, Weight, View };
-    Output output{Output::Activation};
+    Action action{Action::Compute};
+    double element_bytes{};
     Assessment item{};
     const OperatorCost* recipe{};
     std::vector<double> frame;
@@ -36,6 +36,7 @@ struct CostModel {
     double weight_bytes;
 
     [[nodiscard]] TermCost prepare(const EGraph& graph, Id id, const Term& term) const;
+    void quote(Assessment& cost, std::span<const Step> steps) const;
 
 private:
     [[nodiscard]] Stability stability(const std::string& algorithm, const ErrorBudget& scope) const;
@@ -54,12 +55,13 @@ private:
     std::vector<std::vector<TermCost>> costs_;
 
     struct Output {
-        Id uses{};
+        Id slot{}, uses{};
         double item_bytes{};
         bool can_fuse_bias{};
     };
 
     std::vector<Output> outputs_;
+    std::vector<Step> steps_;
     const CostModel& model_;
 };
 

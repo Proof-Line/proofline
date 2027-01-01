@@ -12,7 +12,7 @@ from proofline.compiler.tuning.execution import issue_programs, worker_revision
 from proofline.compiler.tuning.ledger import catalog_stop
 from proofline.compiler.tuning.observations import Pending
 from proofline.compiler.tuning.portfolio import _portfolio
-from proofline.compiler.tuning.recipes import current_recipes
+from proofline.compiler.tuning.recipes import DAG_SCHEDULE_VERSION, current_recipes
 from proofline.compiler.tuning.semantic import TuningQuery
 from proofline.compiler.tuning.worker_protocol import WORKER_PROTOCOL
 from proofline.config import use_config
@@ -73,6 +73,9 @@ def install_plan(state: Record, plan: Record) -> None:
         parity_contract=plan["parity_contract"],
         bench_harness_code=plan["bench_harness_code"],
     )
+    if plan["mode"] == "egraph":
+        # Even an empty catalog may predate standalone bias pricing.
+        state["egraph_schedule_version"] = DAG_SCHEDULE_VERSION
     state["stop_status"] = catalog_stop(state["candidates"])
     if plan.get("unplaced_backends"):
         state["unplaced_backends"] = plan["unplaced_backends"]

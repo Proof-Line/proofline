@@ -749,7 +749,12 @@ shapes, `eval_mode` (constant folding), precision and `cost_basis` before
 binding an external implementation. Use boolean `const` flags, not strings.
 Supply either a preset or both `expr` and `tensors`.
 
-Only distinct complete DAGs compete for trial slots. Rejection diagnostics
+The same mathematical DAG need not imply the same physical schedule.
+`config.actions` pins one action per DAG term, in term order;
+`cost_basis.steps` attributes the demands to those actions. Reissue saved
+E-Graph sessions from before this distinction, including empty catalogs.
+
+Only distinct complete plans compete for trial slots. Rejection diagnostics
 without an extracted graph have no trial price. An unstable graph or failed
 `extraction_witness` cannot supply a trial or the model floor. The optional
 `max_rel_error` tightens an explicit spec `max_rel_error_budget` for the

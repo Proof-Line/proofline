@@ -173,6 +173,7 @@ def _assessment(
         "flops": cost.work,
         "hbm_bytes": cost.traffic,
         "kernels": int(cost.kernels),
+        "steps": cost.steps,
         "wall_us": cost.wall_us,
         "launch_mode": regime_name(cost.regime) if cost.regime is not None else None,
         "modeled_kernel_us": cost.kernel_us if cost.regime is not None else None,

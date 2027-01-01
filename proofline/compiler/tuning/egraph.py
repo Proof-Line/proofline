@@ -68,6 +68,7 @@ def _offer(report: Record, *, reference: bool) -> Record:
                 "flops",
                 "hbm_bytes",
                 "kernels",
+                "steps",
                 "modeled_kernel_us",
                 "launch_overhead_us",
             )
@@ -85,6 +86,7 @@ def _offer(report: Record, *, reference: bool) -> Record:
         basis,
         coordinates={
             "dag": dag,
+            "actions": [step["action"] for step in cost["steps"]],
             "eval_mode": report["eval_mode"],
             "path_revision": dag["revision"],
             "arithmetic_dtype": report["arithmetic_dtype"],

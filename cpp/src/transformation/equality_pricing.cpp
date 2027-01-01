@@ -41,10 +41,7 @@ volume(std::span<const std::uint64_t> shape) {
 }
 
 void
-accumulate(Assessment& total, const Assessment& item) {
-    total.work += item.work;
-    total.traffic += item.traffic;
-    total.kernels += item.kernels;
+observe_stability(Assessment& total, const Assessment& item) {
     // Stability is a per-operation budget: retain the worst reachable
     // verdict (and prioritize a violation over any passing estimate).
     if (total.stability.algorithm.empty()
@@ -59,6 +56,7 @@ accumulate(Assessment& total, const Assessment& item) {
 TermCost
 CostModel::prepare(const EGraph& graph, Id id, const Term& term) const {
     TermCost node;
+    node.element_bytes = target.element_bytes;
     const auto& group = graph[id];
     const Shape& shape = group.shape;
     const std::string& op = term.op;
@@ -71,10 +69,11 @@ CostModel::prepare(const EGraph& graph, Id id, const Term& term) const {
                             || op == "scale_rows"
                             || op == "concat");
     if (op == "var" || op == "param" || op == "scalar" || op == "transpose" || folded) {
+        node.action = folded ? Action::Precompute : Action::Input;
         if (op == "transpose")
-            node.output = TermCost::Output::View;
+            node.action = Action::View;
         else if (folded || (group.constant && (op == "param" || (precompute && op == "scalar"))))
-            node.output = TermCost::Output::Weight;
+            node.element_bytes = weight_bytes;
         node.item.stability = stability("direct", budget);
         return node;
     }
@@ -192,7 +191,6 @@ DagPricing::stable(Id id, Id index) const {
 
 Assessment
 DagPricing::evaluate(const Assignment& order) {
-    const auto& target = model_.target;
     // Count uses in this assignment only. A child priced in isolation may
     // have a second consumer when we reach the common parent.
     for (const auto& [id, index] : order) {
@@ -202,6 +200,7 @@ DagPricing::evaluate(const Assignment& order) {
     }
 
     Assessment cost{};
+    steps_.clear();
     for (const auto& [id, index] : order) {
         const Term& term = graph_[id].nodes[index];
         const auto& inputs = term.inputs;
@@ -216,34 +215,49 @@ DagPricing::evaluate(const Assignment& order) {
         auto& node = costs_[id][index];
         const Assessment& item = node.bind(ports);
         Output& out = outputs_[id];
-        switch (node.output) {
-        case TermCost::Output::Activation:
-            out.item_bytes = target.element_bytes;
-            out.can_fuse_bias = term.op == "matmul" && item.kernels == 1 && out.uses == 1;
-            break;
-        case TermCost::Output::Weight:
-            out.item_bytes = model_.weight_bytes;
-            break;
-        case TermCost::Output::View:
-            out.item_bytes = ports.lhs_item;
-            break;
+        observe_stability(cost, item);
+        out.slot = steps_.size();
+        out.item_bytes = node.action == Action::View ? ports.lhs_item : node.element_bytes;
+        out.can_fuse_bias = term.op == "matmul" && item.kernels == 1 && out.uses == 1;
+        Step step{node.action, out.item_bytes, item.work, item.traffic, item.kernels};
+        if (ports.fused && node.fused_slot && !item.kernels) {
+            Step& product = steps_[outputs_[inputs[0]].slot];
+            step.action = Action::Epilogue;
+            step.work += product.work;
+            step.traffic += product.traffic;
+            step.kernels += product.kernels;
+            product = {Action::Inline, product.element_bytes};
         }
-        accumulate(cost, item);
+        steps_.push_back(step);
+    }
+    model_.quote(cost, steps_);
+    // Local subgraphs are numerous. Only complete root candidates need to
+    // retain the execution trace alongside the frozen assignment.
+    if (order.back().first == graph_.root())
+        cost.steps = steps_;
+    return cost;
+}
+
+void
+CostModel::quote(Assessment& cost, std::span<const Step> steps) const {
+    for (const auto& step : steps) {
+        cost.work += step.work;
+        cost.traffic += step.traffic;
+        cost.kernels += step.kernels;
     }
     if (cost.kernels == 0)
-        return cost;
+        return;
     const double body =
         roofline::evaluate(cost.work, cost.traffic, 0, target.throughput, target.bandwidth, 0)
             .seconds
         * 1e6;
-    cost.kernel_us = std::max(body / cost.kernels, model_.policy.rewrites.min_launch_us);
+    cost.kernel_us = std::max(body / cost.kernels, policy.rewrites.min_launch_us);
     const auto choice =
         kernels::plan_launch(target.launch, target.policy, {cost.kernel_us, cost.kernels})
             .recommended();
     cost.regime = choice.regime;
     cost.launch_overhead_us = choice.overhead_us;
     cost.wall_us = choice.wall_us;
-    return cost;
 }
 } // namespace detail
 } // namespace proofline::transformation::equality

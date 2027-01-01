@@ -48,6 +48,8 @@ def test_both_offers_identify_the_priced_dag_and_launch_regime(tmp_path):
         assert row["predicted_wall_us"] == expected["wall_us"]
         assert row["stability"] == expected["stability"]
         assert row["cost_basis"]["kernels"] == expected["kernels"]
+        assert row["cost_basis"]["steps"] == expected["steps"]
+        assert row["config"]["actions"] == [s["action"] for s in expected["steps"]]
         assert row["config"]["path_revision"] == row["config"]["dag"]["revision"]
         if not reference:
             sample = row["cost_basis"]["extraction_witness"]
@@ -95,6 +97,30 @@ def test_standalone_bias_is_an_experiment_not_a_zero_launch_view():
     assert row["cost_basis"]["hbm_bytes"] == 16416
     assert plan["model_floor_us"] == row["predicted_wall_us"] > 0
     assert row["requires_external_implementation"] and row["code"] is None
+
+
+def test_a_saved_dag_without_its_schedule_must_be_reissued(tmp_path):
+    spec = {
+        "mode": "egraph",
+        "expr": "X @ W + b",
+        "tensors": {
+            "X": {"shape": [2, 4]},
+            "W": {"shape": [4, 8]},
+            "b": {"shape": [8], "const": True},
+        },
+    }
+    path = tmp_path / "share.json"
+    session = pl.OperatorOptSession.create(path, spec, "h100")
+    (row,) = session.next_batch()
+    assert row["config"]["actions"][-1] == "epilogue"
+    session.record_trial(row["candidate_id"], 10, parity_passed=True)
+    saved = json.loads(path.read_text())
+    del saved["candidates"][row["candidate_id"]]["config"]["actions"]
+    path.write_text(json.dumps(saved))
+    restored = pl.OperatorOptSession.load(path)
+    assert restored.status()["stop_status"] == "REISSUE_REQUIRED"
+    assert restored.status()["n_trials"] == 0
+    assert restored.next_batch()[0]["config"]["actions"] == row["config"]["actions"]
 
 
 def test_same_dag_is_not_a_second_trial_and_labels_are_not_operator_ids():

@@ -47,6 +47,31 @@ def test_materialization_depends_on_the_selected_product_uses(expr, kernels, tra
     assert result["extraction_witness"]["verified"]
 
 
+def test_frozen_schedule_identifies_where_the_fused_demand_was_charged():
+    report = pl.discover_egraph_from_expr(
+        "X @ (W @ W).T + b", TENSORS, "h100", dtype="w4a16", eval_mode=True
+    )
+    steps = report["baseline"]["steps"]
+    assert [row["action"] for row in steps] == [
+        "input",
+        "input",
+        "precompute",
+        "view",
+        "inline",
+        "input",
+        "epilogue",
+    ]
+    assert [row["element_bytes"] for row in steps] == [2, 0.5, 0.5, 0.5, 2, 0.5, 2]
+    assert all(not row["kernels"] and not row["hbm_bytes"] for row in steps[:-1])
+    assert steps[-1]["flops"] == 2 * 64**3 + 64**2
+    assert steps[-1]["hbm_bytes"] == PRODUCT + BIAS
+    for key, graph in (("baseline", "baseline_dag"), ("discovered", "selected_dag")):
+        cost = report[key]
+        assert len(cost["steps"]) == len(report[graph]["terms"])
+        for field in ("flops", "hbm_bytes", "kernels"):
+            assert sum(s[field] for s in cost["steps"]) == cost[field]
+
+
 def test_joint_extraction_can_expose_a_fusable_producer():
     # In isolation either orientation of this product has the same price.
     # Only the second one can write the biased output directly.
@@ -60,6 +85,10 @@ def test_joint_extraction_can_expose_a_fusable_producer():
         assert result["baseline"]["kernels"] == 2
         assert result["baseline"]["hbm_bytes"] == PRODUCT + STANDALONE
         assert result["discovered"]["kernels"] == chosen
+        assert result["baseline"]["steps"][-1]["action"] == "compute"
+        assert result["discovered"]["steps"][-1]["action"] == (
+            "epilogue" if trials else "compute"
+        )
         assert result["egraph_stats"]["selection_source"] == (
             "joint" if trials else "local"
         )

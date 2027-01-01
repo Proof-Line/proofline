@@ -30,8 +30,8 @@ the matching implementation. For a Triton matrix use the named entry
 under inference mode on the planned target, not its fallback launcher.
 For `egraph` and `semiring`, `backend="model"` means a cost recipe requiring
 your own matching implementation. Check the resolved dimensions, launch
-mode and `cost_basis`. For graphs, use `config.dag` and its operand IDs,
-not display labels. Declare `const` as a boolean. Read `extraction_witness`
+mode and `cost_basis`. For graphs, match `config.dag` operand IDs to
+`config.actions` and `cost_basis.steps` in order, not display labels. Declare `const` as a boolean. Read `extraction_witness`
 rather than transferring a preset example; null is unknown. Do not time
 rejection diagnostics. Stop on `NO_ELIGIBLE_CANDIDATES`.
 A Discovery SSD prototype is not a timed

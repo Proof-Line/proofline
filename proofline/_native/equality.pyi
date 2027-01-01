@@ -34,6 +34,7 @@ def assess(
 ) -> Stability: ...
 
 class Assessment:
+    steps: list[dict[str, Any]]
     work: float
     traffic: float
     kernels: float
