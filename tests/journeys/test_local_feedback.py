@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import proofline as pl
+from proofline.experiments import prepared
 from proofline.source import compile_files
 
 
@@ -134,13 +135,11 @@ def test_identical_rates_give_identical_limits_and_sensitivity(
 
 
 def test_a_probe_does_not_apply_to_another_thread_count(tmp_path, monkeypatch):
-    from proofline.experiments import contractions
-
     run = _run(tmp_path)
     probe = run.profile_cpu(gemm_n=128)
     env = probe["environment"]
     monkeypatch.setattr(
-        contractions, "cpu_environment", lambda: {**env, "threads": env["threads"] + 1}
+        prepared, "cpu_environment", lambda: {**env, "threads": env["threads"] + 1}
     )
     observation = run.verify(run.ids[0]).evidence[-1]
     assert observation.details.to_dict()["context"]["profile_id"] is None
@@ -168,7 +167,6 @@ def test_started_but_failed_probe_consumes_a_trial_and_restores_rng(
 @pytest.fixture
 def controlled_clock(monkeypatch):
     """Synthetic clock and rates; the generated code still runs every call."""
-    from proofline.experiments import contractions
     from proofline.hardware import measure_machine
 
     def rates(device, *, n):
@@ -179,7 +177,7 @@ def controlled_clock(monkeypatch):
 
     def execute(run, key, samples, seed=27):
         times = iter(value for us in [10, *samples] for value in (0, us * 1000))
-        monkeypatch.setattr(contractions, "perf_counter_ns", lambda: next(times))
+        monkeypatch.setattr(prepared, "perf_counter_ns", lambda: next(times))
         result = run.execute(key, seed=seed, warmup=0, iters=len(samples))
         return result.evidence[-1].context_revision
 
@@ -356,8 +354,6 @@ def test_feedback_changes_the_next_trial_without_repricing_the_target(
 def test_local_trial_selection_rechecks_the_profile_and_timing_window(
     tmp_path, controlled_clock, monkeypatch
 ):
-    from proofline.experiments import contractions
-
     run = _run(tmp_path)
     original = run.profile_cpu(gemm_n=128)
     a, _ = run.ids
@@ -369,7 +365,7 @@ def test_local_trial_selection_rechecks_the_profile_and_timing_window(
     env = original["environment"]
     with monkeypatch.context() as patch:
         patch.setattr(
-            contractions,
+            prepared,
             "cpu_environment",
             lambda: {**env, "threads": env["threads"] + 1},
         )

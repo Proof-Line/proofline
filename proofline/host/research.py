@@ -122,7 +122,7 @@ class OptimizationResearch:
     def profile_cpu(self, *, gemm_n: int) -> dict[str, Any]:
         """Spend a local trial to measure rates for subsequent CPU experiments."""
         from proofline.config import use_config
-        from proofline.experiments.contractions import probe_cpu
+        from proofline.experiments.prepared import probe_cpu
 
         n = strict_int(gemm_n, "gemm_n", min_val=1)
         if not any(cpu_entry(item) for item in self._offers.values()):
@@ -178,7 +178,7 @@ class OptimizationResearch:
         if context_revision is None:
             comparison = self.compare()
         else:
-            from proofline.experiments.contractions import require_cpu_environment
+            from proofline.experiments.prepared import require_cpu_environment
 
             if quotes is not None:
                 raise ValueError("CPU predictions apply only to local CPU experiments")
@@ -226,7 +226,8 @@ class OptimizationResearch:
     def _trial(
         self, candidate_id: str, seed: int, warmup: int, iters: int
     ) -> OptimizationCandidate:
-        from proofline.experiments.contractions import CpuTrial, run_tree
+        from proofline.experiments.contractions import run_tree
+        from proofline.experiments.prepared import CpuTrial
 
         candidate = self.inspect(candidate_id)
         if not cpu_entry(candidate):
