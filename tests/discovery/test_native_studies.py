@@ -7,6 +7,7 @@ from typing import Any
 from proofline import (
     analyze_semiring_and_recurrence,
     discover_egraph_from_expr,
+    format_discover_report,
     solve_einsum_and_hbl_io,
     solve_hbl_io_bound,
 )
@@ -222,3 +223,57 @@ def test_infeasible_zero_cost_chunk_remains_diagnostic_only() -> None:
     assert report["chunk_sweep"][0]["num_chunks"] == 1
     assert not report["chunk_sweep"][0]["smem_feasible"]
     assert not report["recommended_algorithm"].startswith("chunkwise")
+
+
+def test_scan_selection_respects_cta_capacity_and_names_the_actual_serial_regime() -> None:
+    # H100: this fits 228 KiB per SM, but not the 227 KiB CTA limit.
+    scratch = 227 * 1024 + 1
+    with use_config(
+        {
+            "catalogs": {
+                "recurrence_costs": {
+                    "sequential": {"scratch": scratch},
+                    "blelloch": {"scratch": scratch},
+                    "chunked": {"scratch": scratch, "overhead_us": 0},
+                }
+            }
+        }
+    ):
+        report = analyze_semiring_and_recurrence("mamba2", "h100", seq_len=8)
+    assert all(not chunk["smem_feasible"] for chunk in report["chunk_sweep"])
+    assert report["optimal_chunk_size"] is None and report["code"] is None
+    rows = {row["algorithm"]: row for row in report["algorithms"]}
+    assert "sequential_persistent_megakernel" not in rows
+    assert rows[report["recommended_algorithm"]]["launch_mode"] == "pdl_cuda_graph_chain"
+    parallel = {row["scheme"]: row for row in rows.values() if row["launch_mode"] is None}
+    assert parallel.keys() == {"blelloch", "chunkwise_ssd"}
+    for row in parallel.values():
+        assert not row["feasible"] and row["scratch_bytes"] == scratch
+    assert "infeasible" in format_discover_report(report)
+
+
+def test_scan_prices_are_native_and_an_unavailable_graph_is_not_a_baseline() -> None:
+    report = analyze_semiring_and_recurrence(
+        "mamba2", "cpu_avx512", seq_len=32, hidden_dim=128, state_dim=16
+    )
+    graph = next(row for row in report["algorithms"] if row["algorithm"] == "sequential_cuda_graph")
+    assert not graph["feasible"] and report["speedup_vs_sequential_graph_x"] is None
+    assert "x vs CUDA Graph" not in format_discover_report(report)
+
+    with use_config(
+        {
+            "catalogs": {
+                "algebra": {"recurrence": {"chunks": [8, 4, 2]}},
+                "recurrence_costs": {
+                    "chunked": {"work": "chunk", "traffic": 0, "overhead_us": 1},
+                    "blelloch": {"work": 1, "traffic": 0, "overhead_us": 1},
+                },
+            }
+        }
+    ):
+        result = analyze_semiring_and_recurrence("ssm", "h100", seq_len=8, dtype="fp32")
+    assert result["optimal_chunk_size"] == 2
+    assert result["recommended_algorithm"] == "blelloch_parallel_prefix_scan"
+    assert [r["wall_us"] for r in result["chunk_sweep"]] == [
+        1 + c / 67e12 * 1e6 for c in (8, 4, 2)
+    ]

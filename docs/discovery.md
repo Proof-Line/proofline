@@ -77,10 +77,15 @@ builds the full small product and reprices reconstructed input programs.
 
 The [scan application](../cpp/include/proofline/transformation/scans.hpp)
 prices serial launch regimes, a Blelloch scan and chunked implementations in
-one request. Chunks preserve configured order for ties. An input shorter
-than the smallest chunk still gets a single padded block. A candidate that
-exceeds the scratch budget remains visible in the report but cannot beat
-a feasible algorithm. Checkpoint selection uses the same native boundary;
+one request. A serial winner names its actual launch regime, which need not
+be persistent. Unsupported graph replay is not a speedup baseline. Parallel
+recipes model their own synchronization, not a serial launch regime.
+Only exact price ties preserve configured chunk order. An input shorter
+than the smallest chunk still gets a single padded block. Scratch must
+fit both the SM and one CTA: for example, 227 KiB plus one byte fits the
+H100 SM but not a single block. Infeasible options remain diagnostic;
+when no chunk fits, the optimal chunk and scaffold are absent.
+Checkpoint selection uses the same native boundary;
 [the host](../proofline/discovery/monoid_synth.py) maps result indices back
 to user-defined boundary names.
 

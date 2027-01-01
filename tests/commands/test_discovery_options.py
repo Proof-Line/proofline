@@ -22,6 +22,21 @@ def _request(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
     return json.loads(capsys.readouterr().out)
 
 
+def test_infeasible_scan_is_diagnostic_only_on_both_wires(capsys, tmp_path) -> None:
+    argv = ("discover", "semiring", "mamba2", "--gpu", "h100", "--seq-len", "16")
+    args = {"action": "semiring", "kind": "mamba2", "gpu": "h100", "seq_len": 16}
+    with use_config({"catalogs": {"recurrence_costs": {"chunked": {"scratch": 1e9}}}}):
+        report = _request(capsys, *argv)
+        assert report == dispatch("proofline_discover", args)
+        assert report["optimal_chunk_size"] is None and report["code"] is None
+        path = tmp_path / "scan.py"
+        path.write_text("# prior artifact")
+        with pytest.raises(SystemExit) as exc:
+            main([*argv, "--out", str(path)])
+        assert exc.value.code == 2 and path.read_text() == "# prior artifact"
+        assert "feasible chunkwise SSD" in capsys.readouterr().err
+
+
 def test_precision_search_policy_is_reversible(capsys: pytest.CaptureFixture[str]) -> None:
     base: tuple[str, ...] = ("pareto", "op", "gemm", "--m", "16", "--n", "32", "--k", "64")
     args: dict[str, Any] = {"action": "operator", "op_family": "gemm", "m": 16, "n": 32, "k": 64}

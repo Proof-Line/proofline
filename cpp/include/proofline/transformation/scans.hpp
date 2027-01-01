@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -46,6 +47,10 @@ struct Alternative {
     std::uint64_t depth;
     double wall_us;
     bool feasible;
+    // Only serial chains use the launch planner. The parallel recipes
+    // price their own synchronization and scratch demand.
+    std::optional<kernels::Regime> regime;
+    std::optional<double> scratch;
 };
 
 struct Selection {

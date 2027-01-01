@@ -30,6 +30,17 @@ main() {
     assert(ordinary.alternatives[ordinary.winner].scheme == Scheme::Chunked);
     assert(ordinary.preferred_chunk == 1 && ordinary.chunks[1].blocks == 5);
     assert(ordinary.alternatives[3].depth == 10);
+    // Every time rounds to 0.0000 us, but the second chunk does less work.
+    Search small = search;
+    small.chunked = {size, one, one, zero};
+    small.blelloch = {big, one, one, zero};
+    Target fast = target;
+    fast.throughput = fast.bandwidth = 1e12;
+    const Selection distinct = plan(problem, fast, small);
+    assert(distinct.preferred_chunk == 1);
+    assert(distinct.chunks[1].wall_us == 4. / 1e12 * 1e6);
+    assert(distinct.alternatives[distinct.winner].scheme == Scheme::Chunked);
+
     search.chunks = {64, 32};
     const Selection oversize = plan(problem, target, search);
     assert(

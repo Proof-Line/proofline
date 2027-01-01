@@ -118,7 +118,7 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         if kind == "semiring_online_monoid":
             lines.append(f"  Monoid     : {report['monoid_operator']}")
             lines.append(f"  Passes     : {report['naive_hbm_passes']} -> {report['online_hbm_passes']} HBM passes | {report['naive_wall_us']:.3f} -> {report['online_wall_us']:.3f} us ({report['speedup_x']:.2f}x)")
-        elif not report["associative"]:
+        elif "algorithms" not in report:
             fw = report.get("falsification_witness")
             if fw:
                 lines.append(f"  Falsified  : {fw['nonlinearity']} (gap={fw['discrepancy']})")
@@ -127,9 +127,17 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
             lines.append(f"  Exact Rec  : {report['recommended_exact_strategy']}")
         else:
             lines.append(f"  Semiring   : {report['semiring_operator']} | Blelloch depth drop={report['depth_reduction_blelloch_x']}x | opt_chunk C*={report['optimal_chunk_size']}")
-            lines.append(f"  Recommended: {report['recommended_algorithm']} ({report['speedup_vs_sequential_eager_x']:.2f}x vs eager, {report['speedup_vs_sequential_graph_x']:.2f}x vs CUDA Graph)")
+            comparison = f"{report['speedup_vs_sequential_eager_x']:.2f}x vs eager"
+            graph_gain = report["speedup_vs_sequential_graph_x"]
+            if graph_gain is not None:
+                comparison += f", {graph_gain:.2f}x vs CUDA Graph"
+            lines.append(f"  Recommended: {report['recommended_algorithm']} ({comparison})")
             for alg in report["algorithms"]:
-                lines.append(f"    - {alg['algorithm']:<34} depth={alg['depth']:<6} wall={alg['wall_us']:.3f} us  TC={alg['uses_tensor_cores']}")
+                status = "" if alg.get("feasible", True) else " (infeasible)"
+                lines.append(
+                    f"    - {alg['algorithm']:<34} depth={alg['depth']:<6} "
+                    f"wall={alg['wall_us']:.3f} us  TC={alg['uses_tensor_cores']}{status}"
+                )
         return "\n".join(lines)
 
     if kind == "fx_algebraic_discovery":

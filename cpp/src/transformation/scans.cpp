@@ -1,6 +1,5 @@
 #include "proofline/transformation/scans.hpp"
 
-#include "proofline/decimal.hpp"
 #include "proofline/roofline.hpp"
 
 #include <algorithm>
@@ -43,7 +42,6 @@ select(const Candidates& options) {
 
 Selection
 plan(const Problem& problem, const Target& target, const Search& search) {
-    using decimal::round_scaled;
     const auto& [batch, length, hidden, state, item] = problem;
     if (batch == 0 || length < 2 || hidden == 0 || state == 0 || !(item > 0))
         throw std::invalid_argument("Expected positive scan dimensions with length >= 2");
@@ -54,8 +52,12 @@ plan(const Problem& problem, const Target& target, const Search& search) {
     const double d = static_cast<double>(hidden), s = static_cast<double>(state);
     const double step = target.launch.graph_us;
     const Estimate sequential = evaluate(search.sequential, std::array{b, t, d, s, item}, target);
+    // The staged tile must fit a single block, not just its entire SM.
+    kernels::LaunchTarget device = target.launch;
+    const double capacity = std::min(target.shared_bytes, device.shared_kib * 1024.);
+    device.shared_kib = capacity / 1024.;
     const kernels::LaunchPlan launch = kernels::plan_launch(
-        target.launch,
+        device,
         target.launch_policy,
         {.kernel_us = sequential.wall_us,
          .count = t,
@@ -107,8 +109,8 @@ plan(const Problem& problem, const Target& target, const Search& search) {
              candidate.work,
              candidate.traffic,
              candidate.scratch,
-             round_scaled(candidate.wall_us, 1e4),
-             candidate.scratch <= target.shared_bytes}
+             candidate.wall_us,
+             candidate.scratch <= capacity}
         );
     };
     for (const std::uint64_t size : search.chunks) {
@@ -122,15 +124,25 @@ plan(const Problem& problem, const Target& target, const Search& search) {
         price(*std::min_element(search.chunks.begin(), search.chunks.end()));
     result.preferred_chunk = select(result.chunks);
     const Chunk& chunk = result.chunks[result.preferred_chunk];
+    const auto serial = [&](Scheme scheme, const kernels::RegimeEstimate& row) {
+        std::optional<double> scratch;
+        if (row.regime == kernels::Regime::Persistent)
+            scratch = sequential.scratch;
+        return Alternative{
+            scheme,
+            length,
+            row.wall_us,
+            row.barrier == kernels::Barrier::None,
+            row.regime,
+            scratch
+        };
+    };
     result.alternatives = {
-        {{Scheme::Eager, length, eager.wall_us, true},
-         {Scheme::Graph, length, graph.wall_us, graph.barrier == kernels::Barrier::None},
-         {Scheme::BestSerial, length, launch.recommended().wall_us, true},
-         {Scheme::Blelloch,
-          depth,
-          round_scaled(scan.wall_us, 1e4),
-          scan.scratch <= target.shared_bytes},
-         {Scheme::Chunked, chunk.blocks, chunk.wall_us, chunk.feasible}}
+        {serial(Scheme::Eager, eager),
+         serial(Scheme::Graph, graph),
+         serial(Scheme::BestSerial, launch.recommended()),
+         {Scheme::Blelloch, depth, scan.wall_us, scan.scratch <= capacity, {}, scan.scratch},
+         {Scheme::Chunked, chunk.blocks, chunk.wall_us, chunk.feasible, {}, chunk.scratch}}
     };
     result.winner = select(result.alternatives);
     return result;

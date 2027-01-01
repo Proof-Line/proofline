@@ -398,7 +398,9 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
             op_kind=a.op_kind,
             emit_scaffold=True if a.out else a.emit_scaffold,
         )
-        if a.out and rep.get("code"):
+        if a.out:
+            if not rep.get("code"):
+                raise ValueError("--out requires a feasible chunkwise SSD scaffold")
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["code"]))
     else:
