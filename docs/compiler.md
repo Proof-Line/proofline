@@ -158,14 +158,15 @@ For example, replacing `saved = x + 0` with `saved = x` before `y.add_(1)`
 would lose the snapshot when `x` and `y` overlap. Fresh internal results
 remain eligible for identity elimination.
 
-A second private replay observes the order and result types of non-tensor
-Torch calls at the Python boundary, and checks that inlined modules keep
-ordinary Python attributes unchanged. A missing `item()` or a changing
-Python counter can affect a later call even when both sampled outputs
-match. These cases are inconclusive; a registered buffer update or host
-read retained in the graph is not itself a failure. Torch overrides do not
-intercept arbitrary Python, and this replay does not replace the uninstrumented
-value and effect checks.
+A second private replay compares the observed Torch calls, their operand
+links, scalar arguments, host reads and returned tensor identities. For
+example, `tanh(2*x)` and `2*x` agree at zero but take different paths. A
+missing `item()` or a change to an inlined module's ordinary Python state
+can affect later calls even when both sampled outputs match. Such captures
+are inconclusive. A registered buffer update or a read represented in both
+paths is not itself a failure. Only event counts are reported. Torch
+overrides do not intercept arbitrary Python, and this replay does not
+replace the uninstrumented value and effect checks.
 
 A successful graph carries `graph_module.meta["proofline_capture"]` describing
 the **initial** forward source and the sample window. The code revision does not

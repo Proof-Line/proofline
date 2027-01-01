@@ -247,13 +247,14 @@ def check_capture(model: nn.Module, inputs: tuple[Any, ...]) -> Capture:
     if eager is None:
         return Capture("unknown", count, "Python state changed outside registered bindings")
     if eager != host_observations(gm, inputs, count):
-        return Capture("unknown", count, "different tensor-to-host observations")
+        return Capture("unknown", count, "different Torch calls, operands or host reads")
 
     gm.meta["proofline_capture"] = {
         "scope": "eager_to_fx",
         "kind": "sampled",
         "initial_code_revision": revision("fx-forward", gm.code),
-        "host_events_per_call": [len(events) for events in eager],
+        "host_events_per_call": [call.host_reads for call in eager],
+        "torch_events_per_call": [len(call.events) for call in eager],
         "checked_calls": count,
         "mode": "eval_no_grad",
         "input_dtypes": [str(x.dtype) if torch.is_tensor(x) else None for x in inputs],

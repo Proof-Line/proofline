@@ -30,6 +30,21 @@ def test_proxy_folding_must_not_turn_a_nonlinear_update_into_an_affine_scan():
         detect(hidden, x, "h100", emit_scaffold=True)
 
 
+def test_zero_fixed_point_does_not_hide_a_missing_nonlinear_operator():
+    class FixedPoint(nn.Module):
+        def forward(self, x):
+            for _ in range(4):
+                x = x * 2
+                if torch.is_tensor(x):
+                    x = x.tanh()
+            return x
+
+    x = torch.zeros(1, 2)
+    assert torch.equal(FixedPoint()(x), torch.fx.symbolic_trace(FixedPoint())(x))
+    with pytest.raises(ValueError, match="Eager-to-FX capture unknown"):
+        detect(FixedPoint(), x)
+
+
 def test_the_capture_sample_is_distinct_from_the_scan_cost_model():
     x = torch.zeros(1, 2, dtype=torch.float64)
     for mode in ("affine", "visible"):

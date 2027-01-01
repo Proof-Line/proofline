@@ -160,6 +160,31 @@ def test_tolerance_cannot_excuse_drift_before_rewriting():
     assert stats["capture_refuted"] == 1
 
 
+@pytest.mark.parametrize("change", ["operator", "literal", "operand", "return"])
+def test_accidentally_equal_tensor_paths_do_not_justify_a_capture(change):
+    class Folded(nn.Module):
+        def forward(self, x, y):
+            real = torch.is_tensor(x)
+            if change == "operator":
+                return torch.tanh(x) if real else torch.sin(x)
+            if change == "literal":
+                return x * (2 if real else 3)
+            if change == "operand":
+                return x + (y if real else x)
+            first, second = x.sin(), y.sin()
+            return first if real else second
+
+    x, y = torch.zeros(4), torch.zeros(4)
+    model = Folded()
+    traced = torch.fx.symbolic_trace(model)
+    assert torch.equal(model(x, y), traced(x, y))
+    a, b = x + 1, y + 2
+    assert not torch.equal(model(a, b), traced(a, b))
+    opt, stats = optimize_fx_module(model, (x, y), verify=True, tcb="off")
+    assert stats["capture_unknown"] == 1 and not stats["verification_passed"]
+    assert torch.equal(opt(a, b), model(a, b))
+
+
 class _LateRead(nn.Module):
     def __init__(self):
         super().__init__()
