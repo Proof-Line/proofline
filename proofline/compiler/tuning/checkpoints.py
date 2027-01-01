@@ -9,6 +9,7 @@ from typing import Any
 from proofline import __version__
 from proofline._utils import strict_int
 from proofline.compiler.tuning.execution import issue_programs, worker_revision
+from proofline.compiler.tuning.ledger import catalog_stop
 from proofline.compiler.tuning.observations import Pending
 from proofline.compiler.tuning.portfolio import _portfolio
 from proofline.compiler.tuning.recipes import current_recipes
@@ -72,6 +73,7 @@ def install_plan(state: Record, plan: Record) -> None:
         parity_contract=plan["parity_contract"],
         bench_harness_code=plan["bench_harness_code"],
     )
+    state["stop_status"] = catalog_stop(state["candidates"])
     if plan.get("unplaced_backends"):
         state["unplaced_backends"] = plan["unplaced_backends"]
     programs = Pending(state).programs if plan["mode"] == "einsum" else {}

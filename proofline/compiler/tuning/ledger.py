@@ -22,6 +22,10 @@ from proofline.compiler.tuning.semantic import TuningQuery, identity
 Record = dict[str, Any]
 
 
+def catalog_stop(candidates: Mapping[str, Any], status: str = "CONTINUE") -> str:
+    return status if candidates else "NO_ELIGIBLE_CANDIDATES"
+
+
 def trial_facts(state: Record, row: Measurement, item: tuning.Observation) -> Record:
     """The checked part of a trial, separate from the derived receipt and proposed edits."""
     cid = row.key.candidate_id
@@ -112,7 +116,8 @@ class Snapshot(_Catalog):
             raise ValueError("The saved worker or its issued programs are stale")
         self.session: tuning.TuningSession = tuning.TuningSession(
             self.session_id,
-            state["model_floor_us"],
+            # An empty catalog has no attainable price or ratios to fit.
+            state["model_floor_us"] if candidates else 0.0,
             state["target_efficiency"],
             state["max_rounds"],
             state["patience"],
@@ -187,7 +192,7 @@ class Snapshot(_Catalog):
             best_candidate_id=progress.winner,
             best_measured_us=progress.best_us,
             best_efficiency=progress.efficiency,
-            stop_status=progress.stop.name,
+            stop_status=catalog_stop(self._state["candidates"], progress.stop.name),
             calibration=calibration_report(self.session.calibration()),
             pareto_frontier=frontier_report(
                 self.session.frontier(), self.session.merge_pairs()

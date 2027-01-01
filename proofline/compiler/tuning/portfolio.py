@@ -35,11 +35,7 @@ from proofline.compiler.tuning.search import (
 )
 from proofline.compiler.tuning.semantic import TuningQuery, tuning_query
 from proofline.config import effective_settings
-from proofline.discovery.alg_discover import (
-    check_algebraic_stability,
-    discover_egraph_from_expr,
-    discover_egraph_rewrites,
-)
+from proofline.discovery.stability import check_algebraic_stability
 from proofline.hardware.arch_specs import (
     ArchCapability,
     _occupancy_limits,
@@ -327,7 +323,8 @@ def _portfolio(
     input_bound = options["input_bound"] if input_bound is None else input_bound
     outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
     mode: str = query.mode
-    spec_clean: Mapping[str, Any] = query.spec if mode == "family" else query.operation.dimensions
+    wire_spec = query.spec
+    summary: dict[str, Any] = {}
 
     cap = get_arch_capability(dev)
     tgt_eff = _strict_float(target_efficiency, "target_efficiency", min_val=0.1, max_val=1.0)
@@ -346,13 +343,14 @@ def _portfolio(
     candidates_raw: list[dict[str, Any]] = []
     templates: list[dict[str, Any]] = []
     unplaced: dict[str, str] = {}
-    model_floor_us = 1.0
-    baseline_wall_us = 10.0
+    model_floor_us: float | None = None
+    baseline_wall_us: float
     accuracy_pareto_summary: dict[str, Any] | None = None
     harness_rtol: float = options["rtol"]
     harness_atol: float = options["atol"]
 
     if mode == "family":
+        spec_clean = wire_spec
         fam: str = query.operation.family
         # Solvers have independent launch domains. A tiny aperture may
         # admit a scalar strip but exclude even the first tensor dot.
@@ -627,72 +625,16 @@ def _portfolio(
         )
 
     elif mode == "egraph":
-        if "expr" in spec_clean and "tensors" in spec_clean:
-            eg_rep = discover_egraph_from_expr(
-                str(spec_clean["expr"]),
-                spec_clean["tensors"],
-                query.target,
-                dtype=dtype,
-                eval_mode=bool(spec_clean.get("eval_mode", True)),
-                verify_numeric=verify_numeric,
-            )
-        else:
-            preset = str(spec_clean.get("preset", options["preset"]))
-            eg_kw = {k: v for k, v in spec_clean.items() if k in ("eval_mode", "batch_tokens", "seq_len", "hidden_dim", "latent_dim", "rank", "kernel_size", "mean_to_std_ratio")}
-            eg_rep = discover_egraph_rewrites(preset, query.target, dtype=dtype, verify_numeric=verify_numeric, **eg_kw)
-        discovery = eg_rep
-        baseline_wall_us = float(eg_rep["baseline"]["wall_us"])
-        model_floor_us = float(eg_rep["discovered"]["wall_us"])
-        candidates_raw.append(
-            {
-                "candidate_id": "egraph_baseline",
-                "strategy": "baseline_expression",
-                "backend": "pytorch_eager",
-                "launch_mode": "eager_triton_python",
-                "predicted_wall_us": baseline_wall_us,
-                "smem_kb": 0.0,
-                "regs_per_thread": 32,
-                "stability": check_algebraic_stability("direct", stab_dtype),
-                "ast_valid": True,
-                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                "config": {"strategy": "baseline_expression", "launch_mode": "eager_triton_python"},
-                "code": None,
-            }
-        )
-        candidates_raw.append(
-            {
-                "candidate_id": "egraph_discovered_optimal",
-                "strategy": "egraph_algebraic_optimal",
-                "backend": "triton",
-                "launch_mode": "cuda_graph_capture",
-                "predicted_wall_us": model_floor_us,
-                "smem_kb": 32.0,
-                "regs_per_thread": 64,
-                "stability": eg_rep["discovered"]["stability"],
-                "ast_valid": True,
-                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                "config": {"strategy": "egraph_algebraic_optimal", "expression": eg_rep["discovered"]["expression"], "launch_mode": "cuda_graph_capture", "fp32_accum": True},
-                "code": None,
-            }
-        )
-        # Also include rejected unstable candidates in raw list so the 4-gate pruner visibly logs them!
-        for idx_r, rc in enumerate(eg_rep.get("rejected_candidates", [])[:3]):
-            candidates_raw.append(
-                {
-                    "candidate_id": f"egraph_alt_{idx_r}_{rc['op']}",
-                    "strategy": str(rc["algorithm"]),
-                    "backend": "triton",
-                    "launch_mode": "cuda_graph_capture",
-                    "predicted_wall_us": float(rc["wall_us_if_used"]),
-                    "smem_kb": 32.0,
-                    "regs_per_thread": 64,
-                    "stability": rc["stability"],
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": str(rc["algorithm"]), "launch_mode": "cuda_graph_capture"},
-                    "code": None,
-                }
-            )
+        from proofline.compiler.tuning.egraph import graph_offers
+
+        discovery, candidates_raw, templates = graph_offers(query, verify_numeric, max_rel_error)
+        baseline_wall_us = discovery["baseline"]["wall_us"]
+        wire_spec["max_rel_error_budget"] = discovery["baseline"]["stability"]["max_rel_error_budget"]
+        summary = {
+            "joint_search": discovery["egraph_stats"]["joint_search"],
+            "extraction_witness": discovery["extraction_witness"],
+            "numerical_equivalence_witness": discovery["numerical_equivalence_witness"],
+        }
 
     else:  # semiring
         from proofline.compiler.tuning.semiring import recurrence_offers
@@ -701,12 +643,11 @@ def _portfolio(
 
     surviving, pruned = rank_offers(candidates_raw, dev, max_cands)
     pruned.extend(templates)
-    if mode == "semiring":
-        # The discovery estimate may describe a parallel recipe excluded by
+    if mode in ("egraph", "semiring"):
+        # The discovery estimate may describe an alternative excluded by
         # this experiment's numerical checks. Never use it to stop early.
-        model_floor_us = surviving[0]["predicted_wall_us"] if surviving else baseline_wall_us
+        model_floor_us = surviving[0]["predicted_wall_us"] if surviving else None
 
-    wire_spec: dict[str, Any] = query.spec
     harness = emit_operator_bench_harness(
         wire_spec,
         surviving,
@@ -715,7 +656,7 @@ def _portfolio(
         atol=harness_atol,
         identity=query.identity,
     )
-    best_pred_us = float(surviving[0]["predicted_wall_us"]) if surviving else model_floor_us
+    best_pred_us = float(surviving[0]["predicted_wall_us"]) if surviving else None
 
     return {
         "kind": "operator_autoopt_plan",
@@ -729,10 +670,13 @@ def _portfolio(
         "model_floor_us": model_floor_us,
         "baseline_wall_us": baseline_wall_us,
         "predicted_best_wall_us": best_pred_us,
-        "predicted_max_speedup_x": round(baseline_wall_us / max(best_pred_us, 1e-9), 4),
+        "predicted_max_speedup_x": (
+            round(baseline_wall_us / best_pred_us, 4) if best_pred_us else None
+        ),
         "hbl_tile_hint": hbl_hint,
         "accuracy_pareto_summary": accuracy_pareto_summary,
         "discovery_summary": {
+            **summary,
             "kind": discovery.get("kind", mode),
             "speedup_x": discovery.get("speedup_x", discovery.get("speedup_vs_lr_x", discovery.get("speedup_vs_sequential_eager_x"))),
             "flop_reduction_x": discovery.get("flop_reduction_x", discovery.get("flop_reduction_vs_lr_x")),

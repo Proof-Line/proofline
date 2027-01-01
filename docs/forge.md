@@ -740,6 +740,25 @@ trial, not independently verified execution.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 
+An `egraph` proposal prices a complete DAG, not an emitted Triton kernel.
+For example, on the shared matrix expression in [Discovery](discovery.md),
+inspect `config.dag` to distinguish the six-kernel input from the five-kernel
+extraction. The model prices both with their selected launch modes, not an
+eager baseline versus an assumed CUDA Graph. Check the operand IDs, actual
+shapes, `eval_mode` (constant folding), precision and `cost_basis` before
+binding an external implementation. Use boolean `const` flags, not strings.
+Supply either a preset or both `expr` and `tensors`.
+
+Only distinct complete DAGs compete for trial slots. Rejection diagnostics
+without an extracted graph have no trial price. An unstable graph or failed
+`extraction_witness` cannot supply a trial or the model floor. The optional
+`max_rel_error` tightens an explicit spec `max_rel_error_budget` for the
+per-operation stability estimate; it is not a parity tolerance. A missing
+interpreter or disabled sample is unknown, not a pass. A view-only or
+fully pruned set has no best estimate or modeled trial floor. Its session
+reports `NO_ELIGIBLE_CANDIDATES`. Reissue old catalogs that represented
+these recipes as executable backends.
+
 A `semiring` proposal is a cost recipe (`backend="model"`,
 `requires_external_implementation=true`). Serial launch choices, synchronized
 prefix scans and chunkwise updates are distinct hypotheses. Infeasible

@@ -28,11 +28,15 @@ strip fields or submit its times to the session. With no worker entry, use
 a separate manual-report session only after actually checking and timing
 the matching implementation. For a Triton matrix use the named entry
 under inference mode on the planned target, not its fallback launcher.
-For `semiring`, `backend="model"` means a cost recipe requiring your own
-matching implementation. Check the resolved dimensions, launch mode and
-`cost_basis` before comparing. A Discovery SSD prototype is not a timed
+For `egraph` and `semiring`, `backend="model"` means a cost recipe requiring
+your own matching implementation. Check the resolved dimensions, launch
+mode and `cost_basis`. For graphs, use `config.dag` and its operand IDs,
+not display labels. Declare `const` as a boolean. Read `extraction_witness`
+rather than transferring a preset example; null is unknown. Do not time
+rejection diagnostics. Stop on `NO_ELIGIBLE_CANDIDATES`.
+A Discovery SSD prototype is not a timed
 prefix-scan or nonlinear implementation. These reports can rank recipes,
-not export source. Reissue older scan catalogs before collecting evidence.
+not export source. Reissue older graph and scan catalogs before collecting evidence.
 A tuning choice is not deployment authorization.
 
 ```bash

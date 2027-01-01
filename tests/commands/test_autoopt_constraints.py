@@ -82,6 +82,30 @@ def snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Record:
     return ir
 
 
+def test_model_trials_carry_the_same_shared_products_on_both_wires(
+    tmp_path: Path, snapshot: Record
+) -> None:
+    spec: Record = {
+        "mode": "egraph",
+        "expr": "A @ (B @ C) + Softmax(A @ (B @ D))",
+        "tensors": {k: {"shape": [512 if k == "A" else 384, 384]} for k in "ABCD"},
+    }
+    plan = _cli(tmp_path, "autoopt", "plan", *BASE, "--spec-json", json.dumps(spec))
+    [remote] = _server(
+        tmp_path, {"action": "plan", "constraints": snapshot, "spec": spec, "dtype": "bf16"}
+    )
+    assert plan == remote
+    assert plan["constraint_revision"] == snapshot["revision"]
+    witness = plan["discovery_summary"]["extraction_witness"]
+    assert witness["verified"]
+    assert plan["n_surviving"] == 2
+    selected, baseline = plan["surviving_candidates"]
+    assert selected["cost_basis"]["kernels"] == 5
+    assert baseline["cost_basis"]["kernels"] == 6
+    assert witness["selected_revision"] == selected["config"]["path_revision"]
+    assert witness["reference_revision"] == baseline["config"]["path_revision"]
+
+
 def test_autoopt_row_mutation_uses_selected_geometry(
     tmp_path: Path, snapshot: Record
 ) -> None:

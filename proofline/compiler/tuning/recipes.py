@@ -49,7 +49,7 @@ def recipe(
 
 def current_recipes(state: Record) -> bool:
     """Older catalogs could issue a different computation as a recipe's winner."""
-    if str(state["spec"].get("mode")).strip().lower() != "semiring":
+    if str(state["spec"].get("mode")).strip().lower() not in ("semiring", "egraph"):
         return True
     return all(
         row.get("backend") == "model"

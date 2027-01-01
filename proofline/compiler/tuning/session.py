@@ -635,6 +635,12 @@ class OperatorOptSession:
             if (best_ref_us and best_ref_us > 0 and best_us and float(best_us) > 0)
             else None
         )
+        baseline_source = None
+        if meas_speedup is not None:
+            baseline_source = "measured_ref"
+        elif pred_speedup is not None:
+            mode = str(self.state["spec"].get("mode")).strip().lower()
+            baseline_source = "modeled_input_dag" if mode == "egraph" else "modeled_eager"
         return {
             "kind": "operator_autoopt_status",
             **self._selection_scope(),
@@ -646,18 +652,14 @@ class OperatorOptSession:
             "round": int(self.state["round"]),
             "max_rounds": int(self.state["max_rounds"]),
             "stop_status": str(self.state["stop_status"]),
-            "model_floor_us": float(self.state["model_floor_us"]),
+            "model_floor_us": self.state["model_floor_us"],
             "baseline_wall_us": base_us,
             "best_candidate_id": best_id,
             "best_measured_us": best_us,
             "best_measured_ref_us": best_ref_us,
             "best_speedup_vs_measured_ref_x": meas_speedup,
             "best_speedup_vs_predicted_baseline_x": pred_speedup,
-            "best_speedup_baseline_source": (
-                "measured_ref"
-                if meas_speedup is not None
-                else ("modeled_eager" if pred_speedup is not None else None)
-            ),
+            "best_speedup_baseline_source": baseline_source,
             "best_speedup_vs_baseline_x": (
                 meas_speedup if meas_speedup is not None else pred_speedup
             ),

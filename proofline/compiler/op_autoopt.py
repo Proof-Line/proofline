@@ -71,8 +71,15 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
         lines.append(
             f"Proofline AutoOpt [Plan] | mode={report['mode']} | gpu={report['device']} ({report['arch']}) | dtype={report['dtype']}"
         )
+        best = report["predicted_best_wall_us"]
+        forecast = "no eligible candidate" if best is None else f"{best:.3f} us"
+        if report["predicted_max_speedup_x"] is not None:
+            forecast += f" ({report['predicted_max_speedup_x']:.2f}x)"
+        floor = report["model_floor_us"]
+        price = "unavailable" if floor is None else f"{floor:.3f} us"
         lines.append(
-            f"  Floor / Base: model_floor={report['model_floor_us']:.3f} us | baseline={report['baseline_wall_us']:.3f} us | pred_best={report['predicted_best_wall_us']:.3f} us ({report['predicted_max_speedup_x']:.2f}x)"
+            f"  Floor / Base: model_floor={price} | "
+            f"baseline={report['baseline_wall_us']:.3f} us | pred_best={forecast}"
         )
         ps = report.get("accuracy_pareto_summary")
         if isinstance(ps, Mapping):
@@ -96,9 +103,12 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
         lines.append(
             f"Proofline AutoOpt [Status] | gpu={report['gpu']} | round={report['round']}/{report['max_rounds']} | stop={report['stop_status']} | evidence={basis}"
         )
-        lines.append(
-            f"  Best        : id={report['best_candidate_id']} | measured={report['best_measured_us']} us | eff={report['best_efficiency']*100:.1f}% of floor ({report['model_floor_us']} us)"
-        )
+        if report["model_floor_us"] is None:
+            lines.append("  Best        : no eligible candidate")
+        else:
+            lines.append(
+                f"  Best        : id={report['best_candidate_id']} | measured={report['best_measured_us']} us | eff={report['best_efficiency']*100:.1f}% of floor ({report['model_floor_us']} us)"
+            )
         if report.get("external_candidate_ids"):
             lines.append("  External    : external schedules require a user-supplied implementation.")
         cal = report.get("calibration") or {}

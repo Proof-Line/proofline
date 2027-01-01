@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from proofline._native import equality
+from proofline._utils import strict_bool
 from proofline._utils import strict_int as _strict_int
 from proofline.discovery.policies import COSTS
 
@@ -97,7 +98,7 @@ def parse_expression(
         shp: tuple[int, ...] = tuple(
             _strict_int(d, f"tensors[{sym!r}].shape", min_val=1) for d in raw_shp
         )
-        is_c: bool = bool(spec.get("const", False))
+        is_c: bool = strict_bool(spec.get("const", False), f"tensors[{sym!r}].const")
         op_leaf: str = "scalar" if shp == (1,) else ("param" if is_c else "var")
         leaf_ids[sym] = append(
             ENode(op_leaf, (), (("name", sym),)),

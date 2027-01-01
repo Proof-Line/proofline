@@ -204,6 +204,28 @@ def _rejections(result: equality.Discovery, budget: equality.ErrorBudget) -> lis
     return rejected
 
 
+def preset_dimensions(
+    supplied: Mapping[str, Any], defaults: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Pin one template geometry for discovery and tuning, including legacy defaults."""
+
+    def value(name: str, key: str | None = None) -> Any:
+        explicit = supplied.get(name)
+        return defaults[key or name] if explicit is None else explicit
+
+    return {
+        "batch_tokens": _strict_int(value("batch_tokens"), "batch_tokens", min_val=1),
+        "seq_len": _strict_int(value("seq_len"), "seq_len", min_val=1),
+        "hidden_dim": _strict_int(value("hidden_dim", "hidden"), "hidden_dim", min_val=2),
+        "latent_dim": _strict_int(value("latent_dim", "latent"), "latent_dim", min_val=1),
+        "rank": _strict_int(value("rank"), "rank", min_val=1),
+        "kernel_size": _strict_int(value("kernel_size"), "kernel_size", min_val=1),
+        "mean_to_std_ratio": _strict_float(
+            value("mean_to_std_ratio", "mean_to_std"), "mean_to_std_ratio", min_val=0.0
+        ),
+    }
+
+
 def discover_egraph_rewrites(
     preset: str | None = None,
     gpu: Target = None,
@@ -232,28 +254,18 @@ def discover_egraph_rewrites(
     if preset not in TEMPLATES:
         raise ValueError(f"preset must be one of {tuple(TEMPLATES)}, got {preset!r}")
     template: Template = TEMPLATES[preset]
-    defaults: Mapping[str, Any] = settings("discover")
-    dimensions: dict[str, float] = {
-        "batch_tokens": _strict_int(
-            defaults["batch_tokens"] if batch_tokens is None else batch_tokens, "batch_tokens", min_val=1
-        ),
-        "seq_len": _strict_int(defaults["seq_len"] if seq_len is None else seq_len, "seq_len", min_val=1),
-        "hidden_dim": _strict_int(
-            defaults["hidden"] if hidden_dim is None else hidden_dim, "hidden_dim", min_val=2
-        ),
-        "latent_dim": _strict_int(
-            defaults["latent"] if latent_dim is None else latent_dim, "latent_dim", min_val=1
-        ),
-        "rank": _strict_int(defaults["rank"] if rank is None else rank, "rank", min_val=1),
-        "kernel_size": _strict_int(
-            defaults["kernel_size"] if kernel_size is None else kernel_size, "kernel_size", min_val=1
-        ),
-        "mean_to_std_ratio": _strict_float(
-            defaults["mean_to_std"] if mean_to_std_ratio is None else mean_to_std_ratio,
-            "mean_to_std_ratio",
-            min_val=0.0,
-        ),
-    }
+    dimensions = preset_dimensions(
+        {
+            "batch_tokens": batch_tokens,
+            "seq_len": seq_len,
+            "hidden_dim": hidden_dim,
+            "latent_dim": latent_dim,
+            "rank": rank,
+            "kernel_size": kernel_size,
+            "mean_to_std_ratio": mean_to_std_ratio,
+        },
+        settings("discover"),
+    )
     tensors: dict[str, Any]
     attributes: dict[str, Any]
     tensors, attributes = template.instantiate(dimensions)
