@@ -101,6 +101,11 @@ print(card["assumptions"], card["implementation"], card["next"])
 print(run.evidence(card["evidence"]["algorithm"]).claim)
 ```
 
+For linked matrix chains, use `study.research(via="einsum", search_frontier=True)`
+to search branch order too. Read `run.search_summary["stop"]` and the
+`candidate_id` of each retained path; a missing ID means that point did
+not enter the shortlist. Check the actual entry before trusting its numbers.
+
 For a different contraction order, inspect `run.inspect(key).boundary`
 first. In a **three**-input chain, `run.transform(key, joins=[(1, 2), (0, 3)])`
 contracts the last two factors first. Do not pass generated source back

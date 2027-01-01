@@ -177,6 +177,37 @@ comparison revisions. `candidate.boundary.to_dict()` lists exactly which
 operands the generated contraction takes. A packed storage model can still
 be analyzed without a corresponding dense PyTorch implementation.
 
+### Search over both the tree and the order in which its branches run
+
+`study.propose(via="einsum", search_frontier=True)` includes the
+[depth-first binary frontier](discovery.md) in the executable portfolio.
+For a linked five-matrix product with dimensions 3, 9, 7, 11, 4, 3:
+
+```python
+# See tests/journeys/test_contraction_frontier.py for the linked program.
+study = pl.Engine("h100", "fp32").study(
+    chain, region=3, semantics=pl.ObservationContract(atol=1e-3),
+    budget=pl.SearchBudget(max_candidates=3, max_trials=1),
+)
+run = study.research(via="einsum", search_frontier=True)
+print(run.search_summary["stop"])
+for point in run.search_summary["paths"]:
+    print(point["peak_live_intermediate_bytes"], point["candidate_id"], point["exclusions"])
+```
+
+The 216- and 244-byte paths reuse the baseline and the hardware winner.
+The new 196-byte path has origin `einsum_binary_frontier` and its own
+Torch entry. Use the returned ID with `run.execute` to check the actual
+sequence. No search is repeated and no new AutoOpt worker ABI is implied.
+
+`search_summary` describes the initial search, not subsequent manual edits.
+`complete` refers to the solver's scope, not to how many implementations
+the portfolio kept. The candidate limit applies to the whole shortlist.
+For tied model prices the best frontier score gets priority. A path with
+`candidate_budget` has no issued ID. Above the operand cutoff the ordinary
+plans remain available and the frontier is explicitly incomplete. With
+the option off, the original search and ranking are unchanged.
+
 ### Propose a different contraction order
 
 For a linked three-matrix chain `mk,kl,ln->mn` the inputs have IDs 0, 1 and

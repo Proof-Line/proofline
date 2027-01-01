@@ -8,6 +8,7 @@ from typing import Any
 
 from proofline.compiler.forge.einsum import (
     BASELINE_ENTRY,
+    FRONTIER_ENTRY,
     MATRIX_DTYPES,
     MATRIX_ENTRY,
     MATRIX_STAGES,
@@ -85,25 +86,55 @@ def _offer(
     }
 
 
-def prescribed_offer(boundary: Record, dtype: str, path: Record) -> Record:
-    """Use the same costing and stability gates as searched eager trees."""
+def prescribed_offer(
+    boundary: Record, dtype: str, path: Record, *, frontier: bool = False
+) -> Record:
+    """Lower a checked sequence once, preserving who chose the order."""
+    if frontier:
+        name, strategy = "einsum_binary_frontier", "depth_first_binary"
+        entry, tree = FRONTIER_ENTRY, "binary_frontier"
+        path_id = path["algebraic_certificate"]["tree_revision"]
+        config = {**_EAGER, "path_revision": path_id}
+    else:
+        name, strategy = "prescribed_contraction", "prescribed_contraction_order"
+        entry, tree = PRESCRIBED_ENTRY, "prescribed_tree"
+        config = _EAGER
     code = emit_prescribed(
-        boundary["equation"], len(boundary["operands"]), path["steps"]
+        boundary["equation"], len(boundary["operands"]), path["steps"], entry=entry
     )
     plan = {
         "dtype": dtype,
         "dispatch": "eager",
-        "prescribed_tree": path,
+        tree: path,
         "code": code,
         "ast_syntax_valid": True,
     }
-    return _offer(
-        plan,
-        "prescribed_contraction",
-        "prescribed_contraction_order",
-        PRESCRIBED_ENTRY,
-        tree="prescribed_tree",
-        config=_EAGER,
+    return _offer(plan, name, strategy, entry, tree=tree, config=config)
+
+
+def _frontier_offers(plan: Record, eager: list[Record]) -> list[Record]:
+    """Feed native selection the best frontier score first for equal prices.
+
+    Reuse the original baseline or winner if the checked sequence matches.
+    An alternate order for the same arithmetic is a different sequence.
+    """
+    paths = plan["binary_frontier"]["paths"]
+    priority = {
+        path["algebraic_certificate"]["tree_revision"]: i
+        for i, path in enumerate(reversed(paths))
+    }
+
+    def path_id(row: Record) -> str:
+        return row["algebraic_certificate"]["tree_revision"]
+
+    existing = {path_id(row) for row in eager}
+    extra = [
+        prescribed_offer(plan, plan["dtype"], path, frontier=True)
+        for path in paths
+        if path_id(path) not in existing
+    ]
+    return sorted(
+        eager + extra, key=lambda row: priority.get(path_id(row), len(priority))
     )
 
 
@@ -159,6 +190,8 @@ def solved_offers(
             config=_EAGER,
         ),
     ]
+    if "binary_frontier" in plan:
+        offers = _frontier_offers(plan, offers)
     name = "einsum_fused_hbl_triton"
     strategy = "fused_hbl_tiled_triton"
     tiles = plan["hbl_triton_tiles"]

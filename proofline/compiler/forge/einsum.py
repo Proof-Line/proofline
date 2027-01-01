@@ -10,6 +10,7 @@ from typing import Any
 BASELINE_ENTRY = "run_left_to_right_einsum"
 TREE_ENTRY = "run_optimal_einsum"
 PRESCRIBED_ENTRY = "run_prescribed_einsum"
+FRONTIER_ENTRY = "run_frontier_einsum"
 MATRIX_ENTRY = "run_hbl_matrix"
 MATRIX_WARPS = 4
 MATRIX_STAGES = 1
@@ -86,14 +87,16 @@ def _runner(
 
 
 def emit_prescribed(
-    equation: str, operand_count: int, steps: Sequence[Mapping[str, Any]]
+    equation: str,
+    operand_count: int,
+    steps: Sequence[Mapping[str, Any]],
+    *,
+    entry: str = PRESCRIBED_ENTRY,
 ) -> str:
     """Lower one checked path; no auxiliary search winner or GPU template."""
-    code = (
-        "import torch\n\n"
-        + _runner(PRESCRIBED_ENTRY, equation, operand_count, steps)
-        + "\n"
-    )
+    if entry not in (PRESCRIBED_ENTRY, FRONTIER_ENTRY):
+        raise ValueError("Expected a single-path contraction entry")
+    code = "import torch\n\n" + _runner(entry, equation, operand_count, steps) + "\n"
     ast.parse(code)
     return code
 

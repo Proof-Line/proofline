@@ -1,5 +1,10 @@
 """Arithmetic identity, evaluation order and logical storage in one linked study."""
 
+from weakref import ref
+
+import pytest
+import torch
+
 import proofline as pl
 from proofline.source import compile_files
 
@@ -66,3 +71,127 @@ def test_reordering_branches_preserves_only_the_algorithm(tmp_path):
     swapped = run.transform(first, joins=[*joins[:-1], (6, 7)])
     assert swapped.algorithm_revision != left.algorithm_revision
     assert not proof.matches(swapped)
+
+
+def test_frontier_reuses_issued_paths_and_runs_the_new_order(tmp_path, monkeypatch):
+    from proofline.discovery import contractions
+
+    study = pl.Engine("h100", "fp32").study(
+        _chain(tmp_path),
+        region=3,
+        semantics=pl.ObservationContract(atol=1e-3),
+        budget=pl.SearchBudget(max_candidates=3, max_trials=3),
+    )
+    default = study.research(via="einsum")
+    assert default.search_summary is None
+    peaks = [default.estimate(k)["peak_live_intermediate_bytes"] for k in default.ids]
+    assert peaks == [216, 244]
+    calls = []
+    solve = contractions.solve_einsum_and_hbl_io
+
+    def count(*args, **kwargs):
+        calls.append(kwargs["search_frontier"])
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(contractions, "solve_einsum_and_hbl_io", count)
+    run = study.research(via="einsum", search_frontier=True)
+    summary = run.search_summary
+    assert summary["complete"] and summary["stop"] == "exhausted"
+    assert summary["candidate_limit"] == 3
+    peaks = [p["peak_live_intermediate_bytes"] for p in summary["paths"]]
+    assert peaks == [196, 216, 244]
+    key, baseline, fastest = [p["candidate_id"] for p in summary["paths"]]
+    assert (baseline, fastest) == default.ids
+    assert run.ids == (fastest, baseline, key)
+    assert all(not p["exclusions"] for p in summary["paths"])
+    summary["paths"].clear()
+    assert len(run.search_summary["paths"]) == 3
+    assert run.inspect(key).origin == "einsum_binary_frontier"
+    assert not run.inspect(key).parents
+    assert run.inspect(key).entry_point == "run_frontier_einsum"
+    assert run.explain(key)["next"] == "verify"
+
+    # Observe actual FP32 factor lifetimes inside the generated entry.
+    # The reference expression uses all five operands and is not a tree step.
+    live = []
+    factors = []
+    einsum = torch.einsum
+
+    def track(expression, *args):
+        result = einsum(expression, *args)
+        if len(args) == 2:
+            if len(live) % 4 != 3:
+                factors.append((ref(result), result.numel() * result.element_size()))
+            live.append(sum(size for tensor, size in factors if tensor() is not None))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch, "einsum", track)
+        observed = run.execute(key, seed=27, warmup=1, iters=2)
+    assert live == [112, 196, 168, 168] * 4
+    assert run.transform(baseline, joins=[(2, 3), (5, 4), (0, 1), (7, 6)]) is observed
+    context = observed.evidence[-1].context_revision
+    for other in (baseline, fastest):
+        timed = run.execute(other, seed=27, warmup=1, iters=2)
+        assert timed.evidence[-1].context_revision == context
+    assert set(run.compare(context_revision=context)["ranked_ids"]) == set(run.ids)
+    assert run.trials_used == 3 and calls == [True]
+
+
+def test_search_scope_is_not_the_shortlist_budget(tmp_path):
+    study = pl.Engine("h100", "fp32").study(
+        _chain(tmp_path), region=3, budget=pl.SearchBudget(max_candidates=1)
+    )
+    run = study.research(via="einsum", search_frontier=True)
+    assert run.search_summary["complete"] and len(run.ids) == 1
+    small, middle, large = run.search_summary["paths"]
+    assert large["candidate_id"] == run.ids[0] and not large["exclusions"]
+    for point in (small, middle):
+        assert point["candidate_id"] is None
+        assert point["exclusions"] == ["candidate_budget"]
+    assert study.propose(via="einsum", search_frontier=True) == (
+        run.inspect(run.ids[0]),
+    )
+    with pytest.raises(ValueError, match="search_frontier"):
+        study.research(via="einsum", search_frontier=1)
+    with pytest.raises(ValueError, match="einsum"):
+        study.propose(search_frontier=True)
+
+    with pl.use_config({"catalogs": {"algebra": {"hbl": {"exact_operand_limit": 4}}}}):
+        limited = pl.Engine("h100", "fp32").study(study.program, region=3)
+    stopped = limited.research(via="einsum", search_frontier=True)
+    assert stopped.search_summary["stop"] == "operand_limit"
+    assert not stopped.search_summary["complete"]
+    assert not stopped.search_summary["paths"]
+    assert stopped.ids == limited.research(via="einsum").ids
+
+
+def test_frontier_paths_are_not_duplicate_portfolio_configs(tmp_path):
+    path = tmp_path / "six.py"
+    path.write_text(
+        """import torch
+
+class Six(torch.nn.Module):
+    def forward(self, a, b, c, d, e, f):
+        return a @ b @ c @ d @ e @ f
+""",
+        encoding="utf-8",
+    )
+    model = pl.SemanticInput(
+        compile_files(path),
+        entry="Six",
+        inputs=["a=22,25", "b=25,19", "c=19,26", "d=26,23", "e=23,36", "f=36,23"],
+    )
+    study = pl.Engine("h100", "fp32").study(
+        model, region=4, budget=pl.SearchBudget(max_candidates=4)
+    )
+    run = study.research(via="einsum", search_frontier=True)
+    assert len(run.ids) == 4
+    assert [run.estimate(k)["peak_live_intermediate_bytes"] for k in run.ids] == [
+        5612,
+        5444,
+        4484,
+        4312,
+    ]
+    assert {run.inspect(k).origin for k in run.ids} == {"einsum_binary_frontier"}
+    assert len({run.inspect(k).source for k in run.ids}) == 4

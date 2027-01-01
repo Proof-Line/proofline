@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from proofline.optimization.candidate import FrozenFacts, OptimizationCandidate
@@ -12,6 +13,12 @@ if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
 
 Record = Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class Shortlist:
+    candidates: tuple[OptimizationCandidate, ...]
+    search: FrozenFacts | None = None
 
 
 def _estimate(row: Record) -> dict[str, Any]:
@@ -140,7 +147,7 @@ def contraction_candidates(
     report: dict[str, Any],
     machine: ConstraintIR,
     limit: int,
-) -> tuple[OptimizationCandidate, ...]:
+) -> Shortlist:
     """The emitted ABI starts at prepared operands and ends before bias."""
     from proofline.compiler.tuning.einsum import solved_offers
     from proofline.compiler.tuning.portfolio import rank_offers
@@ -148,7 +155,7 @@ def contraction_candidates(
 
     with physical(machine) as target:
         offers, _ = solved_offers(report, target)
-        selected, _ = rank_offers(offers, target.gpu, limit)
+        selected, rejected = rank_offers(offers, target.gpu, limit)
 
     boundary = FrozenFacts(
         {
@@ -161,12 +168,53 @@ def contraction_candidates(
             "external_bias": report["bias_epilogue"],
         }
     )
-    return tuple(
+    candidates = tuple(
         _bind_contraction(
             problem, report["workload_revision"], boundary, report["dtype"], row
         )
         for row in selected
     )
+    if "binary_frontier" not in report:
+        return Shortlist(candidates)
+    search = _frontier_summary(
+        report["binary_frontier"], limit, selected, rejected, candidates
+    )
+    return Shortlist(candidates, search)
+
+
+def _frontier_summary(
+    frontier: Record,
+    limit: int,
+    selected: Sequence[Record],
+    rejected: Sequence[Record],
+    candidates: Sequence[OptimizationCandidate],
+) -> FrozenFacts:
+    """Keep solver coverage separate from the executable shortlist."""
+    issued = {}
+    for row, item in zip(selected, candidates, strict=True):
+        if item.backend == "pytorch_eager":
+            key = row["algebraic_certificate"]["tree_revision"]
+            issued.setdefault(key, item.revision)
+    exclusions = {
+        row["algebraic_certificate"]["tree_revision"]: [
+            "candidate_budget" if reason == "DOMINATED_OUTSIDE_TOP_K" else reason
+            for reason in row["prune_reasons"]
+        ]
+        for row in rejected
+        if row["backend"] == "pytorch_eager"
+    }
+    points = []
+    for path in frontier["paths"]:
+        key = path["algebraic_certificate"]["tree_revision"]
+        points.append(
+            {
+                "path_revision": key,
+                "peak_live_intermediate_bytes": path["peak_live_intermediate_bytes"],
+                "candidate_id": issued.get(key),
+                "exclusions": [] if key in issued else exclusions[key],
+            }
+        )
+    return FrozenFacts({**frontier, "paths": points, "candidate_limit": limit})
 
 
 def _bind_contraction(

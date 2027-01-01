@@ -26,9 +26,16 @@ class OptimizationResearch:
     """Resolve IDs in the local study, never import a submitted source artifact."""
 
     def __init__(
-        self, study: OptimizationStudy, axes: WorkloadAxes | None, via: ProposalSource
+        self,
+        study: OptimizationStudy,
+        axes: WorkloadAxes | None,
+        via: ProposalSource,
+        *,
+        search_frontier: bool = False,
     ) -> None:
-        offers = study.propose(axes, via=via)
+        shortlist = study._shortlist(axes, via, search_frontier)
+        offers = shortlist.candidates
+        self._search = shortlist.search
         self._config = study.engine.config
         self._candidate_limit = study._candidate_limit()
         self._machine = study.engine.constraints
@@ -45,6 +52,11 @@ class OptimizationResearch:
         self._offers = {item.revision: item for item in offers}
         if len({item.comparison_revision for item in offers}) > 1:
             raise ValueError("The proposed work boundaries differ")
+
+    @property
+    def search_summary(self) -> dict[str, Any] | None:
+        """Initial search coverage and path IDs, independent of later trials and edits."""
+        return self._search.to_dict() if self._search is not None else None
 
     @property
     def ids(self) -> tuple[str, ...]:

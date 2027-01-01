@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
+from proofline._utils import strict_bool
 from proofline.config import use_config
 from proofline.host.ir import SemanticInput
 from proofline.host.kernels import site_dtype
@@ -20,6 +21,7 @@ from proofline.optimization.problem import (
 )
 
 if TYPE_CHECKING:
+    from proofline.host.proposals import Shortlist
     from proofline.host.research import OptimizationResearch
     from proofline.optimization.candidate import OptimizationCandidate
     from proofline.sdk import Engine
@@ -186,16 +188,33 @@ class OptimizationStudy:
         axes: WorkloadAxes | None = None,
         *,
         via: ProposalSource = "kernel",
+        search_frontier: bool = False,
     ) -> tuple[OptimizationCandidate, ...]:
         """Rank one work boundary: the root kernel or its prepared contraction."""
-        from proofline.host.proposals import contraction_candidates, kernel_offers
+        return self._shortlist(axes, via, search_frontier).candidates
 
+    def _shortlist(
+        self, axes: WorkloadAxes | None, via: ProposalSource, search_frontier: bool
+    ) -> Shortlist:
+        from proofline.host.proposals import (
+            Shortlist,
+            contraction_candidates,
+            kernel_offers,
+        )
+
+        strict_bool(search_frontier, "search_frontier")
         if via == "kernel":
-            return kernel_offers(self.problem, self.autoopt(axes))
+            if search_frontier:
+                raise ValueError("search_frontier requires via='einsum'")
+            return Shortlist(kernel_offers(self.problem, self.autoopt(axes)))
         if via == "einsum":
             limit = self._candidate_limit()
             report = self.discover(
-                axes, action="einsum", emit_code=True, dispatch="eager"
+                axes,
+                action="einsum",
+                emit_code=True,
+                dispatch="eager",
+                search_frontier=search_frontier,
             )
             with use_config(self.engine.config):
                 return contraction_candidates(
@@ -204,12 +223,16 @@ class OptimizationStudy:
         raise ValueError(f"Unknown proposal source: {via!r}")
 
     def research(
-        self, axes: WorkloadAxes | None = None, *, via: ProposalSource = "kernel"
+        self,
+        axes: WorkloadAxes | None = None,
+        *,
+        via: ProposalSource = "kernel",
+        search_frontier: bool = False,
     ) -> OptimizationResearch:
         """Keep a ranked proposal set and acquire more evidence by ID."""
         from proofline.host.research import OptimizationResearch
 
-        return OptimizationResearch(self, axes, via)
+        return OptimizationResearch(self, axes, via, search_frontier=search_frontier)
 
     def _candidate_limit(self) -> int:
         limit = self.engine.config.effective_settings("autoopt")["max_candidates"]
