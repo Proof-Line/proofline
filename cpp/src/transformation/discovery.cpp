@@ -502,7 +502,9 @@ public:
         }
         path.total = total.value();
         if (active.front().tensor.order != target.order) {
-            path.steps.push_back({active.front().id, std::nullopt, target.order, {}});
+            Step view{active.front().id, std::nullopt, target.order, {}};
+            view.modeled_launches = 0;
+            path.steps.push_back(std::move(view));
         }
         measure_peak(path);
         return path;

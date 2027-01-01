@@ -432,6 +432,7 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
                 "out": step.output,
                 "out_var": result,
                 "temporary_bytes": step.temporary_bytes,
+                "modeled_launches": step.modeled_launches,
                 "flops": cost.work,
                 "hbm_bytes": cost.traffic,
                 "wall_us": cost.wall_us,

@@ -59,7 +59,8 @@ bind_discovery(py::module_& m) {
         .def_readonly("rhs", &Step::rhs)
         .def_readonly("output", &Step::output)
         .def_readonly("cost", &Step::cost)
-        .def_readonly("temporary_bytes", &Step::temporary_bytes);
+        .def_readonly("temporary_bytes", &Step::temporary_bytes)
+        .def_readonly("modeled_launches", &Step::modeled_launches);
     py::class_<Path>(m, "Path")
         .def_readonly("steps", &Path::steps)
         .def_readonly("total", &Path::total)

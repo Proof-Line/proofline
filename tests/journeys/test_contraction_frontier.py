@@ -138,6 +138,43 @@ def test_frontier_reuses_issued_paths_and_runs_the_new_order(tmp_path, monkeypat
     assert run.trials_used == 3 and calls == [True]
 
 
+def test_permutation_is_a_target_view_but_a_local_torch_call(tmp_path, monkeypatch):
+    from proofline.hardware import measure_machine
+
+    chain = _chain(tmp_path, (16, 16, 2, 9, 64, 32))
+    with pl.use_config({"catalogs": {"algebra": {"hbl": {"exact_operand_limit": 4}}}}):
+        study = pl.Engine("h100", "fp32").study(
+            chain, region=3, semantics=pl.ObservationContract(atol=1e-3)
+        )
+    run = study.research(via="einsum")
+    _, key = run.ids
+    cost = run.evidence(run.explain(key)["evidence"]["demand"])
+    steps = cost.details.to_dict()["steps"]
+    assert [s["modeled_launches"] for s in steps] == [1, 1, 1, 1, 0]
+    assert steps[-1]["inputs"] == ["pre_out"]
+    target = run.explain(key)
+    assert target["latency_us"] == 40
+    assert target["assumptions"]["extra_us_if_twice_as_slow"]["dispatch"] == 40
+
+    # Same dispatch floor in both models. Observe the actual generated calls.
+    rates = {"backend": "cpu", "F_fp32": 1e12, "BW": 1e12, "tau_eager": 1e-5}
+    monkeypatch.setattr(measure_machine, "measure", lambda *a, **kw: rates)
+    probe = run.profile_cpu(gemm_n=128)
+    local = run.explain(key, profile_id=probe["profile_id"])
+    assert local["latency_us"] == 50
+    assert local["assumptions"]["extra_us_if_twice_as_slow"]["dispatch"] == 50
+    calls = []
+    einsum = torch.einsum
+
+    def track(expression, *args):
+        calls.append(len(args))
+        return einsum(expression, *args)
+
+    monkeypatch.setattr(torch, "einsum", track)
+    assert run.verify(key, seed=27).evidence[-1].kind == "sample"
+    assert calls == [5, 2, 2, 2, 2, 1]  # independent reference, joins, view
+
+
 def test_search_scope_is_not_the_shortlist_budget(tmp_path):
     study = pl.Engine("h100", "fp32").study(
         _chain(tmp_path), region=3, budget=pl.SearchBudget(max_candidates=1)

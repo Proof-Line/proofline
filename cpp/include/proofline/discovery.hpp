@@ -28,7 +28,8 @@ struct Step {
     std::optional<std::size_t> rhs;
     std::string output;
     Cost cost;
-    double temporary_bytes{}; // Materialized factor, excluding output and its final view.
+    double temporary_bytes{};        // Materialized factor, excluding output and its final view.
+    std::size_t modeled_launches{1}; // Target demand, not a count of emitted library calls.
 };
 
 struct Path {

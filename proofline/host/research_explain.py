@@ -39,14 +39,14 @@ def _sensitivity(
         peak = profile.peak_flops(candidate.precision)
         bandwidth, dispatch = profile.bandwidth(), profile.eager_seconds()
 
+    # The local eager model charges every emitted Torch call, including views.
+    demands = [
+        (s["flops"], s["hbm_bytes"], 1 if local else s["modeled_launches"])
+        for s in steps
+    ]
+
     def total_us(f: float, bw: float, launch: float) -> float:
-        # A final permutation can be a zero-charge view in the native target
-        # model. The local eager model charges every emitted Torch call.
-        return sum(
-            hardware.score(s["flops"], s["hbm_bytes"], 1, f, bw, launch) * 1e6
-            for s in steps
-            if local or s["flops"] or s["hbm_bytes"]
-        )
+        return sum(hardware.score(*s, f, bw, launch) * 1e6 for s in demands)
 
     baseline = total_us(peak, bandwidth, dispatch)
     if not math.isclose(price["latency_us"], baseline, rel_tol=1e-12):

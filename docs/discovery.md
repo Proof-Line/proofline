@@ -258,6 +258,12 @@ cost the same as 684 + 62 bytes. Rounding each quotient before addition
 can spuriously reverse a tie. These are floating-point estimates, not
 exact arithmetic or measurements.
 
+The step field `modeled_launches` describes target demand. For instance,
+a greedy plan can finish with a permutation view: the target model charges
+zero launches for it. The generated Torch runner still calls `einsum` to
+form that view, so the local CPU model charges another eager dispatch.
+Neither count measures device kernels executed inside a library.
+
 For memory, `peak_intermediate_bytes` retains its original meaning: the
 largest single factor, rounded to bytes. `peak_live_intermediate_bytes`
 counts **simultaneous** logical temporaries in the emitted order. Each

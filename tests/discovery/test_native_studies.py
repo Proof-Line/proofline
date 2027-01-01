@@ -168,6 +168,7 @@ def test_liveness_counts_unary_factors_but_not_a_permuted_final_result() -> None
     )["hardware_optimal_tree"]
     assert [s["temporary_bytes"] for s in diagonal["steps"]] == [12, 12, 0]
     assert diagonal["peak_live_intermediate_bytes"] == 24
+    assert [s["modeled_launches"] for s in diagonal["steps"]] == [1, 1, 1]
 
     with use_config({"catalogs": {"algebra": {"hbl": {"exact_operand_limit": 2}}}}):
         permuted = solve_einsum_and_hbl_io(
@@ -176,6 +177,7 @@ def test_liveness_counts_unary_factors_but_not_a_permuted_final_result() -> None
     assert permuted["steps"][-1]["pair"] == ("da",)
     assert [s["temporary_bytes"] for s in permuted["steps"]] == [36, 0, 0]
     assert permuted["peak_live_intermediate_bytes"] == 36
+    assert [s["modeled_launches"] for s in permuted["steps"]] == [1, 1, 0]
 
 
 def test_binary_frontier_does_not_add_unary_reductions_or_include_views() -> None:
