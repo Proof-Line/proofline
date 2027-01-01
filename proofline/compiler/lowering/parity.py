@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -91,11 +90,14 @@ def _verify_cpu_semantic_parity(
     """Execute the exact lowered group sequence in PyTorch FP32 on CPU vs original `model(sample_input)`."""
     import torch
 
-    # Check if inputs & model params are already float32; if mixed/bf16/fp16, compare in FP32 consistently
+    from proofline.experiments.measurement.oracle import snapshot_call
+
+    model_ref, cpu_args = snapshot_call(model_ref, cpu_args)
+    # This projection is not an input to the eager-to-FX comparison.
     has_lowp = any(t.is_floating_point() and t.dtype != torch.float32 for t in cpu_args) or any(
         p.is_floating_point() and p.dtype != torch.float32 for p in model_ref.parameters()
     )
-    ref_mod = copy.deepcopy(model_ref).cpu()
+    ref_mod = model_ref.eval().cpu()
     if has_lowp:
         ref_mod = ref_mod.float()
     fp32_args = tuple(t.detach().cpu().float() if (torch.is_tensor(t) and t.is_floating_point()) else t.detach().cpu() for t in cpu_args)

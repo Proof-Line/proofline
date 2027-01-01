@@ -34,7 +34,13 @@ against a trusted reference including boundary shapes, then benchmark
 with matching launch conditions. Use `proofline skill autoopt` to track
 multiple measured candidates.
 
-Choose `forge fx-codegen` for a traceable PyTorch graph; for editable
+Choose `forge fx-codegen` for a traceable PyTorch inference graph.
+For a live module, inspect `capture` first: even `--no-verify-cpu` requires
+a checked eager-to-FX sample. `cpu_semantic_parity` checks a PyTorch
+simulation, not the generated entry. Compare `run_fused_module` separately
+with the evaluation-mode original at the intended input and state bindings.
+
+For editable
 model source preserving Python branches, read `proofline skill compile`.
 For hand-tuned multi-vendor / multi-generation CUDA, HIP, Metal, or TPU
 micro-kernels (`forge microkernel` and `forge audit-kernel`), read

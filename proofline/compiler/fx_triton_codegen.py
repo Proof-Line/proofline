@@ -1,20 +1,20 @@
 """
 fx_triton_codegen -- General PyTorch FX Fused-Subgraph to Runnable Triton Code Generator (Zero-GPU).
 
-Traces an arbitrary FX-traceable `torch.nn.Module` on CPU (without mutating model weights),
+Checks a live evaluation sample against a private FX trace,
 partitions its graph into acyclic fused executable kernel groups across 4 concrete lowering
 families, applies optional per-layer mixed-precision schedules from `accuracy_pareto`,
 emits AST-verified `@triton.jit` kernels + launchers + CUDA Graph runner + full stitched
 `run_fused_module(...)`, estimates unfused vs fused HBM traffic and launch reductions, and
-verifies end-to-end FP32 semantic parity on CPU.
+optionally checks the selected groups in a PyTorch CPU FP32 simulation.
 
 Zero-NumPy and lazy-`torch` safe: importing this module does not import `torch` or `numpy`.
 """
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from typing import Any
 
@@ -174,7 +174,7 @@ def lower_fx_module_to_triton(
     model : torch.nn.Module
         FX-traceable PyTorch module (weights are never mutated).
     sample_input : torch.Tensor | Sequence[torch.Tensor]
-        Sample CPU input tensor(s) (or positive integer shape tuple) for ShapeProp & CPU parity check.
+        Live sample tensor(s), or a positive integer shape for a seeded CPU FP32 example.
     gpu : GPU | str | ConstraintIR
         Target physical snapshot, GPU record or preset (default: `defaults.forge.fx_gpu`).
     dtype : str
@@ -188,8 +188,8 @@ def lower_fx_module_to_triton(
     fuse_fp8_epilogue : bool
         If True, emits a fused blockwise 1x128 FP8 E4M3 scale+clamp+cast epilogue on GEMM kernels.
     verify_cpu : bool
-        If True, executes the exact lowered fused-group execution sequence in FP32 on CPU against
-        `model(sample_input)` and reports `cpu_semantic_parity`.
+        Request a separate CPU FP32 simulation of the selected groups, not a Triton run.
+        Capture is always checked on the original evaluation bindings.
     """
     from proofline.host.kernels import forge_ir
 
@@ -222,12 +222,10 @@ class KernelInvocation:
 
 
 def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelInvocation:
-    import torch
-    import torch.fx as fx
     import torch.nn as nn
-    from torch.fx.passes.shape_prop import ShapeProp
 
     from proofline._revision import revision as _revision
+    from proofline.compiler.fx_capture import capture_for_analysis
     from proofline.host.ir import workload_revision
 
     model, sample_input = live.model, live.sample_input
@@ -235,21 +233,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
     if not isinstance(model, nn.Module):
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
-    cpu_args = tuple(t.detach().cpu() for t in raw_args)
-
-    # Trace a deep copy on CPU without mutating original model weights or buffers
-    try:
-        model_copy = copy.deepcopy(model).cpu()
-    except Exception:
-        model_copy = model
-    try:
-        gm = fx.symbolic_trace(model_copy)
-    except Exception as exc:
-        raise ValueError(f"torch.fx.symbolic_trace failed on {type(model).__name__}: {exc}") from exc
-
-    with torch.no_grad():
-        ShapeProp(gm).propagate(*cpu_args)
-
+    gm = capture_for_analysis(model, raw_args)
     program: KernelProgram = KernelProgram.capture(gm)
     # The live dialect binds state by path. Value bytes and runtime object
     # identities do not participate in a structural workload revision.
@@ -259,18 +243,21 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
                     for name, mod in gm.named_modules() if name},
     })
     binding: str = _revision("binding", {
-        "inputs": [(tuple(t.shape), str(t.dtype), tuple(t.stride())) for t in cpu_args],
+        "inputs": [(tuple(t.shape), str(t.dtype), tuple(t.stride()), t.storage_offset(), str(t.device))
+                   for t in raw_args],
         "state": {key: (tuple(t.shape), str(t.dtype)) for key, t in
                   (*gm.named_parameters(), *gm.named_buffers())},
     })
     identity: dict[str, Any] = {
         "semantic_revision": semantic, "binding_revision": binding,
-        "workload_revision": workload_revision(semantic, binding, dtype=base_dtype, eval_mode=not model.training),
+        "workload_revision": workload_revision(semantic, binding, dtype=base_dtype, eval_mode=True),
+        "capture": gm.meta["proofline_capture"],
+        "deployment_authorized": False,
     }
     return KernelInvocation(
         program, base_dtype, identity, model,
-        verify=lambda groups: _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups),
-        samples=cpu_args[0] if len(cpu_args) == 1 else cpu_args,
+        verify=lambda groups: _verify_cpu_semantic_parity(model, gm, raw_args, groups),
+        samples=raw_args[0] if len(raw_args) == 1 else raw_args,
     )
 
 
@@ -299,16 +286,25 @@ def lower_program(
     ):
         from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
 
-        try:
-            plan = solve_mixed_precision_pareto(
-                precision_subject, samples, gpu=cap, max_rel_error=max_rel_error,
-                error_budgets=[max_rel_error], verify_end_to_end_cpu=samples is not None,
-                **(axes or {}),
-            )
-        except ValueError:
-            # Functional products need not correspond to calibratable module layers.
-            if samples is None:
-                raise
+        with ExitStack() as calibration:
+            if samples is not None:
+                from proofline.experiments.measurement.oracle import snapshot_call
+                from proofline.experiments.measurement.runtime import preserve_rng
+
+                # A calibration forward must not seed the parity experiment.
+                calibration.enter_context(preserve_rng())
+                precision_subject, samples = snapshot_call(precision_subject, samples)
+                precision_subject.eval()
+            try:
+                plan = solve_mixed_precision_pareto(
+                    precision_subject, samples, gpu=cap, max_rel_error=max_rel_error,
+                    error_budgets=[max_rel_error], verify_end_to_end_cpu=samples is not None,
+                    **(axes or {}),
+                )
+            except ValueError:
+                # Functional products need not correspond to calibratable module layers.
+                if samples is None:
+                    raise
     precision, summary = _extract_layer_precision_map(plan, max_rel_error)
     if plan:
         for layer in plan.get("layers", ()):

@@ -115,13 +115,27 @@ matching operations, assigning precision, finding fusion groups or choosing
 launches. A module attribute and an explicit weight tensor use the same dot
 geometry, but their launchers read the weight from different places.
 
+For a live inference entry, `capture` records two consecutive eager vs.
+unmodified FX calls in evaluation mode on private copies of the original
+bindings. This happens **before** partitioning, even with
+`verify_cpu=False` or `--no-verify-cpu`. An integer shape requests a seeded
+CPU FP32 example instead. A hidden input write, a missing tensor-to-host
+read, or an operand that cannot be isolated stops lowering. The shape and
+precision probes do not advance the caller's inputs, state or RNG streams.
+
 The live report identifies its FX graph by structure and records a separate
-binding revision for argument shapes, strides, dtypes and state signatures.
+binding revision for argument shapes, strides, offsets, devices, dtypes and
+state signatures.
 Weights are runtime values: changing their contents can change observed
 parity or calibration while retaining the same graph identity. The saved
 report carries the linked program's original revision. Compare the resulting
 kernels by their dispatch geometry and workload, not by equating revisions
 from two different source dialects.
+
+The optional `cpu_semantic_parity` check simulates the selected groups in
+PyTorch FP32. It does not run `run_fused_module` or check the emitted
+kernels at the target precision. Use the same evaluation-mode bindings
+when testing the generated entry. Neither sample authorizes deployment.
 
 ## Native launch application
 

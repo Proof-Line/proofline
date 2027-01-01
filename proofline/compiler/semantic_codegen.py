@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -732,11 +733,18 @@ def lower_semantic_to_triton(
     )
     from proofline.host.ir import physical
 
-    with physical(target, num_gpus=1) as device:
+    with physical(target, num_gpus=1) as device, ExitStack() as runtime:
         cap: ConstraintIR = device.constraints
         entry: KernelInvocation
         tape: Execution | None = None
         if isinstance(subject, LiveModule):
+            import torch
+
+            from proofline.experiments.measurement.runtime import preserve_rng
+
+            # Keep the detached path torch-free, including code-only exports.
+            runtime.enter_context(torch.inference_mode(False))
+            runtime.enter_context(preserve_rng())
             entry = bind_live(subject, cap, dtype)
         else:
             axes: Record = {
