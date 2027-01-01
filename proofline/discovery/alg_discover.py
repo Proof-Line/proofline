@@ -132,7 +132,11 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         lines.append(f"  After      : {a['floor_us']:.3f} us | {a['flops']/1e6:.2f} MFLOP | {a['bytes_moved']/1e6:.2f} MB | {a['kernels']} kernels")
         lines.append(f"  Gain       : {report['speedup_est_x']:.2f}x floor | {report['flop_reduction_x']:.2f}x FLOPs | {report['bytes_reduction_x']:.2f}x bytes")
         if p.get("checked"):
-            lines.append(f"  FP32 Parity: passed={p['passed']} | max_abs={p['max_abs_diff_fp32']} | max_rel={p['max_rel_diff_fp32']}")
+            absolute = p.get("max_abs_diff", p.get("max_abs_diff_fp32"))
+            relative = p.get("max_rel_diff", p.get("max_rel_diff_fp32"))
+            lines.append(f"  Sample     : passed={p['passed']} | max_abs={absolute} | max_rel={relative}")
+        if report.get("kept_original_reason"):
+            lines.append(f"  Kept eager : {report['kept_original_reason']}")
         return "\n".join(lines)
 
     return json.dumps(report, indent=2, ensure_ascii=False)

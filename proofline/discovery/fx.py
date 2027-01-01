@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 from typing import Any, Mapping
 
 from proofline._utils import strict_float as _strict_float
@@ -26,6 +25,50 @@ def _arguments(example: Any) -> tuple[Any, ...]:
     return args
 
 
+def _price(model: Any, args: tuple[Any, ...], dev: GPU, dtype: str) -> dict[str, Any]:
+    """Pricing may trace at a different precision. Never reuse that call for parity."""
+    from proofline.experiments.measurement.oracle import snapshot_call
+    from proofline.experiments.measurement.runtime import preserve_rng
+    from proofline.graph.meter import analyze
+    from proofline.graph.trace import require_complete_report
+
+    with preserve_rng():
+        private, inputs = snapshot_call(model, args)
+        example = inputs[0] if len(inputs) == 1 else inputs
+        cost = analyze(private.eval(), example, dev, quiet=True, dtype=dtype)
+    require_complete_report(cost)
+    return cost
+
+
+def _check_rewrite(
+    model: Any, candidate: Any, args: tuple[Any, ...], rtol: float, atol: float
+) -> dict[str, Any]:
+    import torch
+
+    from proofline.compiler.op_contract_probe import verify_model_equivalence
+    from proofline.experiments.measurement.oracle_effects import bindings
+
+    report = verify_model_equivalence(model, candidate, args, rtol=rtol, atol=atol)
+    result = {
+        "checked": True,
+        "passed": report.complete_sample,
+        "scope": "eager_to_rewritten_fx",
+        "checked_calls": report.checked_calls,
+        "verdict": "INCOMPLETE_SAMPLE" if report.passed and not report.complete_sample else report.verdict,
+        "first_failure": report.failures[0].to_dict() if report.failures else None,
+        "nonfinite_detected": report.nonfinite_detected,
+        "max_abs_diff": report.max_fwd_abs_diff,
+        "max_rel_diff": report.max_fwd_rel_diff,
+        "rtol": rtol,
+        "atol": atol,
+    }
+    # Compatibility keys for the original FP32 sample domain only.
+    if all(t.dtype == torch.float32 for t in (*args, *bindings(model).values())):
+        result["max_abs_diff_fp32"] = report.max_fwd_abs_diff
+        result["max_rel_diff_fp32"] = report.max_fwd_rel_diff
+    return result
+
+
 def discover_fx_rewrites(
     model: Any,
     example_input: Any,
@@ -36,9 +79,9 @@ def discover_fx_rewrites(
     rtol: float | None = None,
     atol: float | None = None,
 ) -> tuple[Any, dict[str, Any]]:
-    """Discover & lower high-leverage exact algebraic rewrites on a real `torch.nn.Module`.
+    """Discover algebraic rewrites on a private evaluation snapshot.
 
-    Applies semantics-preserving rewrites beyond `canonical.optimize_fx_module`:
+    The candidate passes extend `canonical.optimize_fx_module`:
       1. MLA / Bilinear Weight Absorption:
          `matmul(Linear_Q(X), Linear_K(C).transpose(-1, -2))` -> `Linear_abs(X) @ C.transpose(-1, -2)`
          when `Linear_K` has no bias and absorption reduces FLOPs/HBM (eval mode).
@@ -50,76 +93,48 @@ def discover_fx_rewrites(
          removing affine weights from the norm module (`elementwise_affine=False`).
       4. Chains into `canonical.optimize_fx_module` (BN fold, zero/one elim, CSE, 2D matmul chain,
          shared-input horizontal Linear fusion).
-      5. Runs real CPU FP32 numerical parity witness comparing original vs rewritten `GraphModule`.
+      5. Optionally compares the final graph to eager on the supplied bindings.
+         Unchecked plans are priced, but never replace the returned reference.
     """
     import torch
-    import torch.fx as fx
-    from torch.fx.passes.shape_prop import ShapeProp
 
     from proofline.compiler.canonical import optimize_fx_module
+    from proofline.compiler.fx_capture import _evaluation_copy, capture_for_analysis
     from proofline.discovery.fx_passes import RewriteSession
-    from proofline.graph.meter import analyze
-    from proofline.graph.trace import require_complete_report
+    from proofline.experiments.measurement.runtime import preserve_rng
 
-    with study_target(gpu) as target:
+    with (
+        study_target(gpu) as target,
+        torch.inference_mode(False),
+        torch.no_grad(),
+        preserve_rng(),
+    ):
         dev: GPU = target.gpu
         dk = _norm_dtype(dtype)
         verify_numeric = api_flag("verify_numeric", verify_numeric)
-        rtol = ALGEBRA["fx"]["rtol"] if rtol is None else rtol
-        atol = ALGEBRA["fx"]["atol"] if atol is None else atol
-        _strict_float(rtol, "rtol", min_val=0.0)
-        _strict_float(atol, "atol", min_val=0.0)
-
-        # Prepare example input(s) on CPU in FP32 for exact tracing & witness
-        if isinstance(example_input, (tuple, list)):
-            if len(example_input) == 0:
-                raise ValueError("example_input sequence must not be empty")
-            ex_args = tuple(t.detach().cpu().float() if torch.is_tensor(t) else t for t in example_input)
-        elif torch.is_tensor(example_input):
-            ex_args = (example_input.detach().cpu().float(),)
-        else:
-            raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
-
-        orig_model = copy.deepcopy(model).cpu().float().eval()
-        in_for_analyze = ex_args if len(ex_args) > 1 else ex_args[0]
-        before_cost = analyze(orig_model, in_for_analyze, dev, quiet=True, dtype=dk)
-
-        require_complete_report(before_cost)
-        gm = fx.symbolic_trace(copy.deepcopy(orig_model))
-        ShapeProp(gm).propagate(*ex_args)
         policy: Mapping[str, Any] = ALGEBRA["fx"]
-        session: RewriteSession = RewriteSession(gm, policy["absorption_ratio"])
-        session.apply(policy["passes"])
+        rtol = _strict_float(policy["rtol"] if rtol is None else rtol, "rtol", min_val=0.0)
+        atol = _strict_float(policy["atol"] if atol is None else atol, "atol", min_val=0.0)
+        args = _arguments(example_input)
+        gm = capture_for_analysis(model, args)
+        capture = gm.meta["proofline_capture"]
+        before_cost = _price(model, args, dev, dk)
 
-        # Pass D: Chain canonical FX optimizer (single-input models only; multi-input keeps our GraphModule)
-        canonical_stats: dict[str, Any] = {}
-        if len(ex_args) == 1 and policy["chain_canonical"]:
-            gm, canonical_stats = optimize_fx_module(gm, ex_args[0])
+        # Fresh Linear constructors consume RNG. Restore the starting stream
+        # before checking the transformed program, not just on return.
+        session = RewriteSession(gm, policy["absorption_ratio"])
+        with preserve_rng(), torch.device(args[0].device):
+            session.apply(policy["passes"])
+        gm.eval()
+        canonical_stats: dict[str, int] = {}
+        if len(args) == 1 and policy["chain_canonical"]:
+            gm, canonical_stats = optimize_fx_module(gm, args[0])
 
-        after_cost = analyze(gm, in_for_analyze, dev, quiet=True, dtype=dk)
-
-        require_complete_report(after_cost)
-
-        # Numerical parity witness on real CPU FP32 tensors
-        parity: dict[str, Any] = {"checked": False}
-        if verify_numeric:
-            with torch.no_grad():
-                y_ref = orig_model(*ex_args)
-                y_opt = gm(*ex_args)
-            if torch.is_tensor(y_ref) and torch.is_tensor(y_opt):
-                diff = (y_ref.float() - y_opt.float()).abs()
-                max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0
-                denom = y_ref.float().abs().clamp(min=1e-8)
-                max_rel = float((diff / denom).max().item()) if diff.numel() > 0 else 0.0
-                ok_close = bool(torch.allclose(y_ref.float(), y_opt.float(), rtol=rtol, atol=atol))
-                parity = {
-                    "checked": True,
-                    "passed": ok_close,
-                    "max_abs_diff_fp32": float(f"{max_abs:.4e}"),
-                    "max_rel_diff_fp32": float(f"{max_rel:.4e}"),
-                    "rtol": rtol,
-                    "atol": atol,
-                }
+        after_cost = _price(gm, args, dev, dk)
+        parity = (
+            _check_rewrite(model, gm, args, rtol, atol)
+            if verify_numeric else {"checked": False}
+        )
 
         b_fl = float(before_cost["W_GFLOP"]) * 1e9
         a_fl = float(after_cost["W_GFLOP"]) * 1e9
@@ -128,13 +143,10 @@ def discover_fx_rewrites(
         b_us = float(before_cost["T_stage_fwd_us"])
         a_us = float(after_cost["T_stage_fwd_us"])
 
-        # Safety gate: never promote a rewritten FX graph if symbolic tracing unpacked a C++ fast-path
-        # (e.g. TransformerEncoderLayer) and made the modeled latency floor strictly worse, or failed parity.
-        parity_ok = (not parity.get("checked")) or bool(parity.get("passed"))
-        regressed = (a_us > b_us * policy["promotion_ratio"]) or (not parity_ok)
-        returned_mod: Any = orig_model if regressed else gm
         kept_reason = None
-        if not parity_ok:
+        if not parity["checked"]:
+            kept_reason = "numerical_parity_not_checked"
+        elif not parity["passed"]:
             kept_reason = "numerical_parity_failed"
         elif a_us > b_us * policy["promotion_ratio"]:
             kept_reason = "fx_symbolic_trace_regressed_floor"
@@ -143,7 +155,9 @@ def discover_fx_rewrites(
             "kind": "fx_algebraic_discovery",
             "device": dev.name,
             "dtype": dk,
-            "promoted": not regressed,
+            "capture": capture,
+            "promoted": kept_reason is None,
+            "deployment_authorized": False,
             "kept_original_reason": kept_reason,
             "counts": {
                 "mla_weight_absorptions": session.n_mla,
@@ -174,7 +188,7 @@ def discover_fx_rewrites(
             "numerical_parity": parity,
         }
         report.update(target.identity())
-        return returned_mod, report
+        return (gm if kept_reason is None else _evaluation_copy(model)), report
 
 
 def detect_recurrence_semiring_in_module(

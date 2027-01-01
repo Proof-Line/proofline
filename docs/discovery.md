@@ -357,6 +357,21 @@ an omitted branch could hide a nonlinear update. The report's `capture`
 describes the sample devices and dtypes, while the target and `dtype` price
 a scan template. Neither the sample nor that estimate is a deployment check.
 
+`discover_fx_rewrites` also requires a checked initial capture, before
+projecting the model for cost analysis. It no longer converts the reference
+and inputs to CPU FP32. With `verify_numeric=True`, the final candidate must
+match the original evaluation model across two private calls, including
+nested outputs, aliases, input and buffer writes and the random stream.
+`max_abs_diff` and `max_rel_diff` cover the sample, not the modeled target
+precision. A missing, failed or incomplete check, or a regressed modeled
+floor, returns a private eager model. With `verify_numeric=False` (CLI
+`--no-verify`) the report still prices the proposed graph, but
+`promoted=False`. Promotion selects a research candidate, not a live
+deployment. The counts and `after` price describe the attempted rewrite
+even if it was not selected. A folded projection can return a view on
+some PyTorch builds; an exported pointwise result that originally owned
+its storage is materialized in the proposed graph and priced with that copy.
+
 Each reported tree includes an `algebraic_certificate` that can be
 rechecked with `verify_contraction_tree(equation, tree["steps"])`. For
 `ab,bc,bd->acd`, contracting the first two factors must retain `b`:

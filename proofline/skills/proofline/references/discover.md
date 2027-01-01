@@ -27,6 +27,12 @@ check parity at the requested precision before adopting an alternative.
 Inspect `egraph_stats.joint_search`: complete extraction covers the
 generated graph only. Check saturation and node limits separately.
 
+For live `fx` or `recurrence-fx`, check the initial eager-to-FX sample
+separately from the target estimate. A capture refusal can mean the FX
+proxy took another branch. Do not normalize the inputs to bypass it.
+For `fx`, inspect `promoted`, `kept_original_reason` and `numerical_parity`.
+Skipping verification prices the proposal but returns the eager snapshot.
+
 ## Check a probabilistic fallback
 
 Run `proofline discover protocol request.json --json` or use the
