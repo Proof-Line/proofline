@@ -150,6 +150,20 @@ def test_state_checks_cover_either_side_even_when_values_match(bench, side, effe
     assert torch.equal(rng, torch.get_rng_state())
 
 
+def test_read_only_includes_storage_resizability(bench):
+    pytest.importorskip("numpy")
+    x = torch.ones(4)
+
+    def exposes_storage(tensor):
+        tensor.numpy()  # No byte, address or version change; disables resize.
+        return -tensor
+
+    report = bench(torch.neg, exposes_storage, (x,))
+    assert not report["parity_passed"] and report["measured_us"] is None
+    assert report["failure"] == "Read-only inputs changed"
+    assert x.untyped_storage().resizable()
+
+
 def test_comparison_does_not_round_away_errors_or_reverse_the_tolerance(bench):
     for x, change in (
         (torch.tensor([2**60]), 1),

@@ -216,6 +216,8 @@ def _input_state(args):
             (
                 id(owner),
                 owner.untyped_storage(),
+                owner.untyped_storage().resizable(),
+                owner.is_pinned(),
                 owner.data_ptr(),
                 owner.shape,
                 owner.stride(),
