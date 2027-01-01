@@ -1,5 +1,6 @@
 #include "proofline/discovery.hpp"
 #include "product_frontier.hpp"
+#include "proofline/foundation/compensated_sum.hpp"
 #include "proofline/liveness.hpp"
 #include "proofline/roofline.hpp"
 
@@ -40,8 +41,48 @@ position(const std::vector<Operand>& live, std::size_t id) {
     return static_cast<std::size_t>(it - live.begin());
 }
 
+// At the launch floor many trees tie on time. Break ties on traffic
+// and then work, not on the grouping of the floating-point additions.
+auto
+latency_key(const Cost& cost) {
+    return std::tuple{cost.wall_us, cost.traffic, cost.work};
+}
+
+// Keep the low-order parts across subtree merges, including when the
+// public Cost of a child would round them away. Fold replay uses the
+// same accumulator for the emitted step order.
+struct Total {
+    foundation::CompensatedSum work, traffic, wall_us;
+
+    Total() = default;
+
+    explicit Total(Cost step) {
+        work.add(step.work);
+        traffic.add(step.traffic);
+        wall_us.add(step.wall_us);
+    }
+
+    Cost
+    value() const {
+        return {work.value(), traffic.value(), wall_us.value()};
+    }
+
+    auto
+    operator<=>(const Total& other) const {
+        return latency_key(value()) <=> latency_key(other.value());
+    }
+
+    friend Total
+    operator+(Total a, const Total& b) {
+        a.work.add(b.work);
+        a.traffic.add(b.traffic);
+        a.wall_us.add(b.wall_us);
+        return a;
+    }
+};
+
 struct State {
-    Cost cost;
+    Total total;
     Subset left{};
 };
 
@@ -50,33 +91,10 @@ struct Cell {
     std::array<State, 2> optima;
 };
 
-Cost
-operator+(Cost a, Cost b) {
-    return {a.work + b.work, a.traffic + b.traffic, a.wall_us + b.wall_us};
-}
-
-// A launch floor often makes many trees indistinguishable by time.
-// Keep traffic and work additive, just like the primary objective.
-struct Latency {
-    Cost cost;
-
-    auto
-    operator<=>(const Latency& other) const {
-        const Cost& b = other.cost;
-        return std::tie(cost.wall_us, cost.traffic, cost.work)
-               <=> std::tie(b.wall_us, b.traffic, b.work);
-    }
-
-    Latency
-    operator+(const Latency& other) const {
-        return {cost + other.cost};
-    }
-};
-
 bool
 improves(const Cost& trial, const Cost& incumbent, Objective objective) {
     if (objective == Objective::Latency)
-        return Latency{trial} < Latency{incumbent};
+        return latency_key(trial) < latency_key(incumbent);
     return trial.work < incumbent.work
            || (trial.work == incumbent.work && trial.wall_us < incumbent.wall_us);
 }
@@ -236,14 +254,11 @@ class Contractions {
         const Tensor& result = entry.tensor;
         if (state.left == 0) {
             const std::size_t id = std::countr_zero(set);
-            if (state.cost.work == 0) {
+            const Cost unary = state.total.value();
+            if (unary.work == 0) {
                 return id;
             }
-            record(
-                path,
-                {id, std::nullopt, result.order, state.cost, result.bytes},
-                inputs[id].axes
-            );
+            record(path, {id, std::nullopt, result.order, unary, result.bytes}, inputs[id].axes);
         } else {
             const Subset right = set ^ state.left;
             const std::size_t lhs = reconstruct(path, table, state.left, objective);
@@ -351,7 +366,7 @@ public:
                 const Tensor& original = inputs[std::countr_zero(set)];
                 if (original.axes != sub.axes || original.order.size() != sub.order.size()) {
                     const Cost unary = cost(elements(original.axes), original.bytes + sub.bytes);
-                    cell.optima.fill({unary, 0});
+                    cell.optima.fill({Total{unary}, 0});
                 } else {
                     sub = original;
                 }
@@ -361,11 +376,12 @@ public:
             splits(set, [&](Subset left, Subset right) {
                 const Cell& a = table[left];
                 const Cell& b = table[right];
-                const Cost local = pair(a.tensor, b.tensor, sub);
+                const Total local{pair(a.tensor, b.tensor, sub)};
                 for (std::size_t i = 0; i != cell.optima.size(); ++i) {
-                    const Cost total = a.optima[i].cost + b.optima[i].cost + local;
+                    const Total total = a.optima[i].total + b.optima[i].total + local;
                     State& best = cell.optima[i];
-                    if (best.left == 0 || improves(total, best.cost, static_cast<Objective>(i))) {
+                    if (best.left == 0
+                        || improves(total.value(), best.total.value(), static_cast<Objective>(i))) {
                         best = {total, left};
                     }
                 }
@@ -373,7 +389,7 @@ public:
         }
         std::array<Path, 2> paths;
         for (std::size_t i = 0; i < paths.size(); ++i) {
-            paths[i].total = table[all].optima[i].cost;
+            paths[i].total = table[all].optima[i].total.value();
             reconstruct(paths[i], table, all, i);
             measure_peak(paths[i]);
         }
@@ -390,7 +406,7 @@ public:
         const Subset all = referenced.size() - 1;
         std::vector<Tensor> factors(all + 1);
         std::vector<pf::Range> table(all + 1);
-        std::vector<pf::State<Latency>> arena(inputs.size()), choices;
+        std::vector<pf::State<Total>> arena(inputs.size()), choices;
         for (Subset set = 1; set <= all; ++set) {
             if (std::has_single_bit(set)) {
                 const std::size_t id = std::countr_zero(set);
@@ -403,9 +419,9 @@ public:
             choices.clear();
             splits(set, [&](Subset left, Subset right) {
                 const auto a = table[left], b = table[right];
-                const Latency time{pair(factors[left], factors[right], factors[set])};
+                const Total local{pair(factors[left], factors[right], factors[set])};
                 // Only logical factors are budgeted, not kernel workspace.
-                const auto price = std::pair{time, 0.};
+                const auto price = std::pair{local, 0.};
                 pf::join(choices, arena, a, b, bytes, price);
                 if (a.output && b.output)
                     pf::join(choices, arena, a, b, bytes, price, pf::Order::RightFirst);
@@ -440,6 +456,7 @@ public:
             return path;
         }
 
+        Total total;
         std::vector<Operand> active;
         for (const Tensor& tensor : inputs) {
             active.push_back({tensor, active.size()});
@@ -460,7 +477,7 @@ public:
                     throw std::invalid_argument("Invalid contraction output order");
                 result.order = requested;
             }
-            path.total = path.total + best;
+            total = total + Total{best};
             record(
                 path,
                 {a.id, b.id, result.order, best, last ? 0 : result.bytes},
@@ -475,6 +492,7 @@ public:
                 active[0] = {std::move(result), id};
             }
         }
+        path.total = total.value();
         if (active.front().tensor.order != target.order) {
             path.steps.push_back({active.front().id, std::nullopt, target.order, {}});
         }

@@ -12,6 +12,27 @@ require(bool ok, const char* message) {
 }
 
 void
+test_fractional_launch_floor() {
+    using namespace proofline::discovery;
+    const std::vector<std::string> operands{"ab", "bc", "cd", "de", "ef", "fg", "gh"};
+    const std::unordered_map<char, double>
+        dims{{'a', 33}, {'b', 6}, {'c', 4}, {'d', 18}, {'e', 47}, {'f', 56}, {'g', 28}, {'h', 59}};
+    // Every binary tree pays at least six dispatches. Adding the same
+    // delay with different parentheses must not break that tie by one ulp.
+    const Machine machine{4, 67e12, 3350e9, 1.234567e-6};
+    const auto paths = contract(operands, "ah", dims, machine, true);
+    const auto& best = paths[2];
+    require(best.total.traffic == 42892 && best.total.work == 70744, "spurious latency win");
+    const auto frontier = binary_frontier(operands, "ah", dims, machine);
+    require(frontier.size() == 1, "dominated tree at identical launch cost");
+    const auto& point = frontier.front();
+    require(point.peak_live_bytes == 1648, "wrong peak at fractional launch floor");
+    require(point.total.traffic == best.total.traffic, "frontier and DP disagree");
+    const double floor = (machine.step_seconds * 1e6) * 6;
+    require(best.total.wall_us == floor && point.total.wall_us == floor, "inconsistent time");
+}
+
+void
 test_binary_frontier(proofline::discovery::Machine eager) {
     using namespace proofline::discovery;
     // The same lowest-traffic split can fit a smaller budget by computing
@@ -91,6 +112,7 @@ main() {
     require(left.peak_live_bytes == 520 && left.peak_live_step == 2, "missing live sibling");
     require(right.peak_live_bytes == 480 && right.peak_live_step == 1, "late release");
     test_binary_frontier(eager);
+    test_fractional_launch_floor();
     const auto diagonal = contract({"ii", "ij", "jk"}, "k", dims, device, true);
     require(diagonal[1].steps.front().cost.work == 3, "missing diagonal cost");
     const auto hyper = contract({"i", "i", "i"}, "", dims, device, false);
