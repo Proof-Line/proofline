@@ -1,5 +1,6 @@
 class Result:
     finite_inputs: bool
+    finite_tolerance: bool
     close: bool
     max_absolute: float
     max_relative: float

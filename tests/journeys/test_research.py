@@ -486,6 +486,19 @@ def test_no_contraction_sensitivity_for_partial_geometry():
     assert not report["deployment_authorized"]
 
 
+def test_a_nonfinite_pointwise_budget_cannot_issue_a_timing(tmp_path):
+    run = pl.Engine("h100", "fp32").study(
+        _chain(tmp_path),
+        region=1,
+        semantics=pl.ObservationContract(rtol=torch.finfo(torch.float64).max),
+    ).research(via="einsum")
+    result = run.execute(run.ids[0], seed=27, warmup=0, iters=1)
+    check = result.evidence[-1]
+    assert check.kind == "counterexample"
+    assert "tolerance overflow" in check.details.to_dict()["last_comparison"]["reason"]
+    assert not any(item.kind == "measured_cpu" for item in result.evidence)
+
+
 def test_a_late_error_discards_the_whole_window(tmp_path: Path, monkeypatch) -> None:
     from proofline.host import models
 

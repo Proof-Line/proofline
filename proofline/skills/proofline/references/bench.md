@@ -23,7 +23,9 @@ need to load the same checkpoint. Use an idle target for accelerator runs.
 
 1. Read `gate_passed` even on exit 1. Check `parity_status` and
    `speedup_valid` before citing timings. On `PARITY_FAILED`, use
-   `proofline skill locate-error` with the same inputs.
+   `proofline skill locate-error` with the same inputs. A tensor tolerance
+   overflow is a failed gate even with finite inputs. An independent
+   diagnostic cannot turn that run into a passing one.
 2. Report `baseline_us.median_us`, `candidate_us.median_us` and
    `paired_comparison.speedup_median_x` (baseline / candidate) with
    `speedup_ci95_x` from the same object. Follow `verdict`: a passing gate

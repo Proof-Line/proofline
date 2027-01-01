@@ -136,6 +136,10 @@ def _compare_chunks(ctx: TreeComparison, rv: torch.Tensor, cv: torch.Tensor, t_p
         ctx.stats.fail(f"float relative difference overflow at {t_path}")
         return False
     ctx.stats.max_rel_diff = max(ctx.stats.max_rel_diff, scan.max_relative)
+    if not scan.finite_tolerance:
+        ctx.stats.norm_violation_inf = True
+        ctx.stats.fail(f"float tolerance overflow at {t_path}")
+        return False
     if math.isfinite(scan.max_normalized):
         ctx.stats.max_norm_violation = max(ctx.stats.max_norm_violation, scan.max_normalized)
     else:
@@ -215,6 +219,13 @@ def _complex_chunk(ctx: TreeComparison, rc: torch.Tensor, cc: torch.Tensor, t_pa
     else:
         ctx.stats.diff_overflow = True
         ctx.stats.fail(f"complex relative difference overflow at {t_path}")
+        return False
+    # Scaled coordinates use one quarter of both the difference and
+    # allowance. A finite scaled limit can still overflow at full scale.
+    limit = torch.finfo(torch.float64).max
+    if not torch.isfinite(tol_sc).all() or (use_sc_cmp & (tol_sc > limit / 4)).any():
+        ctx.stats.norm_violation_inf = True
+        ctx.stats.fail(f"complex tolerance overflow at {t_path}")
         return False
     nz_c = diff_sc > 0
     if bool(nz_c.any()):

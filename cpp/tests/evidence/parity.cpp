@@ -20,6 +20,12 @@ main() {
     assert(mismatch.max_relative == 1e12);
     const Result overflow = compare(std::array{-limit}, std::array{limit}, exact);
     assert(overflow.finite_inputs && !overflow.close && std::isinf(overflow.max_absolute));
+    for (const double observed : {0., 2.}) {
+        const Result unbounded = compare(std::array{2.}, std::array{observed}, {limit, 0, 1e-12});
+        assert(unbounded.finite_inputs && !unbounded.close && !unbounded.finite_tolerance);
+        assert(compare(std::array{2.}, std::array{observed}, {limit / 2, 0, 1e-12}).close);
+        assert(!compare(std::array{2.}, std::array{observed}, {limit / 2, limit, 1e-12}).close);
+    }
     const Result invalid = compare(std::array{-limit, nan}, std::array{limit, nan}, exact);
     assert(!invalid.finite_inputs && !invalid.close);
     try {

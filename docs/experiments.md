@@ -225,7 +225,11 @@ The cache and drain policies apply to accelerator measurements. The cache reques
 is bounded by the configured cap and free-memory share. Drain times are heuristics
 for asynchronous work, not per-kernel measurements. The tolerance catalog applies
 to benchmark parity and error localization. Per-call `atol` and `rtol` can override
-it separately. `extra_models` extends the list of model tokens accepted for
+it separately. Tensor parity requires a finite double-precision allowance
+`atol + rtol * abs(reference)` at every coordinate, including exact matches.
+An overflow fails the check; it is not an unlimited error budget. The error
+locator can separately refine a borderline comparison using rational arithmetic.
+`extra_models` extends the list of model tokens accepted for
 workload identity checks; variants such as PCIe and SXM still have to match.
 The [measurement policy](../proofline/experiments/policy.py)
 contains the decoders; [measurement defaults](../proofline/config/data/measurements.json)
