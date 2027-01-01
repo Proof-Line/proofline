@@ -27,7 +27,9 @@ freezes the result. Term IDs are local to each DAG. Use their operand
 links, symbols, shapes, attributes and algorithm tags rather than parsing
 a formatted expression.
 
-Both assessments report the selected launch mode and overhead. This
+One [DAG cost model](../cpp/src/transformation/equality_pricing.cpp)
+prices the original, local and joint assignments in dependency order.
+Both assessments report the selected launch mode and overhead. The
 model forms a roofline from **aggregate** work and traffic, splits it
 evenly into `kernels` bodies (subject to the minimum body time), and prices
 the uniform chain. It does not predict individual kernel durations.
