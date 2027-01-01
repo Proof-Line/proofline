@@ -2,22 +2,24 @@
 
 from __future__ import annotations
 
-import dis
 import operator
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch import fx, nn
-from torch.fx.passes.shape_prop import ShapeProp
 from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
 
 from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
+from proofline.compiler.fx_capture import (
+    _evaluation_copy,
+    _propagate_shapes,
+    _trace_snapshot,
+)
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
 from proofline.experiments.measurement.inputs import _validate_supported_input_graph
-from proofline.experiments.measurement.oracle import snapshot_call
 from proofline.experiments.measurement.runtime import preserve_rng
 from proofline.semantics import Effect, Region, capture_fx
 
@@ -537,189 +539,6 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
     gm.graph.lint()
     gm.recompile()
     return stats
-
-
-_SKIP_IDENTITY_SCAN_ROOTS: frozenset[str] = frozenset(
-    {
-        "torch",
-        "builtins",
-        "typing",
-        "collections",
-        "functools",
-        "itertools",
-        "math",
-        "operator",
-        "dataclasses",
-        "enum",
-        "abc",
-        "inspect",
-        "types",
-        "warnings",
-        "contextlib",
-        "copy",
-        "dis",
-        "sys",
-        "os",
-        "re",
-        "json",
-    }
-)
-
-
-def _is_skippable_module(mod_name: str | None) -> bool:
-    if not mod_name:
-        return False
-    return mod_name.split(".", 1)[0] in _SKIP_IDENTITY_SCAN_ROOTS
-
-
-def _reject_untraceable_identity_ops(model: nn.Module) -> None:
-    """Reject Python `is` / `is not` checks between non-None values before FX tracing.
-
-    `torch.fx.symbolic_trace` evaluates `x is y` eagerly on distinct `Proxy` objects
-    and folds it to a constant `False`, breaking runtime object-identity semantics.
-    Recursively walks nested code objects and reachable user-defined helper callables
-    (module globals, closure freevars, and helper methods on submodules).
-    """
-    visited_codes: set[Any] = set()
-    queue: list[tuple[Any, dict[str, Any], dict[str, Any], Any, str]] = []
-
-    def _enqueue_callable(obj: Any, owner_mod: Any, label: str) -> None:
-        if isinstance(obj, (staticmethod, classmethod)):
-            obj = obj.__func__
-        func = getattr(obj, "__func__", obj)
-        code = getattr(func, "__code__", None)
-        if code is None:
-            call_fn = getattr(type(obj), "__call__", None)
-            if call_fn is not None and not _is_skippable_module(getattr(type(obj), "__module__", None)):
-                func = call_fn
-                code = getattr(func, "__code__", None)
-                owner_mod = obj
-        if code is None or code in visited_codes:
-            return
-        if _is_skippable_module(getattr(func, "__module__", None)):
-            return
-        globs = getattr(func, "__globals__", None)
-        globs_dict = globs if isinstance(globs, dict) else {}
-        closure_map: dict[str, Any] = {}
-        closure = getattr(func, "__closure__", None)
-        if closure and code.co_freevars:
-            for name, cell in zip(code.co_freevars, closure):
-                try:
-                    closure_map[name] = cell.cell_contents
-                except ValueError:
-                    pass
-        queue.append((code, globs_dict, closure_map, owner_mod, label))
-
-    for mod in model.modules():
-        if type(mod).__module__.startswith("torch.nn.modules.") and "forward" not in vars(mod):
-            continue
-        fwd = getattr(mod, "forward", None)
-        if fwd is not None:
-            _enqueue_callable(fwd, mod, f"{type(mod).__name__}.forward")
-
-    while queue:
-        code, globs, closure_map, owner_mod, label = queue.pop()
-        if code in visited_codes:
-            continue
-        visited_codes.add(code)
-        insns = list(dis.get_instructions(code))
-        for idx, ins in enumerate(insns):
-            if ins.opname == "IS_OP":
-                prev1 = insns[idx - 1] if idx >= 1 else None
-                prev2 = insns[idx - 2] if idx >= 2 else None
-                is_none_rhs = (
-                    prev1 is not None and prev1.opname == "LOAD_CONST" and prev1.argval is None
-                )
-                is_none_lhs = (
-                    prev2 is not None
-                    and prev2.opname == "LOAD_CONST"
-                    and prev2.argval is None
-                    and prev1 is not None
-                    and prev1.opname in ("LOAD_FAST", "LOAD_DEREF", "LOAD_GLOBAL", "LOAD_CONST")
-                )
-                if not (is_none_rhs or is_none_lhs):
-                    raise fx.proxy.TraceError(
-                        f"Cannot symbolically trace object-identity comparison (`is` / `is not`) "
-                        f"in {label}; FX proxies fold `x is y` to constant False"
-                    )
-            elif ins.opname == "LOAD_GLOBAL" and isinstance(ins.argval, str):
-                target_obj = globs.get(ins.argval)
-                if callable(target_obj):
-                    _enqueue_callable(target_obj, None, f"{label}->{ins.argval}")
-            elif ins.opname == "LOAD_DEREF" and isinstance(ins.argval, str):
-                target_obj = closure_map.get(ins.argval)
-                if callable(target_obj):
-                    _enqueue_callable(target_obj, None, f"{label}->{ins.argval}")
-            elif ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(ins.argval, str):
-                if owner_mod is not None and hasattr(owner_mod, ins.argval):
-                    try:
-                        attr_obj = getattr(owner_mod, ins.argval)
-                    except Exception:
-                        attr_obj = None
-                    if callable(attr_obj) and not isinstance(attr_obj, nn.Module):
-                        _enqueue_callable(attr_obj, owner_mod, f"{label}.{ins.argval}")
-                prev1 = insns[idx - 1] if idx >= 1 else None
-                if prev1 is not None and prev1.opname == "LOAD_GLOBAL" and isinstance(prev1.argval, str):
-                    mod_obj = globs.get(prev1.argval)
-                    if mod_obj is not None and not _is_skippable_module(getattr(mod_obj, "__name__", None)):
-                        attr_obj = getattr(mod_obj, ins.argval, None)
-                        if callable(attr_obj):
-                            _enqueue_callable(attr_obj, None, f"{label}->{prev1.argval}.{ins.argval}")
-
-        for const in code.co_consts:
-            if hasattr(const, "co_code") and const not in visited_codes:
-                queue.append((const, globs, closure_map, owner_mod, f"{label}.<nested>"))
-
-
-def _evaluation_copy(model: nn.Module) -> nn.Module:
-    private, _ = snapshot_call(model, ())
-    return private.eval()
-
-
-def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
-    snapshot = _evaluation_copy(model)
-    _reject_untraceable_identity_ops(snapshot)
-    if next(snapshot.buffers(), None) is None:
-        return fx.symbolic_trace(snapshot)
-    # FX normally reads buffers as constants. Keep buffer operations in
-    # the graph: rand_like(buffer) and buffer writes belong to each call.
-    tracer: fx.Tracer = fx.Tracer()
-    tracer.proxy_buffer_attributes = True
-    try:
-        graph: fx.Graph = tracer.trace(snapshot)
-    except fx.proxy.TraceError:
-        # A Python branch on a constant buffer shape can still be handled
-        # by the legacy tracer. Restart with an untouched evaluation copy.
-        return fx.symbolic_trace(_evaluation_copy(model))
-    return fx.GraphModule(snapshot, graph)
-
-
-def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
-    # A shape probe must NEVER mutate any parameter or buffer of `gm`
-    # (for example, nn.Embedding(max_norm=...) renormalizes weight in place).
-    # Always run ShapeProp on a completely isolated deep copy and assert
-    # zero in-place state version drift on the live module.
-    state_before: dict[str, int] = {
-        f"param:{name}": param._version for name, param in gm.named_parameters()
-    }
-    state_before.update(
-        {f"buffer:{name}": buf._version for name, buf in gm.named_buffers()}
-    )
-    probe, examples = snapshot_call(gm, inputs)
-    ShapeProp(probe).propagate(*examples)
-    for name, param in gm.named_parameters():
-        if param._version != state_before[f"param:{name}"]:
-            raise RuntimeError(
-                f"Proofline shape probe violated zero-mutation invariant on parameter '{name}'"
-            )
-    for name, buf in gm.named_buffers():
-        if buf._version != state_before[f"buffer:{name}"]:
-            raise RuntimeError(
-                f"Proofline shape probe violated zero-mutation invariant on buffer '{name}'"
-            )
-    for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
-        if "tensor_meta" in observed.meta:
-            node.meta["tensor_meta"] = observed.meta["tensor_meta"]
 
 
 def _input_contiguity_flags(supplied: tuple[Any, ...], placeholder_count: int) -> list[bool] | None:
