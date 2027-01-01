@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -116,8 +117,8 @@ def _interpreted_checks():
     for routes in mixed["details"]["routes"]:
         assert set(routes.values()) == {"triton", "reference"}
 
-    def rounding(value, atol=0.0):
-        sample = torch.full((8,), value, dtype=torch.float16)
+    def rounding(value, atol=0.0, dtype=torch.float16):
+        sample = torch.full((8,), value, dtype=dtype)
         return pl.lower_fx_module_to_triton(
             RoundTrip(),
             sample,
@@ -126,8 +127,31 @@ def _interpreted_checks():
             check_entry=pl.ObservationContract(atol=atol),
         )
 
-    # The eager FP16 addition rounds before subtraction; the FP32
-    # simulation and fused Triton code retain the intermediate low bit.
+    original = _execution(rounding(2048))
+    assert original["kind"] == "sample" and original["details"]["max_abs_diff"] == 0
+    for dtype, value in [
+        (torch.float16, 2050),
+        (torch.bfloat16, 256),
+        (torch.float32, 2048),
+    ]:
+        issued = rounding(value, dtype=dtype)
+        check = _execution(issued)
+        assert check["kind"] == "sample", check
+        assert check["details"]["max_abs_diff"] == 0
+        assert issued["kernels"][0]["fx_nodes"] == ["add", "sub"]
+
+    _check_fused_boundaries()
+
+    # Reproduce the old emitter, which let FP32 registers carry the low bit
+    # across addition and subtraction. Run the resulting kernel, not a mock.
+    with patch(
+        "proofline.compiler.lowering.pointwise.round_intermediate",
+        side_effect=lambda expr, *args: expr,
+    ):
+        _check_missing_rounding(rounding, original)
+
+
+def _check_missing_rounding(rounding, original):
     rejected = rounding(2048)
     assert rejected["cpu_semantic_parity"]["verified"]
     from proofline.compiler.fx_triton_codegen import format_fx_codegen_report
@@ -135,7 +159,9 @@ def _interpreted_checks():
     assert "Generated entry: counterexample" in format_fx_codegen_report(rejected)
     failure = _execution(rejected)
     assert failure["kind"] == "counterexample"
+    assert failure["subject_revision"] != original["subject_revision"]
     detail = failure["details"]
+    assert detail["sample_revision"] == original["details"]["sample_revision"]
     assert detail["verdict"] == "VALUE_DRIFT" and detail["max_abs_diff"] == 1
     assert detail["first_failure"]["call_index"] == 0
     assert detail["all_kernels_exercised"] and not detail["verified"]
@@ -151,6 +177,59 @@ def _interpreted_checks():
     assert relaxed["details"]["sample_revision"] == detail["sample_revision"]
     assert len({item["context_revision"] for item in (matched, relaxed, failure)}) == 3
     assert _execution(rounding(2048)) == failure
+
+
+def _check_fused_boundaries():
+    class Fork(nn.Module):
+        def forward(self, x):
+            a = x + 1
+            return a, a - x
+
+    class Product(nn.Module):
+        def forward(self, x, w, y):
+            return (x @ w) - y
+
+    class Chain(nn.Module):
+        def forward(self, x, w, y):
+            return ((x @ w) + 1) - y
+
+    class SavedResidual(nn.Module):
+        def forward(self, x, delta):
+            r = x + delta
+            return r, torch.softmax(r, dim=-1)
+
+    class PostRow(nn.Module):
+        def forward(self, x, y):
+            return (torch.softmax(x, dim=-1) + y) - y
+
+    class Row(nn.Module):
+        def forward(self, x):
+            return torch.softmax(x, dim=-1) - 0.333251953125  # half(1/3)
+
+    x = torch.full((2, 16), 2048, dtype=torch.float16)
+    delta = torch.zeros_like(x)
+    delta[:, 0] = 1
+    w = torch.zeros((16, 16), dtype=x.dtype)
+    w[0] = 1
+    # The exact dot is halfway between adjacent FP16 values 2048 and 2050.
+    a, b = x.clone(), w.clone()
+    a[:, 1] = b[1] = 1
+    for model, args, pattern in (
+        (Fork(), x + 2, "fused_pointwise_dag"),
+        (Product(), (a, b, x), "fused_gemm_epilogue"),
+        (Chain(), (x, w, x), "fused_gemm_epilogue"),
+        (SavedResidual(), (x, delta), "fused_rowwise_reduction"),
+        (PostRow(), (x, x), "fused_rowwise_reduction"),
+        (Row(), x[:, :3].clone(), "fused_rowwise_reduction"),
+    ):
+        result = pl.lower_fx_module_to_triton(
+            model, args, "h100", dtype="fp16", check_entry=pl.ObservationContract()
+        )
+        (group,) = result["kernels"]
+        assert group["pattern"] == pattern
+        evidence = _execution(result)
+        assert evidence["kind"] == "sample", evidence
+        assert evidence["details"]["max_abs_diff"] == 0
 
 
 def test_interpreter_checks_fused_execution_and_does_not_reuse_a_projection(tmp_path):

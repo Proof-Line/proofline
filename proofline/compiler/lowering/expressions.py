@@ -41,23 +41,37 @@ def _emit_cuda_graph_runner(class_name: str = "FusedModuleGraphRunner") -> str:
     )
 
 
+def round_intermediate(expr: str, pointer: str, compute: str = "tl.float32") -> str:
+    """Keep a removed tensor store's rounding, without materializing the tensor.
+
+    Launch guards require a single logical tensor dtype for these edges.
+    The runtime pointer, not the requested scheduling precision, determines it.
+    """
+    return f"({expr}).to({pointer}.dtype.element_ty).to({compute})"
+
+
 def emit_epilogue(
     steps: Sequence[Mapping[str, Any]],
     arguments: Mapping[Any, tuple[str, str]],
     *,
     value: str,
+    pointer: str,
+    compute: str,
     load: Callable[[str, str], str],
     fast_math_sfu: bool,
     indent: str,
 ) -> list[str]:
     """Chain pointwise steps in registers, loading each side input at first use.
 
-    Only the load expression depends on whether this is a row or a matrix tile.
     In particular a scalar on the left is not interchangeable with one on the right.
     """
     lines: list[str] = []
     loaded: set[str] = set()
     for step in steps:
+        # The first step consumes the product or row result; each subsequent
+        # step sees the preceding pointwise result at tensor precision.
+        rounded = round_intermediate(value, pointer, compute)
+        lines.append(f"{indent}{value} = {rounded}")
         desc = step["desc"]
         side = step["cur_side"]
         lhs, rhs = value, None

@@ -208,8 +208,8 @@ def _emit_gemm_epilogue_kernel(
         return f"tl.load({name}_ptr).to(EP_TYPE)"
 
     ep_body.extend(emit_epilogue(
-        ep_steps, ext_node_to_param, value="acc", load=load_side,
-        fast_math_sfu=fast_sfu, indent="    ",
+        ep_steps, ext_node_to_param, value="acc", pointer="a_ptr", compute="EP_TYPE",
+        load=load_side, fast_math_sfu=fast_sfu, indent="    ",
     ))
 
     # Store block (standard vs fused blockwise 1x128 FP8 scale+clamp+cast)

@@ -6,7 +6,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.forge.common import _register_option
-from proofline.compiler.lowering.expressions import emit_epilogue
+from proofline.compiler.lowering.expressions import emit_epilogue, round_intermediate
 from proofline.compiler.lowering.launcher import (
     TensorPort,
     emit_launcher,
@@ -78,9 +78,23 @@ def _emit_rowwise_reduction_kernel(
 
     def _emit_post_epilogue(indent: str) -> list[str]:
         return emit_epilogue(
-            ep_steps, ext_node_to_param, value="y", load=load_side,
-            fast_math_sfu=fast_sfu, indent=indent,
+            ep_steps, ext_node_to_param, value="y", pointer="x_ptr", compute="tl.float32",
+            load=load_side, fast_math_sfu=fast_sfu, indent=indent,
         )
+
+    def row_input(indent: str, *, save: bool) -> list[str]:
+        """Both tiled passes must consume the same rounded residual as a saved exit."""
+        lines = [
+            "x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)"
+        ]
+        if has_res:
+            lines.append("r = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
+            lines.append("x = " + round_intermediate("x + r", "x_ptr"))
+            if save and save_res:
+                lines.append("tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+        if red_kind == "softmax":
+            lines.append("x = tl.where(mask, x, float('-inf'))")
+        return [indent + line for line in lines]
 
     # Single-pass (N <= BLOCK_N) + Two-pass tiled (N > BLOCK_N) body
     body: list[str] = [
@@ -92,15 +106,7 @@ def _emit_rowwise_reduction_kernel(
     ]
 
     if red_kind == "softmax":
-        if has_res:
-            body.append("        x_raw = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("        r_raw = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("        u = x_raw + r_raw")
-            if save_res:
-                body.append("        tl.store(res_out_ptr + row * stride_res_out + cols, u.to(res_out_ptr.dtype.element_ty), mask=mask)")
-            body.append("        x = tl.where(mask, u, float('-inf'))")
-        else:
-            body.append("        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)")
+        body.extend(row_input("        ", save=True))
         body.append("        m_i = tl.max(x, axis=0)")
         body.append(f"        e_i = tl.where(mask, {_exp_expr('x - m_i')}, 0.0)")
         body.append("        y = e_i / tl.maximum(tl.sum(e_i, axis=0), 1e-12)")
@@ -112,13 +118,7 @@ def _emit_rowwise_reduction_kernel(
         body.append("        for col0 in range(0, N, BLOCK_N):")
         body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
         body.append("            mask = cols < N")
-        if has_res:
-            body.append("            u = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            if save_res:
-                body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, u.to(res_out_ptr.dtype.element_ty), mask=mask)")
-            body.append("            x = tl.where(mask, u, float('-inf'))")
-        else:
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)")
+        body.extend(row_input("            ", save=True))
         body.append("            m_new = tl.maximum(m_i, tl.max(x, axis=0))")
         body.append("            valid_m = m_new > float('-inf')")
         body.append("            safe_m_new = tl.where(valid_m, m_new, 0.0)")
@@ -129,22 +129,13 @@ def _emit_rowwise_reduction_kernel(
         body.append("        for col0 in range(0, N, BLOCK_N):")
         body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
         body.append("            mask = cols < N")
-        if has_res:
-            body.append("            u = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("            x = tl.where(mask, u, float('-inf'))")
-        else:
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)")
+        body.extend(row_input("            ", save=False))
         body.append(f"            y = tl.where(mask, {_exp_expr('x - m_i')} * inv_l, 0.0)")
         body.extend(_emit_post_epilogue("            "))
         body.append("            tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)")
     else:
         # RMSNorm or LayerNorm
-        body.append("        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-        if has_res:
-            body.append("        r = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("        x = x + r")
-            if save_res:
-                body.append("        tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+        body.extend(row_input("        ", save=True))
         if red_kind == "rmsnorm":
             body.append("        ms = tl.sum(x * x, axis=0) / N")
             body.append(f"        rstd = {_rsqrt_expr('ms + eps')}")
@@ -171,11 +162,7 @@ def _emit_rowwise_reduction_kernel(
             body.append("        for col0 in range(0, N, BLOCK_N):")
             body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
             body.append("            mask = cols < N")
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-            if has_res:
-                body.append("            x = x + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-                if save_res:
-                    body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+            body.extend(row_input("            ", save=True))
             body.append("            ss += tl.sum(x * x, axis=0)")
             body.append(f"        rstd = {_rsqrt_expr('ss / N + eps')}")
         else:
@@ -184,11 +171,7 @@ def _emit_rowwise_reduction_kernel(
             body.append("        for col0 in range(0, N, BLOCK_N):")
             body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
             body.append("            mask = cols < N")
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-            if has_res:
-                body.append("            x = x + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-                if save_res:
-                    body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+            body.extend(row_input("            ", save=True))
             body.append("            s1 += tl.sum(x, axis=0)")
             body.append("            s2 += tl.sum(x * x, axis=0)")
             body.append("        mean = s1 / N")
@@ -198,9 +181,7 @@ def _emit_rowwise_reduction_kernel(
         body.append("        for col0 in range(0, N, BLOCK_N):")
         body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
         body.append("            mask = cols < N")
-        body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-        if has_res:
-            body.append("            x = x + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
+        body.extend(row_input("            ", save=False))
         body.append("            y = x * rstd" if red_kind == "rmsnorm" else "            y = (x - mean) * rstd")
         if has_w:
             body.append("            y = y * tl.load(w_ptr + cols, mask=mask, other=1.0).to(tl.float32)")

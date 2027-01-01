@@ -184,7 +184,7 @@ deployment.
 
 For a **trusted local** model, supply an explicit `ObservationContract`
 to opt into running the freshly generated Python entry. This requires
-Triton. To reproduce the following counterexample without a GPU, start
+Triton. To run the following rounding check without a GPU, start
 Python with `TRITON_INTERPRET=1` **before** importing Triton.
 
 ```python
@@ -204,10 +204,19 @@ print(record["kind"], record["details"]["routes"])
 ```
 
 Eager FP16 rounds the first addition back to 2048 and returns zero.
-In the CPU FP32 simulation both programs return one. Running the generated
-kernel in the Triton CPU interpreter gives one against the **original**
-zero: `counterexample`, maximum error 1. With FP16 inputs of one the same
-implementation passes this two-call sample. Neither run measures an H100.
+The fused kernel rounds that intermediate in registers and also returns
+zero. In the CPU FP32 simulation both programs return **one**. Removing
+the register cast still passes the simulation, but the entry check detects
+a `counterexample` with maximum error 1. The test in
+`tests/compiler/test_generated_execution.py` executes both versions.
+
+The pointwise DAG, dot and row epilogues, and saved or recomputed row
+residuals use the actual tensor element type at these boundaries. This
+does not prove identical accumulation, transcendental functions or
+arithmetic inside a recognized compound operation. Nor are backends
+interchangeable: for example, Triton 3.8's CPU interpreter can truncate
+BF16 casts and treat BF16 dot operands as unsigned integers. Inspect each
+actual execution separately; none of these CPU runs measures an H100.
 
 `check_entry` is independent of `verify_cpu` and defaults to no execution.
 The SDK accepts no report, file or replacement function for this check.

@@ -6,7 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from proofline.compiler.forge.common import _register_option
-from proofline.compiler.lowering.expressions import _triton_pointwise_expr
+from proofline.compiler.lowering.expressions import _triton_pointwise_expr, round_intermediate
 from proofline.compiler.lowering.types import _safe_ident
 from proofline.compiler.lowering.launcher import TensorPort, emit_launcher, guard_source
 from proofline.hardware.constraints import ConstraintIR
@@ -56,6 +56,7 @@ def _emit_pointwise_dag_kernel(
             return in_var_map[arg]
         return repr(float(arg))
 
+    consumed = {parent for node in ordered for parent in node.all_input_nodes}
     compute_lines: list[str] = []
     for n in ordered:
         desc = pw_descs[n]
@@ -64,6 +65,8 @@ def _emit_pointwise_dag_kernel(
             expr = _triton_pointwise_expr(desc, _ref(desc["lhs"]), _ref(desc["rhs"]), fast_math_sfu=fast_sfu)
         else:
             expr = _triton_pointwise_expr(desc, _ref(desc["x"]), fast_math_sfu=fast_sfu)
+        if n in consumed:
+            expr = round_intermediate(expr, "out0_ptr")
         compute_lines.append(f"    {vout} = {expr}  # {desc['op']}")
         in_var_map[n] = vout
 
