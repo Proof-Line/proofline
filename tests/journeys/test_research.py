@@ -435,14 +435,14 @@ def test_no_contraction_sensitivity_for_partial_geometry():
 
 
 def test_a_late_error_discards_the_whole_window(tmp_path: Path, monkeypatch) -> None:
-    from proofline.host import research
+    from proofline.host import models
 
     study = pl.Engine("cpu_avx512").study(
         _chain(tmp_path), region=1, semantics=pl.ObservationContract(atol=1e-4)
     )
     run = study.research(via="einsum")
     key = run.ids[0]
-    original = research.load_source_file
+    original = models.load_source_file
 
     def instrument(path):
         module = original(path)
@@ -463,7 +463,7 @@ def test_a_late_error_discards_the_whole_window(tmp_path: Path, monkeypatch) -> 
         setattr(module, name, faulty)
         return module
 
-    monkeypatch.setattr(research, "load_source_file", instrument)
+    monkeypatch.setattr(models, "load_source_file", instrument)
     state = torch.get_rng_state()
     result = run.execute(key, seed=4, warmup=1, iters=3)
     assert torch.equal(state, torch.get_rng_state())

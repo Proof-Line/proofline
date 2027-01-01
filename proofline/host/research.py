@@ -2,20 +2,16 @@
 
 from __future__ import annotations
 
-from contextlib import contextmanager
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
 
 from proofline._utils import strict_bool, strict_int
 from proofline.compiler.forge.einsum import MATRIX_ENTRY
 from proofline.host.experiment_plan import cpu_entry, plan_experiments
-from proofline.host.models import load_source_file
+from proofline.host.models import generated_module
 from proofline.optimization.experiments import LOCAL, Allowance, TrialQuote
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping, Sequence
-    from types import ModuleType
+    from collections.abc import Mapping, Sequence
 
     from proofline.host.study import OptimizationStudy, ProposalSource
     from proofline.host.workload import WorkloadAxes
@@ -225,7 +221,7 @@ class OptimizationResearch:
             raise ValueError("Local execution requires a generated Torch contraction")
         trial = CpuTrial(seed, warmup, iters)
         self._start_local()
-        with _generated_module(candidate) as module:
+        with generated_module(candidate.source, candidate.entry_point) as module:
             updated = run_tree(module, candidate, trial, profile=self._active_profile)
         self._offers[candidate_id] = updated
         return updated
@@ -239,21 +235,7 @@ class OptimizationResearch:
             raise ValueError(
                 "Offline inspection currently requires a Triton contraction"
             )
-        with _generated_module(candidate) as module:
+        with generated_module(candidate.source, candidate.entry_point) as module:
             updated = inspect_matrix(module, candidate, self._machine)
         self._offers[candidate_id] = updated
         return updated
-
-
-@contextmanager
-def _generated_module(candidate: OptimizationCandidate) -> Iterator[ModuleType]:
-    """Keep the trusted source file alive for JIT inspection; discard it afterwards."""
-    if not candidate.source or not candidate.entry_point:
-        raise ValueError("The candidate needs a generated implementation")
-    with TemporaryDirectory(prefix="proofline-study-") as directory:
-        path = Path(directory) / "implementation.py"
-        path.write_text(candidate.source, encoding="utf-8", newline="\n")
-        module = load_source_file(str(path))
-        if not callable(getattr(module, candidate.entry_point, None)):
-            raise ValueError("Missing generated entry point")
-        yield module
