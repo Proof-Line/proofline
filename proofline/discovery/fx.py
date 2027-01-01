@@ -15,6 +15,17 @@ from proofline.discovery.target import Target, study_target
 from proofline.hardware.devices import GPU
 
 
+def _arguments(example: Any) -> tuple[Any, ...]:
+    import torch
+
+    args = tuple(example) if isinstance(example, (tuple, list)) else (example,)
+    if not args:
+        raise ValueError("example_input sequence must not be empty")
+    if not all(torch.is_tensor(t) for t in args):
+        raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
+    return args
+
+
 def discover_fx_rewrites(
     model: Any,
     example_input: Any,
@@ -174,34 +185,25 @@ def detect_recurrence_semiring_in_module(
     dtype: str | None = None,
     emit_scaffold: bool | None = None,
 ) -> dict[str, Any]:
-    """Trace an unrolled PyTorch recurrent `nn.Module` via FX and automatically classify semiring associativity.
+    """Inspect a sampled evaluation graph for possible affine scan structure.
 
-    Inspects the longest sequential data-dependency spine in the traced FX graph:
-      - Strictly affine/linear state updates (`add`, `sub`, `mul`, `matmul`, `bmm`, `linear`, views)
-        -> certifies `associative=True` and derives Blelloch O(log T) + Chunkwise SSD Dual speedup.
-      - Any nonlinear op on the state spine (`tanh`, `sigmoid`, `relu`, `silu`, `gelu`, `softmax`,
-        `layer_norm`, `rms_norm`, `clamp`, `exp`, `div`) -> certifies `associative=False`, pinpoints
-        the exact blocking FX node(s), and routes honestly to `persistent_megakernel`.
+    The requested dtype prices a scan template, not the observed Python program.
+    No template or classification is issued for a failed capture.
     """
-    import torch
     import torch.fx as fx
     import torch.nn as nn
-    from torch.fx.passes.shape_prop import ShapeProp
+
+    from proofline.compiler.fx_capture import capture_for_analysis
 
     with study_target(gpu) as target:
         dev: GPU = target.gpu
         dk = _norm_dtype(dtype)
-        if isinstance(example_input, (tuple, list)):
-            if not example_input:
-                raise ValueError("example_input sequence must not be empty")
-            ex_args = tuple(t.detach().cpu().float() if torch.is_tensor(t) else t for t in example_input)
-        elif torch.is_tensor(example_input):
-            ex_args = (example_input.detach().cpu().float(),)
-        else:
-            raise ValueError("example_input must be a torch.Tensor or tuple/list of tensors")
-
-        gm = fx.symbolic_trace(copy.deepcopy(model).cpu().float().eval())
-        ShapeProp(gm).propagate(*ex_args)
+        gm = capture_for_analysis(model, _arguments(example_input))
+        scope = {
+            "kind": "fx_recurrence_semiring_detection",
+            "capture": gm.meta["proofline_capture"],
+            "deployment_authorized": False,
+        }
         modules = dict(gm.named_modules())
 
         _NONLINEAR_NAMES: frozenset[str] = frozenset(ALGEBRA["fx"]["nonlinear_names"])
@@ -289,7 +291,7 @@ def detect_recurrence_semiring_in_module(
             )
             return {
                 **sem_rep,
-                "kind": "fx_recurrence_semiring_detection",
+                **scope,
                 "is_multi_step_recurrence": is_recurrent,
                 "spine_length": len(spine),
                 "affine_ops_on_spine": affine_ops,
@@ -299,7 +301,7 @@ def detect_recurrence_semiring_in_module(
 
         if not is_recurrent:
             return {
-                "kind": "fx_recurrence_semiring_detection",
+                **scope,
                 **target.identity(),
                 "device": dev.name,
                 "dtype": dk,
@@ -325,7 +327,7 @@ def detect_recurrence_semiring_in_module(
         )
         return {
             **sem_rep,
-            "kind": "fx_recurrence_semiring_detection",
+            **scope,
             "is_multi_step_recurrence": True,
             "spine_length": len(spine),
             "affine_ops_on_spine": affine_ops,

@@ -350,7 +350,12 @@ follows value edges and preserves shared producers. A view or unsupported
 producer becomes an input boundary rather than a guessed algebraic rewrite.
 `site_ids` and `boundary_site_ids` refer to the original linked graph.
 Live FX discovery and recurrence tracing keep their model factories;
-all discovery actions accept a saved physical target.
+all discovery actions accept a saved physical target. Before classifying an
+unrolled recurrence, `recurrence-fx` checks the unedited graph against eager
+evaluation on the original sample. A failed capture stops classification:
+an omitted branch could hide a nonlinear update. The report's `capture`
+describes the sample devices and dtypes, while the target and `dtype` price
+a scan template. Neither the sample nor that estimate is a deployment check.
 
 Each reported tree includes an `algebraic_certificate` that can be
 rechecked with `verify_contraction_tree(equation, tree["steps"])`. For

@@ -256,6 +256,8 @@ def check_capture(model: nn.Module, inputs: tuple[Any, ...]) -> Capture:
         "host_events_per_call": [len(events) for events in eager],
         "checked_calls": count,
         "mode": "eval_no_grad",
+        "input_dtypes": [str(x.dtype) if torch.is_tensor(x) else None for x in inputs],
+        "input_devices": [str(x.device) if torch.is_tensor(x) else None for x in inputs],
         "rtol": 0,
         "atol": 0,
         "deployment_authorized": False,
@@ -263,8 +265,17 @@ def check_capture(model: nn.Module, inputs: tuple[Any, ...]) -> Capture:
     return Capture("sampled", count, "matched", gm)
 
 
+def capture_for_analysis(model: nn.Module, inputs: tuple[Any, ...]) -> fx.GraphModule:
+    """Require an executable graph before deriving any live analysis facts."""
+    gm = check_capture(model, inputs).require_graph()
+    _propagate_shapes(gm, inputs)
+    return gm
+
+
+@torch.inference_mode(False)
+@torch.no_grad()
 @preserve_rng()
-def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
+def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:
     # A shape probe must NEVER mutate any parameter or buffer of `gm`
     # (for example, nn.Embedding(max_norm=...) renormalizes weight in place).
     # Always run ShapeProp on a completely isolated deep copy and assert
