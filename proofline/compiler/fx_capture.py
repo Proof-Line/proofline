@@ -11,6 +11,7 @@ from torch import fx, nn
 from torch.fx.passes.shape_prop import ShapeProp
 
 from proofline._revision import revision
+from proofline.compiler.fx_observations import host_observations
 from proofline.experiments.measurement.code_inspection import _class_has_unisolated_state
 from proofline.experiments.measurement.copy_policy import (
     _HOOK_DICT_ATTRS,
@@ -242,10 +243,17 @@ def check_capture(model: nn.Module, inputs: tuple[Any, ...]) -> Capture:
     if count != report.num_calls or report.nonfinite_detected:
         return Capture("unknown", count, "incomplete or non-finite sample")
 
+    eager = host_observations(model, inputs, count)
+    if eager is None:
+        return Capture("unknown", count, "Python state changed outside registered bindings")
+    if eager != host_observations(gm, inputs, count):
+        return Capture("unknown", count, "different tensor-to-host observations")
+
     gm.meta["proofline_capture"] = {
         "scope": "eager_to_fx",
         "kind": "sampled",
         "initial_code_revision": revision("fx-forward", gm.code),
+        "host_events_per_call": [len(events) for events in eager],
         "checked_calls": count,
         "mode": "eval_no_grad",
         "rtol": 0,

@@ -158,3 +158,73 @@ def test_tolerance_cannot_excuse_drift_before_rewriting():
     opt, stats = optimize_fx_module(Tiny(), x, verify=True)
     assert torch.equal(opt(x), Tiny()(x))
     assert stats["capture_refuted"] == 1
+
+
+class _LateRead(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("step", torch.zeros(1))
+
+    def forward(self, x):
+        late = torch.is_tensor(x) and self.step.item() >= 8
+        self.step.add_(1)
+        return x + (1 if late else 2)
+
+
+class _Payload(nn.Module):
+    def forward(self, x):
+        if torch.is_tensor(x) and x[0].item() > 0:
+            return x + 1
+        return x + 2
+
+
+class _PythonState(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.state = {"step": 0}
+
+    def forward(self, x):
+        self.state["step"] += 1
+        return x + (1 if self.state["step"] > 5 else 2)
+
+
+@pytest.mark.parametrize("verify", [False, True])
+@pytest.mark.parametrize("model_type", [_LateRead, _Payload, _PythonState])
+def test_an_unrepresented_host_transition_cannot_be_validated_by_more_samples(
+    model_type, verify
+):
+    x = torch.zeros(2)
+    model = model_type()
+    opt, stats = optimize_fx_module(model, x, verify=verify)
+    assert stats["capture_unknown"] == 1 and stats["verification_passed"] == 0
+    assert stats["capture_checked_calls"] == 2
+    assert not isinstance(opt, torch.fx.GraphModule)
+    independent = model_type()
+    for i in range(12):
+        arg = torch.full_like(x, i)
+        assert torch.equal(opt(arg), independent(arg))
+    if isinstance(model, _LateRead):
+        assert model.step._version == 0 and model.step.item() == 0
+        assert opt.step.item() == 12 and opt.step._version == 12
+    if isinstance(model, _PythonState):
+        assert model.state["step"] == 0 and opt.state["step"] == 12
+
+
+def test_represented_host_reads_and_mutable_buffers_stay_executable():
+    class Running(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("total", torch.zeros(2))
+
+        def forward(self, x):
+            self.total.add_(x)
+            return self.total.sum().item(), x.size(0)
+
+    model = Running()
+    opt, stats = optimize_fx_module(model, torch.ones(2), verify=True)
+    assert isinstance(opt, torch.fx.GraphModule) and stats["verification_passed"] == 1
+    counts = opt.meta["proofline_capture"]["host_events_per_call"]
+    assert len(counts) == 2 and min(counts) >= 2
+    assert opt(torch.ones(2)) == (2.0, 2)
+    assert opt(torch.ones(2)) == (4.0, 2)
+    assert model.total._version == 0 and opt.total._version == 2

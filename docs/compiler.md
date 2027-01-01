@@ -151,6 +151,15 @@ the lost write. On drift or an inconclusive sample the optimizer returns an
 untraced evaluation copy (`verification_fallback=2`, `verification_passed=0`);
 if the original state cannot be isolated it refuses the input instead.
 
+A second private replay observes the order and result types of non-tensor
+Torch calls at the Python boundary, and checks that inlined modules keep
+ordinary Python attributes unchanged. A missing `item()` or a changing
+Python counter can affect a later call even when both sampled outputs
+match. These cases are inconclusive; a registered buffer update or host
+read retained in the graph is not itself a failure. Torch overrides do not
+intercept arbitrary Python, and this replay does not replace the uninstrumented
+value and effect checks.
+
 A successful graph carries `graph_module.meta["proofline_capture"]` describing
 the **initial** forward source and the sample window. The code revision does not
 identify parameter bytes, runtime inputs or later edits. `verify=True` requests
