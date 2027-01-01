@@ -120,6 +120,17 @@ class ModelEquivalenceReport:
     first_diverging_op: str | None
     suggested_action: str
     failures: tuple[FxEquivalenceFailure, ...] = ()
+    max_fwd_rel_diff: float | None = None
+
+    @property
+    def complete_sample(self) -> bool:
+        """Require successful, finite forwards in every requested call and layout."""
+        return (
+            self.passed
+            and not self.nonfinite_detected
+            and self.checked_calls == self.num_calls * len(self.layouts_tested)
+            and self.checked_calls > 0
+        )
 
     def to_agent_dict(self) -> dict[str, Any]:
         """Return a token-efficient, strict-JSON failure/pass contract for AI coding agents."""
@@ -131,8 +142,10 @@ class ModelEquivalenceReport:
             "matched_exception_calls": self.matched_exception_calls,
             "layouts_tested": list(self.layouts_tested),
             "max_fwd_abs_diff": self.max_fwd_abs_diff,
+            "max_fwd_rel_diff": self.max_fwd_rel_diff,
             "max_grad_abs_diff": self.max_grad_abs_diff,
             "nonfinite_detected": self.nonfinite_detected,
+            "complete_sample": self.complete_sample,
             "first_diverging_op": self.first_diverging_op,
             "first_failure": first,
             "failure_count": len(self.failures),
@@ -823,34 +836,60 @@ def _flatten_tensors(obj: Any, path: str = "out") -> list[tuple[str, Tensor]]:
     return []
 
 
-def _safe_max_abs_diff(expected: Tensor, actual: Tensor) -> tuple[float | None, bool]:
-    """Compute finite max abs diff (including complex imaginary parts) without raising."""
-    if expected.numel() == 0 or expected.shape != actual.shape:
-        return 0.0, False
-    try:
-        if expected.is_complex() or actual.is_complex():
-            e_c = expected.detach().to(torch.complex128)
-            a_c = actual.detach().to(torch.complex128)
-            e_fin = torch.isfinite(e_c.real) & torch.isfinite(e_c.imag)
-            a_fin = torch.isfinite(a_c.real) & torch.isfinite(a_c.imag)
-            nonfinite = bool((~e_fin).any().item() or (~a_fin).any().item())
-            both_fin = e_fin & a_fin
-            if not bool(both_fin.any().item()):
-                return (0.0 if not nonfinite else None), nonfinite
-            diff = float((e_c[both_fin] - a_c[both_fin]).abs().max().item())
-            return (diff if math.isfinite(diff) else None), nonfinite
-        e_f = expected.detach().to(torch.float64)
-        a_f = actual.detach().to(torch.float64)
-        e_fin = torch.isfinite(e_f)
-        a_fin = torch.isfinite(a_f)
-        nonfinite = bool((~e_fin).any().item() or (~a_fin).any().item())
-        both_fin = e_fin & a_fin
-        if not bool(both_fin.any().item()):
-            return (0.0 if not nonfinite else None), nonfinite
-        diff = float((e_f[both_fin] - a_f[both_fin]).abs().max().item())
-        return (diff if math.isfinite(diff) else None), nonfinite
-    except Exception:
-        return None, False
+@dataclass(slots=True)
+class _Differences:
+    """Forward or backward extrema across leaves and calls, not a tolerance test."""
+
+    absolute: float | None = None
+    relative: float | None = None
+    nonfinite: bool = False
+
+    def _record(self, absolute: float, relative: float) -> None:
+        if not math.isfinite(absolute) or not math.isfinite(relative):
+            self.nonfinite = True
+            return
+        self.absolute = max(self.absolute or 0.0, absolute)
+        self.relative = max(self.relative or 0.0, relative)
+
+    def scalar(self, expected: float, actual: float) -> None:
+        diff = abs(actual - expected)
+        # Keep the live FX discovery diagnostic's historical denominator.
+        self._record(diff, diff / max(abs(expected), 1e-8))
+
+    def tensor(self, expected: Tensor, actual: Tensor) -> None:
+        if expected.device != actual.device:
+            # The caller checks device parity separately with assert_close.
+            return
+        if expected.is_meta:
+            raise ValueError("A numerical comparison requires materialized outputs")
+        if not expected.numel():
+            self._record(0.0, 0.0)
+            return
+        if not (expected.is_floating_point() or expected.is_complex()):
+            if torch.equal(expected, actual):
+                self._record(0.0, 0.0)
+                return
+            # Subtract in Python only on mismatching integer chunks: int64
+            # can overflow, and casting before subtraction loses low bits.
+            lhs, rhs = (t.flatten().split(4096) for t in (expected, actual))
+            for a, b in zip(lhs, rhs, strict=True):
+                if not torch.equal(a, b):
+                    for x, y in zip(a.tolist(), b.tolist(), strict=True):
+                        self.scalar(x, y)
+            return
+        dtype = torch.complex128 if expected.is_complex() else torch.float64
+        # MPS does not implement double precision arithmetic.
+        device = "cpu" if expected.device.type == "mps" else expected.device
+        ref, cand = (t.detach().to(device=device, dtype=dtype) for t in (expected, actual))
+        finite = torch.isfinite(ref) & torch.isfinite(cand)
+        if not bool(finite.all()):
+            self.nonfinite = True
+            ref, cand = ref[finite], cand[finite]
+            if not ref.numel():
+                return
+        diff = (ref - cand).abs()
+        relative = diff / ref.abs().clamp_min(1e-8)
+        self._record(float(diff.max()), float(relative.max()))
 
 
 def _compare_outputs(
@@ -864,8 +903,7 @@ def _compare_outputs(
     atol: float,
     check_strides: bool,
     failures: list[FxEquivalenceFailure],
-    diff_tracker: list[float],
-    nonfinite_flag: list[bool],
+    differences: _Differences,
 ) -> None:
     if isinstance(expected, Tensor):
         if not isinstance(actual, Tensor):
@@ -913,13 +951,16 @@ def _compare_outputs(
                         layout,
                     )
                 )
-        mdiff, has_nf = _safe_max_abs_diff(expected, actual)
-        if mdiff is not None:
-            diff_tracker.append(mdiff)
-        if has_nf:
-            nonfinite_flag[0] = True
+        differences.tensor(expected, actual)
+        floating = expected.is_floating_point() or expected.is_complex()
         try:
-            torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol, equal_nan=True)
+            torch.testing.assert_close(
+                actual,
+                expected,
+                rtol=rtol if floating else 0,
+                atol=atol if floating else 0,
+                equal_nan=True,
+            )
         except AssertionError as exc:
             failures.append(
                 FxEquivalenceFailure(call_index, "value", f"{path}: {str(exc).splitlines()[0]}", layout)
@@ -949,8 +990,7 @@ def _compare_outputs(
                 atol=atol,
                 check_strides=check_strides,
                 failures=failures,
-                diff_tracker=diff_tracker,
-                nonfinite_flag=nonfinite_flag,
+                differences=differences,
             )
         return
 
@@ -971,8 +1011,7 @@ def _compare_outputs(
                 atol=atol,
                 check_strides=check_strides,
                 failures=failures,
-                diff_tracker=diff_tracker,
-                nonfinite_flag=nonfinite_flag,
+                differences=differences,
             )
         return
 
@@ -980,7 +1019,7 @@ def _compare_outputs(
         e_nan, a_nan = math.isnan(expected), math.isnan(actual)
         e_fin, a_fin = math.isfinite(expected), math.isfinite(actual)
         if not e_fin or not a_fin:
-            nonfinite_flag[0] = True
+            differences.nonfinite = True
             if e_nan and a_nan:
                 return
             if expected == actual:
@@ -989,7 +1028,7 @@ def _compare_outputs(
                 FxEquivalenceFailure(call_index, "scalar_float", f"{path}: {expected!r} vs {actual!r}", layout)
             )
             return
-        diff_tracker.append(abs(expected - actual))
+        differences.scalar(expected, actual)
         if abs(expected - actual) > atol + rtol * abs(expected):
             failures.append(
                 FxEquivalenceFailure(call_index, "scalar_float", f"{path}: {expected!r} vs {actual!r}", layout)
@@ -1402,9 +1441,8 @@ def verify_model_equivalence(
         else [("original", (base_args, base_kwargs))]
     )
     failures: list[FxEquivalenceFailure] = []
-    fwd_diffs: list[float] = []
-    grad_diffs: list[float] = []
-    nonfinite_flag = [False]
+    forward = _Differences()
+    backward = _Differences()
     checked_calls = 0
     matched_exception_calls = 0
     first_matched_exc: tuple[str, Exception] | None = None
@@ -1502,8 +1540,7 @@ def verify_model_equivalence(
                 atol=atol,
                 check_strides=check_strides,
                 failures=failures,
-                diff_tracker=fwd_diffs,
-                nonfinite_flag=nonfinite_flag,
+                differences=forward,
             )
 
             if check_data_ptr_independence:
@@ -1606,11 +1643,7 @@ def verify_model_equivalence(
                                         )
                                     )
                                     continue
-                                gdiff, gnf = _safe_max_abs_diff(rg, cg)
-                                if gdiff is not None:
-                                    grad_diffs.append(gdiff)
-                                if gnf:
-                                    nonfinite_flag[0] = True
+                                backward.tensor(rg, cg)
                                 try:
                                     torch.testing.assert_close(cg, rg, rtol=rtol, atol=atol, equal_nan=True)
                                 except AssertionError as exc:
@@ -1644,8 +1677,6 @@ def verify_model_equivalence(
             reference, candidate, base_args, base_kwargs, rtol=rtol, atol=atol, eval_mode=eval_mode
         )
     verdict, suggested_action = _classify_failures(failures, first_diverging_op=first_div_op)
-    max_fwd = max(fwd_diffs) if fwd_diffs else None
-    max_grad = max(grad_diffs) if grad_diffs else None
 
     return ModelEquivalenceReport(
         passed=len(failures) == 0,
@@ -1654,9 +1685,10 @@ def verify_model_equivalence(
         checked_calls=checked_calls,
         matched_exception_calls=matched_exception_calls,
         layouts_tested=tuple(name for name, _ in layout_suites),
-        max_fwd_abs_diff=max_fwd,
-        max_grad_abs_diff=max_grad,
-        nonfinite_detected=nonfinite_flag[0],
+        max_fwd_abs_diff=forward.absolute,
+        max_fwd_rel_diff=forward.relative,
+        max_grad_abs_diff=backward.absolute,
+        nonfinite_detected=forward.nonfinite or backward.nonfinite,
         first_diverging_op=first_div_op,
         suggested_action=suggested_action,
         failures=tuple(failures),

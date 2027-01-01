@@ -687,7 +687,7 @@ def optimize_fx_module(
         from proofline.compiler.op_contract_probe import verify_model_equivalence
 
         rep = verify_model_equivalence(model, gm, supplied)
-        if rep.passed and rep.checked_calls == rep.num_calls and not rep.nonfinite_detected:
+        if rep.complete_sample:
             stats["verification_passed"] = 1
             stats["verification_fallback"] = 0
         elif semantics != "exact":

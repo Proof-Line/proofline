@@ -11,6 +11,41 @@ from torch import nn
 import proofline as pl
 
 
+def test_numeric_summary_combines_distinct_outputs_and_consecutive_calls():
+    class Pair(nn.Module):
+        def __init__(self, delta):
+            super().__init__()
+            self.delta = delta
+
+        def forward(self, x):
+            x.add_(1)
+            return {"coarse": 1000 + self.delta * x, "tiny": (x - 1 + self.delta,)}
+
+    result = pl.verify_model_equivalence(Pair(0), Pair(1), torch.zeros(2), atol=2, rtol=0)
+    assert result.complete_sample and result.checked_calls == 2
+    assert result.max_fwd_abs_diff == 2
+    assert result.max_fwd_rel_diff == pytest.approx(1e8)
+    assert not pl.verify_model_equivalence(
+        nn.Identity(), nn.Identity(), torch.tensor([float("nan")])
+    ).complete_sample
+
+
+def test_floating_tolerances_never_excuse_different_integer_results():
+    class Offset(nn.Module):
+        def __init__(self, n):
+            super().__init__()
+            self.n = n
+
+        def forward(self, x):
+            return x + self.n
+
+    x = torch.tensor([2**60])
+    report = pl.verify_model_equivalence(Offset(0), Offset(1), x)
+    assert not report.passed and report.verdict == "VALUE_DRIFT"
+    assert report.max_fwd_abs_diff == 1
+    assert report.max_fwd_rel_diff == pytest.approx(2**-60, abs=0)
+
+
 class _Tied(nn.Module):
     def __init__(self, data):
         super().__init__()

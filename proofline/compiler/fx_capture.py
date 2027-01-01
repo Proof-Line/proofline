@@ -240,7 +240,7 @@ def check_capture(model: nn.Module, inputs: tuple[Any, ...]) -> Capture:
         return Capture("refuted", count, report.failures[0].detail)
     if report.verdict == "ALL_CALLS_RAISED":
         return Capture("unknown", count, "exception_only")
-    if count != report.num_calls or report.nonfinite_detected:
+    if not report.complete_sample:
         return Capture("unknown", count, "incomplete or non-finite sample")
 
     eager = host_observations(model, inputs, count)
