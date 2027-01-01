@@ -245,7 +245,7 @@ _COST_INPUTS: dict[str, tuple[str, ...]] = {
     "scale": (),
     "scale_rows": (),
     "softmax": (),
-    "bias_add": ("fused", "lhs_item", "rhs_item"),
+    "bias_add": ("fused", "lhs_item", "rhs_item", "bias_elements"),
     "rmsnorm": ("affine",),
     "layernorm": ("affine",),
     "kronecker_dense": ("p", "q", "r", "s"),

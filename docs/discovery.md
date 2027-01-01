@@ -35,6 +35,21 @@ evenly into `kernels` bodies (subject to the minimum body time), and prices
 the uniform chain. It does not predict individual kernel durations.
 No launch mode or duration is assigned to a view-only DAG.
 
+The default `bias_add` recipe charges one pass over the matrix plus the
+actual bias elements, including distinct prepared rows in batched affine
+absorption. With frozen weights it can put one constant bias in the
+epilogue of a direct, single-kernel matrix product **only if that product
+has no other use in the priced DAG**. The addition still costs work and a
+bias read. Sharing the biased result is fine; sharing the unmodified
+product forces a separate pass. A sum of frozen parameters can itself be
+prepared offline.
+
+For example, with 64×64 matrices, 4-bit W and b, and 16-bit activations,
+`X + b` costs one modeled kernel and 16,416 bytes. `X @ W + b` costs
+one kernel and 18,464 bytes. `(X @ W + b) + X @ W` needs the original
+product too: three kernels and 59,424 bytes. These assumptions concern the
+selected region only, not other program outputs or a measured backend.
+
 The [extractor](../cpp/src/transformation/equality.cpp) compares stable
 choices by the wall time returned by the [kernel launch
 planner](../cpp/include/proofline/kernels/dispatch.hpp), then by work only

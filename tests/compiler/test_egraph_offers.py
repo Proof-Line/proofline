@@ -80,6 +80,23 @@ def test_both_offers_identify_the_priced_dag_and_launch_regime(tmp_path):
     )
 
 
+def test_standalone_bias_is_an_experiment_not_a_zero_launch_view():
+    spec = {
+        "mode": "egraph",
+        "expr": "X + b",
+        "tensors": {
+            "X": {"shape": [64, 64]},
+            "b": {"shape": [64], "const": True},
+        },
+    }
+    plan = pl.auto_optimize_operator(spec, "h100", dtype="w4a16")
+    (row,) = plan["surviving_candidates"]
+    assert row["cost_basis"]["kernels"] == 1
+    assert row["cost_basis"]["hbm_bytes"] == 16416
+    assert plan["model_floor_us"] == row["predicted_wall_us"] > 0
+    assert row["requires_external_implementation"] and row["code"] is None
+
+
 def test_same_dag_is_not_a_second_trial_and_labels_are_not_operator_ids():
     spec = {
         "mode": "egraph",

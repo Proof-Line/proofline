@@ -17,7 +17,7 @@
     "algorithm": "distributive_factor"
   },
   "bias_add": {
-    "work": "out", "traffic": "width * rhs_item + (0 if fused else out * (lhs_item + item))",
+    "work": "out", "traffic": "bias_elements * rhs_item + (0 if fused else out * (lhs_item + item))",
     "kernels": "0 if fused else 1", "algorithm": "layernorm_affine_absorb"
   },
   "scale": {

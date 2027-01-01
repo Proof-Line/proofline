@@ -10,6 +10,7 @@ using Assignment = std::vector<std::pair<Id, Id>>; // postorder (class, chosen t
 
 struct Ports {
     double lhs_item{}, rhs_item{};
+    bool fused{};
     bool operator==(const Ports&) const = default;
 };
 
@@ -21,7 +22,7 @@ struct TermCost {
     Assessment item{};
     const OperatorCost* recipe{};
     std::vector<double> frame;
-    std::optional<Id> lhs_slot, rhs_slot;
+    std::optional<Id> lhs_slot, rhs_slot, fused_slot;
     std::optional<Ports> bound;
 
     [[nodiscard]] const Assessment& bind(Ports ports);
@@ -51,7 +52,14 @@ public:
 private:
     const EGraph& graph_;
     std::vector<std::vector<TermCost>> costs_;
-    std::vector<double> widths_;
+
+    struct Output {
+        Id uses{};
+        double item_bytes{};
+        bool can_fuse_bias{};
+    };
+
+    std::vector<Output> outputs_;
     const CostModel& model_;
 };
 

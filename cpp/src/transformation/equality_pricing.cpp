@@ -62,10 +62,14 @@ CostModel::prepare(const EGraph& graph, Id id, const Term& term) const {
     const auto& group = graph[id];
     const Shape& shape = group.shape;
     const std::string& op = term.op;
-    const bool folded =
-        precompute
-        && group.constant
-        && (op == "matmul" || op == "add" || op == "scale" || op == "scale_rows" || op == "concat");
+    const bool folded = precompute
+                        && group.constant
+                        && (op == "matmul"
+                            || op == "add"
+                            || op == "bias_add"
+                            || op == "scale"
+                            || op == "scale_rows"
+                            || op == "concat");
     if (op == "var" || op == "param" || op == "scalar" || op == "transpose" || folded) {
         if (op == "transpose")
             node.output = TermCost::Output::View;
@@ -96,7 +100,8 @@ CostModel::prepare(const EGraph& graph, Id id, const Term& term) const {
         values["leaf_size"] = policy.rewrites.leaf_size;
         scope.matrix_size = std::max({values["m"], values["k"], values["n"]});
     } else if (op == "bias_add") {
-        values["fused"] = precompute && graph[term.inputs[1]].constant;
+        // Absorbing an affine map can give each batch its own bias row.
+        values["bias_elements"] = volume(graph[term.inputs[1]].shape);
     } else if (op == "rmsnorm" || op == "layernorm") {
         values["affine"] = term.inputs.size() > 1;
     } else if (op == "kronecker_dense" || op == "kronecker_vec_fast") {
@@ -128,6 +133,8 @@ CostModel::prepare(const EGraph& graph, Id id, const Term& term) const {
             node.lhs_slot = i;
         else if (name == "rhs_item")
             node.rhs_slot = i;
+        else if (name == "fused")
+            node.fused_slot = i;
         else
             node.frame[i] = values.at(name);
     }
@@ -142,6 +149,8 @@ TermCost::bind(Ports ports) {
         frame[*lhs_slot] = ports.lhs_item;
     if (rhs_slot)
         frame[*rhs_slot] = ports.rhs_item;
+    if (fused_slot)
+        frame[*fused_slot] = ports.fused;
     frame.resize(recipe->inputs.size());
     for (const Formula& binding : recipe->bindings)
         frame.push_back(binding.evaluate(frame));
@@ -169,7 +178,7 @@ CostModel::stability(const std::string& algorithm, const ErrorBudget& scope) con
 DagPricing::DagPricing(const EGraph& graph, const CostModel& model)
     : graph_(graph),
       costs_(graph.size()),
-      widths_(graph.size()),
+      outputs_(graph.size()),
       model_(model) {
     for (Id id = 0; id < graph.size(); ++id)
         for (const auto& term : graph[id].nodes)
@@ -184,28 +193,42 @@ DagPricing::stable(Id id, Id index) const {
 Assessment
 DagPricing::evaluate(const Assignment& order) {
     const auto& target = model_.target;
+    // Count uses in this assignment only. A child priced in isolation may
+    // have a second consumer when we reach the common parent.
+    for (const auto& [id, index] : order) {
+        outputs_[id] = {};
+        for (Id input : graph_[id].nodes[index].inputs)
+            ++outputs_[input].uses;
+    }
+
     Assessment cost{};
     for (const auto& [id, index] : order) {
-        const auto& inputs = graph_[id].nodes[index].inputs;
+        const Term& term = graph_[id].nodes[index];
+        const auto& inputs = term.inputs;
         Ports ports{};
         if (!inputs.empty())
-            ports.lhs_item = widths_[inputs.front()];
+            ports.lhs_item = outputs_[inputs.front()].item_bytes;
         if (inputs.size() > 1)
-            ports.rhs_item = widths_[inputs[1]];
+            ports.rhs_item = outputs_[inputs[1]].item_bytes;
+        if (term.op == "bias_add" && model_.precompute && graph_[inputs[1]].constant)
+            ports.fused = outputs_[inputs[0]].can_fuse_bias;
 
         auto& node = costs_[id][index];
+        const Assessment& item = node.bind(ports);
+        Output& out = outputs_[id];
         switch (node.output) {
         case TermCost::Output::Activation:
-            widths_[id] = target.element_bytes;
+            out.item_bytes = target.element_bytes;
+            out.can_fuse_bias = term.op == "matmul" && item.kernels == 1 && out.uses == 1;
             break;
         case TermCost::Output::Weight:
-            widths_[id] = model_.weight_bytes;
+            out.item_bytes = model_.weight_bytes;
             break;
         case TermCost::Output::View:
-            widths_[id] = ports.lhs_item;
+            out.item_bytes = ports.lhs_item;
             break;
         }
-        accumulate(cost, node.bind(ports));
+        accumulate(cost, item);
     }
     if (cost.kernels == 0)
         return cost;

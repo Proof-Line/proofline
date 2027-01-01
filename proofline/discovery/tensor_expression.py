@@ -277,10 +277,8 @@ def _format_egraph_expr(
         return f"Strassen({ch[0]}, {ch[1]})"
     if n.op == "transpose":
         return f"{ch[0]}^T"
-    if n.op == "add":
+    if n.op in ("add", "bias_add"):
         return f"({ch[0]} + {ch[1]}){tag}"
-    if n.op == "bias_add":
-        return f"({ch[0]} + {ch[1]})"
     if n.op == "scale":
         return f"({ch[0]} * {ch[1]}){tag}"
     if n.op == "scale_rows":

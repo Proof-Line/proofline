@@ -182,6 +182,25 @@ def test_einsum_emits_the_same_solved_plan_on_all_surfaces(tmp_path, capsys) -> 
         assert output.read_text(encoding="utf-8") == lowered["code"]
 
 
+def test_bias_launches_follow_the_complete_assignment_on_both_wires(capsys) -> None:
+    expr = "(W.T @ X.T).T + b"
+    tensors = {
+        "X": {"shape": [32, 16]},
+        "W": {"shape": [16, 8], "const": True},
+        "b": {"shape": [8], "const": True},
+    }
+    report = _request(
+        capsys, "discover", "expr", expr, "--tensors", json.dumps(tensors),
+        "--gpu", "h100", "--dtype", "bf16",
+    )
+    assert report == dispatch("proofline_discover", {
+        "action": "expr", "expression": expr, "tensors": tensors, "gpu": "h100", "dtype": "bf16"
+    })
+    assert report["baseline"]["kernels"] == 2
+    assert report["discovered"]["kernels"] == 1
+    assert report["baseline"]["hbm_bytes"] - report["discovered"]["hbm_bytes"] == 2 * 32 * 8 * 2
+
+
 @pytest.mark.parametrize("trials, stop", [(0, "disabled"), (1, "trial_limit"), (512, "exhausted")])
 def test_joint_extraction_replays_across_interfaces(
     capsys: pytest.CaptureFixture[str], trials: int, stop: str
