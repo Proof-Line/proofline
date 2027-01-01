@@ -121,6 +121,7 @@ class ModelEquivalenceReport:
     suggested_action: str
     failures: tuple[FxEquivalenceFailure, ...] = ()
     max_fwd_rel_diff: float | None = None
+    rms_fwd_rel_err: float | None = None
 
     @property
     def complete_sample(self) -> bool:
@@ -143,6 +144,7 @@ class ModelEquivalenceReport:
             "layouts_tested": list(self.layouts_tested),
             "max_fwd_abs_diff": self.max_fwd_abs_diff,
             "max_fwd_rel_diff": self.max_fwd_rel_diff,
+            "rms_fwd_rel_err": self.rms_fwd_rel_err,
             "max_grad_abs_diff": self.max_grad_abs_diff,
             "nonfinite_detected": self.nonfinite_detected,
             "complete_sample": self.complete_sample,
@@ -843,6 +845,16 @@ class _Differences:
     absolute: float | None = None
     relative: float | None = None
     nonfinite: bool = False
+    reference_norm: float = 0.0
+    error_norm: float = 0.0
+
+    @property
+    def rms_relative(self) -> float | None:
+        """Ratio of window L2 norms, not a mean of leaf-relative errors."""
+        if self.nonfinite or self.absolute is None or not math.isfinite(self.reference_norm):
+            return None
+        ratio = self.error_norm / max(self.reference_norm, 1e-12)
+        return ratio if math.isfinite(ratio) else None
 
     def _record(self, absolute: float, relative: float) -> None:
         if not math.isfinite(absolute) or not math.isfinite(relative):
@@ -852,7 +864,12 @@ class _Differences:
         self.relative = max(self.relative or 0.0, relative)
 
     def scalar(self, expected: float, actual: float) -> None:
+        self.reference_norm = math.hypot(self.reference_norm, expected)
+        self._scalar_error(expected, actual)
+
+    def _scalar_error(self, expected: float, actual: float) -> None:
         diff = abs(actual - expected)
+        self.error_norm = math.hypot(self.error_norm, diff)
         # Keep the live FX discovery diagnostic's historical denominator.
         self._record(diff, diff / max(abs(expected), 1e-8))
 
@@ -865,21 +882,23 @@ class _Differences:
         if not expected.numel():
             self._record(0.0, 0.0)
             return
+        # MPS does not implement double precision arithmetic.
+        device = "cpu" if expected.device.type == "mps" else expected.device
         if not (expected.is_floating_point() or expected.is_complex()):
-            if torch.equal(expected, actual):
-                self._record(0.0, 0.0)
-                return
             # Subtract in Python only on mismatching integer chunks: int64
             # can overflow, and casting before subtraction loses low bits.
+            norm = torch.linalg.vector_norm(expected.to(device=device, dtype=torch.float64))
+            self.reference_norm = math.hypot(self.reference_norm, float(norm))
+            self._record(0.0, 0.0)
+            if torch.equal(expected, actual):
+                return
             lhs, rhs = (t.flatten().split(4096) for t in (expected, actual))
             for a, b in zip(lhs, rhs, strict=True):
                 if not torch.equal(a, b):
                     for x, y in zip(a.tolist(), b.tolist(), strict=True):
-                        self.scalar(x, y)
+                        self._scalar_error(x, y)
             return
         dtype = torch.complex128 if expected.is_complex() else torch.float64
-        # MPS does not implement double precision arithmetic.
-        device = "cpu" if expected.device.type == "mps" else expected.device
         ref, cand = (t.detach().to(device=device, dtype=dtype) for t in (expected, actual))
         finite = torch.isfinite(ref) & torch.isfinite(cand)
         if not bool(finite.all()):
@@ -888,6 +907,8 @@ class _Differences:
             if not ref.numel():
                 return
         diff = (ref - cand).abs()
+        self.reference_norm = math.hypot(self.reference_norm, float(torch.linalg.vector_norm(ref)))
+        self.error_norm = math.hypot(self.error_norm, float(torch.linalg.vector_norm(diff)))
         relative = diff / ref.abs().clamp_min(1e-8)
         self._record(float(diff.max()), float(relative.max()))
 
@@ -1687,6 +1708,7 @@ def verify_model_equivalence(
         layouts_tested=tuple(name for name, _ in layout_suites),
         max_fwd_abs_diff=forward.absolute,
         max_fwd_rel_diff=forward.relative,
+        rms_fwd_rel_err=forward.rms_relative,
         max_grad_abs_diff=backward.absolute,
         nonfinite_detected=forward.nonfinite or backward.nonfinite,
         first_diverging_op=first_div_op,

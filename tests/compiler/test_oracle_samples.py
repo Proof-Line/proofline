@@ -25,6 +25,8 @@ def test_numeric_summary_combines_distinct_outputs_and_consecutive_calls():
     assert result.complete_sample and result.checked_calls == 2
     assert result.max_fwd_abs_diff == 2
     assert result.max_fwd_rel_diff == pytest.approx(1e8)
+    # Sum squared errors (1+1, then 4+1) over the entire reference window.
+    assert result.rms_fwd_rel_err == pytest.approx((7 / 2_000_001) ** 0.5)
     assert not pl.verify_model_equivalence(
         nn.Identity(), nn.Identity(), torch.tensor([float("nan")])
     ).complete_sample
@@ -44,6 +46,21 @@ def test_floating_tolerances_never_excuse_different_integer_results():
     assert not report.passed and report.verdict == "VALUE_DRIFT"
     assert report.max_fwd_abs_diff == 1
     assert report.max_fwd_rel_diff == pytest.approx(2**-60, abs=0)
+    assert report.rms_fwd_rel_err == pytest.approx(2**-60, abs=0)
+
+
+def test_rms_counts_equal_leaves_and_not_just_leaf_relative_errors():
+    class Report(nn.Module):
+        def __init__(self, delta):
+            super().__init__()
+            self.delta = delta
+
+        def forward(self, x):
+            return x, 3.0 + self.delta
+
+    result = pl.verify_model_equivalence(Report(0), Report(1), torch.tensor([4]))
+    assert not result.passed
+    assert result.to_agent_dict()["rms_fwd_rel_err"] == pytest.approx(0.2)
 
 
 class _Tied(nn.Module):

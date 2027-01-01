@@ -33,6 +33,8 @@ A pass covers the checked bindings and calls, not all future inputs or states.
 Check `complete_sample` for successful finite execution on every call and
 layout. Integer and Boolean tensors must match exactly. `max_fwd_rel_diff`
 uses a reference magnitude floor of 1e-8 for reporting, not for acceptance.
+`rms_fwd_rel_err` aggregates tensor and float outputs over the window as
+`norm(error) / max(norm(reference), 1e-12)`. It is not a pointwise bound.
 
 ## 2. Self-check FX rewrites on one model
 
