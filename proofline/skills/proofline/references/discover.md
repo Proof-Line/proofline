@@ -34,6 +34,9 @@ when weights change. For recurrences or streaming reductions inspect
 check parity at the requested precision before adopting an alternative.
 Inspect `egraph_stats.joint_search`: complete extraction covers the
 generated graph only. Check saturation and node limits separately.
+Use `extraction_witness` for the selected DAG on reduced synthetic
+inputs. A null verdict is unknown. Never transfer a `preset_example`
+from `numerical_equivalence_witness` to the selected algorithm or kernel.
 
 For live `fx` or `recurrence-fx`, check the initial eager-to-FX sample
 separately from the target estimate. A capture refusal can mean the FX

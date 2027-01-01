@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 from proofline._compat import publish_records
 from proofline._native import equality
+from proofline._revision import revision
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.launches import _launch_inputs, regime_name
@@ -19,6 +20,7 @@ from proofline.discovery.policies import (
     Template,
     api_flag,
 )
+from proofline.discovery.preset_examples import preset_example
 from proofline.discovery.stability import (
     _budget,
     _norm_dtype,
@@ -31,10 +33,7 @@ from proofline.discovery.tensor_expression import (
     TensorExpression,
     parse_expression,
 )
-from proofline.discovery.witnesses import (
-    _run_pure_python_schwartz_zippel,
-    check_extraction,
-)
+from proofline.discovery.witnesses import check_extraction
 from proofline.evidence.formats import ALIASES
 from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.hardware.formats import NumericFormat, format_spec
@@ -157,6 +156,12 @@ def _search_policy() -> equality.SearchPolicy:
     policy: dict[str, Any] = dict(ALGEBRA["egraph"])
     policy["enabled_rules"] = set(policy["enabled_rules"])
     return equality.SearchPolicy(policy, dict(COSTS), dict(AMPLIFICATION))
+
+
+def _identified_dag(dag: dict[str, Any], eval_mode: bool) -> dict[str, Any]:
+    # Symbols are binding identities, not display labels. Equal prices can
+    # describe different operand bindings even for the same expression.
+    return {**dag, "revision": revision("tensor-dag", (dag, eval_mode))}
 
 
 def _assessment(
@@ -355,19 +360,34 @@ def evaluate_expression(
     base: equality.Assessment = result.baseline
     opt: equality.Assessment = result.candidate
     selected: TensorExpression = TensorExpression.from_selection(result, tensors)
-    witness: dict[str, Any] = {"verified": None, "note": "skipped"}
-    if verify_numeric and preset and current_config().source_for("egraphs", preset).startswith("package:"):
-        witness = _run_pure_python_schwartz_zippel(preset)
-    elif verify_numeric and tensors:
-        witness = check_extraction(original, selected, tensors)
-        if any(len(spec["shape"]) > 2 for spec in tensors.values()):
-            witness["sample"] = "full batched prefix"
-    expr: str = original.render(False) if source_text is None else source_text
+    baseline_dag = _identified_dag(result.baseline_dag, eval_mode)
+    selected_dag = _identified_dag(result.selected_dag, eval_mode)
+    extraction: dict[str, Any] = {
+        "scope": "synthetic_tensor_identity",
+        "reference_revision": baseline_dag["revision"],
+        "selected_revision": selected_dag["revision"],
+        "verified": None,
+    }
+    if verify_numeric and tensors:
+        seed = 101
+        # Ignore unused declarations: they are absent from the priced problem
+        # and must not alter the reduced dimensions or the random stream.
+        used = {t["symbol"]: tensors[t["symbol"]] for t in baseline_dag["terms"] if t["symbol"]}
+        extraction.update(check_extraction(original, selected, used, seed), seed=seed)
+        if any(len(spec["shape"]) > 2 for spec in used.values()):
+            extraction["sample"] = "full batched prefix"
+    else:
+        extraction["note"] = "no tensor interpreter" if verify_numeric else "skipped"
     if surrogate:
-        witness["arithmetic_dtype"] = arithmetic
-        witness["scope"] = "Synthetic identity for activation arithmetic only; excludes weight quantization error."
-    elif not preset:
-        witness["scope"] = "synthetic_tensor_identity"
+        extraction["arithmetic_dtype"] = arithmetic
+        extraction["excludes_weight_quantization"] = True
+
+    # The legacy field for packaged presets is a worked example. It need
+    # not exercise this extraction (or even the chosen algorithm).
+    witness = extraction
+    if verify_numeric and preset and current_config().source_for("egraphs", preset).startswith("package:"):
+        witness = {**preset_example(preset), "scope": "preset_example"}
+    expr: str = original.render(False) if source_text is None else source_text
 
     return {
         "kind": "egraph_algebraic_discovery",
@@ -376,8 +396,8 @@ def evaluate_expression(
         "arithmetic_dtype": arithmetic,
         "stability_scope": "activation_arithmetic_only" if surrogate else "binary_arithmetic",
         "preset": "semantic_ir" if source_text is None else preset or "custom_expr",
-        "baseline_dag": result.baseline_dag,
-        "selected_dag": result.selected_dag,
+        "baseline_dag": baseline_dag,
+        "selected_dag": selected_dag,
         "symbols": {
             name: {"label": spec.get("label", name), "shape": list(spec["shape"]),
                    "const": bool(spec.get("const", False))}
@@ -414,6 +434,7 @@ def evaluate_expression(
         },
         "baseline": _assessment(base, budget, original.render(eval_mode)),
         "discovered": _assessment(opt, budget, selected.render(eval_mode)),
+        "extraction_witness": extraction,
         "speedup_x": round(base.wall_us / max(opt.wall_us, 1e-9), 4),
         "flop_reduction_x": round(base.work / max(opt.work, 1.0), 4),
         "hbm_reduction_x": round(base.traffic / max(opt.traffic, 1.0), 4),

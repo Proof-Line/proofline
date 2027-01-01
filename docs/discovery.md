@@ -65,6 +65,21 @@ one kernel. Here the native search prices nine complete assignments.
 The [test oracle](../cpp/tests/transformation/joint_cases.hpp) independently
 builds the full small product and reprices reconstructed input programs.
 
+Use `extraction_witness` for the selected expression. Its reference and
+selected revisions name the priced DAGs and the constant-folding mode.
+It samples the two expressions with identical synthetic inputs in Python
+binary64 at **reduced** dimensions, not the requested tensor sizes or
+arithmetic precision. Only supported operators are interpreted. An absent
+interpreter (e.g. an opaque convolution), cost-only custom operator or
+skipped check leaves `verified` null. This is not a polynomial identity
+proof or a check of a generated kernel.
+
+For compatibility, `numerical_equivalence_witness` can be a separate
+`preset_example`. For instance the fixed 3×3 Winograd example still runs
+when the requested kernel size is 7 and the search considers FFT. Its
+success says nothing about the FFT path. For a literal tensor expression
+the legacy field reports the extraction sample itself.
+
 `egraph_stats` distinguishes two budgets:
 
 - `max_iterations` and the applicable node limit bound generation.

@@ -85,7 +85,13 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
             for rc in report["rejected_candidates"][:4]:
                 lines.append(f"    - {rc['op']} ({rc['reason']}): wall={rc['wall_us_if_used']} us, amp={rc['stability']['amplification_factor']}x")
         w = report.get("numerical_equivalence_witness") or {}
-        if w.get("verified") is not None:
+        if w.get("scope") == "preset_example":
+            lines.append(f"  Example    : {w.get('witness', '')} verified={w['verified']}")
+        sample = report.get("extraction_witness")
+        if sample:
+            outcome = sample["verified"]
+            lines.append(f"  Sample     : selected DAG: verified={outcome if outcome is not None else 'unknown'}")
+        elif w.get("verified") is not None:
             lines.append(f"  Witness    : verified={w['verified']} ({w.get('witness', '')})")
         return "\n".join(lines)
 
