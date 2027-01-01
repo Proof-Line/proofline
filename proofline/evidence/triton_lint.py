@@ -74,6 +74,176 @@ def _model(name: str, row: Mapping[str, Any]) -> _KernelModel:
 _MODELS: Catalog[_KernelModel] = Catalog("triton_lint", _model)
 
 
+_TRITON_RUNTIME_KWARGS: frozenset[str] = frozenset(
+    {
+        "num_warps",
+        "num_stages",
+        "num_ctas",
+        "maxnreg",
+        "enable_fp_fusion",
+        "waves_per_eu",
+        "matrix_instr_nonkdim",
+        "kpack",
+        "debug",
+        "warmup",
+    }
+)
+
+
+def audit_triton_module_source(source: str, filename: str = "<string>") -> list[dict[str, str]]:
+    """Pure-AST, zero-GPU preflight audit for common Triton 3.x compile/launch defects.
+
+    Catches two real-world agent/developer failure modes before burning GPU time:
+      1. `TRITON-NON-CONSTEXPR-GLOBAL`: `@triton.jit` kernel referencing a module-level
+         global that is NOT instantiated as `tl.constexpr(...)` (raises `NameError` in Triton 3.x).
+      2. `TRITON-LAUNCH-ARITY`: `kernel[grid](...)` launch call passing too few/too many
+         positional arguments, duplicate keywords, or unknown keyword arguments relative to
+         the `@triton.jit` signature (ignoring Triton runtime kwargs like `num_warps`).
+    """
+    tree = ast.parse(source, filename=filename)
+    findings: list[dict[str, str]] = []
+
+    non_constexpr_globals: set[str] = set()
+    for top in tree.body:
+        if isinstance(top, ast.Assign):
+            rhs = ast.unparse(top.value)
+            is_ce = "constexpr(" in rhs
+            for tgt in top.targets:
+                if isinstance(tgt, ast.Name) and not is_ce:
+                    non_constexpr_globals.add(tgt.id)
+        elif isinstance(top, ast.AnnAssign) and isinstance(top.target, ast.Name):
+            rhs = ast.unparse(top.value) if top.value is not None else ""
+            if "constexpr(" not in rhs:
+                non_constexpr_globals.add(top.target.id)
+
+    kernel_defs: dict[str, ast.FunctionDef] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        is_jit = False
+        for dec in node.decorator_list:
+            d_txt = ast.unparse(dec)
+            if "triton.jit" in d_txt or "triton.autotune" in d_txt:
+                is_jit = True
+                break
+        if not is_jit:
+            continue
+        kernel_defs[node.name] = node
+
+        local_names: set[str] = (
+            {a.arg for a in node.args.posonlyargs}
+            | {a.arg for a in node.args.args}
+            | {a.arg for a in node.args.kwonlyargs}
+        )
+        if node.args.vararg is not None:
+            local_names.add(node.args.vararg.arg)
+        if node.args.kwarg is not None:
+            local_names.add(node.args.kwarg.arg)
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                local_names.add(sub.id)
+        bad_refs: list[tuple[str, int]] = []
+        seen_bad: set[str] = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                if sub.id in non_constexpr_globals and sub.id not in local_names and sub.id not in seen_bad:
+                    seen_bad.add(sub.id)
+                    bad_refs.append((sub.id, getattr(sub, "lineno", 0)))
+        if bad_refs:
+            ref_desc = ", ".join(f"{name}@L{ln}" for name, ln in bad_refs)
+            findings.append(
+                {
+                    "code": "TRITON-NON-CONSTEXPR-GLOBAL",
+                    "severity": "high",
+                    "message": (
+                        f"@triton.jit kernel '{node.name}' references non-constexpr module global(s): {ref_desc}. "
+                        "Pass them as ': tl.constexpr' parameters, wrap with tl.constexpr(...), or inline literals."
+                    ),
+                }
+            )
+
+    # Check kernel[grid](...) launch arity and keyword names against kernel_defs
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)):
+            continue
+        target = node.func.value
+        kname = target.id if isinstance(target, ast.Name) else (target.attr if isinstance(target, ast.Attribute) else "")
+        if kname not in kernel_defs:
+            continue
+        kdef = kernel_defs[kname]
+        # Skip strict arity checks when @triton.autotune injects meta kwargs
+        has_autotune = any("autotune" in ast.unparse(d) for d in kdef.decorator_list)
+        all_pos = [*kdef.args.posonlyargs, *kdef.args.args]
+        pos_names = [a.arg for a in all_pos]
+        kwonly_names = [a.arg for a in kdef.args.kwonlyargs]
+        all_param_names = set(pos_names) | set(kwonly_names)
+        n_pos_defaults = len(kdef.args.defaults)
+        req_pos_names = pos_names[: len(pos_names) - n_pos_defaults]
+        req_kwonly_names = [
+            a.arg for a, dv in zip(kdef.args.kwonlyargs, kdef.args.kw_defaults) if dv is None
+        ]
+
+        has_star_args = any(isinstance(a, ast.Starred) for a in node.args)
+        has_star_kwargs = any(kw.arg is None for kw in node.keywords)
+        call_kw_names = [kw.arg for kw in node.keywords if kw.arg is not None]
+        user_kw_names = [k for k in call_kw_names if k not in _TRITON_RUNTIME_KWARGS]
+
+        if kdef.args.kwarg is None:
+            unknown_kw = [k for k in user_kw_names if k not in all_param_names]
+            if unknown_kw:
+                findings.append(
+                    {
+                        "code": "TRITON-LAUNCH-ARITY",
+                        "severity": "high",
+                        "message": (
+                            f"Launch '{kname}[...]' at L{getattr(node, 'lineno', 0)} passes unknown keyword argument(s): "
+                            f"{', '.join(unknown_kw)}."
+                        ),
+                    }
+                )
+
+        if not has_star_args and not has_star_kwargs and not has_autotune:
+            n_pos_given = len(node.args)
+            if kdef.args.vararg is None and n_pos_given > len(pos_names):
+                findings.append(
+                    {
+                        "code": "TRITON-LAUNCH-ARITY",
+                        "severity": "high",
+                        "message": (
+                            f"Launch '{kname}[...]' at L{getattr(node, 'lineno', 0)} passes {n_pos_given} positional "
+                            f"arg(s) but kernel accepts at most {len(pos_names)}."
+                        ),
+                    }
+                )
+            covered = set(pos_names[:n_pos_given]) | set(user_kw_names)
+            dup_pos_kw = [k for k in user_kw_names if k in set(pos_names[:n_pos_given])]
+            if dup_pos_kw:
+                findings.append(
+                    {
+                        "code": "TRITON-LAUNCH-ARITY",
+                        "severity": "high",
+                        "message": (
+                            f"Launch '{kname}[...]' at L{getattr(node, 'lineno', 0)} passes parameter(s) both "
+                            f"positionally and by keyword: {', '.join(dup_pos_kw)}."
+                        ),
+                    }
+                )
+            missing = [p for p in (*req_pos_names, *req_kwonly_names) if p not in covered]
+            if missing:
+                findings.append(
+                    {
+                        "code": "TRITON-LAUNCH-ARITY",
+                        "severity": "high",
+                        "message": (
+                            f"Launch '{kname}[...]' at L{getattr(node, 'lineno', 0)} is missing {len(missing)} "
+                            f"required argument(s): {', '.join(missing[:8])}."
+                        ),
+                    }
+                )
+
+    return findings
+
+
 def default_block_m() -> int:
     """Dimension assumed by the linter and unmasked-store analysis when unspecified."""
     return _MODELS["default"].block_m
