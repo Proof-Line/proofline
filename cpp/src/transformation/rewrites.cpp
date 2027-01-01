@@ -76,6 +76,7 @@ struct StorageGuards {
 StorageGuards
 compute_storage_guards(const semantics::Region& region, std::span<const Traits> traits) {
     StorageGuards guards;
+    bool external_write = false;
     const auto& ops = region.operations();
     for (std::size_t i = 0; i < ops.size(); ++i) {
         const Operation& op = ops[i];
@@ -85,10 +86,25 @@ compute_storage_guards(const semantics::Region& region, std::span<const Traits> 
             || op.effect == semantics::Effect::State
             || op.effect == semantics::Effect::Opaque)
             guards.protected_storage.insert(op.storage);
+        for (const Id root : op.write_storages)
+            external_write |= region.at(root).parents.empty();
         if (protects_parents(op, traits[i])) {
-            for (const Id parent : op.parents)
-                guards.protected_storage.insert(region.at(parent).storage);
+            for (const Id parent : op.parents) {
+                const Id root = region.at(parent).storage;
+                guards.protected_storage.insert(root);
+                if (op.effect == semantics::Effect::Opaque)
+                    external_write |= region.at(root).parents.empty();
+            }
         }
+    }
+
+    // Parentless roots may come from overlapping external bindings. Do not
+    // replace an allocation with a reference that could change before use.
+    // This is a may-alias guard, not a reason to merge SSA storage versions.
+    if (external_write) {
+        for (const Operation& op : ops)
+            if (op.parents.empty())
+                guards.protected_storage.insert(op.storage);
     }
     return guards;
 }

@@ -151,6 +151,13 @@ the lost write. On drift or an inconclusive sample the optimizer returns an
 untraced evaluation copy (`verification_fallback=2`, `verification_passed=0`);
 if the original state cannot be isolated it refuses the input instead.
 
+The rewrite planner and validator do not infer disjoint inputs from different
+placeholder names or a single example. If an external storage root can be
+written, another input (including a view of it) may change during the call.
+For example, replacing `saved = x + 0` with `saved = x` before `y.add_(1)`
+would lose the snapshot when `x` and `y` overlap. Fresh internal results
+remain eligible for identity elimination.
+
 A second private replay observes the order and result types of non-tensor
 Torch calls at the Python boundary, and checks that inlined modules keep
 ordinary Python attributes unchanged. A missing `item()` or a changing

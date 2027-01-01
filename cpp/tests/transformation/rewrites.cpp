@@ -55,6 +55,27 @@ main() {
     assert(optimized.edits[0].operands == std::vector<proofline::semantics::Id>({10, 20, 40}));
     assert(plan_rewrites(Region(input, {30, 50}), products, policy).edits.empty());
 
+    // Distinct input IDs do not prove disjointness at the call site. Even
+    // a write-only destination reached through a view can change another
+    // input before its saved value is used.
+    {
+        const Region save(
+            {{1, "x", {}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {2, "y", {}},
+             {3, "add0", {1}, Effect::Pure, {}, {}, "", {{4}}, "float32"},
+             {4, "view", {2}, Effect::Pure, 2},
+             {5, "update", {}, Effect::State, {}, {}, "", {}, "", {4}},
+             {6, "consume", {3}}},
+            {6}
+        );
+        const std::vector<Traits>
+            save_traits{{}, {}, {.kind = OperationKind::Add, .scalar = 0.0}, {}, {}, {}};
+        RewritePlan saved = plan_rewrites(save, save_traits, policy);
+        assert(saved.edits.empty());
+        saved.edits.push_back({Action::Substitute, {3}, {1}});
+        assert(!verify_rewrite_plan(save, save_traits, policy, saved).valid);
+    }
+
     // Wall 1 Regression 1: Host/identity-observing ops (data_ptr, numpy, is) block CSE
     // even in Numerics::Exact.
     {
