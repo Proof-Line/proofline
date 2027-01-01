@@ -306,6 +306,9 @@ def test_fx_register_ceiling_is_selected_per_physical_launch(tmp_path: Path) -> 
     ns = runpy.run_path(str(path))
     actual = ns["run_fused_module"](model, x.cuda())
     torch.testing.assert_close(actual, model(x.cuda()))
+    # The stitched ABI is an inference entry. Training runs the live module.
+    actual = ns["run_fused_module"](model.eval(), x.cuda())
+    torch.testing.assert_close(actual, model(x.cuda()))
     kernel = next(v for key, v in ns.items() if key.endswith("_kernel"))
     (image,) = kernel.device_caches[torch.cuda.current_device()][0].values()
     assert image.n_regs <= 64

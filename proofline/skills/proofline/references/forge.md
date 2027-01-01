@@ -45,6 +45,9 @@ A stitched group can fall back to PyTorch at call time, including on
 changed broadcast shapes, mixed operand dtypes, layouts, AD or autocast.
 Use the standalone launcher to require its specific kernel; it rejects a
 domain miss instead. A planned `sample_dispatch` is not a record of execution.
+Pass the live model in evaluation mode: hooks, changed module options or
+broken ties make the entry delegate to the original before any group runs.
+Passing a state mapping requests graph replay, not the original Python call.
 
 For editable
 model source preserving Python branches, read `proofline skill compile`.

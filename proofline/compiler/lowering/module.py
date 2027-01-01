@@ -90,6 +90,21 @@ def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     return "None"
 
 
+def _live_helpers() -> str:
+    from proofline.compiler.portable import portable_helpers
+    from proofline.experiments.measurement.inspection import _NN_INTERNAL_DICT_KEYS
+
+    dispatch = portable_helpers("proofline.compiler.specialization", "_dispatch.py")
+    helpers = portable_helpers(__package__, "_live.py")
+    return "\n\n\n".join((
+        "import hashlib\nfrom collections import OrderedDict\nfrom typing import Any as _pl_Any",
+        f"_NN_INTERNAL_DICT_KEYS = frozenset({tuple(sorted(_NN_INTERNAL_DICT_KEYS))!r})",
+        dispatch["_pl_plain"],
+        helpers["_pl_literal"],
+        helpers["_pl_module_signature"],
+    )) + "\n\n\n"
+
+
 def _emit_combined_module(
     all_nodes: Sequence[Any],
     groups: Sequence[Mapping[str, Any]],
@@ -97,6 +112,8 @@ def _emit_combined_module(
     cap: ConstraintIR,
     dtype: str,
     summary: Mapping[str, Any] | None,
+    *,
+    module_signature: str | None = None,
 ) -> str:
     placeholders = [n for n in all_nodes if n.op == "placeholder"]
     get_attrs = [n for n in all_nodes if n.op == "get_attr"]
@@ -114,6 +131,16 @@ def _emit_combined_module(
         f"def run_fused_module(model: torch.nn.Module | Mapping, {', '.join(arg_names)}):" if arg_names else "def run_fused_module(model: torch.nn.Module | Mapping):",
         f'    """{description}"""',
     ]
+    if module_signature is not None:
+        # A mapping explicitly requests graph replay. Only the live-module
+        # form has the original Python program to delegate to on a miss.
+        orchestrator_lines.extend([
+            "    if not isinstance(model, Mapping) and (",
+            "        _pl_execution_mode()",
+            f"        or _pl_module_signature(model) != {module_signature!r}",
+            "    ):",
+            f"        return model({', '.join(arg_names)})",
+        ])
     for ga in get_attrs:
         vn = _safe_ident(ga.name, prefix="attr_")
         var_map[ga] = vn
@@ -173,6 +200,7 @@ def _emit_combined_module(
         + imports
         + "import triton\nimport triton.language as tl\n\n"
         + guard_source()
+        + (_live_helpers() if module_signature is not None else "")
         + _emit_cuda_graph_runner("FusedModuleGraphRunner")
         + "\n"
     )

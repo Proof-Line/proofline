@@ -164,6 +164,17 @@ must not reuse a four-element broadcast. Without `TRITON_INTERPRET=1` set
 before import, CPU calls take the framework path. A static
 `sample_dispatch` describes a plan, not which path ran.
 
+With a **live module**, `run_fused_module(model, *args)` checks the evaluation
+configuration before executing the first group. For example, FX can record
+two reads of one projection as the same attribute. Untying the second
+projection, changing a scalar such as LayerNorm epsilon, installing hooks,
+or enabling training must dispatch to `model(*args)` before any input or
+buffer write. `module_signature` binds the Torch release, module classes,
+plain options, and registered object ties. If it cannot be built, the live
+entry delegates to the original. It does not bind weight bytes, arbitrary
+Python code or external state. A state mapping explicitly requests graph
+replay instead: it cannot supply a missing original Python program.
+
 The CPU simulation does not run `run_fused_module`, simulate FP8 quantization or
 check emitted kernels at target precision. Use the same evaluation-mode
 bindings when testing the generated entry. Neither sample authorizes

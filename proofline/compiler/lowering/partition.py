@@ -160,6 +160,7 @@ class KernelProgram:
     nodes: list[Any]
     operations: Mapping[Any, Expression]
     parameters: frozenset[Any]
+    module_signature: str | None = None  # None for a lifted-state program.
 
     @classmethod
     def bind(

@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from proofline._native.codegen import (
@@ -238,6 +238,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
 
     from proofline._revision import revision as _revision
     from proofline.compiler.fx_capture import capture_for_analysis
+    from proofline.compiler.lowering._live import _pl_module_signature
     from proofline.host.ir import workload_revision
 
     model, sample_input = live.model, live.sample_input
@@ -246,7 +247,9 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
     gm = capture_for_analysis(model, raw_args)
-    program: KernelProgram = KernelProgram.capture(gm)
+    signature = _pl_module_signature(model, assume_eval=True)
+    # An unsupported live configuration always delegates to the caller's module.
+    program = replace(KernelProgram.capture(gm), module_signature=signature or "")
     # The live dialect binds state by path. Value bytes and runtime object
     # identities do not participate in a structural workload revision.
     semantic: str = _revision("fx", {
@@ -264,6 +267,7 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
         "semantic_revision": semantic, "binding_revision": binding,
         "workload_revision": workload_revision(semantic, binding, dtype=base_dtype, eval_mode=True),
         "capture": gm.meta["proofline_capture"],
+        "module_signature": signature,
         "deployment_authorized": False,
     }
     return KernelInvocation(
@@ -477,7 +481,10 @@ def _lower_partition(
         "fp8_epilogue_fused": any_fp8_fused,
     }
 
-    combined_code = _emit_combined_module(nodes, groups, emitted_records, cap, base_dtype, summary)
+    combined_code = _emit_combined_module(
+        nodes, groups, emitted_records, cap, base_dtype, summary,
+        module_signature=program.module_signature,
+    )
     comb_ok, comb_err = _check_ast_valid(combined_code)
     summary["combined_ast_valid"] = comb_ok
     if comb_err is not None:
