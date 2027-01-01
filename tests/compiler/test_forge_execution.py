@@ -57,6 +57,48 @@ def test_forwarding_an_input_does_not_prevent_an_independent_fusion():
     assert report["cpu_semantic_parity"]["verified"]
 
 
+@pytest.mark.parametrize("rank", [2, 3, 4])
+def test_only_elide_a_linear_view_when_it_does_not_escape(rank, tmp_path):
+    import runpy
+
+    class Project(nn.Module):
+        def __init__(self, activate):
+            super().__init__()
+            self.layer = nn.Linear(16, 19)
+            self.activate = activate
+
+        def forward(self, x):
+            y = self.layer(x)
+            return torch.relu(y) if self.activate else y
+
+    x = torch.randn(*(2,) * (rank - 1), 16)
+    plain = Project(False).eval()
+    with torch.no_grad():
+        expected = plain(x)
+    report = lower(plain, x, dtype="fp32")
+    (kernel,) = report["kernels"]
+    # Some Torch versions return a view of a flattened addmm allocation.
+    if expected._base is not None:
+        assert kernel["sample_dispatch"]["route"] == "reference"
+        assert "view" in kernel["fallback_reason"]
+        pytest.importorskip("triton")
+        path = tmp_path / "linear.py"
+        path.write_text(report["combined_code"], encoding="utf-8")
+        with torch.no_grad():
+            actual = runpy.run_path(str(path))["run_fused_module"](plain, x)
+        assert actual._base.shape == expected._base.shape
+        torch.testing.assert_close(actual, expected, check_stride=True, atol=0, rtol=0)
+    else:
+        assert kernel["sample_dispatch"]["route"] == "triton"
+    assert report["cpu_semantic_parity"]["verified"]
+
+    fused = lower(Project(True), x, dtype="fp32")
+    (kernel,) = fused["kernels"]
+    assert kernel["pattern"] == "fused_gemm_epilogue"
+    assert kernel["fx_nodes"] == ["layer", "relu"]
+    assert fused["cpu_semantic_parity"]["verified"]
+
+
 def test_stitched_product_and_saved_residual_own_their_outputs(tmp_path):
     pytest.importorskip("triton", minversion="3.3")
 

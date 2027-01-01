@@ -273,6 +273,16 @@ def capture_for_analysis(model: nn.Module, inputs: tuple[Any, ...]) -> fx.GraphM
     return gm
 
 
+class _SampleShapeProp(ShapeProp):
+    """Record view ownership, which ShapeProp's tensor metadata omits."""
+
+    def run_node(self, n: fx.Node) -> Any:
+        result = super().run_node(n)
+        if type(result) in (torch.Tensor, nn.Parameter):
+            n.meta["proofline_is_view"] = result._base is not None
+        return result
+
+
 @torch.inference_mode(False)
 @torch.no_grad()
 @preserve_rng()
@@ -288,7 +298,7 @@ def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:
         {f"buffer:{name}": buf._version for name, buf in gm.named_buffers()}
     )
     probe, examples = snapshot_call(gm, inputs)
-    ShapeProp(probe).propagate(*examples)
+    _SampleShapeProp(probe).propagate(*examples)
     for name, param in gm.named_parameters():
         if param._version != state_before[f"param:{name}"]:
             raise RuntimeError(
@@ -300,5 +310,6 @@ def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[Any, ...]) -> None:
                 f"Proofline shape probe violated zero-mutation invariant on buffer '{name}'"
             )
     for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
-        if "tensor_meta" in observed.meta:
-            node.meta["tensor_meta"] = observed.meta["tensor_meta"]
+        for key in ("tensor_meta", "proofline_is_view"):
+            if key in observed.meta:
+                node.meta[key] = observed.meta[key]

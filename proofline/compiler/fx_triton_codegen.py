@@ -92,6 +92,10 @@ def _bind_launch(group: dict[str, Any], constraints: ConstraintIR) -> None:
     pattern: str = group["pattern"]
     if pattern == "unfused_fallback":
         return
+    # A fresh result can still be a view of a private allocation, e.g. a
+    # batched Linear on some Torch versions. Only group exits must expose it.
+    if any(node.meta.get("proofline_is_view") for node in group["out_nodes"]):
+        raise ValueError("A dense output allocation cannot preserve a sampled view")
     precision: dict[str, Any] = group["precision"]
     product: bool = pattern == "fused_gemm_epilogue"
     restriction: str = fx_target_restriction(

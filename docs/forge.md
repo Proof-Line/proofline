@@ -143,7 +143,10 @@ individual proofs of intermediate results.
 
 Pointwise and row kernels allocate fresh, dense results and use FP32
 register arithmetic. When a recorded output aliases an operand or requires
-different strides, the operation stays in PyTorch. Vector operations also
+different strides, the operation stays in PyTorch. A view of private storage
+(e.g. a batched Linear result on some PyTorch versions) may disappear inside
+a fused group, but cannot be replaced by an owning tensor at a group exit.
+Vector operations also
 require a common FP16, BF16 or FP32 tensor dtype. For example, projecting
 `2**30 + 1` into FP32 loses the low bit; a passing FP32 comparison cannot
 justify lowering an FP64 add to this kernel. Check `fallback_reason` and
