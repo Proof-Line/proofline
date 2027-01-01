@@ -78,6 +78,22 @@ static void test_live_lean_tcb_if_present() {
     assert(!v_bad.verified);
     assert(v_bad.raw_response.find("non_tile_local_epilogue") != std::string::npos);
 
+    // Algorithm 5 (matrix_chain) & Algorithm 6 (revolve_window) parity from C++23
+    const auto v_mc = cli.check("matrix_chain|256,16,256,16|0,1,*,2,*|0,1,2,*,*");
+    assert(v_mc.verified && v_mc.raw_response.find("flops=4194304->262144") != std::string::npos);
+    const auto v_mc_bad = cli.check("matrix_chain|256,16,256,16|0,1,2,*,*|0,1,*,2,*");
+    assert(!v_mc_bad.verified);
+    const auto v_rev = cli.check(
+        "revolve_window|16|4|4,8,12|block|"
+        "NoTorchFunctionMode,NoTorchDispatchMode,NoForwardAD,NoHooks,"
+        "StepSharedWeights,ZeroClockLeak,NoMutableBuffers");
+    assert(v_rev.verified);
+    const auto v_rev_bad = cli.check(
+        "revolve_window|16|2|4,8,12|block|"
+        "NoTorchFunctionMode,NoTorchDispatchMode,NoForwardAD,NoHooks,"
+        "StepSharedWeights,ZeroClockLeak,NoMutableBuffers");
+    assert(!v_rev_bad.verified);
+
     // Newline injection rejected without desynchronizing stream
     const auto v_nl = cli.check("epilogue|1|bias||bias|1\nping");
     assert(!v_nl.verified && v_nl.raw_response.find("illegal_newline") != std::string::npos);

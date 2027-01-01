@@ -28,6 +28,8 @@ _LAZY_FX = frozenset(
         "build_checkpoint_request",
         "build_epilogue_request",
         "build_fx_rewrite_request",
+        "build_matrix_chain_request",
+        "build_revolve_window_request",
         "extract_fx_dag",
     }
 )
@@ -55,6 +57,8 @@ __all__ = [
     "build_checkpoint_request",
     "build_epilogue_request",
     "build_fx_rewrite_request",
+    "build_matrix_chain_request",
+    "build_revolve_window_request",
     "check_tcb_request",
     "decode_hex_header",
     "encode_hex_header",
