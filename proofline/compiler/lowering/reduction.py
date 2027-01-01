@@ -265,7 +265,7 @@ def _emit_rowwise_reduction_kernel(
         "    N = orig_shape[-1]",
         "    x_2d = x.reshape(-1, N).contiguous()",
         "    rows = x_2d.shape[0]",
-        "    y = torch.empty_like(x_2d)",
+        "    y = torch.empty(orig_shape, device=x.device, dtype=x.dtype)",
     ]
     call_ptrs = ["x_2d"]
     call_strides = ["x_2d.stride(0)"]
@@ -292,11 +292,12 @@ def _emit_rowwise_reduction_kernel(
             l_body.append(f"    {pname}_c = {pname}.reshape(1).contiguous()")
         call_ptrs.append(f"{pname}_c")
     call_ptrs.append("y")
-    call_strides.append("y.stride(0)")
+    # Outputs own their public shape; the kernel flattens leading axes.
+    call_strides.append("N")
     if save_res:
-        l_body.append("    res_out = torch.empty_like(x_2d)")
+        l_body.append("    res_out = torch.empty_like(y)")
         call_ptrs.append("res_out")
-        call_strides.append("res_out.stride(0)")
+        call_strides.append("N")
     call_strides.extend(extra_s)
     eps_call = ", eps" if red_kind != "softmax" else ""
     l_body.extend(
@@ -308,10 +309,7 @@ def _emit_rowwise_reduction_kernel(
             "    )",
         ]
     )
-    if save_res:
-        l_body.append("    return y.reshape(orig_shape), res_out.reshape(orig_shape)")
-    else:
-        l_body.append("    return y.reshape(orig_shape)")
+    l_body.append("    return y, res_out" if save_res else "    return y")
 
     launcher_str = f"def {lfn}({', '.join(l_args)}):\n" + "\n".join(l_body) + "\n"
     header = (

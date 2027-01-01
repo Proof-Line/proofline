@@ -316,12 +316,14 @@ def _emit_gemm_epilogue_kernel(
             l_body.append(f"    {pname}_c = {pname}.reshape(1).contiguous()")
         call_args.append(f"{pname}_c")
 
+    # Allocate the public shape directly. The kernel still addresses a
+    # dense [M, N] array, but the caller must not receive a reshape view.
     if fp8_ep:
         l_body.extend(
             [
-                "    c_fp8 = torch.empty((M, N), device=a.device, dtype=torch.float8_e4m3fn)",
+                "    c_fp8 = torch.empty((*orig_batch, N), device=a.device, dtype=torch.float8_e4m3fn)",
                 f"    n_scale_cols = triton.cdiv(N, {tile.n})",
-                "    scales = torch.empty((M, n_scale_cols), device=a.device, dtype=torch.float32)",
+                "    scales = torch.empty((*orig_batch, n_scale_cols), device=a.device, dtype=torch.float32)",
             ]
         )
         call_args.extend(["c_fp8", "scales"])
@@ -330,22 +332,18 @@ def _emit_gemm_epilogue_kernel(
             "a_2d.stride(1)",
             "stride_bk",
             "stride_bn",
-            "c_fp8.stride(0)",
-            "c_fp8.stride(1)",
-            "scales.stride(0)",
-            "scales.stride(1)",
+            "N", "1", "n_scale_cols", "1",
             *extra_stride_args,
         ]
     else:
-        l_body.append("    c = torch.empty((M, N), device=a.device, dtype=a.dtype)")
+        l_body.append("    c = torch.empty((*orig_batch, N), device=a.device, dtype=a.dtype)")
         call_args.append("c")
         stride_call = [
             "a_2d.stride(0)",
             "a_2d.stride(1)",
             "stride_bk",
             "stride_bn",
-            "c.stride(0)",
-            "c.stride(1)",
+            "N", "1",
             *extra_stride_args,
         ]
 
@@ -370,13 +368,13 @@ def _emit_gemm_epilogue_kernel(
         l_body.extend(
             [
                 "    if return_fp8:",
-                "        return c_fp8.reshape(*orig_batch, N), scales.reshape(*orig_batch, n_scale_cols)",
-                f"    scale_exp = scales.repeat_interleave({tile.n}, dim=1)[:, :N]",
-                "    return (c_fp8.to(torch.float32) * scale_exp).to(a.dtype).reshape(*orig_batch, N)",
+                "        return c_fp8, scales",
+                f"    scale_exp = scales.repeat_interleave({tile.n}, dim=-1)[..., :N]",
+                "    return (c_fp8.to(torch.float32) * scale_exp).to(a.dtype)",
             ]
         )
     else:
-        l_body.append("    return c.reshape(*orig_batch, N)")
+        l_body.append("    return c")
 
     quant_comment = f"    # quant_mode={qmode} | arch={cap.arch} | dtype={eff_dtype} | fp32_accum={fp32_accum} | allow_tf32={allow_tf32}"
     kernel_body_str = (
