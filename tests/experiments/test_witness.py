@@ -147,6 +147,24 @@ def test_bytearray_subclass_metadata_survives_cycle_check() -> None:
     assert _trees_bit_exact_equal(a, b)
 
 
+@pytest.mark.parametrize("check", ["parity", "witness"])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.complex128])
+def test_comparing_views_keeps_both_backing_stores_resizable(check, dtype):
+    from proofline.experiments.measurement.parity import _compare_output_trees
+
+    roots = [torch.arange(6, dtype=torch.float64).to(dtype) for _ in range(2)]
+    ref, cand = (root[1:5] for root in roots)
+    cand[2] += 0.25
+    if check == "parity":
+        result = _compare_output_trees(ref, cand, require_dtype_match=True, atol=0, rtol=0)
+    else:
+        result = _tensor_leaf_witness(ref, cand, path="v", atol=0, rtol=0)
+    assert not result["passed"] and result["max_abs_diff"] == 0.25
+    for root in roots:
+        assert root.untyped_storage().resizable()
+        root.resize_(12)
+
+
 def test_unaligned_cpu_view_uses_legal_native_storage() -> None:
     raw: bytearray = bytearray(1 + 8 * 4)
     reference: torch.Tensor = torch.frombuffer(raw, offset=1, count=4, dtype=torch.float64)
