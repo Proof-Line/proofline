@@ -5,6 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 from runpy import run_path
+from weakref import ref
 
 import pytest
 import torch
@@ -49,6 +50,33 @@ def test_generated_runner_and_dominant_step_have_distinct_abis(
         args = _operands(expression, sizes)
         actual = module[name](*args)
         torch.testing.assert_close(actual, torch.einsum(expression, *args))
+
+
+@pytest.mark.parametrize("entry", ["run_left_to_right_einsum", "run_optimal_einsum"])
+def test_generated_tree_drops_consumed_factors(tmp_path, monkeypatch, entry):
+    equation = "ab,bc,cd,de,ef,fg->ag"
+    sizes = dict(zip("abcdefg", (2, 3, 5, 7, 11, 13, 17), strict=True))
+    plan = pl.synthesize_einsum_kernel(equation, sizes, "h100", dtype="fp32")
+    source = tmp_path / "chain.py"
+    source.write_text(plan["code"], encoding="utf-8")
+    run = run_path(str(source))[entry]
+    args = _operands(equation, sizes)
+    einsum = torch.einsum
+    consumed = []
+    live = []
+
+    def observe(expr, *factors):
+        # The result and its inputs coexist; inputs consumed by an earlier
+        # step should no longer be kept alive by the generated Python frame.
+        result = einsum(expr, *factors)
+        live.append([i for i, item in enumerate(consumed) if item() is not None])
+        consumed.extend(ref(x) for x in factors if all(x is not a for a in args))
+        return result
+
+    monkeypatch.setattr(torch, "einsum", observe)
+    torch.testing.assert_close(run(*args), einsum(equation, *args))
+    assert len(consumed) == len(args) - 2
+    assert live == [[] for _ in range(len(args) - 1)]
 
 
 def test_timed_matrix_entry_cannot_measure_the_cpu_fallback(tmp_path: Path) -> None:

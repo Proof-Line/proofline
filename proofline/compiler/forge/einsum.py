@@ -66,13 +66,19 @@ def _expression(step: Mapping[str, Any]) -> str:
 def _runner(
     name: str, equation: str, count: int, steps: Sequence[Mapping[str, Any]]
 ) -> str:
-    args = ", ".join(f"t{i}" for i in range(count))
+    operands = tuple(f"t{i}" for i in range(count))
+    args = ", ".join(operands)
     lines = [f"def {name}({args}):"]
     for step in steps:
         inputs = ", ".join(step["inputs"])
         lines.append(
             f"    {step['out_var']} = torch.einsum({_expression(step)!r}, {inputs})"
         )
+        # The factor checker consumes every temporary exactly once. Drop
+        # the runner's reference, not storage held by views or autograd.
+        consumed = [key for key in step["inputs"] if key not in operands]
+        if consumed:
+            lines.append(f"    del {', '.join(consumed)}")
     if not steps:
         lines.append(f"    out = torch.einsum({equation!r}, {args})")
     lines.append("    return out")
