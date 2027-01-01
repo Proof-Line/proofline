@@ -18,6 +18,9 @@ alone prints harness metadata. When `worker_entry == "benchmark_trial"`
 warmup=2, iters=9)` on a trusted session export. Use the same environment,
 seed and window across candidates. Save complete successful records as a
 JSON array in `results.json`. Keep failures without timing as diagnostics.
+For issued trials, `record` and summary-only `observe` rows are rejected even
+before the first result. Keep the full `execution` record. A stale worker
+or binding cannot be repaired by changing a key or copying a verdict.
 
 `benchmark_candidate(ref_fn, cand_fn, inputs)` is for external research only;
 a trial key cannot turn that function into the generated program. Do not
@@ -37,7 +40,10 @@ retries are idempotent; conflicting or stale records reject the batch.
 Manual `record` needs `--parity-passed` or `--parity-failed` on the CLI
 and an explicit `parity_passed` boolean in Python or MCP. If no comparison
 was made, do not submit a passing trial.
-For `REISSUE_REQUIRED`, request a new batch, export the new harness
+Check `measurement_domain.kind` before interpreting a winner or fit;
+`reported` means manual research claims, not verified execution.
+For `REISSUE_REQUIRED` (including pre-v3 checkpoints without a pinned
+`worker_revision`), request a new batch, export the new harness
 and remeasure. Old results are quarantined, not calibration data.
 Keep the checkpoint private: it contains the original reports, including
 any submitted PTX. Reload rechecks these claims before rebuilding decisions.

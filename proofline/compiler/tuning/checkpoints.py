@@ -8,7 +8,7 @@ from typing import Any
 
 from proofline import __version__
 from proofline._utils import strict_int
-from proofline.compiler.tuning.execution import issue_programs
+from proofline.compiler.tuning.execution import issue_programs, worker_revision
 from proofline.compiler.tuning.observations import Pending
 from proofline.compiler.tuning.portfolio import _portfolio
 from proofline.compiler.tuning.semantic import TuningQuery
@@ -16,7 +16,7 @@ from proofline.compiler.tuning.worker_protocol import WORKER_PROTOCOL
 from proofline.config import use_config
 
 Record = dict[str, Any]
-EVIDENCE_VERSION = 2
+EVIDENCE_VERSION = 3
 
 
 def empty_results() -> Record:
@@ -73,8 +73,10 @@ def install_plan(state: Record, plan: Record) -> None:
     )
     if plan.get("unplaced_backends"):
         state["unplaced_backends"] = plan["unplaced_backends"]
-    if plan["mode"] == "einsum":
-        state["bench_harness_code"] = issue_programs(state, Pending(state).programs)
+    programs = Pending(state).programs if plan["mode"] == "einsum" else {}
+    source = issue_programs(state, programs)
+    state["bench_harness_code"] = source
+    state["worker_revision"] = worker_revision(source, programs)
 
 
 def open_checkpoint(saved: Record) -> Record:
@@ -95,6 +97,7 @@ def open_checkpoint(saved: Record) -> Record:
         worker == WORKER_PROTOCOL
         and version == EVIDENCE_VERSION
         and saved.get("session_id")
+        and saved.get("worker_revision")
         and saved.get("parity_contract")
         and "tuning_policy" in saved
         and all(
@@ -106,7 +109,13 @@ def open_checkpoint(saved: Record) -> Record:
         return saved
 
     state = dict(saved)
-    for name in ("session_id", "trial_spec", "unplaced_backends", "measurement_domain"):
+    for name in (
+        "session_id",
+        "trial_spec",
+        "unplaced_backends",
+        "measurement_domain",
+        "worker_revision",
+    ):
         state.pop(name, None)
     state.update(
         empty_results(),

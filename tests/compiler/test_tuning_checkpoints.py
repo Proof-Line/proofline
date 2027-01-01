@@ -26,8 +26,22 @@ def _study(path: Path, machine: str = "cpu_avx512") -> pl.OperatorOptSession:
     )
 
 
+def _measure(session: pl.OperatorOptSession, trial: dict) -> dict:
+    worker = session.state_path.with_name("worker.py")
+    worker.write_text(session.worker_source(), encoding="utf-8")
+    measure = runpy.run_path(str(worker))[trial["worker_entry"]]
+    return measure(trial["trial_key"], seed=0, warmup=1, iters=3)
+
+
 @pytest.mark.parametrize(
-    "missing", ["worker_protocol", "evidence_version", "parity_contract", "claim"]
+    "missing",
+    [
+        "worker_protocol",
+        "worker_revision",
+        "evidence_version",
+        "parity_contract",
+        "claim",
+    ],
 )
 def test_retirement_removes_all_decisions_until_remeasurement(
     tmp_path: Path, missing: str
@@ -36,14 +50,9 @@ def test_retirement_removes_all_decisions_until_remeasurement(
     with pl.use_config({"defaults": {"autoopt": {"atol": 0, "rtol": 0}}}):
         session = _study(path)
     trial = session.next_batch(1)[0]
-    row = {
-        "trial_key": trial["trial_key"],
-        "measured_us": 1,
-        "parity_passed": True,
-        "instance_us": {"short": 2},
-    }
+    row = _measure(session, trial)
     assert session.observe([row])["receipts"][0]["promoted"]
-    assert session.export_dispatch_table()["routes"]["short"]
+    assert session.export_dispatch_table()["routes"]["default"]
     old = json.loads(path.read_text())
     if missing == "claim":
         del old["trials"][0]["claim"]
@@ -86,7 +95,7 @@ def test_retirement_removes_all_decisions_until_remeasurement(
         current.status()["n_trials"] == 0
         and current.status()["quarantined_trials"] == 1
     )
-    with pytest.raises(ValueError, match="another tuning session"):
+    with pytest.raises(ValueError, match="issued program"):
         current.observe([row])
     script = tmp_path / "worker.py"
     script.write_text(current.worker_source())
@@ -100,13 +109,25 @@ def test_retirement_removes_all_decisions_until_remeasurement(
     assert Path(winner["path"]).read_text() == fresh["code"]
 
 
-def test_summary_only_version_requires_new_evidence(tmp_path: Path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_historical_reports_without_worker_binding_require_new_evidence(
+    tmp_path: Path, version: int
+):
     path = tmp_path / "session.json"
-    session = _study(path)
-    session.record_trial(session.next_batch(1)[0]["candidate_id"], 1, parity_passed=True)
+    session = _study(path, "h100")
+    trial = session.next_batch(1)[0]
+    assert trial["worker_entry"] is None
+    result = session.record_trial(
+        trial["candidate_id"], 1, parity_passed=True, instance_us={"short": 2}
+    )
+    assert result["promoted"] and session.export_dispatch_table()["routes"]["short"]
+    assert result["measurement_domain"] == {"kind": "reported"}
+    assert not result["deployment_authorized"]
     old = json.loads(path.read_text())
-    old["evidence_version"] = 1
-    del old["trials"][0]["claim"]
+    old["evidence_version"] = version
+    del old["worker_revision"]
+    if version == 1:
+        del old["trials"][0]["claim"]
     path.write_text(json.dumps(old))
     resumed = pl.OperatorOptSession.load(path)
     assert resumed.status()["stop_status"] == "REISSUE_REQUIRED"
@@ -116,8 +137,10 @@ def test_summary_only_version_requires_new_evidence(tmp_path: Path):
 
 def test_cached_decisions_cannot_overrule_the_native_ledger(tmp_path: Path):
     path = tmp_path / "session.json"
-    session = _study(path)
+    # Instance timings are a manual research domain, not issued CPU samples.
+    session = _study(path, "h100")
     a, b = session.next_batch(2)
+    assert a["worker_entry"] is b["worker_entry"] is None
     session.observe(
         [
             {
@@ -173,7 +196,7 @@ def test_changed_measured_implementation_cannot_be_exported(tmp_path: Path):
     path = tmp_path / "session.json"
     session = _study(path)
     trial = session.next_batch(1)[0]
-    session.record_trial(trial["candidate_id"], 2, parity_passed=True)
+    assert session.observe([_measure(session, trial)])["accepted"] == 1
     session.state["candidates"][trial["candidate_id"]]["code"] = "# not measured"
     out = tmp_path / "best.py"
     with pytest.raises(ValueError, match="stale"):
@@ -230,12 +253,7 @@ def test_diagnostic_veto_is_replayed_from_the_original_claim(tmp_path: Path):
 def test_replay_is_atomic_for_out_of_order_or_duplicate_trials(tmp_path: Path):
     path = tmp_path / "session.json"
     session = _study(path)
-    session.observe(
-        [
-            {"trial_key": trial["trial_key"], "measured_us": 5, "parity_passed": True}
-            for trial in session.next_batch(2)
-        ]
-    )
+    session.observe([_measure(session, trial) for trial in session.next_batch(2)])
     saved = path.read_bytes()
     a, b = session.state["trials"]
     for invalid in ([b, a], [a, a]):
@@ -259,6 +277,12 @@ def test_reload_replays_raw_worker_checks_not_just_ids(tmp_path: Path):
     )
     assert session.observe([row])["accepted"] == 1
     saved = json.loads(path.read_text())
+    trial = saved["trials"][0]
+    execution = trial.pop("execution")
+    path.write_text(json.dumps(saved))
+    with pytest.raises(ValueError, match="Missing execution record"):
+        pl.OperatorOptSession.load(path)
+    trial["execution"] = execution
     saved["trials"][0]["execution"]["window"]["checks"] -= 1
     path.write_text(json.dumps(saved))
     with pytest.raises(ValueError, match="Incomplete parity window"):

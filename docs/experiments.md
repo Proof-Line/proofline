@@ -255,7 +255,9 @@ proofline autoopt next --state build/tuning.json --batch-size 2 --json
 harnesses and receipts carry the program, binding, workload and constraint
 revisions. Keep the emitted `trial_key` for [worker retries](forge.md).
 The `harness` action returns `bench_harness_code`; `export` writes the
-parity-verified winner to `out`.
+tuning winner to `out`. Check `measurement_domain`: a `reported` winner
+is a manual research result. Neither manual nor issued worker results
+authorize deployment.
 
 A direct `--spec-json` descriptor and an `--ir` selection enter the same
 operator search. To reproduce a site's portfolio from its geometry alone,

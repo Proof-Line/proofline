@@ -10,7 +10,7 @@ from proofline._revision import json_digest
 from proofline._utils import strict_int
 from proofline.compiler.forge.refinement import review_fixed
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
-from proofline.compiler.tuning.execution import bind_measurement_domain
+from proofline.compiler.tuning.execution import bind_measurement_domain, worker_revision
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
@@ -104,6 +104,12 @@ class Snapshot(_Catalog):
         candidates: list[tuning.Candidate] = [
             self.bind(row) for row in state["candidates"].values()
         ]
+        source = state.get("bench_harness_code")
+        if (
+            not isinstance(source, str)
+            or worker_revision(source, self.programs) != state["worker_revision"]
+        ):
+            raise ValueError("The saved worker or its issued programs are stale")
         self.session: tuning.TuningSession = tuning.TuningSession(
             self.session_id,
             state["model_floor_us"],

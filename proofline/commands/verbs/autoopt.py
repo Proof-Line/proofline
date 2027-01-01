@@ -158,7 +158,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     prc: CommandParser = sub.add_parser(
         "record",
-        help="Record measured trial + hardware evidence and spawn mutated next candidate",
+        help="Report a manual trial without a worker entry; use observe for issued trials",
     )
     prc.add_argument("--state", required=True)
     prc.add_argument("--candidate-id", required=True)
@@ -175,7 +175,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     ph: CommandParser = sub.add_parser(
         "harness",
-        help="Export the runnable paired benchmark & FP32 parity harness from a session",
+        help="Export the paired benchmark and parity harness from a session",
     )
     ph.add_argument("--state", required=True)
     ph.add_argument("--out", default=None)
@@ -188,7 +188,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pst.add_argument("--json", action="store_true")
 
     pex: CommandParser = sub.add_parser(
-        "export", help="Export winning parity-verified kernel source from a session"
+        "export", help="Export the tuning winner for inspection, not as a verified replacement"
     )
     pex.add_argument("--state", required=True)
     pex.add_argument("--out", required=True)

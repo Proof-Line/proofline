@@ -11,7 +11,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
-from proofline._revision import json_digest
+from proofline._revision import json_digest, revision
 from proofline._utils import strict_float, strict_int
 from proofline.compiler.forge.einsum import BASELINE_ENTRY, TREE_ENTRY
 from proofline.compiler.tuning.worker_protocol import (
@@ -80,6 +80,15 @@ def issue_programs(state: Record, bindings: Mapping[str, Record]) -> str:
     code = "\n\n".join(lines) + "\n"
     ast.parse(code)
     return code
+
+
+def worker_revision(source: str, bindings: Mapping[str, Record]) -> str:
+    """Bind the exported file and all entries (including unmeasured ones).
+
+    Recompute from the saved source and current catalog, never by executing
+    the file or silently regenerating it with a different compiler.
+    """
+    return revision("autoopt-worker", (source, bindings))
 
 
 def _record(value: Any, *keys: str) -> Record:
@@ -204,8 +213,11 @@ def _check_window_report(
 def read_execution(row: Mapping[str, Any], expected: Record | None) -> Record | None:
     """A remote record is still a claim. Replay its binding and arithmetic, not its code."""
     if "execution" not in row:
-        if "speedup_vs_ref_x" in row or "max_rel_diff" in row:
-            raise ValueError("Missing execution record; regenerate the worker")
+        if expected is not None or "speedup_vs_ref_x" in row or "max_rel_diff" in row:
+            raise ValueError(
+                "Missing execution record; regenerate the worker. "
+                "Manual and issued measurement domains are separate"
+            )
         return None
     report = row["execution"]
     if not isinstance(report, dict) or report.get("kind") != GENERATED:

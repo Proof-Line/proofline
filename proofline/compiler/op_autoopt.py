@@ -66,6 +66,7 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
     """Format any `op_autoopt` report (`plan`, `proposal`, `trial`, `status`, `mutation`) concisely."""
     kind = str(report.get("kind", "autoopt"))
     lines: list[str] = []
+    basis = (report.get("measurement_domain") or {}).get("kind", "unmeasured")
     if kind == "operator_autoopt_plan":
         lines.append(
             f"Proofline AutoOpt [Plan] | mode={report['mode']} | gpu={report['device']} ({report['arch']}) | dtype={report['dtype']}"
@@ -90,7 +91,7 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
         return "\n".join(lines)
     if kind == "operator_autoopt_status":
         lines.append(
-            f"Proofline AutoOpt [Status] | gpu={report['gpu']} | round={report['round']}/{report['max_rounds']} | stop={report['stop_status']}"
+            f"Proofline AutoOpt [Status] | gpu={report['gpu']} | round={report['round']}/{report['max_rounds']} | stop={report['stop_status']} | evidence={basis}"
         )
         lines.append(
             f"  Best        : id={report['best_candidate_id']} | measured={report['best_measured_us']} us | eff={report['best_efficiency']*100:.1f}% of floor ({report['model_floor_us']} us)"
@@ -105,7 +106,7 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
     if kind == "operator_autoopt_trial_result":
         t = report["trial"]
         lines.append(
-            f"Proofline AutoOpt [Trial R{t['round']}] | id={t['candidate_id']} | measured={t['measured_us']} us | parity={t['parity_passed']} | promoted={report['promoted']}"
+            f"Proofline AutoOpt [Trial R{t['round']}] | id={t['candidate_id']} | measured={t['measured_us']} us | parity={t['parity_passed']} | promoted={report['promoted']} | evidence={basis}"
         )
         lines.append(
             f"  Next        : stop={report['stop_status']} | spawned={report['spawned_candidate_id']} | best={report['best_candidate_id']} ({report['best_measured_us']} us, eff={report['best_efficiency']*100:.1f}%)"

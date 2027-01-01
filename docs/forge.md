@@ -723,8 +723,16 @@ and complex errors are evaluated in double precision relative to the
 reference, without first rounding to FP32. A mismatch discards the window;
 no partial median or speedup is reported.
 
-For proposals without a worker entry, independent manual reports remain
-available in a separate reporting session. A minimal report contains `trial_key`, `measured_us` and `parity_passed`.
+The proposal fixes which evidence is required. For a `benchmark_trial`
+entry, submit the whole successful result to `observe`. A summary with a
+correct key, time and parity flag cannot start a manual session for that
+entry, even as the first observation. `record_trial` cannot bypass this rule.
+
+For proposals **without** a worker entry, independent manual reports remain
+available in a separate reporting session. A minimal report contains
+`trial_key`, `measured_us` and `parity_passed`. Its `reported` domain can
+rank hypotheses and inform a local fit; promotion there means best reported
+trial, not independently verified execution.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
 
@@ -734,7 +742,11 @@ an explicit boolean `parity_passed`. On the CLI supply exactly one of
 time must now provide the actual check result. A reported pass is a worker
 claim, not proof that the implementation is safe to install.
 
-Sessions without a current evidence version (v2), worker protocol or
+Checkpoint evidence v3 pins `worker_revision` over the standalone source and
+every issued binding, including pending programs. The portable worker report
+format remains v2. Reload checks the saved source and reconstructed bindings
+without running the file. A changed worker or issued entry is stale.
+Sessions lacking the current evidence version, worker revision, protocol or
 replayable keyed claims open with `stop_status="REISSUE_REQUIRED"`. Inspection leaves the
 file untouched. Historical times cannot set a winner, calibration or
 routes, and the old harness cannot be exported. Request a new batch to

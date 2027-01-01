@@ -350,6 +350,7 @@ class OperatorOptSession:
         ]
         return {
             "kind": "operator_autoopt_proposal",
+            **self._selection_scope(),
             **identity(state),
             "constraint_revision": revision,
             "round": state["round"],
@@ -380,7 +381,7 @@ class OperatorOptSession:
         heldout_us: Mapping[str, float] | None = None,
         ref_median_us: float | None = None,
     ) -> dict[str, Any]:
-        """Record a reported result. Like observe(), require an explicit parity decision."""
+        """Record a manual result only for a proposal without an issued worker entry."""
         self._refresh()
         self._require_active()
         cid: str = str(candidate_id).strip()
@@ -408,6 +409,7 @@ class OperatorOptSession:
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
         return {
             "kind": "operator_autoopt_trial_result",
+            **self._selection_scope(),
             **identity(self.state),
             "trial": {k: v for k, v in trial.items() if k != "claim"},
             "promoted": receipt["promoted"],
@@ -511,6 +513,7 @@ class OperatorOptSession:
             self._projected = json_digest(state)
         return {
             "kind": "operator_autoopt_batch_result",
+            **self._selection_scope(),
             **identity(state),
             "session_id": snapshot.session_id,
             "accepted": accepted,
@@ -604,6 +607,7 @@ class OperatorOptSession:
         # An exported tuning choice is not permission to replace a user program.
         return {
             "measurement_domain": self.state.get("measurement_domain"),
+            "worker_revision": self.state.get("worker_revision"),
             "deployment_authorized": False,
         }
 
@@ -766,7 +770,7 @@ class OperatorOptSession:
         self._refresh()
         best_id: str | None = self.state.get("best_candidate_id")
         if not best_id:
-            raise ValueError("No parity-verified winning candidate has been promoted yet")
+            raise ValueError("No winning candidate has been promoted in this tuning domain")
         best_cand: dict[str, Any] = self.state["candidates"][best_id]
         code: str | None = best_cand.get("code")
         if not code:

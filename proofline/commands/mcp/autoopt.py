@@ -103,6 +103,8 @@ def description() -> dict[str, Any]:
             "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status', 'harness', 'export'), "
             "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate'). "
             "Use spec or an inline ir plus optional region and linkage fields. Select gpu or inline constraints for plan, init and mutate. Session actions reuse the saved target. "
+            "Use observe with complete benchmark_trial results for issued entries. "
+            "Manual record is for proposals without a worker entry. Export does not authorize deployment. "
             "Omit floor_us to estimate the current reduction geometry; other operators inherit the configured floor."
         ),
         "inputSchema": {

@@ -123,6 +123,56 @@ def test_equal_outputs_and_correct_keys_do_not_bind_an_external_callable(
     assert not session.state["calibration"]["ratios"]
 
 
+def test_issued_key_cannot_start_a_reported_session_without_a_worker_result(
+    tmp_path: Path,
+):
+    session, (trial, _), worker = _issue(tmp_path)
+    row = _measure(worker, trial)
+    # Even keeping the actual timing and correct parity is not enough. Test
+    # the first observation so there is no prior domain to reject a downgrade.
+    summary = {
+        name: row[name] for name in ("trial_key", "measured_us", "parity_passed")
+    }
+    before = session.state_path.read_bytes()
+    with pytest.raises(ValueError, match="Missing execution record"):
+        session.observe([summary])
+    with pytest.raises(ValueError, match="Missing execution record"):
+        session.record_trial(
+            trial["candidate_id"], row["measured_us"], parity_passed=True
+        )
+    assert session.state_path.read_bytes() == before
+    restored = pl.OperatorOptSession.load(session.state_path)
+    assert restored.status()["measurement_domain"] is None
+    assert not restored.status()["calibration"]["ratios"]
+    assert not restored.export_dispatch_table()["routes"]
+    with pytest.raises(ValueError, match="No .*winning candidate"):
+        restored.export_winner(tmp_path / "unmeasured.py")
+    assert not (tmp_path / "unmeasured.py").exists()
+    assert restored.observe([row])["receipts"][0]["promoted"]
+
+
+@pytest.mark.parametrize("change", ["harness", "source", "entry"])
+def test_issued_worker_stays_bound_to_every_pending_program(
+    tmp_path: Path, change: str
+):
+    session, (_, trial), _worker = _issue(tmp_path)
+    before = session.state_path.read_bytes()
+    candidate = session.state["candidates"][trial["candidate_id"]]
+    if change == "harness":
+        session.state["bench_harness_code"] += "\n# stale worker"
+    elif change == "source":
+        candidate["code"] += "\n# not issued"
+    else:
+        candidate["config"]["entry_point"] = "unrelated"
+    for read in (session.worker_source, session.request_batch, session.save):
+        with pytest.raises(ValueError, match="stale"):
+            read()
+        assert session.state_path.read_bytes() == before
+    session.state_path.write_text(json.dumps(session.state))
+    with pytest.raises(ValueError, match="stale"):
+        pl.OperatorOptSession.load(session.state_path)
+
+
 def test_ambiguous_or_incompatible_worker_results_cannot_update_a_batch(tmp_path: Path):
     session, (a, b), worker = _issue(tmp_path)
     first, second = _measure(worker, a), _measure(worker, b)
