@@ -11,6 +11,7 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
+from proofline.compiler.fx_rewrites import prune_unused
 from proofline.discovery.policies import FXPass
 
 
@@ -52,7 +53,7 @@ class RewriteSession:
         for phase in passes:
             rewrite = getattr(self, FXPass(phase).value)
             rewrite()
-            self.graph.graph.eliminate_dead_code()
+            prune_unused(self.graph)
         self.graph.recompile()
 
     def norm_affine(self) -> None:
@@ -495,6 +496,8 @@ class RewriteSession:
             changed_chain = False
             modules = dict(gm.named_modules())
             for node in list(gm.graph.nodes):
+                if not node.users:
+                    continue
                 if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
                     m2 = modules.get(str(node.target))
                     prev = node.args[0]
@@ -537,6 +540,6 @@ class RewriteSession:
                                 "dims": [d_in, d_mid, d_out],
                             }
                         )
-                        gm.graph.eliminate_dead_code()
+                        prune_unused(gm)
                         changed_chain = True
                         break

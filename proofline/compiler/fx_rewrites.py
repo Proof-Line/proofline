@@ -533,14 +533,25 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
         root.replace_all_uses_with(replacement)
         values[members[0]] = replacement
 
-    # FX's default DCE lacks a general effect model. Region barriers preserve
-    # in-place methods and side effects even with zero explicit data users.
-    for node in reversed(list(gm.graph.nodes)):
+    prune_unused(gm, effects)
+    gm.recompile()
+    return stats
+
+
+def prune_unused(gm: fx.GraphModule, effects: set[fx.Node] | None = None) -> None:
+    """Remove dead values without erasing writes, random draws or opaque calls.
+
+    A native plan already identifies the barriers in its source graph. Passes
+    without a plan must derive them from the current graph before pruning.
+    """
+    nodes = list(gm.graph.nodes)
+    if effects is None:
+        region = capture_fx(gm)
+        effects = {nodes[op.id] for op in region.operations if op.barrier}
+    for node in reversed(nodes):
         if not node.users and node.op not in ("output", "placeholder") and node not in effects:
             gm.graph.erase_node(node)
     gm.graph.lint()
-    gm.recompile()
-    return stats
 
 
 def _input_contiguity_flags(supplied: tuple[Any, ...], placeholder_count: int) -> list[bool] | None:
