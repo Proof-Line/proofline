@@ -132,6 +132,14 @@ __all__ = [
     "precision_bandwidth_pareto_floor",
     "mixed_precision_lagrangian_floor",
     "launch_hidden_dag_bounds",
+    # Irregular Gather, Atomic Contention, Skewed Block-Sparse & Workload Contracts
+    "irregular_gather_io_bound",
+    "atomic_contention_bounds",
+    "dcnv4_gather_and_atomic_bounds",
+    "block_sparse_attention_bounds",
+    "CustomKernelWorkloadContract",
+    "contract_workload_revision",
+    "compare_ref_vs_kernel_contracts",
 ]
 
 
@@ -3326,3 +3334,14 @@ def launch_hidden_dag_bounds(
         "graph_floor": graph_floor,
         "max_cuda_graph_speedup": eager_floor / graph_floor if graph_floor > 0 else 1.0,
     }
+
+
+from .irregular_bounds import (  # noqa: E402
+    CustomKernelWorkloadContract,
+    atomic_contention_bounds,
+    block_sparse_attention_bounds,
+    compare_ref_vs_kernel_contracts,
+    contract_workload_revision,
+    dcnv4_gather_and_atomic_bounds,
+    irregular_gather_io_bound,
+)
