@@ -37,6 +37,11 @@ A pass covers the checked bindings and calls, not all future inputs or states.
 proofline verify fx model.py:Block --input 4,64 --semantics algebraic --stress-layouts --json
 ```
 
+FX tracing and its diagnostic retry require already constructed,
+self-contained modules. Remove global hooks, external writable caches or
+stateful closures from the experiment first. A refusal is not a matching
+Python exception, and copying a module does not isolate its class or globals.
+
 ## 3. Probe live PyTorch operator contracts
 
 Verify Proofline's static `_PURE`, `_VIEWS`, and contiguous-output tables

@@ -825,6 +825,7 @@ def _class_has_unisolated_state(
     mod_cls: type,
     *,
     is_root_module: bool = False,
+    inspect_constructor: bool = True,
     _cls_seen: set[int] | None = None,
 ) -> bool:
     """Check class MRO (for both `nn.Module` AND custom helper classes, including ALL callable dunder methods & class metadata content!) for mutable class-level state, shared callable objects, properties, or method attrs/closures/globals/class writes."""
@@ -856,6 +857,10 @@ def _class_has_unisolated_state(
         is_safe_std = is_genuine_std_cls
         fields: tuple[str, ...] | None = _static_namedtuple_fields(cls) if _is_clean_namedtuple_class(cls) else None
         for attr_name, attr_val in cls.__dict__.items():
+            if not inspect_constructor and attr_name == "__init__" and type(attr_val) is types.FunctionType:
+                # FX receives a constructed module. Its initialization may
+                # use training data or randomness not used by forward.
+                continue
             if attr_name in ("forward", "__call__"):
                 if isinstance(attr_val, (types.FunctionType, classmethod, staticmethod)):
                     raw_fn = attr_val.__func__ if isinstance(attr_val, (classmethod, staticmethod)) else attr_val

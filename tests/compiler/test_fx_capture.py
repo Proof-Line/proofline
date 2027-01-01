@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from proofline import optimize_fx_module
+from proofline import optimize_fx_module, verify_fx_equivalence
 
 
 class _ReadState(nn.Module):
@@ -52,3 +52,42 @@ def test_no_address_reads_before_checking_the_original_capture(semantics, buffer
         optimize_fx_module(model, x if buffer else lazy, semantics=semantics)
     assert torch._C._is_cow_tensor(owner) and torch._C._is_cow_tensor(lazy)
     assert owner._version == lazy._version == 0
+
+
+@pytest.mark.parametrize("check", [optimize_fx_module, verify_fx_equivalence])
+def test_reject_non_local_state_before_tracing_either_branch(check):
+    events = []
+
+    class Closure(nn.Module):
+        def forward(self, x):
+            events.append(1)
+            return x + 1
+
+    class ClassCache(nn.Module):
+        history = []
+
+        def forward(self, x):
+            self.history.append(1)
+            return x + 1
+
+    hooked = nn.ReLU()
+    hooked.register_forward_hook(lambda *args: events.append(2))
+    for m in (Closure(), ClassCache(), hooked):
+        with pytest.raises(ValueError, match="isolate"):
+            check(m, torch.zeros(4))
+        assert not events and not ClassCache.history
+
+    class Meta(type):
+        def __getattribute__(cls, name):
+            events.append(name)
+            return super().__getattribute__(name)
+
+    class Custom(nn.Module, metaclass=Meta):
+        def forward(self, x):
+            return x
+
+    model = Custom()
+    events.clear()
+    with pytest.raises(ValueError, match="isolate"):
+        check(model, torch.zeros(4))
+    assert not events

@@ -9,7 +9,20 @@ import torch
 from torch import fx, nn
 from torch.fx.passes.shape_prop import ShapeProp
 
+from proofline.experiments.measurement.code_inspection import _class_has_unisolated_state
+from proofline.experiments.measurement.copy_policy import (
+    _HOOK_DICT_ATTRS,
+    _has_global_nn_module_hooks,
+)
+from proofline.experiments.measurement.inspection import (
+    _static_module_registry,
+    _static_named_modules,
+)
 from proofline.experiments.measurement.oracle import snapshot_call
+from proofline.experiments.measurement.type_inspection import (
+    _has_custom_metaclass_getattribute,
+    _static_cls_attr,
+)
 
 
 _SKIP_IDENTITY_SCAN_ROOTS: frozenset[str] = frozenset(
@@ -144,7 +157,27 @@ def _reject_untraceable_identity_ops(model: nn.Module) -> None:
                 queue.append((const, globs, closure_map, owner_mod, f"{label}.<nested>"))
 
 
+def _check_scope(model: nn.Module) -> None:
+    """Only inspect trusted, already constructed modules with local state."""
+    if _has_global_nn_module_hooks():
+        raise ValueError("Cannot isolate global module hooks for FX")
+    for _, sub in _static_named_modules(model):
+        if _has_custom_metaclass_getattribute(type(sub)) or (
+            _static_cls_attr(type(sub), "__getattribute__") is not object.__getattribute__
+        ):
+            raise ValueError("Cannot isolate custom attribute lookup for FX")
+        for name in _HOOK_DICT_ATTRS:
+            hooks = _static_module_registry(sub, name)
+            if not isinstance(hooks, dict) or dict.__len__(hooks):
+                raise ValueError("Cannot isolate module hooks for FX")
+        if not isinstance(sub, fx.GraphModule) and _class_has_unisolated_state(
+            type(sub), is_root_module=sub is model, inspect_constructor=False
+        ):
+            raise ValueError("Cannot isolate non-local Python state for FX")
+
+
 def _evaluation_copy(model: nn.Module) -> nn.Module:
+    _check_scope(model)
     private, _ = snapshot_call(model, ())
     return private.eval()
 

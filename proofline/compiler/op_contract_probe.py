@@ -1683,6 +1683,7 @@ def verify_fx_equivalence(
     allow_all_exceptions: bool = True,
 ) -> FxEquivalenceReport:
     """Differentially verify `optimize_fx_module(model, example_inputs)` across `num_calls` runs."""
+    from proofline.compiler.fx_capture import _check_scope
     from proofline.compiler.fx_rewrites import optimize_fx_module
 
     if num_calls < 1:
@@ -1693,6 +1694,9 @@ def verify_fx_equivalence(
     )
     failures: list[FxEquivalenceFailure] = []
 
+    # A refusal is not an execution error. Never retry unsafe code to
+    # decide whether its exception would have matched the compiler's.
+    _check_scope(model)
     ref, ref_args = snapshot_call(model, supplied)
     before_model_state = _snapshot_state(model)
 
