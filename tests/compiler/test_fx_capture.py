@@ -1,0 +1,54 @@
+"""An FX rewrite starts with a private, checked capture of the eager program."""
+
+import pytest
+import torch
+from torch import nn
+
+from proofline import optimize_fx_module
+
+
+class _ReadState(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = nn.Parameter(torch.zeros(4), requires_grad=False)
+        self.weight.add_(1).add_(2)
+        self.register_buffer(
+            "values", torch.frombuffer(bytearray(20), offset=4, dtype=torch.float32)
+        )
+        self.values.add_(1).add_(2).add_(3)
+
+    def forward(self, x):
+        return x + self.weight + self.values
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+def test_trace_and_shape_probe_preserve_original_allocation_and_counters(semantics):
+    ref = _ReadState()
+    x = torch.zeros(4)
+    opt, _ = optimize_fx_module(ref, x, semantics=semantics)
+    assert isinstance(opt, torch.fx.GraphModule)
+    assert torch.equal(ref(x), opt(x))
+    assert opt.weight._version == ref.weight._version == 2
+    assert opt.values._version == ref.values._version == 3
+    assert opt.values.data_ptr() % 64 == ref.values.data_ptr() % 64
+    assert not opt.values.untyped_storage().resizable()
+    opt.weight.add_(1)
+    opt.values.add_(1)
+    assert ref.weight.eq(3).all() and ref.values.eq(6).all()
+
+
+@pytest.mark.parametrize("semantics", ["exact", "algebraic"])
+@pytest.mark.parametrize("buffer", [True, False])
+def test_no_address_reads_before_checking_the_original_capture(semantics, buffer):
+    if not hasattr(torch, "_lazy_clone") or not hasattr(torch._C, "_is_cow_tensor"):
+        pytest.skip("COW is not available in this Torch")
+    x = torch.ones(4)
+    owner = torch.zeros_like(x)
+    lazy = torch._lazy_clone(owner)
+    model = nn.Identity()
+    if buffer:
+        model.register_buffer("state", lazy)
+    with pytest.raises(ValueError, match="snapshot"):
+        optimize_fx_module(model, x if buffer else lazy, semantics=semantics)
+    assert torch._C._is_cow_tensor(owner) and torch._C._is_cow_tensor(lazy)
+    assert owner._version == lazy._version == 0

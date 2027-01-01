@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import dis
 import operator
 from dataclasses import dataclass
@@ -17,6 +16,9 @@ from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
+from proofline.experiments.measurement.inputs import _validate_supported_input_graph
+from proofline.experiments.measurement.oracle import snapshot_call
+from proofline.experiments.measurement.runtime import preserve_rng
 from proofline.semantics import Effect, Region, capture_fx
 
 
@@ -669,9 +671,14 @@ def _reject_untraceable_identity_ops(model: nn.Module) -> None:
                 queue.append((const, globs, closure_map, owner_mod, f"{label}.<nested>"))
 
 
+def _evaluation_copy(model: nn.Module) -> nn.Module:
+    private, _ = snapshot_call(model, ())
+    return private.eval()
+
+
 def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
-    _reject_untraceable_identity_ops(model)
-    snapshot: nn.Module = copy.deepcopy(model).eval()
+    snapshot = _evaluation_copy(model)
+    _reject_untraceable_identity_ops(snapshot)
     if next(snapshot.buffers(), None) is None:
         return fx.symbolic_trace(snapshot)
     # FX normally reads buffers as constants. Keep buffer operations in
@@ -683,7 +690,7 @@ def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
     except fx.proxy.TraceError:
         # A Python branch on a constant buffer shape can still be handled
         # by the legacy tracer. Restart with an untouched evaluation copy.
-        return fx.symbolic_trace(copy.deepcopy(model).eval())
+        return fx.symbolic_trace(_evaluation_copy(model))
     return fx.GraphModule(snapshot, graph)
 
 
@@ -698,8 +705,8 @@ def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> N
     state_before.update(
         {f"buffer:{name}": buf._version for name, buf in gm.named_buffers()}
     )
-    probe: fx.GraphModule = copy.deepcopy(gm)
-    ShapeProp(probe).propagate(*inputs)
+    probe, examples = snapshot_call(gm, inputs)
+    ShapeProp(probe).propagate(*examples)
     for name, param in gm.named_parameters():
         if param._version != state_before[f"param:{name}"]:
             raise RuntimeError(
@@ -723,6 +730,8 @@ def _input_contiguity_flags(supplied: tuple[Any, ...], placeholder_count: int) -
     return None
 
 
+@torch.inference_mode(False)
+@preserve_rng()
 def optimize_fx_module(
     model: nn.Module,
     example_input: Any,
@@ -747,29 +756,24 @@ def optimize_fx_module(
     supplied: tuple[Any, ...] = (
         tuple(example_input) if isinstance(example_input, (tuple, list)) else (example_input,)
     )
-    devices: set[int] = {
-        tensor.get_device()
-        for tensor in (*supplied, *model.parameters(), *model.buffers())
-        if isinstance(tensor, torch.Tensor) and tensor.is_cuda
-    }
-    with torch.random.fork_rng(devices=sorted(devices)):
-        gm: fx.GraphModule = _trace_snapshot(model)
-        placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
-        if supplied and all(isinstance(x, int) for x in supplied):
-            for ph in placeholders:
-                ph.meta["proofline_input_pure"] = True
+    _validate_supported_input_graph(supplied)
+    gm: fx.GraphModule = _trace_snapshot(model)
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    if supplied and all(isinstance(x, int) for x in supplied):
+        for ph in placeholders:
+            ph.meta["proofline_input_pure"] = True
+    else:
+        for ph, arg in zip(placeholders, supplied):
+            ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
+    if semantics != "exact" and policy.enabled.intersection(
+        {"identities", "matrix_chain", "eval_batch_norm"}
+    ):
+        inputs: tuple[torch.Tensor, ...]
+        if supplied and all(torch.is_tensor(x) for x in supplied):
+            inputs = supplied
         else:
-            for ph, arg in zip(placeholders, supplied):
-                ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
-        if semantics != "exact" and policy.enabled.intersection(
-            {"identities", "matrix_chain", "eval_batch_norm"}
-        ):
-            inputs: tuple[torch.Tensor, ...]
-            if supplied and all(torch.is_tensor(x) for x in supplied):
-                inputs = tuple(x.detach().clone() for x in supplied)
-            else:
-                inputs = (torch.zeros(*example_input, dtype=torch.float32),)
-            _propagate_shapes(gm, inputs)
+            inputs = (torch.zeros(*example_input, dtype=torch.float32),)
+        _propagate_shapes(gm, inputs)
     orig_tcb_snapshot: tuple[str, str, str] | None = None
     in_contig = _input_contiguity_flags(supplied, len(placeholders))
     if tcb != "off":
@@ -837,7 +841,7 @@ def optimize_fx_module(
             )
             stats_exact["tcb_fallback"] = max(1, int(stats_exact.get("tcb_fallback", 0)))
             return gm_exact, stats_exact
-        untouched = copy.deepcopy(model)
+        untouched = _evaluation_copy(model)
         zero_stats = dict.fromkeys(stats, 0)
         zero_stats["tcb_verified"] = 0
         zero_stats["tcb_fallback"] = 2
@@ -888,7 +892,7 @@ def optimize_fx_module(
         else:
             # Conservative fallback: return an untraced deep copy of the original model
             # (never re-tracing a potentially divergent FX graph) and verify it too.
-            untouched = copy.deepcopy(model)
+            untouched = _evaluation_copy(model)
             fb_rep = verify_model_equivalence(
                 model,
                 untouched,
