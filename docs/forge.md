@@ -35,6 +35,24 @@ rates, `--kernels` for a different launch count, or explicit per-kernel
 model in `semantic_chain` alongside the timing source. `--measured-us`
 remains a separate observation.
 
+### Lowering a tensor DAG to Torch
+
+The [local Torch lowerer](../proofline/compiler/forge/tensor_dag.py) consumes
+a frozen DAG and its matching placements, without searching again. It
+binds operands by symbol, not display text or order of first use. Its
+generated `prepare_tensor_dag(*operands)` returns the frozen factors
+needed by `run_tensor_dag(*operands, *cache)`. Rebuild that cache whenever
+a frozen input changes. No global cache tracks callers.
+
+Each materialized product becomes one `torch.matmul`. Each supported
+rank-two epilogue becomes a `torch.addmm` reading the **matrix operands**,
+even when another branch needs the materialized result. Other supported
+calls are addition, transpose of the last two axes and last-axis softmax.
+The [execution tests](../tests/compiler/test_tensor_dag.py) check both
+phases and count Torch calls. These calls do not establish a hardware
+kernel count, launch regime or distribution of rounding errors. This
+lowerer is not an AutoOpt target worker.
+
 ## Which polynomial bounds apply?
 
 Only a registered built-in identifier, never a Python callable's display name,
