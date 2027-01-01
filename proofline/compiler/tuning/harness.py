@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from proofline.compiler.forge.policy import harness_parameters
+from proofline.compiler.portable import inline_imports
 from proofline.config import effective_settings
 
 
@@ -54,9 +55,6 @@ TARGET_DTYPE = {str(dtype)!r}
 def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
     """Bundle ordinary Python source, pinning just the public entry's defaults."""
     root = Path(__file__).parent
-    body = (root / "worker.py").read_text(encoding="utf-8")
-    # Inline local dependencies without depending on import formatting.
-    lines = body.splitlines(keepends=True)
     measurement = root.parents[1] / "experiments/measurement"
     sources = {
         "proofline.experiments.measurement.operands": measurement / "operands.py",
@@ -64,17 +62,7 @@ def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
         "proofline.experiments.measurement.values": measurement / "values.py",
         ".worker_protocol": root / "worker_protocol.py",
     }
-    for node in reversed(ast.parse(body).body):
-        if not isinstance(node, ast.ImportFrom):
-            continue
-        name = "." * node.level + (node.module or "")
-        if name in sources:
-            lines[node.lineno - 1 : node.end_lineno] = [
-                sources[name].read_text(encoding="utf-8")
-            ]
-        elif node.level or name.startswith("proofline"):
-            raise ValueError(f"Unexpected worker dependency: {name}")
-    body = "".join(lines)
+    body = inline_imports(root / "worker.py", sources)
     wrapper = f"""
 def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}, trial_key=None):
     result = _benchmark_candidate(
