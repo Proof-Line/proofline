@@ -143,18 +143,48 @@ for attr, val in list(vars(cand_mod).items()):
                         captured[self._kname] = (self._inner, a, dict(kw))
                     return launcher(*a, **kw)
                 return _run
+            def __call__(self, *a, **kw):
+                return self._inner(*a, **kw)
             def __getattr__(self, name):
                 return getattr(self._inner, name)
         setattr(cand_mod, attr, _Wrap(val, attr))
 
-def input_factory(seed):
-    torch.manual_seed(seed)
-    env_ns = {"__builtins__": __builtins__, "torch": torch, "math": math, "seed": seed}
-    vals = eval(inputs_expr, env_ns, env_ns)
-    return vals if isinstance(vals, tuple) else (vals,)
-
 cand_fn = getattr(cand_mod, fn_name)
 ref_fn = getattr(ref_mod, fn_name) if (ref_mod is not None and hasattr(ref_mod, fn_name)) else None
+
+inferred_inputs = "cli.--inputs"
+if inputs_expr:
+    def input_factory(seed):
+        torch.manual_seed(seed)
+        env_ns = {"__builtins__": __builtins__, "torch": torch, "math": math, "seed": seed}
+        vals = eval(inputs_expr, env_ns, env_ns)
+        return vals if isinstance(vals, tuple) else (vals,)
+else:
+    from proofline.hardware.auto_inputs import build_auto_input_factory
+    if ref_mod is not None and ref_fn is not None:
+        ref_src = Path(ref_p).read_text(encoding="utf-8")
+        try:
+            input_factory, inferred_inputs = build_auto_input_factory(ref_mod, ref_fn, ref_src, fn_name)
+        except Exception as exc:
+            print(json.dumps({"passed": False, "verdict": "AUTO_INPUT_FAILED", "fn_name": fn_name, "error": str(exc)}))
+            sys.exit(0)
+    elif callable(getattr(cand_mod, "sample_inputs", None)) or hasattr(cand_mod, "PROOFLINE_SAMPLE_INPUTS"):
+        cand_src = Path(cand_p).read_text(encoding="utf-8")
+        input_factory, inferred_inputs = build_auto_input_factory(cand_mod, cand_fn, cand_src, fn_name)
+    else:
+        print(json.dumps({
+            "passed": True,
+            "verdict": "SKIPPED_NO_INPUTS",
+            "fn_name": fn_name,
+            "inferred_inputs": None,
+            "triton_kernel_simulated": False,
+            "triton_kernel_calls": 0,
+            "mined_properties": [],
+            "offline_ptx_audit": [],
+            "zero_gpu_prescreen": None,
+            "failures": [],
+        }))
+        sys.exit(0)
 
 failures = []
 mined_summary = []
@@ -232,6 +262,7 @@ print(json.dumps({
     "passed": len(failures) == 0,
     "verdict": "PASS" if not failures else failures[0]["verdict"],
     "fn_name": fn_name,
+    "inferred_inputs": inferred_inputs,
     "triton_kernel_simulated": triton_calls[0] > 0,
     "triton_kernel_calls": triton_calls[0],
     "mined_properties": mined_summary,
@@ -278,7 +309,7 @@ def judge_triton_file(
     sim: dict[str, Any] | None = None
     if high_static:
         sim = {"passed": False, "verdict": "SKIPPED_STATIC_BLOCK"}
-    elif inputs_expr:
+    elif inputs_expr or ref_path is not None:
         sim = _run_zero_gpu_sim_and_ptx(
             candidate_path,
             ref_path=ref_path,
@@ -330,6 +361,7 @@ def brief_reference_file(
     prof = get_sm_profile(gpu_preset)
     worker = r'''
 import importlib.util, json, math, sys
+from pathlib import Path
 import torch
 repo_root, ref_p, fn_name, inputs_expr = sys.argv[1:5]
 if repo_root not in sys.path:
@@ -344,11 +376,17 @@ if not fn_name:
             fn_name = k
             break
 ref_fn = getattr(mod, fn_name)
-def input_factory(seed):
-    torch.manual_seed(seed)
-    env_ns = {"__builtins__": __builtins__, "torch": torch, "math": math, "seed": seed}
-    vals = eval(inputs_expr, env_ns, env_ns)
-    return vals if isinstance(vals, tuple) else (vals,)
+inferred_inputs = "cli.--inputs"
+if inputs_expr:
+    def input_factory(seed):
+        torch.manual_seed(seed)
+        env_ns = {"__builtins__": __builtins__, "torch": torch, "math": math, "seed": seed}
+        vals = eval(inputs_expr, env_ns, env_ns)
+        return vals if isinstance(vals, tuple) else (vals,)
+else:
+    from proofline.hardware.auto_inputs import build_auto_input_factory
+    ref_src = Path(ref_p).read_text(encoding="utf-8")
+    input_factory, inferred_inputs = build_auto_input_factory(mod, ref_fn, ref_src, fn_name)
 
 s0 = input_factory(0)
 out0 = ref_fn(*s0)
@@ -360,6 +398,7 @@ mined = mine_blackbox_properties(ref_fn, input_factory, n_trials=2)
 props = [p["kind"] + (f"({p['params']})" if p["params"] else "") for p in mined["mined_properties"]]
 print(json.dumps({
     "fn_name": fn_name,
+    "inferred_inputs": inferred_inputs,
     "input_shapes": [list(t.shape) if isinstance(t, torch.Tensor) else type(t).__name__ for t in s0],
     "output_shapes": [list(t.shape) if isinstance(t, torch.Tensor) else type(t).__name__ for t in outs],
     "sample_io_bytes": in_bytes + out_bytes,
@@ -370,15 +409,14 @@ print(json.dumps({
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["CUDA_VISIBLE_DEVICES"] = ""
     dyn: dict[str, Any] = {}
-    if inputs_expr:
-        pr = subprocess.run(
-            [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", worker, str(REPO_ROOT), str(ref_path.resolve()), fn_name, inputs_expr],
-            capture_output=True, text=True, timeout=timeout_s, env=env, check=False,
-        )
-        if pr.returncode == 0 and pr.stdout.strip():
-            dyn = json.loads(pr.stdout.strip().splitlines()[-1])
-        else:
-            dyn = {"error": (pr.stderr or pr.stdout).strip()[-400:]}
+    pr = subprocess.run(
+        [sys.executable, "-E", "-s", "-X", "utf8", "-B", "-c", worker, str(REPO_ROOT), str(ref_path.resolve()), fn_name, inputs_expr],
+        capture_output=True, text=True, timeout=timeout_s, env=env, check=False,
+    )
+    if pr.returncode == 0 and pr.stdout.strip():
+        dyn = json.loads(pr.stdout.strip().splitlines()[-1])
+    else:
+        dyn = {"error": (pr.stderr or pr.stdout).strip()[-400:]}
     io_bytes = int(dyn.get("sample_io_bytes") or 0)
     sample_hbm_us = round((io_bytes / (prof.eff_hbm_bw_gbs * 1e9)) * 1e6, 2) if io_bytes else None
     two_cta_smem_kb = prof.smem_per_sm_bytes // 2048
@@ -410,21 +448,176 @@ print(json.dumps({
     }
 
 
+def format_agent_compact(res: dict[str, Any]) -> dict[str, Any]:
+    """Ultra-compact Agent Protocol JSON (<= 250 tokens typical) preserving every actionable signal."""
+    dyn = res.get("dynamic_and_ptx") or {}
+    static_findings = res.get("static_z3_findings") or []
+
+    blockers: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    for f in static_findings:
+        raw_msg = f.get("message") or f.get("detail") or f.get("hint") or ""
+        entry: dict[str, Any] = {"code": f.get("code"), "msg": str(raw_msg)[:160]}
+        if f.get("line"):
+            entry["line"] = f["line"]
+        if f.get("severity") == "high":
+            if len(blockers) < 4:
+                blockers.append(entry)
+        else:
+            if len(warnings) < 3:
+                warnings.append(entry)
+
+    for fail in (dyn.get("failures") or []):
+        if len(blockers) >= 4:
+            break
+        code = fail.get("verdict") or fail.get("kind") or "FAIL"
+        msg = fail.get("detail") or fail.get("error") or fail.get("property") or str(fail)
+        if fail.get("kind") and fail.get("detail"):
+            msg = f"{fail['kind']}: {fail['detail']}"
+        blockers.append({"code": code, "msg": str(msg)[:180]})
+
+    if not blockers and dyn and not dyn.get("passed", True) and dyn.get("verdict") != "SKIPPED_STATIC_BLOCK":
+        blockers.append({"code": dyn.get("verdict", "FAIL"), "msg": str(dyn.get("error", ""))[:180]})
+
+    ptx_compact: list[dict[str, Any]] = []
+    for oc in (dyn.get("offline_ptx_audit") or []):
+        if oc.get("ok", True):
+            ptx_compact.append({
+                "k": oc.get("name"),
+                "regs": oc.get("n_regs"),
+                "spills": oc.get("n_spills"),
+                "smem_b": oc.get("shared_bytes"),
+                "ctas": oc.get("active_ctas_per_sm"),
+                "occ_pct": oc.get("warp_occupancy_pct"),
+            })
+        else:
+            ptx_compact.append({"k": oc.get("name"), "ok": False, "err": str(oc.get("error", ""))[:140]})
+
+    hints = res.get("actionable_hints") or []
+    if not res.get("ready_for_gpu"):
+        b0 = blockers[0] if blockers else {"code": "UNKNOWN", "msg": ""}
+        next_action = f"Fix {b0['code']} and re-run triton_judge before GPU execution."
+    elif hints:
+        next_action = hints[0][:180]
+    elif ptx_compact and all(p.get("ok", True) for p in ptx_compact):
+        max_spills = max((p.get("spills") or 0) for p in ptx_compact)
+        min_occ = min((p.get("occ_pct") or 0.0) for p in ptx_compact)
+        next_action = f"Benchmark on {res.get('gpu_target')} ({max_spills} spills, min {min_occ}% occ)."
+    else:
+        next_action = f"Static checks passed; pass --ref <ref.py> for 0-GPU CPU+PTX verification."
+
+    out: dict[str, Any] = {
+        "ok": bool(res.get("ready_for_gpu")),
+        "verdict": res.get("verdict"),
+        "gpu": res.get("gpu_target"),
+        "fn": dyn.get("fn_name") or (res.get("triton_kernels") or [None])[0],
+        "inputs": dyn.get("inferred_inputs"),
+        "blockers": blockers,
+        "warnings": warnings,
+        "ptx": ptx_compact,
+        "props_verified": len(dyn.get("mined_properties") or []),
+        "next_action": next_action,
+        "ms": res.get("elapsed_ms"),
+    }
+    ps = dyn.get("zero_gpu_prescreen")
+    if isinstance(ps, dict):
+        pruned = int(ps.get("infeasible_pruned", 0)) + int(ps.get("dominated_pruned", 0))
+        out["prescreen"] = {
+            "k": ps.get("kernel"),
+            "pruned": f"{pruned}/{ps.get('total_grid', 0)}",
+            "top": ps.get("surviving_grid"),
+        }
+    return out
+
+
+def format_human_card(res: dict[str, Any]) -> str:
+    """Concise 5-6 line human terminal summary card (`--human` add-on)."""
+    c = format_agent_compact(res)
+    tag = "PASS" if c["ok"] else "BLOCK"
+    lines = [
+        f"[Proofline Judge | {tag}] {c['verdict']}  gpu={c['gpu']}  fn={c['fn']}  ({c['ms']} ms)",
+    ]
+    if c.get("inputs"):
+        lines.append(f"  Inputs   : {c['inputs']}  |  mined_props={c['props_verified']}")
+    if c.get("ptx"):
+        p_str = "; ".join(
+            f"{p['k']}: {p.get('regs')}r/{p.get('spills')}sp/{p.get('smem_b')}B/{p.get('ctas')}CTA({p.get('occ_pct')}%)"
+            if p.get("ok", True) else f"{p['k']}: COMPILE_ERR"
+            for p in c["ptx"][:3]
+        )
+        lines.append(f"  PTX      : {p_str}")
+    if c["blockers"]:
+        b_str = "; ".join(f"{b['code']}({b.get('line', '-')}) {b['msg'][:80]}" for b in c["blockers"][:2])
+        lines.append(f"  Blockers : {b_str}")
+    elif c["warnings"]:
+        w_str = "; ".join(f"{w['code']}({w.get('line', '-')})" for w in c["warnings"][:3])
+        lines.append(f"  Warnings : {w_str}")
+    lines.append(f"  Next     : {c['next_action']}")
+    return "\n".join(lines)
+
+
+def format_brief_agent_compact(res: dict[str, Any]) -> dict[str, Any]:
+    """Ultra-compact Agent Protocol JSON for `--brief` (~150 tokens)."""
+    env = res.get("hardware_envelope") or {}
+    sp = res.get("sample_probe") or {}
+    return {
+        "ok": "error" not in sp,
+        "verdict": "PHYSICS_BRIEF",
+        "gpu": res.get("gpu_target"),
+        "fn": sp.get("fn_name"),
+        "inputs": sp.get("inferred_inputs"),
+        "hw": {
+            "sms": env.get("num_sms"),
+            "bf16_tf": env.get("eff_bf16_tflops"),
+            "hbm_gbs": env.get("eff_hbm_bw_gbs"),
+            "l2_mib": env.get("l2_mib"),
+            "smem_2cta_kib": env.get("two_cta_smem_cliff_kib"),
+            "l3_launch_us": env.get("l3_eager_launch_us"),
+            "l3_sync_us": env.get("l3_item_sync_us"),
+        },
+        "io": {
+            "in": sp.get("input_shapes"),
+            "out": sp.get("output_shapes"),
+            "hbm_floor_us": sp.get("sample_hbm_floor_us"),
+            "fits_l2": sp.get("fits_in_l2"),
+        },
+        "contracts": sp.get("mined_implicit_contracts") or [],
+        "ms": res.get("elapsed_ms"),
+    }
+
+
+def format_brief_human_card(res: dict[str, Any]) -> str:
+    """Compact human terminal card for `--brief --human`."""
+    c = format_brief_agent_compact(res)
+    hw = c["hw"]
+    io = c["io"]
+    lines = [
+        f"[Proofline Physics Brief] gpu={c['gpu']}  fn={c['fn']}  ({c['ms']} ms)",
+        f"  Envelope : {hw['sms']} SMs | {hw['bf16_tf']} TF BF16 | {hw['hbm_gbs']} GB/s HBM | L2 {hw['l2_mib']} MiB | 2-CTA SMEM <= {hw['smem_2cta_kib']} KiB",
+        f"  Host L3  : eager launch {hw['l3_launch_us']} us | .item() sync {hw['l3_sync_us']} us",
+        f"  Sample   : {c['inputs']} -> out={io['out']} (HBM floor={io['hbm_floor_us']} us, fits_L2={io['fits_l2']})",
+        f"  Contracts: {', '.join(c['contracts'][:5]) or 'none'}",
+    ]
+    return "\n".join(lines)
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Zero-config pure-CPU universal Triton judge & physics brief (AST+Z3 + Black-Box PBT + 0-GPU ptxas)")
+    ap = argparse.ArgumentParser(description="Agent-first pure-CPU universal Triton judge & physics brief (compact JSON default; --human for terminal card)")
     ap.add_argument("candidate", nargs="?", default="", help="Path to candidate.py containing @triton.jit kernel(s)")
     ap.add_argument("--brief", action="store_true", help="Emit zero-prescription Operator Physics Card for `--ref` (pure CPU)")
-    ap.add_argument("--ref", default="", help="Optional reference.py for black-box property mining & differential check")
+    ap.add_argument("--ref", default="", help="Optional reference.py for auto-input inference, black-box property mining & differential check")
     ap.add_argument("--fn", default="", help="Entrypoint function name (auto-detected if omitted)")
-    ap.add_argument("--inputs", default="", help="Python expression producing sample input tuple (uses `torch`, `math`, `seed`)")
+    ap.add_argument("--inputs", default="", help="Optional sample input Python expression (auto-inferred from --ref if omitted)")
     ap.add_argument("--gpu", default="rtx5090", help="Target GPU preset (rtx5090, h100, a100, l4, t4)")
     ap.add_argument("--prescreen", action="store_true", help="Also run 0-GPU ptxas Lean Pareto config prescreening")
+    ap.add_argument("--human", action="store_true", help="Print 6-line human terminal summary card instead of Agent JSON")
+    ap.add_argument("--full", action="store_true", help="Print full verbose diagnostic JSON instead of compact Agent Protocol JSON")
     ap.add_argument("--log", default="", help="Optional JSONL path to append telemetry for agent benchmarks")
     args = ap.parse_args()
 
     if args.brief:
         if not args.ref:
-            print(json.dumps({"error": "--brief requires --ref <ref.py>"}))
+            print(json.dumps({"ok": False, "error": "--brief requires --ref <ref.py>"}))
             return 2
         res = brief_reference_file(
             Path(args.ref),
@@ -432,12 +625,16 @@ def main() -> int:
             inputs_expr=args.inputs,
             gpu_preset=args.gpu,
         )
-        txt = json.dumps(res, indent=2, ensure_ascii=False)
-        print(txt[:MAX_OUT_CHARS])
+        if args.human:
+            print(format_brief_human_card(res))
+        elif args.full:
+            print(json.dumps(res, indent=2, ensure_ascii=False)[:MAX_OUT_CHARS])
+        else:
+            print(json.dumps(format_brief_agent_compact(res), ensure_ascii=False, separators=(",", ":")))
         return 0
 
     if not args.candidate:
-        print(json.dumps({"error": "candidate.py path is required unless --brief is set"}))
+        print(json.dumps({"ok": False, "error": "candidate.py path is required unless --brief is set"}))
         return 2
 
     res = judge_triton_file(
@@ -448,9 +645,14 @@ def main() -> int:
         gpu_preset=args.gpu,
         prescreen=args.prescreen,
     )
-    txt = json.dumps(res, indent=2, ensure_ascii=False)
-    if len(txt) > MAX_OUT_CHARS:
-        txt = txt[:MAX_OUT_CHARS] + "\n... [truncated]"
+    if args.human:
+        txt = format_human_card(res)
+    elif args.full:
+        txt = json.dumps(res, indent=2, ensure_ascii=False)
+        if len(txt) > MAX_OUT_CHARS:
+            txt = txt[:MAX_OUT_CHARS] + "\n... [truncated]"
+    else:
+        txt = json.dumps(format_agent_compact(res), ensure_ascii=False, separators=(",", ":"))
     if args.log:
         try:
             with open(args.log, "a", encoding="utf-8") as fh:
