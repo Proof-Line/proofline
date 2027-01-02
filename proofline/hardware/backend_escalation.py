@@ -170,6 +170,7 @@ def decide_backend_escalation(
         pol.micro_kernel_us_trigger is not None
         and measured_us is not None
         and measured_us < pol.micro_kernel_us_trigger
+        and (residual_ratio is None or residual_ratio > 1.05)
     )
     launch_tax_trigger = (
         len(audits) >= 3
