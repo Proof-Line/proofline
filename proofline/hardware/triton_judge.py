@@ -42,6 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from proofline.hardware.backend_escalation import decide_backend_escalation
 from proofline.tcb.triton_z3_audit import audit_triton_source_with_z3
 
 MAX_OUT_CHARS = 3800
@@ -299,8 +300,14 @@ def judge_triton_file(
     inputs_expr: str = "",
     gpu_preset: str = "rtx5090",
     prescreen: bool = False,
+    regime: str = "dev",
+    measured_ms: float | None = None,
+    floor_ms: float | None = None,
+    step_share_pct: float | None = None,
+    host_gap_pct: float | None = None,
+    stalled_rounds: int = 2,
 ) -> dict[str, Any]:
-    """Run zero-config pure-CPU universal Triton audit (AST+Z3 + Black-Box PBT + 0-GPU ptxas)."""
+    """Run zero-config pure-CPU universal Triton audit (AST+Z3 + Black-Box PBT + 0-GPU ptxas + regime escalation)."""
     t0 = time.perf_counter()
     src = candidate_path.read_text(encoding="utf-8")
     static = audit_triton_source_with_z3(src, str(candidate_path))
@@ -332,15 +339,31 @@ def judge_triton_file(
                 hints.append(f"0-GPU OCCUPANCY: {oc.get('next_tier_hint')}")
 
     ready = (len(high_static) == 0) and (sim is None or bool(sim.get("passed")))
+    escalation: dict[str, Any] | None = None
+    if ready and (measured_ms is not None or regime != "dev"):
+        ptx_audits = (sim or {}).get("offline_ptx_audit") or []
+        escalation = decide_backend_escalation(
+            regime=regime,
+            ptx_audits=ptx_audits,
+            measured_ms=measured_ms,
+            floor_ms=floor_ms,
+            step_share_pct=step_share_pct,
+            host_gap_pct=host_gap_pct,
+            stalled_triton_rounds=stalled_rounds,
+            uses_gluon_already=("@gluon.jit" in src or "gluon.jit" in src),
+        )
+
     return {
         "tool": "triton_judge",
         "mode": "pure_cpu_zero_gpu",
         "gpu_target": gpu_preset,
+        "regime": regime,
         "ready_for_gpu": ready,
         "verdict": "READY_FOR_GPU" if ready else "BLOCK_FIX_FIRST",
         "triton_kernels": static["triton_kernels"],
         "static_z3_findings": static["findings"],
         "dynamic_and_ptx": sim,
+        "backend_escalation": escalation,
         "actionable_hints": hints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
     }
@@ -477,7 +500,8 @@ def format_agent_compact(res: dict[str, Any]) -> dict[str, Any]:
         blockers.append({"code": code, "msg": str(msg)[:180]})
 
     if not blockers and dyn and not dyn.get("passed", True) and dyn.get("verdict") != "SKIPPED_STATIC_BLOCK":
-        blockers.append({"code": dyn.get("verdict", "FAIL"), "msg": str(dyn.get("error", ""))[:180]})
+        raw_err = str(dyn.get("error", "")).strip()
+        blockers.append({"code": dyn.get("verdict", "FAIL"), "msg": raw_err[-180:] if len(raw_err) > 180 else raw_err})
 
     ptx_compact: list[dict[str, Any]] = []
     for oc in (dyn.get("offline_ptx_audit") or []):
@@ -527,6 +551,18 @@ def format_agent_compact(res: dict[str, Any]) -> dict[str, Any]:
             "pruned": f"{pruned}/{ps.get('total_grid', 0)}",
             "top": ps.get("surviving_grid"),
         }
+    esc = res.get("backend_escalation")
+    if isinstance(esc, dict):
+        out["escalate"] = {
+            "rec": bool(esc.get("recommended")),
+            "decision": esc.get("decision"),
+            "target": esc.get("target_backend"),
+            "min_keep": esc.get("min_keep_speedup"),
+            "kernel": (esc.get("surgical_target") or {}).get("kernel"),
+            "reason": str(esc.get("reason", ""))[:160],
+        }
+        if esc.get("recommended") and esc.get("next_action"):
+            out["next_action"] = str(esc["next_action"])[:180]
     return out
 
 
@@ -609,6 +645,12 @@ def main() -> int:
     ap.add_argument("--fn", default="", help="Entrypoint function name (auto-detected if omitted)")
     ap.add_argument("--inputs", default="", help="Optional sample input Python expression (auto-inferred from --ref if omitted)")
     ap.add_argument("--gpu", default="rtx5090", help="Target GPU preset (rtx5090, h100, a100, l4, t4)")
+    ap.add_argument("--regime", choices=("dev", "local-serve", "pretrain"), default="dev", help="Amortization regime governing Triton vs Gluon/CUDA C++ escalation")
+    ap.add_argument("--measured-ms", type=float, default=None, help="Measured P0-locked GPU latency (ms) to evaluate backend descent")
+    ap.add_argument("--floor-ms", type=float, default=None, help="L0 hardware HBM/TC floor latency (ms) to compute residual")
+    ap.add_argument("--step-share-pct", type=float, default=None, help="Op percentage of total training step time (used in --regime pretrain)")
+    ap.add_argument("--host-gap-pct", type=float, default=None, help="Host/launch gap percentage from torch.profiler")
+    ap.add_argument("--stalled-rounds", type=int, default=2, help="Consecutive Triton rounds with <3%% gain")
     ap.add_argument("--prescreen", action="store_true", help="Also run 0-GPU ptxas Lean Pareto config prescreening")
     ap.add_argument("--human", action="store_true", help="Print 6-line human terminal summary card instead of Agent JSON")
     ap.add_argument("--full", action="store_true", help="Print full verbose diagnostic JSON instead of compact Agent Protocol JSON")
@@ -644,6 +686,12 @@ def main() -> int:
         inputs_expr=args.inputs,
         gpu_preset=args.gpu,
         prescreen=args.prescreen,
+        regime=args.regime,
+        measured_ms=args.measured_ms,
+        floor_ms=args.floor_ms,
+        step_share_pct=args.step_share_pct,
+        host_gap_pct=args.host_gap_pct,
+        stalled_rounds=args.stalled_rounds,
     )
     if args.human:
         txt = format_human_card(res)

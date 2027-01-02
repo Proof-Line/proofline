@@ -19,12 +19,22 @@ Drop this skill into any coding agent (`Claude Code`, `Codex`, `Gemini CLI`, `Cu
    - Exit `1` (`verdict == "BLOCK_FIX_FIRST"`): fix every item in `blockers` (`Z3-UNMASKED-TILE-MEMOP`, `TRITON-SSA-PTR-DIVERGENCE`, `CUDA-GRAPH-RAW-PTR-TRAP`, `PROPERTY_VIOLATION`, `TRITON_COMPILE_ERROR`) and re-run `triton_judge`.
    - Add `--prescreen` to run 0-GPU `ptxas -v` Lean Pareto pruning over `(num_warps, num_stages)`.
 
-3. **Need a physics brief without writing code yet?**
+3. **Regime-Aware Backend Escalation (Triton -> `@gluon.jit` -> CUDA C++ / CuTe)**:
+   - Default `--regime dev` stays on Triton (zero C++ build debt).
+   - Pass `--regime local-serve` (sub-50 us decode/micro-kernels) or `--regime pretrain --measured-ms X --floor-ms Y --step-share-pct P` to `triton_judge`:
+     - If `escalate.rec == false` (e.g., memory-bound op already near HBM floor or `<5%` step share), **stay in Triton**.
+     - If `escalate.rec == true`, replace **ONLY `escalate.kernel`** (keeping sibling Triton stages as per-stage oracle), audit with 0-GPU `cuda_judge` before touching GPU:
+       ```bash
+       python -m proofline.hardware.cuda_judge hot_kernel.cu --gpu rtx5090
+       ```
+     - Keep the descended kernel **ONLY** if isolated hidden boundary checks pass AND P0-locked paired 95% CI low `>= escalate.min_keep` (`1.05x` pretrain / `1.10x` local-serve / `1.15x` dev); otherwise roll back to Triton.
+
+4. **Need a physics brief without writing code yet?**
    ```bash
    python -m proofline.hardware.triton_judge --brief --ref ref.py --gpu rtx5090
    ```
 
-4. **Human terminal output (optional add-on)**: append `--human` to either command for a 6-line terminal summary card, or `--full` to `triton_judge` for full diagnostic JSON.
+5. **Human terminal output (optional add-on)**: append `--human` to any command for a 6-line terminal summary card, or `--full` for verbose JSON.
 
 ## Compact Agent Protocol Schema
 
