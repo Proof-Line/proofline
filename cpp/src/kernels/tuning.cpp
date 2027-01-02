@@ -13,6 +13,12 @@ namespace proofline::kernels::tuning {
 namespace {
 using decimal::round_scaled;
 
+// Promotion, repricing and per-instance routing share the same correctness gate.
+bool
+eligible(const Observation& sample) {
+    return sample.parity_passed && !sample.ptx_blocked;
+}
+
 Receipt
 advance(Progress& progress, const Observation& sample, const Policy& policy) {
     // Curator-style noise gate: when a 95% CI half-width is provided, skip
@@ -27,14 +33,12 @@ advance(Progress& progress, const Observation& sample, const Policy& policy) {
         && progress.best_us
         && sample.measured_us < *progress.best_us * 0.995
         && (sample.measured_us + sample.ci_half_width_us >= *progress.best_us);
-    const bool noisy_skip =
-        sample.parity_passed && !sample.ptx_blocked && (high_noise || ci_overlaps_incumbent);
+    const bool noisy_skip = eligible(sample) && (high_noise || ci_overlaps_incumbent);
 
     // Keep the 0.5% promotion threshold distinct from convergence against
     // the modeled floor: a fast implementation must still pass parity.
     const bool promote = !noisy_skip
-                         && sample.parity_passed
-                         && !sample.ptx_blocked
+                         && eligible(sample)
                          && (!progress.best_us || sample.measured_us < *progress.best_us * 0.995);
     if (promote) {
         progress.best_us = sample.measured_us;
@@ -309,11 +313,12 @@ Calibration
 TuningSession::calibration() const {
     Calibration cal;
     std::vector<launch::Sample> samples;
-    for (const Observation& item : observations_) {
+    for (std::size_t i = 0; i < observations_.size(); ++i) {
+        const Observation& item = observations_[i];
+        if (!eligible(item) || decisions_[i].noisy_skip)
+            continue;
         const Candidate& candidate = candidates_[index_.at(item.key.candidate_id)];
-        const auto pos = measured_[index_.at(item.key.candidate_id)];
-        if (!item.parity_passed || candidate.estimated_us <= 0
-            || (pos && decisions_[*pos].noisy_skip))
+        if (candidate.estimated_us <= 0)
             continue;
         cal.ratios.push_back(item.measured_us / std::max(candidate.estimated_us, 1e-6));
         if (candidate.components)
@@ -361,7 +366,7 @@ TuningSession::frontier() const {
             out.noisy_ids.push_back(obs.key.candidate_id);
             continue;
         }
-        if (!obs.parity_passed || obs.ptx_blocked)
+        if (!eligible(obs))
             continue;
         ValidRow row{i, {}};
         for (const auto& [k, v] : obs.instance_us) {

@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 from collections.abc import Mapping
 from typing import Any
 
+from proofline._revision import revision as _revision
 from proofline._utils import strict_int
 
 CONTEXT_LABELS = ("engine", "engine_version", "weights_revision", "window_id")
@@ -28,8 +27,7 @@ PREDICTION_KEYS = (
 
 
 def revision(scope: str, payload: object) -> str:
-    data = json.dumps(payload, allow_nan=False, sort_keys=True, separators=(",", ":"))
-    return f"{scope}-v1:" + hashlib.sha256(data.encode()).hexdigest()
+    return _revision(scope, payload, ensure_ascii=True)
 
 
 def run_context(

@@ -32,6 +32,13 @@ from proofline.experiments.measurement.inspection import (
     _static_namedtuple_fields,
     _static_seq_iter,
 )
+from proofline.experiments.measurement.operands import (
+    _ordinary_dispatch,
+    bind_root,
+    copy_backing,
+    require_snapshot_source,
+    require_snapshot_tensor,
+)
 from proofline.experiments.measurement.reachability import (
     _collect_all_reachable_ndarrays,
     _collect_all_reachable_tensors,
@@ -50,6 +57,35 @@ from proofline.experiments.measurement.type_inspection import (
 )
 
 
+def snapshot_sources(obj: Any) -> list[torch.Tensor]:
+    """Validate a target's state before testing for byte-range overlap."""
+    tensors = _collect_all_reachable_tensors(obj)
+    for tensor in tensors:
+        require_snapshot_source(tensor)
+    return tensors
+
+
+def tensor_copy_memo(
+    tensors: list[torch.Tensor], *, cpu_fp32: bool = False
+) -> dict[int, torch.Tensor]:
+    """Seed deepcopy with a joint snapshot or explicit CPU projection.
+
+    A normal deepcopy of a Parameter or buffer can lose its owner, change
+    the allocation, or reset the version before any comparison takes place.
+    """
+    _validate_supported_input_graph(tensors)
+    if cpu_fp32:
+        if any(t.is_meta for t in tensors):
+            raise ValueError("Cannot project a meta tensor without sample data")
+        # Share the measurement cast path, but never synthesize missing values.
+        copies = _materialize_seeded_graph(
+            tensors, torch.device("cpu"), torch.float32, torch.Generator(device="cpu")
+        )
+    else:
+        copies = _clone_graph(tensors)
+    return {id(t): c for t, c in zip(tensors, copies, strict=True)}
+
+
 def _reapply_lazy_view_flags(v: torch.Tensor, src: torch.Tensor) -> torch.Tensor:
     """Preserve PyTorch lazy conjugate, lazy negative view bits, `requires_grad`, and exact `nn.Parameter` class on reconstructed storage views."""
     req_g = bool(src.requires_grad)
@@ -66,6 +102,9 @@ def _reapply_lazy_view_flags(v: torch.Tensor, src: torch.Tensor) -> torch.Tensor
             out = out.neg()
     if is_param:
         return nn.Parameter(out, requires_grad=req_g)
+    if src._base is None and out._base is not None:
+        # A detached conjugate or negative owner still has no visible base.
+        return out.detach().requires_grad_(req_g)
     return out
 
 
@@ -120,52 +159,24 @@ def _clone_tensor_preserve_storage(
                 f"sharing one underlying storage; casting to {dt_use} cannot preserve both value conversion and byte aliasing."
             )
 
-    def _get_cloned_storage_carrier(src_t: torch.Tensor, tgt_dt: torch.dtype) -> torch.Tensor:
-        r_st = src_t.untyped_storage()
-        if tgt_dt == src_t.dtype:
-            skey = ("raw", st_k, str(dev))
-            c_u8 = storage_memo.get(skey)
-            if c_u8 is None:
-                raw_u8 = torch.empty(0, dtype=torch.uint8, device=src_t.device).set_(
-                    r_st, 0, (r_st.nbytes(),), (1,)
-                )
-                c_u8 = raw_u8.detach().to(device=dev).clone()
-                storage_memo[skey] = c_u8
-            return c_u8
-        ckey = ("cast", st_k, src_t.dtype, tgt_dt, str(dev))
-        c_base = storage_memo.get(ckey)
-        if c_base is None:
-            elem_b = max(1, src_t.element_size())
-            n_st_elems = r_st.nbytes() // elem_b
-            base_1d = torch.empty(0, dtype=src_t.dtype, device=src_t.device).set_(r_st, 0, (n_st_elems,), (1,))
-            c_base = base_1d.detach().to(device=dev, dtype=tgt_dt).clone()
-            storage_memo[ckey] = c_base
-        return c_base
-
-    if t._base is not None:
-        orig_base = t._base
-        b_id = id(orig_base)
-        base_c = base_clone_memo.get(b_id) if base_clone_memo is not None else None
-        if base_c is None:
-            base_dt = dt_use if (orig_base.dtype == t.dtype) else orig_base.dtype
-            carrier_b = _get_cloned_storage_carrier(orig_base, base_dt)
-            b_raw = torch.empty(0, dtype=base_dt, device=dev).set_(
-                carrier_b.untyped_storage(), orig_base.storage_offset(), orig_base.size(), orig_base.stride()
-            )
-            base_c = _reapply_lazy_view_flags(b_raw, orig_base)
-            if base_clone_memo is not None:
-                base_clone_memo[b_id] = base_c
-        v = _derive_view_from_base(base_c, dt_use, tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
-        return _reapply_lazy_view_flags(v, t)
-
-    carrier = _get_cloned_storage_carrier(t, dt_use)
-    v = torch.empty(0, dtype=dt_use, device=dev).set_(
-        carrier.untyped_storage(), t.storage_offset(), t.size(), t.stride()
-    )
-    out = _reapply_lazy_view_flags(v, t)
-    if base_clone_memo is not None:
-        base_clone_memo[id(t)] = out
-    return out
+    owner = t if t._base is None else t._base
+    root = base_clone_memo.get(id(owner)) if base_clone_memo is not None else None
+    if root is None:
+        dtype = dt_use if owner.dtype == t.dtype else owner.dtype
+        key = (
+            ("raw", st_k, str(dev))
+            if dtype == owner.dtype
+            else ("cast", st_k, owner.dtype, dtype, str(dev))
+        )
+        if key not in storage_memo:
+            storage_memo[key] = copy_backing(owner, dev, dtype)
+        root = _reapply_lazy_view_flags(bind_root(storage_memo[key], owner, dtype), owner)
+        if base_clone_memo is not None:
+            base_clone_memo[id(owner)] = root
+    if owner is t:
+        return root
+    view = _derive_view_from_base(root, dt_use, tuple(t.size()), tuple(t.stride()), int(t.storage_offset()))
+    return _reapply_lazy_view_flags(view, t)
 
 
 def _verify_input_clone_disjoint(orig: Any, clone: Any) -> bool:
@@ -188,6 +199,8 @@ def _validate_supported_input_graph(
 ) -> None:
     """Unified O(nodes) pre-flight input graph validator (deeply rejects cycles, unsupported container subclasses, nested callables/types/modules/generators/nn.Module inside custom leaves, custom instance attrs on tensors/hidden `_base`/containers, detached `_base` views, object-dtype NumPy arrays, tensor subclasses, opaque identity-eq leaves, overlapping distinct tensor/NumPy buffers, multi-root shared storages, and custom copy hooks BEFORE fingerprint/execution)."""
     is_top = _active is None
+    if is_top:
+        _ordinary_dispatch()
     active = _active if _active is not None else set()
     tensors = _tensors_out if _tensors_out is not None else []
     done = _done if _done is not None else set()
@@ -203,6 +216,7 @@ def _validate_supported_input_graph(
             )
         if val.layout != torch.strided:
             raise ValueError(f"Unsupported non-strided tensor layout {val.layout} in example_input.")
+        require_snapshot_tensor(val)
         if val.grad is not None:
             raise ValueError(
                 f"example_input {type(val).__qualname__} carries a non-None .grad tensor, "

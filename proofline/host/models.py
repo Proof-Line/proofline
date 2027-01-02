@@ -6,9 +6,11 @@ import ast
 import importlib
 import os
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, TypeAlias
 
@@ -178,6 +180,24 @@ def load_source_file(target: str) -> ModuleType:
         if sys.modules.get(name) is module:
             del sys.modules[name]
     return module
+
+
+@contextmanager
+def generated_module(source: str | None, entry_point: str | None) -> Iterator[ModuleType]:
+    """Keep trusted compiler output on disk for the lifetime of a JIT call.
+
+    Call only on source produced locally, never on a report or an uploaded
+    candidate. A named entry check is not a sandbox or an authenticity check.
+    """
+    if not source or not entry_point:
+        raise ValueError("The candidate needs a generated implementation")
+    with TemporaryDirectory(prefix="proofline-generated-") as directory:
+        path = Path(directory) / "implementation.py"
+        path.write_text(source, encoding="utf-8", newline="\n")
+        module = load_source_file(str(path))
+        if not callable(getattr(module, entry_point, None)):
+            raise ValueError("Missing generated entry point")
+        yield module
 
 
 def _load_target_parts(

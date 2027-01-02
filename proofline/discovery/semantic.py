@@ -2,22 +2,21 @@
 
 from __future__ import annotations
 
-import ast
-import math
 import os
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline._utils import strict_bool, strict_int
 from proofline.config import effective_settings
 from proofline.discovery.target import Target, reduction_target, study_target
 from proofline.hardware.formats import NumericFormat, dtype_bytes, format_spec
 from proofline.host.ir import BoundTarget, SemanticInput
-from proofline.host.regions import Site, all_sites, select_site
+from proofline.host.regions import Site, all_sites, reduction_shape, select_site
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline._native.semantic_search import Contraction, Projection
+    from proofline.discovery.contractions import Dispatch
 
 Report = dict[str, Any]
 
@@ -83,6 +82,8 @@ def _search(
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
     emit_code: bool = False,
+    dispatch: Dispatch = "graph",
+    search_frontier: bool = False,
 ) -> Report:
     from proofline.discovery.egraph import evaluate_expression
 
@@ -94,10 +95,7 @@ def _search(
         if symbol
     }
     if action == "einsum":
-        from proofline.discovery.contractions import (
-            solve_einsum_and_hbl_io,
-            synthesize_einsum_kernel,
-        )
+        from proofline.discovery.contractions import solve_einsum_and_hbl_io
         from proofline.discovery.tensor_expression import TensorExpression
 
         contraction: Contraction = projection.contract()
@@ -106,10 +104,7 @@ def _search(
         widths: list[float] = [
             dtype_bytes(dtype) if terms[index][4] else activation for index in contraction.operands
         ]
-        solve = (
-            synthesize_einsum_kernel if strict_bool(emit_code, "emit_code") else solve_einsum_and_hbl_io
-        )
-        result: Report = solve(
+        result: Report = solve_einsum_and_hbl_io(
             contraction.equation,
             contraction.dimensions,
             device,
@@ -117,6 +112,9 @@ def _search(
             atomic_dims=atomic_dims,
             verify_z3=verify_z3,
             operand_bytes=widths,
+            emit_code=emit_code,
+            dispatch=dispatch,
+            search_frontier=search_frontier,
         )
         # The contraction ABI consumes materialized operands, including
         # transposed linear weights and any upstream non-product subgraphs.
@@ -160,36 +158,15 @@ _REDUCTIONS: dict[str, str] = {
 }
 
 
-def _reduction_shape(site: Site) -> tuple[int, int]:
-    """Rows and reduction width of a single invocation, before visit scaling."""
-    from proofline.host.regions import region_dimensions
-
-    kind: str = _REDUCTIONS[site["op"]]
-    if kind == "attention":
-        dims: Site | None = region_dimensions(site, "attention")
-        if dims is None:
-            raise ValueError(f"{site['name']}: unknown attention shape")
-        return dims["batch"] * dims["num_q_heads"] * dims["q_len"], dims["kv_len"]
-    shape: list[int] = site["input_shapes"][0]
-    attrs: Site = site["attributes"]
-    if kind == "layernorm":
-        normalized = ast.literal_eval(str(attrs.get("normalized_shape", shape[-1])))
-        width: int = math.prod(normalized) if isinstance(normalized, (list, tuple)) else normalized
-    else:
-        dim = ast.literal_eval(str(attrs.get("dim", -1)))
-        axes: Sequence[int] = dim if isinstance(dim, (list, tuple)) else [dim]
-        width = math.prod(shape[axis] for axis in axes)
-    return math.prod(shape) // width, width
-
-
 def _reduce(site: Site, action: str, gpu: Target, dtype: str, options: Report) -> Report:
     from proofline.discovery.monoid_policy import POLICIES, MonoidPolicy
     from proofline.discovery.recurrence import analyze_semiring_and_recurrence
 
     kind: str = _REDUCTIONS[site["op"]]
-    rows: int
-    width: int
-    rows, width = _reduction_shape(site)
+    shape = reduction_shape(site)
+    if shape is None:
+        raise ValueError(f"{site['name']}: unknown {kind} shape")
+    rows, width = shape
     if action == "semiring":
         result: Report = analyze_semiring_and_recurrence(
             "online_monoid", gpu, dtype=dtype, op_kind=kind, batch=rows, seq_len=width, hidden_dim=1
@@ -251,13 +228,11 @@ def discover_ir(
         options
     ):
         raise ValueError("Expression search options apply to egraph and expr only")
-    if action in ("egraph", "expr") and {"atomic_dims", "verify_z3", "emit_code"}.intersection(options):
+    if action in ("egraph", "expr") and {
+        "atomic_dims", "verify_z3", "emit_code", "dispatch", "search_frontier"
+    }.intersection(options):
         raise ValueError("Contraction options apply to einsum only")
-    axes: Report = dict(
-        batch_size=strict_int(batch_size, "batch_size", min_val=1),
-        prompt_len=strict_int(prompt_len, "prompt_len", min_val=1),
-        context_len=None if context_len is None else strict_int(context_len, "context_len", min_val=1),
-    )
+    axes: Report = WorkloadAxes(batch_size, prompt_len, context_len).options()
     with study_target(target) as device:
         dt: str = effective_settings("discover")["dtype"] if dtype is None else dtype
         sites: list[Site] = all_sites(semantic, **axes)
@@ -289,8 +264,6 @@ def discover_ir(
             region=chosen["name"],
             site_id=chosen["id"],
             visits=chosen["visits"],
-            workload_revision=semantic.workload_revision(
-                **axes, region=chosen["id"], dtype=result["dtype"]
-            ),
+            workload_revision=semantic.site_revision(chosen["id"], result["dtype"], **axes),
         )
         return result

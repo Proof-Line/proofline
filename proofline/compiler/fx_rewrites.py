@@ -2,21 +2,25 @@
 
 from __future__ import annotations
 
-import copy
-import dis
 import operator
 from dataclasses import dataclass
 from typing import Any
 
 import torch
 from torch import fx, nn
-from torch.fx.passes.shape_prop import ShapeProp
 from torch.nn.utils.fusion import fuse_conv_bn_eval, fuse_linear_bn_eval
 
 from proofline._native import rewrites
 from proofline._native.rewrites import Action, Kind
+from proofline.compiler.fx_capture import (
+    _evaluation_copy,
+    _propagate_shapes,
+    _trace_snapshot as _trace_snapshot,
+    check_capture,
+)
 from proofline.compiler.rewrite_policy import RewritePolicy, resolve_rewrite_policy
 from proofline.compiler.source_plans import native_policy
+from proofline.experiments.measurement.runtime import preserve_rng
 from proofline.semantics import Effect, Region, capture_fx
 
 
@@ -457,20 +461,22 @@ def _pack(gm: fx.GraphModule, calls: list[fx.Node], number: int) -> list[fx.Node
         return items
 
 
+_COUNTER: dict[Action, str] = {
+    Action.FOLD: "eval_bn_folded",
+    Action.SUBSTITUTE: "zero_identity_eliminated",
+    Action.ZERO: "zero_identity_eliminated",
+    Action.REUSE: "cse_eliminated",
+    Action.REASSOCIATE: "reassociated_matmul_chains",
+    Action.PACK: "fused_shared_input_linear_groups",
+}
+
+
 def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
     values: list[fx.Node] = list(gm.graph.nodes)
     effects: set[fx.Node] = {values[i] for i in plan.effects}
-    counter: dict[Action, str] = {
-        Action.FOLD: "eval_bn_folded",
-        Action.SUBSTITUTE: "zero_identity_eliminated",
-        Action.ZERO: "zero_identity_eliminated",
-        Action.REUSE: "cse_eliminated",
-        Action.REASSOCIATE: "reassociated_matmul_chains",
-        Action.PACK: "fused_shared_input_linear_groups",
-    }
-    stats: dict[str, int] = dict.fromkeys(counter.values(), 0)
+    stats: dict[str, int] = dict.fromkeys(_COUNTER.values(), 0)
     for edit in plan.edits:
-        key: str = counter[edit.action]
+        key: str = _COUNTER[edit.action]
         number: int = stats[key]
         stats[key] += 1
         members: list[int] = edit.members
@@ -527,202 +533,35 @@ def _materialize(gm: fx.GraphModule, plan: rewrites.Plan) -> dict[str, int]:
         root.replace_all_uses_with(replacement)
         values[members[0]] = replacement
 
-    # FX's default DCE lacks a general effect model. Region barriers preserve
-    # in-place methods and side effects even with zero explicit data users.
-    for node in reversed(list(gm.graph.nodes)):
-        if not node.users and node.op not in ("output", "placeholder") and node not in effects:
-            gm.graph.erase_node(node)
-    gm.graph.lint()
+    prune_unused(gm, effects)
     gm.recompile()
     return stats
 
 
-_SKIP_IDENTITY_SCAN_ROOTS: frozenset[str] = frozenset(
-    {
-        "torch",
-        "builtins",
-        "typing",
-        "collections",
-        "functools",
-        "itertools",
-        "math",
-        "operator",
-        "dataclasses",
-        "enum",
-        "abc",
-        "inspect",
-        "types",
-        "warnings",
-        "contextlib",
-        "copy",
-        "dis",
-        "sys",
-        "os",
-        "re",
-        "json",
-    }
-)
+def prune_unused(gm: fx.GraphModule, effects: set[fx.Node] | None = None) -> None:
+    """Remove dead values without erasing writes, random draws or opaque calls.
 
-
-def _is_skippable_module(mod_name: str | None) -> bool:
-    if not mod_name:
-        return False
-    return mod_name.split(".", 1)[0] in _SKIP_IDENTITY_SCAN_ROOTS
-
-
-def _reject_untraceable_identity_ops(model: nn.Module) -> None:
-    """Reject Python `is` / `is not` checks between non-None values before FX tracing.
-
-    `torch.fx.symbolic_trace` evaluates `x is y` eagerly on distinct `Proxy` objects
-    and folds it to a constant `False`, breaking runtime object-identity semantics.
-    Recursively walks nested code objects and reachable user-defined helper callables
-    (module globals, closure freevars, and helper methods on submodules).
+    A native plan already identifies the barriers in its source graph. Passes
+    without a plan must derive them from the current graph before pruning.
     """
-    visited_codes: set[Any] = set()
-    queue: list[tuple[Any, dict[str, Any], dict[str, Any], Any, str]] = []
-
-    def _enqueue_callable(obj: Any, owner_mod: Any, label: str) -> None:
-        if isinstance(obj, (staticmethod, classmethod)):
-            obj = obj.__func__
-        func = getattr(obj, "__func__", obj)
-        code = getattr(func, "__code__", None)
-        if code is None:
-            call_fn = getattr(type(obj), "__call__", None)
-            if call_fn is not None and not _is_skippable_module(getattr(type(obj), "__module__", None)):
-                func = call_fn
-                code = getattr(func, "__code__", None)
-                owner_mod = obj
-        if code is None or code in visited_codes:
-            return
-        if _is_skippable_module(getattr(func, "__module__", None)):
-            return
-        globs = getattr(func, "__globals__", None)
-        globs_dict = globs if isinstance(globs, dict) else {}
-        closure_map: dict[str, Any] = {}
-        closure = getattr(func, "__closure__", None)
-        if closure and code.co_freevars:
-            for name, cell in zip(code.co_freevars, closure):
-                try:
-                    closure_map[name] = cell.cell_contents
-                except ValueError:
-                    pass
-        queue.append((code, globs_dict, closure_map, owner_mod, label))
-
-    for mod in model.modules():
-        if type(mod).__module__.startswith("torch.nn.modules.") and "forward" not in vars(mod):
-            continue
-        fwd = getattr(mod, "forward", None)
-        if fwd is not None:
-            _enqueue_callable(fwd, mod, f"{type(mod).__name__}.forward")
-
-    while queue:
-        code, globs, closure_map, owner_mod, label = queue.pop()
-        if code in visited_codes:
-            continue
-        visited_codes.add(code)
-        insns = list(dis.get_instructions(code))
-        for idx, ins in enumerate(insns):
-            if ins.opname == "IS_OP":
-                prev1 = insns[idx - 1] if idx >= 1 else None
-                prev2 = insns[idx - 2] if idx >= 2 else None
-                is_none_rhs = (
-                    prev1 is not None and prev1.opname == "LOAD_CONST" and prev1.argval is None
-                )
-                is_none_lhs = (
-                    prev2 is not None
-                    and prev2.opname == "LOAD_CONST"
-                    and prev2.argval is None
-                    and prev1 is not None
-                    and prev1.opname in ("LOAD_FAST", "LOAD_DEREF", "LOAD_GLOBAL", "LOAD_CONST")
-                )
-                if not (is_none_rhs or is_none_lhs):
-                    raise fx.proxy.TraceError(
-                        f"Cannot symbolically trace object-identity comparison (`is` / `is not`) "
-                        f"in {label}; FX proxies fold `x is y` to constant False"
-                    )
-            elif ins.opname == "LOAD_GLOBAL" and isinstance(ins.argval, str):
-                target_obj = globs.get(ins.argval)
-                if callable(target_obj):
-                    _enqueue_callable(target_obj, None, f"{label}->{ins.argval}")
-            elif ins.opname == "LOAD_DEREF" and isinstance(ins.argval, str):
-                target_obj = closure_map.get(ins.argval)
-                if callable(target_obj):
-                    _enqueue_callable(target_obj, None, f"{label}->{ins.argval}")
-            elif ins.opname in ("LOAD_ATTR", "LOAD_METHOD") and isinstance(ins.argval, str):
-                if owner_mod is not None and hasattr(owner_mod, ins.argval):
-                    try:
-                        attr_obj = getattr(owner_mod, ins.argval)
-                    except Exception:
-                        attr_obj = None
-                    if callable(attr_obj) and not isinstance(attr_obj, nn.Module):
-                        _enqueue_callable(attr_obj, owner_mod, f"{label}.{ins.argval}")
-                prev1 = insns[idx - 1] if idx >= 1 else None
-                if prev1 is not None and prev1.opname == "LOAD_GLOBAL" and isinstance(prev1.argval, str):
-                    mod_obj = globs.get(prev1.argval)
-                    if mod_obj is not None and not _is_skippable_module(getattr(mod_obj, "__name__", None)):
-                        attr_obj = getattr(mod_obj, ins.argval, None)
-                        if callable(attr_obj):
-                            _enqueue_callable(attr_obj, None, f"{label}->{prev1.argval}.{ins.argval}")
-
-        for const in code.co_consts:
-            if hasattr(const, "co_code") and const not in visited_codes:
-                queue.append((const, globs, closure_map, owner_mod, f"{label}.<nested>"))
-
-
-def _trace_snapshot(model: nn.Module) -> fx.GraphModule:
-    _reject_untraceable_identity_ops(model)
-    snapshot: nn.Module = copy.deepcopy(model).eval()
-    if next(snapshot.buffers(), None) is None:
-        return fx.symbolic_trace(snapshot)
-    # FX normally reads buffers as constants. Keep buffer operations in
-    # the graph: rand_like(buffer) and buffer writes belong to each call.
-    tracer: fx.Tracer = fx.Tracer()
-    tracer.proxy_buffer_attributes = True
-    try:
-        graph: fx.Graph = tracer.trace(snapshot)
-    except fx.proxy.TraceError:
-        # A Python branch on a constant buffer shape can still be handled
-        # by the legacy tracer. Restart with an untouched evaluation copy.
-        return fx.symbolic_trace(copy.deepcopy(model).eval())
-    return fx.GraphModule(snapshot, graph)
-
-
-def _propagate_shapes(gm: fx.GraphModule, inputs: tuple[torch.Tensor, ...]) -> None:
-    # A shape probe must NEVER mutate any parameter or buffer of `gm`
-    # (for example, nn.Embedding(max_norm=...) renormalizes weight in place).
-    # Always run ShapeProp on a completely isolated deep copy and assert
-    # zero in-place state version drift on the live module.
-    state_before: dict[str, int] = {
-        f"param:{name}": param._version for name, param in gm.named_parameters()
-    }
-    state_before.update(
-        {f"buffer:{name}": buf._version for name, buf in gm.named_buffers()}
-    )
-    probe: fx.GraphModule = copy.deepcopy(gm)
-    ShapeProp(probe).propagate(*inputs)
-    for name, param in gm.named_parameters():
-        if param._version != state_before[f"param:{name}"]:
-            raise RuntimeError(
-                f"Proofline shape probe violated zero-mutation invariant on parameter '{name}'"
-            )
-    for name, buf in gm.named_buffers():
-        if buf._version != state_before[f"buffer:{name}"]:
-            raise RuntimeError(
-                f"Proofline shape probe violated zero-mutation invariant on buffer '{name}'"
-            )
-    for node, observed in zip(gm.graph.nodes, probe.graph.nodes, strict=True):
-        if "tensor_meta" in observed.meta:
-            node.meta["tensor_meta"] = observed.meta["tensor_meta"]
+    nodes = list(gm.graph.nodes)
+    if effects is None:
+        region = capture_fx(gm)
+        effects = {nodes[op.id] for op in region.operations if op.barrier}
+    for node in reversed(nodes):
+        if not node.users and node.op not in ("output", "placeholder") and node not in effects:
+            gm.graph.erase_node(node)
+    gm.graph.lint()
 
 
 def _input_contiguity_flags(supplied: tuple[Any, ...], placeholder_count: int) -> list[bool] | None:
-    if supplied and all(isinstance(x, int) and not isinstance(x, bool) for x in supplied):
-        return [True] * placeholder_count
     if supplied and all(torch.is_tensor(x) for x in supplied) and len(supplied) == placeholder_count:
         return [bool(x.is_contiguous()) for x in supplied]
     return None
 
 
+@torch.inference_mode(False)
+@preserve_rng()
 def optimize_fx_module(
     model: nn.Module,
     example_input: Any,
@@ -731,14 +570,14 @@ def optimize_fx_module(
     semantics: str = "algebraic",
     verify: bool = False,
     tcb: str = "auto",
-) -> tuple[fx.GraphModule, dict[str, int]]:
+) -> tuple[nn.Module, dict[str, int]]:
     """Return a detached evaluation snapshot and per-pass rewrite counts.
 
     Algebraic identities assume ordinary finite tensors. Shape-dependent
     choices specialize to the supplied example, as in the original FX API.
     Use semantics="exact" for pure expression reuse alone.
-    Pass `verify=True` to run the dynamic multi-call differential oracle
-    automatically and fall back `algebraic -> exact -> untouched` on drift.
+    The eager-to-FX sample is mandatory. Pass `verify=True` for a separate
+    post-rewrite sample and fall back `algebraic -> exact -> eager` on drift.
     `tcb` controls the Lean 4 DAG TCB static gate (`"auto"`, `"required"`, `"off"`).
     """
     if tcb not in ("auto", "required", "off"):
@@ -747,29 +586,32 @@ def optimize_fx_module(
     supplied: tuple[Any, ...] = (
         tuple(example_input) if isinstance(example_input, (tuple, list)) else (example_input,)
     )
-    devices: set[int] = {
-        tensor.get_device()
-        for tensor in (*supplied, *model.parameters(), *model.buffers())
-        if isinstance(tensor, torch.Tensor) and tensor.is_cuda
-    }
-    with torch.random.fork_rng(devices=sorted(devices)):
-        gm: fx.GraphModule = _trace_snapshot(model)
-        placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
-        if supplied and all(isinstance(x, int) for x in supplied):
-            for ph in placeholders:
-                ph.meta["proofline_input_pure"] = True
-        else:
-            for ph, arg in zip(placeholders, supplied):
-                ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
-        if semantics != "exact" and policy.enabled.intersection(
-            {"identities", "matrix_chain", "eval_batch_norm"}
-        ):
-            inputs: tuple[torch.Tensor, ...]
-            if supplied and all(torch.is_tensor(x) for x in supplied):
-                inputs = tuple(x.detach().clone() for x in supplied)
-            else:
-                inputs = (torch.zeros(*example_input, dtype=torch.float32),)
-            _propagate_shapes(gm, inputs)
+    if supplied and all(type(x) is int for x in supplied):
+        gen = torch.Generator(device="cpu").manual_seed(0)
+        supplied = (torch.randn(supplied, generator=gen, device="cpu", dtype=torch.float32),)
+    capture = check_capture(model, supplied)
+    gm = capture.graph
+    if gm is None:
+        # The fault predates planning. Retrying another rewrite policy
+        # or certifying an unchanged graph cannot repair it.
+        fallback = dict.fromkeys(_COUNTER.values(), 0)
+        fallback.update({
+            "capture_checked_calls": capture.checked_calls,
+            f"capture_{capture.kind}": 1,
+            "verification_fallback": 2,
+            "verification_passed": 0,
+        })
+        if capture.reason == "exception_only":
+            fallback["capture_exception_only"] = 1
+        return _evaluation_copy(model), fallback
+
+    placeholders = [n for n in gm.graph.nodes if n.op == "placeholder"]
+    for ph, arg in zip(placeholders, supplied):
+        ph.meta["proofline_input_pure"] = isinstance(arg, (torch.Tensor, tuple, list))
+    if semantics != "exact" and policy.enabled.intersection(
+        {"identities", "matrix_chain", "eval_batch_norm"}
+    ):
+        _propagate_shapes(gm, supplied)
     orig_tcb_snapshot: tuple[str, str, str] | None = None
     in_contig = _input_contiguity_flags(supplied, len(placeholders))
     if tcb != "off":
@@ -837,41 +679,26 @@ def optimize_fx_module(
             )
             stats_exact["tcb_fallback"] = max(1, int(stats_exact.get("tcb_fallback", 0)))
             return gm_exact, stats_exact
-        untouched = copy.deepcopy(model)
+        untouched = _evaluation_copy(model)
         zero_stats = dict.fromkeys(stats, 0)
+        zero_stats["capture_checked_calls"] = capture.checked_calls
         zero_stats["tcb_verified"] = 0
         zero_stats["tcb_fallback"] = 2
         if verify:
-            zero_stats["verification_passed"] = 1
+            zero_stats["verification_passed"] = 0
             zero_stats["verification_fallback"] = 2
         return untouched, zero_stats
 
-    if (verify or tcb == "required") and tcb_verified_flag is not None:
-        stats["tcb_verified"] = tcb_verified_flag
+    if verify or tcb == "required":
+        stats["capture_checked_calls"] = capture.checked_calls
+        if tcb_verified_flag is not None:
+            stats["tcb_verified"] = tcb_verified_flag
 
     if verify:
         from proofline.compiler.op_contract_probe import verify_model_equivalence
 
-        verify_inputs: Any
-        if supplied and all(torch.is_tensor(x) for x in supplied):
-            verify_inputs = supplied
-        elif supplied and all(isinstance(x, int) and not isinstance(x, bool) for x in supplied):
-            gen = torch.Generator().manual_seed(0)
-            verify_inputs = (torch.randn(*supplied, generator=gen, dtype=torch.float32),)
-        else:
-            verify_inputs = example_input
-
-        rep = verify_model_equivalence(
-            model,
-            gm,
-            verify_inputs,
-            num_calls=2,
-            check_strides=True,
-            check_data_ptr_independence=True,
-            check_state_parity=True,
-            eval_mode=True,
-        )
-        if rep.passed:
+        rep = verify_model_equivalence(model, gm, supplied)
+        if rep.complete_sample:
             stats["verification_passed"] = 1
             stats["verification_fallback"] = 0
         elif semantics != "exact":
@@ -886,21 +713,11 @@ def optimize_fx_module(
             stats_exact["verification_fallback"] = max(1, int(stats_exact.get("verification_fallback", 0)))
             return gm_exact, stats_exact
         else:
-            # Conservative fallback: return an untraced deep copy of the original model
-            # (never re-tracing a potentially divergent FX graph) and verify it too.
-            untouched = copy.deepcopy(model)
-            fb_rep = verify_model_equivalence(
-                model,
-                untouched,
-                verify_inputs,
-                num_calls=2,
-                check_strides=True,
-                check_data_ptr_independence=True,
-                check_state_parity=True,
-                eval_mode=True,
-            )
-            zero_stats = dict.fromkeys(stats, 0)
-            zero_stats["verification_passed"] = 1 if fb_rep.passed else 0
-            zero_stats["verification_fallback"] = 2
-            return untouched, zero_stats
+            zero_stats = dict.fromkeys(_COUNTER.values(), 0)
+            zero_stats.update({
+                "capture_checked_calls": capture.checked_calls,
+                "verification_passed": 0,
+                "verification_fallback": 2,
+            })
+            return _evaluation_copy(model), zero_stats
     return gm, stats

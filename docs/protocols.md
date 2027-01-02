@@ -100,6 +100,41 @@ part); Python also accepts `Fraction`. Floats and Booleans are not masses.
 All destinations, including zero-mass edges, must exist. The format allows
 1–4096 blocks and 1–64 destinations per draw.
 
+### Reuse the state explorer
+
+The data-only protocol is one client of a [bounded state
+explorer](../proofline/optimization/transitions.py). Its other clients
+can use different instructions and observations. For example, an
+accumulator that adds a random bit four times has only five terminal
+values:
+
+```python
+from fractions import Fraction
+from proofline.optimization.transitions import explore_law
+
+def step(state):
+    i, total = state
+    if i == 4:
+        return ()  # halt
+    return [(Fraction(1, 2), (i + 1, total + bit)) for bit in (0, 1)]
+
+flow = explore_law(
+    (0, 0), step, lambda state: state[1],
+    max_steps=5, max_transitions=25,
+)
+assert flow.status == "COMPLETE"
+assert flow.law[2] == Fraction(3, 8)
+```
+
+A state must be immutable and its equality must include every distinction
+that affects future behavior. To observe the sequence of writes instead of
+the final sum, include that history in the state and project it at halt.
+The engine merges equal states only at equal depth. Each edge, halt or
+fault counts once. An invalid transition supplies a path and the total
+mass reaching that state at that depth. Exhausting a limit produces no
+law. The Python functions are trusted, pure local definitions; they are
+not accepted as code by the CLI or MCP protocol endpoints.
+
 ### Reading evidence
 
 - `run_protocol` samples one CPU path, using a private seeded random stream,

@@ -9,6 +9,7 @@ bind_parity(py::module_& m) {
     using parity::Result;
     py::class_<Result>(m, "Result")
         .def_readonly("finite_inputs", &Result::finite_inputs)
+        .def_readonly("finite_tolerance", &Result::finite_tolerance)
         .def_readonly("close", &Result::close)
         .def_readonly("max_absolute", &Result::max_absolute)
         .def_readonly("max_relative", &Result::max_relative)

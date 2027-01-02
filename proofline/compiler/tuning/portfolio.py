@@ -11,7 +11,6 @@ from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_float as _strict_float
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
-from proofline.compiler.kernel_forge import scaffold_operator
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _decompose_family_features,
@@ -36,21 +35,15 @@ from proofline.compiler.tuning.search import (
 )
 from proofline.compiler.tuning.semantic import TuningQuery, tuning_query
 from proofline.config import effective_settings
-from proofline.discovery.alg_discover import (
-    analyze_semiring_and_recurrence,
-    check_algebraic_stability,
-    discover_egraph_from_expr,
-    discover_egraph_rewrites,
-    synthesize_einsum_kernel,
-)
+from proofline.discovery.stability import check_algebraic_stability
 from proofline.hardware.arch_specs import (
     ArchCapability,
     _occupancy_limits,
     get_arch_capability,
 )
 from proofline.hardware.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, dtype_bytes
-from proofline.host.operators import Operator, family_operator
+from proofline.hardware.devices import GPU
+from proofline.host.operators import Operator
 
 if TYPE_CHECKING:
     from proofline.host.ir import SemanticInput
@@ -99,8 +92,10 @@ def _select_portfolio(
         _Offer(
             row["config_signature"],
             float(row[score]),
-            float(row["smem_kb"]) * 1024.0,
-            int(row["regs_per_thread"]),
+            # Modeled recipes have no compiled registers or occupancy. Only
+            # project declared demands into native upper-bound checks.
+            0.0 if row["backend"] == "model" and row["smem_kb"] is None else float(row["smem_kb"]) * 1024.0,
+            0 if row["backend"] == "model" else int(row["regs_per_thread"]),
             int(row["config"].get("num_warps") or 4) if row["backend"] in ("triton", "cuda", "external") else None,
             neighbors or bool(row.get("ast_valid", True)),
             neighbors or (row.get("stability") or {}).get("stable") is not False,
@@ -127,6 +122,24 @@ def _select_portfolio(
         for index, causes in rejected
     ]
     return selected, pruned
+
+
+def rank_offers(
+    candidates: list[dict[str, Any]], dev: GPU, limit: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Complete the cost features and apply one native selection to a fresh catalog."""
+    for row in candidates:
+        if row["backend"] != "model" and _extract_physical_features(row) is None:
+            _attach_physical_features(
+                row,
+                *_decompose_generic_features(
+                    float(row["predicted_wall_us"]),
+                    dev,
+                    str(row.get("launch_mode", "cuda_graph_capture")),
+                ),
+            )
+        row["config_signature"] = _config_signature(row.get("config") or {})
+    return _select_portfolio(candidates, dev, limit)
 
 
 def _select_neighbors(
@@ -178,6 +191,7 @@ def _family_offer(
         "backend": backend,
         "launch_mode": launch,
         "max_regs_per_thread": budget,
+        "entry_point": scaffold["entry_point"],
         **schedule_coordinates(schedule),
         "fp32_accum": True,
     }
@@ -190,7 +204,7 @@ def _family_offer(
         "strategy": strategy,
         "backend": backend,
         "launch_mode": launch,
-        "predicted_wall_us": round(wall, 4),
+        "predicted_wall_us": wall,
         "smem_kb": schedule["shared_bytes"] / 1024,
         **_workspace_fields(scaffold, spec, config),
         "regs_per_thread": schedule["est_regs_per_thread"],
@@ -264,6 +278,7 @@ def auto_optimize_operator(
     dtype: str | None = None,
     target_efficiency: float | None = None,
     max_candidates: int | None = None,
+    max_workspace_bytes: int | None = None,
     verify_numeric: bool = True,
     max_rel_error: float | None = None,
     min_sqnr_db: float | None = None,
@@ -285,7 +300,10 @@ def auto_optimize_operator(
       - `egraph`: `{'mode': 'egraph', 'preset': 'mla_decode', ...}` OR `{'mode': 'egraph', 'expr': '...', 'tensors': {...}}`
       - `semiring`: `{'mode': 'semiring', 'kind': 'mamba2', 'seq_len': 4096, 'hidden_dim': 2048, 'state_dim': 64}`
     """
-    with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
+    with tuning_query(
+        spec, gpu, dtype, region, family, batch_size, prompt_len, context_len,
+        max_workspace_bytes=max_workspace_bytes,
+    ) as query:
         return _portfolio(
             query, target_efficiency, max_candidates, verify_numeric,
             max_rel_error, min_sqnr_db, input_bound, outlier_ratio,
@@ -305,7 +323,8 @@ def _portfolio(
     input_bound = options["input_bound"] if input_bound is None else input_bound
     outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
     mode: str = query.mode
-    spec_clean: Mapping[str, Any] = query.spec if mode == "family" else query.operation.dimensions
+    wire_spec = query.spec
+    summary: dict[str, Any] = {}
 
     cap = get_arch_capability(dev)
     tgt_eff = _strict_float(target_efficiency, "target_efficiency", min_val=0.1, max_val=1.0)
@@ -324,13 +343,14 @@ def _portfolio(
     candidates_raw: list[dict[str, Any]] = []
     templates: list[dict[str, Any]] = []
     unplaced: dict[str, str] = {}
-    model_floor_us = 1.0
-    baseline_wall_us = 10.0
+    model_floor_us: float | None = None
+    baseline_wall_us: float
     accuracy_pareto_summary: dict[str, Any] | None = None
     harness_rtol: float = options["rtol"]
     harness_atol: float = options["atol"]
 
     if mode == "family":
+        spec_clean = wire_spec
         fam: str = query.operation.family
         # Solvers have independent launch domains. A tiny aperture may
         # admit a scalar strip but exclude even the first tensor dot.
@@ -370,7 +390,7 @@ def _portfolio(
                 "strategy": "baseline_eager",
                 "backend": "pytorch_eager",
                 "launch_mode": "eager_triton_python",
-                "predicted_wall_us": round(baseline_wall_us, 4),
+                "predicted_wall_us": baseline_wall_us,
                 "smem_kb": 0.0,
                 "regs_per_thread": 32,
                 "stability": check_algebraic_stability("direct", stab_dtype),
@@ -510,6 +530,7 @@ def _portfolio(
                 p_launch = str(lp_p["recommended_regime"])
                 rec_ov["launch_mode"] = p_launch
                 rec_ov["max_regs_per_thread"] = budget
+                rec_ov["entry_point"] = sc_p["entry_point"]
                 rec_ov.update(schedule_coordinates(bs_p))
                 p_wall = float(rec["t_total_us"])
                 model_floor_us = min(model_floor_us, p_wall)
@@ -527,7 +548,7 @@ def _portfolio(
                     "strategy": f"pareto_{rec_id}",
                     "backend": "triton",
                     "launch_mode": p_launch,
-                    "predicted_wall_us": round(p_wall, 4),
+                    "predicted_wall_us": p_wall,
                     "smem_kb": p_smem,
                     **_workspace_fields(sc_p, spec_clean, rec_ov),
                     "regs_per_thread": p_regs,
@@ -593,271 +614,41 @@ def _portfolio(
         discovery = {"stage": "family_schedule_and_launch", "launch_plan": lp, "best_schedule": bs}
 
     elif mode == "einsum":
-        eq = str(spec_clean.get("equation", "")).strip()
-        dim_sizes = spec_clean.get("dim_sizes")
-        if not eq or not isinstance(dim_sizes, Mapping):
-            raise ValueError("einsum mode requires 'equation' and 'dim_sizes'")
-        atoms = spec_clean.get("atomic_dims", ())
-        syn = synthesize_einsum_kernel(eq, dim_sizes, query.target, dtype=dtype, atomic_dims=atoms, verify_z3=bool(spec_clean.get("verify_z3", False)))
-        discovery = syn
-        hbl = syn["hbl_multilevel_bound"]
-        hbl_hint = syn["forge_tile_hint"]
-        lr_us = float(syn["left_to_right_baseline"]["total_wall_us"])
-        hw_us = float(syn["hardware_optimal_tree"]["total_wall_us"])
-        fused_us = float(hbl["fused_roofline_floor_us"])
-        baseline_wall_us = lr_us
-        model_floor_us = min(hw_us, fused_us)
-        tiles = syn["hbl_triton_tiles"]
+        from proofline.compiler.tuning.einsum import contraction_offers
 
-        candidates_raw.append(
-            {
-                "candidate_id": "einsum_left_to_right_baseline",
-                "strategy": "naive_left_to_right",
-                "backend": "pytorch_eager",
-                "launch_mode": "eager_triton_python",
-                "predicted_wall_us": round(lr_us, 4),
-                "smem_kb": 0.0,
-                "regs_per_thread": 32,
-                "stability": check_algebraic_stability("direct", stab_dtype),
-                "ast_valid": True,
-                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                "config": {"strategy": "naive_left_to_right", "backend": "pytorch_eager", "launch_mode": "eager_triton_python"},
-                "code": None,
-            }
-        )
-        candidates_raw.append(
-            {
-                "candidate_id": "einsum_optimal_tree_torch",
-                "strategy": "hw_optimal_contraction_tree",
-                "backend": "pytorch_cuda_graph",
-                "launch_mode": "cuda_graph_capture",
-                "predicted_wall_us": round(hw_us, 4),
-                "smem_kb": 16.0,
-                "regs_per_thread": 64,
-                "stability": check_algebraic_stability("matmul_reassoc", stab_dtype),
-                "ast_valid": bool(syn["ast_syntax_valid"]),
-                "static_audit": {"ast_syntax_valid": bool(syn["ast_syntax_valid"]), "smem_within_cta_cap": True},
-                "config": {"strategy": "hw_optimal_contraction_tree", "backend": "pytorch_cuda_graph", "launch_mode": "cuda_graph_capture", **tiles},
-                "code": syn["code"],
-            }
-        )
-        candidates_raw.append(
-            {
-                "candidate_id": "einsum_fused_hbl_triton",
-                "strategy": "fused_hbl_tiled_triton",
-                "backend": "triton",
-                "launch_mode": "cuda_graph_capture",
-                "predicted_wall_us": round(fused_us, 4),
-                "smem_kb": round(float(tiles["BLOCK_M"] * tiles["BLOCK_K"] + tiles["BLOCK_K"] * tiles["BLOCK_N"]) * dtype_bytes(dtype) / 1024.0, 2),
-                "regs_per_thread": 96,
-                "stability": check_algebraic_stability("matmul_reassoc", stab_dtype),
-                "ast_valid": bool(syn["ast_syntax_valid"]),
-                "static_audit": {"ast_syntax_valid": bool(syn["ast_syntax_valid"]), "smem_within_cta_cap": True},
-                "config": {"strategy": "fused_hbl_tiled_triton", "backend": "triton", "launch_mode": "cuda_graph_capture", "num_warps": 4, "num_stages": 3, "swizzle_xor": True, "fp32_accum": True, **tiles},
-                "code": syn["code"],
-            }
+        discovery, candidates_raw, templates = contraction_offers(query)
+        hbl_hint = discovery["forge_tile_hint"]
+        baseline_wall_us = discovery["left_to_right_baseline"]["total_wall_us"]
+        model_floor_us = min(
+            discovery["hardware_optimal_tree"]["total_wall_us"],
+            discovery["hbl_multilevel_bound"]["fused_roofline_floor_us"],
         )
 
     elif mode == "egraph":
-        if "expr" in spec_clean and "tensors" in spec_clean:
-            eg_rep = discover_egraph_from_expr(
-                str(spec_clean["expr"]),
-                spec_clean["tensors"],
-                query.target,
-                dtype=dtype,
-                eval_mode=bool(spec_clean.get("eval_mode", True)),
-                verify_numeric=verify_numeric,
-            )
-        else:
-            preset = str(spec_clean.get("preset", options["preset"]))
-            eg_kw = {k: v for k, v in spec_clean.items() if k in ("eval_mode", "batch_tokens", "seq_len", "hidden_dim", "latent_dim", "rank", "kernel_size", "mean_to_std_ratio")}
-            eg_rep = discover_egraph_rewrites(preset, query.target, dtype=dtype, verify_numeric=verify_numeric, **eg_kw)
-        discovery = eg_rep
-        baseline_wall_us = float(eg_rep["baseline"]["wall_us"])
-        model_floor_us = float(eg_rep["discovered"]["wall_us"])
-        candidates_raw.append(
-            {
-                "candidate_id": "egraph_baseline",
-                "strategy": "baseline_expression",
-                "backend": "pytorch_eager",
-                "launch_mode": "eager_triton_python",
-                "predicted_wall_us": round(baseline_wall_us, 4),
-                "smem_kb": 0.0,
-                "regs_per_thread": 32,
-                "stability": check_algebraic_stability("direct", stab_dtype),
-                "ast_valid": True,
-                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                "config": {"strategy": "baseline_expression", "launch_mode": "eager_triton_python"},
-                "code": None,
-            }
-        )
-        candidates_raw.append(
-            {
-                "candidate_id": "egraph_discovered_optimal",
-                "strategy": "egraph_algebraic_optimal",
-                "backend": "triton",
-                "launch_mode": "cuda_graph_capture",
-                "predicted_wall_us": round(model_floor_us, 4),
-                "smem_kb": 32.0,
-                "regs_per_thread": 64,
-                "stability": eg_rep["discovered"]["stability"],
-                "ast_valid": True,
-                "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                "config": {"strategy": "egraph_algebraic_optimal", "expression": eg_rep["discovered"]["expression"], "launch_mode": "cuda_graph_capture", "fp32_accum": True},
-                "code": None,
-            }
-        )
-        # Also include rejected unstable candidates in raw list so the 4-gate pruner visibly logs them!
-        for idx_r, rc in enumerate(eg_rep.get("rejected_candidates", [])[:3]):
-            candidates_raw.append(
-                {
-                    "candidate_id": f"egraph_alt_{idx_r}_{rc['op']}",
-                    "strategy": str(rc["algorithm"]),
-                    "backend": "triton",
-                    "launch_mode": "cuda_graph_capture",
-                    "predicted_wall_us": float(rc["wall_us_if_used"]),
-                    "smem_kb": 32.0,
-                    "regs_per_thread": 64,
-                    "stability": rc["stability"],
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": str(rc["algorithm"]), "launch_mode": "cuda_graph_capture"},
-                    "code": None,
-                }
-            )
+        from proofline.compiler.tuning.egraph import graph_offers
+
+        discovery, candidates_raw, templates = graph_offers(query, verify_numeric, max_rel_error)
+        baseline_wall_us = discovery["baseline"]["wall_us"]
+        wire_spec["max_rel_error_budget"] = discovery["baseline"]["stability"]["max_rel_error_budget"]
+        summary = {
+            "joint_search": discovery["egraph_stats"]["joint_search"],
+            "schedule_search": discovery["egraph_stats"]["schedule_search"],
+            "extraction_witness": discovery["extraction_witness"],
+            "numerical_equivalence_witness": discovery["numerical_equivalence_witness"],
+        }
 
     else:  # semiring
-        s_kind = str(spec_clean["kind"])
-        s_kw = {k: v for k, v in spec_clean.items() if k in ("batch", "seq_len", "hidden_dim", "state_dim", "op_kind")}
-        sem_rep = analyze_semiring_and_recurrence(s_kind, query.target, dtype=dtype, emit_scaffold=True, **s_kw)
-        discovery = sem_rep
-        if sem_rep["kind"] == "semiring_online_monoid":
-            baseline_wall_us = float(sem_rep["naive_wall_us"])
-            model_floor_us = float(sem_rep["online_wall_us"])
-            candidates_raw.append(
-                {
-                    "candidate_id": f"monoid_{sem_rep['op_kind']}_naive",
-                    "strategy": "multi_pass_naive",
-                    "backend": "pytorch_eager",
-                    "launch_mode": "eager_triton_python",
-                    "predicted_wall_us": round(baseline_wall_us, 4),
-                    "smem_kb": 0.0,
-                    "regs_per_thread": 32,
-                    "stability": check_algebraic_stability("direct", stab_dtype),
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": "multi_pass_naive", "launch_mode": "eager_triton_python"},
-                    "code": None,
-                }
-            )
-            candidates_raw.append(
-                {
-                    "candidate_id": f"monoid_{sem_rep['op_kind']}_online_single_pass",
-                    "strategy": "online_associative_monoid",
-                    "backend": "triton",
-                    "launch_mode": "cuda_graph_capture",
-                    "predicted_wall_us": round(model_floor_us, 4),
-                    "smem_kb": 16.0,
-                    "regs_per_thread": 48,
-                    "stability": sem_rep["stability"],
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": "online_associative_monoid", "launch_mode": "cuda_graph_capture", "fp32_accum": True},
-                    "code": None,
-                }
-            )
-        elif not sem_rep["associative"]:
-            lp_nl = sem_rep["launch_plan"]
-            reg_nl = {r["regime"]: float(r["total_wall_us"]) for r in lp_nl["regimes"]}
-            baseline_wall_us = reg_nl["eager_triton_python"]
-            model_floor_us = float(lp_nl["recommended_wall_us"])
-            recurrence: Operator = family_operator(
-                "recurrent_megakernel",
-                {
-                    "recurrent_steps": min(256, max(2, int(spec_clean.get("seq_len", 8)))),
-                    "hidden_dim": int(spec_clean.get("hidden_dim", 512)),
-                },
-                effective_settings("forge"),
-            )
-            sc_nl = scaffold_operator(recurrence, query.target.constraints, dtype=dtype)
-            candidates_raw.append(
-                {
-                    "candidate_id": "nonlinear_seq_eager",
-                    "strategy": "sequential_eager",
-                    "backend": "pytorch_eager",
-                    "launch_mode": "eager_triton_python",
-                    "predicted_wall_us": round(baseline_wall_us, 4),
-                    "smem_kb": 0.0,
-                    "regs_per_thread": 32,
-                    "stability": check_algebraic_stability("direct", stab_dtype),
-                    "ast_valid": True,
-                    "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                    "config": {"strategy": "sequential_eager", "launch_mode": "eager_triton_python"},
-                    "code": None,
-                }
-            )
-            if sc_nl["launch_plan"] is not None:
-                candidates_raw.append(
-                    {
-                        "candidate_id": "nonlinear_persistent_megakernel",
-                        "strategy": "persistent_megakernel",
-                        "backend": "triton",
-                        "launch_mode": str(lp_nl["recommended_regime"]),
-                        "predicted_wall_us": round(model_floor_us, 4),
-                        "smem_kb": 32.0,
-                        "regs_per_thread": 64,
-                        "stability": check_algebraic_stability("direct", stab_dtype),
-                        "ast_valid": bool(sc_nl["static_audit"]["ast_syntax_valid"]),
-                        "static_audit": sc_nl["static_audit"],
-                        "config": {"strategy": "persistent_megakernel", "launch_mode": str(lp_nl["recommended_regime"]), "fp32_accum": True},
-                        "code": sc_nl["code"],
-                    }
-                )
-        else:
-            alg_map = {a["algorithm"]: a for a in sem_rep["algorithms"]}
-            baseline_wall_us = float(alg_map["sequential_eager"]["wall_us"])
-            rec_alg = str(sem_rep["recommended_algorithm"])
-            model_floor_us = float(alg_map[rec_alg]["wall_us"])
-            for alg_info in sem_rep["algorithms"]:
-                aid = str(alg_info["algorithm"])
-                is_ssd = aid.startswith("chunkwise_ssd")
-                is_bl = aid.startswith("blelloch")
-                sem_backend = "triton" if (is_ssd or is_bl) else "pytorch_eager"
-                sem_launch = "cuda_graph_capture" if is_ssd else ("persistent_megakernel" if "megakernel" in aid else "eager_triton_python")
-                candidates_raw.append(
-                    {
-                        "candidate_id": f"semiring_{aid}",
-                        "strategy": aid,
-                        "backend": sem_backend,
-                        "launch_mode": sem_launch,
-                        "predicted_wall_us": float(alg_info["wall_us"]),
-                        "smem_kb": 48.0 if is_ssd else 16.0,
-                        "regs_per_thread": 64 if is_ssd else 48,
-                        "stability": sem_rep["stability"],
-                        "ast_valid": True,
-                        "static_audit": {"ast_syntax_valid": True, "smem_within_cta_cap": True},
-                        "config": {"strategy": aid, "backend": sem_backend, "launch_mode": sem_launch, "optimal_chunk_size": sem_rep["optimal_chunk_size"] if is_ssd else None, "fp32_accum": True},
-                        "code": sem_rep["code"] if (is_ssd or is_bl) else None,
-                    }
-                )
+        from proofline.compiler.tuning.semiring import recurrence_offers
 
-    for c in candidates_raw:
-        # Ensure every candidate carries decomposed physical features (t_compute_us, t_memory_us, t_l2_us, t_launch_us)
-        if _extract_physical_features(c) is None:
-            _attach_physical_features(
-                c,
-                *_decompose_generic_features(
-                    float(c["predicted_wall_us"]),
-                    dev,
-                    str(c.get("launch_mode", "cuda_graph_capture")),
-                ),
-            )
-        c["config_signature"] = _config_signature(c.get("config") or {})
+        discovery, baseline_wall_us, candidates_raw, templates = recurrence_offers(query)
 
-    surviving, pruned = _select_portfolio(candidates_raw, dev, max_cands)
+    surviving, pruned = rank_offers(candidates_raw, dev, max_cands)
     pruned.extend(templates)
+    if mode in ("egraph", "semiring"):
+        # The discovery estimate may describe an alternative excluded by
+        # this experiment's numerical checks. Never use it to stop early.
+        model_floor_us = surviving[0]["predicted_wall_us"] if surviving else None
 
-    wire_spec: dict[str, Any] = query.spec
     harness = emit_operator_bench_harness(
         wire_spec,
         surviving,
@@ -866,7 +657,7 @@ def _portfolio(
         atol=harness_atol,
         identity=query.identity,
     )
-    best_pred_us = float(surviving[0]["predicted_wall_us"]) if surviving else model_floor_us
+    best_pred_us = float(surviving[0]["predicted_wall_us"]) if surviving else None
 
     return {
         "kind": "operator_autoopt_plan",
@@ -877,13 +668,16 @@ def _portfolio(
         "dtype": dtype,
         "target_efficiency": tgt_eff,
         "spec": wire_spec,
-        "model_floor_us": round(model_floor_us, 4),
-        "baseline_wall_us": round(baseline_wall_us, 4),
-        "predicted_best_wall_us": round(best_pred_us, 4),
-        "predicted_max_speedup_x": round(baseline_wall_us / max(best_pred_us, 1e-9), 4),
+        "model_floor_us": model_floor_us,
+        "baseline_wall_us": baseline_wall_us,
+        "predicted_best_wall_us": best_pred_us,
+        "predicted_max_speedup_x": (
+            round(baseline_wall_us / best_pred_us, 4) if best_pred_us else None
+        ),
         "hbl_tile_hint": hbl_hint,
         "accuracy_pareto_summary": accuracy_pareto_summary,
         "discovery_summary": {
+            **summary,
             "kind": discovery.get("kind", mode),
             "speedup_x": discovery.get("speedup_x", discovery.get("speedup_vs_lr_x", discovery.get("speedup_vs_sequential_eager_x"))),
             "flop_reduction_x": discovery.get("flop_reduction_x", discovery.get("flop_reduction_vs_lr_x")),
@@ -893,5 +687,6 @@ def _portfolio(
         **({"unplaced_backends": unplaced} if unplaced else {}),
         "n_surviving": len(surviving),
         "n_pruned": len(pruned),
+        "parity_contract": {"rtol": harness_rtol, "atol": harness_atol},
         "bench_harness_code": harness,
     }

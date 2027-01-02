@@ -56,6 +56,18 @@ and supply state at execution. To edit the original implementation use
 or `--emit-patch FILE`. Decoder dialect images supply kernel geometry;
 use the author's tensor source for editable Python.
 
+For a detached numerical package, pass `--backend triton --semantics numerical`
+and explicit `--atol` and `--rtol` with `--emit-source OUT`. Check
+`proofline.json`: if `replacement.mode` is `check_each_call`, import the
+package and use `out, decision = package.run_with_decision(state, x)` for a
+single invocation. It computes the linked Torch reference once and tests
+the generated result on private operands. `checked:generated` applies only
+to this call. `reference:values` means the numerical comparison failed;
+other `reference:*` reasons include an unsupported signature or missing
+backend. The ordinary `run_fused_module` returns just the selected result.
+Do not time this as a kernel, bypass the check via `_triton.py`, or report
+the build as verified against the original Python program.
+
 ## Attach saved definitions to a live selector
 
 With the matching `layer.py` from `proofline skill paired`, run:

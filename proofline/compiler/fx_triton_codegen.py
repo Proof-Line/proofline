@@ -1,24 +1,25 @@
 """
 fx_triton_codegen -- General PyTorch FX Fused-Subgraph to Runnable Triton Code Generator (Zero-GPU).
 
-Traces an arbitrary FX-traceable `torch.nn.Module` on CPU (without mutating model weights),
+Checks a live evaluation sample against a private FX trace,
 partitions its graph into acyclic fused executable kernel groups across 4 concrete lowering
 families, applies optional per-layer mixed-precision schedules from `accuracy_pareto`,
 emits AST-verified `@triton.jit` kernels + launchers + CUDA Graph runner + full stitched
 `run_fused_module(...)`, estimates unfused vs fused HBM traffic and launch reductions, and
-verifies end-to-end FP32 semantic parity on CPU.
+optionally checks the selected groups in a PyTorch CPU FP32 simulation.
 
 Zero-NumPy and lazy-`torch` safe: importing this module does not import `torch` or `numpy`.
 """
 
 from __future__ import annotations
 
-import copy
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
 from typing import Any
 
 from proofline._native.codegen import (
+    MAX_ELEMENTS,
     fx_target_restriction,
 )
 from proofline._utils import sanitize_json as _sanitize_json
@@ -58,6 +59,7 @@ from proofline.compiler.lowering.types import (
 from proofline.config import effective_settings
 from proofline.hardware.constraints import ConstraintIR
 from proofline.hardware.devices import GPU
+from proofline.optimization.problem import ObservationContract
 from proofline.scheduling.defaults import kernel_target
 
 
@@ -92,6 +94,17 @@ def _bind_launch(group: dict[str, Any], constraints: ConstraintIR) -> None:
     pattern: str = group["pattern"]
     if pattern == "unfused_fallback":
         return
+    # A fresh result can still be a view of a private allocation, e.g. a
+    # batched Linear on some Torch versions. Only group exits must expose it.
+    if any(node.meta.get("proofline_is_view") for node in group["out_nodes"]):
+        raise ValueError("A dense output allocation cannot preserve a sampled view")
+    # Geometry is pinned at every launcher port. Bound reads and writes,
+    # including an outer-product output larger than either operand.
+    for node in group["nodes"]:
+        for value in (node, *node.all_input_nodes):
+            shape, _ = _node_tensor_meta(value)
+            if shape is None or not 0 < _prod(shape) <= MAX_ELEMENTS:
+                raise ValueError("Group outside the dense i32 indexing domain")
     precision: dict[str, Any] = group["precision"]
     product: bool = pattern == "fused_gemm_epilogue"
     restriction: str = fx_target_restriction(
@@ -166,6 +179,7 @@ def lower_fx_module_to_triton(
     max_rel_error: float | None = None,
     fuse_fp8_epilogue: bool = False,
     verify_cpu: bool = True,
+    check_entry: ObservationContract | None = None,
 ) -> dict[str, Any]:
     """Trace an FX-compatible PyTorch `nn.Module`, partition into fused Triton kernels, and verify on CPU.
 
@@ -174,7 +188,7 @@ def lower_fx_module_to_triton(
     model : torch.nn.Module
         FX-traceable PyTorch module (weights are never mutated).
     sample_input : torch.Tensor | Sequence[torch.Tensor]
-        Sample CPU input tensor(s) (or positive integer shape tuple) for ShapeProp & CPU parity check.
+        Live sample tensor(s), or a positive integer shape for a seeded CPU FP32 example.
     gpu : GPU | str | ConstraintIR
         Target physical snapshot, GPU record or preset (default: `defaults.forge.fx_gpu`).
     dtype : str
@@ -188,8 +202,12 @@ def lower_fx_module_to_triton(
     fuse_fp8_epilogue : bool
         If True, emits a fused blockwise 1x128 FP8 E4M3 scale+clamp+cast epilogue on GEMM kernels.
     verify_cpu : bool
-        If True, executes the exact lowered fused-group execution sequence in FP32 on CPU against
-        `model(sample_input)` and reports `cpu_semantic_parity`.
+        Request a separate CPU FP32 simulation of the selected groups, not a Triton run.
+        Capture is always checked on the original evaluation bindings.
+    check_entry : ObservationContract | None
+        Opt in to running the emitted entry from this trusted live model twice
+        on private evaluation bindings. Requires Triton. Inspect generated_execution
+        for kernel coverage separately from group simulation and eager fallback.
     """
     from proofline.host.kernels import forge_ir
 
@@ -197,7 +215,7 @@ def lower_fx_module_to_triton(
         effective_settings("forge")["fx_gpu"] if gpu is None else gpu, caller="fx_triton_codegen"
     )
     return forge_ir(
-        None, cap, "fx_codegen", live=LiveModule(model, sample_input),
+        None, cap, "fx_codegen", live=LiveModule(model, sample_input, check_entry),
         dtype=dtype, mixed_precision_plan=mixed_precision_plan, max_rel_error=max_rel_error,
         fuse_fp8_epilogue=fuse_fp8_epilogue, verify_cpu=verify_cpu,
     )
@@ -207,6 +225,11 @@ def lower_fx_module_to_triton(
 class LiveModule:
     model: Any
     sample_input: Any
+    check_entry: ObservationContract | None = None
+
+    def __post_init__(self) -> None:
+        if self.check_entry is not None and not isinstance(self.check_entry, ObservationContract):
+            raise TypeError("check_entry requires an ObservationContract")
 
 
 @dataclass(frozen=True, slots=True)
@@ -222,34 +245,22 @@ class KernelInvocation:
 
 
 def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelInvocation:
-    import torch
-    import torch.fx as fx
     import torch.nn as nn
-    from torch.fx.passes.shape_prop import ShapeProp
 
-    from proofline.host.ir import _revision, workload_revision
+    from proofline._revision import revision as _revision
+    from proofline.compiler.fx_capture import capture_for_analysis
+    from proofline.compiler.lowering._live import _pl_module_signature
+    from proofline.host.ir import workload_revision
 
     model, sample_input = live.model, live.sample_input
     base_dtype: str = _resolve_dtype(effective_settings("forge")["dtype"] if dtype is None else dtype, cap)
     if not isinstance(model, nn.Module):
         raise ValueError(f"model must be a torch.nn.Module, got {type(model).__name__}")
     raw_args = _extract_sample_args(sample_input)
-    cpu_args = tuple(t.detach().cpu() for t in raw_args)
-
-    # Trace a deep copy on CPU without mutating original model weights or buffers
-    try:
-        model_copy = copy.deepcopy(model).cpu()
-    except Exception:
-        model_copy = model
-    try:
-        gm = fx.symbolic_trace(model_copy)
-    except Exception as exc:
-        raise ValueError(f"torch.fx.symbolic_trace failed on {type(model).__name__}: {exc}") from exc
-
-    with torch.no_grad():
-        ShapeProp(gm).propagate(*cpu_args)
-
-    program: KernelProgram = KernelProgram.capture(gm)
+    gm = capture_for_analysis(model, raw_args)
+    signature = _pl_module_signature(model, assume_eval=True)
+    # An unsupported live configuration always delegates to the caller's module.
+    program = replace(KernelProgram.capture(gm), module_signature=signature or "")
     # The live dialect binds state by path. Value bytes and runtime object
     # identities do not participate in a structural workload revision.
     semantic: str = _revision("fx", {
@@ -258,18 +269,22 @@ def bind_live(live: LiveModule, cap: ConstraintIR, dtype: str | None) -> KernelI
                     for name, mod in gm.named_modules() if name},
     })
     binding: str = _revision("binding", {
-        "inputs": [(tuple(t.shape), str(t.dtype), tuple(t.stride())) for t in cpu_args],
+        "inputs": [(tuple(t.shape), str(t.dtype), tuple(t.stride()), t.storage_offset(), str(t.device))
+                   for t in raw_args],
         "state": {key: (tuple(t.shape), str(t.dtype)) for key, t in
                   (*gm.named_parameters(), *gm.named_buffers())},
     })
     identity: dict[str, Any] = {
         "semantic_revision": semantic, "binding_revision": binding,
-        "workload_revision": workload_revision(semantic, binding, dtype=base_dtype, eval_mode=not model.training),
+        "workload_revision": workload_revision(semantic, binding, dtype=base_dtype, eval_mode=True),
+        "capture": gm.meta["proofline_capture"],
+        "module_signature": signature,
+        "deployment_authorized": False,
     }
     return KernelInvocation(
         program, base_dtype, identity, model,
-        verify=lambda groups: _verify_cpu_semantic_parity(model_copy, gm, cpu_args, groups),
-        samples=cpu_args[0] if len(cpu_args) == 1 else cpu_args,
+        verify=lambda groups: _verify_cpu_semantic_parity(model, gm, raw_args, groups),
+        samples=raw_args[0] if len(raw_args) == 1 else raw_args,
     )
 
 
@@ -298,16 +313,25 @@ def lower_program(
     ):
         from proofline.discovery.accuracy_pareto import solve_mixed_precision_pareto
 
-        try:
-            plan = solve_mixed_precision_pareto(
-                precision_subject, samples, gpu=cap, max_rel_error=max_rel_error,
-                error_budgets=[max_rel_error], verify_end_to_end_cpu=samples is not None,
-                **(axes or {}),
-            )
-        except ValueError:
-            # Functional products need not correspond to calibratable module layers.
-            if samples is None:
-                raise
+        with ExitStack() as calibration:
+            if samples is not None:
+                from proofline.experiments.measurement.oracle import snapshot_call
+                from proofline.experiments.measurement.runtime import preserve_rng
+
+                # A calibration forward must not seed the parity experiment.
+                calibration.enter_context(preserve_rng())
+                precision_subject, samples = snapshot_call(precision_subject, samples)
+                precision_subject.eval()
+            try:
+                plan = solve_mixed_precision_pareto(
+                    precision_subject, samples, gpu=cap, max_rel_error=max_rel_error,
+                    error_budgets=[max_rel_error], verify_end_to_end_cpu=samples is not None,
+                    **(axes or {}),
+                )
+            except ValueError:
+                # Functional products need not correspond to calibratable module layers.
+                if samples is None:
+                    raise
     precision, summary = _extract_layer_precision_map(plan, max_rel_error)
     if plan:
         for layer in plan.get("layers", ()):
@@ -421,7 +445,7 @@ def _lower_partition(
         total_fused_k += f_k
 
         out_sh, _ = _node_tensor_meta(g["out_node"])
-        emitted_records.append(em)
+        emitted_records.append({**em, "kernel_id": kid})
         kernel_entries.append(
             {
                 "kernel_id": kid,
@@ -468,7 +492,10 @@ def _lower_partition(
         "fp8_epilogue_fused": any_fp8_fused,
     }
 
-    combined_code = _emit_combined_module(nodes, groups, emitted_records, cap, base_dtype, summary)
+    combined_code = _emit_combined_module(
+        nodes, groups, emitted_records, cap, base_dtype, summary,
+        module_signature=program.module_signature,
+    )
     comb_ok, comb_err = _check_ast_valid(combined_code)
     summary["combined_ast_valid"] = comb_ok
     if comb_err is not None:
@@ -542,6 +569,14 @@ def format_fx_codegen_report(report: Mapping[str, Any]) -> str:
             f"  CPU Semantic Parity: {status} "
             f"(max_abs_diff={p.get('max_abs_diff')}, rms_rel_err={p.get('rms_rel_err')}, "
             f"groups={p.get('n_groups_verified', 0)})"
+        )
+    execution = report.get("generated_execution")
+    if execution:
+        details = execution["details"]
+        lines.append(
+            f"  Generated entry: {execution['kind']} ({details['basis']}, "
+            f"{details['verdict']}, calls={details['checked_calls']}, "
+            f"all kernels exercised={details['all_kernels_exercised']})"
         )
     kernels = report.get("kernels") or []
     if kernels:

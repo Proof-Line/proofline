@@ -34,15 +34,21 @@ compare(
         if (!std::isfinite(r) || !std::isfinite(c)) {
             return {.finite_inputs = false, .close = false};
         }
-        if (r == c) {
-            continue;
-        }
-        const double difference = std::abs(c - r);
         const double scale = std::abs(r);
         // PyTorch isclose rounds the multiplication before adding atol. FMA fusion
         // changes the verdict exactly on the acceptance boundary.
         const volatile double product = tolerance.relative * scale;
         const double allowed = tolerance.absolute + product;
+        // Finite inputs and finite coefficients do not imply a representable
+        // pointwise allowance. Check even coordinates with zero error.
+        if (!std::isfinite(allowed)) {
+            result.finite_tolerance = false;
+            result.close = false;
+        }
+        if (r == c) {
+            continue;
+        }
+        const double difference = std::abs(c - r);
         const double relative = difference / std::max(scale, tolerance.relative_denominator_floor);
         const double normalized =
             allowed > 0 ? difference / allowed : std::numeric_limits<double>::infinity();

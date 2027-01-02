@@ -136,6 +136,11 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
         help="Independently cross-check HBL alpha via Z3",
     )
     pi.add_argument(
+        "--frontier",
+        action="store_true",
+        help="Explore modeled cost versus live intermediate bytes for binary trees",
+    )
+    pi.add_argument(
         "--out", default=None, help="Optional path to emit runnable optimal Einsum + HBL Triton module"
     )
     pi.add_argument("--json", action="store_true")
@@ -287,7 +292,12 @@ def _linked(a: argparse.Namespace, subject: SemanticInput) -> dict[str, Any]:
             eval_mode=a.eval_mode, verify_numeric=a.verify, max_rel_error_budget=a.max_rel_err
         )
     elif a.action == "einsum":
-        options.update(atomic_dims=a.atomic_dims, verify_z3=a.verify_z3, emit_code=bool(a.out))
+        options.update(
+            atomic_dims=a.atomic_dims,
+            verify_z3=a.verify_z3,
+            emit_code=bool(a.out),
+            search_frontier=a.frontier,
+        )
     elif a.action == "monoid":
         options.update(_monoid_options(a))
     elif a.out or a.emit_scaffold is True:
@@ -323,7 +333,6 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
         discover_egraph_rewrites,
         discover_fx_rewrites,
         solve_einsum_and_hbl_io,
-        synthesize_einsum_kernel,
     )
 
     if a.action == "monoid":
@@ -349,17 +358,19 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
         )
     elif a.action == "einsum":
         dim_map: dict[str, int] = _parse_kv_dims(str(a.dims), "dims")
-        atoms: list[str] | None = a.atomic_dims
+        rep = solve_einsum_and_hbl_io(
+            a.equation,
+            dim_map,
+            device,
+            dtype=a.dtype,
+            atomic_dims=a.atomic_dims,
+            verify_z3=a.verify_z3,
+            emit_code=bool(a.out),
+            search_frontier=a.frontier,
+        )
         if a.out:
-            rep = synthesize_einsum_kernel(
-                a.equation, dim_map, device, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
-            )
             with open(a.out, "w", encoding="utf-8") as fh:
-                fh.write(str(rep["code"]))
-        else:
-            rep = solve_einsum_and_hbl_io(
-                a.equation, dim_map, device, dtype=a.dtype, atomic_dims=atoms, verify_z3=bool(a.verify_z3)
-            )
+                fh.write(rep["code"])
     elif a.action == "expr":
         tensors_obj: Any = json.loads(str(a.tensors))
         if not isinstance(tensors_obj, dict):
@@ -387,7 +398,9 @@ def _literal(a: argparse.Namespace, device: BoundTarget) -> dict[str, Any]:
             op_kind=a.op_kind,
             emit_scaffold=True if a.out else a.emit_scaffold,
         )
-        if a.out and rep.get("code"):
+        if a.out:
+            if not rep.get("code"):
+                raise ValueError("--out requires a feasible chunkwise SSD scaffold")
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(str(rep["code"]))
     else:

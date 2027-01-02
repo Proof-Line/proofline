@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -87,9 +88,10 @@ struct OperatorCost {
     Formula work, traffic, kernels;
 };
 
-// These limits apply only to joint refinement after local extraction.
+// Joint refinement after local extraction. The optional physical budget
+// counts extra schedules, never the default price of an assignment.
 struct JointLimits {
-    std::size_t trials{512}, visits{32768}, timeout_ms{50};
+    std::size_t trials{512}, visits{32768}, timeout_ms{50}, schedule_trials{};
 };
 
 enum class JointStop { Unique, Disabled, Exhausted, TrialLimit, VisitLimit, Deadline };
@@ -98,6 +100,8 @@ struct JointStats {
     JointStop stop{JointStop::Unique};
     std::size_t trials{}, scored{}, visits{}, cycles{}, peak_depth{};
     bool improved_local{};
+    std::size_t schedule_trials{};
+    bool schedule_limit{}, schedule_deadline{};
 };
 
 struct SearchPolicy {
@@ -113,9 +117,24 @@ struct Target {
     kernels::LaunchPolicy policy;
 };
 
+// Term-aligned physical choices, separate from mathematical DAG identity.
+// An inlined product is charged at the consuming epilogue, not at its slot.
+enum class Action { Input, Precompute, View, Compute, Inline, Epilogue };
+
+struct Step {
+    Action action;
+    double element_bytes;
+    double work{}, traffic{}, kernels{};
+    bool epilogue_available{};
+};
+
 struct Assessment {
     double work{}, traffic{}, kernels{}, wall_us{};
     Stability stability;
+    std::optional<kernels::Regime> regime{};
+    double kernel_us{}, launch_overhead_us{};
+    std::vector<Step> steps{}; // populated for complete schedules
+    bool rescheduled{};
 };
 
 enum class Rejection { Unstable, Slower };
@@ -128,6 +147,7 @@ struct Rejected {
 
 struct Discovery {
     TensorExpression selected;
+    TensorExpression baseline_dag;
     Assessment baseline, candidate;
     std::vector<Rejected> rejected;
     std::size_t classes{}, nodes{}, applications{};

@@ -53,9 +53,53 @@ main() {
     assert(mixed.baseline.traffic == 1.5);
     assert(mixed.candidate.traffic == 0.75);
 
+    // Transposing a runtime product cannot repack its activation. Nor
+    // can adding a T(T(.)) alternative change the chosen producer's width.
+    packed.rewrites.rules = {"transpose_matmul"};
+    const eq::TensorExpression views{
+        {{{"var", {}, "X"}, {8, 8}, false},
+         {{"param", {}, "A"}, {8, 8}, true},
+         {{"param", {}, "B"}, {8, 8}, true},
+         {{"transpose", {2}}, {8, 8}, true},
+         {{"matmul", {1, 3}}, {8, 8}, true},
+         {{"transpose", {4}}, {8, 8}, true},
+         {{"transpose", {5}}, {8, 8}, true},
+         {{"matmul", {0, 6}}, {8, 8}, false}},
+        7
+    };
+    const auto run = eq::discover(views, packed, target, budget, false, 200, 0.75);
+    assert(run.baseline.traffic == 0.75 + target.element_bytes);
+    assert(run.candidate.traffic == run.baseline.traffic);
+    assert(run.joint.cycles > 0);
+    const auto folded = eq::discover(views, packed, target, budget, true, 200, 0.75);
+    assert(folded.baseline.traffic == 0.75 && folded.candidate.traffic == 0.75);
+
     const eq::Discovery training = eq::discover(chain, policy, target, budget, false, 200);
     assert(training.candidate.work == 2 * 256 * 16 * 16);
     assert(training.candidate.kernels == 2);
+
+    // The smaller intermediate costs 0.0000000005 us less despite doing
+    // three more scalar multiplies. A rounded tie would choose the slower DAG.
+    eq::SearchPolicy precise = policy;
+    precise.rewrites.min_launch_us = 1e-12;
+    auto& product = precise.costs.at("matmul");
+    product.inputs.emplace_back("out");
+    product.traffic = eq::Formula("out", product.inputs, std::vector<Instruction>{{"load", 3}});
+    eq::Target fast = target;
+    fast.throughput = 1e18;
+    fast.bandwidth = 2e15;
+    const eq::TensorExpression small{
+        {{{"var", {}, "X"}, {3, 2}, false},
+         {{"var", {}, "A"}, {2, 3}, false},
+         {{"var", {}, "B"}, {3, 5}, false},
+         {{"matmul", {1, 2}}, {2, 5}, false},
+         {{"matmul", {0, 3}}, {3, 5}, false}},
+        4
+    };
+    const auto distinct = eq::discover(small, precise, fast, budget, false, 100);
+    assert(distinct.candidate.wall_us < distinct.baseline.wall_us);
+    assert(distinct.candidate.work == 63 && distinct.baseline.work == 60);
+    assert(distinct.candidate.traffic == 24 && distinct.baseline.traffic == 25);
 
     // A strict storage-sensitive budget rejects the cheaper parameter fold.
     policy.amplification.emplace("mla_weight_absorption", eq::Amplification{ten, one, {}, true});
@@ -94,6 +138,8 @@ main() {
     assert(guarded.candidate.wall_us <= guarded.baseline.wall_us);
     assert(guarded.candidate.kernels == 4);
     joint_cases::check(policy, target, budget, eq::Amplification{ten, one, {}, true});
+
+    joint_cases::check_schedules(policy, target, budget, one);
 
     const eq::Discovery capped = eq::discover(chain, policy, target, budget, true, 5);
     assert(capped.applications == 0 && capped.nodes == 5 && capped.classes == 5);

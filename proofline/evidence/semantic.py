@@ -17,6 +17,7 @@ from proofline._utils import strict_int
 from proofline.hardware.formats import _dtype_key
 from proofline.host.documents import read_json
 from proofline.host.ir import BoundTarget, SemanticInput, physical
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -66,19 +67,16 @@ def benchmark_observation(
             "reason": f"missing {side} semantic identity",
         }
     actual: str = runtime_dtype(dtype)
+    axes = WorkloadAxes(batch_size, prompt_len, context_len)
     expected: Report = {
         "semantic_revision": subject.revision,
         "binding_revision": subject.binding_revision,
         "workload_revision": subject.workload_revision(
-            batch_size=batch_size,
-            prompt_len=prompt_len,
-            context_len=context_len,
+            **axes.options(),
             dtype=actual,
             eval_mode=eval_mode,
         ),
-        "batch_size": batch_size,
-        "prompt_len": prompt_len,
-        "context_len": context_len or prompt_len,
+        **axes.resolved(),
         "dtype": actual,
         "eval_mode": eval_mode,
     }
@@ -483,10 +481,7 @@ def analyze_gap(
     if side != "baseline" and benchmark is None:
         raise ValueError("side requires a paired benchmark")
     # Reject malformed requests before importing or invoking a live selector.
-    batch_size = strict_int(batch_size, "batch_size", min_val=1)
-    prompt_len = strict_int(prompt_len, "prompt_len", min_val=1)
-    if context_len is not None:
-        context_len = strict_int(context_len, "context_len", min_val=1)
+    axes = WorkloadAxes(batch_size, prompt_len, context_len)
     gen_len = strict_int(gen_len, "gen_len", min_val=0)
     if launch_seq is not None:
         strict_int(launch_seq, "launch_seq", min_val=0)
@@ -524,7 +519,7 @@ def analyze_gap(
         if subject is None:
             if input_spec is not None or benchmark is not None or inductor_code is not None or region is not None:
                 raise ValueError("Paired replay, Inductor comparison and region selection require a model")
-            if context_len is not None or prompt_len != 1 or batch_size != 1 or gen_len or quant or as_decoder:
+            if axes != WorkloadAxes() or gen_len or quant or as_decoder:
                 raise ValueError("Symbolic workload and generation options require a model")
             if trace is not None:
                 from proofline.evidence.timeline import attribute_from_profiler_trace
@@ -553,9 +548,7 @@ def analyze_gap(
         identity: Report = bound.identity(source)
         workload: Report = {
             "dtype": _dtype_key(dtype),
-            "batch_size": batch_size,
-            "prompt_len": prompt_len,
-            "context_len": prompt_len if context_len is None else context_len,
+            **axes.resolved(),
             "gen_len": gen_len,
             "quant": quant,
             **formats,
@@ -567,15 +560,13 @@ def analyze_gap(
             canonical=trace is not None or inductor_code is not None,
             as_decoder=as_decoder,
             eval_mode=eval_mode,
-            context_len=context_len,
+            context_len=axes.context_len,
         )
         # Generation traces share the check/solver invocation ID. For a live
         # tensor pair the protocol also binds precision and execution mode.
         revision: str | None = prediction.report.get("workload_revision")
         identity["workload_revision"] = revision or source.workload_revision(
-            batch_size=batch_size,
-            prompt_len=prompt_len,
-            context_len=context_len,
+            **axes.options(),
             dtype=workload["dtype"],
             eval_mode=eval_mode,
         )
@@ -591,9 +582,7 @@ def analyze_gap(
                 bound,
                 side=side,
                 dtype=dtype,
-                batch_size=batch_size,
-                prompt_len=prompt_len,
-                context_len=context_len,
+                **axes.options(),
                 eval_mode=eval_mode,
             )
             result = {

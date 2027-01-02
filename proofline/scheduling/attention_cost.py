@@ -273,7 +273,7 @@ class Tile:
             "t_sfu_exp2_us": round(row["scalar"] * 1e6, 3),
             "t_hbm_us": round(row["traffic"] / bandwidth * 1e6, 3),
             "sfu_to_mma_ratio": round(ratio, 3),
-            "est_effective_us": round(row["seconds"] * 1e6, 3),
+            "est_effective_us": row["seconds"] * 1e6,
             "binding": row["binding"],
             "_raw_sfu_ratio": ratio,
             "_raw_causal_imb": imbalance,

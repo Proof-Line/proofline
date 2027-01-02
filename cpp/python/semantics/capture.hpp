@@ -17,8 +17,23 @@ struct CaptureFields {
 
     py::str id{"id"}, name{"name"}, parents{"parents"}, attrs{"attrs"};
     py::str output{"model_output"}, write{"is_inplace"}, host{"is_host_sync"};
+    py::str strides{"out_strides"}, offset{"out_storage_offset"},
+        outputs_total{"layout_outputs_total"};
     py::str operands{"input_parents"}, shape{"out_shape"}, dtype{"out_dtype"},
         effectful{"effectful"}, random{"is_random"}, destinations{"write_inputs"};
+
+    static std::optional<std::vector<Id>>
+    concrete_axes(const py::handle dimensions) {
+        if (!PyTuple_Check(dimensions.ptr()) && !PyList_Check(dimensions.ptr()))
+            return std::nullopt;
+        std::vector<Id> result;
+        for (const py::handle extent : py::reinterpret_borrow<py::sequence>(dimensions)) {
+            if (!PyLong_CheckExact(extent.ptr()))
+                return std::nullopt;
+            result.push_back(extent.cast<Id>());
+        }
+        return result;
+    }
 
     [[nodiscard]] Instruction
     read(py::handle node, const py::dict& facts, std::optional<std::vector<Id>>& outputs) const {
@@ -31,6 +46,8 @@ struct CaptureFields {
                 outputs.emplace();
             outputs->push_back(op.id);
         }
+        op.uses_rng = facts.contains(random) && py::cast<bool>(facts[random]);
+        op.host_sync = facts.contains(host) && py::cast<bool>(facts[host]);
         if (facts.contains(write) && py::cast<bool>(facts[write])) {
             op.effect = Effect::Write;
             if (facts.contains(operands)) {
@@ -49,27 +66,19 @@ struct CaptureFields {
                         op.writes.push_back(target);
                 }
             }
-        } else if (facts.contains(random) && py::cast<bool>(facts[random])) {
-            op.effect = Effect::Random;
-        } else if (facts.contains(host) && py::cast<bool>(facts[host])) {
-            op.effect = Effect::Host;
         } else if (facts.contains(effectful) && py::cast<bool>(facts[effectful])) {
             op.effect = Effect::Opaque;
         }
         // A symbolic extent is an unknown shape, not a request to specialize
         // a symbolic integer to the current example. Scalars keep shape ().
-        if (facts.contains(shape)) {
-            const py::handle dimensions = facts[shape];
-            if (PyTuple_Check(dimensions.ptr()) || PyList_Check(dimensions.ptr())) {
-                op.shape.emplace();
-                for (const py::handle extent : py::reinterpret_borrow<py::sequence>(dimensions)) {
-                    if (!PyLong_Check(extent.ptr())) {
-                        op.shape.reset();
-                        break;
-                    }
-                    op.shape->push_back(extent.cast<Id>());
-                }
-            }
+        if (facts.contains(shape))
+            op.shape = concrete_axes(facts[shape]);
+        // A multi-output trace records only the first tensor's layout.
+        if (!facts.contains(outputs_total) || py::cast<Id>(facts[outputs_total]) == 1) {
+            if (facts.contains(strides))
+                op.strides = concrete_axes(facts[strides]);
+            if (facts.contains(offset) && PyLong_CheckExact(facts[offset].ptr()))
+                op.storage_offset = py::cast<Id>(facts[offset]);
         }
         if (facts.contains(dtype) && !facts[dtype].is_none())
             op.dtype = py::str(facts[dtype]).cast<std::string>();

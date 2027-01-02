@@ -1,4 +1,5 @@
 #include "proofline/graph.hpp"
+#include "proofline/foundation/compensated_sum.hpp"
 #include "proofline/roofline.hpp"
 #include "proofline/topology.hpp"
 
@@ -16,22 +17,7 @@ namespace proofline::graph {
 namespace {
 
 // Keep small activation terms when a trace also contains very large contractions.
-struct Sum {
-    double hi{};
-    double lo{};
-
-    void
-    add(double x) noexcept {
-        const double next = hi + x;
-        lo += hi >= x ? (hi - next) + x : (x - next) + hi;
-        hi = next;
-    }
-
-    [[nodiscard]] double
-    value() const noexcept {
-        return hi + lo;
-    }
-};
+using Sum = foundation::CompensatedSum;
 
 struct Depth {
     double forward{};

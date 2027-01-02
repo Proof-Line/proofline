@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from typing import Any
 
 from proofline._native import tuning
+from proofline._utils import strict_bool
 from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.config import (
     Configuration,
@@ -119,10 +120,35 @@ def project_spec(
         if result.get("operand_widths") is not None:
             result["operand_widths"] = list(result["operand_widths"])
         return op, result
-    elif mode == "egraph" and "expr" not in result:
-        result.setdefault("preset", defaults["preset"])
+    elif mode == "egraph":
+        from proofline.discovery.egraph import preset_dimensions
+
+        if ("expr" in result) != ("tensors" in result):
+            raise ValueError("An e-graph expression requires both expr and tensors")
+        if "expr" in result:
+            if "preset" in result:
+                raise ValueError("Choose an e-graph preset or expr and tensors, not both")
+            graph = {"expr": result["expr"], "tensors": result["tensors"]}
+        else:
+            graph = preset_dimensions(result, resolve("discover"))
+            graph["preset"] = result.get("preset", defaults["preset"])
+            if not isinstance(graph["preset"], str) or not graph["preset"]:
+                raise ValueError("Expected a non-empty e-graph preset")
+        evaluation = result.get("eval_mode")
+        if evaluation is None:
+            evaluation = resolve("discovery_api")["eval_mode"]
+        graph["eval_mode"] = strict_bool(evaluation, "eval_mode")
+        if "max_rel_error_budget" in result:
+            graph["max_rel_error_budget"] = result["max_rel_error_budget"]
+        # The remaining request fields are not discovery keyword arguments.
+        return Operator(mode, graph), {k: v for k, v in result.items() if k not in graph}
     elif mode == "semiring":
-        result.setdefault("kind", defaults["kind"])
+        from proofline.discovery.recurrence import recurrence_operator
+
+        recurrence = recurrence_operator(
+            result.get("kind", defaults["kind"]), result, resolve("discover")
+        )
+        return recurrence, {"mode": result["mode"], "kind": recurrence.family}
     controls: dict[str, Any] = {"mode": result.pop("mode")}
     return Operator(mode, result), controls
 
@@ -160,6 +186,8 @@ _CONFIG_SIG_KEYS: tuple[str, ...] = (
     "strategy",
     "backend",
     "launch_mode",
+    "entry_point",
+    "path_revision",
     "max_regs_per_thread",
     "max_workspace_bytes",
     *SCHEDULE_COORDINATES,
@@ -197,6 +225,7 @@ def _row_config(
         "strategy",
         "backend",
         "launch_mode",
+        "entry_point",
         "max_regs_per_thread",
         "max_workspace_bytes",
         "dtype",

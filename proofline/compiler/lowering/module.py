@@ -1,4 +1,4 @@
-"""Module for fx_triton_codegen."""
+"""Stitch ordered launcher calls and original framework expressions."""
 
 from __future__ import annotations
 
@@ -7,9 +7,25 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.lowering.expressions import _emit_cuda_graph_runner
+from proofline.compiler.lowering.launcher import guard_source
 from proofline.compiler.lowering.patterns import _format_py_literal
 from proofline.compiler.lowering.types import _safe_ident
 from proofline.hardware.constraints import ConstraintIR
+
+
+def _value(obj: Any, names: Mapping[Any, str]) -> str:
+    """Render graph references and literals in an argument or the returned tree."""
+    if hasattr(obj, "all_input_nodes"):
+        return names[obj]
+    if isinstance(obj, tuple):
+        elements = ", ".join(_value(x, names) for x in obj)
+        return f"({elements},)" if len(obj) == 1 else f"({elements})"
+    if isinstance(obj, list):
+        return "[" + ", ".join(_value(x, names) for x in obj) + "]"
+    if isinstance(obj, dict):
+        pairs = (f"{_format_py_literal(k)}: {_value(v, names)}" for k, v in obj.items())
+        return "{" + ", ".join(pairs) + "}"
+    return _format_py_literal(obj)
 
 
 def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
@@ -20,17 +36,7 @@ def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     import torch.nn.functional as F
 
     def _fmt(obj: Any) -> str:
-        if hasattr(obj, "all_input_nodes"):
-            return var_map[obj]
-        if isinstance(obj, tuple):
-            if len(obj) == 1:
-                return f"({_fmt(obj[0])},)"
-            return "(" + ", ".join(_fmt(x) for x in obj) + ")"
-        if isinstance(obj, list):
-            return "[" + ", ".join(_fmt(x) for x in obj) + "]"
-        if isinstance(obj, dict):
-            return "{" + ", ".join(f"{_format_py_literal(k)}: {_fmt(v)}" for k, v in obj.items()) + "}"
-        return _format_py_literal(obj)
+        return _value(obj, var_map)
 
     def _fmt_call_args(args: Sequence[Any], kwargs: Mapping[str, Any]) -> str:
         parts = [_fmt(a) for a in args]
@@ -84,6 +90,21 @@ def _emit_fx_expr_for_node(node: Any, var_map: Mapping[Any, str]) -> str:
     return "None"
 
 
+def _live_helpers() -> str:
+    from proofline.compiler.portable import portable_helpers
+    from proofline.experiments.measurement.inspection import _NN_INTERNAL_DICT_KEYS
+
+    dispatch = portable_helpers("proofline.compiler.specialization", "_dispatch.py")
+    helpers = portable_helpers(__package__, "_live.py")
+    return "\n\n\n".join((
+        "import hashlib\nfrom collections import OrderedDict\nfrom typing import Any as _pl_Any",
+        f"_NN_INTERNAL_DICT_KEYS = frozenset({tuple(sorted(_NN_INTERNAL_DICT_KEYS))!r})",
+        dispatch["_pl_plain"],
+        helpers["_pl_literal"],
+        helpers["_pl_module_signature"],
+    )) + "\n\n\n"
+
+
 def _emit_combined_module(
     all_nodes: Sequence[Any],
     groups: Sequence[Mapping[str, Any]],
@@ -91,6 +112,8 @@ def _emit_combined_module(
     cap: ConstraintIR,
     dtype: str,
     summary: Mapping[str, Any] | None,
+    *,
+    module_signature: str | None = None,
 ) -> str:
     placeholders = [n for n in all_nodes if n.op == "placeholder"]
     get_attrs = [n for n in all_nodes if n.op == "get_attr"]
@@ -103,11 +126,27 @@ def _emit_combined_module(
         var_map[ph] = vn
         arg_names.append(vn)
 
-    description: str = "Execute the linked tensor program." if summary is None else "Execute the full FX module through Proofline fused Triton kernels + preserved fallbacks."
-    orchestrator_lines: list[str] = [
-        f"def run_fused_module(model: torch.nn.Module | Mapping, {', '.join(arg_names)}):" if arg_names else "def run_fused_module(model: torch.nn.Module | Mapping):",
+    parameters = ["model: torch.nn.Module | Mapping", *arg_names]
+    description = "Execute the linked tensor program."
+    if summary is not None:
+        parameters.append("*, _routes=None")
+        description = "Execute the stitched program and optionally record each group route."
+    orchestrator_lines = [
+        f"def run_fused_module({', '.join(parameters)}):",
         f'    """{description}"""',
     ]
+    if module_signature is not None:
+        # A mapping explicitly requests graph replay. Only the live-module
+        # form has the original Python program to delegate to on a miss.
+        orchestrator_lines.extend([
+            "    if not isinstance(model, Mapping) and (",
+            "        _pl_execution_mode()",
+            f"        or _pl_module_signature(model) != {module_signature!r}",
+            "    ):",
+            "        if _routes is not None:",
+            "            _routes['module'] = 'eager'",
+            f"        return model({', '.join(arg_names)})",
+        ])
     for ga in get_attrs:
         vn = _safe_ident(ga.name, prefix="attr_")
         var_map[ga] = vn
@@ -115,96 +154,41 @@ def _emit_combined_module(
 
     kernel_sections: list[str] = []
 
-    for g, em in zip(groups, emitted):
-        pat = g["pattern"]
-        if pat == "fused_gemm_epilogue":
-            kernel_sections.append(em["kernel_and_launcher_code"])
-            gi = g["gemm"]
-            a_var = var_map[gi["a_node"]]
-            if gi["b_kind"] == "module_weight":
-                b_expr = f"_get_attr(model, {gi['b_target']!r})"
-            else:
-                b_expr = var_map[gi["b_node"]]
-            call_args = [a_var, b_expr]
-            if gi["bias_kind"] == "module_bias":
-                call_args.append(f"_get_attr(model, {gi['bias_target']!r})")
-            elif gi["bias_kind"] == "node":
-                call_args.append(var_map[gi["bias_node"]])
-            for en, _, _ in em["ext_tensors"]:
-                call_args.append(var_map[en])
-            out_v = _safe_ident(g["out_node"].name, prefix="v_")
-            var_map[g["out_node"]] = out_v
-            orchestrator_lines.append(
-                f"    {out_v} = {em['launcher_name']}({', '.join(call_args)}, _defer=True)"
-            )
-            orchestrator_lines.append(f"    if {out_v} is None:")
-            for operation in g["nodes"]:
-                result: str = _safe_ident(operation.name, prefix="v_")
-                fallback: str = _emit_fx_expr_for_node(operation, var_map)
-                var_map[operation] = result
-                orchestrator_lines.append(f"        {result} = {fallback}")
-
-        elif pat == "fused_rowwise_reduction":
-            kernel_sections.append(em["kernel_and_launcher_code"])
-            r = g["reduction"]
-            if em["has_res"]:
-                call_args = [var_map[g["residual_lhs"]], var_map[g["residual_rhs"]]]
-            else:
-                call_args = [var_map[r["x_node"]]]
-            if em["has_w"]:
-                call_args.append(
-                    f"_get_attr(model, {r['weight_target']!r})" if r["weight_kind"] == "module_attr" else var_map[r["weight_node"]]
-                )
-            if em["has_b"]:
-                call_args.append(
-                    f"_get_attr(model, {r['bias_target']!r})" if r["bias_kind"] == "module_attr" else var_map[r["bias_node"]]
-                )
-            for en, _, _ in em["ext_tensors"]:
-                call_args.append(var_map[en])
-            if r["red_kind"] != "softmax":
-                call_args.append(f"eps={float(r['eps'])!r}")
-            out_v = _safe_ident(g["out_node"].name, prefix="v_")
-            var_map[g["out_node"]] = out_v
-            if em["save_res"]:
-                res_v = _safe_ident(g["residual_node"].name, prefix="v_")
-                var_map[g["residual_node"]] = res_v
-                orchestrator_lines.append(f"    {out_v}, {res_v} = {em['launcher_name']}({', '.join(call_args)})")
-            else:
-                orchestrator_lines.append(f"    {out_v} = {em['launcher_name']}({', '.join(call_args)})")
-
-        elif pat == "fused_pointwise_dag":
-            kernel_sections.append(em["kernel_and_launcher_code"])
-            call_args = [var_map[inp] for inp, _ in em["ext_inputs"]]
-            out_vars: list[str] = []
-            for on in em["out_nodes"]:
-                ov = _safe_ident(on.name, prefix="v_")
-                var_map[on] = ov
-                out_vars.append(ov)
-            lhs = out_vars[0] if len(out_vars) == 1 else ", ".join(out_vars)
-            orchestrator_lines.append(f"    {lhs} = {em['launcher_name']}({', '.join(call_args)})")
-
-        else:
-            node = g["node"]
-            ov = _safe_ident(node.name, prefix="v_")
-            var_map[node] = ov
+    for group, kernel in zip(groups, emitted, strict=True):
+        pattern = group["pattern"]
+        if pattern == "unfused_fallback":
+            node = group["node"]
+            result = _safe_ident(node.name)
             expr = _emit_fx_expr_for_node(node, var_map)
-            orchestrator_lines.append(f"    {ov} = {expr}  # unfused_fallback")
+            var_map[node] = result
+            orchestrator_lines.append(f"    {result} = {expr}  # unfused_fallback")
+            if summary is not None:
+                orchestrator_lines.extend([
+                    "    if _routes is not None:",
+                    f"        _routes[{kernel['kernel_id']!r}] = 'reference'",
+                ])
+            continue
 
-    def _fmt_out(obj: Any) -> str:
-        if hasattr(obj, "all_input_nodes"):
-            return var_map[obj]
-        if isinstance(obj, tuple):
-            if len(obj) == 1:
-                return f"({_fmt_out(obj[0])},)"
-            return "(" + ", ".join(_fmt_out(x) for x in obj) + ")"
-        if isinstance(obj, list):
-            return "[" + ", ".join(_fmt_out(x) for x in obj) + "]"
-        if isinstance(obj, dict):
-            return "{" + ", ".join(f"{_format_py_literal(k)}: {_fmt_out(v)}" for k, v in obj.items()) + "}"
-        return _format_py_literal(obj)
+        kernel_sections.append(kernel["kernel_and_launcher_code"])
+        arguments = [port.argument(var_map) for port in kernel["ports"]]
+        arguments.append("_defer=True")
+        call = f"{kernel['launcher_name']}({', '.join(arguments)})"
+        orchestrator_lines.append(f"    _result = {call}")
+        orchestrator_lines.append("    if _result is None:")
+        for node in group["nodes"]:
+            expr = _emit_fx_expr_for_node(node, var_map)
+            var_map[node] = _safe_ident(node.name)
+            orchestrator_lines.append(f"        {var_map[node]} = {expr}")
+        lhs = ", ".join(var_map[node] for node in kernel["outputs"])
+        orchestrator_lines.append("    else:")
+        orchestrator_lines.append(f"        {lhs} = _result")
+        orchestrator_lines.extend([
+            "    if _routes is not None:",
+            f"        _routes[{kernel['kernel_id']!r}] = 'reference' if _result is None else 'triton'",
+        ])
 
     if out_fx is not None and len(out_fx.args) > 0:
-        orchestrator_lines.append(f"    return {_fmt_out(out_fx.args[0])}")
+        orchestrator_lines.append(f"    return {_value(out_fx.args[0], var_map)}")
     else:
         orchestrator_lines.append("    return None")
 
@@ -230,6 +214,8 @@ def _emit_combined_module(
         f'HBM={summary["unfused_hbm_mb"]:.4f}->{summary["fused_hbm_mb"]:.4f} MB ({summary["hbm_reduction_x"]:.2f}x)."""\n'
         + imports
         + "import triton\nimport triton.language as tl\n\n"
+        + guard_source()
+        + (_live_helpers() if module_signature is not None else "")
         + _emit_cuda_graph_runner("FusedModuleGraphRunner")
         + "\n"
     )

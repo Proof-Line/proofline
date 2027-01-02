@@ -16,10 +16,16 @@ from proofline.compiler.forge.common import _register_option
 from proofline.compiler.forge.policy import TUNING, Tuning
 from proofline.compiler.lowering.expressions import (
     _emit_cuda_graph_runner,
-    _triton_pointwise_expr,
+    emit_epilogue,
 )
 from proofline.compiler.lowering.patterns import _node_tensor_meta
 from proofline.config import current_config
+from proofline.compiler.lowering.launcher import (
+    TensorPort,
+    emit_launcher,
+    epilogue_inputs,
+    guard_source,
+)
 from proofline.hardware.constraints import ConstraintIR, compile_constraints
 from proofline.hardware.devices import GPU
 
@@ -157,15 +163,7 @@ def _emit_gemm_epilogue_kernel(
         dot_prec = ", input_precision='ieee'"
 
     has_bias = g["bias_kind"] is not None
-    # Deduplicate external epilogue tensor inputs
-    ext_tensors: list[tuple[Any, str, str]] = []  # (fx_node, bcast_kind, param_name)
-    ext_node_to_param: dict[Any, tuple[str, str]] = {}
-    for st in ep_steps:
-        en = st["ext_node"]
-        if en is not None and en not in ext_node_to_param:
-            pname = f"ep{len(ext_tensors)}"
-            ext_tensors.append((en, st["ext_bcast"], pname))
-            ext_node_to_param[en] = (pname, st["ext_bcast"])
+    ext_tensors, ext_node_to_param = epilogue_inputs(ep_steps)
 
     # Build kernel signature
     sig_ptrs = ["a_ptr", "b_ptr"]
@@ -197,44 +195,22 @@ def _emit_gemm_epilogue_kernel(
         if not fp32_accum:
             ep_body.append("    acc = acc.to(EP_TYPE)")
 
-    loaded_ext: set[str] = set()
-    for st in ep_steps:
-        en = st["ext_node"]
-        ext_var = None
-        if en is not None:
-            pname, bcast = ext_node_to_param[en]
-            ext_var = f"v_{pname}"
-            if pname not in loaded_ext:
-                loaded_ext.add(pname)
-                if bcast == "same":
-                    ep_body.append(
-                        f"    {ext_var} = tl.load({pname}_ptr + offs_m[:, None] * stride_{pname}_m "
-                        f"+ offs_n[None, :] * stride_{pname}_n, mask=c_mask, other=0.0).to(EP_TYPE)"
-                    )
-                elif bcast == "last_dim":
-                    ep_body.append(
-                        f"    {ext_var} = tl.load({pname}_ptr + offs_n, mask=n_mask, other=0.0).to(EP_TYPE)[None, :]"
-                    )
-                elif bcast == "row":
-                    ep_body.append(
-                        f"    {ext_var} = tl.load({pname}_ptr + offs_m, mask=m_mask, other=0.0).to(EP_TYPE)[:, None]"
-                    )
-                else:
-                    ep_body.append(f"    {ext_var} = tl.load({pname}_ptr).to(EP_TYPE)")
+    def load_side(name: str, broadcast: str) -> str:
+        if broadcast == "same":
+            return (
+                f"tl.load({name}_ptr + offs_m[:, None] * stride_{name}_m "
+                f"+ offs_n[None, :] * stride_{name}_n, mask=c_mask, other=0.0).to(EP_TYPE)"
+            )
+        if broadcast == "last_dim":
+            return f"tl.load({name}_ptr + offs_n, mask=n_mask, other=0.0).to(EP_TYPE)[None, :]"
+        if broadcast == "row":
+            return f"tl.load({name}_ptr + offs_m, mask=m_mask, other=0.0).to(EP_TYPE)[:, None]"
+        return f"tl.load({name}_ptr).to(EP_TYPE)"
 
-        desc = st["desc"]
-        if desc["kind"] == "binary":
-            if st["cur_side"] == "both":
-                expr = _triton_pointwise_expr(desc, "acc", "acc", fast_math_sfu=fast_sfu)
-            elif st["cur_side"] == "lhs":
-                rhs_e = ext_var if ext_var is not None else repr(float(st["scalar_val"]))
-                expr = _triton_pointwise_expr(desc, "acc", rhs_e, fast_math_sfu=fast_sfu)
-            else:
-                lhs_e = ext_var if ext_var is not None else repr(float(st["scalar_val"]))
-                expr = _triton_pointwise_expr(desc, lhs_e, "acc", fast_math_sfu=fast_sfu)
-        else:
-            expr = _triton_pointwise_expr(desc, "acc", fast_math_sfu=fast_sfu)
-        ep_body.append(f"    acc = {expr}  # fused {desc['op']}")
+    ep_body.extend(emit_epilogue(
+        ep_steps, ext_node_to_param, value="acc", pointer="a_ptr", compute="EP_TYPE",
+        load=load_side, fast_math_sfu=fast_sfu, indent="    ",
+    ))
 
     # Store block (standard vs fused blockwise 1x128 FP8 scale+clamp+cast)
     store_lines: list[str] = []
@@ -259,23 +235,16 @@ def _emit_gemm_epilogue_kernel(
     runner_cls = f"{kernel_id.title().replace('_', '')}GraphRunner"
 
     # Launcher signature
-    l_args = ["a: torch.Tensor", "b: torch.Tensor"]
+    weight_shape = (g["n"], g["k"]) if g["transpose_b"] else (g["k"], g["n"])
+    ports = [
+        TensorPort.value("a", g["a_node"]),
+        TensorPort.bound("b", g, weight_shape),
+    ]
     if has_bias:
-        l_args.append("bias: torch.Tensor")
-    for _, _, pname in ext_tensors:
-        l_args.append(f"{pname}: torch.Tensor")
-    if fp8_ep:
-        l_args.append("return_fp8: bool = False")
-
-    l_args.append("*, _defer: bool = False")
-    # Reject unexpected pointer types before allocating outputs or invoking
-    # Triton. The stitched runner can execute the original FX calls in place.
-    accepted: str = ", ".join(launches)
+        ports.append(TensorPort.bound("bias", g, (g["n"],)))
+    ports.extend(TensorPort.value(name, node) for node, _, name in ext_tensors)
+    options = ["return_fp8: bool = False"] if fp8_ep else []
     l_body: list[str] = [
-        f"    if a.dtype is not b.dtype or a.dtype not in ({accepted},):",
-        "        if _defer:",
-        "            return None",
-        f"        raise ValueError('Expected matching GEMM input tensors: {accepted}')",
         "    orig_batch = a.shape[:-1]",
         "    K = a.shape[-1]",
         "    a_2d = a.reshape(-1, K).contiguous()",
@@ -316,12 +285,14 @@ def _emit_gemm_epilogue_kernel(
             l_body.append(f"    {pname}_c = {pname}.reshape(1).contiguous()")
         call_args.append(f"{pname}_c")
 
+    # Allocate the public shape directly. The kernel still addresses a
+    # dense [M, N] array, but the caller must not receive a reshape view.
     if fp8_ep:
         l_body.extend(
             [
-                "    c_fp8 = torch.empty((M, N), device=a.device, dtype=torch.float8_e4m3fn)",
+                "    c_fp8 = torch.empty((*orig_batch, N), device=a.device, dtype=torch.float8_e4m3fn)",
                 f"    n_scale_cols = triton.cdiv(N, {tile.n})",
-                "    scales = torch.empty((M, n_scale_cols), device=a.device, dtype=torch.float32)",
+                "    scales = torch.empty((*orig_batch, n_scale_cols), device=a.device, dtype=torch.float32)",
             ]
         )
         call_args.extend(["c_fp8", "scales"])
@@ -330,22 +301,18 @@ def _emit_gemm_epilogue_kernel(
             "a_2d.stride(1)",
             "stride_bk",
             "stride_bn",
-            "c_fp8.stride(0)",
-            "c_fp8.stride(1)",
-            "scales.stride(0)",
-            "scales.stride(1)",
+            "N", "1", "n_scale_cols", "1",
             *extra_stride_args,
         ]
     else:
-        l_body.append("    c = torch.empty((M, N), device=a.device, dtype=a.dtype)")
+        l_body.append("    c = torch.empty((*orig_batch, N), device=a.device, dtype=a.dtype)")
         call_args.append("c")
         stride_call = [
             "a_2d.stride(0)",
             "a_2d.stride(1)",
             "stride_bk",
             "stride_bn",
-            "c.stride(0)",
-            "c.stride(1)",
+            "N", "1",
             *extra_stride_args,
         ]
 
@@ -370,13 +337,13 @@ def _emit_gemm_epilogue_kernel(
         l_body.extend(
             [
                 "    if return_fp8:",
-                "        return c_fp8.reshape(*orig_batch, N), scales.reshape(*orig_batch, n_scale_cols)",
-                f"    scale_exp = scales.repeat_interleave({tile.n}, dim=1)[:, :N]",
-                "    return (c_fp8.to(torch.float32) * scale_exp).to(a.dtype).reshape(*orig_batch, N)",
+                "        return c_fp8, scales",
+                f"    scale_exp = scales.repeat_interleave({tile.n}, dim=-1)[..., :N]",
+                "    return (c_fp8.to(torch.float32) * scale_exp).to(a.dtype)",
             ]
         )
     else:
-        l_body.append("    return c.reshape(*orig_batch, N)")
+        l_body.append("    return c")
 
     quant_comment = f"    # quant_mode={qmode} | arch={cap.arch} | dtype={eff_dtype} | fp32_accum={fp32_accum} | allow_tf32={allow_tf32}"
     kernel_body_str = (
@@ -420,7 +387,7 @@ def _emit_gemm_epilogue_kernel(
         + "\n"
     )
 
-    launcher_str = f"def {lfn}({', '.join(l_args)}):\n" + "\n".join(l_body) + "\n"
+    launcher_str = emit_launcher(lfn, ports, l_body, cap, dtypes=tuple(launches), options=options)
     header = (
         f'"""Proofline FX->Triton Fused GEMM+Epilogue ({kernel_id} | {g["m"]}x{g["n"]}x{g["k"]} | '
         f'arch={cap.arch} | dtype={eff_dtype} | quant={qmode} | epilogue={ep_names})."""\n'
@@ -428,12 +395,11 @@ def _emit_gemm_epilogue_kernel(
         "import triton\n"
         "import triton.language as tl\n\n"
     )
-    standalone_code = header + kernel_body_str + "\n" + launcher_str + "\n" + _emit_cuda_graph_runner(runner_cls)
+    standalone_code = header + guard_source() + kernel_body_str + "\n" + launcher_str + "\n" + _emit_cuda_graph_runner(runner_cls)
     return {
         "standalone_code": standalone_code,
         "kernel_and_launcher_code": kernel_body_str + "\n" + launcher_str,
         "launcher_name": lfn,
-        "ext_tensors": ext_tensors,
-        "has_bias": has_bias,
-        "fp8_epilogue": fp8_ep,
+        "ports": ports,
+        "outputs": [group["out_node"]],
     }

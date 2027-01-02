@@ -109,7 +109,7 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     path: Path = tmp_path / "session.json"
     session: OperatorOptSession = _create(path)
     cid: str = next(iter(session.state["candidates"]))
-    session.record_trial(cid, session.state["model_floor_us"] * 2.0)
+    session.record_trial(cid, session.state["model_floor_us"] * 2.0, parity_passed=True)
     state: dict[str, Any] = json.loads(path.read_text())
     del state["tuning_policy"], state["session_id"]
     del state["trials"][0]["trial_key"], state["trials"][0]["evidence_id"]
@@ -119,22 +119,56 @@ def test_legacy_state_replay_and_search_policy_pin(tmp_path: Path) -> None:
     ):
         legacy: OperatorOptSession = OperatorOptSession.load(path)
         keys: list[dict[str, Any]] = legacy.next_batch(16, explore_neighbors=False)
-    assert len(keys) == 1
+    # A pre-keyed trial can no longer consume the first round or set a winner.
+    assert len(keys) == 2
     resumed: OperatorOptSession = OperatorOptSession.load(path)
     assert keys == resumed.next_batch(16, explore_neighbors=False)
-    best_us: float = resumed.state["best_measured_us"]
+    assert resumed.status()["quarantined_trials"] == 1
+    assert resumed.state["best_measured_us"] is None
+    assert resumed.state["quarantine"]["trials"] == state["trials"]
+    best_us: float = state["best_measured_us"]
     result: dict[str, Any] = resumed.observe(
         [
             {
-                "trial_key": keys[0]["trial_key"],
+                "trial_key": trial["trial_key"],
                 "parity_passed": True,
-                "measured_us": best_us * 1.5,
+                "measured_us": best_us * factor,
             }
+            for trial, factor in zip(keys, (1, 1.5), strict=True)
         ]
     )
     assert result["status"]["n_trials"] == 2
     assert result["status"]["best_measured_us"] == best_us
     assert max(result["status"]["calibration"]["factors"].values()) <= 0.4
+
+
+def test_missing_parity_is_not_a_success_on_any_transport(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    session = _create(path)
+    trial = session.next_batch(1)[0]
+    cid = trial["candidate_id"]
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="parity_passed"):
+        session.record_trial(cid, 1.0)
+    with pytest.raises(ValueError, match="parity_passed"):
+        session.observe([{"trial_key": trial["trial_key"], "measured_us": 1.0}])
+    with pytest.raises(ValueError, match="parity_passed"):
+        dispatch("proofline_autoopt", {
+            "action": "record", "state_path": str(path),
+            "candidate_id": cid, "measured_us": 1.0,
+        })
+    args = ["record", "--state", str(path), "--candidate-id", cid, "--measured-us", "1"]
+    for flags in ([], ["--parity-passed", "--parity-failed"]):
+        with pytest.raises(SystemExit) as error:
+            _cmd_autoopt([*args, *flags])
+        assert error.value.code == 2
+    assert path.read_bytes() == before
+
+    _cmd_autoopt([*args, "--parity-failed"])
+    saved = OperatorOptSession.load(path)
+    assert saved.state["trials"][0]["parity_passed"] is False
+    assert saved.state["best_candidate_id"] is None
+    assert not saved.state["calibration"]["ratios"]
 
 
 def test_diagnostic_parity_has_authority_over_worker_claim(tmp_path: Path) -> None:
@@ -199,9 +233,67 @@ def test_generated_harness_round_trip_on_cpu(tmp_path: Path) -> None:
         iters=3,
     )
     assert observation["parity_passed"] and observation["measured_us"] > 0
+    before = session.state_path.read_bytes()
+    with pytest.raises(ValueError, match="External callable"):
+        session.observe([observation])
+    assert before == session.state_path.read_bytes()
+    assert session.status()["best_candidate_id"] is None
+
+    observation = runner["benchmark_trial"](trial["trial_key"], seed=7, warmup=1, iters=3)
+    assert observation["parity_passed"] and observation["measured_us"] > 0
+    assert observation["execution"]["window"]["checks"] == 5
     result: dict[str, Any] = session.observe([observation])
     assert result["status"]["best_candidate_id"] == trial["candidate_id"]
     assert session.observe([observation])["accepted"] == 0
+
+
+def test_fixed_program_feedback_checks_parity_without_inventing_a_launch(
+    tmp_path: Path,
+) -> None:
+    from proofline import mutate_kernel_from_evidence
+
+    spec = {
+        "mode": "einsum",
+        "equation": "ab,bc->ac",
+        "dim_sizes": {"a": 3, "b": 5, "c": 7},
+    }
+    config = {"backend": "pytorch_eager", "launch_mode": "pytorch_eager"}
+    hint = {"wave_efficiency": 0.1}
+    review = mutate_kernel_from_evidence(
+        spec,
+        config,
+        "cpu_avx512",
+        measured_us=9.0,
+        schedule_hint=hint,
+    )
+    assert review["status"] == "fixed"
+    assert review["mutated_config"] == config
+    assert review["forge_iteration"]["launch_plan"] is None
+    assert review["applied_changes"] == [] and review["predicted_wall_us"] is None
+
+    session = OperatorOptSession.create(
+        tmp_path / "fixed.json", spec, "h100", dtype="fp32"
+    )
+    trial = next(
+        row
+        for row in session.next_batch(12)
+        if row["candidate_id"] == "einsum_optimal_tree_torch"
+    )
+    result = session.observe(
+        [
+            {
+                "trial_key": trial["trial_key"],
+                "measured_us": 9.0,
+                "parity_passed": True,
+                "error_report": {"passed": False},
+                "schedule_hint": hint,
+            }
+        ]
+    )
+    assert result["status"]["best_candidate_id"] is None
+    assert result["status"]["calibration"]["model_type"] == "uncalibrated"
+    assert result["receipts"][0]["spawned_candidate_id"] is None
+    assert session.state["trials"][0]["mutation_verdict"] == "FIX_CORRECTNESS_FIRST"
 
 
 def test_wave_tail_cannot_restore_racing_atomic_split() -> None:

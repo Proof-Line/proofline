@@ -34,10 +34,15 @@ def assess(
 ) -> Stability: ...
 
 class Assessment:
+    steps: list[dict[str, Any]]
+    rescheduled: bool
     work: float
     traffic: float
     kernels: float
     wall_us: float
+    kernel_us: float
+    launch_overhead_us: float
+    regime: int | None
     stability: Stability
 
 class Rejected:
@@ -53,6 +58,9 @@ class JointStats:
     cycles: int
     peak_depth: int
     improved_local: bool
+    schedule_trials: int
+    schedule_limit: bool
+    schedule_deadline: bool
 
 class Discovery:
     joint: JointStats
@@ -62,6 +70,8 @@ class Discovery:
     retained_input: bool
     candidate: Assessment
     baseline: Assessment
+    baseline_dag: dict[str, Any]
+    selected_dag: dict[str, Any]
     rejected: list[Rejected]
     classes: int
     nodes: int

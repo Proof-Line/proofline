@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields, replace
@@ -11,6 +9,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, cast
 
+from proofline._revision import revision
 from proofline.config import (
     Configuration,
     catalog,
@@ -82,10 +81,7 @@ def _revision(site: SystemIR) -> str:
     for key in ("name", "default_gpu"):
         del physical["topology"][key]
     del physical["storage"]["name"]
-    payload: str = json.dumps(
-        _canonical(physical), sort_keys=True, separators=(",", ":"), allow_nan=False
-    )
-    return "system-v1:" + hashlib.sha256(payload.encode()).hexdigest()
+    return revision("system", _canonical(physical), ensure_ascii=True)
 
 
 @dataclass(frozen=True, slots=True)

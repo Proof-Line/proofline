@@ -81,7 +81,6 @@ def _capture(
         vr_sum: Mapping[str, Any] = _evidence_section(vr, "summary")
         n_high: int = int(vr_sum.get("n_high", vr.get("error_count", 0)) or 0)
         n_med: int = int(vr_sum.get("n_medium", vr.get("warning_count", 0)) or 0)
-        vr_status: str = str(vr.get("status", "")).lower()
         evidence_summary["ptx_verify"] = {
             "status": vr.get("status"),
             "n_high": n_high,
@@ -92,18 +91,15 @@ def _capture(
             for f in vr.get("findings", ())
             if str(f.get("severity", "")).lower() in ("high", "error", "critical")
         ]
-        facts.verifier_failed = vr_status == "fail"
+        facts.verifier_failed = vr.get("ok") is not True or vr.get("budget_exhausted") is True
         facts.ptx_errors = len(findings)
     # Correctness / Parity gate (`bench_report` from `bench.py` or `error_report` from `locate_operator_error`)
     if isinstance(bench_report, Mapping):
+        from proofline.experiments.measurement.validation import validate_bench_report
+
         verdict_b: str = str(bench_report.get("verdict", "")).upper()
-        parity_blk: Mapping[str, Any] = _evidence_section(bench_report, "parity")
-        if (
-            verdict_b == "PARITY_FAILED"
-            or bench_report.get("parity_passed") is False
-            or parity_blk.get("passed") is False
-        ):
-            facts.benchmark_failed = True
+        valid, _, reason = validate_bench_report(dict(bench_report))
+        facts.benchmark_failed = not valid or bench_report.get("parity_passed") is not True
         if measured_us is None:
             cand_blk: Mapping[str, Any] = _evidence_section(
                 bench_report, "candidate_us"
@@ -119,28 +115,22 @@ def _capture(
         sp_med: Any = paired_blk.get(
             "speedup_median_x", bench_report.get("speedup_median_x")
         )
-        evidence_summary["bench"] = {"verdict": verdict_b, "speedup_x": sp_med}
+        evidence_summary["bench"] = {
+            "verdict": verdict_b, "speedup_x": sp_med, "replay": reason,
+        }
 
     if isinstance(error_report, Mapping):
+        from proofline.experiments.errors.replay import PASS_CAUSES, consistent_pass
+
         err_sum: Mapping[str, Any] = _evidence_section(error_report, "summary")
-        err_passed: Any = error_report.get("passed")
         rc: str = str(
             err_sum.get("primary_root_cause")
             or error_report.get("root_cause")
             or error_report.get("root_cause_classification")
             or ""
         ).upper()
-        pass_causes: tuple[str, ...] = (
-            "NONE_PASSED",
-            "WITHIN_TOLERANCE",
-            "NONE",
-            "PASS",
-            "MATCH",
-        )
-        if err_passed is not True and (
-            err_passed is False or (rc and rc not in pass_causes)
-        ):
-            eff_rc = rc if (rc and rc not in pass_causes) else "UNKNOWN"
+        if not consistent_pass(error_report):
+            eff_rc = rc if (rc and rc not in PASS_CAUSES) else "UNKNOWN"
             facts.benchmark_failed = True
             facts.diagnosed_error = True
             facts.nondeterministic = "RACE" in eff_rc or "NONDETERMINISM" in eff_rc
@@ -250,16 +240,14 @@ def _render_steps(
     decision: refinement.Plan,
     capture: _Capture,
     cap: ArchCapability,
-    launch_plan: Mapping[str, Any],
-    cur_reg_info: Mapping[str, Any],
+    launch_plan: Mapping[str, Any] | None = None,
+    cur_reg_info: Mapping[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Project priority-ordered native decisions onto the public Forge report."""
     mutations: list[dict[str, Any]] = []
     blockers: list[str] = []
     facts: refinement.Evidence = capture.facts
     eff_rc, culprit = capture.error_cause, capture.culprit
-    current_launch_mode: str = cur_reg_info["regime"]
-    best_reg: str = launch_plan["recommended_regime"]
     for step in decision.steps:
         if step.action == Action.PTX:
             f: Mapping[str, Any] = capture.findings[step.source]
@@ -283,7 +271,7 @@ def _render_steps(
             )
         elif step.action == Action.PARSE:
             blockers.append(
-                "PTX verification reported status=fail (parse error or unverified kernel)."
+                f"PTX verification did not clear the supplied artifact (status={capture.summary['ptx_verify']['status']})."
             )
             mutations.append(
                 {
@@ -333,6 +321,9 @@ def _render_steps(
                 }
             )
         elif step.action == Action.LAUNCH:
+            assert launch_plan is not None and cur_reg_info is not None
+            current_launch_mode: str = cur_reg_info["regime"]
+            best_reg: str = launch_plan["recommended_regime"]
             saved_launch_us: float = step.saved_us
             mutations.append(
                 {
@@ -460,6 +451,50 @@ def _render_steps(
                 }
             )
     return mutations, blockers
+
+
+def review_fixed(
+    target: ConstraintIR,
+    *,
+    measured_us: float | None,
+    ptx_source: str | None = None,
+    ptxas_log: str | None = None,
+    ncu_csv: Any = None,
+    sass_dump: Any = None,
+    error_report: Mapping[str, Any] | None = None,
+    bench_report: Mapping[str, Any] | None = None,
+    schedule_hint: Mapping[str, Any] | None = None,
+) -> tuple[refinement.Plan, dict[str, Any]]:
+    """Apply the same diagnostic gates without inventing a kernel launch or edit."""
+    if measured_us is not None:
+        _strict_float(measured_us, "measured_us", exclusive_min=0.0)
+    cap = get_arch_capability(target)
+    capture = _capture(
+        cap,
+        measured_us,
+        ptx_source,
+        ptxas_log,
+        ncu_csv,
+        sass_dump,
+        error_report,
+        bench_report,
+        schedule_hint,
+    )
+    decision = refinement.review_correctness(capture.facts)
+    diagnostics, blockers = _render_steps(decision, capture, cap)
+    return decision, _sanitize_json(
+        {
+            "kind": "fixed_implementation_review",
+            "constraint_revision": target.revision,
+            "verdict": decision.goal.name,
+            "should_stop": False,
+            "blockers": blockers,
+            "measured_us": capture.facts.measured_us,
+            "launch_plan": None,
+            "mutations": diagnostics,
+            "evidence_summary": capture.summary,
+        }
+    )
 
 
 def refine_kernel(

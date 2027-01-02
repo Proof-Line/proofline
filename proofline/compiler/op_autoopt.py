@@ -66,12 +66,20 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
     """Format any `op_autoopt` report (`plan`, `proposal`, `trial`, `status`, `mutation`) concisely."""
     kind = str(report.get("kind", "autoopt"))
     lines: list[str] = []
+    basis = (report.get("measurement_domain") or {}).get("kind", "unmeasured")
     if kind == "operator_autoopt_plan":
         lines.append(
             f"Proofline AutoOpt [Plan] | mode={report['mode']} | gpu={report['device']} ({report['arch']}) | dtype={report['dtype']}"
         )
+        best = report["predicted_best_wall_us"]
+        forecast = "no eligible candidate" if best is None else f"{best:.3f} us"
+        if report["predicted_max_speedup_x"] is not None:
+            forecast += f" ({report['predicted_max_speedup_x']:.2f}x)"
+        floor = report["model_floor_us"]
+        price = "unavailable" if floor is None else f"{floor:.3f} us"
         lines.append(
-            f"  Floor / Base: model_floor={report['model_floor_us']:.3f} us | baseline={report['baseline_wall_us']:.3f} us | pred_best={report['predicted_best_wall_us']:.3f} us ({report['predicted_max_speedup_x']:.2f}x)"
+            f"  Floor / Base: model_floor={price} | "
+            f"baseline={report['baseline_wall_us']:.3f} us | pred_best={forecast}"
         )
         ps = report.get("accuracy_pareto_summary")
         if isinstance(ps, Mapping):
@@ -80,23 +88,29 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
             )
         lines.append(f"  Candidates  : {report['n_surviving']} surviving, {report['n_pruned']} pruned on CPU")
         for c in report["surviving_candidates"]:
+            scratch = "unknown" if c["smem_kb"] is None else f"{c['smem_kb']:>5.1f} KB"
+            registers = "unknown" if c["regs_per_thread"] is None else str(c["regs_per_thread"])
             lines.append(
-                f"    + {c['candidate_id']:<34} wall={c['predicted_wall_us']:>8.3f} us | smem={c['smem_kb']:>5.1f} KB | regs={c['regs_per_thread']:<3} | launch={c['launch_mode']}"
+                f"    + {c['candidate_id']:<34} wall={c['predicted_wall_us']:>8.3f} us | "
+                f"smem={scratch} | regs={registers:<3} | launch={c['launch_mode']}"
             )
         if any(c.get("requires_external_implementation") for c in report["surviving_candidates"]):
-            lines.append("  External    : bind your packed kernel to the modeled schedule before timing.")
+            lines.append("  External    : bind a user-supplied implementation to the modeled schedule before timing.")
         for p in report["pruned_candidates"][:4]:
             lines.append(f"    - {p['candidate_id']:<34} PRUNED: {', '.join(p.get('prune_reasons', []))}")
         return "\n".join(lines)
     if kind == "operator_autoopt_status":
         lines.append(
-            f"Proofline AutoOpt [Status] | gpu={report['gpu']} | round={report['round']}/{report['max_rounds']} | stop={report['stop_status']}"
+            f"Proofline AutoOpt [Status] | gpu={report['gpu']} | round={report['round']}/{report['max_rounds']} | stop={report['stop_status']} | evidence={basis}"
         )
-        lines.append(
-            f"  Best        : id={report['best_candidate_id']} | measured={report['best_measured_us']} us | eff={report['best_efficiency']*100:.1f}% of floor ({report['model_floor_us']} us)"
-        )
+        if report["model_floor_us"] is None:
+            lines.append("  Best        : no eligible candidate")
+        else:
+            lines.append(
+                f"  Best        : id={report['best_candidate_id']} | measured={report['best_measured_us']} us | eff={report['best_efficiency']*100:.1f}% of floor ({report['model_floor_us']} us)"
+            )
         if report.get("external_candidate_ids"):
-            lines.append("  External    : packed schedules require a user-supplied implementation.")
+            lines.append("  External    : external schedules require a user-supplied implementation.")
         cal = report.get("calibration") or {}
         lines.append(
             f"  Calibration : model={cal.get('model_type', 'scalar_median')} | scale={cal.get('scale_factor')}x | LOO_MAPE={cal.get('loo_mape_pct')}% | pending={report['n_candidates_pending']}"
@@ -105,7 +119,7 @@ def format_autoopt_report(report: Mapping[str, Any]) -> str:
     if kind == "operator_autoopt_trial_result":
         t = report["trial"]
         lines.append(
-            f"Proofline AutoOpt [Trial R{t['round']}] | id={t['candidate_id']} | measured={t['measured_us']} us | parity={t['parity_passed']} | promoted={report['promoted']}"
+            f"Proofline AutoOpt [Trial R{t['round']}] | id={t['candidate_id']} | measured={t['measured_us']} us | parity={t['parity_passed']} | promoted={report['promoted']} | evidence={basis}"
         )
         lines.append(
             f"  Next        : stop={report['stop_status']} | spawned={report['spawned_candidate_id']} | best={report['best_candidate_id']} ({report['best_measured_us']} us, eff={report['best_efficiency']*100:.1f}%)"

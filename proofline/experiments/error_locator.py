@@ -88,7 +88,6 @@ from proofline.experiments.errors.trees import (
 )
 from proofline.experiments.errors.verdict import Verdict, classify, report
 from proofline.experiments.measurement.contracts import _default_tolerances
-from proofline.experiments.measurement.inputs import _validate_supported_input_graph
 from proofline.experiments.measurement.reachability import (
     _collect_all_reachable_tensors,
 )
@@ -246,7 +245,6 @@ def _diagnose(
         else:
             raise ValueError(f"Unsupported backend={backend!r}")
 
-    _validate_supported_input_graph(example_input)
     if isinstance(example_input, tuple) and _contains_tensor(example_input):
         raw_in_pair: tuple[Any, Any] = (example_input, {})
     elif isinstance(example_input, dict) and _contains_tensor(example_input):

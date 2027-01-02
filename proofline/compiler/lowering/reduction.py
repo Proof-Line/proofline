@@ -6,7 +6,13 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from proofline.compiler.forge.common import _register_option
-from proofline.compiler.lowering.expressions import _triton_pointwise_expr
+from proofline.compiler.lowering.expressions import emit_epilogue, round_intermediate
+from proofline.compiler.lowering.launcher import (
+    TensorPort,
+    emit_launcher,
+    epilogue_inputs,
+    guard_source,
+)
 from proofline.hardware.constraints import ConstraintIR
 
 
@@ -30,14 +36,7 @@ def _emit_rowwise_reduction_kernel(
 
     block_n, num_warps = group["launch"]
 
-    ext_tensors: list[tuple[Any, str, str]] = []
-    ext_node_to_param: dict[Any, tuple[str, str]] = {}
-    for st in ep_steps:
-        en = st["ext_node"]
-        if en is not None and en not in ext_node_to_param:
-            pname = f"ep{len(ext_tensors)}"
-            ext_tensors.append((en, st["ext_bcast"], pname))
-            ext_node_to_param[en] = (pname, st["ext_bcast"])
+    ext_tensors, ext_node_to_param = epilogue_inputs(ep_steps)
 
     sig_ptrs = ["x_ptr"]
     if has_res:
@@ -68,43 +67,34 @@ def _emit_rowwise_reduction_kernel(
     def _exp_expr(arg: str) -> str:
         return f"tl.math.exp2(({arg}) * 1.4426950408889634)" if fast_sfu else f"tl.exp({arg})"
 
-    def _emit_post_epilogue(indent: str, col_expr: str) -> list[str]:
-        lines: list[str] = []
-        loaded: set[str] = set()
-        for st in ep_steps:
-            en = st["ext_node"]
-            ext_var = None
-            if en is not None:
-                pname, bcast = ext_node_to_param[en]
-                ext_var = f"v_{pname}"
-                if pname not in loaded:
-                    loaded.add(pname)
-                    if bcast == "same":
-                        lines.append(
-                            f"{indent}{ext_var} = tl.load({pname}_ptr + row * stride_{pname} + {col_expr}, mask=mask, other=0.0).to(tl.float32)"
-                        )
-                    elif bcast == "last_dim":
-                        lines.append(
-                            f"{indent}{ext_var} = tl.load({pname}_ptr + {col_expr}, mask=mask, other=0.0).to(tl.float32)"
-                        )
-                    elif bcast == "row":
-                        lines.append(f"{indent}{ext_var} = tl.load({pname}_ptr + row).to(tl.float32)")
-                    else:
-                        lines.append(f"{indent}{ext_var} = tl.load({pname}_ptr).to(tl.float32)")
-            desc = st["desc"]
-            if desc["kind"] == "binary":
-                if st["cur_side"] == "both":
-                    ex = _triton_pointwise_expr(desc, "y", "y", fast_math_sfu=fast_sfu)
-                elif st["cur_side"] == "lhs":
-                    re_ = ext_var if ext_var is not None else repr(float(st["scalar_val"]))
-                    ex = _triton_pointwise_expr(desc, "y", re_, fast_math_sfu=fast_sfu)
-                else:
-                    le_ = ext_var if ext_var is not None else repr(float(st["scalar_val"]))
-                    ex = _triton_pointwise_expr(desc, le_, "y", fast_math_sfu=fast_sfu)
-            else:
-                ex = _triton_pointwise_expr(desc, "y", fast_math_sfu=fast_sfu)
-            lines.append(f"{indent}y = {ex}  # fused {desc['op']}")
-        return lines
+    def load_side(name: str, broadcast: str) -> str:
+        if broadcast == "same":
+            return f"tl.load({name}_ptr + row * stride_{name} + cols, mask=mask, other=0.0).to(tl.float32)"
+        if broadcast == "last_dim":
+            return f"tl.load({name}_ptr + cols, mask=mask, other=0.0).to(tl.float32)"
+        if broadcast == "row":
+            return f"tl.load({name}_ptr + row).to(tl.float32)"
+        return f"tl.load({name}_ptr).to(tl.float32)"
+
+    def _emit_post_epilogue(indent: str) -> list[str]:
+        return emit_epilogue(
+            ep_steps, ext_node_to_param, value="y", pointer="x_ptr", compute="tl.float32",
+            load=load_side, fast_math_sfu=fast_sfu, indent=indent,
+        )
+
+    def row_input(indent: str, *, save: bool) -> list[str]:
+        """Both tiled passes must consume the same rounded residual as a saved exit."""
+        lines = [
+            "x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)"
+        ]
+        if has_res:
+            lines.append("r = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
+            lines.append("x = " + round_intermediate("x + r", "x_ptr"))
+            if save and save_res:
+                lines.append("tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+        if red_kind == "softmax":
+            lines.append("x = tl.where(mask, x, float('-inf'))")
+        return [indent + line for line in lines]
 
     # Single-pass (N <= BLOCK_N) + Two-pass tiled (N > BLOCK_N) body
     body: list[str] = [
@@ -116,19 +106,11 @@ def _emit_rowwise_reduction_kernel(
     ]
 
     if red_kind == "softmax":
-        if has_res:
-            body.append("        x_raw = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("        r_raw = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("        u = x_raw + r_raw")
-            if save_res:
-                body.append("        tl.store(res_out_ptr + row * stride_res_out + cols, u.to(res_out_ptr.dtype.element_ty), mask=mask)")
-            body.append("        x = tl.where(mask, u, float('-inf'))")
-        else:
-            body.append("        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)")
+        body.extend(row_input("        ", save=True))
         body.append("        m_i = tl.max(x, axis=0)")
         body.append(f"        e_i = tl.where(mask, {_exp_expr('x - m_i')}, 0.0)")
         body.append("        y = e_i / tl.maximum(tl.sum(e_i, axis=0), 1e-12)")
-        body.extend(_emit_post_epilogue("        ", "cols"))
+        body.extend(_emit_post_epilogue("        "))
         body.append("        tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)")
         body.append("    else:")
         body.append("        m_i = float('-inf')")
@@ -136,13 +118,7 @@ def _emit_rowwise_reduction_kernel(
         body.append("        for col0 in range(0, N, BLOCK_N):")
         body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
         body.append("            mask = cols < N")
-        if has_res:
-            body.append("            u = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            if save_res:
-                body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, u.to(res_out_ptr.dtype.element_ty), mask=mask)")
-            body.append("            x = tl.where(mask, u, float('-inf'))")
-        else:
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)")
+        body.extend(row_input("            ", save=True))
         body.append("            m_new = tl.maximum(m_i, tl.max(x, axis=0))")
         body.append("            valid_m = m_new > float('-inf')")
         body.append("            safe_m_new = tl.where(valid_m, m_new, 0.0)")
@@ -153,22 +129,13 @@ def _emit_rowwise_reduction_kernel(
         body.append("        for col0 in range(0, N, BLOCK_N):")
         body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
         body.append("            mask = cols < N")
-        if has_res:
-            body.append("            u = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32) + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("            x = tl.where(mask, u, float('-inf'))")
-        else:
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=float('-inf')).to(tl.float32)")
+        body.extend(row_input("            ", save=False))
         body.append(f"            y = tl.where(mask, {_exp_expr('x - m_i')} * inv_l, 0.0)")
-        body.extend(_emit_post_epilogue("            ", "cols"))
+        body.extend(_emit_post_epilogue("            "))
         body.append("            tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)")
     else:
         # RMSNorm or LayerNorm
-        body.append("        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-        if has_res:
-            body.append("        r = tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-            body.append("        x = x + r")
-            if save_res:
-                body.append("        tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+        body.extend(row_input("        ", save=True))
         if red_kind == "rmsnorm":
             body.append("        ms = tl.sum(x * x, axis=0) / N")
             body.append(f"        rstd = {_rsqrt_expr('ms + eps')}")
@@ -185,7 +152,7 @@ def _emit_rowwise_reduction_kernel(
         if has_b:
             body.append("        b = tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)")
             body.append("        y = y + b")
-        body.extend(_emit_post_epilogue("        ", "cols"))
+        body.extend(_emit_post_epilogue("        "))
         body.append("        tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)")
 
         # Two-pass tiled fallback for N > BLOCK_N
@@ -195,11 +162,7 @@ def _emit_rowwise_reduction_kernel(
             body.append("        for col0 in range(0, N, BLOCK_N):")
             body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
             body.append("            mask = cols < N")
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-            if has_res:
-                body.append("            x = x + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-                if save_res:
-                    body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+            body.extend(row_input("            ", save=True))
             body.append("            ss += tl.sum(x * x, axis=0)")
             body.append(f"        rstd = {_rsqrt_expr('ss / N + eps')}")
         else:
@@ -208,11 +171,7 @@ def _emit_rowwise_reduction_kernel(
             body.append("        for col0 in range(0, N, BLOCK_N):")
             body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
             body.append("            mask = cols < N")
-            body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-            if has_res:
-                body.append("            x = x + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
-                if save_res:
-                    body.append("            tl.store(res_out_ptr + row * stride_res_out + cols, x.to(res_out_ptr.dtype.element_ty), mask=mask)")
+            body.extend(row_input("            ", save=True))
             body.append("            s1 += tl.sum(x, axis=0)")
             body.append("            s2 += tl.sum(x * x, axis=0)")
             body.append("        mean = s1 / N")
@@ -222,15 +181,13 @@ def _emit_rowwise_reduction_kernel(
         body.append("        for col0 in range(0, N, BLOCK_N):")
         body.append("            cols = col0 + tl.arange(0, BLOCK_N)")
         body.append("            mask = cols < N")
-        body.append("            x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)")
-        if has_res:
-            body.append("            x = x + tl.load(res_ptr + row * stride_res + cols, mask=mask, other=0.0).to(tl.float32)")
+        body.extend(row_input("            ", save=False))
         body.append("            y = x * rstd" if red_kind == "rmsnorm" else "            y = (x - mean) * rstd")
         if has_w:
             body.append("            y = y * tl.load(w_ptr + cols, mask=mask, other=1.0).to(tl.float32)")
         if has_b:
             body.append("            y = y + tl.load(b_ptr + cols, mask=mask, other=0.0).to(tl.float32)")
-        body.extend(_emit_post_epilogue("            ", "cols"))
+        body.extend(_emit_post_epilogue("            "))
         body.append("            tl.store(y_ptr + row * stride_y + cols, y.to(y_ptr.dtype.element_ty), mask=mask)")
 
     kfn = f"{kernel_id}_kernel"
@@ -248,24 +205,26 @@ def _emit_rowwise_reduction_kernel(
     )
 
     # Launcher
-    l_args = ["x: torch.Tensor"]
     if has_res:
-        l_args.append("residual: torch.Tensor")
+        ports = [
+            TensorPort.value("x", group["residual_lhs"]),
+            TensorPort.value("residual", group["residual_rhs"]),
+        ]
+    else:
+        ports = [TensorPort.value("x", r["x_node"])]
     if has_w:
-        l_args.append("weight: torch.Tensor")
+        ports.append(TensorPort.bound("weight", r, (hidden_dim,)))
     if has_b:
-        l_args.append("bias: torch.Tensor")
-    for _, _, pname in ext_tensors:
-        l_args.append(f"{pname}: torch.Tensor")
-    if red_kind != "softmax":
-        l_args.append(f"eps: float = {eps_val!r}")
+        ports.append(TensorPort.bound("bias", r, (hidden_dim,)))
+    ports.extend(TensorPort.value(name, node) for node, _, name in ext_tensors)
+    options = [f"eps: float = {eps_val!r}"] if red_kind != "softmax" else []
 
     l_body = [
         "    orig_shape = x.shape",
         "    N = orig_shape[-1]",
         "    x_2d = x.reshape(-1, N).contiguous()",
         "    rows = x_2d.shape[0]",
-        "    y = torch.empty_like(x_2d)",
+        "    y = torch.empty(orig_shape, device=x.device, dtype=x.dtype)",
     ]
     call_ptrs = ["x_2d"]
     call_strides = ["x_2d.stride(0)"]
@@ -292,11 +251,12 @@ def _emit_rowwise_reduction_kernel(
             l_body.append(f"    {pname}_c = {pname}.reshape(1).contiguous()")
         call_ptrs.append(f"{pname}_c")
     call_ptrs.append("y")
-    call_strides.append("y.stride(0)")
+    # Outputs own their public shape; the kernel flattens leading axes.
+    call_strides.append("N")
     if save_res:
-        l_body.append("    res_out = torch.empty_like(x_2d)")
+        l_body.append("    res_out = torch.empty_like(y)")
         call_ptrs.append("res_out")
-        call_strides.append("res_out.stride(0)")
+        call_strides.append("N")
     call_strides.extend(extra_s)
     eps_call = ", eps" if red_kind != "softmax" else ""
     l_body.extend(
@@ -308,12 +268,9 @@ def _emit_rowwise_reduction_kernel(
             "    )",
         ]
     )
-    if save_res:
-        l_body.append("    return y.reshape(orig_shape), res_out.reshape(orig_shape)")
-    else:
-        l_body.append("    return y.reshape(orig_shape)")
+    l_body.append("    return y, res_out" if save_res else "    return y")
 
-    launcher_str = f"def {lfn}({', '.join(l_args)}):\n" + "\n".join(l_body) + "\n"
+    launcher_str = emit_launcher(lfn, ports, l_body, cap, options=options)
     header = (
         f'"""Proofline FX->Triton Fused Rowwise Reduction ({kernel_id} | {red_kind} | '
         f'N={hidden_dim} | residual={has_res} | fast_math_sfu={fast_sfu} | arch={cap.arch})."""\n'
@@ -322,12 +279,9 @@ def _emit_rowwise_reduction_kernel(
         "import triton.language as tl\n\n"
     )
     return {
-        "standalone_code": header + kernel_str + "\n" + launcher_str,
+        "standalone_code": header + guard_source() + kernel_str + "\n" + launcher_str,
         "kernel_and_launcher_code": kernel_str + "\n" + launcher_str,
         "launcher_name": lfn,
-        "ext_tensors": ext_tensors,
-        "has_res": has_res,
-        "save_res": save_res,
-        "has_w": has_w,
-        "has_b": has_b,
+        "ports": ports,
+        "outputs": [group["out_node"], group["residual_node"]] if save_res else [group["out_node"]],
     }

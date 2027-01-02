@@ -30,6 +30,13 @@ def bound_by(
 def rank(
     rows: Sequence[tuple[float, float, float, float]], bandwidth: float, step_seconds: float, /
 ) -> list[tuple[int, float, str, float]]: ...
+def price_sequence_us(
+    rows: Sequence[tuple[float, float, float]],
+    throughput: float,
+    bandwidth: float,
+    step_seconds: float,
+    /,
+) -> tuple[float, list[tuple[float, str]]]: ...
 def fit_dispatch(
     counts: Sequence[float], residuals: Sequence[float], prior: float, /
 ) -> tuple[float, float]: ...

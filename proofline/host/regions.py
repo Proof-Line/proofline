@@ -6,6 +6,7 @@ existing solver contracts, not defaults pulled from the scheduling catalog.
 
 from __future__ import annotations
 
+import ast
 import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
@@ -144,49 +145,20 @@ def _truth(value: Any) -> bool:
     return str(value).strip().lower() in {"1", "true"}
 
 
+def _product(site: Site) -> tuple[int, int, dict[str, int]] | None:
+    from proofline._native.semantic_graph import project_product
+
+    return project_product(site["op"], site["inputs"], site["output_shape"])
+
+
 def product_operands(site: Site) -> tuple[Site, Site]:
-    """Resolve named operands once for both geometry and storage layout."""
-    op: str = site["op"]
-    offset: int = int(op in ("addmm", "baddbmm"))
-    lhs, rhs = {
-        "linear": ("input", "weight"),
-        "baddbmm": ("batch1", "batch2"),
-        "addmm": ("mat1", "mat2"),
-        "bmm": ("input", "mat2"),
-        "mm": ("input", "mat2"),
-        "mv": ("input", "vec"),
-        "dot": ("input", "tensor"),
-    }.get(op, ("input", "other"))
-    ports: list[Site] = site["inputs"]
-    by_role: dict[str, Site] = {port["role"]: port for port in ports}
-    return by_role.get(lhs, ports[offset]), by_role.get(rhs, ports[offset + 1])
-
-
-def _product(site: Site) -> Site | None:
-    op: str = site["op"]
-    out: list[int] = site["output_shape"]
-    if op not in ("linear", "mm", "bmm", "matmul", "addmm", "baddbmm", "mv", "dot"):
-        return None
-    if len(site["inputs"]) < 2 + int(op in ("addmm", "baddbmm")):
-        return None
-    a, b = product_operands(site)
-    left: list[int] = a["shape"]
-    right: list[int] = b["shape"]
-    if not left or not right:
-        return None
-    columns: int = out[-1] if op == "linear" else right[-1] if len(right) >= 2 else 1
-    if len(right) <= 2 and a.get("flatten_rows", True):
-        # A shared RHS is one matrix for the entire left token grid. Keep
-        # this projection in step with the native semantic GemmDesc.
-        return {"m": math.prod(left[:-1]), "n": columns, "k": left[-1], "batch": 1}
-    # Rank-one matmul promotes then removes the synthetic matrix axes.
-    axes: int = int(len(left) > 1) + int(len(right) > 1)
-    return {
-        "m": left[-2] if len(left) > 1 else 1,
-        "n": columns,
-        "k": left[-1],
-        "batch": math.prod(out[: len(out) - axes]),
-    }
+    """Read operands in the same order used by the native graph cost model."""
+    projection = _product(site)
+    if projection is None:
+        raise ValueError(f"{site['name']}: expected a matrix product")
+    left, right, _ = projection
+    ports = site["inputs"]
+    return ports[left], ports[right]
 
 
 def _attention(site: Site) -> Site | None:
@@ -223,35 +195,77 @@ def _attention(site: Site) -> Site | None:
     return result
 
 
-def _row(site: Site) -> Site | None:
-    kind: str | None = _ROWS.get(site["op"])
-    x: list[int] = _shape(site, "input", 0)
-    if not kind or not x:
+def _normalized_rank(site: Site) -> int:
+    attrs = site["attributes"]
+    rank = int(attrs.get("normalized_rank", 0))
+    if rank:
+        return rank
+    # Older images may have only the affine ports or the normalized suffix.
+    for operand in site["inputs"]:
+        if operand.get("role") in ("weight", "bias") and operand["shape"]:
+            return len(operand["shape"])
+    if str(attrs.get("normalized_shape", "")).startswith(("(", "[")):
+        suffix = ast.literal_eval(str(attrs["normalized_shape"]))
+        if isinstance(suffix, (list, tuple)):
+            return len(suffix)
+    return 1
+
+
+def _logsumexp_width(site: Site, shape: list[int]) -> int:
+    dim = ast.literal_eval(str(site["attributes"].get("dim", -1)))
+    axes = dim if isinstance(dim, (list, tuple)) else [dim]
+    if not axes:
+        raise ValueError(f"{site['name']}: expected at least one reduction dim")
+    normalized: set[int] = set()
+    for axis in axes:
+        if type(axis) is not int or not -len(shape) <= axis < len(shape):
+            raise ValueError(f"{site['name']}: invalid reduction dim {axis}")
+        index = axis % len(shape)
+        if index in normalized:
+            raise ValueError(f"{site['name']}: duplicate reduction dim {axis}")
+        normalized.add(index)
+    return math.prod(shape[i] for i in normalized)
+
+
+def reduction_shape(site: Site) -> tuple[int, int] | None:
+    """Logical rows and reduced elements per invocation, not a kernel ABI."""
+    op = site["op"]
+    if op == "scaled_dot_product_attention":
+        dims = _attention(site)
+        if dims is None:
+            return None
+        rows = dims["batch"] * dims["num_q_heads"] * dims["q_len"]
+        return rows, dims["kv_len"]
+    x = _shape(site, "input", 0)
+    if not x:
         return None
-    width: int = x[-1]
-    if kind == "softmax":
-        axis: int = int(site["attributes"].get("dim", -1))
+    if op in ("softmax", "_softmax"):
+        axis = int(site["attributes"].get("dim", -1))
         if not -len(x) <= axis < len(x):
             raise ValueError(f"{site['name']}: invalid softmax dim {axis}")
         width = x[axis]
-    elif kind == "cross_entropy" and len(x) > 1:
-        width = x[1]
-    elif kind in ("layernorm", "rmsnorm"):
-        # Functional calls can normalize a suffix without any affine tensor.
-        # Affine parameters provide the same rank for older saved programs.
-        rank: int = int(site["attributes"].get("normalized_rank", 0))
-        if not rank:
-            for operand in site["inputs"]:
-                if operand.get("role") in ("weight", "bias") and operand["shape"]:
-                    rank = len(operand["shape"])
-                    break
-        if rank:
-            width = math.prod(x[-rank:])
-    return (
-        {"num_rows": math.prod(x) // width, "hidden_dim": width, "op_kind": kind}
-        if width
-        else None
-    )
+    elif op == "logsumexp":
+        width = _logsumexp_width(site, x)
+    elif op in ("layer_norm", "rms_norm"):
+        rank = _normalized_rank(site)
+        if not 1 <= rank <= len(x):
+            raise ValueError(f"{site['name']}: invalid normalization rank {rank}")
+        width = math.prod(x[-rank:])
+    elif op in ("cross_entropy", "cross_entropy_loss"):
+        # Cross-entropy takes the class axis after the optional batch.
+        width = x[1] if len(x) > 1 else x[0]
+    else:
+        return None
+    return (math.prod(x) // width, width) if width else None
+
+
+def _row(site: Site) -> Site | None:
+    kind = _ROWS.get(site["op"])
+    shape = reduction_shape(site) if kind else None
+    if shape is None:
+        return None
+    rows, width = shape
+    return {"num_rows": rows, "hidden_dim": width, "op_kind": kind}
 
 
 def _moe(site: Site) -> Site | None:
@@ -275,7 +289,8 @@ def _moe(site: Site) -> Site | None:
 def region_dimensions(site: Site, family: str) -> Site | None:
     """Bind the physical solver's typed operand names for one operation."""
     if family in ("gemm", "fused_mlp"):
-        return _product(site)
+        product = _product(site)
+        return None if product is None else product[2]
     if family in ("attention", "sdpa"):
         return _attention(site)
     if family == "moe":

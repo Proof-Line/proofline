@@ -242,7 +242,7 @@ def _describe(
         workspace_vs_weights_pct=round(100.0 * workspace / max(weights, 1.0), 1),
         est_dram_traffic_mib=round(dram / 2**20, 3),
         est_reduce_us=round(row.pop("_reduction_us"), 3),
-        est_effective_us=round(row["_raw_est_us"], 3),
+        est_effective_us=row["_raw_est_us"],
     )
 
 

@@ -183,6 +183,9 @@ from proofline.discovery.alg_discover import solve_hbl_io_bound as solve_hbl_io_
 from proofline.discovery.alg_discover import (
     synthesize_einsum_kernel as synthesize_einsum_kernel,
 )
+from proofline.discovery.contraction_proof import (
+    verify_contraction_tree as verify_contraction_tree,
+)
 from proofline.discovery.loop_ir import canonicalize_cse as canonicalize_cse
 from proofline.discovery.loop_ir import eval_loop_ir_cpu as eval_loop_ir_cpu
 from proofline.discovery.loop_ir import (
@@ -676,7 +679,21 @@ from proofline.host.ir import workload_revision as workload_revision
 from proofline.host.kernels import forge_ir as forge_ir
 from proofline.host.kernels import schedule_ir as schedule_ir
 from proofline.host.planning import plan_model as plan_model
+from proofline.host.research import OptimizationResearch as OptimizationResearch
 from proofline.host.serving import ServingPlan as ServingPlan
+from proofline.host.study import OptimizationStudy as OptimizationStudy
+from proofline.host.study import SiteCase as SiteCase
+from proofline.host.workload import WorkloadAxes as WorkloadAxes
+from proofline.optimization.candidate import FrozenFacts as FrozenFacts
+from proofline.optimization.candidate import (
+    OptimizationCandidate as OptimizationCandidate,
+)
+from proofline.optimization.candidate import ScopedEvidence as ScopedEvidence
+from proofline.optimization.experiments import TrialQuote as TrialQuote
+from proofline.optimization.problem import ObservationContract as ObservationContract
+from proofline.optimization.problem import OptimizationLimits as OptimizationLimits
+from proofline.optimization.problem import OptimizationProblem as OptimizationProblem
+from proofline.optimization.problem import SearchBudget as SearchBudget
 from proofline.presentation.ecosystem import (
     analyze_inductor_gap as analyze_inductor_gap,
 )
@@ -830,6 +847,7 @@ from . import fleet as fleet
 from . import graph as graph
 from . import hardware as hardware
 from . import host as host
+from . import optimization as optimization
 from . import presentation as presentation
 from . import scheduling as scheduling
 from . import sdk as sdk

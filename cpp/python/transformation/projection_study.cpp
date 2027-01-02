@@ -31,11 +31,12 @@ solve(
     std::size_t balance,
     double tolerance,
     std::optional<std::size_t> exact_operand_limit,
-    const std::vector<double>& operand_bytes
+    const std::vector<double>& operand_bytes,
+    bool search_frontier
 ) {
     const Problem input{operands, output, dimensions, atomic};
     const Target target{machine, capacities};
-    const Search policy{pivots, fill, balance, tolerance, exact_operand_limit};
+    const Search policy{pivots, fill, balance, tolerance, exact_operand_limit, search_frontier};
     try {
         return expose([&] {
             py::gil_scoped_release release;
@@ -67,6 +68,7 @@ bind_projection_study(py::module_& m) {
         .def_readonly("memory_seconds", &Study::memory_seconds)
         .def_readonly("floor_seconds", &Study::floor_seconds)
         .def_readonly("paths", &Study::paths)
+        .def_readonly("binary_frontier", &Study::binary_frontier)
         .def_property_readonly("binding", [](const Study& result) {
             switch (result.binding) {
             case Binding::Launch:
@@ -92,6 +94,7 @@ bind_projection_study(py::module_& m) {
         py::arg("tolerance"),
         py::arg("exact_operand_limit"),
         py::arg("operand_bytes") = std::vector<double>{},
+        py::arg("search_frontier") = false,
         py::pos_only()
     );
 }

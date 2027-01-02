@@ -22,6 +22,21 @@ def _request(capsys: pytest.CaptureFixture[str], *argv: str) -> dict[str, Any]:
     return json.loads(capsys.readouterr().out)
 
 
+def test_infeasible_scan_is_diagnostic_only_on_both_wires(capsys, tmp_path) -> None:
+    argv = ("discover", "semiring", "mamba2", "--gpu", "h100", "--seq-len", "16")
+    args = {"action": "semiring", "kind": "mamba2", "gpu": "h100", "seq_len": 16}
+    with use_config({"catalogs": {"recurrence_costs": {"chunked": {"scratch": 1e9}}}}):
+        report = _request(capsys, *argv)
+        assert report == dispatch("proofline_discover", args)
+        assert report["optimal_chunk_size"] is None and report["code"] is None
+        path = tmp_path / "scan.py"
+        path.write_text("# prior artifact")
+        with pytest.raises(SystemExit) as exc:
+            main([*argv, "--out", str(path)])
+        assert exc.value.code == 2 and path.read_text() == "# prior artifact"
+        assert "feasible chunkwise SSD" in capsys.readouterr().err
+
+
 def test_precision_search_policy_is_reversible(capsys: pytest.CaptureFixture[str]) -> None:
     base: tuple[str, ...] = ("pareto", "op", "gemm", "--m", "16", "--n", "32", "--k", "64")
     args: dict[str, Any] = {"action": "operator", "op_family": "gemm", "m": 16, "n": 32, "k": 64}
@@ -102,6 +117,114 @@ def test_atomic_dims_and_action_specific_proof_defaults(capsys: pytest.CaptureFi
         assert cleared["hbl_multilevel_bound"]["atomic_dims"] == []
 
 
+def test_einsum_memory_frontier_is_opt_in_and_honors_the_search_cutoff(capsys) -> None:
+    from proofline import solve_einsum_and_hbl_io, verify_contraction_tree
+
+    equation = "ab,bc,cd,de,ef->af"
+    dims = dict(zip("abcdef", (3, 9, 7, 11, 4, 3), strict=True))
+    argv = (
+        "discover", "einsum", equation, "--dims", "a=3,b=9,c=7,d=11,e=4,f=3",
+        "--gpu", "h100", "--dtype", "fp32", "--frontier",
+    )
+    spec = dict(equation=equation, dim_sizes=dims, gpu="h100", dtype="fp32")
+    args = {"action": "einsum", **spec, "search_frontier": True}
+    jsonschema.validate(args, discover.description()["inputSchema"])
+    with pytest.raises(ValueError, match="search_frontier"):
+        solve_einsum_and_hbl_io(**spec, search_frontier=1)
+    with pytest.raises(ValueError, match="boolean"):
+        dispatch("proofline_discover", args | {"search_frontier": None})
+    for limit, stop in [(4, "operand_limit"), (5, "exhausted")]:
+        with use_config({"catalogs": {"algebra": {"hbl": {"exact_operand_limit": limit}}}}):
+            original = solve_einsum_and_hbl_io(**spec)
+            report = solve_einsum_and_hbl_io(**spec, search_frontier=True)
+            assert report == dispatch("proofline_discover", args)
+            assert _request(capsys, *argv) == json.loads(json.dumps(report))
+            frontier = report.pop("binary_frontier")
+            assert report == original
+            assert frontier["stop"] == stop and frontier["operand_limit"] == limit
+            assert frontier["complete"] is (limit == 5)
+            paths = frontier["paths"]
+            if limit == 4:
+                assert paths == [] and report["hardware_optimal_tree"]["steps"]
+                continue
+            assert [p["peak_live_intermediate_bytes"] for p in paths] == [196, 216, 244]
+            assert [p["total_hbm_bytes"] for p in paths] == [1488, 1456, 1416]
+            for path in paths:
+                proof = verify_contraction_tree(equation, path["steps"])
+                assert path["algebraic_certificate"] == proof
+    main(list(argv))
+    assert "196 B" in capsys.readouterr().out
+
+
+def test_einsum_emits_the_same_solved_plan_on_all_surfaces(tmp_path, capsys) -> None:
+    from proofline import solve_einsum_and_hbl_io, synthesize_einsum_kernel
+
+    equation = "ij,jk,kl->il"
+    sizes = {"i": 7, "j": 13, "k": 9, "l": 2}
+    output = tmp_path / "runner.py"
+    spec = {"equation": equation, "dim_sizes": sizes, "gpu": "h100", "dtype": "fp32"}
+    with use_config({"defaults": {"discover": {"atomic_dims": "j"}}}):
+        original = solve_einsum_and_hbl_io(**spec)
+        lowered = solve_einsum_and_hbl_io(**spec, emit_code=True)
+        assert lowered == synthesize_einsum_kernel(**spec)
+        assert original["hardware_optimal_tree"] == lowered["hardware_optimal_tree"]
+        assert "code" not in original
+        with pytest.raises(ValueError, match="emit_code"):
+            solve_einsum_and_hbl_io(**spec, emit_code=1)
+        cli = _request(
+            capsys, "discover", "einsum", equation, "--dims", "i=7,j=13,k=9,l=2",
+            "--gpu", "h100", "--dtype", "fp32", "--out", str(output),
+        )
+        assert lowered == dispatch(
+            "proofline_discover", {"action": "einsum", "emit_code": True, **spec}
+        )
+        assert cli == json.loads(json.dumps(lowered))
+        assert output.read_text(encoding="utf-8") == lowered["code"]
+
+
+def test_bias_launches_follow_the_complete_assignment_on_both_wires(capsys) -> None:
+    expr = "(W.T @ X.T).T + b"
+    tensors = {
+        "X": {"shape": [32, 16]},
+        "W": {"shape": [16, 8], "const": True},
+        "b": {"shape": [8], "const": True},
+    }
+    report = _request(
+        capsys, "discover", "expr", expr, "--tensors", json.dumps(tensors),
+        "--gpu", "h100", "--dtype", "bf16",
+    )
+    assert report == dispatch("proofline_discover", {
+        "action": "expr", "expression": expr, "tensors": tensors, "gpu": "h100", "dtype": "bf16"
+    })
+    assert report["baseline"]["kernels"] == 2
+    assert report["discovered"]["kernels"] == 1
+    assert report["baseline"]["hbm_bytes"] - report["discovered"]["hbm_bytes"] == 2 * 32 * 8 * 2
+
+
+def test_joint_placement_changes_both_the_product_and_its_uses(capsys) -> None:
+    from proofline import format_discover_report
+
+    expr = "((W.T @ X.T).T + b) + ((W.T @ X.T).T + c)"
+    tensors = {
+        "X": {"shape": [512, 4]}, "W": {"shape": [4, 512], "const": True},
+        "b": {"shape": [512], "const": True}, "c": {"shape": [512], "const": True},
+    }
+    with use_config({"catalogs": {"algebra": {"egraph": {"max_schedule_trials": 3}}}}):
+        report = _request(
+            capsys, "discover", "expr", expr, "--tensors", json.dumps(tensors),
+            "--gpu", "h100", "--dtype", "bf16",
+        )
+        assert report == dispatch("proofline_discover", {
+            "action": "expr", "expression": expr, "tensors": tensors, "gpu": "h100", "dtype": "bf16"
+        })
+    assert report["egraph_stats"]["selection_source"] == "joint"
+    assert report["egraph_stats"]["schedule_search"]["selected_alternative"]
+    assert "exhausted (3 extra schedules)" in format_discover_report(report)
+    assert report["baseline"]["hbm_bytes"] == 4_204_544
+    assert report["discovered"]["hbm_bytes"] == 2_639_872
+    assert report["discovered"]["flops"] == 4_980_736
+
+
 @pytest.mark.parametrize("trials, stop", [(0, "disabled"), (1, "trial_limit"), (512, "exhausted")])
 def test_joint_extraction_replays_across_interfaces(
     capsys: pytest.CaptureFixture[str], trials: int, stop: str
@@ -127,8 +250,23 @@ def test_joint_extraction_replays_across_interfaces(
     assert joint["scored"] == joint["trials"] == min(9, trials)
     assert stats["selection_source"] == ("joint" if trials else "local")
     assert report["numerical_equivalence_witness"]["verified"] is True
-    assert report["baseline"]["wall_us"] == 8.011
-    assert report["discovered"]["wall_us"] == (6.755 if trials else 8.011)
+
+    # Both DAGs are bandwidth-bound on this preset. Price the body and
+    # the PDL chain, without rounding either to the printed nanoseconds.
+    def pdl_us(traffic: int, kernels: int) -> float:
+        per_kernel = traffic / 3350e9 * 1e6 / kernels
+        return kernels * per_kernel + (1 + (kernels - 1) * (0.25 + 0.4 * 2))
+
+    baseline = pdl_us(5_898_240, 6)
+    assert report["baseline"]["wall_us"] == baseline
+    assert report["baseline"]["stability"]["stable"]
+    assert report["baseline"]["launch_mode"] == "pdl_cuda_graph_chain"
+    for price in (report["baseline"], report["discovered"]):
+        assert price["wall_us"] == (
+            price["modeled_kernel_us"] * price["kernels"] + price["launch_overhead_us"]
+        )
+    assert len([t for t in report["baseline_dag"]["terms"] if t["op"] == "matmul"]) == 4
+    assert report["discovered"]["wall_us"] == (pdl_us(5_210_112, 5) if trials else baseline)
     if trials:
         assert report["discovered"]["kernels"] == 5
         terms = report["selected_dag"]["terms"]

@@ -87,3 +87,46 @@ for query in (small, large):
 Inspect `small.sites()` for invocation IDs and dependencies. Rebinding
 keeps the original definitions. Reserve `engine.solve(..., inputs=...)`
 for numeric resource axes; bind tensors on the semantic input first.
+
+## Decide which experiment to run next
+
+Use the same linked `small` projection. Start with the decision and
+expand one evidence ID only when it changes the next step.
+
+```python
+run = engine.study(small, region=0, budget=pl.SearchBudget(max_trials=3)).research(via="einsum")
+key = run.ids[0]
+card = run.explain(key)
+print(card["assumptions"], card["implementation"], card["next"])
+print(run.evidence(card["evidence"]["algorithm"]).claim)
+```
+
+For linked matrix chains, use `study.research(via="einsum", search_frontier=True)`
+to search branch order too. Read `run.search_summary["stop"]` and the
+`candidate_id` of each retained path; a missing ID means that point did
+not enter the shortlist. Check the actual entry before trusting its numbers.
+Use `limits=pl.OptimizationLimits(max_live_intermediate_bytes=cap)` in the
+study to screen paths **before** spending candidate slots. This limits
+logical temporaries, not workspace or actual allocations. It does not
+by itself enable frontier search.
+
+For a different contraction order, inspect `run.inspect(key).boundary`
+first. In a **three**-input chain, `run.transform(key, joins=[(1, 2), (0, 3)])`
+contracts the last two factors first. Do not pass generated source back
+as an edit. The system checks the order and emits its own entry.
+
+With Torch on the analysis host, `probe = run.profile_cpu(gemm_n=128)`
+spends one trial. Use `run.propose()` to preview an experiment. Call
+`run.execute(key, seed=27, warmup=3, iters=31)` for local CPU evidence.
+Take `context = run.explain(key)["context_revision"]`. If a check failed,
+inspect its evidence before changing tolerances: input mutations and
+output aliases can fail even when all values match. For that context:
+
+- `run.compare(context_revision=context)` ranks actual observations.
+- `run.learn(context_revision=context)` prices paths with eligible local
+  feedback; repeated measurements of one path cannot train a fit alone.
+- `run.propose(context_revision=context)` returns the next local batch
+  and the exact `trial` arguments to reuse.
+
+`run.compare()` still ranks target estimates. Neither comparison authorizes
+replacement. Inspect a counterexample before spending another trial.

@@ -27,6 +27,20 @@ main() {
     request.count = 1;
     assert(plan_launch(target, policy, request).regimes[5].barrier == Barrier::SingleKernel);
 
+    // Host synchronization rules out capture. AOT is strictly faster
+    // even though both totals would display as 11.000 microseconds.
+    LaunchPolicy close = policy;
+    close.cpp_wrapper_us = 10;
+    close.python_wrapper_us = 10.00025;
+    const LaunchRequest single{.kernel_us = 1.0001, .count = 1, .host_sync = true};
+    const auto precise = plan_launch(target, close, single);
+    assert(precise.recommended().regime == Regime::Aot);
+    assert(precise.body_us == single.kernel_us);
+    assert(precise.recommended().wall_us == single.kernel_us + close.cpp_wrapper_us);
+    assert(precise.regimes[0].overhead_us == close.python_wrapper_us);
+    close.python_wrapper_us = close.cpp_wrapper_us;
+    assert(plan_launch(target, close, single).recommended().regime == Regime::Python);
+
     const LaunchHost replay{false, 0.1, {}, 1, 0, true, true, 0.5};
     const LaunchHost aot{false, 0.2, 0.12, 1, 2.5, false, false, 0};
     const LaunchBackend gpu{1, 1, {}, false};

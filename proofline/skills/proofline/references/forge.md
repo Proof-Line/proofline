@@ -34,8 +34,30 @@ against a trusted reference including boundary shapes, then benchmark
 with matching launch conditions. Use `proofline skill autoopt` to track
 multiple measured candidates.
 
-Choose `forge fx-codegen` for a traceable PyTorch graph; for editable
-model source preserving Python branches, read `proofline skill compile`.
+Choose `forge fx-codegen` for a traceable PyTorch inference graph.
+For a live module, inspect `capture` first: even `--no-verify-cpu` requires
+a checked eager-to-FX sample. `cpu_semantic_parity` checks a PyTorch
+simulation, not the generated entry. Inspect `basis`, `checked_calls` and
+`first_failure`; missing writes or random draws can fail with zero output
+error. Compare `run_fused_module` separately
+with the evaluation-mode original at the intended input and state bindings.
+A stitched group can fall back to PyTorch at call time, including on
+changed broadcast shapes, mixed operand dtypes, layouts, AD or autocast.
+Use the standalone launcher to require its specific kernel; it rejects a
+domain miss instead. A planned `sample_dispatch` is not a record of execution.
+Pass the live model in evaluation mode: hooks, changed module options or
+broken ties make the entry delegate to the original before any group runs.
+Passing a state mapping requests graph replay, not the original Python call.
+
+For a trusted local model and Triton installation, request actual execution
+with `pl.lower_fx_module_to_triton(model, x, check_entry=pl.ObservationContract())`.
+Read `generated_execution.kind` and `details`: compare `entry_matched` with
+`all_kernels_exercised`, inspect per-call `routes`, actual `kernel_calls`,
+`entry_exceptions` and `first_failure`.
+A framework-only pass leaves kernel parity unknown. A
+`triton_cpu_interpreter` sample is not a GPU result or deployment authority.
+
+For editable model source preserving Python branches, read `proofline skill compile`.
 For hand-tuned multi-vendor / multi-generation CUDA, HIP, Metal, or TPU
 micro-kernels (`forge microkernel` and `forge audit-kernel`), read
 `proofline skill microkernel`.

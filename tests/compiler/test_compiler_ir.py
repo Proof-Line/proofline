@@ -93,6 +93,10 @@ def test_detached_transports_and_execution(
             "fp32",
             "--semantics",
             "numerical",
+            "--atol",
+            "0.03125",
+            "--rtol",
+            "0",
             "--backend",
             "triton",
             "--emit-source",
@@ -111,6 +115,8 @@ def test_detached_transports_and_execution(
         "prompt_len": 32,
         "dtype": "fp32",
         "semantics": "numerical",
+        "atol": 0.03125,
+        "rtol": 0.0,
         "backend": "triton",
         "emit_source": str(package),
         "emit_kernels": str(kernels),
@@ -141,6 +147,8 @@ def test_detached_transports_and_execution(
     assert manifest["state_shapes"] == {"weight": [64, 64]}
     assert manifest["input_shapes"] == {"x": [2, 32, 64]}
     assert manifest["runtime"] == "guarded_triton"
+    assert manifest["replacement"]["atol"] == 0.03125
+    assert manifest["replacement"]["rtol"] == 0.0
     ast.parse((package / "_triton.py").read_text())
     bundle: Record = json.loads((kernels / "kernels.json").read_text())
     assert bundle == plan["kernels"]

@@ -2,24 +2,45 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
 from proofline._native import tuning
+from proofline._revision import json_digest as _digest
 from proofline._utils import strict_bool, strict_float
 from proofline.compiler.tuning.calibration import MultiFactorCalibrator
+from proofline.compiler.tuning.execution import program_binding, read_execution
 from proofline.compiler.tuning.features import _extract_physical_features
 from proofline.compiler.tuning.semantic import identity
 
+_TEXT_EVIDENCE = ("ptx_source", "ptxas_log", "sass_dump", "ncu_csv")
+_STRUCTURED_EVIDENCE = ("error_report", "bench_report", "schedule_hint")
+_FIELDS = frozenset({
+    "trial_key", "candidate_id", "measured_us", "parity_passed", "max_abs_diff",
+    "ci_half_width_us", "measured_ci95_us", "instance_us", "heldout_us",
+    "ref_median_us", "max_rel_diff", "speedup_vs_ref_x", "execution",
+    *_TEXT_EVIDENCE, *_STRUCTURED_EVIDENCE,
+})
 
-def _digest(value: object) -> str:
-    payload: str = json.dumps(
-        value, allow_nan=False, sort_keys=True, separators=(",", ":")
-    )
-    return hashlib.sha256(payload.encode()).hexdigest()
+
+def _check_tolerances(
+    evidence: Mapping[str, Any], contract: Mapping[str, float]
+) -> None:
+    """A positive observation cannot relax an already issued requirement."""
+    error = evidence.get("error_report", {})
+    bench = evidence.get("bench_report", {})
+    for section in (error.get("tolerances"), bench.get("parity")):
+        if section is None:
+            continue
+        if not isinstance(section, Mapping):
+            raise ValueError("Expected a mapping of parity settings")
+        for name in ("atol", "rtol"):
+            if name not in section:
+                continue
+            if strict_float(section[name], name, min_val=0) > contract[name]:
+                raise ValueError(f"Reported {name} exceeds the pinned tolerance")
 
 
 def key_fields(key: tuning.TrialKey) -> dict[str, str]:
@@ -32,9 +53,9 @@ def key_fields(key: tuning.TrialKey) -> dict[str, str]:
 
 def _key(row: Mapping[str, Any]) -> tuning.TrialKey:
     key: Any = row.get("trial_key")
-    if not isinstance(key, Mapping) or any(
-        not isinstance(key.get(k), str) or not key[k]
-        for k in ("session_id", "candidate_id", "revision")
+    required = {"session_id", "candidate_id", "revision"}
+    if not isinstance(key, Mapping) or key.keys() != required or any(
+        not isinstance(value, str) or not value for value in key.values()
     ):
         raise ValueError(
             "trial_key requires session_id, candidate_id and revision from the proposal"
@@ -62,6 +83,8 @@ def _parse_timing_map(raw: Any, field_name: str) -> dict[str, float]:
 def _ci_half_width(row: Mapping[str, Any], measured: float) -> tuple[float, bool]:
     ci_raw: Any = row.get("ci_half_width_us")
     if ci_raw is not None:
+        if row.get("measured_ci95_us") is not None:
+            raise ValueError("Supply either ci_half_width_us or measured_ci95_us")
         return strict_float(ci_raw, "ci_half_width_us", min_val=0.0), False
     ci95_raw: Any = row.get("measured_ci95_us")
     if ci95_raw is None:
@@ -91,8 +114,10 @@ class Measurement:
     instance_us: dict[str, float]
     ci_half_width_us: float
     heldout_us: dict[str, float]
+    claim: dict[str, Any]
     ref_median_us: float | None = None
     ci_from_interval: bool = False
+    execution: dict[str, Any] | None = None
 
     @classmethod
     def read(
@@ -100,10 +125,22 @@ class Measurement:
         row: Mapping[str, Any],
         *,
         heldout_names: frozenset[str] = frozenset(),
+        attribution: Mapping[str, Any] | None = None,
+        contract: Mapping[str, float] | None = None,
+        programs: Mapping[str, dict[str, Any]] | None = None,
     ) -> Measurement:
         if not isinstance(row, Mapping):
             raise TypeError("Expected a mapping per observation")
         key: tuning.TrialKey = _key(row)
+        execution = read_execution(row, (programs or {}).get(key.candidate_id))
+        # A misspelled or unrecognized diagnostic must not silently disappear.
+        pinned = attribution or {}
+        for name in row:
+            if name in pinned:
+                if row[name] != pinned[name]:
+                    raise ValueError(f"Observation {name} conflicts with the pinned operator")
+            elif name not in _FIELDS:
+                raise ValueError(f"Unsupported observation field: {name!r}")
         measured: float = strict_float(
             row.get("measured_us"), "measured_us", min_val=0.0, exclusive_min=True
         )
@@ -133,24 +170,21 @@ class Measurement:
             else:
                 inst[k] = v
         evidence: dict[str, Any] = {}
-        for name in (
-            "ptx_source",
-            "ptxas_log",
-            "sass_dump",
-            "ncu_csv",
-            "error_report",
-            "bench_report",
-        ):
+        for name in (*_TEXT_EVIDENCE, *_STRUCTURED_EVIDENCE):
             field: Any = row.get(name)
             if field is None:
                 continue
-            if name in ("error_report", "bench_report"):
+            if name in _STRUCTURED_EVIDENCE:
                 if not isinstance(field, Mapping):
                     raise ValueError(f"{name} must be a mapping")
                 field = dict(field)
             elif not isinstance(field, str):
                 raise ValueError(f"{name} must be a string")
             evidence[name] = field
+        if passed and contract is not None:
+            _check_tolerances(evidence, contract)
+            if contract["rtol"] == 0 and diff is not None and diff > contract["atol"]:
+                raise ValueError("max_abs_diff exceeds the pinned absolute tolerance")
         return cls(
             key,
             measured,
@@ -160,8 +194,10 @@ class Measurement:
             inst,
             ci_half_width,
             heldout,
+            deepcopy({k: v for k, v in row.items() if k != "execution" and v is not None}),
             ref_median,
             ci_from_interval,
+            execution,
         )
 
     def legacy_identity(self) -> str:
@@ -181,24 +217,18 @@ class Measurement:
         )
 
     def identity(self) -> str:
-        if (
-            not self.instance_us
-            and self.ci_half_width_us == 0.0
-            and not self.heldout_us
-            and self.ref_median_us is None
-        ):
-            return _digest((self.parity_passed, self.max_abs_diff, self.evidence))
-        payload: tuple[Any, ...] = (
-            self.parity_passed,
-            self.max_abs_diff,
-            self.evidence,
-            sorted(self.instance_us.items()),
-            self.ci_half_width_us,
-            sorted(self.heldout_us.items()),
+        return _digest((
+            key_fields(self.key), self.measured_us, self.parity_passed, self.max_abs_diff,
+            self.evidence, self.instance_us, self.heldout_us, self.ci_half_width_us,
+            self.claim.get("measured_ci95_us"), self.ref_median_us, self.execution,
+        ))
+
+    def native(self, passed: bool, blocked: bool) -> tuning.Observation:
+        return tuning.Observation(
+            self.key, self.measured_us, passed, blocked, self.identity(),
+            sorted(self.instance_us.items()), self.ci_half_width_us,
+            float(self.max_abs_diff or 0.0),
         )
-        if self.ref_median_us is not None:
-            payload = (*payload, self.ref_median_us)
-        return _digest(payload)
 
 
 class _Catalog:
@@ -206,13 +236,19 @@ class _Catalog:
 
     def __init__(self, state: dict[str, Any]) -> None:
         self.session_id: str = state["session_id"]
-        # Legacy worker keys are durable. A semantic trial additionally binds
-        # the region and its two IR revisions, even for equal kernel shapes.
+        self._state = state
+        self.programs: dict[str, dict[str, Any]] = {}
+        # A semantic trial additionally binds the region and its two IR
+        # revisions, even for equal kernel shapes.
         domain: tuple[Any, ...] = (
             state.get("trial_spec", state["spec"]),
             state.get("gpu_dict", state["gpu"]),
             state["dtype"],
         )
+        if "parity_contract" in state:
+            domain = (*domain, state["parity_contract"])
+        if "worker_protocol" in state:
+            domain = (*domain, state["worker_protocol"], state.get("evidence_version"))
         if "semantic_revision" in state:
             domain = (*domain, identity(state))
             if "binding_revision" not in state:
@@ -220,21 +256,18 @@ class _Catalog:
         self.domain: str = _digest(domain)
         self.keys: dict[str, tuning.TrialKey] = {}
 
-    def bind(
-        self, row: Mapping[str, Any], prior: Mapping[str, Any] | None = None
-    ) -> tuning.Candidate:
+    def bind(self, row: Mapping[str, Any]) -> tuning.Candidate:
         cid: str = row["candidate_id"]
-        previous: Mapping[str, Any] = prior or {}
-        estimate: float = float(
-            previous.get("predicted_wall_us", row["predicted_wall_us"])
-        )
-        features: tuple[float, float, float, float] | None = _extract_physical_features(
-            previous
-        ) or _extract_physical_features(row)
-        revision: str = _digest(
-            (self.domain, row.get("backend"), row.get("config"), row.get("code"))
-        )
+        estimate = float(row["predicted_wall_us"])
+        features = _extract_physical_features(row)
+        revision = _digest((
+            self.domain, row.get("backend"), row.get("launch_mode"),
+            row.get("config"), row.get("code"), row.get("parent_id"),
+        ))
         self.keys[cid] = tuning.TrialKey(self.session_id, cid, revision)
+        program = program_binding(self._state, row, key_fields(self.keys[cid]))
+        if program is not None:
+            self.programs[cid] = program
         parent_id: str = str(row.get("parent_id") or "")
         return tuning.Candidate(cid, revision, estimate, features, parent_id)
 
@@ -272,91 +305,3 @@ class Pending(_Catalog):
 
     def rank(self, size: int, preview: bool) -> tuning.Batch:
         return self.window.rank(self.candidates, size, preview)
-
-
-class Snapshot(_Catalog):
-    """Restore the native decision ledger before accepting a new worker batch."""
-
-    def __init__(self, state: dict[str, Any]) -> None:
-        super().__init__(state)
-        self.recorded: dict[str, dict[str, Any]] = {
-            t["candidate_id"]: t for t in state["trials"]
-        }
-        candidates: list[tuning.Candidate] = [
-            self.bind(row, self.recorded.get(row["candidate_id"]))
-            for row in state["candidates"].values()
-        ]
-        observations: list[tuning.Observation] = [
-            tuning.Observation(
-                _key(row) if "trial_key" in row else self.keys[row["candidate_id"]],
-                float(row["measured_us"]),
-                row["parity_passed"],
-                bool(row.get("ptx_blocked", False)),
-                row.get("evidence_id", ""),
-                sorted(
-                    (str(k), float(v))
-                    for k, v in (row.get("instance_us") or {}).items()
-                ),
-                float(row.get("ci_half_width_us") or 0.0),
-                float(row.get("max_abs_diff") or 0.0),
-            )
-            for row in state["trials"]
-        ]
-        self.session: tuning.TuningSession = tuning.TuningSession(
-            self.session_id,
-            state["model_floor_us"],
-            state["target_efficiency"],
-            state["max_rounds"],
-            state["patience"],
-            MultiFactorCalibrator()._options(),
-            candidates,
-            observations,
-            float(state.get("max_rel_noise", 0.10)),
-        )
-
-
-def frontier_report(
-    frontier: tuning.Frontier, pairs: Sequence[tuning.MergePair]
-) -> dict[str, Any]:
-    return {
-        "per_instance": {
-            item.instance: {
-                "candidate_id": item.candidate_id,
-                "best_us": item.best_us,
-            }
-            for item in frontier.per_instance
-        },
-        "pareto_ids": list(frontier.pareto_ids),
-        "noisy_ids": list(frontier.noisy_ids),
-        "merge_pairs": [
-            {
-                "left_id": pair.left_id,
-                "right_id": pair.right_id,
-                "ancestor_id": pair.ancestor_id,
-                "left_wins": list(pair.left_wins),
-                "right_wins": list(pair.right_wins),
-            }
-            for pair in pairs
-        ],
-    }
-
-
-def calibration_report(fit: tuning.Calibration) -> dict[str, Any]:
-    model: str = (
-        "multi_factor_4"
-        if fit.use_physical
-        else ("scalar_median" if fit.ratios else "uncalibrated")
-    )
-    return {
-        "model_type": model,
-        "ratios": fit.ratios,
-        "scale_factor": fit.scale,
-        "factors": dict(
-            zip(MultiFactorCalibrator.FACTOR_NAMES, fit.factors, strict=True)
-        ),
-        "loo_mape_pct": fit.physical_error_pct
-        if fit.use_physical
-        else fit.scalar_error_pct,
-        "loo_mape_4factor_pct": fit.physical_error_pct,
-        "loo_mape_scalar_pct": fit.scalar_error_pct,
-    }

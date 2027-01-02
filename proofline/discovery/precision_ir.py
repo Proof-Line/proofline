@@ -42,6 +42,7 @@ from proofline.hardware.devices import GPU
 from proofline.host.ir import BoundTarget, SemanticInput
 from proofline.host.operators import Operator
 from proofline.host.regions import all_sites, select_site
+from proofline.host.workload import WorkloadAxes
 
 Record = dict[str, Any]
 
@@ -475,13 +476,7 @@ def evaluate_program(
 ) -> Record:
     if action is None:
         action = "operator" if region is not None or op_family is not None else "module"
-    axes: Record = {
-        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-        "context_len": None
-        if context_len is None
-        else strict_int(context_len, "context_len", min_val=1),
-    }
+    axes: Record = WorkloadAxes(batch_size, prompt_len, context_len).options()
     sites: list[Record] = all_sites(semantic, **axes)
     if action == "operator":
         result: Record = _operator(sites, device, op_family, region, options)

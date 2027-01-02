@@ -277,6 +277,11 @@ _REGIMES: tuple[tuple[str, str], ...] = (
 )
 
 
+def regime_name(index: int) -> str:
+    """Resolve a native launch selection using the same order as plan_chain."""
+    return _REGIMES[index][0]
+
+
 def _reason(
     barrier: str,
     mode: str,

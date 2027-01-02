@@ -48,6 +48,25 @@ struct Candidate {
 [[nodiscard]] std::vector<Candidate>
 rank(std::span<const Demand> demands, double bandwidth, double step_seconds);
 
+// Unlike rank(), these calls are all executed in order on one fixed machine.
+struct SerialStep {
+    double work;
+    double traffic;
+    double launches;
+};
+
+struct SerialPrice {
+    double total_us;
+    std::vector<roofline::Bound> steps;
+};
+
+[[nodiscard]] SerialPrice price_sequence(
+    std::span<const SerialStep> steps,
+    double throughput,
+    double bandwidth,
+    double step_seconds
+);
+
 // The intercept is charged once; the slope is the per-dispatch cost in seconds.
 struct DispatchCost {
     double slope;

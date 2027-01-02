@@ -19,12 +19,49 @@ budget, merges, and extraction. In each round it collects equations before
 restoring congruence, following the [rebuilding principle](https://arxiv.org/abs/2004.03082).
 A selected DAG has fresh, topological value IDs. The extraction freezes
 the chosen node for each dependency so shared terms are charged once and
-the host evaluates the same DAG that was priced.
+the host evaluates the same DAG that was priced. `baseline_dag` freezes
+the reachable input **after** interning identical terms but before any
+rewrite. In `X @ W + X @ W` both edges already read one matrix product;
+the baseline is not a literal count of eager Python calls. `selected_dag`
+freezes the result. Term IDs are local to each DAG. Use their operand
+links, symbols, shapes, attributes and algorithm tags rather than parsing
+a formatted expression.
+
+One [DAG cost model](../cpp/src/transformation/equality_pricing.cpp)
+prices the original, local and joint assignments in dependency order.
+Both assessments report the selected launch mode and overhead. The
+model forms a roofline from **aggregate** work and traffic, splits it
+evenly into `kernels` bodies (subject to the minimum body time), and prices
+the uniform chain. It does not predict individual kernel durations.
+No launch mode or duration is assigned to a view-only DAG.
+
+Read `baseline.steps[i]` alongside `baseline_dag.terms[i]`, and
+`discovered.steps[i]` alongside `selected_dag.terms[i]`. Each step gives
+the element width, work, traffic and modeled kernel count. An `input`,
+`view` or offline `precompute` costs no per-call kernel. A `compute`
+step uses the operator's configured formula. An `inline` product has
+no separate write; the consuming `epilogue` includes the full product
+cost. The width on a view or inline step is not an allocation size.
+
+By default, the `bias_add` recipe charges one pass over the matrix plus the
+actual bias elements, including distinct prepared rows in batched affine
+absorption. With frozen weights it can put one constant bias in the
+epilogue of a direct, single-kernel matrix product **only if that product
+has no other use in the priced DAG**. The addition still costs work and a
+bias read. Sharing the biased result is fine; sharing the unmodified
+product forces a separate pass. A sum of frozen parameters can itself be
+prepared offline.
+
+For example, with 64×64 matrices, 4-bit W and b, and 16-bit activations,
+`X + b` costs one modeled kernel and 16,416 bytes. `X @ W + b` costs
+one kernel and 18,464 bytes. `(X @ W + b) + X @ W` needs the original
+product too: three kernels and 59,424 bytes. These assumptions concern the
+selected region only, not other program outputs or a measured backend.
 
 The [extractor](../cpp/src/transformation/equality.cpp) compares stable
 choices by the wall time returned by the [kernel launch
-planner](../cpp/include/proofline/kernels/dispatch.hpp), then work (ties
-within 1e-9 µs and 1e-6 FLOP respectively). It first computes local DAGs per
+planner](../cpp/include/proofline/kernels/dispatch.hpp), then by work only
+on an exact time tie. It first computes local DAGs per
 class. Then it searches **joint** assignments from the root, favoring choices
 that expose shared work. Each reachable class chooses exactly one node;
 cycles and unstable nodes are excluded. The worst reachable per-operation
@@ -44,7 +81,7 @@ r = discover_egraph_from_expr(
     {s: {"shape": [512 if s == "A" else 384, 384], "const": False} for s in "ABCD"},
     "h100", dtype="bf16",
 )
-print(r["baseline"]["wall_us"], r["discovered"]["wall_us"])  # 8.011, 6.755
+print(f"{r['baseline']['wall_us']:.3f} → {r['discovered']['wall_us']:.3f} µs")  # 8.011 → 6.755 µs
 print(r["egraph_stats"]["joint_search"])
 ```
 
@@ -53,7 +90,60 @@ one kernel. Here the native search prices nine complete assignments.
 The [test oracle](../cpp/tests/transformation/joint_cases.hpp) independently
 builds the full small product and reprices reconstructed input programs.
 
-`egraph_stats` distinguishes two budgets:
+Use `extraction_witness` for the selected expression. Its reference and
+selected revisions name the priced DAGs and the constant-folding mode.
+It samples the two expressions with identical synthetic inputs in Python
+binary64 at **reduced** dimensions, not the requested tensor sizes or
+arithmetic precision. Only supported operators are interpreted. An absent
+interpreter (e.g. an opaque convolution), cost-only custom operator or
+skipped check leaves `verified` null. This is not a polynomial identity
+proof or a check of a generated kernel.
+
+For compatibility, `numerical_equivalence_witness` can be a separate
+`preset_example`. For instance the fixed 3×3 Winograd example still runs
+when the requested kernel size is 7 and the search considers FFT. Its
+success says nothing about the FFT path. For a literal tensor expression
+the legacy field reports the extraction sample itself.
+
+### Save or recompute a shared product
+
+The default schedule computes each selected product once. To search
+physical alternatives **within** the algebraic search, set a positive
+`catalogs.algebra.egraph.max_schedule_trials` (default 0):
+
+```python
+import proofline as pl
+
+tensors = {
+    "X": {"shape": [512, 4]},
+    "W": {"shape": [4, 512], "const": True},
+    "b": {"shape": [512], "const": True},
+    "c": {"shape": [512], "const": True},
+}
+with pl.use_config({"catalogs": {"algebra": {"egraph": {"max_schedule_trials": 3}}}}):
+    result = pl.discover_egraph_from_expr(
+        "((W.T @ X.T).T + b) + ((W.T @ X.T).T + c)", tensors, "h100", dtype="bf16",
+    )
+print(result["egraph_stats"]["schedule_search"])
+```
+
+Changing the product orientation alone doesn't remove either bias pass.
+But it exposes two direct epilogues on `X @ W`. The H100 model prefers
+computing that product twice: **2,883,584 → 4,980,736 FLOP** in exchange
+for **4,204,544 → 2,639,872 bytes** and four kernels becoming three.
+For 4096×4096 square products it prefers storing the shared result.
+These are estimates, not GPU observations.
+
+An `epilogue_available` step can be a standalone add or a fused product
+and bias. Every fused use pays for its own product, including its input
+reads. If even one use needs the raw product, that original materialization
+also stays. This is not arbitrary recomputation of entire subgraphs.
+For the same DAG, different `steps` can win without changing the tensor
+identity sample. The sample does **not** check a physical schedule.
+
+### Search coverage
+
+`egraph_stats` distinguishes three budgets:
 
 - `max_iterations` and the applicable node limit bound generation.
   `node_limit_hit` means a new term was refused, not just that capacity
@@ -74,13 +164,27 @@ builds the full small product and reprices reconstructed input programs.
   expressions, numerical equivalence, or performance on a device.
   `disabled`, `trial_limit`, `visit_limit`, and `deadline` give no such
   coverage claim. Rejection diagnostics are representative, not a census.
+- `max_schedule_trials` counts **extra model evaluations** across the
+  local incumbent and subsequent distinct assignments, not calls on
+  hardware. For each DAG the default competes without spending this
+  budget. The search tries all eligible edges fused first, then the
+  remaining masks, skipping the default. It shares the joint deadline.
+  `schedule_search.complete` requires both full assignment coverage and
+  exhaustion of these masks. A disabled search, `trial_limit`, `deadline`,
+  or `assignment_incomplete` leaves a fully priced incumbent, not a claim
+  of optimality. This coverage is independent of saturation.
 
 The [scan application](../cpp/include/proofline/transformation/scans.hpp)
 prices serial launch regimes, a Blelloch scan and chunked implementations in
-one request. Chunks preserve configured order for ties. An input shorter
-than the smallest chunk still gets a single padded block. A candidate that
-exceeds the scratch budget remains visible in the report but cannot beat
-a feasible algorithm. Checkpoint selection uses the same native boundary;
+one request. A serial winner names its actual launch regime, which need not
+be persistent. Unsupported graph replay is not a speedup baseline. Parallel
+recipes model their own synchronization, not a serial launch regime.
+Only exact price ties preserve configured chunk order. An input shorter
+than the smallest chunk still gets a single padded block. Scratch must
+fit both the SM and one CTA: for example, 227 KiB plus one byte fits the
+H100 SM but not a single block. Infeasible options remain diagnostic;
+when no chunk fits, the optimal chunk and scaffold are absent.
+Checkpoint selection uses the same native boundary;
 [the host](../proofline/discovery/monoid_synth.py) maps result indices back
 to user-defined boundary names.
 
@@ -241,8 +345,42 @@ the requested output. Their volume is independent of the order of earlier
 contractions. One pass over binary splits therefore suffices for two separate
 objectives: minimizing arithmetic and minimizing modeled latency. It charges
 unary reductions of private or repeated indices before the subset search.
-The evaluation order preserves axis order and stable tie breaking during
-reconstruction. The left fold remains a separate baseline.
+The latency search breaks exact time ties by modeled traffic, then FLOP,
+then traversal order. In the subset search these are whole-tree totals;
+in greedy search they describe only the next pair. For `ij,jk,kl->il` at
+9×11×13×5 in FP32, two eager launches can dominate both plans. The
+tie break avoids materializing the 25,740-byte outer product `ijkl` when
+`jl` needs only 220 bytes. This does not establish a runtime speedup.
+The left fold remains a separate baseline.
+
+The model takes the maximum of compute, transfer and dispatch time **at
+each step**, then adds those charges. At fixed rates it accumulates the
+work from compute-bound steps, the bytes from bandwidth-bound steps and
+the launches from dispatch-bound steps before converting each subtotal
+to microseconds. Two bandwidth-bound steps moving 434 + 312 bytes thus
+cost the same as 684 + 62 bytes. Rounding each quotient before addition
+can spuriously reverse a tie. These are floating-point estimates, not
+exact arithmetic or measurements.
+
+The step field `modeled_launches` describes target demand. For instance,
+a greedy plan can finish with a permutation view: the target model charges
+zero launches for it. The generated Torch runner still calls `einsum` to
+form that view, so the local CPU model charges another eager dispatch.
+Neither count measures device kernels executed inside a library.
+
+For memory, `peak_intermediate_bytes` retains its original meaning: the
+largest single factor, rounded to bytes. `peak_live_intermediate_bytes`
+counts **simultaneous** logical temporaries in the emitted order. Each
+step materializes its `temporary_bytes` before dropping consumed inputs.
+`peak_live_step` is the first zero-based peak, or null if no temporary is
+needed. A final permutation shares the result, so neither counts as a
+temporary. For a left fold of `ab,bc,cd,de,ef,fg->ag` with extents
+2, 3, 5, 7, 11, 13, 17 in FP32, the largest factor is 104 bytes, but
+producing it still requires the previous 88-byte factor: the peak is
+192 bytes. The generated runner drops spent factors at their last use.
+This is a materialization model, **not** allocator usage or a bound on
+library workspace. Views, autograd, and library-internal buffers can all
+change physical memory use.
 
 The default exhaustive cutoff is ten inputs; change
 `catalogs.algebra.hbl.exact_operand_limit` to trade exponential search time
@@ -253,6 +391,42 @@ networks, where [opt_einsum](https://optimized-einsum.readthedocs.io/en/stable/d
 also exposes search-policy choices and
 [alternative greedy objectives](https://arxiv.org/abs/2405.09644) can
 change the selected contraction order.
+
+The native `discovery::binary_frontier` adds an opt-in search over binary
+trees and depth-first execution orders. Instead of keeping one cheapest
+tree per subset, it keeps each improvement in (time, traffic, FLOP) as
+the allowable live peak grows. For a join with the left branch first,
+the peak is the largest of:
+
+- the left peak;
+- the left result plus the right peak;
+- both results plus the new temporary.
+
+The reverse schedule exchanges the branches **without** exchanging the
+operands at the join. The two child frontiers are swept at their storage
+breakpoints, using the same engine as ordered matrix chains. Here each
+step consumes two factors; any private or repeated indices on a leaf are
+handled at its first join, not by separate unary steps. The frontier
+includes outer products, but not interleaved subtrees, fusion, recomputation
+or arbitrary layouts. The operand cutoff matters: each subset can now have
+multiple states. Each returned order is replayed as a prescribed path.
+
+Request `search_frontier=True` in Python or `"search_frontier": true`
+in the MCP `einsum` action. Both literal equations and linked programs
+use the same solver. For example:
+
+```bash
+proofline discover einsum 'ab,bc,cd,de,ef->af' --dims a=3,b=9,c=7,d=11,e=4,f=3 --dtype fp32 --gpu h100 --frontier --json
+```
+
+Read `binary_frontier.paths` in increasing peak order. Here 196, 216
+and 244 bytes buy 1,488, 1,456 and 1,416 bytes of modeled traffic,
+respectively, at the same launch floor. The score compares time before
+rounding for display. Each path carries its own algebraic certificate.
+`complete` covers only this binary search space. A unary input
+(`not_binary`) or exceeded cutoff (`operand_limit`) leaves this list empty
+without removing the usual plans. `--out` still emits the baseline and
+hardware-optimal runners, not every frontier point.
 
 The [projection LP](../cpp/include/proofline/projection_lp.hpp) maximizes
 the sum of tile exponents subject to tensor projection capacities. It uses
@@ -345,7 +519,56 @@ follows value edges and preserves shared producers. A view or unsupported
 producer becomes an input boundary rather than a guessed algebraic rewrite.
 `site_ids` and `boundary_site_ids` refer to the original linked graph.
 Live FX discovery and recurrence tracing keep their model factories;
-all discovery actions accept a saved physical target.
+all discovery actions accept a saved physical target. Before classifying an
+unrolled recurrence, `recurrence-fx` checks the unedited graph against eager
+evaluation on the original sample. A failed capture stops classification:
+an omitted branch could hide a nonlinear update. The report's `capture`
+describes the sample devices and dtypes, while the target and `dtype` price
+a scan template. Neither the sample nor that estimate is a deployment check.
+
+`discover_fx_rewrites` also requires a checked initial capture, before
+projecting the model for cost analysis. It no longer converts the reference
+and inputs to CPU FP32. With `verify_numeric=True`, the final candidate must
+match the original evaluation model across two private calls, including
+nested outputs, aliases, input and buffer writes and the random stream.
+`max_abs_diff` and `max_rel_diff` cover the sample, not the modeled target
+precision. A missing, failed or incomplete check, or a regressed modeled
+floor, returns a private eager model. With `verify_numeric=False` (CLI
+`--no-verify`) the report still prices the proposed graph, but
+`promoted=False`. Promotion selects a research candidate, not a live
+deployment. The counts and `after` price describe the attempted rewrite
+even if it was not selected. A folded projection can return a view on
+some PyTorch builds; an exported pointwise result that originally owned
+its storage is materialized in the proposed graph and priced with that copy.
+
+Each reported tree includes an `algebraic_certificate` that can be
+rechecked with `verify_contraction_tree(equation, tree["steps"])`. For
+`ab,bc,bd->acd`, contracting the first two factors must retain `b`:
+summing it now would give the last factor an independent index. The
+checker consumes live factors by name, checks operand order, then permits
+summing only indices no remaining factor or output uses. This follows
+from distributivity over finite sums of reals. It does not verify the
+HBL price, floating-point reassociation or a generated implementation.
+
+A generated einsum module distinguishes full computations from individual steps:
+
+- `run_left_to_right_einsum(*operands)` and `run_optimal_einsum(*operands)`
+  implement the complete baseline and selected trees in PyTorch. Both take
+  the prepared operands of the equation.
+- `launch_hbl_dominant_contraction(...)` takes **only** the operands of the
+  reported `dominant_contraction` in `dominant_inputs` order. A matrix launch
+  fits `mk,kn->mn`, but not `mk,kn->nm`, which also transposes the output.
+  The Triton path requires contiguous FP16/BF16 CUDA matrices of the planned
+  shape and dtype in inference mode without autocast. Otherwise the launcher
+  uses the actual PyTorch equation.
+- `run_hbl_matrix(a, b)`, when generated for a matrix step, rejects a call
+  outside that launch domain. Use it for timing instead of accidentally
+  measuring the PyTorch fallback.
+
+`matrix_kernel_scope` says whether the matrix body covers the
+`full_contraction`, just a `dominant_step`, or is a `template_only` hint.
+Tile sizes are rounded suggestions, not a guarantee of resource feasibility.
+A successful AST parse checks syntax, not numerical equivalence.
 
 In Python, call `Engine(machine).discover(subject, action="einsum", region=1)`
 or `discover_ir(subject, machine, ...)`. The MCP tool `proofline_discover`
@@ -358,7 +581,15 @@ own expression, preset or equation instead of `ir`.
 Linked algebra distinguishes activation bytes from bytes per stored weight.
 In the e-graph cost catalog, `item` is the activation width, while
 `lhs_item` and `rhs_item` follow the operands of product and add terms.
-Precomputed constants use the target's storage width. If a packed codec
+Precomputed constants use the target's storage width. Views inherit the
+storage of their selected producer, not another term in its equivalence
+class. For 8×8 matrices with 0.5-byte weights and 2-byte activations,
+`X @ (A @ B).T` reads two 32-byte weights, writes and rereads a 128-byte
+product, reads X and writes the result: **576 bytes** without folding.
+With frozen weights the product is prepared once; the call transfers
+**288 bytes**. Neither case includes a repacking kernel.
+
+If a packed codec
 has no binary roundoff model, `arithmetic_dtype` names the trace format used
 to assess arithmetic after dequantization. `stability_scope` then reads
 `activation_arithmetic_only`: the numerical witness compares the two

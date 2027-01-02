@@ -26,11 +26,25 @@ def test_operands_are_occurrences_and_shapes_survive_without_execution() -> None
     assert cat.inputs == [add.id, x.id, add.id] and cat.parents == [add.id, x.id]
     assert add.users == [cat.id, result.id] and add.uses == 4
     assert cat.shape == [3, 15] and cat.dtype == "float32"
+    assert cat.strides == [15, 1] and cat.storage_offset is None
     assert result.inputs == region.outputs == [add.id, cat.id, add.id]
     assert add.observable and cat.observable
     assert [op.name for op in region.operations] == [
         node.name for node in gm.graph.nodes
     ]
+
+
+def test_observed_views_keep_layout_separate_from_storage_identity() -> None:
+    graph = fx.Graph()
+    left, right = graph.placeholder("left"), graph.placeholder("right")
+    source = torch.arange(30).view(5, 6)
+    left.meta["val"] = source[:, 1:4]
+    right.meta["val"] = source.t()
+    graph.output((left, right))
+    a, b, _ = capture_fx(fx.GraphModule(nn.Module(), graph)).operations
+    assert a.storage == b.storage
+    assert (a.shape, a.strides, a.storage_offset) == ([5, 3], [6, 1], 1)
+    assert (b.shape, b.strides, b.storage_offset) == ([6, 5], [1, 6], 0)
 
 
 class _Mutation(nn.Module):
@@ -62,6 +76,21 @@ def test_aten_out_alias_and_rng_schema() -> None:
     assert randn.effect == Effect.RANDOM
     assert write.effect == Effect.WRITE and write.storage == dest.storage
     assert result.input_versions == [1]
+
+
+def test_aten_and_method_draws_can_also_write_through_an_alias() -> None:
+    graph = fx.Graph()
+    x = graph.placeholder("x")
+    graph.call_function(torch.ops.aten.uniform_.default, (x,))
+    graph.call_method("random_", (x,))
+    graph.call_method("add_", (x, 1))
+    graph.output(x)
+    region = capture_fx(fx.GraphModule(nn.Module(), graph))
+    _, uniform, random, add, result = region.operations
+    assert uniform.uses_rng and random.uses_rng and not add.uses_rng
+    for op in (uniform, random, add):
+        assert op.effect == Effect.WRITE and op.write_storages == [0]
+    assert result.input_versions == [3]
 
 
 def test_aten_tensor_list_versions_every_destination() -> None:

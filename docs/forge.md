@@ -35,6 +35,24 @@ rates, `--kernels` for a different launch count, or explicit per-kernel
 model in `semantic_chain` alongside the timing source. `--measured-us`
 remains a separate observation.
 
+### Lowering a tensor DAG to Torch
+
+The [local Torch lowerer](../proofline/compiler/forge/tensor_dag.py) consumes
+a frozen DAG and its matching placements, without searching again. It
+binds operands by symbol, not display text or order of first use. Its
+generated `prepare_tensor_dag(*operands)` returns the frozen factors
+needed by `run_tensor_dag(*operands, *cache)`. Rebuild that cache whenever
+a frozen input changes. No global cache tracks callers.
+
+Each materialized product becomes one `torch.matmul`. Each supported
+rank-two epilogue becomes a `torch.addmm` reading the **matrix operands**,
+even when another branch needs the materialized result. Other supported
+calls are addition, transpose of the last two axes and last-axis softmax.
+The [execution tests](../tests/compiler/test_tensor_dag.py) check both
+phases and count Torch calls. These calls do not establish a hardware
+kernel count, launch regime or distribution of rounding errors. This
+lowerer is not an AutoOpt target worker.
+
 ## Which polynomial bounds apply?
 
 Only a registered built-in identifier, never a Python callable's display name,
@@ -115,13 +133,132 @@ matching operations, assigning precision, finding fusion groups or choosing
 launches. A module attribute and an explicit weight tensor use the same dot
 geometry, but their launchers read the weight from different places.
 
+For a live inference entry, `capture` records two consecutive eager vs.
+unmodified FX calls in evaluation mode on private copies of the original
+bindings. This happens **before** partitioning, even with
+`verify_cpu=False` or `--no-verify-cpu`. An integer shape requests a seeded
+CPU FP32 example instead. A hidden input write, a missing tensor-to-host
+read, or an operand that cannot be isolated stops lowering. The shape and
+precision probes do not advance the caller's inputs, state or RNG streams.
+
 The live report identifies its FX graph by structure and records a separate
-binding revision for argument shapes, strides, dtypes and state signatures.
+binding revision for argument shapes, strides, offsets, devices, dtypes and
+state signatures.
 Weights are runtime values: changing their contents can change observed
 parity or calibration while retaining the same graph identity. The saved
 report carries the linked program's original revision. Compare the resulting
 kernels by their dispatch geometry and workload, not by equating revisions
 from two different source dialects.
+
+The optional `cpu_semantic_parity` check interprets the selected groups in
+PyTorch FP32. Live calls project the entire binding graph together, while
+detached programs use seeded synthetic inputs and state. Each side gets
+its own frame for two consecutive calls. The oracle checks nested outputs,
+aliases, layouts, writes and random streams. For example, dropping
+`x.add_(0)` can fail with `STATE_DRIFT` even when `max_abs_diff` is zero.
+`n_groups_verified` counts non-view groups in a passing sequence, not
+individual proofs of intermediate results.
+
+Pointwise and row kernels allocate fresh, dense results and use FP32
+register arithmetic. When a recorded output aliases an operand or requires
+different strides, the operation stays in PyTorch. A view of private storage
+(e.g. a batched Linear result on some PyTorch versions) may disappear inside
+a fused group, but cannot be replaced by an owning tensor at a group exit.
+Vector operations also
+require a common FP16, BF16 or FP32 tensor dtype. For example, projecting
+`2**30 + 1` into FP32 loses the low bit; a passing FP32 comparison cannot
+justify lowering an FP64 add to this kernel. Check `fallback_reason` and
+`sample_dispatch` per group; other legal operations can still fuse.
+
+Each emitted launcher also checks the **actual** operands, including
+weights, bias and epilogue inputs. It requires the linked shapes, standard
+dense strides, one supported dtype and one device. Read-only inputs can
+overlap or have nonzero storage offsets. Autocast, forward AD, inputs
+needing autograd and nonstandard dispatch are outside this ABI. The
+standalone launcher raises `ValueError` on a miss. The stitched entry
+instead executes the original operations for that group, without restarting
+prior groups. For example, changing a bias shape from `[4]` to `[2, 4]`
+must not reuse a four-element broadcast. Without `TRITON_INTERPRET=1` set
+before import, CPU calls take the framework path. A static
+`sample_dispatch` describes a plan, not which path ran.
+
+With a **live module**, `run_fused_module(model, *args)` checks the evaluation
+configuration before executing the first group. For example, FX can record
+two reads of one projection as the same attribute. Untying the second
+projection, changing a scalar such as LayerNorm epsilon, installing hooks,
+or enabling training must dispatch to `model(*args)` before any input or
+buffer write. `module_signature` binds the Torch release, module classes,
+plain options, and registered object ties. If it cannot be built, the live
+entry delegates to the original. It does not bind weight bytes, arbitrary
+Python code or external state. A state mapping explicitly requests graph
+replay instead: it cannot supply a missing original Python program.
+
+The CPU simulation does not run `run_fused_module`, simulate FP8 quantization or
+check emitted kernels at target precision. Use the same evaluation-mode
+bindings when testing the generated entry. Neither sample authorizes
+deployment.
+
+### Run the stitched entry on the original precision
+
+For a **trusted local** model, supply an explicit `ObservationContract`
+to opt into running the freshly generated Python entry. This requires
+Triton. To run the following rounding check without a GPU, start
+Python with `TRITON_INTERPRET=1` **before** importing Triton.
+
+```python
+import torch
+import proofline as pl
+
+class RoundTrip(torch.nn.Module):
+    def forward(self, x):
+        return (x + 1) - x
+
+x = torch.full((8,), 2048, dtype=torch.float16)
+result = pl.lower_fx_module_to_triton(
+    RoundTrip(), x, "h100", dtype="fp16", check_entry=pl.ObservationContract()
+)
+record = result["generated_execution"]
+print(record["kind"], record["details"]["routes"])
+```
+
+Eager FP16 rounds the first addition back to 2048 and returns zero.
+The fused kernel rounds that intermediate in registers and also returns
+zero. In the CPU FP32 simulation both programs return **one**. Removing
+the register cast still passes the simulation, but the entry check detects
+a `counterexample` with maximum error 1. The test in
+`tests/compiler/test_generated_execution.py` executes both versions.
+
+The pointwise DAG, dot and row epilogues, and saved or recomputed row
+residuals use the actual tensor element type at these boundaries. This
+does not prove identical accumulation, transcendental functions or
+arithmetic inside a recognized compound operation. Nor are backends
+interchangeable: for example, Triton 3.8's CPU interpreter can truncate
+BF16 casts and treat BF16 dot operands as unsigned integers. Inspect each
+actual execution separately; none of these CPU runs measures an H100.
+
+`check_entry` is independent of `verify_cpu` and defaults to no execution.
+The SDK accepts no report, file or replacement function for this check.
+The implementation ID binds source bytes, entry and target. The context
+binds the workload, local runtime, tolerances and a digest of tensor
+bindings, complete storage, versions and ambient random streams. Treat
+these as private experimental records, not authentication or reusable
+authorization. The two sides start from independent copies and preserve
+state between calls. Inspect `details.entry_matched` separately from
+`all_kernels_exercised`: a successful fallback or partial kernel coverage
+leaves the fused implementation `unknown`. The verifier observes the
+actual Triton launches in its private module, checking runner
+type and operand device. `kernel_calls` records them in order with their
+zero-based call index and completion status. The GPU check synchronizes
+the issuing stream, so it is unsuitable for timing. A launcher that merely
+returns a value is `unobserved`. `basis` distinguishes an unloaded entry
+(`not_executed`), whole-module delegation (`eager_only`) and group replay
+(`framework_only`) from the CPU interpreter and GPU paths.
+`entry_exceptions` records types, not private exception messages.
+
+A `sample` requires at least
+one emitted kernel, every such kernel on both calls, and full end-to-end
+parity. Preserved framework operations are included in that comparison.
+There is no claim about the correctness of every internal intermediate.
 
 ## Native launch application
 
@@ -129,8 +266,12 @@ The [dispatch service](../cpp/include/proofline/kernels/dispatch.hpp) receives
 a resolved launch target and calibration policy. `plan_launch` owns the six
 execution regimes, including capture and synchronization eligibility, the
 shared-memory and register union of a persistent kernel, and the return on
-launch versus inner-kernel optimization. It ranks feasible estimates at the
-published nanosecond resolution in protocol order. `compare_stacks` compares
+launch versus inner-kernel optimization. The schedule's `est_effective_us`
+and the launch plan retain floating-point estimates through selection.
+Only exact ties use protocol order. Previously two feasible times that
+rounded to the same nanosecond could tie, and a launch tax just below
+20% could trip the 20% threshold. This is a change to model decisions,
+not a claim of subnanosecond measurement accuracy. `compare_stacks` compares
 host/backend implementations of the same chain, respecting static-shape,
 CPU and dependent-launch restrictions. Its stable order indexes the input
 catalog, including infeasible rows. The [adapter](../proofline/compiler/forge/launches.py)
@@ -536,13 +677,187 @@ proofline autoopt observe --state gemm.json --observations results.json --json
 The same `next` and `observe` actions are available via `proofline_autoopt` on
 MCP. Each proposed candidate includes a `trial_key` with session ID, candidate
 ID and implementation revision. The revision identifies the workload,
-target, dtype, backend, configuration and source. Bind an implementation
-matching that candidate; the harness times callables supplied by the worker.
-Pass `trial_key=trial["trial_key"]` to `measure.benchmark_candidate` and write
-a JSON array of those returned objects to `results.json` (or use `-` for stdin).
-A minimal observation contains `trial_key`, `measured_us` and `parity_passed`.
+target, dtype, backend, configuration and source. A key identifies a requested
+trial; it does not tell which Python function actually ran.
+
+For CPU einsum sessions, `worker_entry == "benchmark_trial"` identifies a
+runnable proposal. The exported script embeds the issued program, chooses
+its named function by key, generates fresh dense operands with a private
+generator and compares with the original equation. It accepts **no** callable,
+source path, input tensor or tolerance override. Example using the SDK:
+
+```python
+from pathlib import Path
+import runpy
+from proofline import OperatorOptSession
+
+spec = {"mode": "einsum", "equation": "ab,bc,cd->ad",
+        "dim_sizes": {"a": 9, "b": 11, "c": 13, "d": 5}}
+session = OperatorOptSession.create("cpu.json", spec, "cpu_avx512", dtype="fp32")
+batch = session.request_batch(2)
+Path("measure.py").write_text(batch["bench_harness_code"], encoding="utf-8")
+measure = runpy.run_path("measure.py")  # only run trusted exports
+rows = [measure[t["worker_entry"]](t["trial_key"], seed=27, warmup=2, iters=9)
+        for t in batch["proposed_candidates"] if t["worker_entry"]]
+completed = [r for r in rows if r["parity_passed"]]
+if completed:
+    print(session.observe(completed)["status"]["measurement_domain"])
+```
+
+For CLI or MCP, submit the complete successful rows as a JSON array.
+Keep failures separately; they have no usable time. The coordinator checks
+the binding, call counts and raw timing pairs, recomputes medians, intervals
+and speedup, and retains the execution record. For generated synthetic
+operands, worker protocol v2 also reports the call, flat output index and
+scalar pair attaining each of the three worst errors (absolute, relative,
+and relative to the allowed tolerance). They may be different coordinates.
+Replay checks their arithmetic against the issued dtype, output shape,
+tolerances and each other. These three witnesses do not independently
+verify every unreported output. External callable reports omit the values.
+The coordinator will not pool different
+inputs, timing windows, environments or manual reports. The profile is a
+prior: a worker reporting AVX2 under a plan priced for AVX512 provides
+**AVX2 CPU observations**, not measurements of an AVX512 machine.
+Worker JSON is a report, not authenticated execution. Tuning choices,
+including dispatch hints and exported source, carry
+`deployment_authorized: false`; they do not install a replacement.
+
+`measure.benchmark_candidate(ref_fn, cand_fn, inputs, ...)` remains available
+for external callable experiments, including GPU probes. Its results are
+**not** observations of issued candidates, even with a matching trial key.
+Do not strip the execution record or relabel the result as a manual trial.
+
+For callable experiments the harness takes a flat sequence of plain tensors
+on one CPU or CUDA device. It samples private dense owners (versions 0 or 1)
+and their strided views, preserving repeated argument identity, full storage,
+offsets, strides and address residues modulo 64. It does not preserve absolute
+addresses or simulate arbitrary Python objects. Unsupported state such as
+autograd, custom storage attributes or shared CPU backing returns a failure
+without a timing. Use trusted, pure functions: this is not a sandbox for
+closures or module state.
+
+Each side receives its own operands and reuses them across preflight,
+warmup and interleaved timing. Every call checks the full read-only backing,
+versions, Torch RNG and output/input aliases outside the timer. The result
+contract covers a single finite tensor, including dtype and shape, not the
+layout of a fresh output. Integers and booleans must match exactly. Floating
+and complex errors are evaluated in double precision relative to the
+reference, without first rounding to FP32. A mismatch discards the window;
+no partial median or speedup is reported.
+
+The proposal fixes which evidence is required. For a `benchmark_trial`
+entry, submit the whole successful result to `observe`. A summary with a
+correct key, time and parity flag cannot start a manual session for that
+entry, even as the first observation. `record_trial` cannot bypass this rule.
+
+For proposals **without** a worker entry, independent manual reports remain
+available in a separate reporting session. A minimal report contains
+`trial_key`, `measured_us` and `parity_passed`. Its `reported` domain can
+rank hypotheses and inform a local fit; promotion there means best reported
+trial, not independently verified execution.
 Optional fields include `max_abs_diff`, `ptx_source`, `ptxas_log`, `sass_dump`,
 `ncu_csv`, `bench_report` and `error_report`.
+
+An `egraph` proposal prices a complete DAG, not an emitted Triton kernel.
+For example, on the shared matrix expression in [Discovery](discovery.md),
+inspect `config.dag` to distinguish the six-kernel input from the five-kernel
+extraction. The model prices both with their selected launch modes, not an
+eager baseline versus an assumed CUDA Graph. Check the operand IDs, actual
+shapes, `eval_mode` (constant folding), precision and `cost_basis` before
+binding an external implementation. Use boolean `const` flags, not strings.
+Supply either a preset or both `expr` and `tensors`.
+
+The same mathematical DAG need not imply the same physical schedule.
+`config.actions` pins one action per DAG term, in term order;
+`cost_basis.steps` attributes the demands to those actions. Reissue saved
+E-Graph sessions from before this distinction, including empty catalogs.
+With [placement search](discovery.md#save-or-recompute-a-shared-product)
+enabled, storing a shared result and recomputing it in two epilogues can
+legitimately have the same `path_revision` but different trial keys.
+
+Only distinct complete plans compete for trial slots. Rejection diagnostics
+without an extracted graph have no trial price. An unstable graph or failed
+`extraction_witness` cannot supply a trial or the model floor. The optional
+`max_rel_error` tightens an explicit spec `max_rel_error_budget` for the
+per-operation stability estimate; it is not a parity tolerance. A missing
+interpreter or disabled sample is unknown, not a pass. A view-only or
+fully pruned set has no best estimate or modeled trial floor. Its session
+reports `NO_ELIGIBLE_CANDIDATES`. Reissue old catalogs that represented
+these recipes as executable backends.
+
+A `semiring` proposal is a cost recipe (`backend="model"`,
+`requires_external_implementation=true`). Serial launch choices, synchronized
+prefix scans and chunkwise updates are distinct hypotheses. Infeasible
+schedules and failed composition samples cannot consume a parallel trial
+slot. Unknown register demand and occupancy stay unknown. The workload
+includes the resolved dimensions, even when omitted from the original spec.
+
+Discovery can separately emit a chunkwise SSD prototype. Its Torch helper
+uses doubling offsets (Hillis–Steele), not the priced work-efficient
+Blelloch algorithm. Nor does a persistent normalization loop implement a
+generic nonlinear recurrence. A reported recipe can win a comparison and
+appear in a dispatch table, but has no winner source to export. Earlier
+scan catalogs that assigned source or a backend to the wrong algorithm
+require reissue, even if they already have a v3 worker revision.
+
+For manual reporting, `session.record_trial` and MCP `record` also require
+an explicit boolean `parity_passed`. On the CLI supply exactly one of
+`--parity-passed` and `--parity-failed`. Older calls that supplied only a
+time must now provide the actual check result. A reported pass is a worker
+claim, not proof that the implementation is safe to install.
+
+Checkpoint evidence v3 pins `worker_revision` over the standalone source and
+every issued binding, including pending programs. The portable worker report
+format remains v2. Reload checks the saved source and reconstructed bindings
+without running the file. A changed worker or issued entry is stale.
+Sessions lacking the current evidence version, worker revision, protocol or
+replayable keyed claims open with `stop_status="REISSUE_REQUIRED"`. Inspection leaves the
+file untouched. Historical times cannot set a winner, calibration or
+routes, and the old harness cannot be exported. Request a new batch to
+replan from the saved problem and issue fresh keys and a new worker.
+The previous checkpoint remains under `state["quarantine"]` for audit.
+Remeasure; do not transplant an old result onto a new key. On reload the
+native ledger reconstructs promotion, stop status, calibration and routes
+from the trial sequence rather than trusting the cached winner or frontier.
+The session retains each input claim (including submitted diagnostic reports
+and PTX) separately from its effective verdict. Public state edits are
+checked on save as well as on reload. Treat checkpoint files as
+private experiment artifacts. Replay checks the raw timings and diagnostics
+again without executing submitted code. Inconsistent trials or changed
+implementations are errors, not corrected by trusting a stored pass flag.
+This detects inconsistent records, not fabrication of an entire file.
+A newer, unknown protocol requires a reader that understands it.
+
+New sessions pin the resolved `parity_contract` in the proposal and the
+trial revision. A successful report cannot relax either tolerance. Use
+`error_report` for locator evidence, `bench_report` for a paired report,
+and `schedule_hint` for scheduling advice. Unknown observation fields are
+errors, not silently discarded metadata. Supply one interval representation:
+`measured_ci95_us` or `ci_half_width_us`.
+
+When present, paired reports are replayed by the same validator that
+checks raw benchmark samples, and locator summaries are compared to their
+output witnesses. Partial failure hints still inform refinement. An
+unchecked or contradictory comparison or a PTX audit that did not clear
+the artifact cannot contribute to the winning time, fit or dispatch table.
+These checks establish internal consistency, not who made a measurement.
+
+For an einsum trial, load the generated module and call the function named
+by `trial["config"]["entry_point"]`. A single module can contain a baseline,
+a selected tree and a matrix step. The key covers the entry as well as the
+source; changing only the entry invalidates the key. The eager tree model
+charges the target's eager dispatch cost per step. `cost_basis` lists those
+steps and their predicted work and traffic. This is not a measurement of
+the internal PyTorch kernels.
+
+Only a complete supported matrix launch can be a Triton trial. It requires
+inference mode and rejects inputs that would select PyTorch instead.
+For `ijk,jr,kr->ir`, for example, automatic tuning compares the two complete
+trees. The HBL estimate for hypothetical fusion remains a research hint.
+See [contraction boundaries](discovery.md) and the
+[executable offer tests](../tests/compiler/test_einsum_offers.py).
+Fixed programs still receive parity and PTX diagnostics, but a launch or
+tile suggestion cannot create a child without a solver to regenerate it.
 
 For a bounded family study, include `max_workspace_bytes` in the operator
 specification. The allowance follows the session through discovery,

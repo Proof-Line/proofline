@@ -52,26 +52,44 @@ Region::Region(
         op.name = std::move(instruction.name);
         op.inputs = std::move(instruction.inputs);
         op.effect = instruction.effect;
+        op.uses_rng = instruction.uses_rng || op.effect == Effect::Random;
+        op.host_sync = instruction.host_sync || op.effect == Effect::Host;
+        if (op.effect == Effect::Pure) {
+            if (op.host_sync)
+                op.effect = Effect::Host;
+            else if (op.uses_rng)
+                op.effect = Effect::Random;
+        }
         op.barrier = op.effect != Effect::Pure;
         op.origin = std::move(instruction.origin);
         op.shape = std::move(instruction.shape);
         op.dtype = std::move(instruction.dtype);
+        op.strides = std::move(instruction.strides);
+        op.storage_offset = instruction.storage_offset;
+        if (op.strides && op.shape && op.strides->size() != op.shape->size())
+            throw std::invalid_argument("stride rank differs from shape for " + op.name);
+        if (op.storage_offset && *op.storage_offset < 0)
+            throw std::invalid_argument("negative storage offset for " + op.name);
         op.parents.reserve(op.inputs.size());
         op.input_versions.reserve(op.inputs.size());
-        for (const Id input : op.inputs) {
+        const auto reference = [&](Id input) {
             const std::size_t producer = preceding(input);
             Operation& parent = operations_[producer];
-            ++parent.uses;
-            op.input_versions.push_back(sets[roots[producer]].version);
             if (parent.users.empty() || parent.users.back() != id) {
                 parent.users.push_back(id);
                 op.parents.push_back(input);
             }
+            return producer;
+        };
+        for (const Id input : op.inputs) {
+            const std::size_t producer = reference(input);
+            ++operations_[producer].uses;
+            op.input_versions.push_back(sets[roots[producer]].version);
         }
 
         std::size_t root = position;
         if (instruction.alias)
-            root = roots[preceding(*instruction.alias)];
+            root = roots[reference(*instruction.alias)];
         if (instruction.storage) {
             const auto [it, inserted] = external.try_emplace(*instruction.storage, root);
             if (!inserted && instruction.alias && it->second != root)
@@ -83,8 +101,11 @@ Region::Region(
 
         roots[position] = root;
         AliasSet& state = sets[root];
-        if (op.effect == Effect::Write)
+        op.storage = root == position ? id : operations_[root].id;
+        if (op.effect == Effect::Write) {
             ++state.version;
+            op.write_storages.push_back(op.storage);
+        }
         if (!instruction.writes.empty()) {
             if (op.effect != Effect::Write && op.effect != Effect::State)
                 throw std::invalid_argument("write destinations require a write or state effect");
@@ -95,8 +116,9 @@ Region::Region(
             if (op.effect == Effect::Write)
                 written.insert(root);
             for (const Id target : instruction.writes) {
-                const std::size_t alias = roots[preceding(target)];
+                const std::size_t alias = roots[reference(target)];
                 if (written.insert(alias).second) {
+                    op.write_storages.push_back(operations_[alias].id);
                     ++sets[alias].version;
                     sets[alias].observable = true;
                 }
@@ -104,7 +126,6 @@ Region::Region(
         }
         state.observable |= op.barrier;
         op.version = state.version;
-        op.storage = root == position ? id : operations_[root].id;
         if (!index_.emplace(id, position).second)
             throw std::invalid_argument("duplicate operation id " + std::to_string(id));
         operations_.push_back(std::move(op));
@@ -204,8 +225,11 @@ prepare_region(Capture capture) {
     std::unordered_set<Id> consumed;
     const auto outside = [&](Id id) { return !active.contains(id); };
     for (Instruction& op : instructions) {
-        if (writes.contains(op.id))
+        if (writes.contains(op.id)) {
+            op.uses_rng |= op.effect == Effect::Random;
+            op.host_sync |= op.effect == Effect::Host;
             op.effect = Effect::Write;
+        }
         if (capture.slice)
             std::erase_if(op.inputs, outside);
         if (!capture.outputs)

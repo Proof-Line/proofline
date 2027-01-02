@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -11,7 +10,9 @@ from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias
 
+from proofline._revision import revision as _revision
 from proofline.host.documents import read_json
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline._native.semantic_graph import Program
@@ -34,13 +35,6 @@ def _snapshot(data: Any) -> bytes:
     ).encode()
 
 
-def _revision(kind: str, data: Mapping[str, Any]) -> str:
-    encoded: bytes = json.dumps(
-        data, sort_keys=True, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode()
-    return f"{kind}-v1:" + hashlib.sha256(encoded).hexdigest()
-
-
 def workload_revision(
     semantic_revision: str,
     binding_revision: str,
@@ -56,9 +50,7 @@ def workload_revision(
         {
             "program": semantic_revision,
             "bindings": binding_revision,
-            "B": batch_size,
-            "T": prompt_len,
-            "S": prompt_len if context_len is None else context_len,
+            **WorkloadAxes(batch_size, prompt_len, context_len).symbols(),
             "options": flags,
         },
     )
@@ -480,6 +472,28 @@ class SemanticInput:
             prompt_len=prompt_len,
             context_len=context_len,
             **flags,
+        )
+
+    def site_revision(
+        self,
+        region: int,
+        dtype: str,
+        *,
+        batch_size: int = 1,
+        prompt_len: int = 1,
+        context_len: int | None = None,
+        training: bool = False,
+    ) -> str:
+        """One resolved site and storage format, not a whole graph or a launch plan."""
+        from proofline._utils import strict_int
+
+        if not isinstance(dtype, str) or not dtype.strip():
+            raise ValueError("A site revision requires a resolved dtype")
+        axes = WorkloadAxes(batch_size, prompt_len, context_len)
+        return self.workload_revision(
+            region=strict_int(region, "region", min_val=0),
+            dtype=dtype,
+            **axes.options(training=training),
         )
 
     def bind(

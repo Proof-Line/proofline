@@ -23,6 +23,31 @@ def _compare(reference: Any, candidate: Any, *, strict: bool = True) -> dict[str
     )
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64, torch.complex128])
+@pytest.mark.parametrize("observed", [0.0, 2.0])
+def test_overflowed_allowance_never_grants_a_tensor_pass(dtype, observed):
+    from proofline.experiments.measurement.values import pointwise_errors
+
+    ref = torch.tensor([2.0], dtype=dtype)
+    cand = torch.tensor([observed], dtype=dtype)
+    largest = torch.finfo(torch.float64).max
+    for rtol, atol in [(largest, 0.0), (largest / 2, 0.0), (largest / 2, largest)]:
+        reason, _ = pointwise_errors(ref, cand, rtol, atol)
+        parity = _compare_output_trees(ref, cand, require_dtype_match=True, rtol=rtol, atol=atol)
+        assert parity["passed"] == (reason is None)
+        if reason:
+            assert "tolerance" in parity["reason"]
+            assert not parity["has_nan_or_inf"]
+
+
+def test_scaled_complex_overflow_is_checked_at_the_original_magnitude():
+    ref = torch.tensor([1e308j], dtype=torch.complex128)
+    cand = torch.zeros_like(ref)
+    for rtol in (1.0, 2.0):
+        report = _compare_output_trees(ref, cand, require_dtype_match=True, rtol=rtol, atol=0)
+        assert report["passed"] is (rtol == 1.0)
+
+
 def test_repeated_frozen_subtrees_replay_counts_not_physical_comparisons() -> None:
     reference: list[Any] = [torch.arange(6), 12, "metadata"]
     candidate: list[Any] = [torch.arange(6), 12, "metadata"]

@@ -5,23 +5,25 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
-import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline import __version__
 from proofline._compat import publish_records
 from proofline._native import tuning
+from proofline._revision import json_digest
 from proofline._utils import strict_bool as _strict_bool
 from proofline._utils import strict_int as _strict_int
 from proofline.compiler.forge.policy import TUNING
+from proofline.compiler.tuning.checkpoints import install_plan, open_checkpoint, reissue
+from proofline.compiler.tuning.execution import bind_measurement_domain
 from proofline.compiler.tuning.features import (
     _attach_physical_features,
     _extract_physical_features,
 )
-from proofline.compiler.tuning.mutations import Mutation, prepare_mutation
+from proofline.compiler.tuning.ledger import Snapshot, project_candidate, trial_facts
+from proofline.compiler.tuning.mutations import Mutation, parity_failed, prepare_mutation
 from proofline.compiler.tuning.neighbors import (
     generate_merged_candidates,
     generate_neighbors,
@@ -29,9 +31,6 @@ from proofline.compiler.tuning.neighbors import (
 from proofline.compiler.tuning.observations import (
     Measurement,
     Pending,
-    Snapshot,
-    calibration_report,
-    frontier_report,
     key_fields,
 )
 from proofline.compiler.tuning.portfolio import _portfolio
@@ -106,7 +105,18 @@ class OperatorOptSession:
 
     def __init__(self, state_path: str | Path, state: dict[str, Any]) -> None:
         self.state_path = Path(state_path)
-        self.state = state
+        self.state = open_checkpoint(state)
+        self._retired = self.state is not state
+        self._projected: str | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        saved = self.state["quarantine"] if self._retired else self.state
+        return {"state_path": self.state_path, "state": saved}
+
+    def __setstate__(self, saved: dict[str, Any]) -> None:
+        # A pickle has no more authority than the equivalent JSON checkpoint.
+        self.__init__(saved["state_path"], saved["state"])
+        self._refresh()
 
     @classmethod
     def create(
@@ -121,6 +131,7 @@ class OperatorOptSession:
         batch_size: int = 1,
         prompt_len: int = 1,
         context_len: int | None = None,
+        max_workspace_bytes: int | None = None,
         target_efficiency: float | None = None,
         max_rounds: int | None = None,
         patience: int | None = None,
@@ -140,7 +151,10 @@ class OperatorOptSession:
         patience = options["patience"] if patience is None else patience
         input_bound = options["input_bound"] if input_bound is None else input_bound
         outlier_ratio = options["outlier_ratio"] if outlier_ratio is None else outlier_ratio
-        with tuning_query(spec, gpu, dtype, region, family, batch_size, prompt_len, context_len) as query:
+        with tuning_query(
+            spec, gpu, dtype, region, family, batch_size, prompt_len, context_len,
+            max_workspace_bytes=max_workspace_bytes,
+        ) as query:
             plan: dict[str, Any] = _portfolio(
                 query, target_efficiency=target_efficiency, max_rel_error=max_rel_error,
                 min_sqnr_db=min_sqnr_db, input_bound=input_bound, outlier_ratio=outlier_ratio,
@@ -148,63 +162,23 @@ class OperatorOptSession:
         dev: GPU = query.target.gpu
         subject: SemanticInput | None = query.subject
         state: dict[str, Any] = {
-            "session_id": uuid.uuid4().hex,
             "tuning_policy": dataclasses.asdict(TUNING["default"]),
-            "version": __version__,
             "gpu": dev.name,
             "gpu_spec": str(gpu) if isinstance(gpu, str) else dev.name,
             "gpu_dict": dataclasses.asdict(dev),
             "constraint_ir": query.target.constraints.to_dict(),
             "family_query": _family_query(plan["spec"]),
-            "dtype": plan["dtype"],
-            "spec": plan["spec"],
-            "model_floor_us": plan["model_floor_us"],
-            "baseline_wall_us": plan["baseline_wall_us"],
             "target_efficiency": float(target_efficiency),
             "max_rounds": _strict_int(max_rounds, "max_rounds", min_val=1, max_val=200),
             "patience": _strict_int(patience, "patience", min_val=1, max_val=50),
-            "round": 0,
-            "rounds_without_improvement": 0,
-            "calibration": {
-                "model_type": "uncalibrated",
-                "ratios": [],
-                "scale_factor": 1.0,
-                "factors": {
-                    "a_compute": 1.0,
-                    "a_memory": 1.0,
-                    "a_l2": 1.0,
-                    "a_launch": 1.0,
-                },
-                "loo_mape_pct": None,
-                "loo_mape_4factor_pct": None,
-                "loo_mape_scalar_pct": None,
-            },
-            "accuracy_pareto_summary": plan["accuracy_pareto_summary"],
-            "candidates": {
-                c["candidate_id"]: {**c, "status": "pending"} for c in plan["surviving_candidates"]
-            },
-            "seen_signatures": [c["config_signature"] for c in plan["surviving_candidates"]],
-            "pruned_initial": plan["pruned_candidates"],
-            "trials": [],
-            "best_candidate_id": None,
-            "best_measured_us": None,
-            "best_efficiency": 0.0,
-            "stop_status": "CONTINUE",
             "max_rel_noise": float(max_rel_noise),
             "use_merge": bool(use_merge),
             "eval_shapes": [dict(s) for s in eval_shapes] if eval_shapes else [],
             "heldout_shapes": [dict(s) for s in heldout_shapes] if heldout_shapes else [],
-            "pareto_frontier": {
-                "per_instance": {},
-                "pareto_ids": [],
-                "noisy_ids": [],
-                "merge_pairs": [],
-            },
-            "bench_harness_code": plan["bench_harness_code"],
-            **({"unplaced_backends": plan["unplaced_backends"]} if plan.get("unplaced_backends") else {}),
         }
         if subject is not None:
             state.update(identity(plan), semantic_ir=subject.document, semantic_options=subject.options)
+        install_plan(state, plan)
         sess: OperatorOptSession = cls(state_path, state)
         sess.save()
         return sess
@@ -229,10 +203,29 @@ class OperatorOptSession:
             # old defaults for planning without changing that worker's identity.
             data.setdefault("trial_spec", data["spec"])
             data["spec"] = resolved
-        if "semantic_ir" in data or "semantic_revision" in data:
-            with _trial_environment(data) as query:
-                validate_replay(data, query.target)
-        return cls(p, data)
+        session = cls(p, data)
+        session._refresh()
+        return session
+
+    def _refresh(self) -> None:
+        """Rebuild decisions on load or after a caller edits the public state."""
+        if self._projected is not None and self._projected == json_digest(self.state):
+            return
+        with _trial_environment(self._checkpoint()) as query:
+            validate_replay(self.state, query.target)
+            saved = self.state["quarantine"] if self._retired else self.state
+            opened = open_checkpoint(saved)
+            self._retired = opened is not saved
+            if self._retired:
+                self.state = opened
+            else:
+                # Stage the projection: a bad late receipt must not partially
+                # rewrite earlier trials or the public measurement domain.
+                state = dict(self.state)
+                state["trials"] = [dict(t) for t in self.state["trials"]]
+                Snapshot(state, query).restore()
+                self.state = state
+        self._projected = json_digest(self.state)
 
     def _commit(self, state: dict[str, Any]) -> None:
         self.state_path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,17 +238,28 @@ class OperatorOptSession:
             os.replace(tmp, self.state_path)
         finally:
             tmp.unlink(missing_ok=True)
-        self.state.update(state)
+        self.state = state
+        self._retired = False
+
+    def _require_active(self) -> None:
+        if self._retired:
+            raise ValueError("Historical observations quarantined; request a new batch first")
+
+    def worker_source(self) -> str:
+        """Return the current harness, never code retired with an old ledger."""
+        self._refresh()
+        self._require_active()
+        return self.state["bench_harness_code"]
 
     def save(self) -> None:
+        self._refresh()
+        self._require_active()
         self._commit(self.state)
 
     def _checkpoint(self) -> dict[str, Any]:
         # Pin the search ladders and calibration solver for a legacy session
         # on its first new proposal. Leave older snapshots readable as-is.
         state: dict[str, Any] = dict(self.state)
-        if "session_id" not in state:
-            state["session_id"] = uuid.uuid4().hex
         if "tuning_policy" not in state:
             state["tuning_policy"] = dataclasses.asdict(TUNING["default"])
         if "family_query" not in state:
@@ -286,7 +290,11 @@ class OperatorOptSession:
             batch_size = effective_settings("autoopt")["batch_size"]
         size: int = _strict_int(batch_size, "batch_size", min_val=1, max_val=16)
         _strict_bool(explore_neighbors, "explore_neighbors")
+        self._refresh()
         state: dict[str, Any] = self._checkpoint()
+        if self._retired:
+            with _trial_environment(state) as query:
+                reissue(state, query)
         added: list[dict[str, Any]] = []
         merged_ids: list[str] = []
         pending: Pending = Pending(state)
@@ -325,7 +333,7 @@ class OperatorOptSession:
                         added.extend(nbrs)
         if added:
             batch = pending.rank(size, preview)
-        if added or state.keys() != self.state.keys():
+        if self._retired or added or state.keys() != self.state.keys():
             self._commit(state)
         revision: str = state["constraint_ir"]["revision"]
         picked: list[dict[str, Any]] = [
@@ -335,11 +343,14 @@ class OperatorOptSession:
                 **identity(state),
                 "constraint_revision": revision,
                 "trial_key": key_fields(trial.key),
+                "worker_entry": "benchmark_trial" if trial.key.candidate_id in pending.programs else None,
+                "parity_contract": state.get("parity_contract"),
             }
             for trial in batch.trials
         ]
         return {
             "kind": "operator_autoopt_proposal",
+            **self._selection_scope(),
             **identity(state),
             "constraint_revision": revision,
             "round": state["round"],
@@ -357,7 +368,7 @@ class OperatorOptSession:
         candidate_id: str,
         measured_us: float,
         *,
-        parity_passed: bool = True,
+        parity_passed: bool | None = None,
         max_abs_diff: float | None = None,
         ptx_source: str | None = None,
         ptxas_log: str | None = None,
@@ -370,6 +381,9 @@ class OperatorOptSession:
         heldout_us: Mapping[str, float] | None = None,
         ref_median_us: float | None = None,
     ) -> dict[str, Any]:
+        """Record a manual result only for a proposal without an issued worker entry."""
+        self._refresh()
+        self._require_active()
         cid: str = str(candidate_id).strip()
         if cid not in self.state["candidates"]:
             raise ValueError(f"Unknown candidate_id {cid!r}; known: {sorted(self.state['candidates'])}")
@@ -395,8 +409,9 @@ class OperatorOptSession:
         trial: dict[str, Any] = self.state["trials"][receipt["round"] - 1]
         return {
             "kind": "operator_autoopt_trial_result",
+            **self._selection_scope(),
             **identity(self.state),
-            "trial": trial,
+            "trial": {k: v for k, v in trial.items() if k != "claim"},
             "promoted": receipt["promoted"],
             "noisy_skip": receipt["noisy_skip"],
             "best_candidate_id": self.state["best_candidate_id"],
@@ -422,9 +437,11 @@ class OperatorOptSession:
             or not observations
         ):
             raise ValueError("observations must be a nonempty array")
+        self._refresh()
+        self._require_active()
         state: dict[str, Any] = self._checkpoint()
         with _trial_environment(state) as query:
-            snapshot: Snapshot = Snapshot(state)
+            snapshot: Snapshot = Snapshot(state, query)
             if legacy_id is not None:
                 observations = [
                     {
@@ -432,19 +449,9 @@ class OperatorOptSession:
                         "trial_key": key_fields(snapshot.keys[legacy_id]),
                     }
                 ]
-            heldout_names: frozenset[str] = frozenset(
-                str(s["name"]).strip()
-                for s in (state.get("heldout_shapes") or [])
-                if isinstance(s, Mapping) and isinstance(s.get("name"), str) and s["name"].strip()
-            )
-            for observation in observations:
-                if isinstance(observation, Mapping):
-                    for key, value in query.identity.items():
-                        if key in observation and observation[key] != value:
-                            raise ValueError(f"Observation {key} conflicts with the pinned operator")
-            rows: list[Measurement] = [
-                Measurement.read(row, heldout_names=heldout_names) for row in observations
-            ]
+            rows = [snapshot.read(row) for row in observations]
+            for row in rows:
+                bind_measurement_domain(state, row.execution)
             return self._commit_batch(state, snapshot, rows, query)
 
     def _commit_batch(
@@ -458,22 +465,10 @@ class OperatorOptSession:
             cid: str = row.key.candidate_id
             passed: bool = row.parity_passed
             blocked: bool
-            evidence_id: str = row.identity()
-            ci_hw: float = row.ci_half_width_us
             if cid in snapshot.recorded:
-                prior: Mapping[str, Any] = snapshot.recorded[cid]
-                blocked = bool(prior.get("ptx_blocked"))
+                prior = snapshot.recorded[cid]
+                blocked = prior["ptx_blocked"]
                 passed = prior["parity_passed"]
-                # Preserve exact retry idempotency for sessions persisted before
-                # measured_ci95_us and ref_median_us were digested into evidence_id.
-                if (
-                    "ref_median_us" not in prior
-                    and (not row.ci_from_interval or "ci_half_width_us" not in prior)
-                    and prior.get("evidence_id") == row.legacy_identity()
-                ):
-                    evidence_id = row.legacy_identity()
-                    if row.ci_from_interval:
-                        ci_hw = 0.0
             elif cid in snapshot.keys:
                 if cid not in mutations:
                     evidence: dict[str, Any] = dict(row.evidence)
@@ -493,21 +488,10 @@ class OperatorOptSession:
                         **evidence,
                     )
                 blocked = mutations[cid].decision.blocked_by_ptx
-                passed = passed and not mutations[cid].parity_failed
+                passed = passed and not parity_failed(mutations[cid].decision)
             else:
                 blocked = False  # The session validates candidate and revision together.
-            batch.append(
-                tuning.Observation(
-                    row.key,
-                    row.measured_us,
-                    passed,
-                    blocked,
-                    evidence_id,
-                    sorted(row.instance_us.items()),
-                    ci_hw,
-                    float(row.max_abs_diff or 0.0),
-                )
-            )
+            batch.append(row.native(passed, blocked))
 
         decisions: list[tuning.Receipt] = snapshot.session.observe(batch)
         accepted: int = sum(not d.replayed for d in decisions)
@@ -524,22 +508,12 @@ class OperatorOptSession:
                         decision,
                         mutations[sample.key.candidate_id].report,
                     )
-            progress: tuning.Progress = snapshot.session.progress
-            state.update(
-                round=progress.round,
-                rounds_without_improvement=progress.stagnant,
-                best_candidate_id=progress.winner,
-                best_measured_us=progress.best_us,
-                best_efficiency=progress.efficiency,
-                stop_status=progress.stop.name,
-                calibration=calibration_report(snapshot.session.calibration()),
-                pareto_frontier=frontier_report(
-                    snapshot.session.frontier(), snapshot.session.merge_pairs()
-                ),
-            )
+            snapshot.project()
             self._commit(state)
+            self._projected = json_digest(state)
         return {
             "kind": "operator_autoopt_batch_result",
+            **self._selection_scope(),
             **identity(state),
             "session_id": snapshot.session_id,
             "accepted": accepted,
@@ -567,49 +541,18 @@ class OperatorOptSession:
         mut: dict[str, Any],
     ) -> None:
         cid: str = row.key.candidate_id
-        cand: dict[str, Any] = state["candidates"][cid].copy()
-        cand.update(
-            status="measured",
-            measured_us=row.measured_us,
-            parity_passed=item.parity_passed,
-            noisy_skip=bool(decision.noisy_skip),
-        )
-        if row.instance_us:
-            cand["instance_us"] = dict(row.instance_us)
-        if row.heldout_us:
-            cand["heldout_us"] = dict(row.heldout_us)
-        if row.ref_median_us is not None:
-            cand["ref_median_us"] = row.ref_median_us
-        state["candidates"][cid] = cand
-        cand_feats: tuple[float, float, float, float] | None = _extract_physical_features(cand)
         is_noisy: bool = bool(decision.noisy_skip)
-        trial_entry: dict[str, Any] = {
-            **identity(state),
+        trial_entry = {
+            **trial_facts(state, row, item),
             "round": decision.round,
-            "candidate_id": cid,
-            "trial_key": key_fields(row.key),
-            "evidence_id": item.evidence_id,
-            "predicted_wall_us": float(cand["predicted_wall_us"]),
-            "measured_us": row.measured_us,
-            "parity_passed": item.parity_passed,
-            "ptx_blocked": item.ptx_blocked,
             "noisy_skip": is_noisy,
-            "max_abs_diff": row.max_abs_diff,
             "promoted": decision.promoted,
             "mutation_verdict": "NOISY_SKIP" if is_noisy else mut["verdict"],
             "applied_changes": [] if is_noisy else mut["applied_changes"],
         }
-        if row.instance_us:
-            trial_entry["instance_us"] = dict(row.instance_us)
-        if row.heldout_us:
-            trial_entry["heldout_us"] = dict(row.heldout_us)
-        if row.ci_half_width_us > 0.0:
-            trial_entry["ci_half_width_us"] = row.ci_half_width_us
-        if row.ref_median_us is not None:
-            trial_entry["ref_median_us"] = row.ref_median_us
-        if cand_feats is not None:
-            _attach_physical_features(trial_entry, *cand_feats)
         state["trials"].append(trial_entry)
+        cand = project_candidate(state["candidates"][cid], trial_entry)
+        state["candidates"][cid] = cand
 
         # Spawn concrete next-round mutated candidate if novel, non-noisy, and not stopping
         spawned_id: str | None = None
@@ -654,13 +597,22 @@ class OperatorOptSession:
                 m_feats: tuple[float, float, float, float] | None = _extract_physical_features(mut)
                 if m_feats is not None:
                     _attach_physical_features(spawned_cand, *m_feats)
-                elif cand_feats is not None:
+                elif (cand_feats := _extract_physical_features(cand)) is not None:
                     _attach_physical_features(spawned_cand, *cand_feats)
                 state["candidates"][spawned_id] = spawned_cand
 
         trial_entry["spawned_candidate_id"] = spawned_id
 
+    def _selection_scope(self) -> dict[str, Any]:
+        # An exported tuning choice is not permission to replace a user program.
+        return {
+            "measurement_domain": self.state.get("measurement_domain"),
+            "worker_revision": self.state.get("worker_revision"),
+            "deployment_authorized": False,
+        }
+
     def status(self) -> dict[str, Any]:
+        self._refresh()
         best_id: str | None = self.state.get("best_candidate_id")
         best_cand: dict[str, Any] | None = self.state["candidates"].get(best_id) if best_id else None
         external: list[str] = [
@@ -683,8 +635,15 @@ class OperatorOptSession:
             if (best_ref_us and best_ref_us > 0 and best_us and float(best_us) > 0)
             else None
         )
+        baseline_source = None
+        if meas_speedup is not None:
+            baseline_source = "measured_ref"
+        elif pred_speedup is not None:
+            mode = str(self.state["spec"].get("mode")).strip().lower()
+            baseline_source = "modeled_input_dag" if mode == "egraph" else "modeled_eager"
         return {
             "kind": "operator_autoopt_status",
+            **self._selection_scope(),
             **identity(self.state),
             "state_path": str(self.state_path),
             "gpu": self.state["gpu"],
@@ -693,18 +652,14 @@ class OperatorOptSession:
             "round": int(self.state["round"]),
             "max_rounds": int(self.state["max_rounds"]),
             "stop_status": str(self.state["stop_status"]),
-            "model_floor_us": float(self.state["model_floor_us"]),
+            "model_floor_us": self.state["model_floor_us"],
             "baseline_wall_us": base_us,
             "best_candidate_id": best_id,
             "best_measured_us": best_us,
             "best_measured_ref_us": best_ref_us,
             "best_speedup_vs_measured_ref_x": meas_speedup,
             "best_speedup_vs_predicted_baseline_x": pred_speedup,
-            "best_speedup_baseline_source": (
-                "measured_ref"
-                if meas_speedup is not None
-                else ("modeled_eager" if pred_speedup is not None else None)
-            ),
+            "best_speedup_baseline_source": baseline_source,
             "best_speedup_vs_baseline_x": (
                 meas_speedup if meas_speedup is not None else pred_speedup
             ),
@@ -722,6 +677,7 @@ class OperatorOptSession:
                 1 for c in self.state["candidates"].values() if c.get("status") == "pending"
             ),
             "n_trials": len(self.state["trials"]),
+            "quarantined_trials": len(self.state.get("quarantine", {}).get("trials", [])),
             "accuracy_pareto_summary": self.state.get("accuracy_pareto_summary"),
             "winning_config": best_cand.get("config") if best_cand else None,
             "winning_code_available": bool(best_cand and best_cand.get("code")),
@@ -733,6 +689,7 @@ class OperatorOptSession:
         self, *, min_specialization_gain: float = 0.02
     ) -> dict[str, Any]:
         """Export per-instance Pareto routes, specializing only when gain clears noise & margin."""
+        self._refresh()
         frontier: Mapping[str, Any] = self.state.get("pareto_frontier") or {}
         per_inst: Mapping[str, Any] = frontier.get("per_instance") or {}
         cands: Mapping[str, Any] = self.state.get("candidates") or {}
@@ -801,6 +758,7 @@ class OperatorOptSession:
         )
         return {
             "kind": "operator_autoopt_dispatch_table",
+            **self._selection_scope(),
             **identity(self.state),
             "gpu": self.state["gpu"],
             "dtype": self.state["dtype"],
@@ -811,9 +769,10 @@ class OperatorOptSession:
         }
 
     def export_winner(self, out_path: str | Path) -> dict[str, Any]:
+        self._refresh()
         best_id: str | None = self.state.get("best_candidate_id")
         if not best_id:
-            raise ValueError("No parity-verified winning candidate has been promoted yet")
+            raise ValueError("No winning candidate has been promoted in this tuning domain")
         best_cand: dict[str, Any] = self.state["candidates"][best_id]
         code: str | None = best_cand.get("code")
         if not code:
@@ -823,8 +782,10 @@ class OperatorOptSession:
         p.write_text(str(code), encoding="utf-8")
         return {
             "exported": True,
+            **self._selection_scope(),
             **identity(self.state),
             "candidate_id": best_id,
+            "entry_point": (best_cand.get("config") or {}).get("entry_point"),
             "path": str(p),
             "measured_us": best_cand.get("measured_us"),
         }

@@ -187,6 +187,7 @@ def description() -> dict[str, Any]:
         },
         "verify_z3": _b(default=api["verify_z3"]),
         "emit_code": _b(),
+        "search_frontier": _b(default=False),
         "expression": _ns(),
         "tensors": _OBJ,
         "kind": _s(enum=list(SEMIRING_KINDS)),
@@ -245,7 +246,10 @@ def description() -> dict[str, Any]:
                 _branch(
                     "einsum",
                     properties,
-                    ["equation", "dim_sizes", "gpu", "dtype", "atomic_dims", "verify_z3", "emit_code"],
+                    [
+                        "equation", "dim_sizes", "gpu", "dtype", "atomic_dims",
+                        "verify_z3", "emit_code", "search_frontier",
+                    ],
                     req=["equation", "dim_sizes"],
                 ),
                 _branch(
@@ -368,26 +372,19 @@ def _atomic_dims(args: dict[str, Any]) -> list[str] | None:
 
 
 def _einsum(args: dict[str, Any], device: BoundTarget) -> dict[str, Any]:
-    from proofline.discovery.alg_discover import (
-        solve_einsum_and_hbl_io,
-        synthesize_einsum_kernel,
-    )
+    from proofline.discovery.contractions import solve_einsum_and_hbl_io
 
     policy: dict[str, Any] = effective_settings("discover")
     if "dim_sizes" not in args or not isinstance(args["dim_sizes"], dict):
         raise ValueError("proofline_discover(einsum) requires object 'dim_sizes'")
-    atoms_raw: list[str] | None = _atomic_dims(args)
-    fn_ein = (
-        synthesize_einsum_kernel
-        if _req_strict_bool(args, "emit_code", False)
-        else solve_einsum_and_hbl_io
-    )
-    return fn_ein(
+    return solve_einsum_and_hbl_io(
         _req_nonempty_str(args, "equation"),
         args["dim_sizes"],
         device,
         dtype=_req_nonempty_str(args, "dtype", policy["dtype"]),
-        atomic_dims=atoms_raw,
+        atomic_dims=_atomic_dims(args),
+        emit_code=_req_strict_bool(args, "emit_code", False),
+        search_frontier=_req_strict_bool(args, "search_frontier", False),
         verify_z3=_opt_strict_bool(args, "verify_z3"),
     )
 
@@ -492,6 +489,7 @@ def invoke(args: dict[str, Any]) -> dict[str, Any]:
             "split_axis",
             "emit_backward_remat",
             "emit_code",
+            "search_frontier",
         ):
             if key in options:
                 options[key] = _req_strict_bool(args, key, False)

@@ -75,6 +75,7 @@ _INTEGRAL: dict[str, set[str]] = {
         "max_nodes",
         "max_expression_nodes",
         "max_joint_trials",
+        "max_schedule_trials",
         "max_joint_visits",
         "joint_timeout_ms",
         "max_iterations",
@@ -121,6 +122,7 @@ def _policy(name: str, row: Mapping[str, Any]) -> Mapping[str, Any]:
             "exact_operand_limit",
             "max_iterations",
             "max_joint_trials",
+            "max_schedule_trials",
         )
         value: int = strict_int(row[key], key, min_val=0 if allow_zero else 1)
         if key.startswith("tile_") and value & (value - 1):
@@ -245,7 +247,7 @@ _COST_INPUTS: dict[str, tuple[str, ...]] = {
     "scale": (),
     "scale_rows": (),
     "softmax": (),
-    "bias_add": ("fused", "lhs_item", "rhs_item"),
+    "bias_add": ("fused", "lhs_item", "rhs_item", "bias_elements"),
     "rmsnorm": ("affine",),
     "layernorm": ("affine",),
     "kronecker_dense": ("p", "q", "r", "s"),

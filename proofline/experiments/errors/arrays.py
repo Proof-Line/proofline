@@ -6,6 +6,7 @@ from typing import Any
 
 import torch
 
+from proofline.experiments.measurement.operands import copy_backing, external_buffer
 from proofline.experiments.measurement.storage import _storage_identity_key
 
 _CAST_FAILED = object()
@@ -120,13 +121,7 @@ def _clone_ndarray_preserve_storage(
                     if st_nbytes == 0:
                         c_u8_t = torch.empty((0,), dtype=torch.uint8)
                     else:
-                        c_u8_t = (
-                            torch.empty(0, dtype=torch.uint8, device=tb.device)
-                            .set_(st, 0, (st_nbytes,), (1,))
-                            .detach()
-                            .cpu()
-                            .clone()
-                        )
+                        c_u8_t = copy_backing(tb, torch.device("cpu"), tb.dtype)
                     storage_memo[skey_t] = c_u8_t
                     if tb.device.type == "cpu" and st_nbytes > 0 and st_ptr != 0:
                         storage_memo.setdefault(("cpu_span", st_ptr, st_nbytes), c_u8_t)
@@ -201,7 +196,10 @@ def _clone_ndarray_preserve_storage(
             if nbytes_r == 0:
                 buf_u8 = np_mod.empty((0,), dtype=np_mod.uint8)
             else:
-                c_u8_r = torch.empty((nbytes_r,), dtype=torch.uint8)
+                # A later torch.from_numpy sibling must reuse this exact span,
+                # including its non-resizable storage and byte alignment.
+                backing, offset = external_buffer(nbytes_r, r_lo)
+                c_u8_r = torch.frombuffer(backing, dtype=torch.uint8, count=nbytes_r, offset=offset)
                 buf_u8 = c_u8_r.numpy()
                 if (root.flags.c_contiguous or root.flags.f_contiguous) and int(root.nbytes) == nbytes_r:
                     src_u8 = root.reshape(-1).view(np_mod.uint8) if root.flags.c_contiguous else root.T.reshape(-1).view(np_mod.uint8)

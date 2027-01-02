@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+
+from proofline.host.workload import WorkloadAxes
+from proofline.optimization.problem import ObservationContract
 
 if TYPE_CHECKING:
     from proofline.compiler.fx_triton_codegen import LiveModule
@@ -393,13 +397,8 @@ def prepare_execution(
     context_len: int | None = None,
 ) -> Execution:
     """Materialize an executable tape with explicit state and observable exits."""
-    data: Record = subject.graph.evaluate(
-        {
-            "B": batch_size,
-            "T": prompt_len,
-            "S": prompt_len if context_len is None else context_len,
-        }
-    )
+    axes = WorkloadAxes(batch_size, prompt_len, context_len)
+    data: Record = subject.graph.evaluate(axes.symbols())
     tape: Execution = Execution()
     storage: dict[int, _Value] = {}
     producers: dict[int, _Value] = {}
@@ -501,7 +500,7 @@ def _program(tape: Execution) -> KernelProgram:
 
 
 def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
-    from proofline.compiler.lowering.parity import _verify_group_sequence
+    from proofline.compiler.lowering.parity import verify_synthetic_groups
 
     try:
         import torch
@@ -518,8 +517,7 @@ def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
     rng: Any = torch.Generator(device="cpu").manual_seed(0)
     args: list[Any] = []
     state: Record = {}
-    env: dict[_Value, Any] = {}
-    with torch.no_grad():
+    with torch.inference_mode(False), torch.no_grad(), torch.autocast("cpu", enabled=False):
         for node in tape.nodes:
             if node.op not in ("placeholder", "get_attr"):
                 continue
@@ -531,21 +529,19 @@ def _verify(tape: Execution, groups: Sequence[Record]) -> Record:
                 "i64",
                 "i32",
             ):
-                tensor: Any = torch.zeros(node.shape, dtype=torch.long)
+                tensor: Any = torch.zeros(node.shape, dtype=torch.long, device="cpu")
             elif node.dtype.removeprefix("torch.") == "bool":
-                tensor = torch.ones(node.shape, dtype=torch.bool)
+                tensor = torch.ones(node.shape, dtype=torch.bool, device="cpu")
             else:
                 tensor = torch.randn(
-                    node.shape, generator=rng, dtype=torch.float32
+                    node.shape, generator=rng, dtype=torch.float32, device="cpu"
                 ).mul_(0.1)
-            env[node] = tensor
             if node.op == "placeholder":
                 args.append(tensor)
             else:
                 state[node.target] = tensor
-        reference: Any = tape.run(state, *args)
-        result: Record = _verify_group_sequence(tape.nodes, groups, env, reference)
-    result.update(basis="synthetic_fp32_inputs_and_state", seed=0)
+        result = verify_synthetic_groups(tape, groups, state, tuple(args))
+    result["seed"] = 0
     return result
 
 
@@ -639,36 +635,52 @@ def _reference(tape: Execution, target: ConstraintIR, dtype: str) -> str:
     )
 
 
-def _dispatch(tape: Execution) -> str:
-    # Generated launchers specialize on linked shapes. Keep imports lazy so
-    # a package also runs on CPU hosts and preserves autograd via PyTorch.
-    signature: tuple[tuple[Shape, str], ...] = tuple(
+def _dispatch(
+    tape: Execution,
+    target: ConstraintIR,
+    kernels: tuple[str, ...],
+    contract: ObservationContract,
+) -> str:
+    """Bundle the checked selector without importing Torch during compilation."""
+    from pathlib import Path
+
+    from proofline.compiler.lowering.launcher import guard_source
+    from proofline.compiler.portable import inline_imports
+
+    root = Path(__file__).parent
+    measurement = root.parent / "experiments/measurement"
+    selector = inline_imports(
+        root / "lowering/checked.py",
+        {
+            "proofline.experiments.measurement.operands": measurement / "operands.py",
+            "proofline.experiments.measurement.values": measurement / "values.py",
+        },
+    )
+    signature = tuple(
         (node.shape, node.dtype)
         for node in tape.nodes
         if node.op in ("placeholder", "get_attr")
     )
     return f"""
 
+{guard_source()}
+{selector}
+
 _reference = run_fused_module
-_signature = {signature!r}
+
+
+def run_with_decision(model, *args):
+    expected = _reference(model, *args)
+    return select_result(
+        expected, model, args, package=__package__, guard=_pl_launchable,
+        signature={signature!r}, vendor={target.architecture_facts()["vendor"]!r},
+        names={tuple(tape.state)!r}, kernels={kernels!r},
+        atol={contract.atol!r}, rtol={contract.rtol!r},
+    )
 
 
 def run_fused_module(model, *args):
-    tensors = args + tuple(_get_attr(model, name) for name in {tuple(tape.state)!r})
-    if tensors and len(tensors) == len(_signature) and all(
-        x.is_cuda and x.device == tensors[0].device
-        and tuple(x.shape) == shape and str(x.dtype) == dtype
-        and not (torch.is_grad_enabled() and x.requires_grad)
-        for x, (shape, dtype) in zip(tensors, _signature)
-    ):
-        try:
-            from ._triton import run_fused_module as accelerated
-        except ModuleNotFoundError as issue:
-            if issue.name != "triton":
-                raise
-        else:
-            return accelerated(model, *args)
-    return _reference(model, *args)
+    return run_with_decision(model, *args)[0]
 """
 
 
@@ -722,6 +734,7 @@ def lower_semantic_to_triton(
     fuse_fp8_epilogue: bool = False,
     verify_cpu: bool = True,
     package_semantics: str | None = None,
+    package_contract: ObservationContract = ObservationContract(),
     batch_size: int = 1,
     prompt_len: int = 1,
     context_len: int | None = None,
@@ -735,11 +748,18 @@ def lower_semantic_to_triton(
     )
     from proofline.host.ir import physical
 
-    with physical(target, num_gpus=1) as device:
+    with physical(target, num_gpus=1) as device, ExitStack() as runtime:
         cap: ConstraintIR = device.constraints
         entry: KernelInvocation
         tape: Execution | None = None
         if isinstance(subject, LiveModule):
+            import torch
+
+            from proofline.experiments.measurement.runtime import preserve_rng
+
+            # Keep the detached path torch-free, including code-only exports.
+            runtime.enter_context(torch.inference_mode(False))
+            runtime.enter_context(preserve_rng())
             entry = bind_live(subject, cap, dtype)
         else:
             axes: Record = {
@@ -771,18 +791,34 @@ def lower_semantic_to_triton(
             verify=entry.verify,
         )
         result.update(entry.identity)
-        if tape is None:
+        kernel_ids = tuple(
+            k["kernel_id"] for k in result["kernels"] if k["pattern"] != "unfused_fallback"
+        )
+        if isinstance(subject, LiveModule):
+            if subject.check_entry is not None:
+                from proofline.compiler.lowering.execution import check_generated_entry
+
+                result.update(check_generated_entry(
+                    entry, subject.check_entry,
+                    source=result["combined_code"],
+                    constraint_revision=cap.revision(),
+                    kernel_ids=kernel_ids,
+                ))
             return result
+        assert tape is not None
         if package_semantics is not None:
-            # Fused epilogues can change rounding relative to eager execution.
-            # Keep candidate kernels available for inspection in exact packages.
-            accelerated: bool = package_semantics == "numerical" and bool(
-                result["summary"]["n_triton_kernels"]
-            )
-            result["runtime"] = "guarded_triton" if accelerated else "torch"
-            result["entry_code"] = _reference(tape, cap, entry.dtype) + (
-                _dispatch(tape) if accelerated else ""
-            )
+            result["entry_code"] = _reference(tape, cap, entry.dtype)
+            result["runtime"] = "torch"
+            if package_semantics == "numerical" and kernel_ids:
+                result["runtime"] = "guarded_triton"
+                result["replacement"] = {
+                    "mode": "check_each_call",
+                    "reference": "linked_torch",
+                    "decision_entry": "run_with_decision",
+                    "atol": package_contract.atol,
+                    "rtol": package_contract.rtol,
+                }
+                result["entry_code"] += _dispatch(tape, cap, kernel_ids, package_contract)
         parity: Record = result["cpu_semantic_parity"]
         result["provenance"] = "SEMANTIC_IR+TRITON_CODEGEN"
         if not parity.get("skipped"):

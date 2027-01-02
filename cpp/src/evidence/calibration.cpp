@@ -1,5 +1,6 @@
 #include <proofline/calibration.hpp>
 #include <proofline/decimal.hpp>
+#include <proofline/foundation/compensated_sum.hpp>
 
 #include <algorithm>
 #include <array>
@@ -33,23 +34,7 @@ coefficient(double value) {
 
 // Neumaier summation keeps cancellation in a nearly flat regression from
 // changing a slope's sign, including when a single observed latency dominates.
-struct Sum {
-    double main{};
-    double residue{};
-
-    void
-    add(double value) {
-        const double next = main + value;
-        residue +=
-            std::abs(main) >= std::abs(value) ? (main - next) + value : (value - next) + main;
-        main = next;
-    }
-
-    [[nodiscard]] double
-    value() const {
-        return main + residue;
-    }
-};
+using Sum = foundation::CompensatedSum;
 
 struct Error {
     Sum sum;

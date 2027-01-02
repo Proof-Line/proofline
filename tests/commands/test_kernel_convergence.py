@@ -234,6 +234,27 @@ def test_replay_and_live_model_share_program_partition(
     assert linked["kernels"][0]["launches"] == live["kernels"][0]["launches"]
 
 
+def test_synthetic_lowering_rejects_equal_elements_in_the_wrong_shape(
+    product: SemanticInput, target: ConstraintIR, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import torch
+
+    from proofline.compiler.lowering import simulation
+
+    simulate = simulation.simulate
+
+    def flattened(*args: Any) -> torch.Tensor:
+        return simulate(*args).flatten()
+
+    monkeypatch.setattr(simulation, "simulate", flattened)
+    result = forge_ir(product, target, "fx_codegen", dtype="fp32")
+    parity = result["cpu_semantic_parity"]
+    assert parity["basis"] == "synthetic_fp32_inputs_and_state" and parity["seed"] == 0
+    assert not parity["verified"] and not parity["executed_generated_code"]
+    assert parity["first_failure"]["check"] == "shape"
+    assert result["provenance"] == "SEMANTIC_IR+TRITON_CODEGEN+CPU_PARITY_FAILED"
+
+
 def test_low_precision_rmsnorm_uses_opmath_epsilon(target: ConstraintIR) -> None:
     import torch
 

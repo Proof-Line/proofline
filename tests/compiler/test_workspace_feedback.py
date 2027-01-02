@@ -9,16 +9,17 @@ import pytest
 
 from proofline import (
     ConstraintIR,
+    Engine,
     OperatorOptSession,
+    SemanticInput,
     compile_constraints,
     mutate_kernel_from_evidence,
     use_config,
 )
 
 Record = dict[str, Any]
-_SLOW: Path = (
-    Path(__file__).resolve().parents[2] / "examples/physical_rows/low-bandwidth.toml"
-)
+_EXAMPLES = Path(__file__).resolve().parents[2] / "examples"
+_SLOW = _EXAMPLES / "physical_rows/low-bandwidth.toml"
 _GEMM: Record = {"family": "gemm", "m": 64, "n": 128, "k": 65536}
 _ATTENTION: Record = {
     "family": "attention",
@@ -94,6 +95,36 @@ def test_session_budget_applies_before_ranking_and_after_feedback(
         assert row["workspace_bytes"] <= limit
         if axis == "split_kv":
             assert "persistent" not in row["config"]
+
+
+def test_linked_workspace_limit_survives_projection_and_reload(tmp_path: Path) -> None:
+    from proofline.source import compile_files
+
+    subject = SemanticInput(
+        compile_files(_EXAMPLES / "physical/model.py"),
+        entry="Projection",
+        inputs=["x=64,65536:bf16", "weight=65536,128:bf16"],
+    )
+    engine = Engine("h100", dtype="bf16")
+    plan = engine.autoopt(subject, region=0, max_workspace_bytes=0)
+    assert plan["spec"]["max_workspace_bytes"] == 0
+    path = tmp_path / "linked.json"
+    engine.operator_session(subject, path, region=0, max_workspace_bytes=0)
+    session = OperatorOptSession.load(path)
+    assert session.state["spec"] == plan["spec"]
+    assert session.state["workload_revision"] == plan["workload_revision"]
+    offers = [c for c in session.next_batch(12) if c["backend"] != "pytorch_eager"]
+    assert offers and all(c["workspace_bytes"] == 0 for c in offers)
+
+
+def test_external_budget_can_only_tighten_operator_controls() -> None:
+    engine = Engine("h100", "bf16")
+    spec = {**_GEMM, "max_workspace_bytes": 0}
+    plan = engine.autoopt(spec, max_workspace_bytes=1024)
+    assert plan["spec"]["max_workspace_bytes"] == 0
+    assert spec["max_workspace_bytes"] == 0
+    with pytest.raises(ValueError, match="max_workspace_bytes"):
+        engine.autoopt(spec, max_workspace_bytes=False)
 
 
 def test_over_budget_mutation_cannot_enter_ranking(tmp_path: Path) -> None:

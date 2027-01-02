@@ -32,13 +32,19 @@ struct Instruction {
     // Additional destinations for a multi-buffer mutation. No tuple
     // result should be treated as an alias of its first element.
     std::vector<Id> writes;
+    // In elements. Missing layout is not equivalent to dense or zero-offset.
+    std::optional<std::vector<std::int64_t>> strides;
+    std::optional<std::int64_t> storage_offset;
+    // These effects can coincide with a write or another primary effect.
+    bool uses_rng{};
+    bool host_sync{};
 };
 
 struct Operation {
     Id id;
     std::string name;
     std::vector<Id> inputs;  // Operand occurrences, including repeats.
-    std::vector<Id> parents; // Distinct direct predecessors in first-use order.
+    std::vector<Id> parents; // Distinct operands and any additional alias/write targets.
     std::vector<Id> users;
     std::size_t uses{};
     bool observable{};
@@ -52,6 +58,13 @@ struct Operation {
     // Version at read time can differ from the defining op after a write
     // through an alias. Values and versions are aligned with input occurrences.
     std::vector<std::size_t> input_versions;
+    // Storage roots advanced by this operation, once per alias set. A state
+    // update may have several destinations and return a fresh value.
+    std::vector<Id> write_storages;
+    std::optional<std::vector<std::int64_t>> strides;
+    std::optional<std::int64_t> storage_offset;
+    bool uses_rng{};
+    bool host_sync{};
 };
 
 // An immutable, host-independent snapshot. Operation order is the supplied

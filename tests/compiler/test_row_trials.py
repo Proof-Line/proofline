@@ -79,6 +79,7 @@ def test_row_override_reprices_its_own_chain_and_workspace(environment: str) -> 
         chain: Record = trial["launch_plan"]
         assert chain["num_kernels_in_chain"] == (2 if split > 1 else 1)
         assert chain["kernel_exec_floor_us"] == row["est_effective_us"]
+        assert row["est_effective_us"] == row["estimated_seconds"] * 1e6
         assert trial["override_resources"] == {
             "shared_bytes": row["shared_bytes"],
             "registers": row["est_regs_per_thread"],

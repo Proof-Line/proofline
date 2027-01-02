@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
-import ast
-import math
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
-from typing import Any
+from typing import Any, Literal
 
 from proofline._native import discovery, projection_study
-from proofline._utils import strict_int as _strict_int
+from proofline._utils import strict_bool, strict_int as _strict_int
 from proofline.config import effective_settings
+from proofline.discovery.contraction_proof import verify_contraction_tree
 from proofline.discovery.policies import ALGEBRA, api_flag, configured_atomic_dims
 from proofline.discovery.stability import (
     _norm_dtype,
@@ -21,14 +20,7 @@ from proofline.hardware.devices import GPU, dtype_bytes
 from proofline.hardware.formats import NumericFormat, format_spec
 from proofline.host.ir import BoundTarget
 
-
-def _nearest_pow2_clamp(val: float, *, lo: int = 1, hi: int = 4096) -> int:
-    if not math.isfinite(val) or val <= lo:
-        return int(lo)
-    if val >= hi:
-        return int(hi)
-    p = 1 << max(0, int(round(math.log2(val))))
-    return max(int(lo), min(int(hi), int(p)))
+Dispatch = Literal["graph", "eager"]
 
 
 def _parse_einsum_equation(equation: str) -> tuple[list[str], str, list[str]]:
@@ -107,14 +99,27 @@ def _analyze_projection(
     verify_z3: bool | None,
     *,
     joint: bool,
+    dispatch: Dispatch = "graph",
     operand_bytes: Sequence[float] = (),
-) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
+    search_frontier: bool = False,
+) -> tuple[dict[str, Any], list[str], projection_study.Study]:
     """Resolve the target once and render the complete native study; Z3 is independent."""
     with study_target(gpu) as device:
         return _evaluate_projection(
             equation, dim_sizes, device, dtype, atomic_dims, verify_z3,
-            joint=joint, operand_bytes=operand_bytes,
+            joint=joint, dispatch=dispatch, operand_bytes=operand_bytes,
+            search_frontier=search_frontier,
         )
+
+
+def _machine(dev: GPU, dtype: str, dispatch: Dispatch) -> tuple[str, float, discovery.Machine]:
+    """Bind the same arithmetic, memory and launch rates for search and edits."""
+    layout: NumericFormat | None = format_spec(dtype)
+    dk = layout.name if layout is not None else _norm_dtype(dtype)
+    width = layout.activation_bytes if layout is not None else dtype_bytes(dk)
+    peak = float(dev.peak_flops(dk))
+    seconds = dev.eager_tau if dispatch == "eager" else dev.tau_graph
+    return dk, peak, discovery.Machine(width, peak, dev.BW, seconds)
 
 
 def _evaluate_projection(
@@ -126,16 +131,16 @@ def _evaluate_projection(
     verify_z3: bool | None,
     *,
     joint: bool,
+    dispatch: Dispatch,
     operand_bytes: Sequence[float],
-) -> tuple[dict[str, Any], list[str], list[discovery.Path] | None]:
+    search_frontier: bool,
+) -> tuple[dict[str, Any], list[str], projection_study.Study]:
     policy: Mapping[str, Any] = ALGEBRA["hbl"]
     dev: GPU = device.gpu
     cap = get_arch_capability(dev)
     if dtype is None:
         dtype = effective_settings("discover")["dtype"]
-    layout: NumericFormat | None = format_spec(dtype)
-    dk: str = layout.name if layout is not None else _norm_dtype(dtype)
-    b_elem: float = layout.activation_bytes if layout is not None else dtype_bytes(dk)
+    dk, f_eff, machine = _machine(dev, dtype, dispatch)
 
     lhs_ops, rhs, all_indices = _parse_einsum_equation(equation)
     if not isinstance(dim_sizes, Mapping):
@@ -162,8 +167,6 @@ def _evaluate_projection(
         smem,
         max(dev.sram_bytes, smem),
     )
-    f_eff: float = float(dev.peak_flops(dk))
-    machine: discovery.Machine = discovery.Machine(b_elem, f_eff, dev.BW, dev.tau_graph)
     study: projection_study.Study
     certificates: list[projection_study.Certificate]
     study, certificates = projection_study.analyze(
@@ -179,6 +182,7 @@ def _evaluate_projection(
         policy["tile_tolerance"],
         policy["exact_operand_limit"] if joint else None,
         operand_bytes,
+        search_frontier,
     )
     free_indices: str = study.free_axes
     total_flops: float = study.work
@@ -381,9 +385,9 @@ def _evaluate_projection(
             "hbm_ai_ceiling_flop_per_byte": round(hbm_ai_ceiling, 4),
             "provably_memory_bound_by_hbl": bool(hbm_ai_ceiling < gpu_ridge),
             "binding_wall": study.binding,
-            "fused_roofline_floor_us": round(study.floor_seconds * 1e6, 4),
-            "fused_compute_us": round(study.compute_seconds * 1e6, 4),
-            "fused_hbm_us": round(study.memory_seconds * 1e6, 4),
+            "fused_roofline_floor_us": study.floor_seconds * 1e6,
+            "fused_compute_us": study.compute_seconds * 1e6,
+            "fused_hbm_us": study.memory_seconds * 1e6,
             "smem_traffic_lower_bound_mb": round(smem_lb_bytes / 1e6, 4),
             "hbm_traffic_lower_bound_mb": round(hbm_lb_bytes / 1e6, 4),
             "forge_tile_hint": {
@@ -395,7 +399,7 @@ def _evaluate_projection(
             "z3_certificate": z3_cert,
         },
         lhs_ops,
-        study.paths,
+        study,
     )
 
 
@@ -427,9 +431,11 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
                 "inputs": tuple(names[i] for i in ids),
                 "out": step.output,
                 "out_var": result,
+                "temporary_bytes": step.temporary_bytes,
+                "modeled_launches": step.modeled_launches,
                 "flops": cost.work,
                 "hbm_bytes": cost.traffic,
-                "wall_us": round(cost.wall_us, 4),
+                "wall_us": cost.wall_us,
             }
         )
         names.append(result)
@@ -438,10 +444,68 @@ def _path_report(operands: Sequence[str], plan: discovery.Path) -> dict[str, Any
         "steps": steps,
         "total_flops": plan.total.work,
         "total_hbm_bytes": plan.total.traffic,
-        "total_wall_us": round(plan.total.wall_us, 4),
+        "total_wall_us": plan.total.wall_us,
         "peak_intermediate_bytes": round(plan.intermediate_bytes),
+        "peak_live_intermediate_bytes": plan.peak_live_bytes,
+        "peak_live_step": plan.peak_live_step,
         "treewidth": plan.width,
     }
+
+
+def _checked_path(equation: str, operands: Sequence[str], plan: discovery.Path) -> dict[str, Any]:
+    # Check the actual sequence independently of search and the HBL cost bound.
+    path = _path_report(operands, plan)
+    path["algebraic_certificate"] = verify_contraction_tree(equation, path["steps"])
+    return path
+
+
+def _frontier_report(
+    equation: str, operands: Sequence[str], plans: list[discovery.Path] | None
+) -> dict[str, Any]:
+    """Describe the searched space separately from each path's algebraic proof."""
+    stop = "exhausted"
+    if plans is None:
+        stop = "not_binary" if len(operands) < 2 else "operand_limit"
+    return {
+        "scope": "depth_first_binary",
+        "operand_limit": ALGEBRA["hbl"]["exact_operand_limit"],
+        "complete": plans is not None,
+        "stop": stop,
+        "budget_axis": "peak_live_intermediate_bytes",
+        "score_order": ["total_wall_us", "total_hbm_bytes", "total_flops"],
+        "paths": [_checked_path(equation, operands, plan) for plan in plans or ()],
+    }
+
+
+def price_contraction_order(
+    boundary: Mapping[str, Any],
+    dtype: str,
+    target: BoundTarget,
+    joins: Sequence[Sequence[int | str]],
+) -> dict[str, Any]:
+    """Reprice a complete eager tree. Only the pair choices come from the caller."""
+    equation = boundary["equation"]
+    operands, output, _ = _parse_einsum_equation(equation)
+    count = len(operands)
+    if not isinstance(joins, (list, tuple)) or len(joins) != count - 1:
+        raise ValueError("Expected a complete binary contraction order")
+    order = []
+    for i, step in enumerate(joins):
+        if not isinstance(step, (list, tuple)) or len(step) not in (2, 3):
+            raise ValueError("Expected (lhs, rhs) or (lhs, rhs, output_axes)")
+        lhs = _strict_int(step[0], "lhs", min_val=0, max_val=count + i - 1)
+        rhs = _strict_int(step[1], "rhs", min_val=0, max_val=count + i - 1)
+        axes = step[2] if len(step) == 3 else None
+        if axes is not None and (not isinstance(axes, str) or len(axes) > 52):
+            raise ValueError("Expected a string of output axes")
+        order.append(discovery.Join(lhs, rhs, axes))
+
+    _, _, machine = _machine(target.gpu, dtype, "eager")
+    plan = discovery.price_joins(
+        operands, output, boundary["dimensions"], machine,
+        [op["element_bytes"] for op in boundary["operands"]], order,
+    )
+    return _checked_path(equation, operands, plan)
 
 
 def solve_einsum_and_hbl_io(
@@ -453,11 +517,19 @@ def solve_einsum_and_hbl_io(
     atomic_dims: Sequence[str] | None = None,
     verify_z3: bool | None = None,
     operand_bytes: Sequence[float] = (),
+    emit_code: bool = False,
+    dispatch: Dispatch = "graph",
+    search_frontier: bool = False,
 ) -> dict[str, Any]:
     """Jointly optimize generalized Einsum contraction tree & prove multi-level HBL I/O lower bounds.
 
     operand_bytes supplies one physical width per prepared input. Intermediate
     results use the activation width; an empty sequence uses uniform storage.
+    Set emit_code to lower the selected tree without another search.
+    Set search_frontier to explore the trade-off between logical live
+    intermediates and modeled cost over depth-first binary trees.
+    Use dispatch="eager" for ordinary calls instead of graph replay. The
+    launch cost participates in tree selection, not just the final report.
 
     Compares:
       1. Naive left-to-right pairwise contraction.
@@ -465,24 +537,32 @@ def solve_einsum_and_hbl_io(
       3. Hardware-optimal contraction tree (minimizing joint Roofline + HBM + launch latency).
       4. Single-kernel fused HBL/Shearer lower bound (zero intermediate HBM materialization).
     """
-    hbl, lhs_ops, plans = _analyze_projection(
-        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3, joint=True, operand_bytes=operand_bytes
+    emit_code = strict_bool(emit_code, "emit_code")
+    search_frontier = strict_bool(search_frontier, "search_frontier")
+    if dispatch not in ("graph", "eager"):
+        raise ValueError("dispatch must be 'graph' or 'eager'")
+    hbl, lhs_ops, study = _analyze_projection(
+        equation, dim_sizes, gpu, dtype, atomic_dims, verify_z3,
+        joint=True, dispatch=dispatch, operand_bytes=operand_bytes,
+        search_frontier=search_frontier,
     )
+    plans = study.paths
     assert plans is not None
     lr: dict[str, Any]
     flop_opt: dict[str, Any]
     hw_opt: dict[str, Any]
-    lr, flop_opt, hw_opt = (_path_report(lhs_ops, path) for path in plans)
+    lr, flop_opt, hw_opt = (_checked_path(equation, lhs_ops, path) for path in plans)
 
     lr_wall = max(float(lr["total_wall_us"]), 1e-9)
     hw_wall = max(float(hw_opt["total_wall_us"]), 1e-9)
     fused_hbm = max(float(hbl["memory_levels"]["l2_to_hbm"]["q_hbl_lower_bound_bytes"]), 1.0)
     fusion_hbm_headroom = float(hw_opt["total_hbm_bytes"]) / fused_hbm
 
-    return {
+    report: dict[str, Any] = {
         "kind": "einsum_contraction_and_hbl",
         "constraint_revision": hbl["constraint_revision"],
         "equation": equation,
+        "dispatch": dispatch,
         "device": hbl["device"],
         "dtype": hbl["dtype"],
         "dim_sizes": hbl["dim_sizes"],
@@ -498,6 +578,24 @@ def solve_einsum_and_hbl_io(
         "hbl_multilevel_bound": hbl,
         "forge_tile_hint": hbl["forge_tile_hint"],
     }
+    if search_frontier:
+        report["binary_frontier"] = _frontier_report(equation, lhs_ops, study.binary_frontier)
+    if emit_code:
+        from proofline.compiler.forge.einsum import emit_einsum
+
+        report.update(
+            emit_einsum(
+                equation,
+                len(lhs_ops),
+                hw_opt["steps"],
+                lr["steps"],
+                hbl["forge_tile_hint"],
+                dim_sizes=hbl["dim_sizes"],
+                dtype=hbl["dtype"],
+                policy=ALGEBRA["hbl"],
+            )
+        )
+    return report
 
 
 def synthesize_einsum_kernel(
@@ -510,112 +608,14 @@ def synthesize_einsum_kernel(
     verify_z3: bool | None = None,
     operand_bytes: Sequence[float] = (),
 ) -> dict[str, Any]:
-    """Synthesize an AST-verified runnable optimal Einsum contraction runner + HBL-tiled Triton scaffold.
-
-    Emits:
-      1. `run_optimal_einsum(*operands)`: executable PyTorch optimal contraction tree matching
-         `torch.einsum(equation, *operands)` (realizing the solved hardware-optimal order).
-      2. `proofline_hbl_einsum_kernel`: `@triton.jit` fused kernel parameterized by the exact
-         Shearer/HBL dual SMEM tile sizes (`forge_tile_hint['smem_tiles']`) for the dominant step.
-    """
-    rep = solve_einsum_and_hbl_io(
-        equation, dim_sizes, gpu, dtype=dtype, atomic_dims=atomic_dims, verify_z3=verify_z3,
+    """Compatibility entry for the solved PyTorch runner and Triton scaffold."""
+    return solve_einsum_and_hbl_io(
+        equation,
+        dim_sizes,
+        gpu,
+        dtype=dtype,
+        atomic_dims=atomic_dims,
+        verify_z3=verify_z3,
         operand_bytes=operand_bytes,
+        emit_code=True,
     )
-    lhs_ops, rhs, _ = _parse_einsum_equation(equation)
-    hw_steps = rep["hardware_optimal_tree"]["steps"]
-    smem_tiles = rep["forge_tile_hint"]["smem_tiles"]
-    alpha_s = rep["forge_tile_hint"]["hbl_alpha"]
-
-    arg_names = ", ".join(f"t{i}" for i in range(len(lhs_ops)))
-    body_lines = []
-    for st in hw_steps:
-        pair = st["pair"]
-        ins = st["inputs"]
-        out_s = st["out"]
-        out_v = st["out_var"]
-        if len(pair) == 1:
-            body_lines.append(f"    {out_v} = torch.einsum({(pair[0] + '->' + out_s)!r}, {ins[0]})")
-        else:
-            body_lines.append(
-                f"    {out_v} = torch.einsum({(pair[0] + ',' + pair[1] + '->' + out_s)!r}, {ins[0]}, {ins[1]})"
-            )
-    if not body_lines:
-        body_lines.append(f"    out = torch.einsum({equation!r}, {arg_names})")
-
-    # Select dominant contraction step for HBL-tiled Triton kernel scaffold
-    dom_step = max(hw_steps, key=lambda s: float(s.get("flops", 0.0))) if hw_steps else None
-    dom_eq = f"{','.join(dom_step['pair'])}->{dom_step['out']}" if dom_step is not None else equation
-    tile_consts = sorted(smem_tiles.items())
-    # Derive 2D GEMM-like tile params (BM, BN, BK) from HBL dual tiles
-    policy: Mapping[str, Any] = ALGEBRA["hbl"]
-    tile_vals: list[int] = [int(value) for _, value in tile_consts]
-    bm: int = _nearest_pow2_clamp(tile_vals[0], lo=policy["tile_min"], hi=policy["tile_max"])
-    bn: int = (
-        _nearest_pow2_clamp(tile_vals[1], lo=policy["tile_min"], hi=policy["tile_max"])
-        if len(tile_vals) > 1
-        else bm
-    )
-    bk: int = _nearest_pow2_clamp(
-        tile_vals[2] if len(tile_vals) > 2 else policy["tile_k_default"],
-        lo=policy["tile_min"],
-        hi=policy["tile_k_max"],
-    )
-
-    code = (
-        f'"""Proofline Discover+Forge HBL-Optimal Einsum Module | eq={equation!r} | HBL alpha={alpha_s} | smem_tiles={smem_tiles}."""\n'
-        "import torch\n"
-        "try:\n"
-        "    import triton\n"
-        "    import triton.language as tl\n"
-        "except ImportError:\n"
-        "    triton = None\n"
-        "    tl = None\n\n"
-        f"HBL_SMEM_TILES = {smem_tiles!r}\n"
-        f"DOMINANT_CONTRACTION = {dom_eq!r}\n\n"
-        f"def run_optimal_einsum({arg_names}):\n"
-        f'    """Execute hardware-optimal contraction tree for {equation!r} ({rep["speedup_vs_lr_x"]}x vs left-to-right)."""\n'
-        + "\n".join(body_lines)
-        + "\n    return out\n\n"
-        "if triton is not None:\n"
-        "    @triton.jit\n"
-        "    def proofline_hbl_einsum_kernel(\n"
-        "        a_ptr, b_ptr, c_ptr, M, N, K,\n"
-        "        stride_am, stride_ak, stride_bk, stride_bn, stride_cm, stride_cn,\n"
-        "        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,\n"
-        "    ):\n"
-        f"        # HBL-certified SMEM tile ratios (alpha={alpha_s}): BM={bm}, BN={bn}, BK={bk}\n"
-        "        pid = tl.program_id(0)\n"
-        "        num_n = tl.cdiv(N, BLOCK_N)\n"
-        "        pid_m = pid // num_n\n"
-        "        pid_n = pid % num_n\n"
-        "        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)\n"
-        "        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n"
-        "        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)\n"
-        "        for k0 in range(0, K, BLOCK_K):\n"
-        "            offs_k = k0 + tl.arange(0, BLOCK_K)\n"
-        "            a = tl.load(a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak, mask=(offs_m[:, None] < M) & (offs_k[None, :] < K), other=0.0)\n"
-        "            b = tl.load(b_ptr + offs_k[:, None] * stride_bk + offs_n[None, :] * stride_bn, mask=(offs_k[:, None] < K) & (offs_n[None, :] < N), other=0.0)\n"
-        "            acc = tl.dot(a, b, acc=acc, out_dtype=tl.float32)\n"
-        "        tl.store(c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn, acc.to(c_ptr.dtype.element_ty), mask=(offs_m[:, None] < M) & (offs_n[None, :] < N))\n\n"
-        "def launch_hbl_dominant_contraction(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:\n"
-        "    if a.ndim != 2 or b.ndim != 2:\n"
-        "        raise ValueError(f'launch_hbl_dominant_contraction expects 2D matrices, got {tuple(a.shape)} and {tuple(b.shape)}')\n"
-        "    if triton is None or not a.is_cuda:\n"
-        "        return torch.matmul(a, b)\n"
-        "    M, K = a.shape\n"
-        "    _, N = b.shape\n"
-        "    c = torch.empty((M, N), device=a.device, dtype=a.dtype)\n"
-        f"    grid = (triton.cdiv(M, {bm}) * triton.cdiv(N, {bn}),)\n"
-        f"    proofline_hbl_einsum_kernel[grid](a, b, c, M, N, K, a.stride(0), a.stride(1), b.stride(0), b.stride(1), c.stride(0), c.stride(1), BLOCK_M={bm}, BLOCK_N={bn}, BLOCK_K={bk})\n"
-        "    return c\n"
-    )
-    ast.parse(code)
-    return {
-        **rep,
-        "kind": "einsum_synthesized_kernel",
-        "dominant_contraction": dom_eq,
-        "hbl_triton_tiles": {"BLOCK_M": bm, "BLOCK_N": bn, "BLOCK_K": bk},
-        "ast_syntax_valid": True,
-        "code": code,
-    }

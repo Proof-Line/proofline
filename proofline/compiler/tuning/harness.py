@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 from proofline.compiler.forge.policy import harness_parameters
+from proofline.compiler.portable import inline_imports
 from proofline.config import effective_settings
 
 
@@ -23,11 +25,10 @@ def emit_operator_bench_harness(
     atol: float | None = None,
     identity: Mapping[str, Any] | None = None,
 ) -> str:
-    """Emit a self-contained runnable Python benchmark + FP32 parity harness script.
+    """Emit a Torch-only paired worker, checking preflight, warmup and timing.
 
-    Runs warmup, L2 flush, interleaved paired timing (CUDA events when available,
-    perf_counter on CPU), 95% bootstrap CI, and strict FP32 parity verification,
-    printing a JSON trial log compatible with `OperatorOptSession.record_trial`.
+    A failed pair invalidates the whole timing window. The CLI entry prints
+    metadata; executing trusted callables requires an explicit Python call.
     """
     options: dict[str, Any] = effective_settings("autoopt")
     dtype = options["dtype"] if dtype is None else dtype
@@ -38,139 +39,61 @@ def emit_operator_bench_harness(
         str(c.get("candidate_id", f"cand_{i}")) for i, c in enumerate(candidates)
     ]
 
-    header: str = (
-        '"""Proofline AutoOpt Paired Benchmark & FP32 Parity Harness (L2-flushed, interleaved, 95% CI).\n'
-        "Feed each JSON trial entry directly into `proofline autoopt record --state <session.json>`.\n"
-        '"""\n'
-        "import json\n"
-        "import math\n"
-        "import random\n"
-        "import statistics\n"
-        "import time\n"
-        "import torch\n\n"
-        f"OPERATOR_SPEC = {dict(spec)!r}\n"
-        f"OPERATOR_IDENTITY = {dict(identity or {})!r}\n"
-        f"CANDIDATE_IDS = {cand_ids!r}\n"
-        f"TARGET_DTYPE = {str(dtype)!r}\n\n"
-    )
+    header = f'''"""Proofline AutoOpt interleaved benchmark harness."""
+import json
+
+OPERATOR_SPEC = {dict(spec)!r}
+OPERATOR_IDENTITY = {dict(identity or {})!r}
+CANDIDATE_IDS = {cand_ids!r}
+TARGET_DTYPE = {str(dtype)!r}
+'''
     ast.parse(header)
     return header + _worker(wu, it, l2_mb, rtol, atol)
 
 
 @lru_cache(maxsize=32)
 def _worker(wu: int, it: int, l2_mb: int, rtol: float, atol: float) -> str:
-    # Each worker body is a standalone module. Share its syntax check across
-    # a campaign, but keep request-specific identities and literal data local.
-    code: str = (
-        "def _bootstrap_ci95(samples, seed=0, n_boot=400):\n"
-        "    if len(samples) < 2:\n"
-        "        m = float(samples[0]) if samples else 0.0\n"
-        "        return [m, m]\n"
-        "    rng = random.Random(seed)\n"
-        "    n = len(samples)\n"
-        "    meds = sorted(statistics.median(samples[rng.randrange(n)] for _ in range(n)) for _ in range(n_boot))\n"
-        "    return [round(meds[int(0.025 * n_boot)], 4), round(meds[int(0.975 * n_boot)], 4)]\n\n"
-        "def _clone_value(v, _storages=None):\n"
-        "    if _storages is None:\n"
-        "        _storages = {}\n"
-        "    if torch.is_tensor(v):\n"
-        "        base = v.detach()\n"
-        "        if (base.layout == torch.strided and not base.is_conj() and not base.is_neg()\n"
-        "                and all(s >= 0 for s in base.stride())):\n"
-        "            src_st = base.untyped_storage()\n"
-        "            key = (src_st._cdata, base.device)\n"
-        "            if key not in _storages:\n"
-        "                nbytes = src_st.nbytes()\n"
-        "                raw = torch.empty(nbytes, dtype=torch.uint8, device=base.device)\n"
-        "                if nbytes > 0:\n"
-        "                    raw.copy_(torch.empty(0, dtype=torch.uint8, device=base.device).set_(src_st, 0, (nbytes,), (1,)))\n"
-        "                _storages[key] = raw.untyped_storage()\n"
-        "            cloned = torch.empty(0, dtype=base.dtype, device=base.device)\n"
-        "            cloned.set_(_storages[key], base.storage_offset(), tuple(base.shape), tuple(base.stride()))\n"
-        "            return cloned\n"
-        "        return base.clone()\n"
-        "    if isinstance(v, list):\n"
-        "        return [_clone_value(item, _storages) for item in v]\n"
-        "    if isinstance(v, tuple):\n"
-        "        return tuple(_clone_value(item, _storages) for item in v)\n"
-        "    if isinstance(v, dict):\n"
-        "        return {k: _clone_value(val, _storages) for k, val in v.items()}\n"
-        "    return v\n\n"
-        "def _values_match(a, b, rtol, atol):\n"
-        "    if torch.is_tensor(a) and torch.is_tensor(b):\n"
-        "        if tuple(a.shape) != tuple(b.shape) or a.dtype != b.dtype:\n"
-        "            return False\n"
-        "        if a.is_complex():\n"
-        "            return bool(torch.allclose(a.to(torch.complex64), b.to(torch.complex64), rtol=rtol, atol=atol, equal_nan=True))\n"
-        "        if a.is_floating_point():\n"
-        "            return bool(torch.allclose(a.float(), b.float(), rtol=rtol, atol=atol, equal_nan=True))\n"
-        "        return bool(torch.equal(a, b))\n"
-        "    if type(a) is not type(b):\n"
-        "        return False\n"
-        "    if isinstance(a, (list, tuple)):\n"
-        "        return len(a) == len(b) and all(_values_match(x, y, rtol, atol) for x, y in zip(a, b))\n"
-        "    if isinstance(a, dict):\n"
-        "        return a.keys() == b.keys() and all(_values_match(a[k], b[k], rtol, atol) for k in a)\n"
-        "    return a == b\n\n"
-        "def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup="
-        f"{wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}, trial_key=None):\n"
-        '    """Run FP32 parity check + L2-flushed interleaved timing for one candidate."""\n'
-        "    base_inputs = tuple(inputs)\n"
-        "    use_cuda = torch.cuda.is_available() and any(torch.is_tensor(x) and x.is_cuda for x in base_inputs)\n"
-        "    cuda_dev = next((x.device for x in base_inputs if torch.is_tensor(x) and x.is_cuda), None)\n"
-        "    ref_inputs = _clone_value(base_inputs)\n"
-        "    cand_inputs = _clone_value(base_inputs)\n"
-        "    with torch.no_grad():\n"
-        "        y_ref = ref_fn(*ref_inputs)\n"
-        "        y_cand = cand_fn(*cand_inputs)\n"
-        "    inputs_ok = _values_match(ref_inputs, cand_inputs, rtol, atol)\n"
-        "    if torch.is_tensor(y_ref) and torch.is_tensor(y_cand) and tuple(y_ref.shape) == tuple(y_cand.shape):\n"
-        "        diff = (y_ref.float() - y_cand.float()).abs()\n"
-        "        max_abs = float(diff.max().item()) if diff.numel() > 0 else 0.0\n"
-        "        max_rel = float((diff / y_ref.float().abs().clamp(min=1e-8)).max().item()) if diff.numel() > 0 else 0.0\n"
-        "        parity_ok = bool(inputs_ok and torch.isfinite(y_cand).all().item() and torch.allclose(y_ref.float(), y_cand.float(), rtol=rtol, atol=atol))\n"
-        "    else:\n"
-        "        max_abs, max_rel, parity_ok = float('inf'), float('inf'), False\n"
-        "    flush_buf = torch.empty(int(l2_flush_mb * 1024 * 1024 // 4), dtype=torch.int32, device=cuda_dev) if (use_cuda and cuda_dev is not None and l2_flush_mb > 0) else None\n"
-        "    for _ in range(warmup):\n"
-        "        ref_fn(*_clone_value(base_inputs))\n"
-        "        cand_fn(*_clone_value(base_inputs))\n"
-        "    if use_cuda:\n"
-        "        torch.cuda.synchronize()\n"
-        "    ref_us, cand_us = [], []\n"
-        "    for i in range(iters):\n"
-        "        order = ('ref', 'cand') if (i % 2 == 0) else ('cand', 'ref')\n"
-        "        for tag in order:\n"
-        "            call_inputs = _clone_value(base_inputs)\n"
-        "            if flush_buf is not None:\n"
-        "                flush_buf.zero_()\n"
-        "            if use_cuda:\n"
-        "                ev0, ev1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)\n"
-        "                ev0.record()\n"
-        "                (ref_fn if tag == 'ref' else cand_fn)(*call_inputs)\n"
-        "                ev1.record()\n"
-        "                torch.cuda.synchronize()\n"
-        "                dt_us = float(ev0.elapsed_time(ev1)) * 1000.0\n"
-        "            else:\n"
-        "                t0 = time.perf_counter()\n"
-        "                (ref_fn if tag == 'ref' else cand_fn)(*call_inputs)\n"
-        "                dt_us = (time.perf_counter() - t0) * 1e6\n"
-        "            (ref_us if tag == 'ref' else cand_us).append(dt_us)\n"
-        "    med_ref = float(statistics.median(ref_us))\n"
-        "    med_cand = float(statistics.median(cand_us))\n"
-        "    return {\n"
-        "        **OPERATOR_IDENTITY,\n"
-        "        **({'trial_key': trial_key} if trial_key is not None else {}),\n"
-        "        'ref_median_us': round(med_ref, 4),\n"
-        "        'measured_us': round(med_cand, 4),\n"
-        "        'measured_ci95_us': _bootstrap_ci95(cand_us),\n"
-        "        'speedup_vs_ref_x': round(med_ref / max(med_cand, 1e-9), 4),\n"
-        "        'parity_passed': parity_ok,\n"
-        "        'max_abs_diff': None if not math.isfinite(max_abs) else float(f'{max_abs:.4e}'),\n"
-        "        'max_rel_diff': None if not math.isfinite(max_rel) else float(f'{max_rel:.4e}'),\n"
-        "    }\n\n"
-        "if __name__ == '__main__':\n"
-        "    print(json.dumps({**OPERATOR_IDENTITY, 'spec': OPERATOR_SPEC, 'candidates': CANDIDATE_IDS, 'status': 'harness_ready'}, indent=2))\n"
+    """Bundle ordinary Python source, pinning just the public entry's defaults."""
+    root = Path(__file__).parent
+    measurement = root.parents[1] / "experiments/measurement"
+    sources = {
+        "proofline.experiments.measurement.operands": measurement / "operands.py",
+        "proofline.experiments.measurement.samples": measurement / "samples.py",
+        "proofline.experiments.measurement.values": measurement / "values.py",
+        ".worker_protocol": root / "worker_protocol.py",
+    }
+    body = inline_imports(root / "worker.py", sources)
+    wrapper = f"""
+def benchmark_candidate(ref_fn, cand_fn, inputs, *, warmup={wu}, iters={it}, l2_flush_mb={l2_mb}, rtol={rtol}, atol={atol}, trial_key=None):
+    result = _benchmark_candidate(
+        ref_fn, cand_fn, inputs, warmup=warmup, iters=iters,
+        l2_flush_mb=l2_flush_mb, rtol=rtol, atol=atol, trial_key=trial_key,
     )
+    result["execution"] = {{
+        "kind": "external_callable",
+        "protocol": WORKER_PROTOCOL,
+        "tolerances": {{"rtol": rtol, "atol": atol}},
+        "window": result.pop("window", None),
+    }}
+    return {{**OPERATOR_IDENTITY, **result}}
+
+
+_PROGRAMS = {{}}
+
+
+def benchmark_trial(trial_key, *, seed=0, warmup={wu}, iters={it}):
+    result = _benchmark_trial(_PROGRAMS, trial_key, seed=seed, warmup=warmup, iters=iters)
+    return {{**OPERATOR_IDENTITY, **result}}
+
+
+if __name__ == "__main__":
+    print(json.dumps({{
+        **OPERATOR_IDENTITY,
+        "spec": OPERATOR_SPEC,
+        "candidates": CANDIDATE_IDS,
+        "status": "harness_ready",
+    }}, indent=2))
+"""
+    code = body + wrapper
     ast.parse(code)
     return code

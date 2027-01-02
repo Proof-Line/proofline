@@ -45,6 +45,10 @@ generates an ordinary resource program. The query pins physical facts for
 the lifetime of a call; each arm of a comparison resolves its own vocabulary.
 The [SDK](../proofline/sdk.py), CLI and MCP adapt the same host operations.
 
+The [optimization engine migration](optimization-engine.md) traces where
+these paths still make overlapping decisions, and how to carry an optimization
+problem, its candidates and their evidence across the existing boundaries.
+
 ### One execution path per question
 
 A frontend resolves user syntax, selects defaults and acquires the required

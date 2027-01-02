@@ -5,16 +5,16 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from proofline._utils import strict_int
-from proofline.compiler.tuning.search import operator_target, project_spec
+from proofline.compiler.tuning.search import _workspace_ceiling, operator_target, project_spec
 from proofline.config import effective_settings
 from proofline.hardware.devices import GPU
 from proofline.host.ir import BoundTarget
 from proofline.host.operators import Operator, kernel_dtype, product_storage
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -94,11 +94,19 @@ def tuning_query(
     batch_size: int,
     prompt_len: int,
     context_len: int | None,
+    *,
+    max_workspace_bytes: int | None = None,
 ) -> Iterator[TuningQuery]:
     with operator_target(gpu) as target:
-        yield bind_operator(
+        query = bind_operator(
             spec, target, dtype, region, family, batch_size, prompt_len, context_len
         )
+        if max_workspace_bytes is not None:
+            if query.mode != "family":
+                raise ValueError("A workspace limit requires a kernel family")
+            limit = _workspace_ceiling(query.controls, {"max_workspace_bytes": max_workspace_bytes})
+            query = replace(query, controls={**query.controls, "max_workspace_bytes": limit})
+        yield query
 
 
 def semantic_input(
@@ -145,13 +153,7 @@ def bind_operator(
     from proofline.host.kernels import site_dtype, site_widths
     from proofline.host.regions import kernel_regions, scaffold_dimensions, select_site
 
-    workload: dict[str, Any] = {
-        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-        "context_len": strict_int(context_len, "context_len", min_val=1)
-        if context_len is not None
-        else None,
-    }
+    workload = WorkloadAxes(batch_size, prompt_len, context_len).options()
     sites: list[dict[str, Any]] = kernel_regions(subject, family, **workload)
     site: dict[str, Any] = select_site(sites, region, family=family)
     dimensions: dict[str, Any] = scaffold_dimensions(site)
@@ -182,11 +184,7 @@ def bind_operator(
         subject=subject,
         attribution={
             **subject.identity(target.constraints),
-            "workload_revision": subject.workload_revision(
-                **workload,
-                dtype=canonical,
-                region=site["id"],
-            ),
+            "workload_revision": subject.site_revision(site["id"], canonical, **workload),
             "workload_dtype": canonical,
             "region_id": site["id"],
             "region": site["name"],

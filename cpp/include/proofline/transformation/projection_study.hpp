@@ -29,6 +29,7 @@ struct Search {
     double tolerance;
     // Null represents the pure I/O study, zero requests greedy contractions.
     std::optional<std::size_t> exact_operand_limit;
+    bool search_frontier{};
 };
 
 struct Level {
@@ -46,6 +47,7 @@ struct Study {
     double compulsory, work, compute_seconds, memory_seconds, floor_seconds;
     Binding binding;
     std::optional<std::array<discovery::Path, 3>> paths;
+    std::optional<std::vector<discovery::Path>> binary_frontier;
 };
 
 // Each certificate stores unrounded primal/dual numerators, their LP

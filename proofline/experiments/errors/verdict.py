@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any
 
 import torch
 
@@ -11,7 +11,9 @@ from proofline._native import diagnosis
 from proofline.experiments.errors.execution import Comparison, Evidence, Row
 from proofline.experiments.errors.intervention import Layers, public_layer
 from proofline.experiments.errors.policy import policy
+from proofline.experiments.errors.replay import comparison_fields
 from proofline.experiments.errors.scalars import _sanitize_json
+from proofline.experiments.errors.static import static_issues
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,24 +65,7 @@ def classify(
     tf32_probe_error: str | None,
     has_struct_mm: bool,
 ) -> Verdict:
-    # Root-cause attribution
-    static_bound_exceeded: bool = bool(
-        static_check is not None
-        and static_check.get("exceeds_static_rounding_bound")
-        and not static_check.get("observed_nonfinite")
-    )
-    has_static_high_finding: bool = static_check is not None and any(
-        isinstance(finding, Mapping) and str(finding.get("severity") or "").strip().lower() == "high"
-        for finding in static_check.get("findings") or []
-    )
-    has_static_incomplete: bool = bool(
-        static_check is not None
-        and (
-            static_check.get("analysis_complete") is False
-            or static_check.get("budget_exhausted") is True
-            or str(static_check.get("status") or "pass").strip().lower() not in ("pass", "warn")
-        )
-    )
+    issues = static_issues(static_check)
     runs: diagnosis.Replays = diagnosis.Replays(
         reference=case.reference.deterministic,
         baseline=case.baseline.deterministic,
@@ -92,9 +77,9 @@ def classify(
     passed, reasons, witness = diagnosis.diagnose(
         runs,
         _contrast(case, has_struct_mm),
-        bound_exceeded=static_bound_exceeded,
-        high=has_static_high_finding,
-        incomplete=has_static_incomplete,
+        bound_exceeded=issues.bound_exceeded,
+        high=issues.high,
+        incomplete=issues.incomplete,
         tf32_confirmed=tf32_caused is True,
         tf32_failed=tf32_probe_error is not None,
         allow_matching_nonfinite=allow_matching_nonfinite,
@@ -526,21 +511,8 @@ def report(
                 "fp32_promotion_passed": bool(case.vs_promoted.summary["passed"]),
                 "fp32_promotion_max_abs_diff": case.vs_promoted.summary["max_abs_diff"],
                 "fp32_promotion_tolerances": {"rtol": eff_rtol, "atol": eff_atol},
-                "vs_fp32_ref": {
-                    "passed": bool(case.vs_reference.summary["passed"]),
-                    "max_abs_diff": case.vs_reference.summary["max_abs_diff"],
-                    "max_rel_diff": case.vs_reference.summary["max_rel_diff"],
-                    "max_norm_violation": case.vs_reference.summary["max_norm_violation"],
-                    "nan_count": case.vs_reference.summary["nan_count"],
-                    "inf_count": case.vs_reference.summary["inf_count"],
-                    "nonfinite_mismatch_count": case.vs_reference.summary["nonfinite_mismatch_count"],
-                },
-                "vs_same_dtype": {
-                    "passed": bool(case.vs_baseline.summary["passed"]),
-                    "max_abs_diff": case.vs_baseline.summary["max_abs_diff"],
-                    "max_rel_diff": case.vs_baseline.summary["max_rel_diff"],
-                    "max_norm_violation": case.vs_baseline.summary["max_norm_violation"],
-                },
+                "vs_fp32_ref": comparison_fields(case.vs_reference.summary, reference=True),
+                "vs_same_dtype": comparison_fields(case.vs_baseline.summary, reference=False),
             },
             "worst_output_witness": primary_worst_witness,
             "output_leaf_witnesses": primary_leaf_witnesses,

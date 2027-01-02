@@ -130,6 +130,62 @@ def _render_chunkwise_ssd_triton(seq_len: int, hidden_dim: int, state_dim: int, 
     )
 
 
+def _algorithm(entry: scans.Alternative, chunk_size: int) -> dict[str, Any]:
+    """Name the schedule actually priced, including non-persistent serial winners."""
+    from proofline.compiler.forge.launches import regime_name
+
+    launch = None
+    if entry.regime is not None:
+        scheme = "sequential"
+        launch = regime_name(entry.regime)
+        name = {
+            "eager_triton_python": "sequential_eager",
+            "cuda_graph_capture": "sequential_cuda_graph",
+        }.get(launch, f"sequential_{launch}")
+    elif entry.scheme == 3:
+        scheme = "blelloch"
+        name = "blelloch_parallel_prefix_scan"
+    else:
+        scheme = "chunkwise_ssd"
+        name = f"chunkwise_ssd_dual_C{chunk_size}"
+    return {
+        "algorithm": name,
+        "scheme": scheme,
+        "launch_mode": launch,
+        "depth": entry.depth,
+        "wall_us": entry.wall_us,
+        "uses_tensor_cores": scheme == "chunkwise_ssd",
+        "scratch_bytes": entry.scratch,
+        "feasible": entry.feasible,
+    }
+
+
+def recurrence_operator(
+    kind: str, options: Mapping[str, Any], defaults: Mapping[str, Any]
+) -> Operator:
+    """Resolve one workload before discovery, pricing or checkpoint signing."""
+    family = str(kind).strip().lower()
+    if family not in SEMIRING_KINDS:
+        raise ValueError(f"kind must be one of {SEMIRING_KINDS}, got {kind!r}")
+
+    def value(key: str) -> Any:
+        supplied = options.get(key)
+        if supplied is not None:
+            return supplied
+        return defaults["semiring_hidden" if key == "hidden_dim" else key]
+
+    dimensions: dict[str, Any] = {
+        name: _strict_int(value(name), name, min_val=1)
+        for name in ("batch", "hidden_dim", "state_dim")
+    }
+    dimensions["seq_len"] = _strict_int(
+        value("seq_len"), "seq_len", min_val=1 if family == "online_monoid" else 2
+    )
+    if family == "online_monoid":
+        dimensions["op_kind"] = value("op_kind")
+    return Operator(family, dimensions)
+
+
 def analyze_semiring_and_recurrence(
     kind: str | None = None,
     gpu: Target = None,
@@ -142,29 +198,17 @@ def analyze_semiring_and_recurrence(
     op_kind: str | None = None,
     emit_scaffold: bool | None = None,
 ) -> dict[str, Any]:
-    """Certify semiring associativity & derive parallel scan / chunkwise dual / online monoid algorithms."""
-    defaults: Mapping[str, Any] = settings("discover")
+    """Sample the composition law and price scan, chunkwise or online recipes."""
     if kind is None:
         kind = settings("discovery_api")["recurrence_kind"]
-    k_norm = str(kind).strip().lower()
-    if k_norm not in SEMIRING_KINDS:
-        raise ValueError(f"kind must be one of {SEMIRING_KINDS}, got {kind!r}")
-    bsz = _strict_int(defaults["batch"] if batch is None else batch, "batch", min_val=1)
-    t_len = _strict_int(
-        defaults["seq_len"] if seq_len is None else seq_len,
-        "seq_len", min_val=1 if k_norm == "online_monoid" else 2,
+    operation = recurrence_operator(
+        kind,
+        dict(batch=batch, seq_len=seq_len, hidden_dim=hidden_dim, state_dim=state_dim, op_kind=op_kind),
+        settings("discover"),
     )
-    d_hid = _strict_int(
-        defaults["semiring_hidden"] if hidden_dim is None else hidden_dim, "hidden_dim", min_val=1
-    )
-    n_st = _strict_int(defaults["state_dim"] if state_dim is None else state_dim, "state_dim", min_val=1)
     emit_scaffold = api_flag("emit_scaffold", emit_scaffold)
 
     with study_target(gpu) as target:
-        operation = Operator(k_norm, {
-            "batch":bsz, "seq_len": t_len, "hidden_dim":d_hid, "state_dim": n_st,
-            "op_kind": defaults["op_kind"] if op_kind is None else op_kind,
-        })
         result: dict[str, Any] = evaluate_recurrence(operation, target, _norm_dtype(dtype), emit_scaffold)
         result.update(target.identity())
         return result
@@ -252,8 +296,8 @@ def evaluate_recurrence(operation: Operator, target: BoundTarget, dk: str, emit_
             "monoid_operator": monoid_formula,
             "naive_hbm_passes": naive_passes,
             "online_hbm_passes": online_passes,
-            "naive_wall_us": round(t_naive, 4),
-            "online_wall_us": round(t_online, 4),
+            "naive_wall_us": t_naive,
+            "online_wall_us": t_online,
             "speedup_x": round(t_naive / max(t_online, 1e-9), 4),
             "stability": stab,
         }
@@ -289,6 +333,7 @@ def evaluate_recurrence(operation: Operator, target: BoundTarget, dk: str, emit_
                 "discrepancy": round(gap, 6),
             },
             "serial_depth_steps": t_len,
+            "persistent_scratch_bytes": scratch,
             "recommended_exact_strategy": lp["recommended_regime"],
             "launch_plan": lp,
             "non_exact_tier3_note": (
@@ -324,7 +369,7 @@ def evaluate_recurrence(operation: Operator, target: BoundTarget, dk: str, emit_
             "chunk_size": row.size,
             "num_chunks": row.blocks,
             "smem_feasible": row.feasible,
-            "smem_need_kb": round(row.scratch / 1024.0, 2),
+            "smem_need_kb": row.scratch / 1024.0,
             "flops": row.work,
             "hbm_bytes": row.traffic,
             "arithmetic_intensity": round(row.work / max(row.traffic, 1.0), 2),
@@ -333,33 +378,19 @@ def evaluate_recurrence(operation: Operator, target: BoundTarget, dk: str, emit_
         for row in decision.chunks
     ]
     best_chunk: dict[str, Any] = chunk_cands[decision.preferred_chunk]
-    labels: tuple[str, ...] = (
-        "sequential_eager",
-        "sequential_cuda_graph",
-        "sequential_persistent_megakernel",
-        "blelloch_parallel_prefix_scan",
-        f"chunkwise_ssd_dual_C{best_chunk['chunk_size']}",
-    )
-    options: list[dict[str, Any]] = [
-        {
-            "algorithm": labels[entry.scheme],
-            "depth": entry.depth,
-            "wall_us": entry.wall_us,
-            "uses_tensor_cores": entry.scheme == 4,
-            **({"feasible": False} if not entry.feasible else {}),
-        }
-        for entry in decision.alternatives
-    ]
-    winner: dict[str, Any] = options[decision.winner]
-    seq_eager_us: float = options[0]["wall_us"]
-    seq_graph_us: float = options[1]["wall_us"]
-    blelloch_depth: int = options[3]["depth"]
+    chunk_size = best_chunk["chunk_size"] if best_chunk["smem_feasible"] else None
+    options = [_algorithm(entry, best_chunk["chunk_size"]) for entry in decision.alternatives]
+    winner = options[decision.winner]
+    eager, graph, _, prefix, _ = options
+    # BestSerial can be the same schedule as the eager or graph baseline.
+    distinct = {row["algorithm"]: row for row in options}
+    best_us = max(winner["wall_us"], 1e-9)
     stab = check_algebraic_stability("chunkwise_ssd_dual", dk, matrix_size=t_len)
 
     scaffold_code: str | None = None
     scaffold_ast_valid = False
-    if emit_scaffold:
-        scaffold_code = _render_chunkwise_ssd_triton(t_len, d_hid, n_st, int(best_chunk["chunk_size"]))
+    if emit_scaffold and chunk_size is not None:
+        scaffold_code = _render_chunkwise_ssd_triton(t_len, d_hid, n_st, chunk_size)
         ast.parse(scaffold_code)
         scaffold_ast_valid = True
 
@@ -372,13 +403,15 @@ def evaluate_recurrence(operation: Operator, target: BoundTarget, dk: str, emit_
         "associative": bool(assoc_err < policy["associativity_tolerance"]),
         "associativity_witness_err": float(f"{assoc_err:.3e}"),
         "semiring_operator": "(A2, B2) ∘ (A1, B1) = (A2·A1, A2·B1 + B2)",
-        "depth_reduction_blelloch_x": round(float(t_len) / float(blelloch_depth), 2),
-        "optimal_chunk_size": int(best_chunk["chunk_size"]),
+        "depth_reduction_blelloch_x": round(t_len / prefix["depth"], 2),
+        "optimal_chunk_size": chunk_size,
         "chunk_sweep": chunk_cands,
-        "algorithms": options,
+        "algorithms": list(distinct.values()),
         "recommended_algorithm": winner["algorithm"],
-        "speedup_vs_sequential_eager_x": round(seq_eager_us / max(float(winner["wall_us"]), 1e-9), 4),
-        "speedup_vs_sequential_graph_x": round(seq_graph_us / max(float(winner["wall_us"]), 1e-9), 4),
+        "speedup_vs_sequential_eager_x": round(eager["wall_us"] / best_us, 4),
+        "speedup_vs_sequential_graph_x": (
+            round(graph["wall_us"] / best_us, 4) if graph["feasible"] else None
+        ),
         "stability": stab,
         "scaffold_ast_valid": scaffold_ast_valid,
         "code": scaffold_code,

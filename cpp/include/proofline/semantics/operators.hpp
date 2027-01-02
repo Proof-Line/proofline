@@ -63,6 +63,9 @@ using ParameterNames = std::span<const std::string_view>;
 parameter_names(std::string_view op, std::size_t size, const Attributes& attrs);
 [[nodiscard]] ParameterNames parameter_names(const Term& term);
 
+// Source, observed and mathematical calls may use different names for one slot.
+[[nodiscard]] bool matches_parameter(std::string_view formal, std::string_view supplied);
+
 // Look up an occurrence in the original term. Both repeated operands and
 // evaluation order survive binding; a missing option has no occurrence.
 [[nodiscard]] std::optional<std::size_t>

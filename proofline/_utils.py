@@ -5,10 +5,11 @@ from __future__ import annotations
 import math
 import numbers
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from proofline._native.constraints import ConstraintIR
-from proofline.hardware.devices import GPU, GPU_PRESETS, DeviceSelection
+if TYPE_CHECKING:
+    from proofline._native.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU, DeviceSelection
 
 
 def ceil_div(n: int, d: int) -> int:
@@ -126,6 +127,10 @@ def resolve_gpu(
     caller: str = "device",
     type_error_on_other: bool = False,
 ) -> GPU:
+    # Scalar validation and exchange records need no device catalog or native library.
+    from proofline._native.constraints import ConstraintIR
+    from proofline.hardware.devices import GPU, GPU_PRESETS, DeviceSelection
+
     if gpu is None and default is not None:
         return GPU_PRESETS[default]
     if isinstance(gpu, GPU):

@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 from proofline.config import effective_settings
 from proofline.hardware.formats import TRACE_TYPES, NumericFormat, format_spec
 from proofline.host.ir import physical
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     import torch
@@ -60,9 +61,7 @@ class RuntimePair:
     dtype: Any
     eval_mode: bool
     seed: int
-    batch_size: int = 1
-    prompt_len: int = 1
-    context_len: int | None = None
+    axes: WorkloadAxes = WorkloadAxes()
 
     @property
     def inputs(self) -> Any:
@@ -76,11 +75,6 @@ class RuntimePair:
         report: dict[str, Any] = protocol(self, **options)
         if self.device is None:
             return report
-        axes: dict[str, Any] = {
-            "batch_size": self.batch_size,
-            "prompt_len": self.prompt_len,
-            "context_len": self.context_len,
-        }
         for key, call in (("baseline", self.baseline), ("candidate", self.candidate)):
             subject: SemanticInput | None = call.subject
             evidence: dict[str, Any] = {
@@ -89,8 +83,7 @@ class RuntimePair:
                 "dtype": self.dtype,
                 "requested_dtype": self.requested_dtype,
                 "seed": self.seed,
-                **axes,
-                "context_len": self.context_len or self.prompt_len,
+                **self.axes.resolved(),
                 "eval_mode": self.eval_mode,
                 "constraint_revision": self.device.revision,
             }
@@ -106,14 +99,14 @@ class RuntimePair:
                     ]
                 evidence.update(self.device.identity(subject))
                 evidence["workload_revision"] = subject.workload_revision(
-                    **axes, dtype=self.dtype, eval_mode=self.eval_mode
+                    **self.axes.options(), dtype=self.dtype, eval_mode=self.eval_mode
                 )
                 evidence.update(
                     _prediction(
                         subject,
                         self.device,
                         self.requested_dtype,
-                        axes,
+                        self.axes.options(),
                         self.eval_mode,
                     )
                 )
@@ -150,6 +143,10 @@ def execute_pair(
 ) -> dict[str, Any]:
     """Normalize once, then run the same isolated measurement on both call forms."""
 
+    import torch
+
+    from proofline.experiments.measurement.inputs import _validate_supported_input_graph
+
     # Exact types avoid consulting a caller-defined __class__ while binding.
     def bind(model: Any, label: str) -> RuntimeCall:
         return (
@@ -158,10 +155,16 @@ def execute_pair(
             else RuntimeCall.live(model, inputs, label)
         )
 
+    axes = WorkloadAxes(batch_size, prompt_len, context_len)
     ref: RuntimeCall = bind(baseline, label_baseline)
     trial: RuntimeCall = bind(candidate, label_candidate)
     scope = nullcontext() if target is None else physical(target)
-    with scope as device:
+    # This must precede both optional capture and byte-range overlap checks.
+    # Outer inference mode can otherwise hide a forward AD tangent.
+    with torch.inference_mode(False), scope as device:
+        _validate_supported_input_graph(ref.inputs)
+        if trial.inputs is not ref.inputs:
+            _validate_supported_input_graph(trial.inputs)
         if device is not None:
             if device.count != 1:
                 raise ValueError("A paired benchmark predicts one device at a time")
@@ -188,9 +191,7 @@ def execute_pair(
             dtype=runtime_dtype(dtype) if device is not None else dtype,
             eval_mode=eval_mode,
             seed=seed,
-            batch_size=batch_size,
-            prompt_len=prompt_len,
-            context_len=context_len,
+            axes=axes,
         )
         return pair.execute(protocol, **options)
 
@@ -203,6 +204,7 @@ def _project_live(
         return call
     import torch
 
+    from proofline.experiments.measurement.inputs import snapshot_sources
     from proofline.host.frontends import capture_input
 
     if not isinstance(call.model, torch.nn.Module):
@@ -213,6 +215,7 @@ def _project_live(
                 "prediction_error": "A live callable has no module trace",
             },
         )
+    snapshot_sources(call.model)
     try:
         subject: SemanticInput = capture_input(
             call.model, call.inputs, dtype=dtype, gpu=device.gpu, eval_mode=eval_mode
@@ -458,15 +461,14 @@ def materialize(
             "Decoder geometry describes capacity; benchmark an executable tensor or Python image"
         )
     actual: str = runtime_dtype(dtype)
-    axes: dict[str, int] = {
-        "B": batch_size,
-        "T": prompt_len,
-        "S": prompt_len if context_len is None else context_len,
-    }
-    if any(type(n) is not int or n < 1 for n in axes.values()):
+    # Materialized call signatures must be plain Python integers.
+    if any(type(n) is not int for n in (batch_size, prompt_len)) or (
+        context_len is not None and type(context_len) is not int
+    ):
         raise ValueError(
             "Runtime batch, prompt and context lengths must be positive integers"
         )
+    axes = WorkloadAxes(batch_size, prompt_len, context_len).symbols()
     probes: dict[str, dict[str, Any]] | None = None
     with _isolated_rng_context(torch.device("cpu"), 0, seed=seed):
         if project_root is not None or factory is not None:

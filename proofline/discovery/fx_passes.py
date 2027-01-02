@@ -11,7 +11,16 @@ import torch
 import torch.fx as fx
 import torch.nn as nn
 
+from proofline.compiler.fx_rewrites import prune_unused
 from proofline.discovery.policies import FXPass
+
+
+def _replace_pointwise(node: fx.Node, result: fx.Node) -> None:
+    """An exported add or scale owns its storage; a projection may return a view."""
+    if any(user.op == "output" for user in node.users):
+        with node.graph.inserting_before(node):
+            result = node.graph.call_method("clone", (result,))
+    node.replace_all_uses_with(result)
 
 
 def _is_transpose_last2(node: fx.Node) -> fx.Node | None:
@@ -52,7 +61,7 @@ class RewriteSession:
         for phase in passes:
             rewrite = getattr(self, FXPass(phase).value)
             rewrite()
-            self.graph.graph.eliminate_dead_code()
+            prune_unused(self.graph)
         self.graph.recompile()
 
     def norm_affine(self) -> None:
@@ -363,7 +372,7 @@ class RewriteSession:
                     with gm.graph.inserting_before(lin_nd):
                         new_l = gm.graph.call_module(attr_sc, lin_nd.args, lin_nd.kwargs)
                     lin_nd.replace_all_uses_with(new_l)
-                    node.replace_all_uses_with(new_l if t_nd is lin_nd else t_nd)
+                    _replace_pointwise(node, new_l if t_nd is lin_nd else t_nd)
                     self.rewrites.append(
                         {"rule": "scalar_scale_absorption", "target": str(lin_nd.target), "scale": sc_val}
                     )
@@ -376,6 +385,7 @@ class RewriteSession:
             if (
                 node.op == "call_function"
                 and node.target in (operator.add, torch.add)
+                and not node.kwargs.keys() - {"alpha"}
                 and len(node.args) == 2
             ):
                 a_nd, b_nd = node.args
@@ -441,7 +451,7 @@ class RewriteSession:
                     gm.add_submodule(attr_name, merged)
                     with gm.graph.inserting_before(node):
                         call_m = gm.graph.call_module(attr_name, (x_shared,))
-                    node.replace_all_uses_with(call_m)
+                    _replace_pointwise(node, call_m)
                     self.rewrites.append(
                         {
                             "rule": "lora_or_distributive_linear_merge",
@@ -476,7 +486,7 @@ class RewriteSession:
                                 gm.add_submodule(attr_r, folded)
                                 with gm.graph.inserting_before(node):
                                     call_r = gm.graph.call_module(attr_r, (x_cand,))
-                                node.replace_all_uses_with(call_r)
+                                _replace_pointwise(node, call_r)
                                 self.rewrites.append(
                                     {
                                         "rule": "residual_identity_linear_fold",
@@ -495,6 +505,8 @@ class RewriteSession:
             changed_chain = False
             modules = dict(gm.named_modules())
             for node in list(gm.graph.nodes):
+                if not node.users:
+                    continue
                 if node.op == "call_module" and len(node.args) == 1 and isinstance(node.args[0], fx.Node):
                     m2 = modules.get(str(node.target))
                     prev = node.args[0]
@@ -537,6 +549,6 @@ class RewriteSession:
                                 "dims": [d_in, d_mid, d_out],
                             }
                         )
-                        gm.graph.eliminate_dead_code()
+                        prune_unused(gm)
                         changed_chain = True
                         break

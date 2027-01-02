@@ -19,6 +19,26 @@ execution backend. The paired protocol resolves the backend and preserves
 aliases and input layouts while isolating trials. A measurement-only request
 never adds a predictive forward pass to a stateful callable.
 
+A tensor snapshot must be able to represent the actual operand, including
+a view's hidden owner. Both host protocols and the standalone worker check
+ordinary strided dispatch before requesting data pointers. Reading a pointer
+can itself materialize copy-on-write storage. Inputs with a forward AD
+tangent, autograd history or hooks, inference tensors, shared CPU storage
+and storage carrying Python attributes are outside this contract. The
+host can still sample plain leaf parameters and lazy conjugate views.
+A refusal is not evidence of a numerical mismatch.
+
+For materialized host inputs, a snapshot reconstructs the owner once,
+then derives its views. A private CPU copy of a `torch.frombuffer` input
+keeps the non-resizable backing and the address modulo 64. Thus an
+unaligned vector load cannot become an aligned load just because a
+sample was copied. Absolute addresses are not preserved. The host
+reproduces version counters up to 65,536 using public increments;
+it rejects larger counters rather than resetting them. The standalone
+worker keeps its narrower [sample contract](forge.md). An explicit
+device or dtype conversion measures the converted workload, not the
+original allocation on the source device.
+
 For a live selector, pass `--constraints` or `--gpu` to also model a target.
 Python callers can use `target=machine` on either live API. The prediction
 uses a semantic capture; plain callables with no inspectable module retain
@@ -205,7 +225,11 @@ The cache and drain policies apply to accelerator measurements. The cache reques
 is bounded by the configured cap and free-memory share. Drain times are heuristics
 for asynchronous work, not per-kernel measurements. The tolerance catalog applies
 to benchmark parity and error localization. Per-call `atol` and `rtol` can override
-it separately. `extra_models` extends the list of model tokens accepted for
+it separately. Tensor parity requires a finite double-precision allowance
+`atol + rtol * abs(reference)` at every coordinate, including exact matches.
+An overflow fails the check; it is not an unlimited error budget. The error
+locator can separately refine a borderline comparison using rational arithmetic.
+`extra_models` extends the list of model tokens accepted for
 workload identity checks; variants such as PCIe and SXM still have to match.
 The [measurement policy](../proofline/experiments/policy.py)
 contains the decoders; [measurement defaults](../proofline/config/data/measurements.json)
@@ -235,7 +259,9 @@ proofline autoopt next --state build/tuning.json --batch-size 2 --json
 harnesses and receipts carry the program, binding, workload and constraint
 revisions. Keep the emitted `trial_key` for [worker retries](forge.md).
 The `harness` action returns `bench_harness_code`; `export` writes the
-parity-verified winner to `out`.
+tuning winner to `out`. Check `measurement_domain`: a `reported` winner
+is a manual research result. Neither manual nor issued worker results
+authorize deployment.
 
 A direct `--spec-json` descriptor and an `--ir` selection enter the same
 operator search. To reproduce a site's portfolio from its geometry alone,

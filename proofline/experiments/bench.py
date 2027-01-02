@@ -144,7 +144,7 @@ from proofline.experiments.measurement.inputs import (
     _materialize_seeded_graph as _materialize_seeded_graph,
     _new_empty_like_container as _new_empty_like_container,
     _reapply_lazy_view_flags as _reapply_lazy_view_flags,
-    _validate_supported_input_graph,
+    _validate_supported_input_graph as _validate_supported_input_graph,
     _verify_input_clone_disjoint as _verify_input_clone_disjoint,
 )
 from proofline.experiments.measurement.inspection import (
@@ -426,8 +426,6 @@ def _measure(
 
     if _has_meta_tensors(baseline) or _has_meta_tensors(candidate):
         raise ValueError("benchmark_pair requires materialized weights (not meta tensors).")
-    # Validate input graph (cycles, container subclasses, overlapping external buffers) BEFORE workload fingerprinting.
-    _validate_supported_input_graph(example_input)
 
     device: Device | dict[str, Any] = resolve_device(backend, allow_shared_b)
     if isinstance(device, dict):

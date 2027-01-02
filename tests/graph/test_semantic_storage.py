@@ -312,6 +312,49 @@ class Projection(nn.Module):
     assert (first.attrs["batch"], first.attrs["m"]) == (3, 2)
     assert (second.attrs["batch"], second.attrs["m"]) == (1, 6)
 
+    from proofline.host.regions import kernel_regions
+
+    sites = kernel_regions(subject, "gemm")
+    for node, site in zip((first, second), sites, strict=True):
+        assert site["dimensions"] == {
+            key: node.attrs[key] for key in ("m", "n", "k", "batch")
+        }
+
+
+@pytest.mark.parametrize(
+    ("op", "ports", "output", "expected"),
+    [
+        ("mm", [("mat2", [7, 11]), ("self", [3, 7])], [3, 11], (3, 11, 7, 1)),
+        (
+            "linear",
+            [("weight", [11, 7]), ("input", [2, 3, 7])],
+            [2, 3, 11],
+            (6, 11, 7, 1),
+        ),
+        ("matmul", [("other", [5, 7, 11]), ("input", [7])], [5, 11], (1, 11, 7, 5)),
+        ("mv", [("vec", [7]), ("input", [3, 7])], [3], (3, 1, 7, 1)),
+        ("dot", [("tensor", [7]), ("input", [7])], [], (1, 1, 7, 1)),
+        (
+            "addmm",
+            [("mat2", [7, 11]), ("input", [11]), ("mat1", [3, 7])],
+            [3, 11],
+            (3, 11, 7, 1),
+        ),
+    ],
+)
+def test_named_product_ports_bind_the_same_operands_as_their_geometry(
+    op, ports, output, expected
+) -> None:
+    from proofline.host.regions import product_operands, region_dimensions
+
+    inputs = [{"role": role, "shape": shape} for role, shape in ports]
+    site = {"op": op, "inputs": inputs, "output_shape": output}
+    left, right = product_operands(site)
+    assert left is inputs[-1] and right is inputs[0]
+    assert region_dimensions(site, "gemm") == dict(
+        zip(("m", "n", "k", "batch"), expected, strict=True)
+    )
+
 
 def test_sampled_typed_traffic_across_check_fit_and_solve() -> None:
     import torch

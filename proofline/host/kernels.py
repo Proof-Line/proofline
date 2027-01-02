@@ -23,6 +23,7 @@ from proofline.host.regions import (
     scaffold_dimensions,
     select_site,
 )
+from proofline.host.workload import WorkloadAxes
 
 if TYPE_CHECKING:
     from proofline.compiler.fx_triton_codegen import LiveModule
@@ -182,21 +183,6 @@ def _problem(
     return params
 
 
-def _workload(
-    batch_size: int, prompt_len: int, context_len: int | None, training: bool
-) -> Site:
-    from proofline._utils import strict_bool, strict_int
-
-    return {
-        **({"training": True} if strict_bool(training, "training") else {}),
-        "batch_size": strict_int(batch_size, "batch_size", min_val=1),
-        "prompt_len": strict_int(prompt_len, "prompt_len", min_val=1),
-        "context_len": strict_int(context_len, "context_len", min_val=1)
-        if context_len is not None
-        else None,
-    }
-
-
 def schedule_ir(
     subject: SemanticInput | None,
     target: ConstraintIR | GPU | str,
@@ -215,7 +201,7 @@ def schedule_ir(
         subject = SemanticInput.coerce(subject)
     if family is not None and family not in ("attention", "gemm", "moe", "reduction"):
         raise ValueError(f"Unknown schedule family: {family!r}")
-    workload: Site = _workload(batch_size, prompt_len, context_len, training)
+    workload = WorkloadAxes(batch_size, prompt_len, context_len).options(training=training)
     with physical(target, num_gpus=1) as bound:
         operator: Operator = _operator(subject, family, region, workload, options)
         params: Site = _problem(operator, bound.constraints, options, "schedule")
@@ -234,9 +220,7 @@ def schedule_ir(
                 **bound.identity(subject),
                 "region": _descriptor(site),
                 "workload_dtype": workload_dtype,
-                "workload_revision": subject.workload_revision(
-                    **workload, dtype=workload_dtype, region=site["id"]
-                ),
+                "workload_revision": subject.site_revision(site["id"], workload_dtype, **workload),
             }
         result: Site = solve_schedule(
             operator.family, device=bound.constraints, kwargs=params, use_z3=use_z3
@@ -615,7 +599,7 @@ def forge_ir(
         "audit-kernel",
     ):
         raise ValueError("family selects the scaffold, microkernel, or audit_kernel operation")
-    workload: Site = _workload(batch_size, prompt_len, context_len, training)
+    workload = WorkloadAxes(batch_size, prompt_len, context_len).options(training=training)
     if action in ("fx_codegen", "fx-codegen"):
         from proofline.compiler.semantic_codegen import lower_semantic_to_triton
 
@@ -634,10 +618,8 @@ def forge_ir(
             operator: Operator = _operator(subject, family, region, workload, options)
             result: Site = _scaffold(operator, bound.constraints, options, subject)
             if operator.site is not None and subject is not None:
-                result["workload_revision"] = subject.workload_revision(
-                    **workload,
-                    region=operator.site["id"],
-                    dtype=result["workload_dtype"],
+                result["workload_revision"] = subject.site_revision(
+                    operator.site["id"], result["workload_dtype"], **workload
                 )
             return result
         if action in ("launch", "iterate"):

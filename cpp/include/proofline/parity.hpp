@@ -17,6 +17,7 @@ struct Result {
     double max_absolute{};
     double max_relative{};
     double max_normalized{};
+    bool finite_tolerance{true};
 };
 
 [[nodiscard]] Result

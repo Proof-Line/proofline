@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Mapping
+from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
 if TYPE_CHECKING:
     from proofline.hardware.constraints import ConstraintIR
@@ -12,6 +12,32 @@ if TYPE_CHECKING:
 from proofline.experiments.errors.scalars import (
     _finite_float_or_none,
 )
+
+
+class StaticIssues(NamedTuple):
+    bound_exceeded: bool
+    high: bool
+    incomplete: bool
+
+
+def static_issues(static_check: Mapping[str, Any] | None) -> StaticIssues:
+    """Project the same obligations during live diagnosis and evidence replay."""
+    if static_check is None:
+        return StaticIssues(False, False, False)
+    exceeded = bool(
+        static_check.get("exceeds_static_rounding_bound")
+        and not static_check.get("observed_nonfinite")
+    )
+    high = any(
+        isinstance(finding, Mapping) and str(finding.get("severity") or "").strip().lower() == "high"
+        for finding in static_check.get("findings") or []
+    )
+    incomplete = (
+        static_check.get("analysis_complete") is False
+        or static_check.get("budget_exhausted") is True
+        or str(static_check.get("status") or "pass").strip().lower() not in ("pass", "warn")
+    )
+    return StaticIssues(exceeded, high, incomplete)
 
 
 def _run_ptx_static_error_check(

@@ -51,6 +51,15 @@ bind_scans(py::module_& m) {
         .def_readonly("depth", &Alternative::depth)
         .def_readonly("wall_us", &Alternative::wall_us)
         .def_readonly("feasible", &Alternative::feasible)
+        .def_readonly("scratch", &Alternative::scratch)
+        .def_property_readonly(
+            "regime",
+            [](const Alternative& a) -> std::optional<int> {
+                if (!a.regime)
+                    return std::nullopt;
+                return static_cast<int>(*a.regime);
+            }
+        )
         .def_property_readonly("scheme", [](const Alternative& a) {
             return static_cast<int>(a.scheme);
         });

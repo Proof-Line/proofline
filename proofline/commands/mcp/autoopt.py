@@ -103,6 +103,8 @@ def description() -> dict[str, Any]:
             "JSON-persisted multi-round calibrated optimization sessions ('init', 'next', 'observe', 'propose', 'record', 'status', 'harness', 'export'), "
             "or translate PTX/ptxas/SASS/NCU/parity evidence into concrete mutated kernel configs & Triton code ('mutate'). "
             "Use spec or an inline ir plus optional region and linkage fields. Select gpu or inline constraints for plan, init and mutate. Session actions reuse the saved target. "
+            "Use observe with complete benchmark_trial results for issued entries. "
+            "Manual record is for proposals without a worker entry. Export does not authorize deployment. "
             "Omit floor_us to estimate the current reduction geometry; other operators inherit the configured floor."
         ),
         "inputSchema": {
@@ -181,7 +183,7 @@ def description() -> dict[str, Any]:
                         "error_report",
                         "bench_report",
                     ],
-                    req=["state_path", "candidate_id", "measured_us"],
+                    req=["state_path", "candidate_id", "measured_us", "parity_passed"],
                 ),
                 _act_branch(
                     "mutate",
@@ -319,8 +321,9 @@ def _observe(args: dict[str, Any]) -> dict[str, Any]:
 def _record(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
-    if "measured_us" not in args:
-        raise ValueError("proofline_autoopt(record) requires 'measured_us'")
+    for name in ("measured_us", "parity_passed"):
+        if name not in args:
+            raise ValueError(f"proofline_autoopt(record) requires {name!r}")
     for dk_o in ("error_report", "bench_report"):
         if dk_o in args and not isinstance(args[dk_o], dict):
             raise ValueError(f"'{dk_o}' must be an object if provided")
@@ -330,7 +333,7 @@ def _record(args: dict[str, Any]) -> dict[str, Any]:
     return OperatorOptSession.load(_req_nonempty_str(args, "state_path")).record_trial(
         _req_nonempty_str(args, "candidate_id"),
         _req_strict_float(args, "measured_us", 1.0, min_val=0.0, exclusive_min=True),
-        parity_passed=_req_strict_bool(args, "parity_passed", True),
+        parity_passed=args["parity_passed"],
         max_abs_diff=_req_strict_float(args, "max_abs_diff", 0.0, min_val=0.0)
         if "max_abs_diff" in args
         else None,
@@ -383,7 +386,7 @@ def _harness(args: dict[str, Any]) -> dict[str, Any]:
     from proofline.compiler.op_autoopt import OperatorOptSession
 
     session: OperatorOptSession = OperatorOptSession.load(_req_nonempty_str(args, "state_path"))
-    return {**session.status(), "bench_harness_code": session.state["bench_harness_code"]}
+    return {**session.status(), "bench_harness_code": session.worker_source()}
 
 
 def _export(args: dict[str, Any]) -> dict[str, Any]:

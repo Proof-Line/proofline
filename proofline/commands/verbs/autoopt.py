@@ -158,12 +158,14 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     prc: CommandParser = sub.add_parser(
         "record",
-        help="Record measured trial + hardware evidence and spawn mutated next candidate",
+        help="Report a manual trial without a worker entry; use observe for issued trials",
     )
     prc.add_argument("--state", required=True)
     prc.add_argument("--candidate-id", required=True)
     prc.add_argument("--measured-us", type=float, required=True)
-    prc.add_argument("--parity-failed", action="store_true")
+    parity = prc.add_mutually_exclusive_group(required=True)
+    parity.add_argument("--parity-passed", action="store_true")
+    parity.add_argument("--parity-failed", dest="parity_passed", action="store_false")
     prc.add_argument("--max-abs-diff", type=float, default=None)
     prc.add_argument("--ptx", default=None)
     prc.add_argument("--ptxas-log", default=None)
@@ -173,7 +175,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 
     ph: CommandParser = sub.add_parser(
         "harness",
-        help="Export the runnable paired benchmark & FP32 parity harness from a session",
+        help="Export the paired benchmark and parity harness from a session",
     )
     ph.add_argument("--state", required=True)
     ph.add_argument("--out", default=None)
@@ -186,7 +188,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     pst.add_argument("--json", action="store_true")
 
     pex: CommandParser = sub.add_parser(
-        "export", help="Export winning parity-verified kernel source from a session"
+        "export", help="Export the tuning winner for inspection, not as a verified replacement"
     )
     pex.add_argument("--state", required=True)
     pex.add_argument("--out", required=True)
@@ -312,7 +314,7 @@ def _cmd_autoopt(argv: list[str]) -> None:
         rep = OperatorOptSession.load(a.state).record_trial(
             a.candidate_id,
             a.measured_us,
-            parity_passed=not a.parity_failed,
+            parity_passed=a.parity_passed,
             max_abs_diff=a.max_abs_diff,
             ptx_source=a.ptx,
             ptxas_log=a.ptxas_log,
@@ -321,7 +323,7 @@ def _cmd_autoopt(argv: list[str]) -> None:
         )
     elif a.action == "harness":
         sess = OperatorOptSession.load(a.state)
-        code: str = str(sess.state["bench_harness_code"])
+        code: str = sess.worker_source()
         if a.out:
             with open(a.out, "w", encoding="utf-8") as fh:
                 fh.write(code)

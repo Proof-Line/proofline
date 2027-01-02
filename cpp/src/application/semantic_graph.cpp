@@ -92,11 +92,69 @@ namespace {
 std::size_t
 position(const TensorSite& site, std::string_view role, std::size_t fallback) {
     for (std::size_t i = 0; i < site.inputs.size(); ++i)
-        if (site.inputs[i].role == role)
+        if (matches_parameter(role, site.inputs[i].role))
             return i;
     return fallback;
 }
 
+std::uint64_t
+volume(std::span<const std::uint64_t> axes) {
+    std::uint64_t count = 1;
+    for (const auto size : axes) {
+        if (size && count > std::numeric_limits<std::uint64_t>::max() / size)
+            throw std::overflow_error("product geometry exceeds uint64");
+        count *= size;
+    }
+    return count;
+}
+} // namespace
+
+std::optional<ProductPorts>
+product_ports(const TensorSite& site) {
+    const auto& op = site.op;
+    // The final two required slots are the matrix operands. Optional
+    // epilogues and an initial additive operand do not change their roles.
+    static constexpr std::string_view dot[]{"input", "tensor"};
+    if (op != "dot" && classify_operator(op) != OperatorClass::Product)
+        return std::nullopt;
+    const auto count = op == "dot" ? 2 : input_prefix(op);
+    const auto roles = op == "dot" ? ParameterNames(dot) : parameter_names(op);
+    if (count < 2 || site.inputs.size() < count || roles.size() < count)
+        return std::nullopt;
+    const auto left = position(site, roles[count - 2], count - 2);
+    const auto right = position(site, roles[count - 1], count - 1);
+    if (left == right)
+        return std::nullopt;
+    return ProductPorts{left, right};
+}
+
+std::optional<ProductShape>
+product_shape(
+    std::string_view op,
+    std::span<const std::uint64_t> left,
+    std::span<const std::uint64_t> right,
+    std::span<const std::uint64_t> output,
+    bool flatten_left
+) {
+    if (left.empty() || right.empty())
+        return std::nullopt;
+    const auto k = left.back();
+    const bool linear = op == "linear";
+    std::uint64_t n = 1;
+    if (right.size() > 1)
+        n = right[right.size() - (linear ? 2 : 1)];
+    if (right.size() <= 2 && flatten_left)
+        return ProductShape{volume(left.first(left.size() - 1)), n, k, 1};
+
+    // A vector is promoted to a matrix and its synthetic axis then removed.
+    const std::size_t axes = (left.size() > 1) + (right.size() > 1);
+    if (output.size() < axes)
+        return std::nullopt;
+    const auto m = left.size() > 1 ? left[left.size() - 2] : 1;
+    return ProductShape{m, n, k, volume(output.first(output.size() - axes))};
+}
+
+namespace {
 graph::Contraction
 contraction(
     const TensorSite& site,
@@ -106,47 +164,23 @@ contraction(
 ) {
     const auto& operands = site.inputs;
     auto bytes = [&](const auto& value) { return element_bytes(value, weights, activations); };
-    if (site.kind == "gemm"
-        && operands.size() >= 2
-        && site.op != "grouped_linear"
-        && site.op != "feed_forward") {
-        const bool bias = site.op == "addmm" || site.op == "baddbmm";
-        const bool linear = site.op == "linear";
-        const auto i = position(
-            site,
-            site.op == "baddbmm" ? "batch1"
-            : bias               ? "mat1"
-                                 : "input",
-            bias ? 1 : 0
-        );
-        const auto j = position(
-            site,
-            linear                 ? "weight"
-            : site.op == "baddbmm" ? "batch2"
-            : site.op == "matmul"  ? "other"
-                                   : "mat2",
-            bias ? 2 : 1
-        );
-        if (i >= operands.size() || j >= operands.size())
+    if (site.kind == "gemm") {
+        auto ports = product_ports(site);
+        if (!ports)
             return {};
+        const auto [i, j] = *ports;
         const auto& a = operands[i];
         const auto& b = operands[j];
-        if (a.shape.empty() || b.shape.size() < 2)
-            return {};
-        const double k = a.shape.back();
-        const double n = linear ? b.shape[b.shape.size() - 2] : b.shape.back();
-        if (!k || !n)
-            return {};
-        const double m = (linear || b.shape.size() == 2) && flatten_rows(a) ? a.elements / k
-                         : a.shape.size() > 1 ? a.shape[a.shape.size() - 2]
-                                              : 1.;
-        if (!m)
+        const auto shape =
+            product_shape(site.op, a.shape, b.shape, site.output.shape, flatten_rows(a));
+        // Vector products have geometry but no tiled matrix cost descriptor.
+        if (!shape || !shape->m || !shape->n || !shape->k || b.shape.size() < 2)
             return {};
         return graph::GemmDesc{
-            m,
-            n,
-            k,
-            site.output.elements / (m * n),
+            double(shape->m),
+            double(shape->n),
+            double(shape->k),
+            double(shape->batch),
             bytes(a),
             bytes(b),
             bytes(site.output),

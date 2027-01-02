@@ -58,12 +58,16 @@ bind_discovery(py::module_& m) {
         .def_readonly("lhs", &Step::lhs)
         .def_readonly("rhs", &Step::rhs)
         .def_readonly("output", &Step::output)
-        .def_readonly("cost", &Step::cost);
+        .def_readonly("cost", &Step::cost)
+        .def_readonly("temporary_bytes", &Step::temporary_bytes)
+        .def_readonly("modeled_launches", &Step::modeled_launches);
     py::class_<Path>(m, "Path")
         .def_readonly("steps", &Path::steps)
         .def_readonly("total", &Path::total)
         .def_readonly("intermediate_bytes", &Path::intermediate_bytes)
-        .def_readonly("width", &Path::width);
+        .def_readonly("width", &Path::width)
+        .def_readonly("peak_live_bytes", &Path::peak_live_bytes)
+        .def_readonly("peak_live_step", &Path::peak_live_step);
     m.def(
         "contract",
         &contract,
@@ -72,6 +76,23 @@ bind_discovery(py::module_& m) {
         py::arg("dimensions"),
         py::arg("machine"),
         py::arg("exact"),
+        py::call_guard<py::gil_scoped_release>()
+    );
+    py::class_<Join>(m, "Join").def(
+        py::init<std::size_t, std::size_t, std::optional<std::string>>(),
+        py::arg("lhs"),
+        py::arg("rhs"),
+        py::arg("output") = std::nullopt
+    );
+    m.def(
+        "price_joins",
+        &price_joins,
+        py::arg("operands"),
+        py::arg("output"),
+        py::arg("dimensions"),
+        py::arg("machine"),
+        py::arg("operand_bytes"),
+        py::arg("joins"),
         py::call_guard<py::gil_scoped_release>()
     );
     m.def(

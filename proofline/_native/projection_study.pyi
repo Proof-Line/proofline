@@ -23,6 +23,7 @@ class Study:
     memory_seconds: float
     floor_seconds: float
     paths: list[Path] | None
+    binary_frontier: list[Path] | None
     binding: str
 
 def analyze(
@@ -38,5 +39,6 @@ def analyze(
     tolerance: float,
     exact_operand_limit: int | None,
     operand_bytes: Sequence[float] = (),
+    search_frontier: bool = False,
     /,
 ) -> tuple[Study, list[Certificate]]: ...

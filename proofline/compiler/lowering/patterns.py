@@ -88,6 +88,7 @@ def _extract_sample_args(sample_input: Any) -> tuple[Any, ...]:
                 torch.randn(
                     tuple(int(d) for d in sample_input),
                     generator=g,
+                    device="cpu",
                     dtype=torch.float32,
                 ),
             )

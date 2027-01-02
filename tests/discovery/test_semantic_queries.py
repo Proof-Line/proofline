@@ -63,6 +63,7 @@ def machine() -> pl.ConstraintIR:
         ("discover", "egraph", {"region": 1, "dtype": "kept16"}, ["--region", "1", "--dtype", "kept16"]),
         ("discover", "expr", {"region": "softmax"}, ["--region", "softmax"]),
         ("discover", "einsum", {}, []),
+        ("discover", "einsum", {"search_frontier": True}, ["--frontier"]),
         ("discover", "semiring", {}, []),
         (
             "discover",
@@ -135,6 +136,10 @@ def test_paired_search(
     elif action == "einsum":
         assert cli["equation"] == "mk,kl,ln->mn"
         assert cli["dimensions"] == {"m": 12, "k": 64, "l": 64, "n": 64}
+        if options.get("search_frontier"):
+            assert cli["binary_frontier"]["paths"][0]["peak_live_intermediate_bytes"] == 12 * 64 * 2
+        else:
+            assert "binary_frontier" not in cli
     elif action in ("semiring", "monoid"):
         assert cli["dimensions"] == {"num_rows": 12, "hidden_dim": 64}
         assert cli["associative" if action == "semiring" else "exact_monoid_found"]
@@ -152,6 +157,8 @@ def test_select_invocations_and_reject_conflicting_geometry(network: pl.Semantic
         pl.discover_ir(network, "h100", region="matmul")
     with pytest.raises(ValueError, match="Ambiguous"):
         pl.pareto_ir(network, "h100", action="operator", op_family="gemm")
+    with pytest.raises(ValueError, match="einsum only"):
+        pl.discover_ir(network, "h100", action="egraph", search_frontier=True)
     with pytest.raises(ValueError, match="conflicts"):
         pl.pareto_ir(network, "h100", action="operator", region=0, m=32)
     inner: Record = pl.discover_ir(network, "h100", action="einsum", region=0)

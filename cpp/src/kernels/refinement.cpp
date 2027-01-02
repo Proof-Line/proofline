@@ -68,22 +68,32 @@ apply(
 } // namespace
 
 Plan
-refine(const Evidence& e, const LaunchReview& launch, const Policy& policy, Schedule seed) {
+review_correctness(const Evidence& e) {
     if (e.measured_us && (!std::isfinite(*e.measured_us) || *e.measured_us <= 0))
         throw std::invalid_argument("Refinement timing must be finite and positive");
     Plan plan{};
+    const auto flag = [&](Action action, std::size_t source = 0) {
+        plan.steps.push_back({action, 1, source, 0., {}, {}});
+    };
+    for (std::size_t i = 0; i < e.ptx_errors; ++i)
+        flag(Action::Ptx, i);
+    if (e.verifier_failed && !e.ptx_errors)
+        flag(Action::Parse);
+    plan.blocked_by_ptx = !plan.steps.empty();
+    if (e.diagnosed_error)
+        flag(Action::Numerics);
+    else if (e.benchmark_failed)
+        flag(Action::Locate);
+    plan.goal = plan.steps.empty() ? Goal::Measure : Goal::Correctness;
+    return plan;
+}
+
+Plan
+refine(const Evidence& e, const LaunchReview& launch, const Policy& policy, Schedule seed) {
+    Plan plan = review_correctness(e);
     const auto add = [&](Action action, int priority, std::size_t source = 0, double saved = 0.) {
         plan.steps.push_back({action, priority, source, saved, {}, {}});
     };
-    for (std::size_t i = 0; i < e.ptx_errors; ++i)
-        add(Action::Ptx, 1, i);
-    if (e.verifier_failed && !e.ptx_errors)
-        add(Action::Parse, 1);
-    plan.blocked_by_ptx = e.verifier_failed || e.ptx_errors > 0;
-    if (e.diagnosed_error)
-        add(Action::Numerics, 1);
-    else if (e.benchmark_failed)
-        add(Action::Locate, 1);
     if (launch.switch_regime && launch.current_us > launch.recommended_us * policy.upgrade_ratio)
         add(Action::Launch,
             launch.current_tax_pct >= policy.launch_tax_pct ? 2 : 3,
@@ -128,13 +138,11 @@ refine(const Evidence& e, const LaunchReview& launch, const Policy& policy, Sche
         if (launch.recommended_us > 0.)
             plan.headroom = *e.measured_us / launch.recommended_us;
     }
-    if (plan.blocked_by_ptx || e.diagnosed_error || e.benchmark_failed)
-        plan.goal = Goal::Correctness;
-    else if (
-        plan.efficiency
+    if (plan.goal == Goal::Correctness)
+        return plan;
+    if (plan.efficiency
         && *plan.efficiency >= policy.target_efficiency
-        && (plan.steps.empty() || plan.steps.front().priority > 2)
-    )
+        && (plan.steps.empty() || plan.steps.front().priority > 2))
         plan.goal = Goal::Converged;
     else
         plan.goal = plan.steps.empty() ? Goal::Measure : Goal::Apply;

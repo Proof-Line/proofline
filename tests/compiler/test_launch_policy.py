@@ -67,6 +67,32 @@ def test_custom_stack_and_launch_from_toml(tmp_path: Path) -> None:
         compare_host_device_stacks(4.0, "h100", stacks=[("static_ffi", "new_kernel")])
 
 
+def test_subnanosecond_launch_differences_survive_regime_selection() -> None:
+    plan = plan_launch_strategy(
+        1.0001,
+        "h100",
+        num_kernels_in_chain=1,
+        has_host_sync=True,
+        triton_python_wrapper_us=10.00025,
+        cpp_aot_wrapper_us=10,
+    )
+    eager, aot, graph = plan["regimes"][:3]
+    assert not graph["feasible"]
+    assert plan["recommended_regime"] == aot["regime"]
+    assert plan["kernel_exec_floor_us"] == 1.0001
+    assert plan["recommended_wall_us"] == aot["total_wall_us"] == 1.0001 + 10
+    assert eager["total_wall_us"] == 1.0001 + 10.00025
+    assert aot["speedup_vs_eager_triton_x"] == eager["total_wall_us"] / aot["total_wall_us"]
+
+
+def test_launch_tax_threshold_is_not_a_display_comparison() -> None:
+    at = plan_launch_strategy(72.0, "h100", num_kernels_in_chain=1)
+    below = plan_launch_strategy(72.01, "h100", num_kernels_in_chain=1)
+    assert at["launch_dominates_eager"] and at["eager_launch_tax_pct"] == 20
+    assert not below["launch_dominates_eager"]
+    assert below["eager_launch_tax_pct"] == 18 / (72.01 + 18) * 100
+
+
 def test_register_neighbors_follow_the_bound_team_and_profile() -> None:
     stock: ConstraintIR = compile_constraints("h100")
     assert _step_down_reg_cliff(128, stock, 4) == 96
@@ -333,7 +359,7 @@ def test_detached_session_regenerates_trials_from_saved_joint_domain(tmp_path: P
         resumed: OperatorOptSession = OperatorOptSession.load(path)
         assert ConstraintIR.from_dict(resumed.state["constraint_ir"]) == target
         for cid in original_ids:
-            resumed.record_trial(cid,30)
+            resumed.record_trial(cid, 30, parity_passed=True)
         proposals = [r for r in resumed.next_batch(4) if r["backend"] == "triton"]
         assert proposals
         for trial in proposals:

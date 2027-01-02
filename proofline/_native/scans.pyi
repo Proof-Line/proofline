@@ -16,6 +16,8 @@ class Chunk:
 
 class Alternative:
     scheme: int
+    regime: int | None
+    scratch: float | None
     depth: int
     wall_us: float
     feasible: bool

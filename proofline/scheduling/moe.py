@@ -245,7 +245,7 @@ def _solve_moe_grouped_gemm_schedule_impl(
             "active_ctas_per_sm": c.resident if cap.occupancy_model_supported else None,
             "requires_paired_up_gate_layout": paired,
             "contiguous_up_gate_layout_compatible": not paired,
-            "est_effective_us": round(c.seconds * 1e6, 3),
+            "est_effective_us": c.seconds * 1e6,
             "binding": resources[c.binding],
         }
 

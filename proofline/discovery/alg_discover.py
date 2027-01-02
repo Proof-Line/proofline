@@ -77,6 +77,12 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
                 f"  Joint DAG  : {st['selection_source']} / {joint['stop']} ({joint['scored']} priced, "
                 f"{joint['trials']} trials); saturation fixed point={st['saturation_fixed_point']}"
             )
+        schedule = st.get("schedule_search")
+        if schedule and schedule["max_trials"]:
+            lines.append(
+                f"  Placement  : {schedule['stop']} ({schedule['trials']} extra schedules); "
+                f"rescheduled={schedule['selected_alternative']}"
+            )
         lines.append(f"  Baseline   : {b['expression']} -> {b['wall_us']:.3f} us | {b['flops']/1e6:.2f} MFLOP | {b['hbm_bytes']/1e6:.2f} MB | {b['kernels']} kernels")
         lines.append(f"  Discovered : {d['expression']} -> {d['wall_us']:.3f} us | {d['flops']/1e6:.2f} MFLOP | {d['hbm_bytes']/1e6:.2f} MB | {d['kernels']} kernels")
         lines.append(f"  Gain       : {report['speedup_x']:.2f}x wall | {report['flop_reduction_x']:.2f}x FLOPs | {report['hbm_reduction_x']:.2f}x HBM | stable={d['stability']['stable']}")
@@ -85,7 +91,13 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
             for rc in report["rejected_candidates"][:4]:
                 lines.append(f"    - {rc['op']} ({rc['reason']}): wall={rc['wall_us_if_used']} us, amp={rc['stability']['amplification_factor']}x")
         w = report.get("numerical_equivalence_witness") or {}
-        if w.get("verified") is not None:
+        if w.get("scope") == "preset_example":
+            lines.append(f"  Example    : {w.get('witness', '')} verified={w['verified']}")
+        sample = report.get("extraction_witness")
+        if sample:
+            outcome = sample["verified"]
+            lines.append(f"  Sample     : selected DAG: verified={outcome if outcome is not None else 'unknown'}")
+        elif w.get("verified") is not None:
             lines.append(f"  Witness    : verified={w['verified']} ({w.get('witness', '')})")
         return "\n".join(lines)
 
@@ -97,6 +109,15 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         lines.append(f"  HBL Dual   : alpha={hbl['asymptotic_hbl_exponent_alpha']} ({hbl['strong_duality_certificate']}) | tile_exponents={hbl['asymptotic_dual_tile_exponents']}")
         lines.append(f"  LR Tree    : {lr['total_wall_us']:.3f} us | {lr['total_flops']/1e6:.2f} MFLOP | {lr['total_hbm_bytes']/1e6:.2f} MB | tw={lr['treewidth']}")
         lines.append(f"  HW Tree    : {hw['total_wall_us']:.3f} us | {hw['total_flops']/1e6:.2f} MFLOP | {hw['total_hbm_bytes']/1e6:.2f} MB | tw={hw['treewidth']} ({report['speedup_x'] if 'speedup_x' in report else report['speedup_vs_lr_x']:.2f}x vs LR)")
+        if "binary_frontier" in report:
+            frontier = report["binary_frontier"]
+            lines.append(f"  Binary frontier: {frontier['stop']} (depth first, live factors only)")
+            for path in frontier["paths"]:
+                lines.append(
+                    f"    {path['peak_live_intermediate_bytes']:g} B live | "
+                    f"{path['total_wall_us']:.4f} us | {path['total_hbm_bytes']:g} B traffic | "
+                    f"{path['total_flops']:g} FLOP"
+                )
         for lv_name in ("registers_sm", "smem_sm", "l2_to_hbm"):
             lv = hbl["memory_levels"][lv_name]
             lines.append(f"  {lv_name:<12}: Q_HBL >= {lv['q_hbl_lower_bound_mb']:.3f} MB ({lv['io_amplification_vs_compulsory_x']:.2f}x comp) | opt_tiles={lv['optimal_tile_sizes']}")
@@ -109,7 +130,7 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         if kind == "semiring_online_monoid":
             lines.append(f"  Monoid     : {report['monoid_operator']}")
             lines.append(f"  Passes     : {report['naive_hbm_passes']} -> {report['online_hbm_passes']} HBM passes | {report['naive_wall_us']:.3f} -> {report['online_wall_us']:.3f} us ({report['speedup_x']:.2f}x)")
-        elif not report["associative"]:
+        elif "algorithms" not in report:
             fw = report.get("falsification_witness")
             if fw:
                 lines.append(f"  Falsified  : {fw['nonlinearity']} (gap={fw['discrepancy']})")
@@ -118,9 +139,17 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
             lines.append(f"  Exact Rec  : {report['recommended_exact_strategy']}")
         else:
             lines.append(f"  Semiring   : {report['semiring_operator']} | Blelloch depth drop={report['depth_reduction_blelloch_x']}x | opt_chunk C*={report['optimal_chunk_size']}")
-            lines.append(f"  Recommended: {report['recommended_algorithm']} ({report['speedup_vs_sequential_eager_x']:.2f}x vs eager, {report['speedup_vs_sequential_graph_x']:.2f}x vs CUDA Graph)")
+            comparison = f"{report['speedup_vs_sequential_eager_x']:.2f}x vs eager"
+            graph_gain = report["speedup_vs_sequential_graph_x"]
+            if graph_gain is not None:
+                comparison += f", {graph_gain:.2f}x vs CUDA Graph"
+            lines.append(f"  Recommended: {report['recommended_algorithm']} ({comparison})")
             for alg in report["algorithms"]:
-                lines.append(f"    - {alg['algorithm']:<34} depth={alg['depth']:<6} wall={alg['wall_us']:.3f} us  TC={alg['uses_tensor_cores']}")
+                status = "" if alg.get("feasible", True) else " (infeasible)"
+                lines.append(
+                    f"    - {alg['algorithm']:<34} depth={alg['depth']:<6} "
+                    f"wall={alg['wall_us']:.3f} us  TC={alg['uses_tensor_cores']}{status}"
+                )
         return "\n".join(lines)
 
     if kind == "fx_algebraic_discovery":
@@ -132,7 +161,11 @@ def format_discover_report(report: Mapping[str, Any]) -> str:
         lines.append(f"  After      : {a['floor_us']:.3f} us | {a['flops']/1e6:.2f} MFLOP | {a['bytes_moved']/1e6:.2f} MB | {a['kernels']} kernels")
         lines.append(f"  Gain       : {report['speedup_est_x']:.2f}x floor | {report['flop_reduction_x']:.2f}x FLOPs | {report['bytes_reduction_x']:.2f}x bytes")
         if p.get("checked"):
-            lines.append(f"  FP32 Parity: passed={p['passed']} | max_abs={p['max_abs_diff_fp32']} | max_rel={p['max_rel_diff_fp32']}")
+            absolute = p.get("max_abs_diff", p.get("max_abs_diff_fp32"))
+            relative = p.get("max_rel_diff", p.get("max_rel_diff_fp32"))
+            lines.append(f"  Sample     : passed={p['passed']} | max_abs={absolute} | max_rel={relative}")
+        if report.get("kept_original_reason"):
+            lines.append(f"  Kept eager : {report['kept_original_reason']}")
         return "\n".join(lines)
 
     return json.dumps(report, indent=2, ensure_ascii=False)

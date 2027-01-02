@@ -9,12 +9,20 @@ proofline discover einsum 'ab,bc,cd->ad' --dims a=2048,b=32,c=2048,d=32 --gpu h1
 
 Compare `left_to_right_baseline`, `flop_optimal_tree` and
 `hardware_optimal_tree`. Read each tree's `steps`, `total_flops`,
-`peak_intermediate_bytes` and `total_wall_us`. Contracting `bc,cd->bd`
+`peak_live_intermediate_bytes` and `total_wall_us`. The legacy
+`peak_intermediate_bytes` is the largest single factor. Neither number
+bounds library workspace. Contracting `bc,cd->bd`
 first creates a 32x32 intermediate instead of 2048x2048. Here the work
 drops 64x; `speedup_vs_lr_x` compares **modeled time**, which also
 accounts for traffic and launch costs. Even a large FLOP saving can tie
 on latency. Check the search scope: above the configured exact operand
 limit the planner uses greedy selection.
+
+For a memory trade-off, add `--frontier` (SDK/MCP: `search_frontier`).
+Read `binary_frontier.stop` before using `paths`: only `exhausted`
+covers the depth-first binary search space. Pick the last path within
+the logical peak cap; other execution orders and library memory are
+outside this comparison.
 
 Use `hbl_multilevel_bound` for communication limits. Read
 `proofline skill schedule` to tile the chosen contraction steps. The
@@ -26,6 +34,22 @@ when weights change. For recurrences or streaming reductions inspect
 check parity at the requested precision before adopting an alternative.
 Inspect `egraph_stats.joint_search`: complete extraction covers the
 generated graph only. Check saturation and node limits separately.
+Compare `baseline_dag` and `selected_dag` before attributing a launch
+saving to fusion. By default only a single-use matrix product can absorb
+a frozen bias. Set `catalogs.algebra.egraph.max_schedule_trials` above
+zero to compare storing and recomputing products for those epilogues.
+Read `egraph_stats.schedule_search` separately from DAG coverage. Check
+`discovered.steps` even if the DAG did not change: each `epilogue` pays
+for its own product. This models a schedule, not a fused implementation.
+Use `extraction_witness` for the selected DAG on reduced synthetic
+inputs. A null verdict is unknown. Never transfer a `preset_example`
+from `numerical_equivalence_witness` to the selected algorithm or kernel.
+
+For live `fx` or `recurrence-fx`, check the initial eager-to-FX sample
+separately from the target estimate. A capture refusal can mean the FX
+proxy took another branch. Do not normalize the inputs to bypass it.
+For `fx`, inspect `promoted`, `kept_original_reason` and `numerical_parity`.
+Skipping verification prices the proposal but returns the eager snapshot.
 
 ## Check a probabilistic fallback
 

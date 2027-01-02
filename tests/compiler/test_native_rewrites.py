@@ -74,6 +74,35 @@ def test_writes_through_views_and_unused_inplace_outputs(semantics: str) -> None
     torch.testing.assert_close(compiled(x.clone()), original(x.clone()))
 
 
+@pytest.mark.parametrize("sample_alias", [True, False])
+def test_a_later_write_can_alias_another_placeholder(sample_alias: bool) -> None:
+    class Save(nn.Module):
+        def forward(self, x: Tensor, y: Tensor) -> Tensor:
+            saved = x + 0
+            local = x.sin() + 0
+            y.view(-1).add_(1)
+            return saved * 2 + x + local
+
+    model = Save()
+    example = torch.ones(3)
+    other = example if sample_alias else torch.zeros(3)
+    gm = fx.symbolic_trace(model)
+    ShapeProp(gm).propagate(example.clone(), other.clone())
+    decisions = plan_fx_rewrites(gm, semantics="algebraic")
+    assert [(d.action, d.operands) for d in decisions] == [("substitute", ("sin",))]
+
+    opt, stats = optimize_fx_module(model, (example, other), tcb="off")
+    assert isinstance(opt, fx.GraphModule)
+    assert stats["zero_identity_eliminated"] == 1
+    assert example._version == other._version == 0
+    original = torch.arange(4.0)
+    actual = original.clone()
+    for _ in range(3):
+        expected = model(original[:3], original[1:])
+        torch.testing.assert_close(opt(actual[:3], actual[1:]), expected)
+        assert torch.equal(actual, original) and actual._version == original._version
+
+
 def test_reuse_respects_input_roles_and_literal_signatures() -> None:
     class Expressions(nn.Module):
         def forward(self, x: Tensor, y: Tensor) -> Tensor:

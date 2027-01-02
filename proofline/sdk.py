@@ -9,6 +9,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from proofline.config import Configuration, current_config, use_config
+from proofline.host.workload import WorkloadAxes
+from proofline.optimization.problem import (
+    Objective,
+    ObservationContract,
+    OptimizationLimits,
+    SearchBudget,
+)
 
 if TYPE_CHECKING:
     from torch import nn
@@ -31,6 +38,8 @@ if TYPE_CHECKING:
     from proofline.host.analysis import CheckResult, Comparison
     from proofline.host.ir import BoundTarget, SemanticInput
     from proofline.host.serving import ServingPlan
+    from proofline.host.study import OptimizationStudy
+    from proofline.semantics import RegionExecution
     from proofline.serving.ir import FitTarget, LinkFacts, ServingInput
     from proofline.serving.models import LLMConfig
 
@@ -530,6 +539,36 @@ class Engine:
                 **options,
             )
 
+    def study(
+        self,
+        model: SavedModel,
+        *,
+        region: str | int | None = None,
+        domain: Sequence[WorkloadAxes] = (WorkloadAxes(),),
+        dtype: str | None = None,
+        semantics: ObservationContract = ObservationContract(),
+        objective: Objective = "latency_us",
+        limits: OptimizationLimits = OptimizationLimits(),
+        budget: SearchBudget = SearchBudget(),
+    ) -> OptimizationStudy:
+        """Pin one linked site across a finite set of workload specifications."""
+        from proofline.host.ir import SemanticInput
+        from proofline.host.study import OptimizationStudy
+
+        with use_config(self.config):
+            subject = SemanticInput.coerce(model)
+        return OptimizationStudy.bind(
+            self,
+            subject,
+            region=region,
+            domain=domain,
+            dtype=dtype,
+            semantics=semantics,
+            objective=objective,
+            limits=limits,
+            budget=budget,
+        )
+
     def schedule(
         self,
         model: SavedModel | None = None,
@@ -1011,6 +1050,14 @@ class CapturedProgram:
 
         region: Region = capture_dag(self._projected)
         return region
+
+    def execution(
+        self, *, waves: Sequence[Sequence[int]] | None = None
+    ) -> RegionExecution:
+        """Inspect parallelism and lifetimes on the captured path."""
+        from proofline.semantics import plan_execution
+
+        return plan_execution(self.region, waves)
 
     @cached_property
     def bounds(self) -> CompiledDAG:
